@@ -1,0 +1,7 @@
+{"ts":"2026-12-31T15:36:21.078Z","event":"prov-01/create-discover","status":"accepted","nativeId":"b5044be5-b52c-4308-a7fb-99a1ff6742db","discoveredManaged":true,"discoveredObserved":true}
+{"ts":"2026-12-31T15:36:22.107Z","event":"prov-01/observed-readonly","status":"rejected","code":"FORBIDDEN"}
+{"ts":"2026-12-31T15:36:22.532Z","event":"prov-01/send-history","status":"accepted","entryRoles":["system","user","user","assistant"],"hasReply":true}
+{"ts":"2026-12-31T15:36:22.836Z","event":"prov-01/approval-roundtrip","badDigestStatus":"rejected","badDigestCode":"CONFLICT","goodResolveStatus":"accepted"}
+{"ts":"2026-12-31T15:36:22.956Z","event":"prov-01/detach-resume","detachStatus":"accepted","coldLifecycle":"cold","resumeStatus":"accepted","resumedLifecycle":"live","nativeIdPreserved":true}
+{"ts":"2026-12-31T15:36:22.968Z","event":"prov-01/dispose-ownership","managedDisposed":true,"externalStillAlive":true,"eventCount":14}
+{"ts":"2026-12-31T15:36:22.972Z","event":"probe/done","ok":true}

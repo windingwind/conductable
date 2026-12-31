@@ -1,0 +1,446 @@
+/**
+ * Native DSH `RuntimeProviderV1` implementation over documented DSH host services (R01, R03, R05).
+ *
+ * Manages native session identity (`nativeId` = DSH `SessionId`), managed/adopted/observed
+ * ownership, request-idempotent command execution, generation-fenced event emission, and
+ * digest-bound volatile approval/question round trips without disposing non-owned handles.
+ */
+import {
+  conductableError,
+  type CommandReceiptV1,
+  type Disposer,
+  type Page,
+  type RequestId,
+} from '@conductable/api-v1/common'
+import {
+  asNativeSessionId,
+  asProviderInstanceId,
+  makeSessionRef,
+  validateRuntimeCommand,
+  type CapabilitySet,
+  type CreateSessionInputV1,
+  type CreateSessionReceiptDataV1,
+  type DiscoverQueryV1,
+  type HistoryEntryV1,
+  type HistoryQueryV1,
+  type ProviderDescriptorV1,
+  type ProviderInstanceId,
+  type RuntimeCommandV1,
+  type RuntimeEventV1,
+  type RuntimeProviderV1,
+  type SessionObservation,
+  type SessionRef,
+} from '@conductable/api-v1/session'
+import { mapDshHistoryEntry, nowIso } from '../domain/action-digest.js'
+import { PendingRequestTracker } from '../domain/pending-requests.js'
+import type {
+  DshAgent,
+  DshAgentHandle,
+  DshHostPort,
+  DshPersistedSnapshot,
+} from '../infra/dsh-host-port.js'
+import { buildDshCapabilities, SUPPORTED_DSH_CAPABILITIES } from './dsh-capabilities.js'
+import {
+  makeAcceptedReceipt,
+  makeDshUserMessage,
+  makeRejectedReceipt,
+  matchesDiscoverQuery,
+  projectColdObservation,
+  projectLiveObservation,
+} from './dsh-observations.js'
+
+/** Configuration options for constructing a `DshRuntimeProvider`. */
+export interface DshRuntimeProviderOptions {
+  /** Stable provider instance identifier; defaults to `'dsh:local'`. */
+  readonly providerInstanceId?: ProviderInstanceId
+  /** Reported adapter version; defaults to `'0.0.0'`. */
+  readonly version?: string
+  /** Optional underlying DSH host runtime version (e.g. `'0.4.1-alpha.1'`). */
+  readonly runtimeVersion?: string
+  /** Optional default LLM provider route passed to `agents.create` / `resume`. */
+  readonly defaultLlmProvider?: string
+  /** Optional default LLM model id passed to `agents.create` / `resume`. */
+  readonly defaultLlmModel?: string
+}
+
+interface OwnedHandleRecord {
+  readonly ownership: 'managed' | 'adopted'
+  readonly handle: DshAgentHandle
+  readonly cwd?: string
+  readonly title?: string
+}
+
+type RuntimeEventBody = RuntimeEventV1 extends infer E
+  ? E extends RuntimeEventV1
+    ? Omit<E, 'providerInstanceId' | 'generation' | 'sequence' | 'occurredAt'>
+    : never
+  : never
+
+/** Implements `RuntimeProviderV1` directly over DSH's native Cordis services. */
+export class DshRuntimeProvider implements RuntimeProviderV1 {
+  private readonly providerId: ProviderInstanceId
+  private readonly version: string
+  private readonly runtimeVersion: string | undefined
+  private readonly defaultLlmProvider: string | undefined
+  private readonly defaultLlmModel: string | undefined
+  private readonly owned = new Map<string, OwnedHandleRecord>()
+  private readonly pending = new PendingRequestTracker()
+  private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
+  private readonly createReceipts = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
+  private readonly execReceipts = new Map<string, CommandReceiptV1>()
+  private readonly hostSubscriptions: Disposer[] = []
+  private generation = 1
+  private sequence = 0
+  private disposed = false
+
+  constructor(
+    private readonly port: DshHostPort,
+    options: DshRuntimeProviderOptions = {},
+  ) {
+    this.providerId = options.providerInstanceId ?? asProviderInstanceId('dsh:local')
+    this.version = options.version ?? '0.0.0'
+    this.runtimeVersion = options.runtimeVersion
+    this.defaultLlmProvider = options.defaultLlmProvider
+    this.defaultLlmModel = options.defaultLlmModel
+    this.bindHostEvents()
+  }
+
+  /** Returns static metadata describing this native DSH provider instance. */
+  describe(): ProviderDescriptorV1 {
+    return {
+      id: this.providerId,
+      harness: 'dsh',
+      displayName: 'DeepSeek Harness (Native)',
+      version: this.version,
+      ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
+      supportedCapabilities: SUPPORTED_DSH_CAPABILITIES,
+    }
+  }
+
+  /** Evaluates global or per-session three-axis capabilities. */
+  async capabilities(ref?: SessionRef): Promise<CapabilitySet> {
+    if (!ref) {
+      return buildDshCapabilities({ providerInstanceId: this.providerId, disposed: this.disposed })
+    }
+    const snap = await this.snapshot(ref)
+    return buildDshCapabilities({
+      providerInstanceId: this.providerId,
+      disposed: this.disposed,
+      sessionRef: ref,
+      lifecycle: snap.lifecycle,
+      ownership: snap.ownership,
+    })
+  }
+
+  /** Lists live and persisted DSH sessions without waking cold agents. */
+  async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
+    const byId = new Map<string, SessionObservation>()
+    const persisted = await this.port.listPersistedSessions()
+    for (const snap of persisted) {
+      byId.set(snap.id, projectColdObservation({
+        providerId: this.providerId,
+        generation: this.generation,
+        disposed: this.disposed,
+        snapshot: snap,
+      }))
+    }
+    for (const agent of this.port.listLiveAgents()) {
+      const persistedMeta = persisted.find((p) => p.id === agent.id)
+      byId.set(agent.id, this.observeLive(agent, persistedMeta))
+    }
+    const filtered = Array.from(byId.values()).filter((obs) => matchesDiscoverQuery(obs, query))
+    return { items: filtered.slice(0, query?.limit ?? filtered.length) }
+  }
+
+  /** Returns an authoritative observation of `ref`; rejects with `ConductableErrorV1(NOT_FOUND)` if absent. */
+  async snapshot(ref: SessionRef): Promise<SessionObservation> {
+    if (ref.providerInstanceId !== this.providerId) {
+      throw conductableError('NOT_FOUND', `Session "${ref.nativeId}" does not belong to "${this.providerId}"`)
+    }
+    const live = this.port.getLiveAgent(ref.nativeId)
+    const persisted = await this.port.statPersistedSession(ref.nativeId)
+    if (live) return this.observeLive(live, persisted)
+    if (persisted) {
+      return projectColdObservation({
+        providerId: this.providerId,
+        generation: this.generation,
+        disposed: this.disposed,
+        snapshot: persisted,
+      })
+    }
+    throw conductableError('NOT_FOUND', `Native DSH session "${ref.nativeId}" not found`)
+  }
+
+  /** Creates a managed DSH session, flushes native identity durably, and returns an idempotent receipt. */
+  async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+    if (typeof input.requestId !== 'string' || input.requestId.trim().length === 0) {
+      return makeRejectedReceipt(input.requestId, 'INVALID', 'create.requestId must be a non-empty string')
+    }
+    const existing = this.createReceipts.get(input.requestId)
+    if (existing) return existing
+    if (this.disposed) return makeRejectedReceipt(input.requestId, 'UNAVAILABLE', 'DSH provider is disposed')
+
+    const handle = await this.port.createAgent({
+      ...(input.workspace?.rootPath ? { cwd: input.workspace.rootPath } : {}),
+      ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
+      ...(this.defaultLlmModel ? { model: this.defaultLlmModel } : {}),
+    })
+    await this.port.flushSession(handle.agent.session)
+    const ref = makeSessionRef(this.providerId, asNativeSessionId(handle.agent.id))
+    this.owned.set(handle.agent.id, {
+      ownership: 'managed',
+      handle,
+      ...(input.workspace?.rootPath ? { cwd: input.workspace.rootPath } : {}),
+      ...(input.title ? { title: input.title } : {}),
+    })
+    const receipt = makeAcceptedReceipt<CreateSessionReceiptDataV1>(input.requestId, { sessionRef: ref })
+    this.createReceipts.set(input.requestId, receipt)
+    this.emitObserved(this.observeLive(handle.agent))
+    if (input.initialPrompt) {
+      handle.agent.followup(makeDshUserMessage(`${input.requestId}-init`, input.initialPrompt))
+    }
+    this.emitSettled(input.requestId, ref, 'completed')
+    return receipt
+  }
+
+  /** Executes a validated, request-idempotent command against `ref`. */
+  async execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+    const validated = validateRuntimeCommand(cmd)
+    if (!validated.ok) {
+      const reqId = (cmd as { requestId?: RequestId }).requestId ?? ('' as RequestId)
+      return { requestId: reqId, status: 'rejected', error: validated.error }
+    }
+    const existing = this.execReceipts.get(cmd.requestId)
+    if (existing) return existing
+    if (this.disposed) return makeRejectedReceipt(cmd.requestId, 'UNAVAILABLE', 'DSH provider is disposed')
+    const receipt = await this.dispatchCommand(ref, validated.value)
+    if (receipt.status === 'accepted') this.execReceipts.set(cmd.requestId, receipt)
+    return receipt
+  }
+
+  /** Reads durable transcript history for a live or persisted DSH session. */
+  async history(ref: SessionRef, query?: HistoryQueryV1): Promise<Page<HistoryEntryV1>> {
+    await this.snapshot(ref)
+    const live = this.port.getLiveAgent(ref.nativeId)
+    if (!live) return { items: [] }
+    const entries = live.session
+      .snapshotEvents()
+      .map(mapDshHistoryEntry)
+      .filter((item): item is HistoryEntryV1 => item !== undefined)
+    return { items: entries.slice(0, query?.limit ?? entries.length) }
+  }
+
+  /** Subscribes to sequenced, generation-fenced runtime events; returns an idempotent `Disposer`. */
+  subscribe(emit: (event: RuntimeEventV1) => void): Disposer {
+    this.listeners.add(emit)
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.listeners.delete(emit)
+    }
+  }
+
+  /** Fences generation, expires volatile pending requests, and disposes ONLY owned handles. */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    const prevGen = this.generation
+    this.generation += 1
+    this.sequence = 0
+
+    for (const unsub of this.hostSubscriptions.splice(0)) unsub()
+    for (const closed of this.pending.expireAll()) {
+      this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', prevGen)
+    }
+    for (const [id, rec] of Array.from(this.owned.entries())) {
+      this.owned.delete(id)
+      await rec.handle.dispose()
+    }
+    this.listeners.clear()
+  }
+
+  private async dispatchCommand(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+    let obs: SessionObservation
+    try {
+      obs = await this.snapshot(ref)
+    } catch {
+      return makeRejectedReceipt(cmd.requestId, 'NOT_FOUND', `Session "${ref.nativeId}" not found`)
+    }
+    if (cmd.kind === 'resume') return await this.handleResume(ref, obs, cmd.requestId, cmd.adopt === true)
+    if (obs.ownership === 'observed') {
+      return makeRejectedReceipt(cmd.requestId, 'FORBIDDEN', 'Observed DSH session is read-only; adopt before mutating')
+    }
+    if (cmd.kind === 'resolveRequest') return this.handleResolveRequest(ref, cmd)
+    const live = this.port.getLiveAgent(ref.nativeId)
+    if (!live) {
+      return makeRejectedReceipt(cmd.requestId, 'UNAVAILABLE', 'Cold DSH session must be resumed before execution')
+    }
+    if (cmd.kind === 'send') return this.handleSend(ref, live, cmd.requestId, cmd.content)
+    if (cmd.kind === 'steer') {
+      live.steer(makeDshUserMessage(cmd.requestId, cmd.content))
+      this.emitSettled(cmd.requestId, ref, 'completed')
+      return makeAcceptedReceipt(cmd.requestId)
+    }
+    if (cmd.kind === 'interrupt') {
+      live.cancel('user')
+      this.emitSettled(cmd.requestId, ref, 'completed')
+      return makeAcceptedReceipt(cmd.requestId)
+    }
+    return await this.handleDetach(ref, cmd.requestId)
+  }
+
+  private async handleResume(
+    ref: SessionRef,
+    obs: SessionObservation,
+    requestId: RequestId,
+    adopt: boolean,
+  ): Promise<CommandReceiptV1> {
+    if (obs.ownership === 'observed' && obs.lifecycle === 'live' && !adopt) {
+      return makeRejectedReceipt(requestId, 'CONFLICT', 'Live observed session requires explicit adopt=true')
+    }
+    if (this.owned.has(ref.nativeId)) {
+      this.emitSettled(requestId, ref, 'completed')
+      return makeAcceptedReceipt(requestId)
+    }
+    const handle = await this.port.resumeAgent(ref.nativeId, {
+      ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
+      ...(this.defaultLlmModel ? { model: this.defaultLlmModel } : {}),
+    })
+    this.owned.set(ref.nativeId, { ownership: adopt ? 'adopted' : 'managed', handle })
+    this.emitObserved(this.observeLive(handle.agent))
+    this.emitSettled(requestId, ref, 'completed')
+    return makeAcceptedReceipt(requestId)
+  }
+
+  private handleSend(ref: SessionRef, live: DshAgent, requestId: RequestId, content: string): CommandReceiptV1 {
+    live.followup(makeDshUserMessage(requestId, content))
+    void live.whenIdle().then(() => {
+      if (!this.disposed) this.emitSettled(requestId, ref, 'completed')
+    })
+    return makeAcceptedReceipt(requestId)
+  }
+
+  private async handleDetach(ref: SessionRef, requestId: RequestId): Promise<CommandReceiptV1> {
+    const rec = this.owned.get(ref.nativeId)
+    if (!rec) return makeRejectedReceipt(requestId, 'FORBIDDEN', 'Cannot detach a session not owned by this provider')
+    this.owned.delete(ref.nativeId)
+    for (const closed of this.pending.expireAll(ref.id)) {
+      this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
+    }
+    await this.port.flushSession(rec.handle.agent.session)
+    await rec.handle.dispose()
+    this.emitSettled(requestId, ref, 'completed')
+    return makeAcceptedReceipt(requestId)
+  }
+
+  private handleResolveRequest(
+    ref: SessionRef,
+    cmd: Extract<RuntimeCommandV1, { kind: 'resolveRequest' }>,
+  ): CommandReceiptV1 {
+    const res = this.pending.resolve(ref, cmd.nativeRequestId, cmd.actionDigest, cmd.generation, cmd.decision)
+    if (!res.ok) return { requestId: cmd.requestId, status: 'rejected', error: res.error }
+    this.emitRequestClosed(ref, cmd.nativeRequestId, 'resolved', res.request.generation)
+    this.emitSettled(cmd.requestId, ref, 'completed')
+    return makeAcceptedReceipt(cmd.requestId)
+  }
+
+  private bindHostEvents(): void {
+    this.hostSubscriptions.push(
+      this.port.onAgentStatus((agent) => {
+        if (!this.disposed) this.emitObserved(this.observeLive(agent))
+      }),
+      this.port.onApprovalRequest((req) => {
+        if (!this.owned.has(req.agent.id)) return undefined
+        const ref = makeSessionRef(this.providerId, asNativeSessionId(req.agent.id))
+        const { pending, promise } = this.pending.openApproval(ref, this.generation, req, (closed) => {
+          this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
+        })
+        this.emit({ kind: 'request.opened', sessionRef: ref, request: pending, source: 'native-event', confidence: 'authoritative' })
+        return promise
+      }),
+      this.port.onUserQuestionRequest((req) => {
+        if (!req.agent || !this.owned.has(req.agent.id)) return undefined
+        const ref = makeSessionRef(this.providerId, asNativeSessionId(req.agent.id))
+        const { pending, promise } = this.pending.openQuestion(ref, this.generation, req, (closed) => {
+          this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
+        })
+        this.emit({ kind: 'request.opened', sessionRef: ref, request: pending, source: 'native-event', confidence: 'authoritative' })
+        return promise
+      }),
+    )
+  }
+
+  private observeLive(agent: DshAgent, persisted?: DshPersistedSnapshot): SessionObservation {
+    const ownedRec = this.owned.get(agent.id)
+    const ref = makeSessionRef(this.providerId, asNativeSessionId(agent.id))
+    const cwd = ownedRec?.cwd ?? persisted?.cwd
+    return projectLiveObservation({
+      providerId: this.providerId,
+      generation: this.generation,
+      disposed: this.disposed,
+      agent,
+      ownership: ownedRec ? ownedRec.ownership : 'observed',
+      pendingRequests: this.pending.listForSession(ref.id),
+      ...(cwd ? { cwd } : {}),
+      ...(ownedRec?.title ? { title: ownedRec.title } : {}),
+    })
+  }
+
+  private emitRequestClosed(
+    sessionRef: SessionRef,
+    nativeRequestId: string,
+    status: 'resolved' | 'expired' | 'in-doubt',
+    requestGeneration: number,
+  ): void {
+    this.emit({
+      kind: 'request.closed',
+      sessionRef,
+      nativeRequestId,
+      status,
+      requestGeneration,
+      source: 'native-event',
+      confidence: 'authoritative',
+    })
+  }
+
+  private emitObserved(observation: SessionObservation): void {
+    this.emit({
+      kind: 'session.observed',
+      sessionRef: observation.ref,
+      observation,
+      source: observation.source,
+      confidence: observation.confidence,
+    })
+  }
+
+  private emitSettled(requestId: RequestId, sessionRef: SessionRef, outcome: 'completed' | 'failed' | 'in-doubt'): void {
+    this.emit({
+      kind: 'command.settled',
+      sessionRef,
+      requestId,
+      outcome,
+      source: 'native-event',
+      confidence: 'authoritative',
+    })
+  }
+
+  private emit(partial: RuntimeEventBody): void {
+    const event = {
+      ...partial,
+      providerInstanceId: this.providerId,
+      generation: this.generation,
+      sequence: ++this.sequence,
+      occurredAt: nowIso(),
+    } as RuntimeEventV1
+    for (const fn of Array.from(this.listeners)) fn(event)
+  }
+}
+
+/** Factory creating a `DshRuntimeProvider` over an injected `DshHostPort`. */
+export function createDshRuntimeProvider(
+  port: DshHostPort,
+  options?: DshRuntimeProviderOptions,
+): DshRuntimeProvider {
+  return new DshRuntimeProvider(port, options)
+}
