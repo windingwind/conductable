@@ -1,0 +1,78 @@
+/**
+ * Package-private persistence boundary for `@conductable/session` (ADR-0005).
+ * Only the in-memory adapter ships before ADR-0005 selects the production SQLite backend;
+ * persistence and crash-recovery gates remain NOT_VERIFIED until that backend is wired.
+ */
+import type { CommandReceiptV1, RequestId } from '@conductable/api-v1/common'
+import type { CommandStatusV1, ProviderInstanceId, SessionId, SessionObservation } from '@conductable/api-v1/session'
+
+/** Stored command ledger record pairing the idempotency key with its original receipt and status. */
+export interface LedgerRecord {
+  /** Idempotency scope caller identifier. */
+  readonly caller: string
+  /** Target session ID when applicable. */
+  readonly sessionId?: SessionId
+  /** Original synchronous receipt returned to the caller. */
+  readonly receipt: CommandReceiptV1<unknown>
+  /** Current command status projection (`accepted` != `completed`). */
+  readonly status: CommandStatusV1
+}
+
+/** Package-private storage contract for session projections, command ledger, and provider generations. */
+export interface SessionRepository {
+  /** Reads a persisted session observation by canonical `SessionId`. */
+  getSession(sessionId: SessionId): SessionObservation | undefined
+  /** Lists all persisted session observations. */
+  listSessions(): SessionObservation[]
+  /** Inserts or replaces a session observation. */
+  putSession(observation: SessionObservation): void
+  /** Deletes a session observation from the projection. */
+  deleteSession(sessionId: SessionId): void
+  /** Reads a command ledger record by `requestId`. */
+  getLedger(requestId: RequestId): LedgerRecord | undefined
+  /** Persists or updates a command ledger record. */
+  putLedger(record: LedgerRecord): void
+  /** Reads the last monotonic generation assigned to `providerId` (0 if never registered). */
+  getProviderGeneration(providerId: ProviderInstanceId): number
+  /** Persists the latest monotonic generation assigned to `providerId`. */
+  setProviderGeneration(providerId: ProviderInstanceId, generation: number): void
+}
+
+/** In-memory repository for unit/contract tests and pre-ADR-0005 standalone operation. */
+export class InMemorySessionRepository implements SessionRepository {
+  private readonly sessions = new Map<SessionId, SessionObservation>()
+  private readonly ledger = new Map<RequestId, LedgerRecord>()
+  private readonly generations = new Map<ProviderInstanceId, number>()
+
+  getSession(sessionId: SessionId): SessionObservation | undefined {
+    return this.sessions.get(sessionId)
+  }
+
+  listSessions(): SessionObservation[] {
+    return Array.from(this.sessions.values())
+  }
+
+  putSession(observation: SessionObservation): void {
+    this.sessions.set(observation.ref.id, observation)
+  }
+
+  deleteSession(sessionId: SessionId): void {
+    this.sessions.delete(sessionId)
+  }
+
+  getLedger(requestId: RequestId): LedgerRecord | undefined {
+    return this.ledger.get(requestId)
+  }
+
+  putLedger(record: LedgerRecord): void {
+    this.ledger.set(record.status.requestId, record)
+  }
+
+  getProviderGeneration(providerId: ProviderInstanceId): number {
+    return this.generations.get(providerId) ?? 0
+  }
+
+  setProviderGeneration(providerId: ProviderInstanceId, generation: number): void {
+    this.generations.set(providerId, generation)
+  }
+}

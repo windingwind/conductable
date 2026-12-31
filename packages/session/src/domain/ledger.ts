@@ -1,0 +1,124 @@
+/**
+ * Durable command ledger enforcing idempotency on `(requestId, caller, operation)` (spec pp.16, 20, 24).
+ * Distinguishes `accepted` from `completed`, records `IN_DOUBT` on uncertain outcomes, and never re-sends.
+ */
+import {
+  conductableError,
+  nowIsoTimestamp,
+  type CommandReceiptV1,
+  type ConductableErrorV1,
+  type IsoTimestamp,
+  type RequestId,
+} from '@conductable/api-v1/common'
+import type {
+  CommandStatusV1,
+  ProviderInstanceId,
+  RuntimeCommandKind,
+  SessionId,
+} from '@conductable/api-v1/session'
+import type { SessionRepository } from '../infra/repository.js'
+
+/** Descriptor identifying a ledgered command invocation. */
+export interface LedgerCommandMeta {
+  /** Caller-supplied idempotency key. */
+  readonly requestId: RequestId
+  /** Host-bound caller identifier. */
+  readonly caller: string
+  /** Operation name (`create` or a `RuntimeCommandKind`). */
+  readonly operation: 'create' | RuntimeCommandKind
+  /** Target provider instance ID. */
+  readonly providerInstanceId: ProviderInstanceId
+  /** Target canonical session ID when known before dispatch. */
+  readonly sessionId?: SessionId
+}
+
+/** Coordinates idempotent command execution and settlement backed by a `SessionRepository`. */
+export class CommandLedger {
+  constructor(
+    private readonly repo: SessionRepository,
+    private readonly clock: () => IsoTimestamp = nowIsoTimestamp,
+  ) {}
+
+  /** Looks up current ledger status for `requestId`. */
+  getStatus(requestId: RequestId): CommandStatusV1 | undefined {
+    return this.repo.getLedger(requestId)?.status
+  }
+
+  /** Executes `dispatch` at most once per `(requestId, caller, operation)`; records `IN_DOUBT` on throw. */
+  async run<TData = Readonly<Record<string, unknown>>>(
+    meta: LedgerCommandMeta,
+    dispatch: () => Promise<CommandReceiptV1<TData>>,
+  ): Promise<CommandReceiptV1<TData>> {
+    const existing = this.repo.getLedger(meta.requestId)
+    if (existing) {
+      if (
+        existing.caller !== meta.caller ||
+        existing.status.operation !== meta.operation ||
+        existing.sessionId !== meta.sessionId
+      ) {
+        return {
+          requestId: meta.requestId,
+          status: 'rejected',
+          error: conductableError('CONFLICT', 'requestId already used for a different caller, operation, or session'),
+        }
+      }
+      return existing.receipt as CommandReceiptV1<TData>
+    }
+
+    let receipt: CommandReceiptV1<TData>
+    try {
+      receipt = await dispatch()
+    } catch {
+      // Transport or runtime threw after dispatch: outcome is unknown, never blindly retry (spec p.24).
+      receipt = {
+        requestId: meta.requestId,
+        status: 'in-doubt',
+        error: conductableError('IN_DOUBT', `Uncertain outcome for '${meta.operation}'; reconcile via snapshot`),
+      }
+    }
+
+    this.recordReceipt(meta, receipt)
+    return receipt
+  }
+
+  /** Transitions a previously accepted or in-doubt command to its terminal outcome. */
+  settle(
+    requestId: RequestId,
+    outcome: 'completed' | 'failed' | 'in-doubt',
+    error?: ConductableErrorV1,
+    detail?: Readonly<Record<string, unknown>>,
+  ): CommandStatusV1 | undefined {
+    const existing = this.repo.getLedger(requestId)
+    if (!existing) return undefined
+    const nextStatus: CommandStatusV1 = {
+      ...existing.status,
+      state: outcome,
+      updatedAt: this.clock(),
+      ...(error ? { error } : {}),
+      ...(detail ? { detail } : {}),
+    }
+    this.repo.putLedger({ ...existing, status: nextStatus })
+    return nextStatus
+  }
+
+  private recordReceipt<TData>(meta: LedgerCommandMeta, receipt: CommandReceiptV1<TData>): void {
+    const now = this.clock()
+    const status: CommandStatusV1 = {
+      requestId: meta.requestId,
+      operation: meta.operation,
+      providerInstanceId: meta.providerInstanceId,
+      receiptStatus: receipt.status,
+      state: receipt.status,
+      createdAt: now,
+      updatedAt: now,
+      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(receipt.error ? { error: receipt.error } : {}),
+    }
+    this.repo.putLedger({
+      caller: meta.caller,
+      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+      receipt,
+      status,
+    })
+  }
+}
