@@ -21,6 +21,7 @@ be resolved by implementers.
 | A-11 | The repository allows squash merges only (merge commits and rebase merges disabled). Owner: coordinator. | Each merged PR is exactly one first-parent commit on `main`, which the main-via-PR audit relies on. | Change of merge policy |
 | A-12 | `main` integrity is enforced by a post-push audit (`scripts/ci/check-main-via-pr.mjs`), not branch protection. Detection only: a direct or forced push still lands and must be reverted via PR. Owner: coordinator. | GitHub returns 403 for branch protection/rulesets on this private repo's plan. | Repo moves to GitHub Pro / team plan or becomes public → enable protection with required checks |
 | A-13 | CI downloads gitleaks 8.30.1 from its GitHub release and verifies the SHA-256 from the official checksums file before running it on private history. Owner: coordinator. | Avoids an Action with broader token access; trust rests on the pinned hash. | gitleaks version bump (update version + hash together) |
+| A-L5-01 | Stateful `@conductable/*` packages use Node's built-in `node:sqlite` (`DatabaseSync`) under `$DSH_HOME/data/profiles/<profile>/conductable-<dir>/` (ADR-0005). | Relies on Node >=24.21 / DSH bundled Node 24.22.3 exposing `node:sqlite` and host `profileContext` + `dshPath`; fails closed if profile scope is absent. | Any Node/DSH runtime downgrade or future DSH SQL storage facet |
 
 ## Trade-offs taken
 
@@ -29,6 +30,7 @@ be resolved by implementers.
 | T-01 | Plain `tsc -b` output, no bundling (ADR-0001). | tsdown bundling: no benefit for host-resolved plugins, blurs `.d.ts`. |
 | T-02 | Boundary rules as one regex-based architecture test (ADR-0003). | dependency-cruiser: extra config/dependency. Computed import specifiers are not caught. |
 | T-03 | api-v1 subpaths ship only service keys + contract inventories until lanes define them. | Pre-writing full DTOs from the spec would freeze shapes before P0 evidence (spec p.16). |
+| T-L5-01 | Profile-local `node:sqlite` per package with `PRAGMA user_version` migrations (ADR-0005). | DSH `ctx.storageDomain`: KV-only (no multi-table transactions, secondary unique constraints, or SQL CAS) and `storage-sqlite` is not mounted by default in `dsh-base`. |
 
 ## Open questions for the owner
 
