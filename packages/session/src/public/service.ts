@@ -82,7 +82,8 @@ interface ReconcileStatus {
   readonly epoch: number
   status: 'pending' | 'ready' | 'failed'
   promise: Promise<void>
-  readonly liveTouched: Set<SessionId>
+  readonly fullTouched: Set<SessionId>
+  readonly pendingDeltas: Map<SessionId, Map<string, PendingRequest | 'closed'>>
 }
 
 function resolveEventSessionId(event: RuntimeEventV1): SessionId | undefined {
@@ -193,11 +194,13 @@ class SessionRuntime {
       cursor = page.nextCursor
     }
     const current = this.reconcileStatuses.get(providerId)
-    const preserveLiveIds = current?.epoch === entry.epoch ? current.liveTouched : undefined
+    const preserveLiveIds = current?.epoch === entry.epoch ? current.fullTouched : undefined
+    const pendingDeltas = current?.epoch === entry.epoch ? current.pendingDeltas : undefined
     this.persistState(
       applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
         pruneMissing: true,
         ...(preserveLiveIds ? { preserveLiveIds } : {}),
+        ...(pendingDeltas ? { pendingDeltas } : {}),
       }),
     )
     if (current && current.epoch === entry.epoch) {
@@ -207,13 +210,20 @@ class SessionRuntime {
         epoch: entry.epoch,
         status: 'ready',
         promise: Promise.resolve(),
-        liveTouched: new Set(),
+        fullTouched: new Set(),
+        pendingDeltas: new Map(),
       })
     }
   }
 
   startReconcile(providerId: ProviderInstanceId, epoch: number): void {
-    const record: ReconcileStatus = { epoch, status: 'pending', promise: Promise.resolve(), liveTouched: new Set() }
+    const record: ReconcileStatus = {
+      epoch,
+      status: 'pending',
+      promise: Promise.resolve(),
+      fullTouched: new Set(),
+      pendingDeltas: new Map(),
+    }
     this.reconcileStatuses.set(providerId, record)
     record.promise = this.reconcileProvider(providerId).catch(() => {
       // Documented fallback: failed reconciliation keeps writes unavailable until a later reconcile succeeds.
@@ -222,9 +232,9 @@ class SessionRuntime {
     })
   }
 
-  waitForProviderReady = async (providerId: ProviderInstanceId): Promise<void> => {
+  getProviderReadyPromise = (providerId: ProviderInstanceId): Promise<void> | undefined => {
     const pending = this.reconcileStatuses.get(providerId)
-    if (pending && pending.status === 'pending') await pending.promise
+    return pending && pending.status === 'pending' ? pending.promise : undefined
   }
 
   isProviderReconciled = (providerId: ProviderInstanceId): boolean => {
@@ -234,13 +244,36 @@ class SessionRuntime {
     return status !== undefined && status.epoch === entry.epoch && status.status === 'ready'
   }
 
+  private trackDuringReconcile(activeRec: ReconcileStatus, event: RuntimeEventV1): void {
+    if (event.kind === 'session.observed') {
+      activeRec.fullTouched.add(event.observation.ref.id)
+      return
+    }
+    if (event.kind === 'session.removed') {
+      activeRec.fullTouched.add(event.sessionRef.id)
+      return
+    }
+    if (event.kind === 'request.opened' || event.kind === 'request.updated') {
+      const sid = event.request.sessionRef.id
+      const map = activeRec.pendingDeltas.get(sid) ?? new Map<string, PendingRequest | 'closed'>()
+      map.set(event.request.nativeRequestId, event.request)
+      activeRec.pendingDeltas.set(sid, map)
+      return
+    }
+    if (event.kind === 'request.closed') {
+      const sid = event.sessionRef.id
+      const map = activeRec.pendingDeltas.get(sid) ?? new Map<string, PendingRequest | 'closed'>()
+      map.set(event.nativeRequestId, 'closed')
+      activeRec.pendingDeltas.set(sid, map)
+    }
+  }
+
   onProviderEvent = (event: RuntimeEventV1, registrationEpoch: number): void => {
     const reduced = reduceRuntimeEvent(this.state, event, registrationEpoch)
     if (!reduced.applied) return
     const activeRec = this.reconcileStatuses.get(event.providerInstanceId)
     if (activeRec && activeRec.epoch === registrationEpoch && activeRec.status === 'pending') {
-      const touchedId = resolveEventSessionId(event)
-      if (touchedId) activeRec.liveTouched.add(touchedId)
+      this.trackDuringReconcile(activeRec, event)
     }
     this.persistState(reduced.state)
     if (event.kind === 'command.settled') {
@@ -270,6 +303,7 @@ class SessionRuntime {
   registerProvider = (spec: ProviderRegistrationV1): Disposer => {
     const dispose = this.registry.register(spec, this.onProviderEvent, id => {
       this.reconcileStatuses.delete(id)
+      this.ledger.markAcceptedInDoubt(id)
     })
     const epoch = this.registry.getEpoch(spec.id)
     if (epoch > 1) this.ledger.markAcceptedInDoubt(spec.id)
@@ -305,7 +339,7 @@ class SessionRuntime {
       ledger: this.ledger,
       policy: this.policy,
       clock: this.clock,
-      waitForProviderReady: this.waitForProviderReady,
+      getProviderReadyPromise: this.getProviderReadyPromise,
       isProviderReconciled: this.isProviderReconciled,
       onSessionCreated: this.onSessionCreated,
     }

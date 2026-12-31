@@ -253,4 +253,153 @@ describe('Phase B audit regressions (M1, M3, M4, m1, m8)', () => {
     const expected = `sess_v1_${Buffer.from(`${pid.length}:${pid}:${nid}`, 'utf8').toString('base64url')}`
     expect(id).toBe(expected)
   })
+
+  it('PR15-B1 + M1-replay: dispatches synchronously with no extra yield, blocks replay after authority removal, enforces payload digest and commandStatus namespace', async () => {
+    const svc = createSessionService()
+    const h = createFakeProviderHarness({ id: 'fake:r3-auth' })
+    const pid = h.provider.describe().id
+    let executeStarted = false
+    const prov: RuntimeProviderV1 = {
+      ...h.provider,
+      execute: async (ref, cmd) => {
+        if (cmd.kind === 'send') executeStarted = true
+        return h.provider.execute(ref, cmd)
+      },
+    }
+    const dProv = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: prov.describe().supportedCapabilities, implementation: prov })
+    await svc.reconcileProvider(pid)
+
+    const detachOrg = svc.attachAuthorityAdapter({
+      authorize: (caller, op) =>
+        caller.isOwner || (caller.callerId === 'agent-1' && (op === 'create' || op === 'send' || op === 'commandStatus'))
+          ? { allowed: true }
+          : { allowed: false },
+    })
+    const nonOwner = svc.asCaller({ callerId: 'agent-1', isOwner: false })
+
+    try {
+      const created = await nonOwner.command('create', { providerInstanceId: pid, requestId: asRequestId('r3-c1'), title: 'a' })
+      expect(created.status).toBe('accepted')
+      const sid = created.data?.sessionRef.id
+      if (!sid) throw new TypeError('expected sid')
+
+      // Different payload with same requestId -> CONFLICT.
+      const diffPayload = await nonOwner.command('create', { providerInstanceId: pid, requestId: asRequestId('r3-c1'), title: 'b' })
+      expect(diffPayload.status).toBe('rejected')
+      expect(diffPayload.error?.code).toBe('CONFLICT')
+
+      // commandStatus is scoped to caller's identity namespace (owner cannot read agent-1's record, nor vice versa).
+      expect((await nonOwner.query('commandStatus', { requestId: asRequestId('r3-c1') })).requestId).toBe('r3-c1')
+      await expect(svc.query('commandStatus', { requestId: asRequestId('r3-c1') })).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+      // Start send on already-ready provider: execute starts synchronously (zero extra await tick).
+      const sendP = nonOwner.command('send', { sessionId: sid, requestId: asRequestId('r3-s1'), content: 'hi' })
+      expect(executeStarted).toBe(true)
+      await sendP
+
+      // Detach adapter: repeating same create requestId must now be rejected FORBIDDEN (no stale replay).
+      detachOrg()
+      const replayAfterDetach = await nonOwner.command('create', { providerInstanceId: pid, requestId: asRequestId('r3-c1'), title: 'a' })
+      expect(replayAfterDetach.status).toBe('rejected')
+      expect(replayAfterDetach.error?.code).toBe('FORBIDDEN')
+    } finally {
+      detachOrg()
+      dProv()
+      h.dispose?.()
+      svc.dispose()
+    }
+  })
+
+  it('PR15-M4-settlement + late-receipt: command.settled during reload does not preserve stale managed ownership, and late accepted enters IN_DOUBT', async () => {
+    const svc = createSessionService()
+    const h1 = createFakeProviderHarness({ id: 'fake:r3-m4' })
+    const pid = h1.provider.describe().id
+    let releaseLateExec: () => void = noop
+    const lateExecGate = new Promise<void>(r => { releaseLateExec = r })
+    const prov1: RuntimeProviderV1 = {
+      ...h1.provider,
+      execute: async (ref, cmd) => {
+        if (cmd.kind === 'send' && cmd.requestId === 'r3-late') {
+          await lateExecGate
+          return { requestId: cmd.requestId, status: 'accepted' }
+        }
+        return h1.provider.execute(ref, cmd)
+      },
+    }
+    const d1 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: prov1.describe().supportedCapabilities, implementation: prov1 })
+    const created = await svc.command('create', { providerInstanceId: pid, requestId: asRequestId('r3-m4-c1') })
+    const ref1 = created.data?.sessionRef
+    if (!ref1) throw new TypeError('expected ref1')
+
+    // Hold send open across provider replacement.
+    const lateSendPromise = svc.command('send', { sessionId: ref1.id, requestId: asRequestId('r3-late'), content: 'in-flight' })
+    d1()
+
+    let releaseDiscover: () => void = noop
+    const discoverGate = new Promise<void>(r => { releaseDiscover = r })
+    let emit2: ((ev: RuntimeEventV1) => void) | null = null
+    const now = nowIsoTimestamp()
+    const observedObs: SessionObservation = {
+      ref: ref1,
+      lifecycle: 'live',
+      ownership: 'observed',
+      activity: 'idle',
+      connectivity: 'connected',
+      pendingRequests: [],
+      observedAt: now,
+      source: 'snapshot',
+      confidence: 'authoritative',
+      generation: 1,
+    }
+    let execCalls2 = 0
+    const prov2: RuntimeProviderV1 = {
+      ...h1.provider,
+      discover: async () => {
+        await discoverGate
+        return { items: [observedObs] }
+      },
+      execute: async (ref, cmd) => {
+        execCalls2 += 1
+        return h1.provider.execute(ref, cmd)
+      },
+      subscribe: fn => {
+        emit2 = fn
+        return () => { emit2 = null }
+      },
+    }
+
+    const d2 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: prov2.describe().supportedCapabilities, implementation: prov2 })
+    try {
+      // Emit command.settled for ref1 during discover -> must NOT block observed snapshot from taking effect.
+      const emit = emit2 as ((ev: RuntimeEventV1) => void) | null
+      emit?.({
+        kind: 'command.settled',
+        providerInstanceId: pid,
+        generation: 1,
+        sequence: 1,
+        occurredAt: now,
+        source: 'native-event',
+        confidence: 'authoritative',
+        sessionRef: ref1,
+        requestId: asRequestId('r3-unrelated'),
+        outcome: 'completed',
+      })
+      releaseDiscover()
+      releaseLateExec()
+      await lateSendPromise
+
+      // Late accepted receipt from replaced provider must be in-doubt.
+      expect((await svc.query('commandStatus', { requestId: asRequestId('r3-late') })).state).toBe('in-doubt')
+
+      // Next send must see refreshed 'observed' ownership and fail FORBIDDEN without calling prov2.execute.
+      const afterReload = await svc.command('send', { sessionId: ref1.id, requestId: asRequestId('r3-after'), content: 'blocked' })
+      expect(afterReload.status).toBe('rejected')
+      expect(afterReload.error?.code).toBe('FORBIDDEN')
+      expect(execCalls2).toBe(0)
+    } finally {
+      d2()
+      h1.dispose?.()
+      svc.dispose()
+    }
+  })
 })

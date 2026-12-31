@@ -10,6 +10,8 @@ import type { CommandStatusV1, ProviderInstanceId, SessionId, SessionObservation
 export interface LedgerRecord {
   /** Idempotency scope caller identifier. */
   readonly caller: string
+  /** Canonical SHA-256 digest of the normalized command payload. */
+  readonly payloadDigest: string
   /** Target session ID when applicable. */
   readonly sessionId?: SessionId
   /** Original synchronous receipt returned to the caller. */

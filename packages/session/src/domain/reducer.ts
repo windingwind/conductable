@@ -148,8 +148,23 @@ export function reduceRuntimeEvent(
 export interface SnapshotReconcileOptions {
   /** When true, removes sessions for `providerId` absent from `observations` (full `discover()` pass). */
   readonly pruneMissing?: boolean
-  /** Session IDs updated by live events while `discover()` was in flight; never overwritten by older snapshots. */
+  /** Session IDs updated by full `session.observed`/`session.removed` events during `discover()`. */
   readonly preserveLiveIds?: ReadonlySet<SessionId>
+  /** Pending-request deltas (`request.opened`/`updated`/`closed`) observed during `discover()` to merge onto snapshots. */
+  readonly pendingDeltas?: ReadonlyMap<SessionId, ReadonlyMap<string, PendingRequest | 'closed'>>
+}
+
+function mergePendingDeltas(
+  obs: SessionObservation,
+  deltas: ReadonlyMap<string, PendingRequest | 'closed'> | undefined,
+): SessionObservation {
+  if (!deltas || deltas.size === 0) return obs
+  let next = [...obs.pendingRequests]
+  for (const [nativeRequestId, change] of deltas) {
+    next = next.filter(r => r.nativeRequestId !== nativeRequestId)
+    if (change !== 'closed') next.push(change)
+  }
+  return { ...obs, pendingRequests: next }
 }
 
 /** Reconciles authoritative snapshot observations for `providerId` without deleting other providers' sessions. */
@@ -164,12 +179,13 @@ export function applySnapshotReconcile(
   const confirmedEpochs = new Map(state.confirmedEpochs)
   const reportedIds = new Set<SessionId>()
   const preserveLive = options?.preserveLiveIds
+  const pendingDeltas = options?.pendingDeltas
 
   for (const obs of observations) {
     if (obs.ref.providerInstanceId !== providerId) continue
     reportedIds.add(obs.ref.id)
     if (!preserveLive?.has(obs.ref.id)) {
-      sessions.set(obs.ref.id, obs)
+      sessions.set(obs.ref.id, mergePendingDeltas(obs, pendingDeltas?.get(obs.ref.id)))
     }
     if (sessions.has(obs.ref.id)) {
       confirmedEpochs.set(obs.ref.id, registrationEpoch)

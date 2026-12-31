@@ -181,7 +181,7 @@ export async function handleCapabilitiesQuery(
   return provider.implementation.capabilities()
 }
 
-/** Handles `SessionServiceV1.query('commandStatus', input)`. */
+/** Handles `SessionServiceV1.query('commandStatus', input)` scoped to the caller's identity namespace. */
 export async function handleCommandStatusQuery(
   ctx: QueryContext,
   caller: CallerIdentity,
@@ -193,7 +193,9 @@ export async function handleCommandStatusQuery(
     throw conductableError('INVALID', 'CommandStatusQueryV1.requestId must be a non-empty string')
   }
   assertAuthorized(ctx, caller, 'commandStatus')
-  const status = ctx.ledger.getStatus(obj.value['requestId'] as CommandStatusV1['requestId'])
-  if (!status) throw conductableError('NOT_FOUND', `Command not found: ${obj.value['requestId']}`)
-  return status
+  const record = ctx.ledger.getRecord(obj.value['requestId'] as CommandStatusV1['requestId'])
+  if (!record || record.caller !== caller.callerId) {
+    throw conductableError('NOT_FOUND', 'Command not found')
+  }
+  return record.status
 }
