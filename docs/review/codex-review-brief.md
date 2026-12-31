@@ -32,12 +32,29 @@ Commit range: initial `main` commit(s) by the coordinator. Answer explicitly:
 6. **Hygiene.** Toolchain pins vs upstream, lockfile, `.gitignore` (no secrets, no `lib/`,
    tsbuildinfo not shipped in tarballs), doc redundancy.
 
+## Review rules (user decision, apply to every review)
+1. **Severity discipline.** Blocker/Major only for a concrete defect or a spec/AGENTS.md violation, each
+   with a failure scenario (input → wrong result) or a reproduction. Everything else is Minor or
+   Follow-up.
+2. **Only Blocker/Major block.** Minors are fixed when cheap or left for later; they never cause
+   REQUEST-CHANGES on their own.
+3. **Proportional to the milestone.** Judge against the lane spec's current milestone. Ideas for new
+   infrastructure, gates, CI jobs, registers or abstractions go under "Follow-up (non-blocking)" with a
+   one-line rationale; the coordinator decides whether to open an issue.
+4. **Simplest fix.** Propose the smallest change that removes the defect. No new layers, frameworks or
+   mechanisms unless the defect cannot be fixed without them — then say why.
+5. **No speculative findings.** If it cannot be shown or traced to a source line, it is not a finding.
+6. **Re-reviews** check only the earlier findings plus the new delta; no new scope from unchanged code.
+
+The coordinator arbitrates: a finding may be declined with a one-line reason on the PR; a PR merges when
+no open Blocker/Major remains and CI is green.
+
 ## Verdict mechanics
 Reviews happen on GitHub PRs (`gh pr view|diff <n>`). Post one PR comment
 (`gh pr review <n> --comment --body-file <f>`) whose first line is exactly `VERDICT: APPROVE` or
-`VERDICT: REQUEST-CHANGES`. Blocking (REQUEST-CHANGES) whenever any of these fails: correctness, tests,
-naming consistency (**conductable**), `docs/CODE_STYLE.md` / web-falcor core standard, recorded
-assumptions/trade-offs.
+`VERDICT: REQUEST-CHANGES`. Checklist for every PR: correctness, tests, naming consistency (**conductable**), `docs/CODE_STYLE.md`
+/ web-falcor core standard, recorded assumptions/trade-offs. Severity — and therefore whether a failure
+blocks — follows review rules 1–2.
 
 ## Ongoing reviews (each lane PR / branch)
 Check, in this order:

@@ -12,7 +12,7 @@ profile-local SQLite owned by conductable. Upstream packages to evaluate at the 
 ## Decision
 Pending. P0-D must produce: a real program against the pinned host writing a business row + outbox row
 in one transaction, injected failure rolls back both, concurrent CAS/unique-key conflict, restart
-durability; redacted trace in `fixtures/traces/dsh/0.4.1-alpha.1/p0-d-storage.jsonl`.
+durability; redacted trace in `fixtures/traces/storage/0.4.1-alpha.1/p0-d-storage.jsonl`.
 
 ## Constraints regardless of outcome
 Per-package schema + migrations; no cross-package table access; data survives plugin uninstall;

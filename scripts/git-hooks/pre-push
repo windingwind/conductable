@@ -1,0 +1,11 @@
+#!/bin/sh
+# Refuses any push that updates or deletes main. main changes only through merged PRs on GitHub
+# (`gh pr merge`), so a local push to main is never needed. Branch protection is unavailable on
+# this repository's plan; this hook prevents accidents locally and CI detects anything that slips.
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    echo "pre-push: refusing to push to main; open a PR and let the coordinator merge it." >&2
+    exit 1
+  fi
+done
+exit 0

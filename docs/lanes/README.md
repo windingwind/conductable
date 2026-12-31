@@ -63,12 +63,22 @@ channels + ui + custom client (W5), bundle/release/compat/install (W6).
    `docs/PROGRESS.md`. On conflicts, rebase your branch on `origin/main` and force-push **your own
    lane branch only** (`--force-with-lease`). Never push to `main`; CI flags any `main` commit not from a
    merged PR.
-5. One PR per milestone; keep PRs reviewable (prefer < ~800 changed lines excluding generated files).
+5. Fix only Blocker/Major review findings (and cheap Minors); the coordinator posts a triage comment
+   when scope needs trimming. Follow-ups are not part of the milestone.
+6. Host- or credential-dependent tests (real DSH, Codex, Claude runs) are not run by GitHub CI; run them
+   locally in isolated homes and put the command, versions and result in the PR body. GitHub CI
+   does not run `test:integration`.
+7. Pushes to `main` are refused locally by `scripts/git-hooks/pre-push` (installed into the shared
+   hooks directory by `sh scripts/install-git-hooks.sh`; already installed for all worktrees on this
+   machine).
+8. One PR per milestone; keep PRs reviewable (prefer < ~800 changed lines excluding generated files).
 
 ## Shared test layout
 
 - `tests/contracts/provider/` (L1): `runProviderContractSuite(factory)` — the minimum behaviour all
   three providers must pass (spec p.24). Provider lanes add `tests/contracts/provider-<x>.test.ts`.
+- Traces: `fixtures/traces/<provider>/` belongs to the provider lane (dsh → L4, codex → L2, claude → L3);
+  `fixtures/traces/storage/` belongs to L5.
 - `tests/integration/support/` (L4): isolated-host helpers (spawn pinned `dsh` with temp `DSH_HOME`,
   link-install packages, wait for activation, collect logs). Other lanes consume, do not fork.
 - Tests may import package sources by relative path (`../../packages/<pkg>/src/...`); package code may
