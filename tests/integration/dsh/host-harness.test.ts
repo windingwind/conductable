@@ -1,3 +1,9 @@
+/**
+ * Unit and real-host integration tests for the shared isolated DSH host harness.
+ *
+ * Verifies CLI resolution, credential stripping, YAML/warning parsing, plugin installation,
+ * clean boot/shutdown, optional plugin failure detection, and fatal startup-*.log collection.
+ */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -114,8 +120,8 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
 
   afterEach(async () => {
     while (hosts.length > 0) {
-      const h = hosts.pop()!
-      await h.cleanup()
+      const host = hosts.pop()
+      if (host) await host.cleanup()
     }
   })
 

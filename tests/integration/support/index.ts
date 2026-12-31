@@ -1,28 +1,38 @@
+/**
+ * Public entry point for the shared isolated DSH host integration test harness.
+ *
+ * All lanes import from this barrel rather than internal support modules or forking spawners.
+ */
 export {
   assertHasPlugin,
   assertNoPlugin,
-  buildIsolatedEnv,
-  collectStartupLogsSync,
-  createIsolatedDshHost,
-  DshActivationError,
-  getDshVersion,
-  IsolatedDshHost,
   parseDumpConfigYaml,
   parseInactiveWarnings,
-  redactTokens,
+  type DshConfigEntry,
+  type DumpConfigResult,
+  type InactiveEntry,
+  type PluginMatcher,
+} from './dsh-config.js'
+export {
+  buildIsolatedEnv,
+  collectStartupLogsSync,
+  getDshVersion,
   resolveDshCli,
+  type BuildIsolatedEnvOptions,
+  type ResolveDshCliOptions,
+  type StartupLogFile,
+} from './dsh-env.js'
+export {
+  createIsolatedDshHost,
+  IsolatedDshHost,
+  type CreateIsolatedDshHostOptions,
+  type ExecResult,
+} from './dsh-host.js'
+export {
   type ActivationReport,
   type BootedDshProcess,
   type BootOptions,
-  type BuildIsolatedEnvOptions,
-  type CreateIsolatedDshHostOptions,
-  type DshConfigEntry,
-  type DumpConfigResult,
-  type ExecResult,
-  type InactiveEntry,
-  type PluginMatcher,
-  type ResolveDshCliOptions,
   type ShutdownOptions,
   type ShutdownResult,
-  type StartupLogFile,
-} from './dsh-host.js'
+} from './dsh-process.js'
+export { DshActivationError, DshArgumentError, DshHostError, redactTokens } from './errors.js'
