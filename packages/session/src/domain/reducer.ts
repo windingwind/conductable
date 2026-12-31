@@ -28,6 +28,8 @@ export interface SessionProjectionState {
   readonly sessions: ReadonlyMap<SessionId, SessionObservation>
   /** Event sequence cursors keyed by `ProviderInstanceId`. */
   readonly cursors: ReadonlyMap<ProviderInstanceId, ProviderEventCursor>
+  /** Last registration epoch that confirmed each session via snapshot, discovery, or observation. */
+  readonly confirmedEpochs: ReadonlyMap<SessionId, number>
 }
 
 /** Outcome of reducing one `RuntimeEventV1`. */
@@ -46,7 +48,7 @@ export function createProjectionState(
 ): SessionProjectionState {
   const sessions = new Map<SessionId, SessionObservation>()
   for (const obs of initialSessions) sessions.set(obs.ref.id, obs)
-  return { sessions, cursors: new Map() }
+  return { sessions, cursors: new Map(), confirmedEpochs: new Map() }
 }
 
 function upsertPendingRequest(obs: SessionObservation, req: PendingRequest): SessionObservation {
@@ -124,7 +126,10 @@ export function reduceRuntimeEvent(
     event.sequence > prev.lastSequence + 1
 
   const sessions = new Map(state.sessions)
+  const confirmedEpochs = new Map(state.confirmedEpochs)
   const bodyNeedsResync = applyEventBody(sessions, event)
+  if (event.kind === 'session.observed') confirmedEpochs.set(event.observation.ref.id, registrationEpoch)
+  if (event.kind === 'session.removed') confirmedEpochs.delete(event.sessionRef.id)
   const cursors = new Map(state.cursors)
   cursors.set(event.providerInstanceId, {
     registrationEpoch,
@@ -133,10 +138,18 @@ export function reduceRuntimeEvent(
   })
 
   return {
-    state: { sessions, cursors },
+    state: { sessions, cursors, confirmedEpochs },
     applied: true,
     needsResync: hasGap || bodyNeedsResync,
   }
+}
+
+/** Options controlling authoritative snapshot reconciliation (M4). */
+export interface SnapshotReconcileOptions {
+  /** When true, removes sessions for `providerId` absent from `observations` (full `discover()` pass). */
+  readonly pruneMissing?: boolean
+  /** Session IDs updated by live events while `discover()` was in flight; never overwritten by older snapshots. */
+  readonly preserveLiveIds?: ReadonlySet<SessionId>
 }
 
 /** Reconciles authoritative snapshot observations for `providerId` without deleting other providers' sessions. */
@@ -145,17 +158,39 @@ export function applySnapshotReconcile(
   providerId: ProviderInstanceId,
   observations: readonly SessionObservation[],
   registrationEpoch: number,
+  options?: SnapshotReconcileOptions,
 ): SessionProjectionState {
   const sessions = new Map(state.sessions)
+  const confirmedEpochs = new Map(state.confirmedEpochs)
+  const reportedIds = new Set<SessionId>()
+  const preserveLive = options?.preserveLiveIds
+
   for (const obs of observations) {
-    sessions.set(obs.ref.id, obs)
+    if (obs.ref.providerInstanceId !== providerId) continue
+    reportedIds.add(obs.ref.id)
+    if (!preserveLive?.has(obs.ref.id)) {
+      sessions.set(obs.ref.id, obs)
+    }
+    if (sessions.has(obs.ref.id)) {
+      confirmedEpochs.set(obs.ref.id, registrationEpoch)
+    }
   }
+
+  if (options?.pruneMissing) {
+    for (const [id, obs] of Array.from(sessions.entries())) {
+      if (obs.ref.providerInstanceId !== providerId) continue
+      if (reportedIds.has(id) || preserveLive?.has(id)) continue
+      sessions.delete(id)
+      confirmedEpochs.delete(id)
+    }
+  }
+
   const cursors = new Map(state.cursors)
   const prev = cursors.get(providerId)
   if (!prev || prev.registrationEpoch < registrationEpoch) {
     cursors.set(providerId, { registrationEpoch, providerGeneration: 0, lastSequence: 0 })
   }
-  return { sessions, cursors }
+  return { sessions, cursors, confirmedEpochs }
 }
 
 /** Expires all volatile pending requests for `providerId` when a provider registration reloads (spec pp.24-25). */
@@ -173,5 +208,5 @@ export function expireProviderPendingRequests(
     }
     sessions.set(id, { ...obs, pendingRequests: [] })
   }
-  return { state: { sessions, cursors: state.cursors }, expiredRequests }
+  return { state: { sessions, cursors: state.cursors, confirmedEpochs: state.confirmedEpochs }, expiredRequests }
 }

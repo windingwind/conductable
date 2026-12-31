@@ -1,7 +1,7 @@
 /**
  * Public `SessionServiceV1` factory wiring registry, reducer, ledger, policy, and repository.
- * Enforces reload reconciliation gating, paginated discovery, registration-epoch fencing, and
- * delivery-time read authorization for subscribers (spec pp.16-17, 24-25).
+ * Enforces reload reconciliation gating (M4), subscriber exception isolation (m1), payload-ref
+ * delivery authorization, and concise factory structure via `SessionRuntime` (m11).
  */
 import {
   nowIsoTimestamp,
@@ -12,11 +12,13 @@ import {
 import {
   SESSION_API_VERSION,
   type CreateSessionReceiptDataV1,
+  type PendingRequest,
   type ProviderInstanceId,
   type ProviderRegistrationV1,
   type RuntimeEventV1,
   type SessionEventFilterV1,
   type SessionEventListenerV1,
+  type SessionId,
   type SessionObservation,
   type SessionServiceV1,
 } from '@conductable/api-v1/session'
@@ -37,12 +39,12 @@ import {
 import { ProviderRegistry } from '../domain/registry.js'
 import { InMemorySessionRepository, type SessionRepository } from '../infra/repository.js'
 import type { CommandContext } from './commands.js'
-import { buildSessionFacade } from './facade.js'
+import { buildSessionFacade, type SessionFacadeDeps } from './facade.js'
 import type { QueryContext } from './queries.js'
 
 /** Minimal structured logger contract injected from Cordis (`ctx.logger`). */
 export interface SessionLogger {
-  /** Logs a non-fatal warning (e.g. background reconciliation failure). */
+  /** Logs a non-fatal warning (e.g. background reconciliation failure or throwing subscriber). */
   warn(message: string): void
 }
 
@@ -76,157 +78,256 @@ interface EventSubscription {
   readonly listener: SessionEventListenerV1
 }
 
+interface ReconcileStatus {
+  readonly epoch: number
+  status: 'pending' | 'ready' | 'failed'
+  promise: Promise<void>
+  readonly liveTouched: Set<SessionId>
+}
+
+function resolveEventSessionId(event: RuntimeEventV1): SessionId | undefined {
+  switch (event.kind) {
+    case 'session.observed':
+      return event.observation.ref.id
+    case 'request.opened':
+    case 'request.updated':
+      return event.request.sessionRef.id
+    case 'session.removed':
+    case 'turn.completed':
+    case 'request.closed':
+      return event.sessionRef.id
+    case 'command.settled':
+      return event.sessionRef?.id
+    case 'provider.connectivity':
+    case 'provider.resyncRequired':
+      return undefined
+  }
+}
+
 function matchesFilter(filter: SessionEventFilterV1, event: RuntimeEventV1): boolean {
   if (filter.providerInstanceId && event.providerInstanceId !== filter.providerInstanceId) return false
-  if (filter.sessionId && event.sessionRef?.id !== filter.sessionId) return false
+  if (filter.sessionId && resolveEventSessionId(event) !== filter.sessionId) return false
   if (filter.kinds && filter.kinds.length > 0 && !filter.kinds.includes(event.kind)) return false
   return true
 }
 
-/** Creates a `SessionServiceHandle` implementing `SessionServiceV1`. */
-export function createSessionService(options?: SessionServiceOptions): SessionServiceHandle {
-  const repo = options?.repository ?? new InMemorySessionRepository()
-  const clock = options?.clock ?? nowIsoTimestamp
-  const logger = options?.logger
-  const defaultCaller = options?.defaultCaller ?? OWNER_CALLER
+class SessionRuntime {
+  readonly repo: SessionRepository
+  readonly clock: () => IsoTimestamp
+  readonly logger?: SessionLogger
+  readonly policy = new SessionPolicyController()
+  readonly ledger: CommandLedger
+  readonly registry: ProviderRegistry
+  private readonly subscriptions = new Set<EventSubscription>()
+  private readonly reconcileStatuses = new Map<ProviderInstanceId, ReconcileStatus>()
+  private state: SessionProjectionState
 
-  const policy = new SessionPolicyController()
-  const ledger = new CommandLedger(repo, clock)
-  const registry = new ProviderRegistry(SESSION_API_VERSION, repo)
-  const subscriptions = new Set<EventSubscription>()
-  const reconciling = new Map<ProviderInstanceId, { epoch: number; promise: Promise<void> }>()
-  let state: SessionProjectionState = createProjectionState(repo.listSessions())
+  constructor(options?: SessionServiceOptions) {
+    this.repo = options?.repository ?? new InMemorySessionRepository()
+    this.clock = options?.clock ?? nowIsoTimestamp
+    if (options?.logger) this.logger = options.logger
+    this.ledger = new CommandLedger(this.repo, this.clock)
+    this.registry = new ProviderRegistry(SESSION_API_VERSION, this.repo)
+    this.state = createProjectionState(this.repo.listSessions())
+  }
 
-  function persistState(next: SessionProjectionState): void {
-    const prev = state
-    state = next
+  getState = (): SessionProjectionState => this.state
+
+  private persistState(next: SessionProjectionState): void {
+    const prev = this.state
+    this.state = next
     for (const [id, obs] of next.sessions) {
-      if (prev.sessions.get(id) !== obs) repo.putSession(obs)
+      if (prev.sessions.get(id) !== obs) this.repo.putSession(obs)
     }
     for (const id of prev.sessions.keys()) {
-      if (!next.sessions.has(id)) repo.deleteSession(id)
+      if (!next.sessions.has(id)) this.repo.deleteSession(id)
     }
   }
 
-  function broadcast(event: RuntimeEventV1): void {
-    const readOp = event.sessionRef ? 'get' : 'list'
-    const sessionId = event.sessionRef?.id
-    for (const sub of Array.from(subscriptions)) {
+  private broadcast(event: RuntimeEventV1): void {
+    const sessionId = resolveEventSessionId(event)
+    const readOp = sessionId !== undefined ? 'get' : 'list'
+    for (const sub of Array.from(this.subscriptions)) {
       if (!matchesFilter(sub.filter, event)) continue
-      if (!policy.evaluate(sub.caller, readOp, sessionId).allowed) continue
-      sub.listener(event)
+      if (!this.policy.evaluate(sub.caller, readOp, sessionId).allowed) continue
+      try {
+        sub.listener(event)
+      } catch {
+        // m1: isolate throwing subscribers so later listeners and provider emit() are never disrupted.
+        this.logger?.warn(`conductable-session: event subscriber threw on '${event.kind}'`)
+      }
     }
   }
 
-  async function reconcileProvider(providerId: ProviderInstanceId): Promise<void> {
-    const entry = registry.get(providerId)
+  private notifyExpiredRequests(expired: readonly PendingRequest[]): void {
+    const now = this.clock()
+    for (const req of expired) {
+      this.broadcast({
+        kind: 'request.closed',
+        providerInstanceId: req.sessionRef.providerInstanceId,
+        generation: req.generation,
+        sequence: 0,
+        occurredAt: now,
+        source: 'inferred',
+        confidence: 'authoritative',
+        sessionRef: req.sessionRef,
+        nativeRequestId: req.nativeRequestId,
+        status: 'expired',
+        requestGeneration: req.generation,
+      })
+    }
+  }
+
+  async reconcileProvider(providerId: ProviderInstanceId): Promise<void> {
+    const entry = this.registry.get(providerId)
     if (!entry) return
     const allItems: SessionObservation[] = []
     let cursor: Cursor | undefined
     const seenCursors = new Set<string>()
     for (;;) {
       const page = await entry.implementation.discover(cursor ? { cursor } : undefined)
-      if (registry.get(providerId)?.epoch !== entry.epoch) return
+      if (this.registry.get(providerId)?.epoch !== entry.epoch) return
       allItems.push(...page.items)
       if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
       seenCursors.add(page.nextCursor)
       cursor = page.nextCursor
     }
-    persistState(applySnapshotReconcile(state, providerId, allItems, entry.epoch))
-  }
-
-  function startReconcile(providerId: ProviderInstanceId, epoch: number): void {
-    const promise = reconcileProvider(providerId)
-      .catch(() => {
-        // Documented fallback: background reconcile failure logs a warning and preserves prior projection.
-        logger?.warn(`conductable-session: snapshot reconcile failed for provider '${providerId}'`)
+    const current = this.reconcileStatuses.get(providerId)
+    const preserveLiveIds = current?.epoch === entry.epoch ? current.liveTouched : undefined
+    this.persistState(
+      applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
+        pruneMissing: true,
+        ...(preserveLiveIds ? { preserveLiveIds } : {}),
+      }),
+    )
+    if (current && current.epoch === entry.epoch) {
+      current.status = 'ready'
+    } else {
+      this.reconcileStatuses.set(providerId, {
+        epoch: entry.epoch,
+        status: 'ready',
+        promise: Promise.resolve(),
+        liveTouched: new Set(),
       })
-      .finally(() => {
-        if (reconciling.get(providerId)?.epoch === epoch) reconciling.delete(providerId)
-      })
-    reconciling.set(providerId, { epoch, promise })
-  }
-
-  async function waitForProviderReady(providerId: ProviderInstanceId): Promise<void> {
-    const pending = reconciling.get(providerId)
-    if (pending) await pending.promise
-  }
-
-  function onProviderEvent(event: RuntimeEventV1, registrationEpoch: number): void {
-    const reduced = reduceRuntimeEvent(state, event, registrationEpoch)
-    if (!reduced.applied) return
-    persistState(reduced.state)
-    if (event.kind === 'command.settled') {
-      ledger.settle(event.requestId, event.outcome, event.error, event.detail)
     }
-    broadcast(event)
-    if (reduced.needsResync) startReconcile(event.providerInstanceId, registrationEpoch)
   }
 
-  async function onSessionCreated(
+  startReconcile(providerId: ProviderInstanceId, epoch: number): void {
+    const record: ReconcileStatus = { epoch, status: 'pending', promise: Promise.resolve(), liveTouched: new Set() }
+    this.reconcileStatuses.set(providerId, record)
+    record.promise = this.reconcileProvider(providerId).catch(() => {
+      // Documented fallback: failed reconciliation keeps writes unavailable until a later reconcile succeeds.
+      if (this.reconcileStatuses.get(providerId) === record) record.status = 'failed'
+      this.logger?.warn(`conductable-session: snapshot reconcile failed for provider '${providerId}'`)
+    })
+  }
+
+  waitForProviderReady = async (providerId: ProviderInstanceId): Promise<void> => {
+    const pending = this.reconcileStatuses.get(providerId)
+    if (pending && pending.status === 'pending') await pending.promise
+  }
+
+  isProviderReconciled = (providerId: ProviderInstanceId): boolean => {
+    const entry = this.registry.get(providerId)
+    if (!entry) return false
+    const status = this.reconcileStatuses.get(providerId)
+    return status !== undefined && status.epoch === entry.epoch && status.status === 'ready'
+  }
+
+  onProviderEvent = (event: RuntimeEventV1, registrationEpoch: number): void => {
+    const reduced = reduceRuntimeEvent(this.state, event, registrationEpoch)
+    if (!reduced.applied) return
+    const activeRec = this.reconcileStatuses.get(event.providerInstanceId)
+    if (activeRec && activeRec.epoch === registrationEpoch && activeRec.status === 'pending') {
+      const touchedId = resolveEventSessionId(event)
+      if (touchedId) activeRec.liveTouched.add(touchedId)
+    }
+    this.persistState(reduced.state)
+    if (event.kind === 'command.settled') {
+      this.ledger.settle(event.requestId, event.providerInstanceId, event.outcome, event.error, event.detail)
+    }
+    this.broadcast(event)
+    if (reduced.needsResync) this.startReconcile(event.providerInstanceId, registrationEpoch)
+  }
+
+  onSessionCreated = async (
     providerId: ProviderInstanceId,
     ref: CreateSessionReceiptDataV1['sessionRef'],
-  ): Promise<void> {
-    if (state.sessions.has(ref.id)) return
-    const entry = registry.get(providerId)
+  ): Promise<void> => {
+    if (this.state.sessions.has(ref.id)) return
+    const entry = this.registry.get(providerId)
     if (!entry) return
     try {
       const obs = await entry.implementation.snapshot(ref)
-      if (registry.get(providerId)?.epoch !== entry.epoch) return
-      persistState(applySnapshotReconcile(state, providerId, [obs], entry.epoch))
+      if (this.registry.get(providerId)?.epoch !== entry.epoch) return
+      this.persistState(applySnapshotReconcile(this.state, providerId, [obs], entry.epoch))
     } catch {
       // Documented fallback: if immediate snapshot fails, rely on subsequent provider events/reconcile.
-      logger?.warn(`conductable-session: post-create snapshot failed for session '${ref.id}'`)
+      this.logger?.warn(`conductable-session: post-create snapshot failed for session '${ref.id}'`)
     }
   }
 
-  function registerProvider(spec: ProviderRegistrationV1): Disposer {
-    const dispose = registry.register(spec, onProviderEvent, id => {
-      reconciling.delete(id)
+  registerProvider = (spec: ProviderRegistrationV1): Disposer => {
+    const dispose = this.registry.register(spec, this.onProviderEvent, id => {
+      this.reconcileStatuses.delete(id)
     })
-    const epoch = registry.getEpoch(spec.id)
-    const expired = expireProviderPendingRequests(state, spec.id)
-    if (expired.expiredRequests.length > 0) persistState(expired.state)
-    startReconcile(spec.id, epoch)
+    const epoch = this.registry.getEpoch(spec.id)
+    if (epoch > 1) this.ledger.markAcceptedInDoubt(spec.id)
+    const expired = expireProviderPendingRequests(this.state, spec.id)
+    if (expired.expiredRequests.length > 0) {
+      this.persistState(expired.state)
+      this.notifyExpiredRequests(expired.expiredRequests)
+    }
+    this.startReconcile(spec.id, epoch)
     return dispose
   }
 
-  function addSubscription(
+  addSubscription = (
     caller: CallerIdentity,
     filter: SessionEventFilterV1,
     listener: SessionEventListenerV1,
-  ): Disposer {
+  ): Disposer => {
     const sub: EventSubscription = { caller, filter, listener }
-    subscriptions.add(sub)
+    this.subscriptions.add(sub)
     let disposed = false
     return () => {
       if (disposed) return
       disposed = true
-      subscriptions.delete(sub)
+      this.subscriptions.delete(sub)
     }
   }
 
-  const queryCtx: QueryContext = { getState: () => state, registry, ledger, policy }
-  const commandCtx: CommandContext = {
-    getState: () => state,
-    registry,
-    ledger,
-    policy,
-    clock,
-    waitForProviderReady,
-    onSessionCreated,
+  facadeDeps(): SessionFacadeDeps {
+    const queryCtx: QueryContext = { getState: this.getState, registry: this.registry, ledger: this.ledger, policy: this.policy }
+    const commandCtx: CommandContext = {
+      getState: this.getState,
+      registry: this.registry,
+      ledger: this.ledger,
+      policy: this.policy,
+      clock: this.clock,
+      waitForProviderReady: this.waitForProviderReady,
+      isProviderReconciled: this.isProviderReconciled,
+      onSessionCreated: this.onSessionCreated,
+    }
+    return { queryCtx, commandCtx, registerProvider: this.registerProvider, addSubscription: this.addSubscription }
   }
-  const facadeDeps = { queryCtx, commandCtx, registerProvider, addSubscription }
 
+  dispose(): void {
+    this.registry.disposeAll()
+    this.reconcileStatuses.clear()
+    this.subscriptions.clear()
+  }
+}
+
+/** Creates a `SessionServiceHandle` implementing `SessionServiceV1`. */
+export function createSessionService(options?: SessionServiceOptions): SessionServiceHandle {
+  const runtime = new SessionRuntime(options)
+  const deps = runtime.facadeDeps()
   return {
-    ...buildSessionFacade(defaultCaller, facadeDeps),
-    attachAuthorityAdapter: adapter => policy.attachAuthorityAdapter(adapter),
-    asCaller: caller => buildSessionFacade(caller, facadeDeps),
-    reconcileProvider,
-    dispose: () => {
-      registry.disposeAll()
-      reconciling.clear()
-      subscriptions.clear()
-    },
+    ...buildSessionFacade(options?.defaultCaller ?? OWNER_CALLER, deps),
+    attachAuthorityAdapter: adapter => runtime.policy.attachAuthorityAdapter(adapter),
+    asCaller: caller => buildSessionFacade(caller, deps),
+    reconcileProvider: providerId => runtime.reconcileProvider(providerId),
+    dispose: () => runtime.dispose(),
   }
 }

@@ -296,4 +296,185 @@ describe('SessionServiceV1 security, expiry, and reload regressions', () => {
       svc.dispose()
     }
   })
+
+  it('re-evaluates authorization after reload wait when authority adapter is removed mid-wait', async () => {
+    const svc = createSessionService()
+    const h1 = createFakeProviderHarness({ id: 'fake:auth-wait' })
+    const pid = h1.provider.describe().id
+    const d1 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: h1.provider.describe().supportedCapabilities, implementation: h1.provider })
+    const created = await svc.command('create', { providerInstanceId: pid, requestId: asRequestId('aw-create-1') })
+    const ref1 = created.data?.sessionRef
+    if (!ref1) throw new TypeError('expected ref1')
+    d1()
+
+    let releaseDiscover: () => void = noop
+    const discoverGate = new Promise<void>(r => { releaseDiscover = r })
+    let providerWrites = 0
+    const gatedProvider: RuntimeProviderV1 = {
+      ...h1.provider,
+      discover: async q => {
+        await discoverGate
+        return h1.provider.discover(q)
+      },
+      create: async input => {
+        providerWrites += 1
+        return h1.provider.create(input)
+      },
+      execute: async (ref, cmd) => {
+        providerWrites += 1
+        return h1.provider.execute(ref, cmd)
+      },
+    }
+    const d2 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: gatedProvider.describe().supportedCapabilities, implementation: gatedProvider })
+    const detachOrg = svc.attachAuthorityAdapter({
+      authorize: (caller, op) =>
+        caller.callerId === 'agent-1' && (op === 'send' || op === 'create') ? { allowed: true } : { allowed: false },
+    })
+    const nonOwner = svc.asCaller({ callerId: 'agent-1', isOwner: false })
+
+    try {
+      const sendPending = nonOwner.command('send', { sessionId: ref1.id, requestId: asRequestId('aw-send'), content: 'hi' })
+      const createPending = nonOwner.command('create', { providerInstanceId: pid, requestId: asRequestId('aw-create-2') })
+
+      // Detach adapter while both commands are waiting on reload discovery, then release discovery.
+      detachOrg()
+      releaseDiscover()
+
+      const [sendRes, createRes] = await Promise.all([sendPending, createPending])
+      expect(sendRes.status).toBe('rejected')
+      expect(sendRes.error?.code).toBe('FORBIDDEN')
+      expect(createRes.status).toBe('rejected')
+      expect(createRes.error?.code).toBe('FORBIDDEN')
+      expect(providerWrites).toBe(0)
+    } finally {
+      d2()
+      h1.dispose?.()
+      svc.dispose()
+    }
+  })
+
+  it('keeps writes UNAVAILABLE on failed or incomplete reload while preserving retained records for reads', async () => {
+    const svc = createSessionService()
+    const h1 = createFakeProviderHarness({ id: 'fake:fail-reload' })
+    const pid = h1.provider.describe().id
+    const d1 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: h1.provider.describe().supportedCapabilities, implementation: h1.provider })
+    const created = await svc.command('create', { providerInstanceId: pid, requestId: asRequestId('fr-create') })
+    const ref1 = created.data?.sessionRef
+    if (!ref1) throw new TypeError('expected ref1')
+    d1()
+
+    // Case A: replacement discover() throws -> writes UNAVAILABLE, retained record still readable.
+    let execCalls = 0
+    const throwingProvider: RuntimeProviderV1 = {
+      ...h1.provider,
+      discover: async () => { throw new TypeError('discover failed') },
+      execute: async (ref, cmd) => {
+        execCalls += 1
+        return h1.provider.execute(ref, cmd)
+      },
+    }
+    const d2 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: throwingProvider.describe().supportedCapabilities, implementation: throwingProvider })
+    const failSend = await svc.command('send', { sessionId: ref1.id, requestId: asRequestId('fr-send-throw'), content: 'x' })
+    expect(failSend.status).toBe('rejected')
+    expect(failSend.error?.code).toBe('UNAVAILABLE')
+    expect((await svc.query('get', { sessionId: ref1.id })).ref.id).toBe(ref1.id)
+    expect(execCalls).toBe(0)
+    d2()
+
+    // Case B: replacement discover() returns empty page -> vanished session is pruned (M4) and write never reaches execute.
+    const emptyProvider: RuntimeProviderV1 = {
+      ...h1.provider,
+      discover: async () => ({ items: [] }),
+      execute: async (ref, cmd) => {
+        execCalls += 1
+        return h1.provider.execute(ref, cmd)
+      },
+    }
+    const d3 = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: emptyProvider.describe().supportedCapabilities, implementation: emptyProvider })
+    try {
+      const unconfirmedSend = await svc.command('send', { sessionId: ref1.id, requestId: asRequestId('fr-send-empty'), content: 'x' })
+      expect(unconfirmedSend.status).toBe('rejected')
+      expect(['NOT_FOUND', 'UNAVAILABLE']).toContain(unconfirmedSend.error?.code)
+      expect(execCalls).toBe(0)
+    } finally {
+      d3()
+      h1.dispose?.()
+      svc.dispose()
+    }
+  })
+
+  it('uses payload sessionRef for session.observed and request.* filtering and delivery-time authorization', async () => {
+    const svc = createSessionService()
+    const base = createFakeProviderHarness({ id: 'fake:ev-auth' })
+    const pid = base.provider.describe().id
+    let emitFn: ((ev: RuntimeEventV1) => void) | null = null
+    const wrapped: RuntimeProviderV1 = {
+      ...base.provider,
+      subscribe: fn => {
+        emitFn = fn
+        const baseDisp = base.provider.subscribe(fn)
+        return () => {
+          emitFn = null
+          baseDisp()
+        }
+      },
+    }
+    const dProv = svc.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: wrapped.describe().supportedCapabilities, implementation: wrapped })
+    const detachOrg = svc.attachAuthorityAdapter({
+      // Allow owner everything; allow 'list-only' only 'list' (provider-wide events) and deny 'get' (session-scoped).
+      authorize: (caller, op) =>
+        caller.isOwner || (caller.callerId === 'list-only' && op === 'list') ? { allowed: true } : { allowed: false },
+    })
+
+    const listOnly = svc.asCaller({ callerId: 'list-only', isOwner: false })
+    const listOnlyEvents: RuntimeEventV1[] = []
+    const ownerFilteredEvents: RuntimeEventV1[] = []
+    const targetRef = makeSessionRef(pid, asNativeSessionId('payload-only-sess'))
+    const dListSub = listOnly.subscribe({}, ev => listOnlyEvents.push(ev))
+    const dOwnerSub = svc.subscribe({ sessionId: targetRef.id }, ev => ownerFilteredEvents.push(ev))
+
+    try {
+      const now = nowIsoTimestamp()
+      const obs: SessionObservation = {
+        ref: targetRef,
+        lifecycle: 'live',
+        ownership: 'managed',
+        activity: 'idle',
+        connectivity: 'connected',
+        pendingRequests: [],
+        observedAt: now,
+        source: 'native-event',
+        confidence: 'authoritative',
+        generation: 1,
+      }
+      const req: PendingRequest = {
+        nativeRequestId: 'nr-payload-1',
+        sessionRef: targetRef,
+        kind: 'approval',
+        status: 'pending',
+        actionDigest: 'sha256:p1',
+        summary: 'Approval without envelope sessionRef',
+        generation: 1,
+        createdAt: now,
+      }
+      const emit = emitFn as ((ev: RuntimeEventV1) => void) | null
+      // Deliberately omit optional envelope `sessionRef` on all three payload-bearing variants.
+      emit?.({ kind: 'session.observed', providerInstanceId: pid, generation: 1, sequence: 1, occurredAt: now, source: 'native-event', confidence: 'authoritative', observation: obs })
+      emit?.({ kind: 'request.opened', providerInstanceId: pid, generation: 1, sequence: 2, occurredAt: now, source: 'native-event', confidence: 'authoritative', request: req })
+      emit?.({ kind: 'request.updated', providerInstanceId: pid, generation: 1, sequence: 3, occurredAt: now, source: 'native-event', confidence: 'authoritative', request: req })
+      emit?.({ kind: 'provider.connectivity', providerInstanceId: pid, generation: 1, sequence: 4, occurredAt: now, source: 'native-event', confidence: 'authoritative', connectivity: 'disconnected' })
+
+      // list-only caller must receive ONLY the provider-wide connectivity event.
+      expect(listOnlyEvents.map(e => e.kind)).toEqual(['provider.connectivity'])
+      // Owner subscribed with { sessionId: targetRef.id } must receive all 3 payload-referenced events.
+      expect(ownerFilteredEvents.map(e => e.kind)).toEqual(['session.observed', 'request.opened', 'request.updated'])
+    } finally {
+      dListSub()
+      dOwnerSub()
+      detachOrg()
+      dProv()
+      base.dispose?.()
+      svc.dispose()
+    }
+  })
 })

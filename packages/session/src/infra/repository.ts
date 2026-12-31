@@ -30,6 +30,8 @@ export interface SessionRepository {
   deleteSession(sessionId: SessionId): void
   /** Reads a command ledger record by `requestId`. */
   getLedger(requestId: RequestId): LedgerRecord | undefined
+  /** Lists all stored command ledger records. */
+  listLedger(): LedgerRecord[]
   /** Persists or updates a command ledger record. */
   putLedger(record: LedgerRecord): void
   /** Reads the last monotonic generation assigned to `providerId` (0 if never registered). */
@@ -62,6 +64,10 @@ export class InMemorySessionRepository implements SessionRepository {
 
   getLedger(requestId: RequestId): LedgerRecord | undefined {
     return this.ledger.get(requestId)
+  }
+
+  listLedger(): LedgerRecord[] {
+    return Array.from(this.ledger.values())
   }
 
   putLedger(record: LedgerRecord): void {

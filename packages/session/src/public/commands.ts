@@ -1,8 +1,8 @@
 /**
  * Side-effecting command handlers for `SessionServiceV1.command` (spec pp.16-17, 20, 24-25).
- * Enforces strict validation (rejecting caller-supplied `kind`), authorization on the validated
- * operation, reload readiness gating, ownership, `expiresAt`/digest/generation binding, and ledger
- * idempotency before dispatching to any provider.
+ * Performs strict input validation and idempotency ledger lookup before state/ownership/availability
+ * checks (M1), then enforces authorization (including post-wait re-evaluation), ownership, expiry,
+ * and reload readiness gating. Functions are split per CODE_STYLE §3 (m11).
  */
 import {
   conductableError,
@@ -42,6 +42,8 @@ export interface CommandContext {
   readonly clock: () => IsoTimestamp
   /** Holds writes until any in-flight reload reconciliation for `providerId` finishes. */
   readonly waitForProviderReady: (providerId: ProviderInstanceId) => Promise<void>
+  /** Returns true only when `providerId` is active and its current-epoch reconciliation succeeded. */
+  readonly isProviderReconciled: (providerId: ProviderInstanceId) => boolean
   /** Reconciles a newly created session into the projection if not already observed. */
   readonly onSessionCreated: (providerId: ProviderInstanceId, ref: CreateSessionReceiptDataV1['sessionRef']) => Promise<void>
 }
@@ -61,19 +63,65 @@ function checkResolveRequestBinding(
   nowIso: IsoTimestamp,
 ): CommandReceiptV1 | null {
   const pending = obs.pendingRequests.find(r => r.nativeRequestId === cmd.nativeRequestId && r.status === 'pending')
-  if (!pending) {
-    return rejectReceipt(cmd.requestId, 'EXPIRED', `Pending request is no longer active: ${cmd.nativeRequestId}`)
-  }
+  if (!pending) return rejectReceipt(cmd.requestId, 'EXPIRED', `Pending request is no longer active: ${cmd.nativeRequestId}`)
   if (pending.expiresAt !== undefined && Date.parse(pending.expiresAt) <= Date.parse(nowIso)) {
     return rejectReceipt(cmd.requestId, 'EXPIRED', 'Pending request has expired')
   }
-  if (pending.generation !== cmd.generation) {
-    return rejectReceipt(cmd.requestId, 'EXPIRED', 'Pending request generation mismatch')
-  }
-  if (pending.actionDigest !== cmd.actionDigest) {
-    return rejectReceipt(cmd.requestId, 'CONFLICT', 'Pending request actionDigest mismatch')
-  }
+  if (pending.generation !== cmd.generation) return rejectReceipt(cmd.requestId, 'EXPIRED', 'Pending request generation mismatch')
+  if (pending.actionDigest !== cmd.actionDigest) return rejectReceipt(cmd.requestId, 'CONFLICT', 'Pending request actionDigest mismatch')
   return null
+}
+
+function parseSessionCommand(
+  kind: RuntimeCommandKind,
+  input: Record<string, unknown>,
+): { readonly ok: true; readonly sessionId: SessionId; readonly cmd: RuntimeCommandV1 } | { readonly ok: false; readonly receipt: CommandReceiptV1 } {
+  if (!isPlainRecord(input)) return { ok: false, receipt: rejectReceipt(undefined, 'INVALID', `${kind} input must be a plain object`) }
+  if (Object.hasOwn(input, 'kind')) return { ok: false, receipt: rejectReceipt(input['requestId'], 'INVALID', `${kind} input must not include 'kind'`) }
+  const rawSessionId = input['sessionId']
+  if (!isNonEmptyString(rawSessionId)) return { ok: false, receipt: rejectReceipt(input['requestId'], 'INVALID', `${kind}.sessionId must be a non-empty string`) }
+
+  const cmdPayload = Object.create(null) as Record<string, unknown>
+  for (const key of Object.keys(input)) {
+    if (key !== 'sessionId') cmdPayload[key] = input[key]
+  }
+  cmdPayload['kind'] = kind
+  const validated = validateRuntimeCommand(cmdPayload)
+  if (!validated.ok) {
+    const reqId = (isNonEmptyString(input['requestId']) ? input['requestId'] : 'invalid') as RequestId
+    return { ok: false, receipt: { requestId: reqId, status: 'rejected', error: validated.error } }
+  }
+  return { ok: true, sessionId: rawSessionId as SessionId, cmd: validated.value }
+}
+
+async function resolveReadyTarget(
+  ctx: CommandContext,
+  caller: CallerIdentity,
+  sessionId: SessionId,
+  cmd: RuntimeCommandV1,
+): Promise<{ readonly ok: true; readonly obs: SessionObservation } | { readonly ok: false; readonly receipt: CommandReceiptV1 }> {
+  const preAuth = ctx.policy.evaluate(caller, cmd.kind, sessionId)
+  if (!preAuth.allowed) return { ok: false, receipt: { requestId: cmd.requestId, status: 'rejected', error: preAuth.error } }
+
+  const initialObs = ctx.getState().sessions.get(sessionId)
+  if (!initialObs) return { ok: false, receipt: rejectReceipt(cmd.requestId, 'NOT_FOUND', `Session not found: ${sessionId}`) }
+
+  await ctx.waitForProviderReady(initialObs.ref.providerInstanceId)
+  const postAuth = ctx.policy.evaluate(caller, cmd.kind, sessionId)
+  if (!postAuth.allowed) return { ok: false, receipt: { requestId: cmd.requestId, status: 'rejected', error: postAuth.error } }
+
+  const currentState = ctx.getState()
+  const obs = currentState.sessions.get(sessionId)
+  if (!obs) return { ok: false, receipt: rejectReceipt(cmd.requestId, 'NOT_FOUND', `Session not found: ${sessionId}`) }
+
+  const provider = ctx.registry.get(obs.ref.providerInstanceId)
+  if (!provider || !ctx.isProviderReconciled(obs.ref.providerInstanceId)) {
+    return { ok: false, receipt: rejectReceipt(cmd.requestId, 'UNAVAILABLE', `Provider unavailable: ${obs.ref.providerInstanceId}`) }
+  }
+  if (currentState.confirmedEpochs.get(sessionId) !== provider.epoch) {
+    return { ok: false, receipt: rejectReceipt(cmd.requestId, 'UNAVAILABLE', `Session '${sessionId}' unconfirmed in current epoch`) }
+  }
+  return { ok: true, obs }
 }
 
 /** Handles `SessionServiceV1.command('create', input)`. */
@@ -82,13 +130,9 @@ export async function handleCreateCommand(
   caller: CallerIdentity,
   input: SessionCommandsV1['create']['input'],
 ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
-  if (!isPlainRecord(input)) {
-    return rejectReceipt(undefined, 'INVALID', 'create input must be a plain object')
-  }
+  if (!isPlainRecord(input)) return rejectReceipt(undefined, 'INVALID', 'create input must be a plain object')
   const providerId = input['providerInstanceId']
-  if (!isNonEmptyString(providerId)) {
-    return rejectReceipt(input['requestId'], 'INVALID', 'create.providerInstanceId must be a non-empty string')
-  }
+  if (!isNonEmptyString(providerId)) return rejectReceipt(input['requestId'], 'INVALID', 'create.providerInstanceId must be a non-empty string')
 
   const createPayload = Object.create(null) as Record<string, unknown>
   for (const key of Object.keys(input)) {
@@ -96,29 +140,37 @@ export async function handleCreateCommand(
   }
   const validated = validateCreateSessionInput(createPayload)
   if (!validated.ok) {
-    return {
-      requestId: (isNonEmptyString(input['requestId']) ? input['requestId'] : 'invalid') as RequestId,
-      status: 'rejected',
-      error: validated.error,
-    }
+    const reqId = (isNonEmptyString(input['requestId']) ? input['requestId'] : 'invalid') as RequestId
+    return { requestId: reqId, status: 'rejected', error: validated.error }
   }
+
+  const pid = providerId as ProviderInstanceId
+  // M1: idempotency ledger lookup precedes policy, readiness, and provider availability checks.
+  const cached = ctx.ledger.lookup<CreateSessionReceiptDataV1>({
+    requestId: validated.value.requestId,
+    caller: caller.callerId,
+    operation: 'create',
+    providerInstanceId: pid,
+  })
+  if (cached !== undefined) return cached
 
   const auth = ctx.policy.evaluate(caller, 'create')
   if (!auth.allowed) return { requestId: validated.value.requestId, status: 'rejected', error: auth.error }
 
-  const pid = providerId as ProviderInstanceId
   await ctx.waitForProviderReady(pid)
+  const postWaitAuth = ctx.policy.evaluate(caller, 'create')
+  if (!postWaitAuth.allowed) return { requestId: validated.value.requestId, status: 'rejected', error: postWaitAuth.error }
+
   const provider = ctx.registry.get(pid)
-  if (!provider) return rejectReceipt(validated.value.requestId, 'UNAVAILABLE', `Provider unavailable: ${pid}`)
+  if (!provider || !ctx.isProviderReconciled(pid)) {
+    return rejectReceipt(validated.value.requestId, 'UNAVAILABLE', `Provider unavailable: ${pid}`)
+  }
 
   const receipt = await ctx.ledger.run(
     { requestId: validated.value.requestId, caller: caller.callerId, operation: 'create', providerInstanceId: pid },
     () => provider.implementation.create(validated.value),
   )
-
-  if (receipt.status === 'accepted' && receipt.data?.sessionRef) {
-    await ctx.onSessionCreated(pid, receipt.data.sessionRef)
-  }
+  if (receipt.status === 'accepted' && receipt.data?.sessionRef) await ctx.onSessionCreated(pid, receipt.data.sessionRef)
   return receipt
 }
 
@@ -129,43 +181,17 @@ export async function handleSessionCommand(
   kind: RuntimeCommandKind,
   input: Record<string, unknown>,
 ): Promise<CommandReceiptV1> {
-  if (!isPlainRecord(input)) {
-    return rejectReceipt(undefined, 'INVALID', `${kind} input must be a plain object`)
-  }
-  if (Object.hasOwn(input, 'kind')) {
-    return rejectReceipt(input['requestId'], 'INVALID', `${kind} input must not include 'kind'`)
-  }
-  const rawSessionId = input['sessionId']
-  if (!isNonEmptyString(rawSessionId)) {
-    return rejectReceipt(input['requestId'], 'INVALID', `${kind}.sessionId must be a non-empty string`)
-  }
-  const sessionId = rawSessionId as SessionId
+  const parsed = parseSessionCommand(kind, input)
+  if (!parsed.ok) return parsed.receipt
+  const { sessionId, cmd } = parsed
 
-  const cmdPayload = Object.create(null) as Record<string, unknown>
-  for (const key of Object.keys(input)) {
-    if (key !== 'sessionId') cmdPayload[key] = input[key]
-  }
-  cmdPayload['kind'] = kind
-  const validated = validateRuntimeCommand(cmdPayload)
-  if (!validated.ok) {
-    return {
-      requestId: (isNonEmptyString(input['requestId']) ? input['requestId'] : 'invalid') as RequestId,
-      status: 'rejected',
-      error: validated.error,
-    }
-  }
+  // M1: idempotency ledger lookup precedes policy, ownership, binding, and provider availability checks.
+  const cached = ctx.ledger.lookup({ requestId: cmd.requestId, caller: caller.callerId, operation: cmd.kind, sessionId })
+  if (cached !== undefined) return cached
 
-  const cmd = validated.value
-  const auth = ctx.policy.evaluate(caller, cmd.kind, sessionId)
-  if (!auth.allowed) return { requestId: cmd.requestId, status: 'rejected', error: auth.error }
-
-  const initialObs = ctx.getState().sessions.get(sessionId)
-  if (!initialObs) return rejectReceipt(cmd.requestId, 'NOT_FOUND', `Session not found: ${sessionId}`)
-
-  // Hold writes until any in-flight reload reconciliation finishes, then re-read fresh projection.
-  await ctx.waitForProviderReady(initialObs.ref.providerInstanceId)
-  const obs = ctx.getState().sessions.get(sessionId)
-  if (!obs) return rejectReceipt(cmd.requestId, 'NOT_FOUND', `Session not found: ${sessionId}`)
+  const target = await resolveReadyTarget(ctx, caller, sessionId, cmd)
+  if (!target.ok) return target.receipt
+  const { obs } = target
 
   const ownershipErr = checkOwnershipForCommand(
     obs.ownership,
@@ -180,9 +206,7 @@ export async function handleSessionCommand(
   }
 
   const provider = ctx.registry.get(obs.ref.providerInstanceId)
-  if (!provider) {
-    return rejectReceipt(cmd.requestId, 'UNAVAILABLE', `Provider unavailable: ${obs.ref.providerInstanceId}`)
-  }
+  if (!provider) return rejectReceipt(cmd.requestId, 'UNAVAILABLE', `Provider unavailable: ${obs.ref.providerInstanceId}`)
 
   return ctx.ledger.run(
     {

@@ -36,7 +36,7 @@ describe('CommandLedger', () => {
     )
     expect(ledger.getStatus(asRequestId('req-2'))?.state).toBe('accepted')
 
-    ledger.settle(asRequestId('req-2'), 'completed')
+    ledger.settle(asRequestId('req-2'), PROVIDER, 'completed')
     expect(ledger.getStatus(asRequestId('req-2'))?.state).toBe('completed')
   })
 
@@ -46,13 +46,24 @@ describe('CommandLedger', () => {
     await ledger.run(
       { requestId: reqId, caller: 'owner', operation: 'send', providerInstanceId: PROVIDER, sessionId: SESSION },
       async () => {
-        ledger.settle(reqId, 'completed')
+        ledger.settle(reqId, PROVIDER, 'completed')
         return { requestId: reqId, status: 'accepted' }
       },
     )
     const status = ledger.getStatus(reqId)
     expect(status?.receiptStatus).toBe('accepted')
     expect(status?.state).toBe('completed')
+  })
+
+  it('ignores cross-provider settlement attempts (M3)', async () => {
+    const ledger = new CommandLedger(new InMemorySessionRepository())
+    const reqId = asRequestId('req-owner-check')
+    await ledger.run(
+      { requestId: reqId, caller: 'owner', operation: 'send', providerInstanceId: PROVIDER, sessionId: SESSION },
+      async () => ({ requestId: reqId, status: 'accepted' }),
+    )
+    ledger.settle(reqId, asProviderInstanceId('fake:attacker'), 'failed')
+    expect(ledger.getStatus(reqId)?.state).toBe('accepted')
   })
 
   it('records IN_DOUBT on uncertain transport failure and never re-sends on retry', async () => {

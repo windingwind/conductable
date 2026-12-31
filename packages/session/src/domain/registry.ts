@@ -62,6 +62,19 @@ function validateRegistrationSpec(spec: ProviderRegistrationV1, apiVersion: stri
   }
 }
 
+function eventBelongsToProvider(event: RuntimeEventV1, providerId: ProviderInstanceId): boolean {
+  if (event.providerInstanceId !== providerId) return false
+  if (event.sessionRef && event.sessionRef.providerInstanceId !== providerId) return false
+  if (event.kind === 'session.observed' && event.observation.ref.providerInstanceId !== providerId) return false
+  if (
+    (event.kind === 'request.opened' || event.kind === 'request.updated') &&
+    event.request.sessionRef.providerInstanceId !== providerId
+  ) {
+    return false
+  }
+  return true
+}
+
 /** Tracks active providers and fences stale-registration callbacks across reloads. */
 export class ProviderRegistry {
   private readonly active = new Map<ProviderInstanceId, { entry: ActiveProviderEntry; disposeSub: Disposer }>()
@@ -115,6 +128,7 @@ export class ProviderRegistry {
       if (disposed) return
       const current = this.active.get(spec.id)
       if (!current || current.entry.epoch !== epoch) return
+      if (!eventBelongsToProvider(event, spec.id)) return
       onEvent(event, epoch)
     })
 

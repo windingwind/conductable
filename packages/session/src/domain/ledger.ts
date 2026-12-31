@@ -1,7 +1,7 @@
 /**
  * Durable command ledger enforcing idempotency on `(requestId, caller, operation, providerInstanceId, sessionId)`
- * (spec pp.16, 20, 24). Reserves in-flight requests before dispatch to prevent concurrent duplicates,
- * keeps `accepted` distinct from `completed`, and records `IN_DOUBT` on uncertain outcomes.
+ * (spec pp.16, 20, 24). Supports pre-check lookup (M1), in-flight reservation against concurrent duplicates,
+ * provider-ownership verification on settlement (M3), and reload `accepted -> in-doubt` transitions (M4).
  */
 import {
   conductableError,
@@ -33,7 +33,22 @@ export interface LedgerCommandMeta {
   readonly sessionId?: SessionId
 }
 
+/** Partial lookup descriptor used before provider/session resolution (M1). */
+export interface LedgerLookupKey {
+  /** Caller-supplied idempotency key. */
+  readonly requestId: RequestId
+  /** Host-bound caller identifier. */
+  readonly caller: string
+  /** Operation name (`create` or a `RuntimeCommandKind`). */
+  readonly operation: 'create' | RuntimeCommandKind
+  /** Target provider instance ID when specified on the command (e.g. `create`). */
+  readonly providerInstanceId?: ProviderInstanceId
+  /** Target canonical session ID when specified on the command. */
+  readonly sessionId?: SessionId
+}
+
 interface PendingSettlement {
+  readonly providerInstanceId: ProviderInstanceId
   readonly outcome: 'completed' | 'failed' | 'in-doubt'
   readonly updatedAt: IsoTimestamp
   readonly error?: ConductableErrorV1
@@ -45,21 +60,18 @@ interface InFlightCommand {
   readonly promise: Promise<CommandReceiptV1<unknown>>
 }
 
-function matchesMeta(
+function matchesLookup(
   existing: {
     readonly caller: string
     readonly operation: 'create' | RuntimeCommandKind
     readonly providerInstanceId: ProviderInstanceId
     readonly sessionId?: SessionId
   },
-  incoming: LedgerCommandMeta,
+  key: LedgerLookupKey,
 ): boolean {
-  return (
-    existing.caller === incoming.caller &&
-    existing.operation === incoming.operation &&
-    existing.providerInstanceId === incoming.providerInstanceId &&
-    existing.sessionId === incoming.sessionId
-  )
+  if (existing.caller !== key.caller || existing.operation !== key.operation) return false
+  if (key.providerInstanceId !== undefined && existing.providerInstanceId !== key.providerInstanceId) return false
+  return existing.sessionId === key.sessionId
 }
 
 function conflictReceipt<TData>(requestId: RequestId): CommandReceiptV1<TData> {
@@ -85,12 +97,14 @@ export class CommandLedger {
     return this.repo.getLedger(requestId)?.status
   }
 
-  /** Reserves `requestId` before dispatch, sharing in-flight results for identical concurrent calls. */
-  async run<TData = Readonly<Record<string, unknown>>>(
-    meta: LedgerCommandMeta,
-    dispatch: () => Promise<CommandReceiptV1<TData>>,
-  ): Promise<CommandReceiptV1<TData>> {
-    const existing = this.repo.getLedger(meta.requestId)
+  /**
+   * Checks persisted and in-flight ledger entries before any state/ownership/availability checks (M1).
+   * Returns a recorded receipt/in-flight promise on match, a `CONFLICT` receipt on mismatch, or `undefined`.
+   */
+  lookup<TData = Readonly<Record<string, unknown>>>(
+    key: LedgerLookupKey,
+  ): Promise<CommandReceiptV1<TData>> | CommandReceiptV1<TData> | undefined {
+    const existing = this.repo.getLedger(key.requestId)
     if (existing) {
       const scope = {
         caller: existing.caller,
@@ -98,17 +112,26 @@ export class CommandLedger {
         providerInstanceId: existing.status.providerInstanceId,
         ...(existing.sessionId !== undefined ? { sessionId: existing.sessionId } : {}),
       }
-      return matchesMeta(scope, meta)
+      return matchesLookup(scope, key)
         ? (existing.receipt as CommandReceiptV1<TData>)
-        : conflictReceipt<TData>(meta.requestId)
+        : conflictReceipt<TData>(key.requestId)
     }
-
-    const active = this.inFlight.get(meta.requestId)
+    const active = this.inFlight.get(key.requestId)
     if (active) {
-      return matchesMeta(active.meta, meta)
+      return matchesLookup(active.meta, key)
         ? (active.promise as Promise<CommandReceiptV1<TData>>)
-        : conflictReceipt<TData>(meta.requestId)
+        : conflictReceipt<TData>(key.requestId)
     }
+    return undefined
+  }
+
+  /** Reserves `requestId` before dispatch, sharing in-flight results for identical concurrent calls. */
+  async run<TData = Readonly<Record<string, unknown>>>(
+    meta: LedgerCommandMeta,
+    dispatch: () => Promise<CommandReceiptV1<TData>>,
+  ): Promise<CommandReceiptV1<TData>> {
+    const hit = this.lookup<TData>(meta)
+    if (hit !== undefined) return hit
 
     const promise = this.executeAndRecord(meta, dispatch)
     this.inFlight.set(meta.requestId, { meta, promise })
@@ -119,9 +142,10 @@ export class CommandLedger {
     }
   }
 
-  /** Transitions a previously accepted or in-doubt command to its terminal outcome (buffers early events). */
+  /** Transitions a command to its terminal outcome only when `providerInstanceId` matches its owner (M3). */
   settle(
     requestId: RequestId,
+    providerInstanceId: ProviderInstanceId,
     outcome: 'completed' | 'failed' | 'in-doubt',
     error?: ConductableErrorV1,
     detail?: Readonly<Record<string, unknown>>,
@@ -129,6 +153,7 @@ export class CommandLedger {
     const existing = this.repo.getLedger(requestId)
     if (!existing) {
       this.pendingSettlements.set(requestId, {
+        providerInstanceId,
         outcome,
         updatedAt: this.clock(),
         ...(error ? { error } : {}),
@@ -136,6 +161,7 @@ export class CommandLedger {
       })
       return undefined
     }
+    if (existing.status.providerInstanceId !== providerInstanceId) return undefined
     const nextStatus: CommandStatusV1 = {
       ...existing.status,
       state: outcome,
@@ -145,6 +171,26 @@ export class CommandLedger {
     }
     this.repo.putLedger({ ...existing, status: nextStatus })
     return nextStatus
+  }
+
+  /** Marks unsettled `accepted` commands for `providerId` as `in-doubt` upon provider reload (M4). */
+  markAcceptedInDoubt(providerId: ProviderInstanceId): number {
+    const now = this.clock()
+    let updated = 0
+    for (const record of this.repo.listLedger()) {
+      if (record.status.providerInstanceId !== providerId || record.status.state !== 'accepted') continue
+      this.repo.putLedger({
+        ...record,
+        status: {
+          ...record.status,
+          state: 'in-doubt',
+          updatedAt: now,
+          error: conductableError('IN_DOUBT', 'Provider reloaded before command settled; reconcile via snapshot'),
+        },
+      })
+      updated += 1
+    }
+    return updated
   }
 
   private async executeAndRecord<TData>(
@@ -170,7 +216,10 @@ export class CommandLedger {
     const now = this.clock()
     const early = this.pendingSettlements.get(meta.requestId)
     if (early) this.pendingSettlements.delete(meta.requestId)
-    const applyEarly = early !== undefined && receipt.status !== 'rejected'
+    const applyEarly =
+      early !== undefined &&
+      early.providerInstanceId === meta.providerInstanceId &&
+      receipt.status !== 'rejected'
     const status: CommandStatusV1 = {
       requestId: meta.requestId,
       operation: meta.operation,
