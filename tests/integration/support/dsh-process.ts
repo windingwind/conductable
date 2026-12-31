@@ -1,27 +1,36 @@
 /**
  * Spawning, readiness detection, activation auditing, and graceful shutdown for a `dsh` process.
  *
- * Escalates shutdown `SIGINT -> SIGTERM -> SIGKILL` so no orphan host process leaks after tests.
+ * Guards child ownership from spawn through handoff, compares startup logs per boot, checks both
+ * `exitCode` and `signalCode`, and escalates shutdown `SIGINT -> SIGTERM -> SIGKILL`.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { parseInactiveWarnings, type InactiveEntry } from './dsh-config.js'
-import { collectStartupLogsSync, type StartupLogFile } from './dsh-env.js'
-import { DshActivationError } from './errors.js'
+import {
+  collectStartupLogsSync,
+  listStartupLogNamesSync,
+  mergeIsolatedChildEnv,
+  type StartupLogFile,
+} from './dsh-env.js'
+import { DshActivationError, type ActivationErrorSummary } from './errors.js'
 
 const DEFAULT_BOOT_TIMEOUT_MS = 20_000
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000
+/** Grace window after readiness output for concurrent stderr activation warnings (A-L4-02). */
 const STDERR_FLUSH_GRACE_MS = 100
 
 /** Activation outcome captured once a booted profile reaches readiness or exits. */
 export interface ActivationReport {
-  /** True only when ready, zero inactive plugins, zero startup logs, and still running. */
-  ok: boolean
+  /** True only when ready, zero inactive plugins, zero new startup logs, and still running. */
+  readonly ok: boolean
   /** Optional plugins reported inactive on stderr. */
-  inactiveEntries: InactiveEntry[]
-  /** Fatal diagnostic logs written under `$DSH_HOME/logs/startup-*.log`. */
-  startupLogs: StartupLogFile[]
-  /** Child exit code if the process exited before readiness, otherwise `null`. */
-  exitCode: number | null
+  readonly inactiveEntries: readonly InactiveEntry[]
+  /** Fatal diagnostic logs newly created under `$DSH_HOME/logs/startup-*.log` during this boot. */
+  readonly startupLogs: readonly StartupLogFile[]
+  /** Child exit code if the process exited before audit, otherwise `null`. */
+  readonly exitCode: number | null
+  /** Terminating signal if the process was signalled before audit, otherwise `null`. */
+  readonly signal: NodeJS.Signals | null
 }
 
 /** Options for booting a DSH profile via `host.boot()`. */
@@ -40,7 +49,7 @@ export interface BootOptions {
   timeoutMs?: number
   /** When `true`, returns the handle on activation failure instead of throwing `DshActivationError`. */
   allowActivationFailure?: boolean
-  /** Extra env overrides scoped to this boot invocation. */
+  /** Extra non-reserved env overrides scoped to this boot invocation. */
   extraEnv?: Record<string, string>
 }
 
@@ -55,9 +64,9 @@ export interface ShutdownOptions {
 /** Exit metadata returned by `shutdown()`. */
 export interface ShutdownResult {
   /** Process exit code, or `null` when terminated by signal. */
-  exitCode: number | null
+  readonly exitCode: number | null
   /** Terminating signal, or `null` when exited with a status code. */
-  signal: NodeJS.Signals | null
+  readonly signal: NodeJS.Signals | null
 }
 
 /** Live handle to a spawned `dsh` process with activation status and clean shutdown. */
@@ -84,18 +93,32 @@ export interface BootedDshProcess {
   shutdown(options?: ShutdownOptions): Promise<ShutdownResult>
 }
 
+/** Injected I/O dependencies for deterministic testing of `bootDshProcess`. */
+export interface BootProcessDeps {
+  /** Startup log name lister; defaults to `listStartupLogNamesSync`. */
+  readonly listStartupLogs?: (homeDir: string) => string[]
+  /** Startup log reader; defaults to `collectStartupLogsSync`. */
+  readonly collectStartupLogs?: (
+    homeDir: string,
+    excludeNames?: ReadonlySet<string>,
+  ) => StartupLogFile[]
+  /** Grace delay after readiness before auditing stderr; defaults to `100` ms. */
+  readonly stderrFlushGraceMs?: number
+}
+
 type BootOutcome =
-  | { kind: 'ready'; match: RegExpExecArray }
-  | { kind: 'exited' }
-  | { kind: 'timeout' }
+  | { readonly kind: 'ready'; readonly match: RegExpExecArray }
+  | { readonly kind: 'exited' }
+  | { readonly kind: 'timeout' }
 
 interface BootParams {
-  cliPath: string
-  homeDir: string
-  profile: string
-  env: NodeJS.ProcessEnv
-  options: BootOptions
-  onShutdown: (handle: BootedDshProcess) => void
+  readonly cliPath: string
+  readonly homeDir: string
+  readonly profile: string
+  readonly env: Readonly<NodeJS.ProcessEnv>
+  readonly options: BootOptions
+  readonly onShutdown: (handle: BootedDshProcess) => void
+  readonly deps?: BootProcessDeps
 }
 
 function buildBootArgs(profile: string, options: BootOptions): string[] {
@@ -191,50 +214,49 @@ function waitForBootOutcome(
   })
 }
 
-function describeFailure(
+function buildErrorSummary(
   profile: string,
   outcome: BootOutcome,
-  timeoutMs: number,
   activation: ActivationReport,
-): string {
-  if (outcome.kind === 'timeout') {
-    return `DSH profile "${profile}" failed clean activation: timed out after ${timeoutMs}ms waiting for readiness`
+): ActivationErrorSummary {
+  return {
+    profile,
+    outcomeKind: outcome.kind,
+    exitCode: activation.exitCode,
+    signal: activation.signal,
+    inactiveCount: activation.inactiveEntries.length,
+    inactivePlugins: activation.inactiveEntries.map((e) => ({ id: e.id, name: e.name })),
+    startupLogNames: activation.startupLogs.map((l) => l.name),
+    startupLogPaths: activation.startupLogs.map((l) => l.path),
   }
-  if (outcome.kind === 'exited') {
-    return `DSH profile "${profile}" failed clean activation: exited early with code ${String(activation.exitCode)} (${activation.startupLogs.length} startup log(s))`
-  }
-  const summary = activation.inactiveEntries.map((e) => `${e.id}: ${e.reason}`).join('; ')
-  return `DSH profile "${profile}" failed clean activation: ${activation.inactiveEntries.length} inactive plugin(s): ${summary}`
 }
 
-/** Spawns `dsh`, waits for readiness or exit, audits activation, and returns a managed process handle. */
-export async function bootDshProcess(params: BootParams): Promise<BootedDshProcess> {
-  const { cliPath, homeDir, profile, options, onShutdown } = params
-  const args = buildBootArgs(profile, options)
-  const readyPattern = options.readyPattern ?? (profile === 'web' ? /dsh web:\s+(https?:\/\/\S+)/ : null)
-  const readyStream = options.readyStream ?? 'stdout'
-  const timeoutMs = options.timeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
-  const env = options.extraEnv ? { ...params.env, ...options.extraEnv } : params.env
-
-  const child = spawn(cliPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
-  const buffers = { stdout: '', stderr: '' }
-  const outcome = await waitForBootOutcome(child, readyPattern, readyStream, timeoutMs, buffers)
-  if (outcome.kind === 'ready') {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, STDERR_FLUSH_GRACE_MS))
+function formatSafeFailureMessage(
+  summary: ActivationErrorSummary,
+  timeoutMs: number,
+): string {
+  if (summary.outcomeKind === 'timeout') {
+    return `DSH profile "${summary.profile}" failed clean activation: timed out after ${timeoutMs}ms`
   }
+  if (summary.exitCode !== null || summary.signal !== null) {
+    const why = summary.signal ? `signal ${summary.signal}` : `exit code ${String(summary.exitCode)}`
+    const logs = summary.startupLogNames.length > 0 ? ` (${summary.startupLogNames.join(', ')})` : ''
+    return `DSH profile "${summary.profile}" failed clean activation: terminated with ${why}${logs}`
+  }
+  const ids = summary.inactivePlugins.map((p) => p.id).join(', ')
+  return `DSH profile "${summary.profile}" failed clean activation: ${summary.inactiveCount} inactive plugin(s) [${ids}]`
+}
 
-  const inactiveEntries = parseInactiveWarnings(buffers.stderr)
-  const startupLogs = collectStartupLogsSync(homeDir)
-  const exitCode = child.exitCode
-  const ok =
-    outcome.kind === 'ready' &&
-    inactiveEntries.length === 0 &&
-    startupLogs.length === 0 &&
-    exitCode === null
-  const activation: ActivationReport = { ok, inactiveEntries, startupLogs, exitCode }
+function createBootHandle(
+  child: ChildProcess,
+  profile: string,
+  outcome: BootOutcome,
+  activation: ActivationReport,
+  buffers: { stdout: string; stderr: string },
+  onShutdown: (handle: BootedDshProcess) => void,
+): BootedDshProcess {
   const rawUrl = outcome.kind === 'ready' ? (outcome.match[1] ?? null) : null
   const { baseUrl, token } = parseReadyUrl(rawUrl)
-
   const handle: BootedDshProcess = {
     pid: child.pid,
     profile,
@@ -253,15 +275,54 @@ export async function bootDshProcess(params: BootParams): Promise<BootedDshProce
       }
     },
   }
-
-  if (!ok && !options.allowActivationFailure) {
-    await handle.shutdown()
-    throw new DshActivationError(
-      describeFailure(profile, outcome, timeoutMs, activation),
-      activation,
-      buffers.stdout,
-      buffers.stderr,
-    )
-  }
   return handle
+}
+
+function auditActivation(
+  child: ChildProcess,
+  outcome: BootOutcome,
+  stderr: string,
+  startupLogs: readonly StartupLogFile[],
+): ActivationReport {
+  const inactiveEntries = parseInactiveWarnings(stderr)
+  const exitCode = child.exitCode
+  const signal = child.signalCode
+  const ok =
+    outcome.kind === 'ready' &&
+    inactiveEntries.length === 0 &&
+    startupLogs.length === 0 &&
+    exitCode === null &&
+    signal === null
+  return { ok, inactiveEntries, startupLogs, exitCode, signal }
+}
+
+/** Spawns `dsh`, waits for readiness or exit, audits activation per boot, and guards child cleanup. */
+export async function bootDshProcess(params: BootParams): Promise<BootedDshProcess> {
+  const { cliPath, homeDir, profile, options, onShutdown, deps } = params
+  const env = mergeIsolatedChildEnv(params.env, options.extraEnv)
+  const priorLogs = new Set((deps?.listStartupLogs ?? listStartupLogNamesSync)(homeDir))
+  const readyPattern = options.readyPattern ?? (profile === 'web' ? /dsh web:\s+(https?:\/\/\S+)/ : null)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
+  const graceMs = deps?.stderrFlushGraceMs ?? STDERR_FLUSH_GRACE_MS
+
+  const child = spawn(cliPath, buildBootArgs(profile, options), { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const buffers = { stdout: '', stderr: '' }
+  let handedOff = false
+  try {
+    const outcome = await waitForBootOutcome(child, readyPattern, options.readyStream ?? 'stdout', timeoutMs, buffers)
+    if (outcome.kind === 'ready' && graceMs > 0) {
+      await new Promise((r) => setTimeout(r, graceMs))
+    }
+    const startupLogs = (deps?.collectStartupLogs ?? collectStartupLogsSync)(homeDir, priorLogs)
+    const activation = auditActivation(child, outcome, buffers.stderr, startupLogs)
+    const handle = createBootHandle(child, profile, outcome, activation, buffers, onShutdown)
+    if (!activation.ok && !options.allowActivationFailure) {
+      const summary = buildErrorSummary(profile, outcome, activation)
+      throw new DshActivationError(formatSafeFailureMessage(summary, timeoutMs), summary)
+    }
+    handedOff = true
+    return handle
+  } finally {
+    if (!handedOff) await shutdownChild(child)
+  }
 }

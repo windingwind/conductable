@@ -1,28 +1,27 @@
 /**
- * Unit and real-host integration tests for the shared isolated DSH host harness.
+ * Real-host integration tests for the shared isolated DSH host harness.
  *
- * Verifies CLI resolution, credential stripping, YAML/warning parsing, plugin installation,
- * clean boot/shutdown, optional plugin failure detection, and fatal startup-*.log collection.
+ * Exercises the unmodified pinned DSH 0.4.1-alpha.1 CLI in isolated DSH_HOME directories under
+ * artifacts/tmp/: exact version check, plugin installation, --dump-config, clean boot/shutdown,
+ * optional activation failure detection, fatal startup-*.log collection, and failed-then-healthy
+ * reboot in the same home. Deterministic helper tests live in `../support/dsh-host.test.ts`.
  */
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   assertHasPlugin,
   assertNoPlugin,
-  buildIsolatedEnv,
   createIsolatedDshHost,
   DshActivationError,
   getDshVersion,
-  parseDumpConfigYaml,
-  parseInactiveWarnings,
-  resolveDshCli,
   type IsolatedDshHost,
 } from '../support/index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const PROVIDER_DSH_DIR = join(REPO_ROOT, 'packages', 'provider-dsh')
+const EXPECTED_DSH_VERSION = process.env.DSH_EXPECTED_VERSION ?? '0.4.1-alpha.1'
 
 function writeFixturePlugin(
   parentDir: string,
@@ -52,72 +51,6 @@ function writeFixturePlugin(
   return dir
 }
 
-describe('isolated DSH host support helpers (unit)', () => {
-  it('resolves the pinned dsh CLI and honors explicit override', () => {
-    const cli = resolveDshCli()
-    expect(existsSync(cli)).toBe(true)
-    expect(() => resolveDshCli({ cliPath: '/nonexistent/path/to/dsh' })).toThrow(/dsh CLI not found/i)
-  })
-
-  it('isolates DSH_HOME and strips implicit credentials unless opted in', () => {
-    const fakeHome = join(REPO_ROOT, 'artifacts', 'tmp', 'env-check')
-    const baseEnv = {
-      PATH: process.env.PATH,
-      DEEPSEEK_API_KEY: 'secret-should-not-leak',
-      OPENAI_API_KEY: 'openai-secret',
-      ANTHROPIC_API_KEY: 'anthropic-secret',
-      DSH_API_KEY: 'dsh-secret',
-    }
-    const stripped = buildIsolatedEnv(fakeHome, { baseEnv })
-    expect(stripped.DSH_HOME).toBe(fakeHome)
-    expect(stripped.DEEPSEEK_API_KEY).toBeUndefined()
-    expect(stripped.OPENAI_API_KEY).toBeUndefined()
-    expect(stripped.ANTHROPIC_API_KEY).toBeUndefined()
-    expect(stripped.DSH_API_KEY).toBeUndefined()
-
-    const optedIn = buildIsolatedEnv(fakeHome, {
-      baseEnv,
-      credentialsEnv: { DEEPSEEK_API_KEY: 'explicit-test-key' },
-    })
-    expect(optedIn.DEEPSEEK_API_KEY).toBe('explicit-test-key')
-    expect(optedIn.OPENAI_API_KEY).toBeUndefined()
-  })
-
-  it('parses --dump-config YAML with !!js tags without executing expressions', () => {
-    const sample = [
-      '# == @deepseek-ai/dsh-base',
-      '- id: hmr',
-      "  name: '@deepseek-ai/dsh-hmr'",
-      '  disabled: !!js "!ctx.get(\'profileContext\')"',
-      '# == @conductable/provider-dsh',
-      '- id: conductable-provider-dsh',
-      "  name: '@conductable/provider-dsh'",
-    ].join('\n')
-    const entries = parseDumpConfigYaml(sample)
-    expect(entries).toHaveLength(2)
-    expect(entries[0]?.id).toBe('hmr')
-    expect(entries[0]?.disabled).toEqual({ __jsExpr: "!ctx.get('profileContext')" })
-    expect(entries[1]).toMatchObject({
-      id: 'conductable-provider-dsh',
-      name: '@conductable/provider-dsh',
-    })
-  })
-
-  it('parses optional plugin activation warnings from stderr', () => {
-    const stderr = [
-      'dsh: warning: 2 entries did not activate',
-      'broken-a (pkg-a): Error: boom',
-      '    at apply (file:///tmp/a.js:2:9)',
-      'pending-b (pkg-b): pending (waiting for service: missingSvc)',
-    ].join('\n')
-    const inactive = parseInactiveWarnings(stderr)
-    expect(inactive).toEqual([
-      { id: 'broken-a', name: 'pkg-a', reason: 'Error: boom' },
-      { id: 'pending-b', name: 'pkg-b', reason: 'pending (waiting for service: missingSvc)' },
-    ])
-  })
-})
-
 describe('isolated DSH host harness (real pinned dsh)', () => {
   const hosts: IsolatedDshHost[] = []
 
@@ -129,8 +62,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
   })
 
   it('creates an isolated DSH_HOME under artifacts/tmp, adds @conductable/provider-dsh, dumps config, boots cleanly and shuts down', async () => {
-    const version = getDshVersion()
-    expect(version).toMatch(/^0\.4\./)
+    expect(getDshVersion()).toBe(EXPECTED_DSH_VERSION)
 
     const host = await createIsolatedDshHost({ prefix: 'harness-clean' })
     hosts.push(host)
@@ -148,13 +80,14 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     expect(booted.activation.ok).toBe(true)
     expect(booted.activation.inactiveEntries).toEqual([])
     expect(booted.activation.startupLogs).toEqual([])
+    expect(booted.activation.signal).toBeNull()
     expect(booted.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
 
     const exit = await booted.shutdown()
     expect(exit.signal === 'SIGINT' || exit.exitCode === 0 || exit.exitCode === 130).toBe(true)
   }, 30_000)
 
-  it('detects activation failure for a throwing plugin and rejects by default', async () => {
+  it('detects activation failure for a throwing plugin and rejects by default without leaking error payloads', async () => {
     const host = await createIsolatedDshHost({ prefix: 'harness-broken' })
     hosts.push(host)
 
@@ -162,14 +95,24 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       dirName: 'fixture-broken',
       pkgName: 'test-fixture-broken',
       id: 'test-fixture-broken',
-      code: "export const name = 'test-fixture-broken'\nexport function apply() { throw new Error('boom-from-test') }\n",
+      code: "export const name = 'test-fixture-broken'\nexport function apply() { throw new Error('boom-secret-sentinel-991') }\n",
     })
 
     await host.pluginAdd(brokenDir)
     const dump = await host.dumpConfig()
     assertHasPlugin(dump, { id: 'test-fixture-broken', name: 'test-fixture-broken' })
 
-    await expect(host.boot()).rejects.toBeInstanceOf(DshActivationError)
+    let caught: unknown
+    try {
+      await host.boot()
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(DshActivationError)
+    expect(String(caught)).not.toContain('boom-secret-sentinel-991')
+    expect((caught as DshActivationError).summary.inactivePlugins).toEqual([
+      { id: 'test-fixture-broken', name: 'test-fixture-broken' },
+    ])
 
     const result = await host.boot({ allowActivationFailure: true })
     expect(result.activation.ok).toBe(false)
@@ -177,7 +120,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       expect.objectContaining({
         id: 'test-fixture-broken',
         name: 'test-fixture-broken',
-        reason: expect.stringContaining('boom-from-test'),
+        reason: expect.stringContaining('boom-secret-sentinel-991'),
       }),
     ])
     await result.shutdown()
@@ -207,22 +150,27 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     await result.shutdown()
   }, 30_000)
 
-  it('collects $DSH_HOME/logs/startup-*.log on fatal required-plugin startup failure', async () => {
-    const host = await createIsolatedDshHost({ prefix: 'harness-fatal' })
+  it('collects startup-*.log on fatal failure and still passes a subsequent healthy reboot in the same DSH_HOME', async () => {
+    const host = await createIsolatedDshHost({ prefix: 'harness-fatal-reboot' })
     hosts.push(host)
 
     const patchPath = join(host.homeDir, 'break-required.yml')
     writeFileSync(patchPath, '- id: webserver\n  config:\n    port: "not-a-valid-port"\n')
 
-    const result = await host.boot({
+    const failed = await host.boot({
       patches: [patchPath],
       allowActivationFailure: true,
     })
+    expect(failed.activation.ok).toBe(false)
+    expect(failed.activation.exitCode).toBe(1)
+    expect(failed.activation.startupLogs.length).toBeGreaterThanOrEqual(1)
+    expect(failed.activation.startupLogs[0]?.name).toMatch(/^startup-.*\.log$/)
+    expect(failed.activation.startupLogs[0]?.content).toContain('webserver')
 
-    expect(result.activation.ok).toBe(false)
-    expect(result.activation.exitCode).toBe(1)
-    expect(result.activation.startupLogs.length).toBeGreaterThanOrEqual(1)
-    expect(result.activation.startupLogs[0]?.name).toMatch(/^startup-.*\.log$/)
-    expect(result.activation.startupLogs[0]?.content).toContain('webserver')
+    // Reboot the same DSH_HOME without the broken patch: prior startup log must not fail this boot.
+    const healthy = await host.boot()
+    expect(healthy.activation.ok).toBe(true)
+    expect(healthy.activation.startupLogs).toEqual([])
+    await healthy.shutdown()
   }, 30_000)
 })

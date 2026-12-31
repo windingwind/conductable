@@ -14,10 +14,16 @@ export {
   type PluginMatcher,
 } from './dsh-config.js'
 export {
+  assertNoReservedEnvOverrides,
+  assertNotOwnerDshHome,
   buildIsolatedEnv,
+  buildSanitizedBaseEnv,
   collectStartupLogsSync,
   getDshVersion,
+  listStartupLogNamesSync,
+  mergeIsolatedChildEnv,
   resolveDshCli,
+  resolveRealPath,
   type BuildIsolatedEnvOptions,
   type ResolveDshCliOptions,
   type StartupLogFile,
@@ -29,10 +35,18 @@ export {
   type ExecResult,
 } from './dsh-host.js'
 export {
+  bootDshProcess,
   type ActivationReport,
   type BootedDshProcess,
   type BootOptions,
+  type BootProcessDeps,
   type ShutdownOptions,
   type ShutdownResult,
 } from './dsh-process.js'
-export { DshActivationError, DshArgumentError, DshHostError, redactTokens } from './errors.js'
+export {
+  DshActivationError,
+  DshArgumentError,
+  DshHostError,
+  redactTokens,
+  type ActivationErrorSummary,
+} from './errors.js'

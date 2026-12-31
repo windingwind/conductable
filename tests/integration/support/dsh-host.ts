@@ -1,26 +1,33 @@
 /**
  * High-level isolated DSH host controller shared by all integration test suites.
  *
- * Wraps a temporary `DSH_HOME` under `artifacts/tmp/`, plugin installation, `--dump-config`,
- * process boot/audit, and deterministic teardown of all spawned children and temp files.
+ * Wraps a temporary `DSH_HOME` under `artifacts/tmp/`, validates the temp root before creation,
+ * enforces allowlist env on every spawn, and guarantees deterministic child/temp cleanup.
  */
 import { execFile } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { parseDumpConfigYaml, type DumpConfigResult } from './dsh-config.js'
 import {
+  assertNotOwnerDshHome,
   buildIsolatedEnv,
   collectStartupLogsSync,
+  mergeIsolatedChildEnv,
   resolveDshCli,
   type StartupLogFile,
 } from './dsh-env.js'
-import { bootDshProcess, type BootedDshProcess, type BootOptions } from './dsh-process.js'
+import {
+  bootDshProcess,
+  type BootedDshProcess,
+  type BootOptions,
+  type BootProcessDeps,
+} from './dsh-process.js'
 import { DshArgumentError } from './errors.js'
 
 const execFileAsync = promisify(execFile)
-const REPO_ROOT = resolve(import.meta.dirname, '../../..')
+const REPO_ROOT = join(import.meta.dirname, '../../..')
 const DEFAULT_TMP_BASE = join(REPO_ROOT, 'artifacts', 'tmp')
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000
 const MAX_EXEC_BUFFER_BYTES = 10 * 1024 * 1024
@@ -28,11 +35,11 @@ const MAX_EXEC_BUFFER_BYTES = 10 * 1024 * 1024
 /** Output returned by one-shot `dsh` CLI commands (`plugin`, `--dump-config`, etc.). */
 export interface ExecResult {
   /** Standard output decoded as UTF-8. */
-  stdout: string
+  readonly stdout: string
   /** Standard error decoded as UTF-8. */
-  stderr: string
+  readonly stderr: string
   /** Process exit status (always `0` on resolved promises). */
-  exitCode: number
+  readonly exitCode: number
 }
 
 /** Options for creating an isolated DSH host workspace under `artifacts/tmp/`. */
@@ -53,6 +60,8 @@ export interface CreateIsolatedDshHostOptions {
   extraEnv?: Record<string, string>
   /** Retain `homeDir` on `cleanup()` (also honored when `KEEP_DSH_TMP=1`). */
   keep?: boolean
+  /** Optional injected boot dependencies for deterministic unit tests. */
+  bootDeps?: BootProcessDeps
 }
 
 /** Manages one isolated `DSH_HOME` directory and any `dsh` processes spawned inside it. */
@@ -63,31 +72,34 @@ export class IsolatedDshHost {
   readonly homeDir: string
   /** Default profile name for commands and boots. */
   readonly profile: string
-  /** Sanitized child-process environment with `DSH_HOME` bound to `homeDir`. */
-  readonly env: NodeJS.ProcessEnv
+  /** Frozen allowlist child-process environment with `DSH_HOME` bound to `homeDir`. */
+  readonly env: Readonly<NodeJS.ProcessEnv>
   private readonly keep: boolean
+  private readonly bootDeps: BootProcessDeps | undefined
   private readonly activeProcesses = new Set<BootedDshProcess>()
 
   constructor(params: {
     cliPath: string
     homeDir: string
     profile: string
-    env: NodeJS.ProcessEnv
+    env: Readonly<NodeJS.ProcessEnv>
     keep: boolean
+    bootDeps?: BootProcessDeps
   }) {
     this.cliPath = params.cliPath
     this.homeDir = params.homeDir
     this.profile = params.profile
-    this.env = params.env
+    this.env = Object.freeze({ ...params.env })
     this.keep = params.keep
+    this.bootDeps = params.bootDeps
   }
 
-  /** Runs a one-shot `dsh` command inside the isolated `DSH_HOME`. */
+  /** Runs a one-shot `dsh` command inside the isolated `DSH_HOME`; rejects reserved env overrides. */
   async exec(
     args: string[],
     options: { timeoutMs?: number; extraEnv?: Record<string, string> } = {},
   ): Promise<ExecResult> {
-    const env = options.extraEnv ? { ...this.env, ...options.extraEnv } : this.env
+    const env = mergeIsolatedChildEnv(this.env, options.extraEnv)
     const { stdout, stderr } = await execFileAsync(this.cliPath, args, {
       env,
       timeout: options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
@@ -159,6 +171,7 @@ export class IsolatedDshHost {
       onShutdown: (proc) => {
         this.activeProcesses.delete(proc)
       },
+      ...(this.bootDeps !== undefined ? { deps: this.bootDeps } : {}),
     })
     this.activeProcesses.add(handle)
     return handle
@@ -179,7 +192,7 @@ export class IsolatedDshHost {
   }
 }
 
-/** Creates a fresh isolated `DSH_HOME` under `artifacts/tmp/` and returns its controller. */
+/** Validates the temp root, creates a fresh isolated `DSH_HOME` under `artifacts/tmp/`, and returns its controller. */
 export async function createIsolatedDshHost(
   options: CreateIsolatedDshHostOptions = {},
 ): Promise<IsolatedDshHost> {
@@ -187,9 +200,9 @@ export async function createIsolatedDshHost(
     ...(options.cliPath !== undefined ? { cliPath: options.cliPath } : {}),
     ...(options.appPath !== undefined ? { appPath: options.appPath } : {}),
   })
-  const baseDir = resolve(options.baseDir ?? DEFAULT_TMP_BASE)
-  mkdirSync(baseDir, { recursive: true })
-  const homeDir = await mkdtemp(join(baseDir, `${options.prefix ?? 'dsh-host'}-`))
+  const realBaseDir = assertNotOwnerDshHome(options.baseDir ?? DEFAULT_TMP_BASE)
+  mkdirSync(realBaseDir, { recursive: true })
+  const homeDir = await mkdtemp(join(realBaseDir, `${options.prefix ?? 'dsh-host'}-`))
   const env = buildIsolatedEnv(homeDir, {
     ...(options.credentialsEnv !== undefined ? { credentialsEnv: options.credentialsEnv } : {}),
     ...(options.extraEnv !== undefined ? { extraEnv: options.extraEnv } : {}),
@@ -200,5 +213,6 @@ export async function createIsolatedDshHost(
     profile: options.profile ?? 'web',
     env,
     keep: options.keep ?? false,
+    ...(options.bootDeps !== undefined ? { bootDeps: options.bootDeps } : {}),
   })
 }
