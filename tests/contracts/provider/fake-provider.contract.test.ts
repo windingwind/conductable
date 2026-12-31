@@ -18,6 +18,10 @@ runProviderContractSuite(() => createFakeProviderHarness(), {
   suiteName: 'RuntimeProviderV1 contract suite (fake-provider self-test)',
 })
 
+runProviderContractSuite(() => createFakeProviderHarness({ createEmpty: false }), {
+  suiteName: 'RuntimeProviderV1 contract suite (fake provider without session.createEmpty)',
+})
+
 describe('RuntimeProviderV1 contract suite negative self-tests', () => {
   it('fails when send returns accepted without emitting a correlated event or when required fixtures are absent', async () => {
     const base = createFakeProviderHarness()
