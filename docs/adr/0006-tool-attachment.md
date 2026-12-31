@@ -14,8 +14,10 @@ Measured per-provider paths from Wave 1 P0 probes:
   `thread/start` and `thread/resume` over a single managed `codex app-server --stdio` process,
   spawning a scoped stdio MCP bridge with `CONDUCTABLE_BROKER_URL` and `CONDUCTABLE_BINDING_TOKEN`
   (`tests/integration/codex/P0-A-IDENTITY-BINDING.md`, `tests/integration/codex/p0-a-mcp-bridge.mjs`).
-- **Claude Code (P0-B, Claude Agent SDK `0.3.358`):** per-query `options.mcpServers.conductable`
-  passed on every `sdk.query()` turn (initial and `resume`, `tests/integration/claude/p0-b-scenarios.mjs`).
+- **Claude Code (P0-B, Claude Agent SDK `0.3.358`):** per-query `options.mcpServers` was measured
+  in `tests/integration/claude/p0-b-scenarios.mjs` (using an in-process SDK server, while the
+  resume scenario ran without MCP); re-injecting the `conductable` stdio MCP server on every
+  `sdk.query()` turn (initial and `resume`) is the design awaiting real verification in MSG-03.
 - **DSH (P0-C, `dsh-v0.4.1-alpha.1`):** native host tool registration through DSH's documented tool
   API where `@conductable/agent-tools` maps the host-supplied `ToolExecution.agent` directly to the
   active organization `EndpointBinding` in-process. DSH requires no session tool attachment.
@@ -47,6 +49,16 @@ safe to pass through `SessionServiceV1`, persist in the command ledger, and appe
 redacted traces. Possessing a `ToolAttachmentRef` outside the host process grants zero access.
 
 Once a session exists, **attachment follows the session, not individual callers**:
+- **Create-path confirmation (one-shot binding before first tool use):** At `create` time, the
+  resolver only has `attachmentRef`; the provider returns `sessionRef`. The credential minted for
+  `attachmentRef` starts in a `pending` state and is **unusable** for any tool call until the host
+  associates the returned `sessionRef` with the authorized attachment **exactly once** (promoting
+  it to `active`). To prevent a first-turn tool call from racing ahead of confirmation (e.g., Codex
+  starting a turn on `initialPrompt` before returning the create receipt), `SessionServiceV1` holds
+  `initialPrompt` until the `sessionRef` ↔ attachment binding is confirmed, then dispatches the
+  initial turn. Any tool invocation received before confirmation is rejected at ingress with
+  `FORBIDDEN` (`attachment_unconfirmed`), and any failed `create` or failed confirmation immediately
+  invalidates the pending credential and `ToolAttachmentRef`.
 - `SessionServiceV1` resolves and passes the `ResolvedToolAttachmentV1` on **every** provider
   dispatch (`create`, `resume`, and `execute`) for an attached session. Callers of later `send`,
   `resume`, UI, or conductor operations never need to re-pass an attachment ref.
@@ -87,9 +99,21 @@ export interface ToolAttachmentResolverV1 {
 - `SessionServiceV1` passes the resolved `ResolvedToolAttachmentV1` to `RuntimeProviderV1.create` /
   `execute` via a non-persisted, non-serializable execution option (never copied into
   `CreateSessionInputV1`, `RuntimeCommandV1`, `CommandStatusV1`, or `RuntimeEventV1`).
-- Fail-closed rules: if `toolAttachmentRef` is supplied on a provider that does not support
-  `'session.toolAttachment'`, or if no resolver is registered / the lookup is unknown or revoked,
-  the command fails closed with `UNSUPPORTED` or `FORBIDDEN` before starting or dispatching.
+- **Resolver `undefined` vs fail-closed semantics:**
+  - For `{ kind: 'sessionRef', sessionRef }`, returning `undefined` means an **ordinary unattached
+    session** (no conductable tool attachment is required), so standalone `send`/`resume` dispatches
+    continue to work without MCP tools. If the session requires an attachment (e.g., was created
+    with a `toolAttachmentRef` or has an active/revoked conductable binding) and the resolver is
+    missing, the binding is revoked, or lookup is ambiguous, the dispatch MUST fail closed
+    (`FORBIDDEN` / `UNSUPPORTED`) rather than silently falling back to an unattached turn.
+  - For `{ kind: 'attachmentRef', attachmentRef }`, an attachment was explicitly requested: if the
+    provider does not support `'session.toolAttachment'` or no resolver is registered, fail closed
+    with `UNSUPPORTED`; if `resolve(...)` returns `undefined` or the ref is unknown, already
+    consumed, or revoked, fail closed with `FORBIDDEN` before starting the provider session.
+- **Unique execution binding lookup:** Any `sessionRef`-only lookup (on `resume`/`execute` or after
+  restart) MUST match **exactly one** active execution binding for that session. If more than one
+  active execution binding matches the same session/endpoint, the resolver MUST fail closed with
+  `FORBIDDEN` (consistent with ADR-0007 §5: at most one active binding per execution endpoint).
 
 ### 4. Per-provider behavior (L2 / L3 / L4)
 - **Codex (`@conductable/provider-codex`, L2):** advertises `'session.toolAttachment'`, consumes
@@ -105,7 +129,8 @@ export interface ToolAttachmentResolverV1 {
   (`conductable_send`, `conductable_reply`, `conductable_ack`, `conductable_inbox`,
   `conductable_delivery_status`) directly with DSH's documented tool API and resolves the caller
   strictly from `ToolExecution.agent` → active organization `EndpointBinding`. Missing
-  `ToolExecution.agent` or unbound session rejects with `FORBIDDEN`.
+  `ToolExecution.agent`, unbound session, or ambiguous (>1 active) execution binding rejects with
+  `FORBIDDEN`.
 
 ### 5. Credential isolation, memory-only tokens, and ingress authentication
 1. **Token minting (one credential per binding):** For `mcp-stdio`, `@conductable/agent-tools`
@@ -122,11 +147,18 @@ export interface ToolAttachmentResolverV1 {
    - logs or redacted traces (trace redactors scrub `Authorization` headers and `CONDUCTABLE_BINDING_TOKEN`).
 4. **Ingress authentication (both sender and reader):** On every loopback `/rpc` request (and every
    DSH native tool invocation), `@conductable/agent-tools` extracts `Authorization: Bearer <token>`
-   (or `ToolExecution.agent`), verifies the in-memory token record is `active`, and verifies
-   `{ participantId, endpointRef, epoch }` against `conductableOrganizationV1.query('verifyCallerBinding', ...)`
-   (or owner-only when organization is absent). The resulting host-bound `AuthenticatedSenderV1` is
-   supplied as **both** the command `sender` (`send`, `reply`, `ack`) **and** the query `reader`
-   (`InboxQueryV1.reader`, `DeliveryStatusQueryV1.reader`) on `conductableMessagingV1`.
+   (or `ToolExecution.agent`), verifies the in-memory token record is `active` (not `pending` or
+   revoked), and verifies `{ participantId, endpointRef, epoch }` against
+   `conductableOrganizationV1.query('verifyCallerBinding', ...)` (requiring an unambiguous single
+   active execution binding for that session/endpoint, or owner-only when organization is absent).
+   The resulting host-bound identity is supplied as **both** the command `sender` (`send`, `reply`,
+   `ack`) **and** the query `reader` (`InboxQueryV1.reader`, `DeliveryStatusQueryV1.reader`) on
+   `conductableMessagingV1`.
+   > **Note (ADR-0007 supersession):** ADR-0007 (PR #22) supersedes the `AuthenticatedSenderV1`
+   > sender/reader triples with an opaque host-minted principal passed as call context. Once
+   > ADR-0007 lands, ingress supplies that opaque principal as call context to
+   > `@conductable/messaging` instead of sender/reader triples; the credential isolation, one-shot
+   > create confirmation, and unique-binding lookup rules in this ADR remain unchanged.
 5. **MSG-03 verification semantics:** Real three-provider rings (DSH→Codex→Claude→DSH and reverse)
    must exercise actual `reply` calls linked by `replyTo` and record distinct `accepted`, `delivered`,
    and `processed` (only after explicit `ack`) delivery states in the redacted trace.
@@ -135,7 +167,8 @@ export interface ToolAttachmentResolverV1 {
 - **Host restart / cold resume:** Loopback ports and in-memory tokens are ephemeral across restarts.
   After restart, when `SessionServiceV1` dispatches `resume` or `execute` for a session, it calls
   `resolver.resolve({ kind: 'sessionRef', sessionRef })`. `@conductable/agent-tools` looks up the
-  active organization binding for `sessionRef`, mints a fresh in-memory bearer token on the new
+  active organization binding for `sessionRef` (requiring **exactly one** active execution binding;
+  ambiguity fails closed with `FORBIDDEN`), mints a fresh in-memory bearer token on the new
   loopback port, and returns the fresh `ResolvedToolAttachmentV1` — no caller has to re-pass a ref.
 - **Binding epoch rotation (`endpointBound`):** `@conductable/agent-tools` subscribes to
   `conductableOrganizationV1.subscribe(...)`. When a participant's active binding is replaced
