@@ -11,9 +11,9 @@ for development, **not** compatibility claims; a row becomes "supported" only wi
 | DSH bundled runtime | node 24.22.3, pnpm 11.28.5 | `runtime/versions.json` | conductable toolchain aligned |
 | `@deepseek-ai/cordis` | 4.3.1-alpha.1 (host copy); peer range `~4.3.1-alpha.1` | host `app.asar`, `dsh-base` deps | |
 | conductable `engines.dsh` | `>=0.4.1-alpha.1 <0.5.0` | package manifests | to be narrowed/extended only with evidence |
-| Codex CLI | codex-cli 0.180.0 | `codex --version` | P0-A pending |
+| Codex CLI | codex-cli 0.180.0 | `codex --version`, `fixtures/traces/codex/0.180.0/` | P0-A PASS (#7); P0-E(codex) and PROV-02 in #12 |
 | Claude Code CLI (host PATH) | 2.1.346 | `claude --version` | host-installed binary; **not** used by `@conductable/provider-claude` (SDK uses its own bundled 2.1.358) |
-| Claude Agent SDK | 0.3.358 (bundled Claude Code 2.1.358) | `packages/provider-claude/package.json`, `fixtures/traces/claude/0.3.358/{p0-b-*,p0-e-lifecycle,prov-03-smoke}.jsonl` | P0-B, P0-E(claude), PROV-03 real smoke & contract suite PASS (`apiKeyHelper` via `claude-rai` slot; `zod@4.6.7` exact-pinned); distribution auth (`Q-02`) pending |
+| Claude Agent SDK | 0.3.358 (bundled Claude Code 2.1.358) | `packages/provider-claude/package.json`, `fixtures/traces/claude/0.3.358/{p0-b-*,p0-e-lifecycle,prov-03-smoke}.jsonl` | P0-B, P0-E(claude) and contract suite PASS; PROV-03 smoke lacks interrupt and real-restart coverage (audit M16, L3 follow-up) (`apiKeyHelper` via `claude-rai` slot; `zod@4.6.7` exact-pinned); distribution auth (`Q-02`) pending |
 | ACP (fallback) | not needed | — | main SDK path verified by P0-B |
 
 Relevant upstream packages to evaluate for reuse (not dependencies until a lane decides with evidence):
