@@ -396,11 +396,14 @@ export function createOrganizationRuntime(options: OrganizationRuntimeOptions): 
   const authority: AuthorityAdapterV1 = {
     async resolveBinding(endpoint: VerifiedEndpointV1): Promise<ResultV1<ResolvedBindingV1>> {
       try {
-        const resolved = state.repository.resolveBinding(endpoint)
-        if (!resolved) {
-          return fail(conductableError('FORBIDDEN', `endpoint binding unavailable or ambiguous: ${endpoint.endpointRef}`))
+        const res = state.repository.resolveBindingDetailed(endpoint)
+        if (res.kind === 'never_bound') {
+          return fail(conductableError('NOT_FOUND', `no binding exists for endpoint: ${endpoint.endpointRef}`))
         }
-        return ok(resolved)
+        if (res.kind === 'forbidden') {
+          return fail(conductableError('FORBIDDEN', `endpoint binding revoked, ambiguous, or epoch mismatched: ${endpoint.endpointRef}`))
+        }
+        return ok(res.binding)
       } catch (err) {
         return fail(toBoundaryError(err))
       }

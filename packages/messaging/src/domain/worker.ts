@@ -7,6 +7,7 @@
  * remain `IN_DOUBT`) and reconciles each `IN_DOUBT` member independently with
  * bounded timeout and per-item failure isolation.
  */
+import { randomUUID } from 'node:crypto'
 import type {
   DeliveryId,
   DeliveryReceiptV1,
@@ -148,6 +149,13 @@ export class DeliveryWorker {
   ): Promise<ProcessOutcome> {
     const address = await this.resolveAddress(primary.delivery.recipientId)
     if (!address) {
+      // M6: an unresolved wake target (not an intentional local inbox delivery) defers until a transport registers.
+      if (shouldWake && primary.message.delivery !== 'inbox') {
+        const deferUntil = ts + this.retryDelayMs
+        this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts)
+        for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts)
+        return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
+      }
       if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
         return { kind: 'idle' }
       }
@@ -176,13 +184,14 @@ export class DeliveryWorker {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
-    // Persist every member's IN_DOUBT state independently (batch_parent_id = NULL) BEFORE external I/O,
-    // so every member is independently reconcilable if the transport throws or omits its receipt.
-    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts)) {
+    // Persist every member's IN_DOUBT state + wake batch metadata BEFORE external I/O,
+    // so every member is independently reconcilable and a confirmed wake counts once per batch.
+    const wakeBatchId = shouldWake ? `wkb_${randomUUID()}` : undefined
+    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts, undefined, shouldWake, wakeBatchId)) {
       return { kind: 'idle' }
     }
     const activePeers = peers.filter(p =>
-      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts),
+      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts, undefined, shouldWake, wakeBatchId),
     )
     const activeItems = [primary, ...activePeers]
 
@@ -196,13 +205,14 @@ export class DeliveryWorker {
       return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: 'transport-exception' }
     }
 
-    return this.settleMemberReceipts(activeItems, epKey, shouldWake, memberReceipts)
+    return this.settleMemberReceipts(activeItems, epKey, shouldWake, wakeBatchId, memberReceipts)
   }
 
   private settleMemberReceipts(
     items: readonly ClaimedOutboxItem[],
     epKey: string,
     shouldWake: boolean,
+    wakeBatchId: string | undefined,
     receipts: readonly MemberReceiptV1[],
   ): ProcessOutcome {
     const primary = items[0]
@@ -245,7 +255,10 @@ export class DeliveryWorker {
     })
 
     const anyDelivered = entries.some(e => e.kind === 'delivered')
-    const wakeRecord = shouldWake && anyDelivered ? { participantId: primary.delivery.recipientId, ts: afterTs } : undefined
+    const wakeRecord =
+      shouldWake && anyDelivered
+        ? { participantId: primary.delivery.recipientId, ts: afterTs, ...(wakeBatchId !== undefined ? { batchId: wakeBatchId } : {}) }
+        : undefined
     this.repository.settleBatch(entries, wakeRecord, afterTs, this.onBeforeBatchPeerSettle)
 
     const primaryReceipt = byId.get(primary.delivery.id) ?? { kind: 'in_doubt', reason: 'missing-member-receipt' }

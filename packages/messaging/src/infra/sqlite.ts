@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { MessagingError } from '../domain/errors.js'
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const SCHEMA_VERSION = 3
+const SCHEMA_VERSION = 4
 
 /** Supported SQLite journal modes per ADR-0005. */
 export type JournalMode = 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'
@@ -79,6 +79,8 @@ function applySchemaCurrent(db: DatabaseSync): void {
       recipient_id TEXT NOT NULL,
       endpoint_ref TEXT,
       batch_parent_id TEXT,
+      wake_requested INTEGER NOT NULL DEFAULT 0,
+      wake_batch_id TEXT,
       state TEXT NOT NULL,
       attempts INTEGER NOT NULL,
       next_attempt_at INTEGER,
@@ -111,9 +113,11 @@ function applySchemaCurrent(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS wakeup_events (
       id TEXT PRIMARY KEY,
       participant_id TEXT NOT NULL,
-      woken_at INTEGER NOT NULL
+      woken_at INTEGER NOT NULL,
+      batch_id TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS idx_wakeup_participant_time ON wakeup_events(participant_id, woken_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS idempotency_keys (
       caller_id TEXT NOT NULL,
@@ -175,6 +179,16 @@ function migrateToCurrent(db: DatabaseSync): void {
   if (!hasColumn(db, 'deliveries', 'batch_parent_id')) {
     db.exec('ALTER TABLE deliveries ADD COLUMN batch_parent_id TEXT')
   }
+  if (!hasColumn(db, 'deliveries', 'wake_requested')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!hasColumn(db, 'deliveries', 'wake_batch_id')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT')
+  }
+  if (!hasColumn(db, 'wakeup_events', 'batch_id')) {
+    db.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT')
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
   db.exec(`
     CREATE TABLE IF NOT EXISTS inbox_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
