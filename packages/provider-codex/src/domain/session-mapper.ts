@@ -109,7 +109,7 @@ export function trackedStateFromThread(
     ownership: existing?.ownership ?? 'observed',
     activity: isActive ? 'running' : 'idle',
     ...(workspace ? { workspace } : {}),
-    ...(existing?.execution ? { execution: existing.execution } : {}),
+    ...(isActive && existing?.execution ? { execution: existing.execution } : {}),
     ...(title !== undefined ? { title } : {}),
   }
 }

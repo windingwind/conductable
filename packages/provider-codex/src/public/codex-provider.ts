@@ -1,10 +1,11 @@
 /**
  * Codex App Server adapter implementing `RuntimeProviderV1` over a managed stdio child process.
  *
- * Maintains a stable `providerInstanceId`, monotonically increasing connection `generation`,
- * generation-fenced pending native requests, idempotent command receipts, and snapshot
- * reconciliation on reconnect (spec pp.20, 24-25).
+ * Maintains a stable `providerInstanceId`, monotonic connection `generation` carried across
+ * reloads per provider ID, unique connection incarnations, lossless wire request IDs,
+ * in-flight command deduplication, and snapshot reconciliation on reconnect (spec pp.20, 24-25).
  */
+import { randomUUID } from 'node:crypto'
 import {
   asCursor,
   conductableError,
@@ -20,6 +21,7 @@ import {
   asNativeSessionId,
   asProviderInstanceId,
   makeSessionRef,
+  toSessionId,
   validateCreateSessionInput,
   validateRuntimeCommand,
   type CapabilitySet,
@@ -38,6 +40,7 @@ import {
   type SessionRef,
 } from '@conductable/api-v1/session'
 import {
+  encodeWireRequestId,
   mapServerRequestToPending,
   type TrackedServerRequest,
 } from '../domain/pending-requests.js'
@@ -51,6 +54,7 @@ import {
 } from '../domain/session-mapper.js'
 import {
   CodexAppServerClient,
+  CodexClientError,
   spawnCodexAppServer,
   type CodexTransport,
   type NotificationEnvelope,
@@ -64,11 +68,15 @@ import { executeCodexCommand } from './codex-commands.js'
 
 const PROVIDER_PACKAGE_VERSION = '0.0.0'
 const DEFAULT_PROVIDER_ID = asProviderInstanceId('codex:local')
+const MAX_DISCOVER_PAGES = 100
 const DEFAULT_CLIENT_INFO = {
   name: 'conductable-provider-codex',
-  title: 'Conductable Codex Provider',
+  title: 'conductable codex provider',
   version: PROVIDER_PACKAGE_VERSION,
 }
+
+// Carries monotonic generations across in-process reloads for the same providerInstanceId.
+const GENERATION_BY_PROVIDER = new Map<string, number>()
 
 /** Configuration options for `CodexRuntimeProvider`. */
 export interface CodexProviderOptions {
@@ -95,6 +103,13 @@ function mapTurnOutcome(status: TurnStatus): 'completed' | 'interrupted' | 'fail
   return 'unknown'
 }
 
+function isCanonicalRef(providerInstanceId: ProviderInstanceId, ref: SessionRef): boolean {
+  return (
+    ref.providerInstanceId === providerInstanceId &&
+    ref.id === toSessionId(providerInstanceId, ref.nativeId)
+  )
+}
+
 /** `RuntimeProviderV1` implementation backed by a managed Codex App Server process. */
 export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private readonly providerInstanceId: ProviderInstanceId
@@ -106,12 +121,15 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
 
   private client: CodexAppServerClient | null = null
   private generation = 0
+  private incarnationId = ''
   private sequence = 0
   private connectivity: SessionConnectivity = 'disconnected'
   private readonly sessions = new Map<string, TrackedSessionState>()
   private readonly pendingRequests = new Map<string, TrackedServerRequest>()
   private readonly createReceipts = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
+  private readonly inflightCreates = new Map<string, Promise<CommandReceiptV1<CreateSessionReceiptDataV1>>>()
   private readonly commandReceipts = new Map<string, CommandReceiptV1>()
+  private readonly inflightCommands = new Map<string, Promise<CommandReceiptV1>>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
 
   /** Creates a Codex provider instance; call `connect()` or let commands connect lazily. */
@@ -145,7 +163,10 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   async connect(): Promise<void> {
     if (this.client && !this.client.isClosed) return
     const isReconnect = this.generation > 0
-    this.generation += 1
+    const nextGen = (GENERATION_BY_PROVIDER.get(this.providerInstanceId) ?? 0) + 1
+    GENERATION_BY_PROVIDER.set(this.providerInstanceId, nextGen)
+    this.generation = nextGen
+    this.incarnationId = randomUUID()
     this.sequence = 0
 
     const client = new CodexAppServerClient({
@@ -173,7 +194,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
   }
 
-  /** Lists discoverable sessions without waking cold threads. */
+  /** Lists discoverable sessions across all native pages without waking cold threads. */
   async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
     await this.ensureConnected()
     await this.refreshThreadList()
@@ -196,8 +217,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
 
   /** Returns an authoritative observation of `ref`, or rejects with `ConductableErrorV1(NOT_FOUND)`. */
   async snapshot(ref: SessionRef): Promise<SessionObservation> {
-    if (ref.providerInstanceId !== this.providerInstanceId) {
-      throw conductableError('NOT_FOUND', `Unknown provider instance for session ${ref.id}`)
+    if (!isCanonicalRef(this.providerInstanceId, ref)) {
+      throw conductableError('NOT_FOUND', `Session ref does not belong to ${this.providerInstanceId}`)
     }
     const tracked = this.sessions.get(ref.nativeId)
     if (tracked) return this.observe(tracked, 'snapshot', 'authoritative')
@@ -220,87 +241,61 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   /** Evaluates three-axis capabilities globally or for a specific session. */
   async capabilities(ref?: SessionRef): Promise<CapabilitySet> {
     await this.ensureConnected()
-    const session = ref ? this.sessions.get(ref.nativeId) : undefined
+    const session = ref && isCanonicalRef(this.providerInstanceId, ref) ? this.sessions.get(ref.nativeId) : undefined
     return buildCodexCapabilities(this.providerInstanceId, this.now(), this.connectivity, session)
   }
 
   /** Creates a managed Codex thread, persisting `nativeId` before returning `accepted`. */
-  async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+  create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     const validated = validateCreateSessionInput(input)
-    if (!validated.ok) return this.rejected(input.requestId, validated.error)
+    if (!validated.ok) return Promise.resolve(this.rejected(input.requestId, validated.error))
 
-    const existing = this.createReceipts.get(validated.value.requestId)
-    if (existing) return existing
+    const reqId = validated.value.requestId
+    const settled = this.createReceipts.get(reqId)
+    if (settled) return Promise.resolve(settled)
 
-    const client = await this.requireConnectedClient()
-    if (!client) {
-      return this.rejected(validated.value.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
-    }
+    const inflight = this.inflightCreates.get(reqId)
+    if (inflight) return inflight
 
-    const cwd = validated.value.workspace?.rootPath ?? this.defaultCwd ?? null
-    const started = await client.threadStart({ cwd })
-    const nativeId = asNativeSessionId(started.thread.id)
-    const ref = makeSessionRef(this.providerInstanceId, nativeId)
-    const state: TrackedSessionState = {
-      ref,
-      lifecycle: 'live',
-      ownership: 'managed',
-      activity: 'idle',
-      ...(validated.value.workspace ? { workspace: validated.value.workspace } : {}),
-      ...(validated.value.title !== undefined ? { title: validated.value.title } : {}),
-    }
-    this.sessions.set(nativeId, state)
-
-    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
-      requestId: validated.value.requestId,
-      status: 'accepted',
-      data: { sessionRef: ref },
-    }
-    this.createReceipts.set(validated.value.requestId, receipt)
-    this.emit({ kind: 'session.observed', sessionRef: ref, observation: this.observe(state, 'native-event', 'authoritative') })
-    this.emit({ kind: 'command.settled', sessionRef: ref, requestId: validated.value.requestId, outcome: 'completed' })
-    return receipt
+    // Reserve in-flight promise synchronously before any await so concurrent duplicates share it.
+    const promise = this.runCreate(validated.value).finally(() => {
+      this.inflightCreates.delete(reqId)
+    })
+    this.inflightCreates.set(reqId, promise)
+    return promise
   }
 
   /** Executes a validated `RuntimeCommandV1` against `ref` and returns an immediate receipt. */
-  async execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+  execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
     const validated = validateRuntimeCommand(cmd)
-    if (!validated.ok) return this.rejected(cmd.requestId, validated.error)
+    if (!validated.ok) return Promise.resolve(this.rejected(cmd.requestId, validated.error))
 
-    const existing = this.commandReceipts.get(validated.value.requestId)
-    if (existing) return existing
-
-    const session = this.sessions.get(ref.nativeId)
-    if (!session) {
-      return this.rejected(validated.value.requestId, conductableError('NOT_FOUND', `Session not found: ${ref.nativeId}`))
-    }
-    if (session.ownership === 'observed' && !(validated.value.kind === 'resume' && validated.value.adopt === true)) {
-      return this.rejected(validated.value.requestId, conductableError('FORBIDDEN', 'Observed session is read-only'))
-    }
-    const client = await this.requireConnectedClient()
-    if (!client) {
-      return this.rejected(validated.value.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
+    if (!isCanonicalRef(this.providerInstanceId, ref)) {
+      return Promise.resolve(
+        this.rejected(validated.value.requestId, conductableError('NOT_FOUND', 'Session ref mismatch')),
+      )
     }
 
-    const receipt = await executeCodexCommand(
-      {
-        providerInstanceId: this.providerInstanceId,
-        generation: this.generation,
-        pendingRequests: this.pendingRequests,
-        observe: (s, src, conf) => this.observe(s, src, conf),
-        emit: (partial) => this.emit(partial),
-        rejected: (id, err) => this.rejected(id, err),
-      },
-      client,
-      session,
-      validated.value,
-    )
-    if (receipt.status === 'accepted') this.commandReceipts.set(validated.value.requestId, receipt)
-    return receipt
+    const reqId = validated.value.requestId
+    const settled = this.commandReceipts.get(reqId)
+    if (settled) return Promise.resolve(settled)
+
+    const inflight = this.inflightCommands.get(reqId)
+    if (inflight) return inflight
+
+    // Reserve in-flight promise synchronously before any await so concurrent duplicates share it.
+    const promise = this.runExecute(ref, validated.value).finally(() => {
+      this.inflightCommands.delete(reqId)
+    })
+    this.inflightCommands.set(reqId, promise)
+    return promise
   }
 
   /** Reads paginated native transcript history for `ref` via `thread/read`. */
   async history(ref: SessionRef, query?: HistoryQueryV1): Promise<Page<HistoryEntryV1>> {
+    if (!isCanonicalRef(this.providerInstanceId, ref)) {
+      throw conductableError('NOT_FOUND', `Session ref does not belong to ${this.providerInstanceId}`)
+    }
     await this.ensureConnected()
     const client = this.client
     if (!client || client.isClosed) {
@@ -326,14 +321,123 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     if (active) await active.dispose()
   }
 
+  private async runCreate(
+    input: CreateSessionInputV1,
+  ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+    const client = await this.requireConnectedClient()
+    if (!client) {
+      return this.rejected(input.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
+    }
+
+    let started
+    try {
+      started = await client.threadStart({ cwd: input.workspace?.rootPath ?? this.defaultCwd ?? null })
+    } catch (err) {
+      if (err instanceof CodexClientError && (err.code === 'CLOSED' || err.code === 'WRITE_FAILED')) {
+        const error = conductableError('IN_DOUBT', 'Transport closed before thread/start completed')
+        const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+          requestId: input.requestId,
+          status: 'in-doubt',
+          error,
+        }
+        this.createReceipts.set(input.requestId, receipt)
+        this.emit({ kind: 'command.settled', requestId: input.requestId, outcome: 'in-doubt', error })
+        return receipt
+      }
+      throw err
+    }
+
+    const nativeId = asNativeSessionId(started.thread.id)
+    const ref = makeSessionRef(this.providerInstanceId, nativeId)
+    const state: TrackedSessionState = {
+      ref,
+      lifecycle: 'live',
+      ownership: 'managed',
+      activity: 'idle',
+      ...(input.workspace ? { workspace: input.workspace } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+    }
+    this.sessions.set(nativeId, state)
+
+    if (input.initialPrompt !== undefined && input.initialPrompt.length > 0) {
+      const turn = await client.turnStart({
+        threadId: nativeId,
+        input: [{ type: 'text', text: input.initialPrompt, text_elements: [] }],
+      })
+      state.activity = 'running'
+      state.execution = {
+        providerInstanceId: this.providerInstanceId,
+        nativeExecutionId: turn.turn.id,
+        turnId: turn.turn.id,
+        generation: this.generation,
+      }
+    }
+
+    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+      requestId: input.requestId,
+      status: 'accepted',
+      data: state.execution ? { sessionRef: ref, execution: state.execution } : { sessionRef: ref },
+    }
+    this.createReceipts.set(input.requestId, receipt)
+    this.emit({ kind: 'session.observed', sessionRef: ref, observation: this.observe(state, 'native-event', 'authoritative') })
+    this.emit({
+      kind: 'command.settled',
+      sessionRef: ref,
+      requestId: input.requestId,
+      outcome: 'completed',
+      ...(state.execution ? { execution: state.execution } : {}),
+    })
+    return receipt
+  }
+
+  private async runExecute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+    const session = this.sessions.get(ref.nativeId)
+    if (!session) {
+      return this.rejected(cmd.requestId, conductableError('NOT_FOUND', `Session not found: ${ref.nativeId}`))
+    }
+    if (session.ownership === 'observed' && !(cmd.kind === 'resume' && cmd.adopt === true)) {
+      return this.rejected(cmd.requestId, conductableError('FORBIDDEN', 'Observed session is read-only'))
+    }
+    const client = await this.requireConnectedClient()
+    if (!client) {
+      return this.rejected(cmd.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
+    }
+
+    const receipt = await executeCodexCommand(
+      {
+        providerInstanceId: this.providerInstanceId,
+        generation: this.generation,
+        pendingRequests: this.pendingRequests,
+        observe: (s, src, conf) => this.observe(s, src, conf),
+        emit: (partial) => this.emit(partial),
+        rejected: (id, err) => this.rejected(id, err),
+      },
+      client,
+      session,
+      cmd,
+    )
+    if (receipt.status === 'accepted' || receipt.status === 'in-doubt') {
+      this.commandReceipts.set(cmd.requestId, receipt)
+    }
+    return receipt
+  }
+
   private async refreshThreadList(): Promise<void> {
     const client = this.client
     if (!client || client.isClosed) return
     try {
-      const listed = await client.request<ThreadListResponse>('thread/list', {})
-      for (const thread of listed.data) {
-        const existing = this.sessions.get(thread.id)
-        this.sessions.set(thread.id, trackedStateFromThread(this.providerInstanceId, thread, existing))
+      let cursor: string | null = null
+      for (let page = 0; page < MAX_DISCOVER_PAGES; page += 1) {
+        const listed: ThreadListResponse = await client.request<ThreadListResponse>(
+          'thread/list',
+          cursor ? { cursor } : {},
+        )
+        for (const thread of listed.data) {
+          const existing = this.sessions.get(thread.id)
+          this.sessions.set(thread.id, trackedStateFromThread(this.providerInstanceId, thread, existing))
+        }
+        if (!listed.nextCursor || listed.nextCursor === cursor) break
+        cursor = listed.nextCursor
       }
     } catch {
       // Fallback to locally tracked sessions if thread/list is unavailable on the transport.
@@ -350,7 +454,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     if (ev.generation !== this.generation) return
     const n = ev.notification
     if (n.method === 'serverRequest/resolved') {
-      const nativeRequestId = String(n.params.requestId)
+      const nativeRequestId = encodeWireRequestId(n.params.requestId)
       const tracked = this.pendingRequests.get(nativeRequestId)
       if (!tracked) return
       this.pendingRequests.delete(nativeRequestId)
@@ -364,15 +468,13 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       return
     }
     if (n.method !== 'turn/completed') return
+
     const session = this.sessions.get(n.params.threadId)
-    if (!session) return
+    // Ignore stale or duplicate completions that do not match the currently active turn.
+    if (!session || session.activity !== 'running' || session.execution?.turnId !== n.params.turn.id) return
+
+    const execution = session.execution
     session.activity = 'idle'
-    const execution = session.execution ?? {
-      providerInstanceId: this.providerInstanceId,
-      nativeExecutionId: n.params.turn.id,
-      turnId: n.params.turn.id,
-      generation: this.generation,
-    }
     delete session.execution
     this.emit({ kind: 'turn.completed', sessionRef: session.ref, execution, outcome: mapTurnOutcome(n.params.turn.status) })
     this.emit({ kind: 'session.observed', sessionRef: session.ref, observation: this.observe(session, 'native-event', 'authoritative') })
@@ -380,7 +482,13 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
 
   private handleServerRequest(ev: ServerRequestEnvelope): void {
     if (ev.generation !== this.generation) return
-    const tracked = mapServerRequestToPending(this.providerInstanceId, ev.generation, ev.request, this.now())
+    const tracked = mapServerRequestToPending(
+      this.providerInstanceId,
+      ev.generation,
+      ev.request,
+      this.now(),
+      this.incarnationId,
+    )
     this.pendingRequests.set(tracked.pending.nativeRequestId, tracked)
     this.emit({ kind: 'request.opened', sessionRef: tracked.pending.sessionRef, request: tracked.pending })
   }
@@ -401,7 +509,10 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       })
     }
     for (const session of this.sessions.values()) {
-      if (session.activity === 'running') session.activity = 'unknown'
+      if (session.activity === 'running') {
+        session.activity = 'unknown'
+        delete session.execution
+      }
     }
     this.emit({ kind: 'provider.connectivity', connectivity: 'disconnected', reason })
   }

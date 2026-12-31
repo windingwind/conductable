@@ -1,8 +1,9 @@
 /**
  * Command execution handlers for `CodexRuntimeProvider`.
  *
- * Extracted from `codex-provider.ts` to keep both modules concise and focused on a single
- * responsibility while preserving strict ownership, generation, and action-digest checks.
+ * Extracted from `codex-provider.ts` to keep both modules concise while enforcing strict
+ * ownership, execution-target matching, attachment validation, generation/digest binding,
+ * and `in-doubt` receipts on post-dispatch transport failures.
  */
 import {
   conductableError,
@@ -11,6 +12,8 @@ import {
   type RequestId,
 } from '@conductable/api-v1/common'
 import type {
+  ExecutionRef,
+  MessageAttachmentV1,
   ProviderInstanceId,
   RuntimeCommandV1,
   RuntimeEventV1,
@@ -21,7 +24,8 @@ import {
   type TrackedServerRequest,
 } from '../domain/pending-requests.js'
 import type { TrackedSessionState } from '../domain/session-mapper.js'
-import type { CodexAppServerClient } from '../infra/app-server-client.js'
+import { CodexClientError, type CodexAppServerClient } from '../infra/app-server-client.js'
+import type { UserInput } from '../infra/protocol/v2/UserInput.js'
 
 /** Internal host callbacks supplied by `CodexRuntimeProvider` to command handlers. */
 export interface CodexCommandContext {
@@ -37,6 +41,56 @@ export interface CodexCommandContext {
   rejected(requestId: RequestId, error: ConductableErrorV1): CommandReceiptV1
 }
 
+function buildUserInputs(
+  content: string,
+  attachments?: readonly MessageAttachmentV1[],
+): { ok: true; input: UserInput[] } | { ok: false; error: ConductableErrorV1 } {
+  const input: UserInput[] = [{ type: 'text', text: content, text_elements: [] }]
+  for (const att of attachments ?? []) {
+    if (att.kind === 'text' && typeof att.content === 'string') {
+      input.push({ type: 'text', text: att.content, text_elements: [] })
+    } else if (att.kind === 'image' && typeof att.path === 'string' && att.path.length > 0) {
+      input.push({ type: 'localImage', path: att.path })
+    } else {
+      return {
+        ok: false,
+        error: conductableError('UNSUPPORTED', `Unsupported attachment kind=${att.kind} for Codex send`),
+      }
+    }
+  }
+  return { ok: true, input }
+}
+
+function isInDoubtTransportError(err: unknown): boolean {
+  return err instanceof CodexClientError && (err.code === 'CLOSED' || err.code === 'WRITE_FAILED')
+}
+
+function inDoubtReceipt(
+  ctx: CodexCommandContext,
+  session: TrackedSessionState,
+  requestId: RequestId,
+  operation: string,
+): CommandReceiptV1 {
+  const error = conductableError(
+    'IN_DOUBT',
+    `Transport closed before Codex acknowledged ${operation}; reconcile before retrying`,
+  )
+  ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId, outcome: 'in-doubt', error })
+  return { requestId, status: 'in-doubt', error }
+}
+
+function matchesExecutionTarget(
+  providerInstanceId: ProviderInstanceId,
+  active: ExecutionRef,
+  requested: ExecutionRef,
+): boolean {
+  if (requested.providerInstanceId !== providerInstanceId) return false
+  if (requested.generation !== active.generation) return false
+  if (requested.nativeExecutionId !== active.nativeExecutionId) return false
+  if (requested.turnId !== undefined && requested.turnId !== active.turnId) return false
+  return true
+}
+
 /** Dispatches a validated `RuntimeCommandV1` against a connected Codex App Server client. */
 export async function executeCodexCommand(
   ctx: CodexCommandContext,
@@ -48,11 +102,11 @@ export async function executeCodexCommand(
     case 'resume':
       return executeResume(ctx, client, session, cmd.requestId, cmd.adopt === true)
     case 'send':
-      return executeSend(ctx, client, session, cmd.requestId, cmd.content)
+      return executeSend(ctx, client, session, cmd.requestId, cmd.content, cmd.attachments)
     case 'steer':
       return executeSteer(ctx, client, session, cmd.requestId, cmd.content)
     case 'interrupt':
-      return executeInterrupt(ctx, client, session, cmd.requestId)
+      return executeInterrupt(ctx, client, session, cmd.requestId, cmd.execution)
     case 'detach':
       return executeDetach(ctx, client, session, cmd.requestId)
     case 'resolveRequest':
@@ -67,7 +121,12 @@ async function executeResume(
   requestId: RequestId,
   adopt: boolean,
 ): Promise<CommandReceiptV1> {
-  await client.threadResume({ threadId: session.ref.nativeId })
+  try {
+    await client.threadResume({ threadId: session.ref.nativeId })
+  } catch (err) {
+    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'resume')
+    throw err
+  }
   session.lifecycle = 'live'
   if (adopt && session.ownership === 'observed') session.ownership = 'adopted'
   ctx.emit({
@@ -85,11 +144,18 @@ async function executeSend(
   session: TrackedSessionState,
   requestId: RequestId,
   content: string,
+  attachments?: readonly MessageAttachmentV1[],
 ): Promise<CommandReceiptV1> {
-  const started = await client.turnStart({
-    threadId: session.ref.nativeId,
-    input: [{ type: 'text', text: content, text_elements: [] }],
-  })
+  const built = buildUserInputs(content, attachments)
+  if (!built.ok) return ctx.rejected(requestId, built.error)
+
+  let started
+  try {
+    started = await client.turnStart({ threadId: session.ref.nativeId, input: built.input })
+  } catch (err) {
+    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'send')
+    throw err
+  }
   session.activity = 'running'
   session.execution = {
     providerInstanceId: ctx.providerInstanceId,
@@ -123,11 +189,16 @@ async function executeSteer(
   if (!turnId || session.activity !== 'running') {
     return ctx.rejected(requestId, conductableError('UNAVAILABLE', 'No active turn to steer'))
   }
-  await client.turnSteer({
-    threadId: session.ref.nativeId,
-    expectedTurnId: turnId,
-    input: [{ type: 'text', text: content, text_elements: [] }],
-  })
+  try {
+    await client.turnSteer({
+      threadId: session.ref.nativeId,
+      expectedTurnId: turnId,
+      input: [{ type: 'text', text: content, text_elements: [] }],
+    })
+  } catch (err) {
+    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'steer')
+    throw err
+  }
   ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId, outcome: 'completed' })
   return { requestId, status: 'accepted' }
 }
@@ -137,12 +208,25 @@ async function executeInterrupt(
   client: CodexAppServerClient,
   session: TrackedSessionState,
   requestId: RequestId,
+  requestedExecution?: ExecutionRef,
 ): Promise<CommandReceiptV1> {
-  const turnId = session.execution?.turnId
-  if (!turnId || session.activity !== 'running') {
+  const active = session.execution
+  const turnId = active?.turnId
+  if (!active || !turnId || session.activity !== 'running') {
     return ctx.rejected(requestId, conductableError('UNAVAILABLE', 'No active turn to interrupt'))
   }
-  await client.turnInterrupt({ threadId: session.ref.nativeId, turnId })
+  if (requestedExecution && !matchesExecutionTarget(ctx.providerInstanceId, active, requestedExecution)) {
+    return ctx.rejected(
+      requestId,
+      conductableError('CONFLICT', 'Interrupt execution target does not match active turn'),
+    )
+  }
+  try {
+    await client.turnInterrupt({ threadId: session.ref.nativeId, turnId })
+  } catch (err) {
+    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'interrupt')
+    throw err
+  }
   ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId, outcome: 'completed' })
   return { requestId, status: 'accepted' }
 }
@@ -197,8 +281,10 @@ function executeResolveRequest(
     )
   }
 
-  const wireResponse = mapDecisionToCodexResponse(tracked.method, cmd.decision)
-  client.respondToServerRequest(tracked.wireId, tracked.pending.generation, wireResponse)
+  const mapped = mapDecisionToCodexResponse(tracked, cmd.decision)
+  if (!mapped.ok) return ctx.rejected(cmd.requestId, mapped.error)
+
+  client.respondToServerRequest(tracked.wireId, tracked.pending.generation, mapped.response)
   ctx.pendingRequests.delete(cmd.nativeRequestId)
 
   ctx.emit({

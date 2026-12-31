@@ -1,9 +1,12 @@
 /**
  * Maps Codex App Server server-initiated requests to normalized `PendingRequest` DTOs
  * and translates `RequestDecisionV1` resolutions back into wire-level Codex responses.
+ *
+ * Uses lossless JSON encoding for wire RequestIds so numeric `42` and string `"42"`
+ * never alias, and binds digests to the connection incarnation so reloads cannot replay.
  */
 import { createHash } from 'node:crypto'
-import type { IsoTimestamp } from '@conductable/api-v1/common'
+import { conductableError, type ConductableErrorV1, type IsoTimestamp } from '@conductable/api-v1/common'
 import {
   asNativeSessionId,
   makeSessionRef,
@@ -17,12 +20,24 @@ import type { ServerRequest } from '../infra/protocol/ServerRequest.js'
 
 /** Internal record linking a normalized `PendingRequest` to its wire-level Codex request metadata. */
 export interface TrackedServerRequest {
-  /** Wire-level JSON-RPC request ID to echo in the response. */
+  /** Original wire-level JSON-RPC request ID to echo in the response. */
   readonly wireId: RequestId
   /** Codex App Server request method name. */
   readonly method: ServerRequest['method']
+  /** Question IDs for `item/tool/requestUserInput` requests, if applicable. */
+  readonly questionIds?: readonly string[]
   /** Normalized v1 pending request exposed in observations and events. */
   readonly pending: PendingRequest
+}
+
+/** Result of translating a v1 `RequestDecisionV1` to a wire-level Codex response payload. */
+export type MappedDecisionResult =
+  | { readonly ok: true; readonly response: Record<string, unknown> }
+  | { readonly ok: false; readonly error: ConductableErrorV1 }
+
+/** Losslessly encodes a wire `RequestId` (`number | string`) into a collision-free string key. */
+export function encodeWireRequestId(id: RequestId): string {
+  return JSON.stringify(id)
 }
 
 function canonicalJson(value: unknown): string {
@@ -32,11 +47,10 @@ function canonicalJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`
 }
 
-/** Computes a deterministic SHA-256 action digest binding a native request's method and payload. */
-export function computeActionDigest(method: string, params: unknown): string {
-  const hash = createHash('sha256')
-    .update(canonicalJson({ method, params }))
-    .digest('hex')
+/** Computes a deterministic SHA-256 action digest binding method, payload, and optional incarnation. */
+export function computeActionDigest(method: string, params: unknown, incarnationId?: string): string {
+  const payload = incarnationId ? { incarnationId, method, params } : { method, params }
+  const hash = createHash('sha256').update(canonicalJson(payload)).digest('hex')
   return `sha256:${hash}`
 }
 
@@ -49,41 +63,59 @@ function extractThreadId(request: ServerRequest): string {
   return 'unknown-thread'
 }
 
-function classifyRequest(request: ServerRequest): { kind: PendingRequestKind; summary: string } {
+function classifyRequest(request: ServerRequest): {
+  kind: PendingRequestKind
+  summary: string
+  detail: Record<string, unknown>
+} {
+  const detail: Record<string, unknown> = { method: request.method }
   switch (request.method) {
     case 'item/commandExecution/requestApproval':
-      return { kind: 'approval', summary: request.params.reason ?? 'Command execution approval requested' }
+      return { kind: 'approval', summary: request.params.reason ?? 'Command execution approval requested', detail }
     case 'item/fileChange/requestApproval':
-      return { kind: 'approval', summary: request.params.reason ?? 'File change approval requested' }
+      return { kind: 'approval', summary: request.params.reason ?? 'File change approval requested', detail }
     case 'item/permissions/requestApproval':
-      return { kind: 'approval', summary: request.params.reason ?? 'Additional permissions requested' }
-    case 'mcpServer/elicitation/request':
-      return { kind: 'approval', summary: request.params.message || `MCP approval (${request.params.serverName})` }
-    case 'item/tool/requestUserInput':
-      return { kind: 'question', summary: 'Tool requested user input' }
+      return { kind: 'approval', summary: request.params.reason ?? 'Additional permissions requested', detail }
+    case 'mcpServer/elicitation/request': {
+      detail['serverName'] = request.params.serverName
+      const meta = (request.params as { _meta?: Record<string, unknown> | null })['_meta']
+      if (typeof meta?.['tool_name'] === 'string') detail['toolName'] = meta['tool_name']
+      if (typeof meta?.['codex_approval_kind'] === 'string') detail['approvalKind'] = meta['codex_approval_kind']
+      return { kind: 'approval', summary: request.params.message || `MCP approval (${request.params.serverName})`, detail }
+    }
+    case 'item/tool/requestUserInput': {
+      const questionIds = request.params.questions.map((q) => q.id)
+      detail['questionIds'] = questionIds
+      return { kind: 'question', summary: 'Tool requested user input', detail }
+    }
     case 'applyPatchApproval':
-      return { kind: 'approval', summary: request.params.reason ?? 'Patch approval requested' }
+      return { kind: 'approval', summary: request.params.reason ?? 'Patch approval requested', detail }
     case 'execCommandApproval':
-      return { kind: 'approval', summary: request.params.reason ?? 'Command approval requested' }
+      return { kind: 'approval', summary: request.params.reason ?? 'Command approval requested', detail }
     default:
-      return { kind: 'unknown', summary: `Codex server request (${request.method})` }
+      return { kind: 'unknown', summary: `Codex server request (${request.method})`, detail }
   }
 }
 
-/** Maps a Codex `ServerRequest` into a tracked, generation-bound `PendingRequest`. */
+/** Maps a Codex `ServerRequest` into a tracked, generation- and incarnation-bound `PendingRequest`. */
 export function mapServerRequestToPending(
   providerInstanceId: ProviderInstanceId,
   generation: number,
   request: ServerRequest,
   nowIso: IsoTimestamp,
+  incarnationId?: string,
 ): TrackedServerRequest {
   const threadId = extractThreadId(request)
   const sessionRef = makeSessionRef(providerInstanceId, asNativeSessionId(threadId))
-  const { kind, summary } = classifyRequest(request)
-  const actionDigest = computeActionDigest(request.method, request.params)
+  const { kind, summary, detail } = classifyRequest(request)
+  const actionDigest = computeActionDigest(request.method, request.params, incarnationId)
+  const questionIds =
+    request.method === 'item/tool/requestUserInput'
+      ? request.params.questions.map((q) => q.id)
+      : undefined
 
   const pending: PendingRequest = {
-    nativeRequestId: String(request.id),
+    nativeRequestId: encodeWireRequestId(request.id),
     sessionRef,
     kind,
     status: 'pending',
@@ -91,33 +123,78 @@ export function mapServerRequestToPending(
     summary,
     generation,
     createdAt: nowIso,
-    detail: { method: request.method },
+    detail,
   }
-  return { wireId: request.id, method: request.method, pending }
+  return {
+    wireId: request.id,
+    method: request.method,
+    ...(questionIds !== undefined ? { questionIds } : {}),
+    pending,
+  }
 }
 
-/** Translates a v1 `RequestDecisionV1` into the wire response payload expected by Codex App Server. */
+/** Validates and translates a v1 `RequestDecisionV1` into the wire response expected by Codex App Server. */
 export function mapDecisionToCodexResponse(
-  method: ServerRequest['method'],
+  tracked: TrackedServerRequest,
   decision: RequestDecisionV1,
-): Record<string, unknown> {
+): MappedDecisionResult {
+  const { method } = tracked
+  if (method === 'item/tool/requestUserInput') {
+    if (decision.action !== 'answer' || typeof decision.answer !== 'string') {
+      return {
+        ok: false,
+        error: conductableError('INVALID', 'Question requests require action="answer" with a string answer'),
+      }
+    }
+    const qIds = tracked.questionIds ?? []
+    if (qIds.length !== 1 || !qIds[0]) {
+      return {
+        ok: false,
+        error: conductableError('UNSUPPORTED', `Expected exactly 1 question ID, got ${qIds.length}`),
+      }
+    }
+    return { ok: true, response: { answers: { [qIds[0]]: { answers: [decision.answer] } } } }
+  }
+
+  if (method === 'item/permissions/requestApproval') {
+    if (decision.action === 'deny') {
+      return { ok: true, response: { permissions: {}, scope: 'turn' } }
+    }
+    return {
+      ok: false,
+      error: conductableError(
+        decision.action === 'approve' ? 'UNSUPPORTED' : 'INVALID',
+        'Codex provider refuses to broaden sandbox permissions via item/permissions/requestApproval',
+      ),
+    }
+  }
+
+  if (decision.action !== 'approve' && decision.action !== 'deny') {
+    return {
+      ok: false,
+      error: conductableError('INVALID', `Approval request ${method} requires action "approve" or "deny"`),
+    }
+  }
+
   const approved = decision.action === 'approve'
   switch (method) {
     case 'item/commandExecution/requestApproval':
     case 'item/fileChange/requestApproval':
-      return { decision: approved ? 'accept' : 'decline' }
+      return { ok: true, response: { decision: approved ? 'accept' : 'decline' } }
     case 'applyPatchApproval':
     case 'execCommandApproval':
-      return { decision: approved ? 'approved' : 'denied' }
-    case 'item/permissions/requestApproval':
-      return { permissions: {}, scope: 'turn' }
+      return { ok: true, response: { decision: approved ? 'approved' : 'denied' } }
     case 'mcpServer/elicitation/request':
-      return approved
-        ? { action: 'accept', content: {}, _meta: null }
-        : { action: 'decline', content: null, _meta: null }
-    case 'item/tool/requestUserInput':
-      return { answers: decision.answer ? { answer: { answers: [decision.answer] } } : {} }
+      return {
+        ok: true,
+        response: approved
+          ? { action: 'accept', content: {}, _meta: null }
+          : { action: 'decline', content: null, _meta: null },
+      }
     default:
-      return { decision: approved ? 'accept' : 'decline' }
+      return {
+        ok: false,
+        error: conductableError('UNSUPPORTED', `Unsupported server request method: ${method}`),
+      }
   }
 }

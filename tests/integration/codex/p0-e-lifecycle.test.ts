@@ -84,6 +84,16 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
     expect(eventKinds.some((e) => e.endsWith(':request.opened'))).toBe(true)
     expect(eventKinds.some((e) => e.endsWith(':request.closed'))).toBe(true)
     expect(eventKinds.some((e) => e.startsWith('2:') && e.endsWith(':provider.resyncRequired'))).toBe(true)
+
+    // Verify the trace specifically captured the conductable_send_message MCP approval request.
+    const hasConductableSendApproval = lines.slice(1).some((entry) => {
+      const frame = entry['frame'] as Record<string, unknown> | undefined
+      if (frame?.['method'] !== 'mcpServer/elicitation/request') return false
+      const params = frame['params'] as Record<string, unknown> | undefined
+      const metaObj = params?.['_meta'] as Record<string, unknown> | undefined
+      return params?.['serverName'] === 'conductable' && metaObj?.['tool_name'] === 'conductable_send_message'
+    })
+    expect(hasConductableSendApproval).toBe(true)
   })
 
   it.skipIf(!RUN_REAL_CODEX)(
@@ -154,7 +164,11 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
         const approvalOpenedPromise = waitForEvent(
           provider,
           'request.opened',
-          (e) => e.request.sessionRef.id === ref.id,
+          (e) =>
+            e.request.sessionRef.id === ref.id &&
+            e.request.detail?.['method'] === 'mcpServer/elicitation/request' &&
+            e.request.detail?.['serverName'] === 'conductable' &&
+            e.request.detail?.['toolName'] === 'conductable_send_message',
         )
         const send2 = await provider.execute(ref, {
           kind: 'send',

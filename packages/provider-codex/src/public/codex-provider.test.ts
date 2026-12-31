@@ -1,23 +1,32 @@
 /**
- * Deterministic unit tests for `CodexRuntimeProvider` covering crash-mid-approval,
- * generation fencing across App Server restart, snapshot reconciliation, and history pagination.
+ * Regression unit tests for `CodexRuntimeProvider` covering B1, B2, and M1–M6:
+ * lossless RequestId typing, monotonic generation across reload, canonical ref & execution
+ * validation, out-of-order turn completions, concurrent requestId deduplication + in-doubt
+ * receipts, initialPrompt/attachments, question-ID answers, and paginated native discovery.
  */
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { asRequestId } from '@conductable/api-v1/common'
-import { asProviderInstanceId, type RuntimeEventV1 } from '@conductable/api-v1/session'
+import { asNativeSessionId, asProviderInstanceId, makeSessionRef, type RuntimeEventV1 } from '@conductable/api-v1/session'
 import type { CodexTransport } from '../infra/app-server-client.js'
 import { CodexRuntimeProvider } from './codex-provider.js'
 
-function createRestartableFakeServer() {
-  let currentServerToClient: PassThrough | null = null
+interface FakeServerOptions {
+  readonly dropOnMethod?: string
+  readonly pages?: ReadonlyArray<{ readonly data: unknown[]; readonly nextCursor: string | null }>
+}
+
+function createFakeServer(opts: FakeServerOptions = {}) {
+  let activeS2c: PassThrough | null = null
   const threads = new Map<string, { id: string; cwd: string; status: { type: 'idle' }; name: null; turns: unknown[] }>()
+  const receivedFrames: Array<Record<string, unknown>> = []
   let nextThread = 1
+  let nextTurn = 1
 
   const createTransport = (): CodexTransport => {
     const c2s = new PassThrough()
     const s2c = new PassThrough()
-    currentServerToClient = s2c
+    activeS2c = s2c
     let buf = ''
 
     const send = (msg: Record<string, unknown>) => s2c.write(`${JSON.stringify(msg)}\n`)
@@ -29,22 +38,40 @@ function createRestartableFakeServer() {
         buf = buf.slice(idx + 1)
         if (!line) continue
         const msg = JSON.parse(line) as Record<string, unknown>
+        receivedFrames.push(msg)
         if (!('id' in msg) || !('method' in msg)) continue
+
         const id = msg['id']
-        const method = msg['method']
+        const method = String(msg['method'])
         const params = (msg['params'] ?? {}) as Record<string, unknown>
 
+        if (opts.dropOnMethod === method) {
+          s2c.end()
+          return
+        }
         if (method === 'initialize') {
           send({ id, result: { userAgent: 'fake/0.180.0', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'macos' } })
+        } else if (method === 'thread/list') {
+          if (opts.pages) {
+            const cursor = params['cursor']
+            const idxPage = cursor === 'page-2' ? 1 : 0
+            const p = opts.pages[idxPage] ?? { data: [], nextCursor: null }
+            send({ id, result: { data: p.data, nextCursor: p.nextCursor, backwardsCursor: null } })
+          } else {
+            send({ id, result: { data: Array.from(threads.values()), nextCursor: null, backwardsCursor: null } })
+          }
         } else if (method === 'thread/start') {
           const threadId = `t-${nextThread++}`
           const thread = { id: threadId, cwd: '/tmp', status: { type: 'idle' as const }, name: null, turns: [] }
           threads.set(threadId, thread)
           send({ id, result: { thread } })
-        } else if (method === 'thread/read') {
+        } else if (method === 'thread/read' || method === 'thread/resume') {
           const thread = threads.get(String(params['threadId']))
           if (thread) send({ id, result: { thread } })
           else send({ id, error: { code: -32004, message: 'not found' } })
+        } else if (method === 'turn/start') {
+          const turnId = `turn-${nextTurn++}`
+          send({ id, result: { turn: { id: turnId, items: [], status: 'inProgress', error: null } } })
         } else {
           send({ id, result: {} })
         }
@@ -63,99 +90,323 @@ function createRestartableFakeServer() {
 
   return {
     createTransport,
-    emitApproval(threadId: string, reqId: number) {
-      currentServerToClient?.write(
-        `${JSON.stringify({
-          id: reqId,
-          method: 'item/commandExecution/requestApproval',
-          params: { threadId, turnId: 'u1', itemId: 'i1', command: 'echo hi', reason: 'test' },
-        })}\n`,
-      )
+    receivedFrames,
+    seedThread(id: string) {
+      threads.set(id, { id, cwd: '/tmp', status: { type: 'idle' }, name: null, turns: [] })
     },
-    crashServer() {
-      currentServerToClient?.end()
+    emit(msg: Record<string, unknown>) {
+      activeS2c?.write(`${JSON.stringify(msg)}\n`)
     },
-    resolveExternally(threadId: string, requestId: number) {
-      currentServerToClient?.write(
-        `${JSON.stringify({
-          method: 'serverRequest/resolved',
-          params: { threadId, requestId },
-        })}\n`,
-      )
+    crash() {
+      activeS2c?.end()
     },
   }
 }
 
-describe('CodexRuntimeProvider restart and crash-mid-approval', () => {
-  it('expires pending approvals on App Server crash, fences generation on reconnect, and rejects stale approval', async () => {
-    const fake = createRestartableFakeServer()
+describe('CodexRuntimeProvider regression suite', () => {
+  it('B1: keeps numeric 42 and string "42" server requests distinct on open, reply, and resolved', async () => {
+    const fake = createFakeServer()
     const provider = new CodexRuntimeProvider({
-      providerInstanceId: asProviderInstanceId('codex:restart-test'),
+      providerInstanceId: asProviderInstanceId('codex:b1'),
       createTransport: fake.createTransport,
     })
-
-    const events: RuntimeEventV1[] = []
-    provider.subscribe((ev) => events.push(ev))
     await provider.connect()
-    expect(provider.currentGeneration).toBe(1)
+    const ref = (await provider.create({ requestId: asRequestId('b1-c') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
 
-    const created = await provider.create({ requestId: asRequestId('create-1') })
-    expect(created.status).toBe('accepted')
-    const ref = created.data?.sessionRef
-    expect(ref).toBeDefined()
-    if (!ref) throw new Error('Expected sessionRef')
-
-    // Emit an approval request in generation 1
-    fake.emitApproval(ref.nativeId, 101)
-    await new Promise((r) => setImmediate(r))
-    const opened = events.find((e) => e.kind === 'request.opened')
-    expect(opened?.kind).toBe('request.opened')
-    if (!opened || opened.kind !== 'request.opened') throw new Error('Expected request.opened')
-
-    // Crash the App Server mid-approval
-    fake.crashServer()
+    fake.emit({ id: 42, method: 'item/commandExecution/requestApproval', params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i1' } })
+    fake.emit({ id: '42', method: 'item/commandExecution/requestApproval', params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i1' } })
     await new Promise((r) => setImmediate(r))
 
-    const closed = events.find((e) => e.kind === 'request.closed' && e.nativeRequestId === '101')
-    expect(closed?.kind).toBe('request.closed')
-    if (closed?.kind === 'request.closed') {
-      expect(closed.status).toBe('expired')
-      expect(closed.requestGeneration).toBe(1)
-    }
+    const snap = await provider.snapshot(ref)
+    expect(snap.pendingRequests).toHaveLength(2)
+    const numReq = snap.pendingRequests.find((r) => r.nativeRequestId === '42')
+    const strReq = snap.pendingRequests.find((r) => r.nativeRequestId === '"42"')
+    expect(numReq).toBeDefined()
+    expect(strReq).toBeDefined()
+    if (!numReq || !strReq) throw new Error('expected both pending requests')
 
-    // Reconnect in generation 2 and verify resync + stale approval rejection
-    await provider.connect()
-    expect(provider.currentGeneration).toBe(2)
-    expect(events.some((e) => e.kind === 'provider.resyncRequired')).toBe(true)
-
-    // Even if a new request reuses the same native ID (101) in generation 2, gen-1 approval must be rejected
-    fake.emitApproval(ref.nativeId, 101)
-    await new Promise((r) => setImmediate(r))
-
-    const staleReceipt = await provider.execute(ref, {
+    const res = await provider.execute(ref, {
       kind: 'resolveRequest',
-      requestId: asRequestId('stale-approve-1'),
-      nativeRequestId: '101',
-      actionDigest: opened.request.actionDigest,
-      generation: 1,
+      requestId: asRequestId('b1-approve-num'),
+      nativeRequestId: numReq.nativeRequestId,
+      actionDigest: numReq.actionDigest,
+      generation: numReq.generation,
       decision: { action: 'approve' },
     })
-    expect(staleReceipt.status).toBe('rejected')
-    expect(staleReceipt.error?.code).toBe('EXPIRED')
-
-    // Native serverRequest/resolved clears pending request and rejects subsequent resolveRequest
-    fake.emitApproval(ref.nativeId, 202)
+    expect(res.status).toBe('accepted')
     await new Promise((r) => setImmediate(r))
-    const opened2 = events.find((e) => e.kind === 'request.opened' && e.request.nativeRequestId === '202')
-    expect(opened2?.kind).toBe('request.opened')
-    fake.resolveExternally(ref.nativeId, 202)
-    await new Promise((r) => setImmediate(r))
-    expect(
-      events.some(
-        (e) => e.kind === 'request.closed' && e.nativeRequestId === '202' && e.status === 'resolved',
-      ),
-    ).toBe(true)
+    const replyFrame = fake.receivedFrames.find((f) => 'result' in f && f['id'] === 42)
+    expect(replyFrame).toBeDefined()
+    expect(typeof replyFrame?.['id']).toBe('number')
 
+    // String "42" is still pending until its own resolved notification arrives
+    expect((await provider.snapshot(ref)).pendingRequests.map((r) => r.nativeRequestId)).toEqual(['"42"'])
+    fake.emit({ method: 'serverRequest/resolved', params: { threadId: ref.nativeId, requestId: '42' } })
+    await new Promise((r) => setImmediate(r))
+    expect((await provider.snapshot(ref)).pendingRequests).toHaveLength(0)
+
+    await provider.dispose()
+  })
+
+  it('B2: advances generation across provider reload for the same providerInstanceId so old approvals expire', async () => {
+    const providerId = asProviderInstanceId('codex:b2-reload')
+    const fake1 = createFakeServer()
+    const p1 = new CodexRuntimeProvider({ providerInstanceId: providerId, createTransport: fake1.createTransport })
+    await p1.connect()
+    const ref = (await p1.create({ requestId: asRequestId('b2-c') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    fake1.emit({ id: 10, method: 'item/commandExecution/requestApproval', params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i1' } })
+    await new Promise((r) => setImmediate(r))
+    const oldReq = (await p1.snapshot(ref)).pendingRequests[0]
+    if (!oldReq) throw new Error('expected pending request')
+    await p1.dispose()
+
+    // Reload a fresh provider instance with the same providerInstanceId
+    const fake2 = createFakeServer()
+    fake2.seedThread(ref.nativeId)
+    const p2 = new CodexRuntimeProvider({ providerInstanceId: providerId, createTransport: fake2.createTransport })
+    await p2.connect()
+    expect(p2.currentGeneration).toBeGreaterThan(p1.currentGeneration)
+
+    await p2.discover()
+    await p2.execute(ref, { kind: 'resume', requestId: asRequestId('b2-adopt'), adopt: true })
+    fake2.emit({ id: 10, method: 'item/commandExecution/requestApproval', params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i1' } })
+    await new Promise((r) => setImmediate(r))
+
+    const stale = await p2.execute(ref, {
+      kind: 'resolveRequest',
+      requestId: asRequestId('b2-stale'),
+      nativeRequestId: oldReq.nativeRequestId,
+      actionDigest: oldReq.actionDigest,
+      generation: oldReq.generation,
+      decision: { action: 'approve' },
+    })
+    expect(stale.status).toBe('rejected')
+    expect(stale.error?.code).toBe('EXPIRED')
+    await p2.dispose()
+  })
+
+  it('M1: rejects wrong providerInstanceId ref and mismatched interrupt execution target', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m1'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('m1-c') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    const forgedRef = { ...ref, providerInstanceId: asProviderInstanceId('codex:other') }
+    const wrongRefRes = await provider.execute(forgedRef, {
+      kind: 'send',
+      requestId: asRequestId('m1-forged'),
+      content: 'nope',
+    })
+    expect(wrongRefRes.status).toBe('rejected')
+    expect(wrongRefRes.error?.code).toBe('NOT_FOUND')
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('m1-send'), content: 'run' })
+    const badInterrupt = await provider.execute(ref, {
+      kind: 'interrupt',
+      requestId: asRequestId('m1-int-bad'),
+      execution: {
+        providerInstanceId: ref.providerInstanceId,
+        nativeExecutionId: 'turn-old',
+        turnId: 'turn-old',
+        generation: provider.currentGeneration,
+      },
+    })
+    expect(badInterrupt.status).toBe('rejected')
+    expect(badInterrupt.error?.code).toBe('CONFLICT')
+    expect(fake.receivedFrames.some((f) => f['method'] === 'turn/interrupt')).toBe(false)
+    await provider.dispose()
+  })
+
+  it('M2: ignores late/duplicate turn completions and drops stale execution on disconnect/idle', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m2'),
+      createTransport: fake.createTransport,
+    })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('m2-c') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('m2-s1'), content: 'turn 1' })
+    const activeTurnId = (await provider.snapshot(ref)).execution?.turnId
+    expect(activeTurnId).toBe('turn-1')
+
+    // Late completion for a different turn must be ignored
+    fake.emit({ method: 'turn/completed', params: { threadId: ref.nativeId, turn: { id: 'turn-0', status: 'completed', items: [] } } })
+    await new Promise((r) => setImmediate(r))
+    expect((await provider.snapshot(ref)).activity).toBe('running')
+
+    // Crash clears stale execution; idle reconnect stays without stale execution
+    fake.crash()
+    await new Promise((r) => setImmediate(r))
+    expect((await provider.snapshot(ref)).execution).toBeUndefined()
+    await provider.connect()
+    expect((await provider.snapshot(ref)).execution).toBeUndefined()
+    await provider.dispose()
+  })
+
+  it('M3: deduplicates concurrent identical requestIds and returns in-doubt receipt on post-dispatch close', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m3-dedupe'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('m3-c') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    const [r1, r2] = await Promise.all([
+      provider.execute(ref, { kind: 'send', requestId: asRequestId('m3-same'), content: 'once' }),
+      provider.execute(ref, { kind: 'send', requestId: asRequestId('m3-same'), content: 'once' }),
+    ])
+    expect(r1.status).toBe('accepted')
+    expect(r2.status).toBe('accepted')
+    expect(fake.receivedFrames.filter((f) => f['method'] === 'turn/start')).toHaveLength(1)
+    await provider.dispose()
+
+    const dropFake = createFakeServer({ dropOnMethod: 'turn/start' })
+    const pDrop = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m3-indoubt'),
+      createTransport: dropFake.createTransport,
+    })
+    await pDrop.connect()
+    const ref2 = (await pDrop.create({ requestId: asRequestId('m3-c2') })).data?.sessionRef
+    if (!ref2) throw new Error('expected ref2')
+
+    const inDoubt = await pDrop.execute(ref2, { kind: 'send', requestId: asRequestId('m3-drop'), content: 'maybe' })
+    expect(inDoubt.status).toBe('in-doubt')
+    expect(inDoubt.error?.code).toBe('IN_DOUBT')
+    await pDrop.dispose()
+  })
+
+  it('M4 & M6: forwards initialPrompt/attachments, rejects unsupported file attachments, and follows native discover cursors', async () => {
+    const fake = createFakeServer({
+      pages: [
+        { data: [{ id: 't-page1', cwd: '/tmp', status: { type: 'idle' }, name: null, turns: [] }], nextCursor: 'page-2' },
+        { data: [{ id: 't-page2', cwd: '/tmp', status: { type: 'idle' }, name: null, turns: [] }], nextCursor: null },
+      ],
+    })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m4m6'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+
+    // M6: discover follows nextCursor across both native pages
+    const discovered = await provider.discover()
+    const ids = discovered.items.map((i) => i.ref.nativeId)
+    expect(ids).toContain(asNativeSessionId('t-page1'))
+    expect(ids).toContain(asNativeSessionId('t-page2'))
+
+    // M4: create with initialPrompt starts an initial turn
+    const created = await provider.create({
+      requestId: asRequestId('m4-c'),
+      initialPrompt: 'hello initial',
+    })
+    expect(created.status).toBe('accepted')
+    expect(created.data?.execution?.turnId).toBe('turn-1')
+    const ref = created.data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    // M4: unsupported file attachment rejected BEFORE turn/start
+    const turnStartsBefore = fake.receivedFrames.filter((f) => f['method'] === 'turn/start').length
+    const badAtt = await provider.execute(ref, {
+      kind: 'send',
+      requestId: asRequestId('m4-bad-att'),
+      content: 'see file',
+      attachments: [{ kind: 'file', path: '/tmp/a.txt' }],
+    })
+    expect(badAtt.status).toBe('rejected')
+    expect(badAtt.error?.code).toBe('UNSUPPORTED')
+    expect(fake.receivedFrames.filter((f) => f['method'] === 'turn/start')).toHaveLength(turnStartsBefore)
+
+    // M4: supported image/text attachments are forwarded
+    const okAtt = await provider.execute(ref, {
+      kind: 'send',
+      requestId: asRequestId('m4-ok-att'),
+      content: 'see image',
+      attachments: [{ kind: 'image', path: '/tmp/img.png' }],
+    })
+    expect(okAtt.status).toBe('accepted')
+    const lastTurnStart = fake.receivedFrames.filter((f) => f['method'] === 'turn/start').at(-1)
+    expect(JSON.stringify(lastTurnStart)).toContain('localImage')
+
+    await provider.dispose()
+  })
+
+  it('M5: routes question answers by question ID and rejects unsupported permissions approve without consuming request', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m5'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('m5-c') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    fake.emit({
+      id: 'q-color',
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: ref.nativeId,
+        turnId: 'u1',
+        itemId: 'i1',
+        isBlocking: true,
+        autoResolutionMs: null,
+        questions: [{ id: 'color', header: 'Color', question: 'Pick', isOther: false, isSecret: false, options: null }],
+      },
+    })
+    await new Promise((r) => setImmediate(r))
+    const qPending = (await provider.snapshot(ref)).pendingRequests[0]
+    if (!qPending) throw new Error('expected question request')
+
+    // Wrong decision action must be rejected WITHOUT consuming the pending request
+    const badDecision = await provider.execute(ref, {
+      kind: 'resolveRequest',
+      requestId: asRequestId('m5-bad'),
+      nativeRequestId: qPending.nativeRequestId,
+      actionDigest: qPending.actionDigest,
+      generation: qPending.generation,
+      decision: { action: 'approve' },
+    })
+    expect(badDecision.status).toBe('rejected')
+    expect((await provider.snapshot(ref)).pendingRequests).toHaveLength(1)
+
+    // Correct answer keyed by question ID "color" succeeds
+    const goodAnswer = await provider.execute(ref, {
+      kind: 'resolveRequest',
+      requestId: asRequestId('m5-good'),
+      nativeRequestId: qPending.nativeRequestId,
+      actionDigest: qPending.actionDigest,
+      generation: qPending.generation,
+      decision: { action: 'answer', answer: 'blue' },
+    })
+    expect(goodAnswer.status).toBe('accepted')
+    await new Promise((r) => setImmediate(r))
+    const reply = fake.receivedFrames.find((f) => f['id'] === 'q-color')
+    expect(reply?.['result']).toEqual({ answers: { color: { answers: ['blue'] } } })
+    await provider.dispose()
+  })
+
+  it('uses canonical ref check on snapshot() and history()', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:canon'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+    const bogus = makeSessionRef(asProviderInstanceId('codex:wrong'), asNativeSessionId('t-1'))
+    await expect(provider.snapshot(bogus)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(provider.history(bogus)).rejects.toMatchObject({ code: 'NOT_FOUND' })
     await provider.dispose()
   })
 })
