@@ -226,12 +226,14 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect(acked.state).toBe('processed')
 
       // Live subscription received delivered + processed stateChanged events; cursor replay works
+      await new Promise(r => setImmediate(r))
       expect(liveEvents.some(e => e.kind === 'delivered' && e.entry.delivery.id === sent.deliveryId)).toBe(true)
       expect(liveEvents.some(e => e.kind === 'stateChanged' && e.deliveryId === sent.deliveryId && e.state === 'processed')).toBe(true)
       const firstCursor = liveEvents[0]?.cursor
       if (!firstCursor) throw new Error('expected firstCursor from live inbox events')
       const replayedEvents: InboxEventV1[] = []
       const unsubReplay = owner.subscribe({ after: firstCursor }, ev => replayedEvents.push(ev))
+      await new Promise(r => setImmediate(r))
       expect(replayedEvents.length).toBe(liveEvents.length - 1)
       unsubReplay()
       unsub()
