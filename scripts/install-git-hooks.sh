@@ -14,6 +14,10 @@ fi
 target=$(git rev-parse --git-path hooks/pre-push)
 if [ -e "$target" ] || [ -L "$target" ]; then
   if cmp -s "$source_hook" "$target"; then
+    if [ ! -x "$target" ]; then
+      echo "install-git-hooks: $target is not executable, so git ignores it; run: chmod +x $target" >&2
+      exit 1
+    fi
     echo "pre-push already installed at $target"
     exit 0
   fi
