@@ -125,10 +125,10 @@ export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): Page
     }
     offset = parsed
   }
-  const limit = query?.limit ?? items.length
-  if (!Number.isInteger(limit) || limit < 0) {
-    throw conductableError('INVALID', `Invalid pagination limit: ${String(limit)}`)
+  if (query?.limit !== undefined && (!Number.isInteger(query.limit) || query.limit < 1)) {
+    throw conductableError('INVALID', `Invalid pagination limit: ${String(query.limit)}`)
   }
+  const limit = query?.limit ?? items.length
   const slice = items.slice(offset, offset + limit)
   const nextOffset = offset + slice.length
   return {

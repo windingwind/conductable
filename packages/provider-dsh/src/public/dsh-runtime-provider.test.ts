@@ -213,6 +213,17 @@ describe('DshRuntimeProvider regressions', () => {
     expect(adoptResume.status).toBe('accepted')
     expect((await provider.snapshot(extObs.ref)).ownership).toBe('adopted')
 
+    // Detaching an adopted session returns it to observed; a later plain resume must still require adopt=true.
+    await provider.execute(extObs.ref, { kind: 'detach', requestId: asRequestId('det-adopt') })
+    expect((await provider.snapshot(extObs.ref)).ownership).toBe('observed')
+    const plainAfterAdoptDetach = await provider.execute(extObs.ref, {
+      kind: 'resume',
+      requestId: asRequestId('res-plain-after-adopt-detach'),
+    })
+    expect(plainAfterAdoptDetach.status).toBe('rejected')
+    expect(plainAfterAdoptDetach.error?.code).toBe('CONFLICT')
+    expect((await provider.snapshot(extObs.ref)).ownership).toBe('observed')
+
     // Managed session detached by this provider may resume without adopt=true.
     const created = await provider.create({ requestId: asRequestId('cr-m1') })
     const managedRef = created.data?.sessionRef
@@ -245,13 +256,15 @@ describe('DshRuntimeProvider regressions', () => {
     expect(hPage2.items).toHaveLength(2)
     expect(hPage2.nextCursor).toBeUndefined()
 
-    // discover() paginates with cursor/nextCursor.
+    // discover() paginates with cursor/nextCursor and rejects explicit nonpositive limits.
     const dPage1 = await provider.discover({ limit: 1 })
     expect(dPage1.items).toHaveLength(1)
     expect(dPage1.nextCursor).toBeDefined()
     const dPage2 = await provider.discover({ limit: 1, ...(dPage1.nextCursor ? { cursor: dPage1.nextCursor } : {}) })
     expect(dPage2.items).toHaveLength(1)
     expect(dPage2.nextCursor).toBeUndefined()
+    await expect(provider.discover({ limit: 0 })).rejects.toMatchObject({ code: 'INVALID' })
+    await expect(provider.discover({ limit: -1 })).rejects.toMatchObject({ code: 'INVALID' })
     await provider.dispose()
   })
 
@@ -314,7 +327,7 @@ describe('DshRuntimeProvider regressions', () => {
     const qPromise = fake
       .triggerQuestion(ref.nativeId, [
         { id: 'q1', question: 'Target env?', options: [{ label: 'staging' }, { label: 'prod' }] },
-        { id: 'q2', question: 'Region?', options: [{ label: 'eu-west-1' }] },
+        { id: 'q2', question: 'Release note?' },
       ])
       .then((ans) => {
         settled = true
@@ -324,7 +337,7 @@ describe('DshRuntimeProvider regressions', () => {
     const snap1 = await provider.snapshot(ref)
     expect(snap1.pendingRequests).toHaveLength(2)
     expect(snap1.pendingRequests[0]?.detail).toMatchObject({ questionId: 'q1', choices: ['staging', 'prod'] })
-    expect(snap1.pendingRequests[1]?.detail).toMatchObject({ questionId: 'q2', choices: ['eu-west-1'] })
+    expect(snap1.pendingRequests[1]?.detail).toMatchObject({ questionId: 'q2', choices: [] })
 
     const first = snap1.pendingRequests[0]
     const second = snap1.pendingRequests[1]
@@ -347,13 +360,13 @@ describe('DshRuntimeProvider regressions', () => {
       nativeRequestId: second.nativeRequestId,
       actionDigest: second.actionDigest,
       generation: second.generation,
-      decision: { action: 'answer', answer: 'us-east-1' },
+      decision: { action: 'answer', answer: 'hotfix-1' },
     })
     expect(r2.status).toBe('accepted')
     expect(await qPromise).toEqual({
       answers: [
         { id: 'q1', selected: ['staging'] },
-        { id: 'q2', selected: [], custom: 'us-east-1' },
+        { id: 'q2', selected: [], custom: 'hotfix-1' },
       ],
     })
     await provider.dispose()

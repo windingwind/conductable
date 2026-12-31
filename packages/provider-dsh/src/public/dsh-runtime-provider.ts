@@ -372,7 +372,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     const rec = this.owned.get(ref.nativeId)
     if (!rec) return makeRejectedReceipt(requestId, 'FORBIDDEN', 'Cannot detach a session not owned by this provider')
     this.owned.delete(ref.nativeId)
-    this.detachedManagedIds.add(ref.nativeId)
+    if (rec.ownership === 'managed') {
+      this.detachedManagedIds.add(ref.nativeId)
+    }
     for (const closed of this.pending.expireAll(ref.id)) {
       this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
     }

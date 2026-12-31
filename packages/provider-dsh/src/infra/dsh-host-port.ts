@@ -103,8 +103,8 @@ export interface DshQuestionItem {
   readonly id: string
   /** Prompt text presented to the decision maker. */
   readonly question: string
-  /** Available choices. */
-  readonly options: readonly { readonly label: string }[]
+  /** Available choices; omitted for free-text questions. */
+  readonly options?: readonly { readonly label: string }[]
 }
 
 /** Documented DSH `user-questions/request` waterfall payload. */

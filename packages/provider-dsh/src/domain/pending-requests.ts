@@ -106,7 +106,7 @@ export class PendingRequestTracker {
       }
       for (const item of req.questions) {
         const nativeRequestId = `dsh-q-${randomUUID()}`
-        const choices = item.options.map((o) => o.label)
+        const choices = (item.options ?? []).map((o) => o.label)
         const detail = { questionId: item.id, question: item.question, choices }
         const pending: PendingRequest = {
           nativeRequestId,
