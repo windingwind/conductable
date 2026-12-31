@@ -20,6 +20,8 @@ const TARGETS = {
   channels: { requirement: 'R06', test: 'E04-channels' },
 }
 const EXIT_CODES = { PASS: 0, FAIL: 1, BLOCKED: 3, NOT_VERIFIED: 3, NOT_APPLICABLE: 3 }
+/** Result fields a driver may set; target identity and mode always come from the dispatcher. */
+const RESULT_FIELDS = ['status', 'expected', 'actual', 'versions', 'environment', 'trace', 'sideEffects', 'notes']
 
 class SmokeDriverError extends Error {
   name = 'SmokeDriverError'
@@ -32,7 +34,7 @@ if (!declared) {
   process.exit(2)
 }
 const outcome = await runTarget(target, declared)
-const { dir } = writeEvidence({ ...declared, mode: 'real', ...outcome })
+const { dir } = writeEvidence({ ...outcome, ...declared, mode: 'real' })
 console.error(`[smoke:${target}] ${outcome.status}. Evidence: ${dir}`)
 process.exit(EXIT_CODES[outcome.status])
 
@@ -62,8 +64,18 @@ function checkResult(result, name) {
   if (!STATUSES.includes(result?.status)) {
     throw new SmokeDriverError(`tests/smoke/${name}.mjs returned an invalid status`)
   }
-  if (result.status === 'PASS' && (result.expected == null || result.actual == null)) {
-    throw new SmokeDriverError(`tests/smoke/${name}.mjs reported PASS without expected/actual observations`)
+  if (result.status === 'PASS' && !(isObservation(result.expected) && isObservation(result.actual))) {
+    throw new SmokeDriverError(`tests/smoke/${name}.mjs reported PASS without JSON expected/actual observations`)
   }
-  return result
+  return Object.fromEntries(RESULT_FIELDS.filter(field => field in result).map(field => [field, result[field]]))
+}
+
+/** True for a non-null value that survives the JSON evidence manifest unchanged. */
+function isObservation(value) {
+  if (value == null) return false
+  try {
+    return JSON.stringify(JSON.parse(JSON.stringify(value))) === JSON.stringify(value)
+  } catch {
+    return false
+  }
 }

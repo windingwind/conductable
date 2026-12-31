@@ -61,6 +61,22 @@ describe('smoke dispatcher', () => {
     expect(JSON.stringify(manifest)).not.toContain('secret-stack')
   })
 
+  it('keeps the declared target identity even if the result carries its own', () => {
+    const { exitCode, manifest } = runCodexSmoke(
+      `${IDS} export async function run() { return { status: 'PASS', expected: 1, actual: 1, test: 'PROV-03', mode: 'fake' } }`,
+    )
+    expect(exitCode).toBe(0)
+    expect(manifest).toMatchObject({ test: 'PROV-02', requirement: 'R01', mode: 'real' })
+  })
+
+  it('turns a PASS whose observation is not JSON into FAIL', () => {
+    const { exitCode, manifest } = runCodexSmoke(
+      `${IDS} export async function run() { return { status: 'PASS', expected: 'x', actual: () => 'x' } }`,
+    )
+    expect(exitCode).toBe(1)
+    expect(manifest.status).toBe('FAIL')
+  })
+
   it('rejects a driver labelled with a different test id', () => {
     const { exitCode, manifest } = runCodexSmoke(
       "export const requirement = 'R01'; export const test = 'PROV-03'; export async function run() { return { status: 'PASS', expected: 1, actual: 1 } }",
