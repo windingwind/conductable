@@ -9,15 +9,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { resolveClaudeConfig } from '../domain/types.js'
-import { ClaudeSdkTransport, buildSubprocessEnv } from './sdk-transport.js'
+import { ClaudeSdkTransport, buildScopedReadEnv, buildSubprocessEnv } from './sdk-transport.js'
 
 describe('ClaudeSdkTransport env allowlist and configDir isolation', () => {
-  it('filters out other providers credentials while preserving allowlisted vars and explicit configDir', () => {
+  it('filters out other providers credentials and cloud USE flags while preserving allowlisted vars and lowercase proxies', () => {
     const env = buildSubprocessEnv('/tmp/child', {
       PATH: '/usr/bin',
       HOME: '/tmp/home',
+      http_proxy: 'http://proxy:8080',
+      https_proxy: 'http://proxy:8443',
+      no_proxy: 'localhost',
       ANTHROPIC_API_KEY: 'fixture-anthropic',
       CLAUDE_CONFIG_DIR: '/tmp/parent',
+      CLAUDE_CODE_USE_BEDROCK: '1',
+      CLAUDE_CODE_USE_VERTEX: '1',
       OPENAI_API_KEY: 'sk-openai-secret',
       DEEPSEEK_API_KEY: 'sk-deepseek-secret',
       TELEGRAM_BOT_TOKEN: 'tg-secret',
@@ -26,13 +31,38 @@ describe('ClaudeSdkTransport env allowlist and configDir isolation', () => {
     })
     expect(env['PATH']).toBe('/usr/bin')
     expect(env['HOME']).toBe('/tmp/home')
+    expect(env['http_proxy']).toBe('http://proxy:8080')
+    expect(env['https_proxy']).toBe('http://proxy:8443')
+    expect(env['no_proxy']).toBe('localhost')
     expect(env['ANTHROPIC_API_KEY']).toBe('fixture-anthropic')
     expect(env['CLAUDE_CONFIG_DIR']).toBe('/tmp/child')
+    expect(env['CLAUDE_CODE_USE_BEDROCK']).toBeUndefined()
+    expect(env['CLAUDE_CODE_USE_VERTEX']).toBeUndefined()
     expect(env['OPENAI_API_KEY']).toBeUndefined()
     expect(env['DEEPSEEK_API_KEY']).toBeUndefined()
     expect(env['TELEGRAM_BOT_TOKEN']).toBeUndefined()
     expect(env['DISCORD_TOKEN']).toBeUndefined()
     expect(env['GITHUB_TOKEN']).toBeUndefined()
+
+    const readEnv = buildScopedReadEnv('/tmp/child', {
+      PATH: '/usr/bin',
+      HOME: '/tmp/home',
+      ANTHROPIC_API_KEY: 'fixture-anthropic',
+    })
+    expect(readEnv).toEqual({ CLAUDE_CONFIG_DIR: '/tmp/child', PATH: '/usr/bin', HOME: '/tmp/home' })
+  })
+
+  it('rejects persistPendingSession when no durable configDir or CLAUDE_CONFIG_DIR is configured', async () => {
+    const original = process.env['CLAUDE_CONFIG_DIR']
+    delete process.env['CLAUDE_CONFIG_DIR']
+    try {
+      const transport = new ClaudeSdkTransport(resolveClaudeConfig({}))
+      await expect(
+        transport.persistPendingSession({ nativeId: '22222222-2222-4222-8222-222222222222', cwd: '/tmp/ws' }),
+      ).rejects.toMatchObject({ name: 'PersistenceUnavailableError', code: 'UNAVAILABLE' })
+    } finally {
+      if (original !== undefined) process.env['CLAUDE_CONFIG_DIR'] = original
+    }
   })
 
   it('persists pre-turn pending sessions under configDir and rediscovers without mutating host process.env', async () => {

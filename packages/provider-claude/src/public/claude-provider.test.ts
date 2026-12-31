@@ -339,6 +339,7 @@ describe('ClaudeRuntimeProvider', () => {
       initialPrompt: 'hello',
     })
     expect(createReceipt.status).toBe('accepted')
+    if (createReceipt.data?.sessionRef) await waitForIdle(provider, createReceipt.data.sessionRef)
     const settledForCreate = events.filter((e) => e.kind === 'command.settled' && e.requestId === createReqId)
     expect(settledForCreate).toHaveLength(1)
   })
@@ -369,5 +370,93 @@ describe('ClaudeRuntimeProvider', () => {
     })
     expect(rejected.status).toBe('rejected')
     expect(rejected.error?.code).toBe('UNAVAILABLE')
+  })
+
+  it('M12: reentrant detach from synchronous turn.completed subscriber still settles create/send exactly once', async () => {
+    const fake = makeFakeTransport()
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    let detachTriggered = false
+    provider.subscribe((e) => {
+      events.push(e)
+      if (e.kind === 'turn.completed' && !detachTriggered) {
+        detachTriggered = true
+        void provider.execute(e.sessionRef, { kind: 'detach', requestId: asRequestId('reentrant-detach') })
+      }
+    })
+
+    const reqId = asRequestId('create-reentrant')
+    const receipt = await provider.create({
+      requestId: reqId,
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hi',
+    })
+    expect(receipt.status).toBe('accepted')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === reqId)).toHaveLength(1)
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'reentrant-detach')).toHaveLength(1)
+  })
+
+  it('M13: preserves pending provenance across rediscovery (uses sessionId on first SDK turn, resume thereafter)', async () => {
+    const fake = makeFakeTransport()
+    const provider1 = new ClaudeRuntimeProvider(fake.transport)
+    const ref = await createManaged(provider1, 'create-pending')
+    expect((await provider1.snapshot(ref)).metadata).toEqual({ nativeSessionState: 'pending' })
+    fake.persisted.push({ nativeId: ref.nativeId, cwd: '/tmp/ws', pending: true })
+    provider1.dispose()
+
+    const provider2 = new ClaudeRuntimeProvider(fake.transport)
+    const page = await provider2.discover({ workspaceRoot: '/tmp/ws' })
+    expect(page.items[0]?.metadata).toEqual({ nativeSessionState: 'pending' })
+    await provider2.execute(ref, { kind: 'resume', requestId: asRequestId('adopt-pending'), adopt: true })
+    await provider2.execute(ref, { kind: 'send', requestId: asRequestId('first-turn'), content: 'hello' })
+    await waitForIdle(provider2, ref)
+    expect(fake.turns[0]?.params.sessionId).toBe(ref.nativeId)
+    expect(fake.turns[0]?.params.resumeNativeId).toBeUndefined()
+
+    await provider2.execute(ref, { kind: 'send', requestId: asRequestId('second-turn'), content: 'again' })
+    await waitForIdle(provider2, ref)
+    expect(fake.turns[1]?.params.sessionId).toBeUndefined()
+    expect(fake.turns[1]?.params.resumeNativeId).toBe(ref.nativeId)
+  })
+
+  it('M13: separates bounded init confirmation from terminal settlement for held streams', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport, { initTimeoutMs: 40 })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    // Case 1: stream emits init then stays open -> create() returns accepted promptly while turn stays running.
+    const createPromise = provider.create({
+      requestId: asRequestId('held-after-init'),
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'stream',
+    })
+    await new Promise((r) => setTimeout(r, 5))
+    const t1 = fake.turns[0]
+    if (!t1 || !t1.params.sessionId) throw new Error('expected turn 1 with sessionId')
+    t1.push({ kind: 'init', nativeSessionId: t1.params.sessionId })
+    const receipt1 = await createPromise
+    expect(receipt1.status).toBe('accepted')
+    const createdRef = receipt1.data?.sessionRef
+    if (!createdRef) throw new Error('expected sessionRef on accepted create')
+    expect((await provider.snapshot(createdRef)).activity).toBe('running')
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'held-after-init')).toHaveLength(0)
+
+    t1.push({ kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' })
+    t1.finish()
+    await waitForIdle(provider, createdRef)
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'held-after-init')).toHaveLength(1)
+
+    // Case 2: stream never emits init -> create() returns IN_DOUBT after initTimeoutMs without hanging.
+    const receipt2 = await provider.create({
+      requestId: asRequestId('held-no-init'),
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hang',
+    })
+    expect(receipt2.status).toBe('in-doubt')
+    expect(receipt2.error?.code).toBe('IN_DOUBT')
+    provider.dispose()
   })
 })

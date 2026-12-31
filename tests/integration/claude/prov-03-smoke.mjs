@@ -104,16 +104,36 @@ async function sendAndAwaitSettled(provider, ref, requestId, content, timeoutMs 
   }
 }
 
-async function runInterruptStep(provider, ref) {
+/** Pure interrupt evidence evaluator for PROV-03 (M16): natural completion before interrupt is a non-pass. */
+export function evaluateInterruptEvidence(ev) {
+  return (
+    ev.sendAccepted === true &&
+    typeof ev.liveExecutionId === 'string' &&
+    ev.liveExecutionId.length > 0 &&
+    ev.interruptReceiptStatus === 'accepted' &&
+    ev.turnCompletedExecutionId === ev.liveExecutionId &&
+    ev.turnCompletedOutcome === 'interrupted'
+  )
+}
+
+async function runInterruptStep(provider, ref, trace) {
   const reqId = asRequestId('prov03-turn-3-interrupt')
-  let resolveSettled = null
-  const settledPromise = new Promise((r) => {
-    resolveSettled = r
+  let liveExecution = null
+  let turnCompleted = null
+  let resolveDone = null
+  const donePromise = new Promise((r) => {
+    resolveDone = r
   })
   const dispose = provider.subscribe((ev) => {
-    if (ev.kind === 'command.settled' && ev.requestId === reqId && resolveSettled) {
-      resolveSettled(ev)
-      resolveSettled = null
+    if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution && !liveExecution) {
+      liveExecution = ev.observation.execution
+    }
+    if (ev.kind === 'turn.completed' && liveExecution && ev.execution.nativeExecutionId === liveExecution.nativeExecutionId) {
+      turnCompleted = ev
+      if (resolveDone) {
+        resolveDone()
+        resolveDone = null
+      }
     }
   })
   try {
@@ -126,13 +146,20 @@ async function runInterruptStep(provider, ref) {
     const intReceipt = await provider.execute(ref, {
       kind: 'interrupt',
       requestId: asRequestId('prov03-interrupt'),
+      ...(liveExecution ? { execution: liveExecution } : {}),
       reason: 'PROV-03 interrupt verification',
     })
-    const settled = await Promise.race([
-      settledPromise,
-      new Promise((r) => setTimeout(() => r(null), 30_000)),
-    ])
-    return { sendAccepted: sendReceipt.status === 'accepted', interruptAccepted: intReceipt.status === 'accepted', settled }
+    await Promise.race([donePromise, new Promise((r) => setTimeout(r, 30_000))])
+    const evidence = {
+      sendAccepted: sendReceipt.status === 'accepted',
+      liveExecutionId: liveExecution?.nativeExecutionId ?? null,
+      interruptReceiptStatus: intReceipt.status,
+      turnCompletedExecutionId: turnCompleted?.execution?.nativeExecutionId ?? null,
+      turnCompletedOutcome: turnCompleted?.outcome ?? null,
+    }
+    trace.push({ phase: 'prov03_interrupt', ...evidence })
+    writeLine(`[PROV-03] Interrupt evidence: ${JSON.stringify(evidence)}`)
+    return evidence
   } finally {
     dispose()
   }
@@ -323,7 +350,7 @@ export async function runProv03Smoke(options = {}) {
     await Promise.all(stats.pendingResolves)
 
     writeLine('[PROV-03] Step 3: real interrupt on in-flight turn')
-    interruptRes = await runInterruptStep(provider, ref)
+    interruptRes = await runInterruptStep(provider, ref, trace)
     persistedBeforeRestart = await sdk.getSessionMessages(ref.nativeId, { dir: ws })
   } finally {
     provider.dispose()
@@ -353,7 +380,7 @@ export async function runProv03Smoke(options = {}) {
     resolveRequestAllowedExactWrite:
       stats.expectedWritesApproved === 1 && existsSync(allowFile) && readFileSync(allowFile, 'utf8') === 'SMOKE_OK',
     resolveRequestDeniedExactWrite: stats.expectedWritesDenied === 1 && !existsSync(denyFile),
-    interruptAcceptedAndSettled: interruptRes.sendAccepted && interruptRes.interruptAccepted && Boolean(interruptRes.settled),
+    interruptAcceptedAndSettled: evaluateInterruptEvidence(interruptRes),
     realProcessRestartRediscoveredSameRef: child.ok === true && child.rediscoveredSameSessionRef === true && child.adoptAccepted === true,
     codewordRecalledInFreshProcessReply:
       child.turn4Completed === true &&

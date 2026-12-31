@@ -125,6 +125,7 @@ export function toSessionObservation(
     confidence,
     generation,
     ...(sequence !== undefined ? { sequence } : {}),
+    ...(!record.hasInitializedSdk ? { metadata: { nativeSessionState: 'pending' } } : {}),
   }
 }
 

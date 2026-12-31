@@ -15,7 +15,7 @@ import {
   parseScenarioArg,
 } from './p0-b-policy.mjs'
 import { redactValue, summarizeMessage } from './p0-b-support.mjs'
-import { decideProv03Approval } from './prov-03-smoke.mjs'
+import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 
 describe('P0-B scoped approval policy', () => {
   const ws = '/tmp/conductable-p0b-ws'
@@ -200,5 +200,47 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         spec,
       ),
     ).toEqual({ action: 'approve', kind: 'mcp_allow' })
+  })
+
+  it('M16: rejects natural completion before interrupt and requires interrupted outcome for the exact live execution', () => {
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'accepted',
+        turnCompletedExecutionId: 'sess:turn-3',
+        turnCompletedOutcome: 'completed',
+      }),
+    ).toBe(false)
+
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'rejected',
+        turnCompletedExecutionId: 'sess:turn-3',
+        turnCompletedOutcome: 'interrupted',
+      }),
+    ).toBe(false)
+
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'accepted',
+        turnCompletedExecutionId: 'sess:turn-2',
+        turnCompletedOutcome: 'interrupted',
+      }),
+    ).toBe(false)
+
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'accepted',
+        turnCompletedExecutionId: 'sess:turn-3',
+        turnCompletedOutcome: 'interrupted',
+      }),
+    ).toBe(true)
   })
 })

@@ -55,7 +55,7 @@ import {
   type ResolvedClaudeProviderConfig,
 } from '../domain/types.js'
 import { evaluateCapability, matchesDiscoverQuery, rejectReceipt } from './capabilities.js'
-import { runClaudeTurn, type ProviderEventPayload } from './turn-runner.js'
+import { awaitBoundedInit, runClaudeTurn, type ProviderEventPayload } from './turn-runner.js'
 
 /** `RuntimeProviderV1` adapter backed by Claude Agent SDK (or an injected test transport). */
 export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
@@ -104,7 +104,9 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       const persisted = await this.transport.discoverPersisted(query?.workspaceRoot)
       for (const item of persisted) {
         if (!this.store.get(item.nativeId)) {
-          this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title)
+          this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title, {
+            pending: item.pending === true,
+          })
         }
       }
     }
@@ -222,11 +224,16 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Registers an external/discovered session as read-only (`observed`) without taking ownership. */
-  seedObservedSession(nativeId: string, workspace: WorkspaceRef, title?: string): SessionRef {
+  seedObservedSession(
+    nativeId: string,
+    workspace: WorkspaceRef,
+    title?: string,
+    options?: { readonly pending?: boolean },
+  ): SessionRef {
     const ref = makeSessionRef(this.config.providerInstanceId, asNativeSessionId(nativeId))
     this.store.set({
       ref,
-      hasInitializedSdk: true,
+      hasInitializedSdk: options?.pending !== true,
       lifecycle: 'cold',
       ownership: 'observed',
       activity: 'idle',
@@ -302,7 +309,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       case 'send':
         return this.handleSend(record, cmd.requestId, cmd.content)
       case 'interrupt':
-        return this.handleInterrupt(record, cmd.requestId)
+        return this.handleInterrupt(record, cmd.requestId, cmd.execution)
       case 'detach':
         return this.handleDetach(record, cmd.requestId)
       case 'resolveRequest':
@@ -331,8 +338,22 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     return { requestId, status: 'accepted' }
   }
 
-  private async handleInterrupt(record: ClaudeSessionRecord, requestId: RequestId): Promise<CommandReceiptV1> {
-    if (record.activeTurn) await record.activeTurn.interrupt()
+  private async handleInterrupt(
+    record: ClaudeSessionRecord,
+    requestId: RequestId,
+    targetExecution?: ExecutionRef,
+  ): Promise<CommandReceiptV1> {
+    if (!record.activeTurn || !record.execution) {
+      return rejectReceipt(requestId, 'UNAVAILABLE', 'No active Claude turn to interrupt.', {
+        nativeId: record.ref.nativeId,
+      })
+    }
+    if (targetExecution && targetExecution.nativeExecutionId !== record.execution.nativeExecutionId) {
+      return rejectReceipt(requestId, 'CONFLICT', 'Target execution is not the active Claude turn.', {
+        nativeId: record.ref.nativeId,
+      })
+    }
+    await record.activeTurn.interrupt()
     this.emit({ kind: 'command.settled', requestId, outcome: 'completed', sessionRef: record.ref })
     return { requestId, status: 'accepted' }
   }
@@ -393,26 +414,34 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     this.store.set(record)
     this.emitObserved(record, 'native-event')
-    await this.dispatchTurn(record, requestId, initialPrompt)
-    if (!record.hasInitializedSdk) {
+    const initStatus = await awaitBoundedInit(this.config.initTimeoutMs, (onInit) =>
+      this.dispatchTurn(record, requestId, initialPrompt, onInit),
+    )
+    if (initStatus !== 'confirmed') {
       return {
         requestId,
         status: 'in-doubt',
-        error: conductableError('IN_DOUBT', 'Initial Claude turn did not confirm session persistence.', {
+        error: conductableError('IN_DOUBT', 'Initial Claude turn did not confirm session persistence in time.', {
           nativeId: record.ref.nativeId,
+          reason: initStatus,
         }),
       }
     }
     const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
       requestId,
       status: 'accepted',
-      data: { sessionRef: record.ref },
+      data: { sessionRef: record.ref, ...(record.execution ? { execution: record.execution } : {}) },
     }
     this.store.setCreateReceipt(requestId, receipt)
     return receipt
   }
 
-  private dispatchTurn(record: ClaudeSessionRecord, requestId: RequestId, prompt: string): Promise<void> {
+  private dispatchTurn(
+    record: ClaudeSessionRecord,
+    requestId: RequestId,
+    prompt: string,
+    onInit?: () => void,
+  ): Promise<void> {
     return runClaudeTurn(
       {
         providerInstanceId: this.config.providerInstanceId,
@@ -425,6 +454,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         emitObserved: (rec, source) => this.emitObserved(rec, source),
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
         onInitConfirmed: (rec) => {
+          onInit?.()
           void this.transport.clearPendingSession?.(rec.ref.nativeId).catch(() => undefined)
         },
       },

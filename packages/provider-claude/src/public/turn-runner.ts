@@ -72,21 +72,46 @@ export async function runClaudeTurn(
       if (event.kind === 'result') sawTerminalResult = true
       outcome = applyStreamEvent(host, record, turnGen, execution, event, outcome)
     }
-    if (!isCurrent()) return
+    if (!claimTurnSettlement(host, record, turnGen, execution, requestId, handle)) return
     settleTurnStreamEnd(host, record, execution, requestId, sawTerminalResult, outcome)
+    host.emitObserved(record, 'native-event')
   } catch (err) {
-    if (!isCurrent()) return
+    if (!claimTurnSettlement(host, record, turnGen, execution, requestId, handle)) return
     handleTurnFailure(host, record, execution, requestId, err)
+    host.emitObserved(record, 'native-event')
   } finally {
     handle?.close()
     if (isCurrent()) {
-      if (record.activeTurn === handle) record.activeTurn = null
-      if (record.execution === execution) record.execution = null
-      if (record.activeRequestId === requestId) record.activeRequestId = null
-      record.activity = 'idle'
+      clearTurnState(record, execution, requestId, handle)
       host.emitObserved(record, 'native-event')
     }
   }
+}
+
+/** Atomically clears active turn state before publishing completion callbacks (M12 reentrant detach). */
+function claimTurnSettlement(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  turnGen: number,
+  execution: ExecutionRef,
+  requestId: RequestId,
+  handle: ClaudeTurnHandle | null,
+): boolean {
+  if (!host.isCurrentTurn(record, turnGen, execution)) return false
+  clearTurnState(record, execution, requestId, handle)
+  return true
+}
+
+function clearTurnState(
+  record: ClaudeSessionRecord,
+  execution: ExecutionRef,
+  requestId: RequestId,
+  handle: ClaudeTurnHandle | null,
+): void {
+  if (record.activeTurn === handle) record.activeTurn = null
+  if (record.execution === execution) record.execution = null
+  if (record.activeRequestId === requestId) record.activeRequestId = null
+  record.activity = 'idle'
 }
 
 function beginTurnExecution(
@@ -187,10 +212,14 @@ function applyStreamEvent(
       host.emitObserved(record, 'hook')
       return currentOutcome
     case 'result':
-      if (event.isError) return 'failed'
-      if (event.terminalReason === 'aborted_streaming' || event.terminalReason === 'aborted_tools') {
+      if (
+        event.stopReason === 'interrupted' ||
+        event.terminalReason === 'aborted_streaming' ||
+        event.terminalReason === 'aborted_tools'
+      ) {
         return 'interrupted'
       }
+      if (event.isError) return 'failed'
       return 'completed'
   }
 }
@@ -228,14 +257,41 @@ function handleTurnFailure(
   requestId: RequestId,
   err: unknown,
 ): void {
+  host.expireSessionRequests(record.ref.nativeId)
+  if (err instanceof Error && err.name === 'AbortError') {
+    host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'interrupted' })
+    host.emit({ kind: 'command.settled', requestId, outcome: 'completed', execution, sessionRef: record.ref })
+    return
+  }
   host.logger.warn('claude-provider turn failed', {
     nativeId: record.ref.nativeId,
     reason: err instanceof Error ? err.name : 'unknown',
   })
-  host.expireSessionRequests(record.ref.nativeId)
   const error = conductableError('UNAVAILABLE', 'Claude turn terminated unexpectedly.', {
     nativeId: record.ref.nativeId,
   })
   host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'failed', error })
   host.emit({ kind: 'command.settled', requestId, outcome: 'in-doubt', execution, error, sessionRef: record.ref })
+}
+
+/** Waits up to `timeoutMs` for SDK `init` confirmation while the turn stream runs independently. */
+export async function awaitBoundedInit(
+  timeoutMs: number,
+  startTurn: (onInit: () => void) => Promise<void>,
+): Promise<'confirmed' | 'ended' | 'timeout'> {
+  let resolveGate: ((status: 'confirmed' | 'ended' | 'timeout') => void) | null = null
+  const gate = new Promise<'confirmed' | 'ended' | 'timeout'>((resolve) => {
+    resolveGate = resolve
+  })
+  const signal = (status: 'confirmed' | 'ended' | 'timeout') => {
+    if (!resolveGate) return
+    const fn = resolveGate
+    resolveGate = null
+    fn(status)
+  }
+  const timer = setTimeout(() => signal('timeout'), timeoutMs)
+  void startTurn(() => signal('confirmed')).finally(() => signal('ended'))
+  const result = await gate
+  clearTimeout(timer)
+  return result
 }

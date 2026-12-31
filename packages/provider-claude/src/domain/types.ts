@@ -54,6 +54,8 @@ export interface ClaudeProviderConfig {
   readonly defaultWorkspace?: WorkspaceRef
   /** Optional in-process SDK MCP server configs injected into every managed turn. */
   readonly mcpServers?: Readonly<Record<string, unknown>>
+  /** Maximum ms `create({ initialPrompt })` waits for SDK `init` before returning `IN_DOUBT` (default: `15000`). */
+  readonly initTimeoutMs?: number
 }
 
 /** Resolved, immutable configuration with all defaults applied once at construction. */
@@ -76,6 +78,8 @@ export interface ResolvedClaudeProviderConfig {
   readonly defaultWorkspace: WorkspaceRef | null
   /** In-process SDK MCP server configs. */
   readonly mcpServers: Readonly<Record<string, unknown>>
+  /** Maximum ms `create({ initialPrompt })` waits for SDK `init` confirmation. */
+  readonly initTimeoutMs: number
 }
 
 /** Pinned SDK / bundled CLI runtime version identifier reported in `ProviderDescriptorV1`. */
@@ -108,6 +112,7 @@ export const DEFAULT_CLAUDE_PROVIDER_CONFIG: ResolvedClaudeProviderConfig = {
   configDir: null,
   defaultWorkspace: null,
   mcpServers: {},
+  initTimeoutMs: 15_000,
 }
 
 /** Resolves optional user config into a fully defaulted immutable config record. */
@@ -122,6 +127,7 @@ export function resolveClaudeConfig(input?: ClaudeProviderConfig): ResolvedClaud
     configDir: input?.configDir ?? null,
     defaultWorkspace: input?.defaultWorkspace ?? null,
     mcpServers: input?.mcpServers ? { ...input.mcpServers } : DEFAULT_CLAUDE_PROVIDER_CONFIG.mcpServers,
+    initTimeoutMs: input?.initTimeoutMs ?? DEFAULT_CLAUDE_PROVIDER_CONFIG.initTimeoutMs,
   }
 }
 
@@ -212,6 +218,8 @@ export interface PersistedClaudeSession {
   readonly cwd: string
   /** Optional human-readable session title. */
   readonly title?: string
+  /** True when discovered from pre-turn pending storage (no native SDK transcript yet). */
+  readonly pending?: boolean
 }
 
 /** Injected transport seam decoupling `ClaudeRuntimeProvider` from SDK subprocess I/O. */
