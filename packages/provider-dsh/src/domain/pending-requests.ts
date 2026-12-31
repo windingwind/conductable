@@ -1,10 +1,11 @@
 /**
  * Volatile in-memory pending native request tracker for DSH approvals and user questions.
  *
- * P0-E proved DSH native approvals are runtime-only and never survive host restart. This tracker
- * binds each live callback to `(nativeRequestId, actionDigest, generation)`, rejects mismatches,
- * and safely expires all pending entries on session detach or provider reload/dispose.
+ * Assigns a fresh cryptographic UUID to every volatile request so a decision from before a
+ * provider reload/recreate can never settle a new request (AGENTS.md). Multi-question batches
+ * expose one `PendingRequest` per question with its choices and settle only once all items answer.
  */
+import { randomUUID } from 'node:crypto'
 import { conductableError, type ConductableErrorV1 } from '@conductable/api-v1/common'
 import type { PendingRequest, RequestDecisionV1, SessionRef } from '@conductable/api-v1/session'
 import type {
@@ -15,24 +16,36 @@ import type {
 } from '../infra/dsh-host-port.js'
 import { computeActionDigest, nowIso } from './action-digest.js'
 
-type SettlementCallback =
-  | { readonly kind: 'approval'; readonly resolve: (outcome: DshApprovalOutcome) => void }
-  | { readonly kind: 'question'; readonly resolve: (answer: DshUserQuestionAnswer) => void }
-
-interface TrackedRequest {
-  readonly request: PendingRequest
-  readonly callback: SettlementCallback
+interface QuestionBatchState {
+  readonly itemIds: readonly string[]
+  readonly requestIds: readonly string[]
+  readonly answers: Map<string, { readonly id: string; readonly selected: readonly string[]; readonly custom?: string }>
+  readonly resolve: (answer: DshUserQuestionAnswer) => void
+  settled: boolean
 }
+
+type TrackedEntry =
+  | {
+      readonly kind: 'approval'
+      readonly request: PendingRequest
+      readonly resolve: (outcome: DshApprovalOutcome) => void
+    }
+  | {
+      readonly kind: 'question-item'
+      readonly request: PendingRequest
+      readonly questionId: string
+      readonly choices: readonly string[]
+      readonly batch: QuestionBatchState
+    }
 
 /** Result of attempting to resolve a tracked volatile native request. */
 export type ResolveRequestResult =
   | { readonly ok: true; readonly request: PendingRequest }
   | { readonly ok: false; readonly error: ConductableErrorV1 }
 
-/** Tracks live DSH approval and user-question waterfall promises with digest/generation fencing. */
+/** Tracks live DSH approval and user-question waterfall promises with UUID + digest/generation fencing. */
 export class PendingRequestTracker {
-  private counter = 0
-  private readonly entries = new Map<string, TrackedRequest>()
+  private readonly entries = new Map<string, TrackedEntry>()
 
   /** Registers an incoming DSH approval waterfall and returns its `PendingRequest` + promise. */
   openApproval(
@@ -41,7 +54,7 @@ export class PendingRequestTracker {
     req: DshApprovalRequest,
     onExpired: (closed: PendingRequest) => void,
   ): { readonly pending: PendingRequest; readonly promise: Promise<DshApprovalOutcome> } {
-    const nativeRequestId = `dsh-appr-${generation}-${++this.counter}`
+    const nativeRequestId = `dsh-appr-${randomUUID()}`
     const detail = {
       toolName: req.toolName,
       ...(req.callId !== undefined ? { callId: req.callId } : {}),
@@ -59,7 +72,7 @@ export class PendingRequestTracker {
       detail,
     }
     const promise = new Promise<DshApprovalOutcome>((resolve) => {
-      this.entries.set(nativeRequestId, { request: pending, callback: { kind: 'approval', resolve } })
+      this.entries.set(nativeRequestId, { kind: 'approval', request: pending, resolve })
       req.signal?.addEventListener(
         'abort',
         () => {
@@ -73,41 +86,63 @@ export class PendingRequestTracker {
     return { pending, promise }
   }
 
-  /** Registers an incoming DSH user-question waterfall and returns its `PendingRequest` + promise. */
+  /** Registers a DSH user-question batch as one `PendingRequest` per question, preserving all choices. */
   openQuestion(
     sessionRef: SessionRef,
     generation: number,
     req: DshUserQuestionRequest,
     onExpired: (closed: PendingRequest) => void,
-  ): { readonly pending: PendingRequest; readonly promise: Promise<DshUserQuestionAnswer> } {
-    const nativeRequestId = `dsh-q-${generation}-${++this.counter}`
-    const detail = {
-      questions: req.questions.map((q) => ({ id: q.id, question: q.question })),
-    }
-    const pending: PendingRequest = {
-      nativeRequestId,
-      sessionRef,
-      kind: 'question',
-      status: 'pending',
-      actionDigest: computeActionDigest('question', detail),
-      summary: req.questions[0]?.question ?? 'Answer user question',
-      generation,
-      createdAt: nowIso(),
-      detail,
-    }
+  ): { readonly pending: readonly PendingRequest[]; readonly promise: Promise<DshUserQuestionAnswer> } {
+    const pendingList: PendingRequest[] = []
+    const itemIds = req.questions.map((q) => q.id)
+    const requestIds: string[] = []
     const promise = new Promise<DshUserQuestionAnswer>((resolve) => {
-      this.entries.set(nativeRequestId, { request: pending, callback: { kind: 'question', resolve } })
+      const batch: QuestionBatchState = {
+        itemIds,
+        requestIds,
+        answers: new Map(),
+        resolve,
+        settled: false,
+      }
+      for (const item of req.questions) {
+        const nativeRequestId = `dsh-q-${randomUUID()}`
+        const choices = item.options.map((o) => o.label)
+        const detail = { questionId: item.id, question: item.question, choices }
+        const pending: PendingRequest = {
+          nativeRequestId,
+          sessionRef,
+          kind: 'question',
+          status: 'pending',
+          actionDigest: computeActionDigest('question', detail),
+          summary: item.question,
+          generation,
+          createdAt: nowIso(),
+          detail,
+        }
+        requestIds.push(nativeRequestId)
+        pendingList.push(pending)
+        this.entries.set(nativeRequestId, {
+          kind: 'question-item',
+          request: pending,
+          questionId: item.id,
+          choices,
+          batch,
+        })
+      }
+      if (req.questions.length === 0) {
+        batch.settled = true
+        resolve({ answers: [] })
+        return
+      }
       req.signal?.addEventListener(
         'abort',
         () => {
-          if (!this.entries.delete(nativeRequestId)) return
-          resolve({ answers: [] })
-          onExpired({ ...pending, status: 'expired' })
+          this.expireBatch(batch, onExpired)
         },
         { once: true },
       )
     })
-    return { pending, promise }
+    return { pending: pendingList, promise }
   }
 
   /** Returns all currently pending native requests for `sessionId`. */
@@ -138,14 +173,10 @@ export class PendingRequestTracker {
       return { ok: false, error: conductableError('CONFLICT', 'Pending native request actionDigest mismatch') }
     }
     this.entries.delete(nativeRequestId)
-    if (tracked.callback.kind === 'approval') {
-      tracked.callback.resolve(decision.action === 'approve' ? 'allowed-once' : 'rejected')
+    if (tracked.kind === 'approval') {
+      tracked.resolve(decision.action === 'approve' ? 'allowed-once' : 'rejected')
     } else {
-      const firstId =
-        ((tracked.request.detail?.['questions'] as { id: string }[] | undefined)?.[0]?.id) ?? 'q1'
-      tracked.callback.resolve({
-        answers: [{ id: firstId, selected: [], ...(decision.answer ? { custom: decision.answer } : {}) }],
-      })
+      this.recordQuestionAnswer(tracked, decision)
     }
     return { ok: true, request: { ...tracked.request, status: 'resolved' } }
   }
@@ -153,13 +184,52 @@ export class PendingRequestTracker {
   /** Expires all pending requests matching `sessionId` (or every pending request if omitted). */
   expireAll(sessionId?: string): PendingRequest[] {
     const expired: PendingRequest[] = []
+    const settledBatches = new Set<QuestionBatchState>()
     for (const [id, tracked] of Array.from(this.entries.entries())) {
       if (sessionId !== undefined && tracked.request.sessionRef.id !== sessionId) continue
       this.entries.delete(id)
-      if (tracked.callback.kind === 'approval') tracked.callback.resolve('cancelled')
-      else tracked.callback.resolve({ answers: [] })
+      if (tracked.kind === 'approval') {
+        tracked.resolve('cancelled')
+      } else if (!tracked.batch.settled && !settledBatches.has(tracked.batch)) {
+        tracked.batch.settled = true
+        settledBatches.add(tracked.batch)
+        tracked.batch.resolve({ answers: [] })
+      }
       expired.push({ ...tracked.request, status: 'expired' })
     }
     return expired
+  }
+
+  private recordQuestionAnswer(
+    entry: Extract<TrackedEntry, { kind: 'question-item' }>,
+    decision: RequestDecisionV1,
+  ): void {
+    const answerText = decision.answer ?? ''
+    const matchedChoice = entry.choices.includes(answerText)
+    entry.batch.answers.set(entry.questionId, {
+      id: entry.questionId,
+      selected: matchedChoice ? [answerText] : [],
+      ...(!matchedChoice && answerText.length > 0 ? { custom: answerText } : {}),
+    })
+    if (entry.batch.settled || entry.batch.answers.size < entry.batch.itemIds.length) return
+    entry.batch.settled = true
+    const ordered = entry.batch.itemIds.map(
+      (id) => entry.batch.answers.get(id) ?? { id, selected: [] },
+    )
+    entry.batch.resolve({ answers: ordered })
+  }
+
+  private expireBatch(batch: QuestionBatchState, onExpired: (closed: PendingRequest) => void): void {
+    if (batch.settled) return
+    batch.settled = true
+    const expiredItems: PendingRequest[] = []
+    for (const reqId of batch.requestIds) {
+      const entry = this.entries.get(reqId)
+      if (!entry) continue
+      this.entries.delete(reqId)
+      expiredItems.push({ ...entry.request, status: 'expired' })
+    }
+    batch.resolve({ answers: [] })
+    for (const closed of expiredItems) onExpired(closed)
   }
 }

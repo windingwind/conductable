@@ -20,6 +20,7 @@ import { waitForProbeTrace, writeProbePlugin, writeRedactedTraceFixture } from '
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const PROVIDER_DSH_DIR = join(REPO_ROOT, 'packages', 'provider-dsh')
 const PROVIDER_DSH_ENTRY_URL = pathToFileURL(join(PROVIDER_DSH_DIR, 'lib', 'index.js')).href
+const EXPECTED_DSH_VERSION = process.env.DSH_EXPECTED_VERSION ?? '0.4.1-alpha.1'
 
 const PROV_01_DRIVER_CODE = `
 import { appendFileSync } from 'node:fs'
@@ -175,14 +176,16 @@ export function apply(ctx) {
         goodResolveStatus: goodResolve.status,
       })
 
-      // 5. Detach + resume preserves nativeId
+      // 5. Detach + cold history + resume preserves nativeId
       const detachReceipt = await provider.execute(ref, { kind: 'detach', requestId: 'prov01-detach-1' })
       const coldSnap = await provider.snapshot(ref)
+      const coldHist = await provider.history(ref)
       const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: 'prov01-resume-1' })
       const liveSnap = await provider.snapshot(ref)
       record(tracePath, 'prov-01/detach-resume', {
         detachStatus: detachReceipt.status,
         coldLifecycle: coldSnap.lifecycle,
+        coldHistoryCount: coldHist.items.length,
         resumeStatus: resumeReceipt.status,
         resumedLifecycle: liveSnap.lifecycle,
         nativeIdPreserved: liveSnap.ref.nativeId === ref.nativeId,
@@ -229,6 +232,7 @@ describe('PROV-01: real-host smoke for @conductable/provider-dsh on pinned DSH 0
 
   it('passes end-to-end PROV-01 flow on pinned DSH 0.4.1-alpha.1 and writes redacted trace', async () => {
     const version = getDshVersion()
+    expect(version).toBe(EXPECTED_DSH_VERSION)
     const host = await createIsolatedDshHost({ prefix: 'prov-01-smoke' })
     hosts.push(host)
 
@@ -272,6 +276,7 @@ describe('PROV-01: real-host smoke for @conductable/provider-dsh on pinned DSH 0
     const detachResume = events.find((e) => e.event === 'prov-01/detach-resume')
     expect(detachResume?.detachStatus).toBe('accepted')
     expect(detachResume?.coldLifecycle).toBe('cold')
+    expect(Number(detachResume?.coldHistoryCount)).toBeGreaterThanOrEqual(2)
     expect(detachResume?.resumeStatus).toBe('accepted')
     expect(detachResume?.resumedLifecycle).toBe('live')
     expect(detachResume?.nativeIdPreserved).toBe(true)

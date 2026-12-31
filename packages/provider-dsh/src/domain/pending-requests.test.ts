@@ -80,6 +80,8 @@ describe('PendingRequestTracker', () => {
       { agent: FAKE_AGENT, questions: [{ id: 'q1', question: 'Env?', options: [{ label: 'staging' }] }] },
       () => {},
     )
+    expect(q.pending).toHaveLength(1)
+    expect(q.pending[0]?.detail).toMatchObject({ questionId: 'q1', choices: ['staging'] })
     const closedAll = tracker.expireAll()
     expect(closedAll).toHaveLength(1)
     expect(await q.promise).toEqual({ answers: [] })

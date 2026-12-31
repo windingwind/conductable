@@ -36,6 +36,7 @@ function createFakeDshHostPort(): {
   let idCounter = 0
   const live = new Map<string, FakeAgentRecord>()
   const persisted = new Map<string, DshPersistedSnapshot>()
+  const persistedEvents = new Map<string, DshSessionEvent[]>()
   const statusListeners = new Set<(agent: DshAgent, status: 'idle' | 'running') => void>()
   const approvalListeners = new Set<
     (req: DshApprovalRequest) => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'> | undefined
@@ -121,14 +122,14 @@ function createFakeDshHostPort(): {
     },
     async resumeAgent(sessionId) {
       const snap = persisted.get(sessionId)
-      if (!snap) throw new Error(`Session not found: ${sessionId}`)
+      if (!snap) throw new RangeError(`Session not found: ${sessionId}`)
       const existing = live.get(sessionId)
       if (existing) return makeHandle(existing)
       const rec: FakeAgentRecord = {
         id: sessionId,
         ...(snap.cwd !== undefined ? { cwd: snap.cwd } : {}),
         status: 'idle',
-        events: [],
+        events: [...(persistedEvents.get(sessionId) ?? [])],
         disposed: false,
         lastTurnPromise: Promise.resolve(),
       }
@@ -148,11 +149,15 @@ function createFakeDshHostPort(): {
     async statPersistedSession(sessionId) {
       return persisted.get(sessionId)
     },
+    async readPersistedEvents(sessionId) {
+      return [...(persistedEvents.get(sessionId) ?? [])]
+    },
     async flushSession(session) {
       const snap = persisted.get(session.id)
       if (snap) {
         persisted.set(session.id, { ...snap, eventCount: session.seq })
       }
+      persistedEvents.set(session.id, [...session.snapshotEvents()])
     },
     onAgentStatus(handler) {
       statusListeners.add(handler)
@@ -188,7 +193,7 @@ function createFakeDshHostPort(): {
     },
     async triggerApproval(sessionId, toolName, callId) {
       const rec = live.get(sessionId)
-      if (!rec) throw new Error(`No live agent: ${sessionId}`)
+      if (!rec) throw new RangeError(`No live agent: ${sessionId}`)
       const listener = Array.from(approvalListeners)[0]
       if (!listener) return 'unavailable'
       const controller = new AbortController()
@@ -221,14 +226,14 @@ runProviderContractSuite(
         fake.seedExternalAgent('external-observed-session', '/tmp/observed')
         const page = await provider.discover({ ownership: ['observed'] })
         const match = page.items.find((item) => item.ref.nativeId === 'external-observed-session')
-        if (!match) throw new Error('Expected seeded observed session in discover()')
+        if (!match) throw new RangeError('Expected seeded observed session in discover()')
         return match.ref
       },
       triggerPendingRequest: async (ref) => {
         void fake.triggerApproval(ref.nativeId, 'bash', 'call-contract-1')
         const snap = await provider.snapshot(ref)
         const pending = snap.pendingRequests[0]
-        if (!pending) throw new Error('Expected pending approval in snapshot()')
+        if (!pending) throw new RangeError('Expected pending approval in snapshot()')
         return pending
       },
       waitForIdle: async (ref) => {

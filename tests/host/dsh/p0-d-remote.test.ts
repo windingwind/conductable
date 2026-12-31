@@ -4,8 +4,10 @@
  * Runs inside the unmodified pinned DSH 0.4.1-alpha.1 host to verify:
  * - default loopback binding and unauthenticated HTTP rejection (401)
  * - launch-token exchange (303 + signed Cookie; invalid token rejected)
- * - two bound non-owner clients with scoped read/write via `ctx.remoteAccess`
- * - cross-scope rejection (`no-allow`), revocation (`invalidate` + `peer.dispose` -> `gateway/peer-disposed`), and reconnect.
+ * - two bound non-owner peers executing real scoped read/write RPC calls through `ctx.typertGateway`
+ * - cross-scope write rejection (`remote-access/denied`) leaving target state unchanged
+ * - revocation (`invalidate` -> `remote-access/denied`, `peer.dispose` -> `gateway/peer-disposed`)
+ * - reconnect with a fresh bound peer performing real write + read through `ctx.typertGateway`.
  */
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -20,7 +22,7 @@ const P0_D_REMOTE_PLUGIN_CODE = `
 import { appendFileSync } from 'node:fs'
 
 export const name = 'conductable-p0-d-remote-probe'
-export const inject = ['remoteAccess', 'typertGateway', 'connection']
+export const inject = ['remoteAccess', 'typert', 'typertGateway', 'connection']
 
 function record(tracePath, event, data = {}) {
   appendFileSync(tracePath, JSON.stringify({ ts: new Date().toISOString(), event, ...data }) + '\\n')
@@ -32,13 +34,73 @@ export function apply(ctx) {
 
   const runProbe = async () => {
     try {
-      const READ = 'conductableProbe/read'
-      const WRITE = 'conductableProbe/write'
-      const scopeRole = { name: 'conductable:scope-rw', resource: 'session', actions: [READ, WRITE] }
+      const store = new Map()
+      const service = {
+        read(scopeId) {
+          return store.get(scopeId) ?? ''
+        },
+        write(scopeId, value) {
+          store.set(scopeId, value)
+          return value
+        },
+      }
+      service.typertRemote = Object.freeze({
+        service,
+        serviceKey: 'conductableRemoteProbe',
+        namespace: 'conductableRemoteProbe',
+      })
+      ctx.provide('conductableRemoteProbe', service)
+      ctx.set('conductableRemoteProbe', service)
+
+      ctx.typert.resources.register('conductable-scope', { field: 'scopeId' })
+
+      const stringCodec = (sym) => ({
+        mode: 'strict',
+        typeSymbol: sym,
+        create: () => ({
+          parse: (v) => { if (typeof v !== 'string') throw new TypeError('expected string'); return v },
+          safeParse: (v) => (typeof v === 'string' ? { success: true, data: v } : { success: false, error: { issues: [{ message: 'expected string' }] } }),
+        }),
+      })
+      ctx.typert.register({
+        package: '@conductable/p0-d-remote-probe',
+        face: 'host',
+        schemas: [],
+        model: { services: [], events: [], objects: [] },
+        invocations: [
+          {
+            id: '@conductable/p0-d-remote-probe#conductableRemoteProbe/read',
+            service: 'conductableRemoteProbe',
+            namespace: 'conductableRemoteProbe',
+            method: 'read',
+            invocation: { kind: 'direct' },
+            parameters: [
+              { source: 'json', name: 'scopeId', wire: 'scopeId', codec: stringCodec('@conductable/p0-d#ScopeId') },
+            ],
+            result: stringCodec('@conductable/p0-d#Value'),
+          },
+          {
+            id: '@conductable/p0-d-remote-probe#conductableRemoteProbe/write',
+            service: 'conductableRemoteProbe',
+            namespace: 'conductableRemoteProbe',
+            method: 'write',
+            invocation: { kind: 'direct' },
+            parameters: [
+              { source: 'json', name: 'scopeId', wire: 'scopeId', codec: stringCodec('@conductable/p0-d#ScopeId') },
+              { source: 'json', name: 'value', wire: 'value', codec: stringCodec('@conductable/p0-d#Value') },
+            ],
+            result: stringCodec('@conductable/p0-d#Value'),
+          },
+        ],
+      })
+
+      const READ = 'conductableRemoteProbe/read'
+      const WRITE = 'conductableRemoteProbe/write'
+      const scopeRole = { name: 'conductable:scope-rw', resource: 'conductable-scope', actions: [READ, WRITE] }
 
       const grants = new Map([
-        ['client-a', [{ role: scopeRole, resource: { kind: 'session', id: 'scope-a' } }]],
-        ['client-b', [{ role: scopeRole, resource: { kind: 'session', id: 'scope-b' } }]],
+        ['client-a', [{ role: scopeRole, resource: { kind: 'conductable-scope', id: 'scope-a' } }]],
+        ['client-b', [{ role: scopeRole, resource: { kind: 'conductable-scope', id: 'scope-b' } }]],
       ])
 
       const disposePolicy = ctx.remoteAccess.registerPolicy('conductable-client', {
@@ -52,56 +114,51 @@ export function apply(ctx) {
       const peerA = ctx.connection.createPeer({ principal: principalA })
       const peerB = ctx.connection.createPeer({ principal: principalB })
 
-      const check = (principal, action, sessionId) =>
-        ctx.remoteAccess.decide({
-          principal,
-          action,
-          resources: [{ kind: 'session', id: sessionId }],
-        })
+      const rpc = (peer, method, args) =>
+        ctx.typertGateway.invoke({ peer, namespace: 'conductableRemoteProbe', method, args })
+      const rpcErrorCode = async (peer, method, args) => {
+        try {
+          await rpc(peer, method, args)
+          return null
+        } catch (err) {
+          return err?.code ?? String(err)
+        }
+      }
 
-      // 1. Authorized in-scope read/write for both clients
-      const aReadOwn = check(principalA, READ, 'scope-a')
-      const aWriteOwn = check(principalA, WRITE, 'scope-a')
-      const bReadOwn = check(principalB, READ, 'scope-b')
-      const bWriteOwn = check(principalB, WRITE, 'scope-b')
-      record(tracePath, 'p0-d/in-scope', { aReadOwn, aWriteOwn, bReadOwn, bWriteOwn })
+      // 1. Real scoped write + read through each bound peer
+      const aWrote = await rpc(peerA, 'write', { scopeId: 'scope-a', value: 'v-from-a' })
+      const aRead = await rpc(peerA, 'read', { scopeId: 'scope-a' })
+      const bWrote = await rpc(peerB, 'write', { scopeId: 'scope-b', value: 'v-from-b' })
+      const bRead = await rpc(peerB, 'read', { scopeId: 'scope-b' })
+      record(tracePath, 'p0-d/in-scope-rpc', { aWrote, aRead, bWrote, bRead })
 
-      // 2. Cross-scope rejection
-      const aReadB = check(principalA, READ, 'scope-b')
-      const aWriteB = check(principalA, WRITE, 'scope-b')
-      const bReadA = check(principalB, READ, 'scope-a')
-      record(tracePath, 'p0-d/cross-scope-denied', { aReadB, aWriteB, bReadA })
+      // 2. Cross-scope writes denied and target state left unchanged
+      const aWriteBCode = await rpcErrorCode(peerA, 'write', { scopeId: 'scope-b', value: 'tampered-by-a' })
+      const bWriteACode = await rpcErrorCode(peerB, 'write', { scopeId: 'scope-a', value: 'tampered-by-b' })
+      const scopeBAfterDenied = await rpc(peerB, 'read', { scopeId: 'scope-b' })
+      const scopeAAfterDenied = await rpc(peerA, 'read', { scopeId: 'scope-a' })
+      record(tracePath, 'p0-d/cross-scope-denied', {
+        aWriteBCode,
+        bWriteACode,
+        scopeBAfterDenied,
+        scopeAAfterDenied,
+      })
 
-      // 3. Revocation: remove grant + invalidate + dispose peer
+      // 3. Revocation: remove grant + invalidate -> denied; dispose peer -> gateway/peer-disposed
       grants.delete('client-a')
       ctx.remoteAccess.invalidate(principalA)
-      const aReadAfterRevoke = check(principalA, READ, 'scope-a')
-      const snapshotAfterRevoke = ctx.remoteAccess.snapshotFor(principalA)
-
+      const aReadAfterRevokeCode = await rpcErrorCode(peerA, 'read', { scopeId: 'scope-a' })
       await peerA.dispose()
-      let disposedPeerCode = null
-      try {
-        await ctx.typertGateway.invoke({ peer: peerA, namespace: 'session', method: 'list', args: {} })
-      } catch (err) {
-        disposedPeerCode = err?.code ?? String(err)
-      }
-      record(tracePath, 'p0-d/revocation', {
-        aReadAfterRevoke,
-        snapshotGrantCount: Array.isArray(snapshotAfterRevoke.grants) ? snapshotAfterRevoke.grants.length : -1,
-        disposedPeerCode,
-      })
+      const disposedPeerCode = await rpcErrorCode(peerA, 'read', { scopeId: 'scope-a' })
+      record(tracePath, 'p0-d/revocation', { aReadAfterRevokeCode, disposedPeerCode })
 
-      // 4. Reconnect: re-issue grant + invalidate + fresh Peer
-      grants.set('client-a', [{ role: scopeRole, resource: { kind: 'session', id: 'scope-a' } }])
+      // 4. Reconnect: re-issue grant + fresh bound peer performs real write + read
+      grants.set('client-a', [{ role: scopeRole, resource: { kind: 'conductable-scope', id: 'scope-a' } }])
       ctx.remoteAccess.invalidate(principalA)
       const peerA2 = ctx.connection.createPeer({ principal: principalA })
-      const aReadAfterReconnect = check(principalA, READ, 'scope-a')
-      const snapshotAfterReconnect = ctx.remoteAccess.snapshotFor(principalA)
-      record(tracePath, 'p0-d/reconnect', {
-        aReadAfterReconnect,
-        reconnectedPeerActive: Boolean(peerA2),
-        snapshotGrantCount: Array.isArray(snapshotAfterReconnect.grants) ? snapshotAfterReconnect.grants.length : -1,
-      })
+      const a2Wrote = await rpc(peerA2, 'write', { scopeId: 'scope-a', value: 'v-after-reconnect' })
+      const a2Read = await rpc(peerA2, 'read', { scopeId: 'scope-a' })
+      record(tracePath, 'p0-d/reconnect-rpc', { a2Wrote, a2Read })
 
       await peerA2.dispose()
       await peerB.dispose()
@@ -123,7 +180,7 @@ export function apply(ctx) {
 }
 `
 
-describe('P0-D (remote): DSH remoteAccess, loopback auth, cross-scope rejection, revocation, reconnect', () => {
+describe('P0-D (remote): DSH remoteAccess, loopback auth, two-peer RPC, revocation, reconnect', () => {
   const hosts: IsolatedDshHost[] = []
 
   afterEach(async () => {
@@ -133,7 +190,7 @@ describe('P0-D (remote): DSH remoteAccess, loopback auth, cross-scope rejection,
     }
   })
 
-  it('proves loopback HTTP auth and remoteAccess multi-client scope/revocation/reconnect on pinned DSH 0.4.1-alpha.1', async () => {
+  it('proves loopback HTTP auth and two-peer scoped read/write, cross-scope denial, revocation, and reconnect on pinned DSH 0.4.1-alpha.1', async () => {
     const version = getDshVersion()
     const host = await createIsolatedDshHost({ prefix: 'p0-d-remote' })
     hosts.push(host)
@@ -151,7 +208,6 @@ describe('P0-D (remote): DSH remoteAccess, loopback auth, cross-scope rejection,
       extraEnv: { CONDUCTABLE_PROBE_TRACE: tracePath },
     })
 
-    // Verify default loopback binding and HTTP token fence on the live web listener.
     expect(booted.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
     expect(booted.token).toBeTruthy()
     const baseUrl = booted.baseUrl ?? ''
@@ -175,26 +231,25 @@ describe('P0-D (remote): DSH remoteAccess, loopback auth, cross-scope rejection,
     expect(events.find((e) => e.event === 'probe/error')).toBeUndefined()
     expect(events.find((e) => e.event === 'probe/done')?.ok).toBe(true)
 
-    const inScope = events.find((e) => e.event === 'p0-d/in-scope')
-    expect(inScope?.aReadOwn).toEqual({ kind: 'allow' })
-    expect(inScope?.aWriteOwn).toEqual({ kind: 'allow' })
-    expect(inScope?.bReadOwn).toEqual({ kind: 'allow' })
-    expect(inScope?.bWriteOwn).toEqual({ kind: 'allow' })
+    const inScope = events.find((e) => e.event === 'p0-d/in-scope-rpc')
+    expect(inScope?.aWrote).toBe('v-from-a')
+    expect(inScope?.aRead).toBe('v-from-a')
+    expect(inScope?.bWrote).toBe('v-from-b')
+    expect(inScope?.bRead).toBe('v-from-b')
 
     const crossScope = events.find((e) => e.event === 'p0-d/cross-scope-denied')
-    expect(crossScope?.aReadB).toEqual({ kind: 'deny', reason: 'no-allow' })
-    expect(crossScope?.aWriteB).toEqual({ kind: 'deny', reason: 'no-allow' })
-    expect(crossScope?.bReadA).toEqual({ kind: 'deny', reason: 'no-allow' })
+    expect(crossScope?.aWriteBCode).toBe('remote-access/denied')
+    expect(crossScope?.bWriteACode).toBe('remote-access/denied')
+    expect(crossScope?.scopeBAfterDenied).toBe('v-from-b')
+    expect(crossScope?.scopeAAfterDenied).toBe('v-from-a')
 
     const revocation = events.find((e) => e.event === 'p0-d/revocation')
-    expect(revocation?.aReadAfterRevoke).toEqual({ kind: 'deny', reason: 'no-allow' })
-    expect(revocation?.snapshotGrantCount).toBe(0)
+    expect(revocation?.aReadAfterRevokeCode).toBe('remote-access/denied')
     expect(revocation?.disposedPeerCode).toBe('gateway/peer-disposed')
 
-    const reconnect = events.find((e) => e.event === 'p0-d/reconnect')
-    expect(reconnect?.aReadAfterReconnect).toEqual({ kind: 'allow' })
-    expect(reconnect?.reconnectedPeerActive).toBe(true)
-    expect(reconnect?.snapshotGrantCount).toBe(1)
+    const reconnect = events.find((e) => e.event === 'p0-d/reconnect-rpc')
+    expect(reconnect?.a2Wrote).toBe('v-after-reconnect')
+    expect(reconnect?.a2Read).toBe('v-after-reconnect')
 
     const fullTrace = [
       {

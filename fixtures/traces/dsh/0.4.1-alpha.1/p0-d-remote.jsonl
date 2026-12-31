@@ -1,6 +1,6 @@
-{"ts":"2026-12-31T15:36:29.498Z","event":"p0-d/http-auth","loopbackOnly":true,"unauthStatus":401,"badTokenStatus":401,"goodTokenStatus":303,"issuedCookie":true}
-{"ts":"2026-12-31T15:36:20.056Z","event":"p0-d/in-scope","aReadOwn":{"kind":"allow"},"aWriteOwn":{"kind":"allow"},"bReadOwn":{"kind":"allow"},"bWriteOwn":{"kind":"allow"}}
-{"ts":"2026-12-31T15:36:20.059Z","event":"p0-d/cross-scope-denied","aReadB":{"kind":"deny","reason":"no-allow"},"aWriteB":{"kind":"deny","reason":"no-allow"},"bReadA":{"kind":"deny","reason":"no-allow"}}
-{"ts":"2026-12-31T15:36:20.064Z","event":"p0-d/revocation","aReadAfterRevoke":{"kind":"deny","reason":"no-allow"},"snapshotGrantCount":0,"disposedPeerCode":"gateway/peer-disposed"}
-{"ts":"2026-12-31T15:36:20.071Z","event":"p0-d/reconnect","aReadAfterReconnect":{"kind":"allow"},"reconnectedPeerActive":true,"snapshotGrantCount":1}
-{"ts":"2026-12-31T15:36:20.073Z","event":"probe/done","ok":true}
+{"ts":"2026-12-31T16:46:20.337Z","event":"p0-d/http-auth","loopbackOnly":true,"unauthStatus":401,"badTokenStatus":401,"goodTokenStatus":303,"issuedCookie":true}
+{"ts":"2026-12-31T16:46:19.108Z","event":"p0-d/in-scope-rpc","aWrote":"v-from-a","aRead":"v-from-a","bWrote":"v-from-b","bRead":"v-from-b"}
+{"ts":"2026-12-31T16:46:19.109Z","event":"p0-d/cross-scope-denied","aWriteBCode":"remote-access/denied","bWriteACode":"remote-access/denied","scopeBAfterDenied":"v-from-b","scopeAAfterDenied":"v-from-a"}
+{"ts":"2026-12-31T16:46:19.110Z","event":"p0-d/revocation","aReadAfterRevokeCode":"remote-access/denied","disposedPeerCode":"gateway/peer-disposed"}
+{"ts":"2026-12-31T16:46:19.111Z","event":"p0-d/reconnect-rpc","a2Wrote":"v-after-reconnect","a2Read":"v-after-reconnect"}
+{"ts":"2026-12-31T16:46:19.111Z","event":"probe/done","ok":true}

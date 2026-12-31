@@ -149,6 +149,8 @@ export interface DshHostPort {
   listPersistedSessions(): Promise<readonly DshPersistedSnapshot[]>
   /** Reads persisted metadata for one session, or `undefined` if absent. */
   statPersistedSession(sessionId: string): Promise<DshPersistedSnapshot | undefined>
+  /** Reads durable session events through a read-only persistence handle (always closed in `finally`). */
+  readPersistedEvents(sessionId: string): Promise<readonly DshSessionEvent[]>
   /** Flushes buffered session events to durable persistence. */
   flushSession(session: DshSession): Promise<void>
   /** Subscribes to live `agent/status` transitions. */
@@ -170,9 +172,15 @@ interface RawAgentsService {
   list?(): Iterable<DshAgent>
 }
 
+interface RawReadOnlyHandle {
+  read(offset?: number, length?: number): Promise<{ readonly events: readonly DshSessionEvent[] }>
+  close(): Promise<void>
+}
+
 interface RawPersistenceService {
   list?(): Promise<readonly { readonly header: { readonly id: string; readonly cwd?: string; readonly createdAt?: string }; readonly eventCount?: number }[]>
   stat(id: string): Promise<{ readonly header: { readonly id: string; readonly cwd?: string; readonly createdAt?: string }; readonly eventCount?: number } | undefined>
+  open?(id: string, access: 'read' | 'write'): Promise<RawReadOnlyHandle>
 }
 
 interface RawCordisHost {
@@ -230,6 +238,16 @@ export function createCordisDshHostPort(ctx: Context): DshHostPort {
     statPersistedSession: async (sessionId) => {
       const snap = await host.sessionPersistence.stat(sessionId)
       return snap ? mapRawSnapshot(snap) : undefined
+    },
+    readPersistedEvents: async (sessionId) => {
+      if (!host.sessionPersistence.open) return []
+      const handle = await host.sessionPersistence.open(sessionId, 'read')
+      try {
+        const res = await handle.read()
+        return res.events
+      } finally {
+        await handle.close()
+      }
     },
     flushSession: (session) => host.parallel('session/flush', session),
     onAgentStatus: (handler) =>

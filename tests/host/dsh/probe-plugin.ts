@@ -6,6 +6,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { DshHostError } from '../support/index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
@@ -65,7 +66,7 @@ export async function waitForProbeTrace(
     }
     await new Promise((r) => setTimeout(r, 100))
   }
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for probe/done in ${tracePath}`)
+  throw new DshHostError(`Timed out after ${timeoutMs}ms waiting for probe/done in ${tracePath}`)
 }
 
 /** Writes redacted JSONL probe events to `fixtures/traces/dsh/<version>/<scenario>.jsonl`. */

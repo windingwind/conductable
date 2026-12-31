@@ -1,8 +1,8 @@
 /**
  * PROV-01 real smoke driver for `scripts/smoke.mjs dsh` (R01, R03, R05; PR #16 contract).
  *
- * Runs the real pinned DSH 0.4.1-alpha.1 integration smoke (`tests/integration/dsh/prov-01-smoke.test.ts`)
- * in an isolated `DSH_HOME` under `artifacts/tmp/` and reports structured evidence.
+ * Verifies the pinned DSH CLI version against `EXPECTED_DSH_VERSION` before running
+ * `tests/integration/dsh/prov-01-smoke.test.ts` in an isolated `DSH_HOME` under `artifacts/tmp/`.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path'
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const TMP_BASE = join(REPO_ROOT, 'artifacts', 'tmp')
 const DEFAULT_DSH_APP = '/Applications/DeepSeek Harness.app'
+const EXPECTED_DSH_VERSION = process.env.DSH_EXPECTED_VERSION ?? '0.4.1-alpha.1'
 
 /** Requirement covered by this smoke driver. */
 export const requirement = 'R01'
@@ -48,6 +49,15 @@ export async function run() {
     }
   }
   const dshVersion = readIsolatedDshVersion(cli)
+  if (dshVersion !== EXPECTED_DSH_VERSION) {
+    return {
+      status: 'FAIL',
+      expected: { dshVersion: EXPECTED_DSH_VERSION },
+      actual: { dshVersion },
+      versions: { dsh: dshVersion, expectedDsh: EXPECTED_DSH_VERSION, node: process.version },
+      notes: `Refusing to pass smoke on unpinned DSH version "${dshVersion}" (expected "${EXPECTED_DSH_VERSION}").`,
+    }
+  }
   const res = spawnSync(
     'pnpm',
     ['exec', 'vitest', 'run', '--project', 'integration', 'tests/integration/dsh/prov-01-smoke.test.ts'],
@@ -57,10 +67,15 @@ export async function run() {
   const ok = res.status === 0
   return {
     status: ok ? 'PASS' : 'FAIL',
-    expected: 'PROV-01 real DSH host smoke passes (create, discover, observed read-only, send/history, approval digest round trip, detach/resume, dispose ownership)',
-    actual: ok
-      ? `prov-01-smoke.test.ts passed on pinned DSH ${dshVersion}`
-      : `prov-01-smoke.test.ts exited with status ${String(res.status)}`,
+    expected: {
+      dshVersion: EXPECTED_DSH_VERSION,
+      flow: 'create, discover, observed read-only, send/history (live + cold), approval digest round trip, detach/resume, dispose ownership',
+    },
+    actual: {
+      dshVersion,
+      exitCode: res.status,
+      passed: ok,
+    },
     versions: { dsh: dshVersion, node: process.version },
     trace: existsSync(join(REPO_ROOT, tracePath)) ? [tracePath] : [],
     notes: 'Isolated DSH_HOME under artifacts/tmp/; no owner ~/.dsh touched.',

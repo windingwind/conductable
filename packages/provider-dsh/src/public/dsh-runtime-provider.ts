@@ -2,8 +2,8 @@
  * Native DSH `RuntimeProviderV1` implementation over documented DSH host services (R01, R03, R05).
  *
  * Manages native session identity (`nativeId` = DSH `SessionId`), managed/adopted/observed
- * ownership, request-idempotent command execution, generation-fenced event emission, and
- * digest-bound volatile approval/question round trips without disposing non-owned handles.
+ * ownership, request-idempotent command execution (including in-flight dedupe), cold history +
+ * cursor pagination, lifetime-safe handle cleanup, and UUID/digest-bound volatile requests.
  */
 import {
   conductableError,
@@ -45,6 +45,7 @@ import {
   makeDshUserMessage,
   makeRejectedReceipt,
   matchesDiscoverQuery,
+  paginateItems,
   projectColdObservation,
   projectLiveObservation,
 } from './dsh-observations.js'
@@ -84,10 +85,14 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   private readonly defaultLlmProvider: string | undefined
   private readonly defaultLlmModel: string | undefined
   private readonly owned = new Map<string, OwnedHandleRecord>()
+  /** Native session IDs created/managed by this provider and subsequently detached. */
+  private readonly detachedManagedIds = new Set<string>()
   private readonly pending = new PendingRequestTracker()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
   private readonly createReceipts = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
+  private readonly inFlightCreate = new Map<string, Promise<CommandReceiptV1<CreateSessionReceiptDataV1>>>()
   private readonly execReceipts = new Map<string, CommandReceiptV1>()
+  private readonly inFlightExec = new Map<string, Promise<CommandReceiptV1>>()
   private readonly hostSubscriptions: Disposer[] = []
   private generation = 1
   private sequence = 0
@@ -132,7 +137,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     })
   }
 
-  /** Lists live and persisted DSH sessions without waking cold agents. */
+  /** Lists live and persisted DSH sessions without waking cold agents; supports `cursor`/`limit`. */
   async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
     const byId = new Map<string, SessionObservation>()
     const persisted = await this.port.listPersistedSessions()
@@ -149,7 +154,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       byId.set(agent.id, this.observeLive(agent, persistedMeta))
     }
     const filtered = Array.from(byId.values()).filter((obs) => matchesDiscoverQuery(obs, query))
-    return { items: filtered.slice(0, query?.limit ?? filtered.length) }
+    return paginateItems(filtered, query)
   }
 
   /** Returns an authoritative observation of `ref`; rejects with `ConductableErrorV1(NOT_FOUND)` if absent. */
@@ -171,39 +176,27 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     throw conductableError('NOT_FOUND', `Native DSH session "${ref.nativeId}" not found`)
   }
 
-  /** Creates a managed DSH session, flushes native identity durably, and returns an idempotent receipt. */
+  /** Creates a managed DSH session, flushes native identity durably, and deduplicates concurrent `requestId`s. */
   async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     if (typeof input.requestId !== 'string' || input.requestId.trim().length === 0) {
       return makeRejectedReceipt(input.requestId, 'INVALID', 'create.requestId must be a non-empty string')
     }
     const existing = this.createReceipts.get(input.requestId)
     if (existing) return existing
+    const pendingCreate = this.inFlightCreate.get(input.requestId)
+    if (pendingCreate) return await pendingCreate
     if (this.disposed) return makeRejectedReceipt(input.requestId, 'UNAVAILABLE', 'DSH provider is disposed')
 
-    const handle = await this.port.createAgent({
-      ...(input.workspace?.rootPath ? { cwd: input.workspace.rootPath } : {}),
-      ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
-      ...(this.defaultLlmModel ? { model: this.defaultLlmModel } : {}),
-    })
-    await this.port.flushSession(handle.agent.session)
-    const ref = makeSessionRef(this.providerId, asNativeSessionId(handle.agent.id))
-    this.owned.set(handle.agent.id, {
-      ownership: 'managed',
-      handle,
-      ...(input.workspace?.rootPath ? { cwd: input.workspace.rootPath } : {}),
-      ...(input.title ? { title: input.title } : {}),
-    })
-    const receipt = makeAcceptedReceipt<CreateSessionReceiptDataV1>(input.requestId, { sessionRef: ref })
-    this.createReceipts.set(input.requestId, receipt)
-    this.emitObserved(this.observeLive(handle.agent))
-    if (input.initialPrompt) {
-      handle.agent.followup(makeDshUserMessage(`${input.requestId}-init`, input.initialPrompt))
+    const promise = this.performCreate(input)
+    this.inFlightCreate.set(input.requestId, promise)
+    try {
+      return await promise
+    } finally {
+      this.inFlightCreate.delete(input.requestId)
     }
-    this.emitSettled(input.requestId, ref, 'completed')
-    return receipt
   }
 
-  /** Executes a validated, request-idempotent command against `ref`. */
+  /** Executes a validated, request-idempotent command against `ref`, deduplicating in-flight duplicates. */
   async execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
     const validated = validateRuntimeCommand(cmd)
     if (!validated.ok) {
@@ -212,22 +205,33 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     }
     const existing = this.execReceipts.get(cmd.requestId)
     if (existing) return existing
+    const inFlight = this.inFlightExec.get(cmd.requestId)
+    if (inFlight) return await inFlight
     if (this.disposed) return makeRejectedReceipt(cmd.requestId, 'UNAVAILABLE', 'DSH provider is disposed')
-    const receipt = await this.dispatchCommand(ref, validated.value)
-    if (receipt.status === 'accepted') this.execReceipts.set(cmd.requestId, receipt)
-    return receipt
+
+    const promise = this.dispatchCommand(ref, validated.value).then((receipt) => {
+      if (receipt.status === 'accepted') this.execReceipts.set(cmd.requestId, receipt)
+      return receipt
+    })
+    this.inFlightExec.set(cmd.requestId, promise)
+    try {
+      return await promise
+    } finally {
+      this.inFlightExec.delete(cmd.requestId)
+    }
   }
 
-  /** Reads durable transcript history for a live or persisted DSH session. */
+  /** Reads durable transcript history for live or cold sessions with `cursor`/`limit` pagination. */
   async history(ref: SessionRef, query?: HistoryQueryV1): Promise<Page<HistoryEntryV1>> {
     await this.snapshot(ref)
     const live = this.port.getLiveAgent(ref.nativeId)
-    if (!live) return { items: [] }
-    const entries = live.session
-      .snapshotEvents()
+    const rawEvents = live
+      ? live.session.snapshotEvents()
+      : await this.port.readPersistedEvents(ref.nativeId)
+    const entries = rawEvents
       .map(mapDshHistoryEntry)
       .filter((item): item is HistoryEntryV1 => item !== undefined)
-    return { items: entries.slice(0, query?.limit ?? entries.length) }
+    return paginateItems(entries, query)
   }
 
   /** Subscribes to sequenced, generation-fenced runtime events; returns an idempotent `Disposer`. */
@@ -258,6 +262,40 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       await rec.handle.dispose()
     }
     this.listeners.clear()
+  }
+
+  private async performCreate(
+    input: CreateSessionInputV1,
+  ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+    const handle = await this.port.createAgent({
+      ...(input.workspace?.rootPath ? { cwd: input.workspace.rootPath } : {}),
+      ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
+      ...(this.defaultLlmModel ? { model: this.defaultLlmModel } : {}),
+    })
+    let registered = false
+    try {
+      if (this.disposed) return makeRejectedReceipt(input.requestId, 'UNAVAILABLE', 'DSH provider disposed during create')
+      await this.port.flushSession(handle.agent.session)
+      if (this.disposed) return makeRejectedReceipt(input.requestId, 'UNAVAILABLE', 'DSH provider disposed during flush')
+      const ref = makeSessionRef(this.providerId, asNativeSessionId(handle.agent.id))
+      this.owned.set(handle.agent.id, {
+        ownership: 'managed',
+        handle,
+        ...(input.workspace?.rootPath ? { cwd: input.workspace.rootPath } : {}),
+        ...(input.title ? { title: input.title } : {}),
+      })
+      registered = true
+      const receipt = makeAcceptedReceipt<CreateSessionReceiptDataV1>(input.requestId, { sessionRef: ref })
+      this.createReceipts.set(input.requestId, receipt)
+      this.emitObserved(this.observeLive(handle.agent))
+      if (input.initialPrompt) {
+        handle.agent.followup(makeDshUserMessage(`${input.requestId}-init`, input.initialPrompt))
+      }
+      this.emitSettled(input.requestId, ref, 'completed')
+      return receipt
+    } finally {
+      if (!registered) await handle.dispose()
+    }
   }
 
   private async dispatchCommand(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
@@ -296,8 +334,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     requestId: RequestId,
     adopt: boolean,
   ): Promise<CommandReceiptV1> {
-    if (obs.ownership === 'observed' && obs.lifecycle === 'live' && !adopt) {
-      return makeRejectedReceipt(requestId, 'CONFLICT', 'Live observed session requires explicit adopt=true')
+    const previouslyManaged = this.detachedManagedIds.has(ref.nativeId)
+    if (obs.ownership === 'observed' && !previouslyManaged && !adopt) {
+      return makeRejectedReceipt(requestId, 'CONFLICT', 'Observed session requires explicit adopt=true before resuming')
     }
     if (this.owned.has(ref.nativeId)) {
       this.emitSettled(requestId, ref, 'completed')
@@ -307,10 +346,18 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
       ...(this.defaultLlmModel ? { model: this.defaultLlmModel } : {}),
     })
-    this.owned.set(ref.nativeId, { ownership: adopt ? 'adopted' : 'managed', handle })
-    this.emitObserved(this.observeLive(handle.agent))
-    this.emitSettled(requestId, ref, 'completed')
-    return makeAcceptedReceipt(requestId)
+    let registered = false
+    try {
+      if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider disposed during resume')
+      this.detachedManagedIds.delete(ref.nativeId)
+      this.owned.set(ref.nativeId, { ownership: adopt ? 'adopted' : 'managed', handle })
+      registered = true
+      this.emitObserved(this.observeLive(handle.agent))
+      this.emitSettled(requestId, ref, 'completed')
+      return makeAcceptedReceipt(requestId)
+    } finally {
+      if (!registered) await handle.dispose()
+    }
   }
 
   private handleSend(ref: SessionRef, live: DshAgent, requestId: RequestId, content: string): CommandReceiptV1 {
@@ -325,11 +372,15 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     const rec = this.owned.get(ref.nativeId)
     if (!rec) return makeRejectedReceipt(requestId, 'FORBIDDEN', 'Cannot detach a session not owned by this provider')
     this.owned.delete(ref.nativeId)
+    this.detachedManagedIds.add(ref.nativeId)
     for (const closed of this.pending.expireAll(ref.id)) {
       this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
     }
-    await this.port.flushSession(rec.handle.agent.session)
-    await rec.handle.dispose()
+    try {
+      await this.port.flushSession(rec.handle.agent.session)
+    } finally {
+      await rec.handle.dispose()
+    }
     this.emitSettled(requestId, ref, 'completed')
     return makeAcceptedReceipt(requestId)
   }
@@ -365,7 +416,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
         const { pending, promise } = this.pending.openQuestion(ref, this.generation, req, (closed) => {
           this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
         })
-        this.emit({ kind: 'request.opened', sessionRef: ref, request: pending, source: 'native-event', confidence: 'authoritative' })
+        for (const item of pending) {
+          this.emit({ kind: 'request.opened', sessionRef: ref, request: item, source: 'native-event', confidence: 'authoritative' })
+        }
         return promise
       }),
     )

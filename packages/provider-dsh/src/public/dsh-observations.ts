@@ -5,8 +5,11 @@
  * (CODE_STYLE §2) and isolate pure DTO mapping from live runtime orchestration.
  */
 import {
+  asCursor,
   conductableError,
   type CommandReceiptV1,
+  type Page,
+  type PageQueryV1,
   type RequestId,
 } from '@conductable/api-v1/common'
 import {
@@ -110,4 +113,27 @@ export function matchesDiscoverQuery(
   if (query.ownership && !query.ownership.includes(observation.ownership)) return false
   if (query.workspaceRoot && observation.workspace?.rootPath !== query.workspaceRoot) return false
   return true
+}
+
+/** Slices `items` according to `PageQueryV1` (`cursor` + `limit`), emitting `nextCursor` when more remain. */
+export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): Page<T> {
+  let offset = 0
+  if (query?.cursor !== undefined) {
+    const parsed = Number(query.cursor)
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw conductableError('INVALID', `Invalid pagination cursor: "${query.cursor}"`)
+    }
+    offset = parsed
+  }
+  const limit = query?.limit ?? items.length
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw conductableError('INVALID', `Invalid pagination limit: ${String(limit)}`)
+  }
+  const slice = items.slice(offset, offset + limit)
+  const nextOffset = offset + slice.length
+  return {
+    items: slice,
+    total: items.length,
+    ...(nextOffset < items.length ? { nextCursor: asCursor(String(nextOffset)) } : {}),
+  }
 }
