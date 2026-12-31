@@ -15,6 +15,7 @@ import {
   parseScenarioArg,
 } from './p0-b-policy.mjs'
 import { redactValue, summarizeMessage } from './p0-b-support.mjs'
+import { decideProv03Approval } from './prov-03-smoke.mjs'
 
 describe('P0-B scoped approval policy', () => {
   const ws = '/tmp/conductable-p0b-ws'
@@ -167,5 +168,37 @@ describe('P0-B CLI validation and trace redaction', () => {
       },
     })
     expect(JSON.stringify(summary)).not.toContain(sentinelBearer)
+  })
+})
+
+describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
+  it('approves only exact expected Write digest and counts denial only for intended denied Write', () => {
+    const allowDigest = canonicalActionDigest('Write', { file_path: '/tmp/ws/smoke-approved.txt', content: 'SMOKE_OK' })
+    const denyDigest = canonicalActionDigest('Write', { file_path: '/tmp/ws/smoke-denied.txt', content: 'SHOULD_BE_DENIED' })
+    const outsideDigest = canonicalActionDigest('Write', { file_path: '/etc/outside.txt', content: 'SMOKE_OK' })
+    const spec = { expectedAllowDigest: allowDigest, expectedDenyDigest: denyDigest }
+
+    // Outside-workspace Write as the VERY FIRST Write must be denied and NOT counted as expected deny.
+    expect(
+      decideProv03Approval({ actionDigest: outsideDigest, detail: { toolName: 'Write' } }, spec),
+    ).toEqual({ action: 'deny', kind: 'unexpected_denied' })
+
+    expect(
+      decideProv03Approval({ actionDigest: allowDigest, detail: { toolName: 'Write' } }, spec),
+    ).toEqual({ action: 'approve', kind: 'write_allow' })
+
+    expect(
+      decideProv03Approval({ actionDigest: denyDigest, detail: { toolName: 'Write' } }, spec),
+    ).toEqual({ action: 'deny', kind: 'write_deny_expected' })
+
+    expect(
+      decideProv03Approval(
+        {
+          actionDigest: 'any',
+          detail: { toolName: 'mcp__conductable__conductable_ping', mcpServer: { name: 'conductable', source: 'sdk' } },
+        },
+        spec,
+      ),
+    ).toEqual({ action: 'approve', kind: 'mcp_allow' })
   })
 })

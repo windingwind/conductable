@@ -1,18 +1,99 @@
 /**
- * @conductable/provider-claude — DSH (Cordis) plugin entry.
+ * `@conductable/provider-claude` — DSH (Cordis) plugin entry and single public package entry point.
  *
- * W0 scaffold: this plugin activates and registers nothing. Implementation belongs to W2c
- * (R01,R03). Do not report any capability of this package as PASS until real-host evidence exists.
- *
- * Rules (AGENTS.md, docs/architecture.md):
- * - Import conductable contracts only from '@conductable/api-v1' (and its declared subpaths).
- * - Resolve other conductable services at runtime through `inject`, never by importing their packages.
- * - Use only documented DSH/Cordis services for the pinned host version.
+ * Registers `ClaudeRuntimeProvider` against `conductableSessionV1` via Cordis `inject` and
+ * re-exports only the public factory and configuration/transport types (`docs/CODE_STYLE.md` §1).
  */
 import type { Context } from '@deepseek-ai/cordis'
+import {
+  SESSION_SERVICE_KEY,
+  type SessionServiceV1,
+} from '@conductable/api-v1/session'
+import {
+  CLAUDE_SUPPORTED_CAPABILITIES,
+  resolveClaudeConfig,
+  type ClaudeLogger,
+  type ClaudeProviderConfig,
+  type ClaudeRuntimeTransport,
+} from './domain/types.js'
+import { ClaudeSdkTransport } from './infra/sdk-transport.js'
+import { ClaudeRuntimeProvider } from './public/claude-provider.js'
 
+/** Cordis plugin name for `@conductable/provider-claude`. */
 export const name = 'conductable-provider-claude'
 
-export function apply(_ctx: Context): void {
-  // Intentionally empty in W0.
+/** Cordis services required by this plugin at activation time. */
+export const inject = [SESSION_SERVICE_KEY] as const
+
+/** Creates a `ClaudeRuntimeProvider` using either the real Claude Agent SDK or an injected transport. */
+export function createClaudeProvider(
+  config?: ClaudeProviderConfig,
+  transport?: ClaudeRuntimeTransport,
+  logger?: ClaudeLogger,
+): ClaudeRuntimeProvider {
+  const resolved = resolveClaudeConfig(config)
+  const runtimeTransport = transport ?? new ClaudeSdkTransport(resolved, logger)
+  return new ClaudeRuntimeProvider(runtimeTransport, config, logger)
 }
+
+/** Activates `@conductable/provider-claude` inside a Cordis host and registers with `conductableSessionV1`. */
+export function apply(ctx: Context, config?: ClaudeProviderConfig): void {
+  const services = ctx as unknown as Partial<Record<typeof SESSION_SERVICE_KEY, SessionServiceV1>>
+  const sessionService = services[SESSION_SERVICE_KEY]
+  if (!sessionService) return
+
+  const logger = createCordisLogger(ctx)
+  const provider = createClaudeProvider(config, undefined, logger)
+  const desc = provider.describe()
+  const unregister = sessionService.register('provider', {
+    id: desc.id,
+    apiRange: '^1.0.0',
+    capabilities: CLAUDE_SUPPORTED_CAPABILITIES,
+    namespace: name,
+    implementation: provider,
+  })
+
+  ctx.effect(() => () => {
+    unregister()
+    provider.dispose()
+  })
+}
+
+function createCordisLogger(ctx: Context): ClaudeLogger {
+  const host = ctx as unknown as {
+    logger?: (scope: string) => {
+      info?: (msg: string, ...args: unknown[]) => void
+      warn?: (msg: string, ...args: unknown[]) => void
+      error?: (msg: string, ...args: unknown[]) => void
+    }
+  }
+  const scoped = typeof host.logger === 'function' ? host.logger(name) : undefined
+  return {
+    info: (msg, detail) => scoped?.info?.(msg, detail),
+    warn: (msg, detail) => scoped?.warn?.(msg, detail),
+    error: (msg, detail) => scoped?.error?.(msg, detail),
+  }
+}
+
+export { ClaudeRuntimeProvider } from './public/claude-provider.js'
+export { ClaudeSdkTransport } from './infra/sdk-transport.js'
+export {
+  CLAUDE_PROVIDER_VERSION,
+  CLAUDE_RUNTIME_VERSION,
+  CLAUDE_SUPPORTED_CAPABILITIES,
+  DEFAULT_CLAUDE_PROVIDER_CONFIG,
+  computeActionDigest,
+  resolveClaudeConfig,
+  type ClaudeLogger,
+  type ClaudePermissionMode,
+  type ClaudePermissionOutcome,
+  type ClaudePermissionPrompt,
+  type ClaudeProviderConfig,
+  type ClaudeRuntimeTransport,
+  type ClaudeSettingSource,
+  type ClaudeStreamEvent,
+  type ClaudeTurnHandle,
+  type ClaudeTurnParams,
+  type PersistedClaudeSession,
+  type ResolvedClaudeProviderConfig,
+} from './domain/types.js'
