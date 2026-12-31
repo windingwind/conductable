@@ -1,3 +1,7 @@
+/**
+ * Tests for the post-push audit of main: each scenario is a small commit graph served by a fake
+ * GitHub API, covering accepted squash merges and every way a push can bypass the PR flow.
+ */
 import { describe, expect, it } from 'vitest'
 import { checkMainPush, MAX_STEPS } from './check-main-via-pr.mjs'
 

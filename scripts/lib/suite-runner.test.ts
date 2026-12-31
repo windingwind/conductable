@@ -1,3 +1,7 @@
+/**
+ * Tests for the gate runner's decision logic: which suites may be pending, and which vitest reports
+ * count as evidence. Vitest is never spawned; all I/O is faked.
+ */
 import { describe, expect, it } from 'vitest'
 import { EXIT, discover, pendingMarkerPath, runSuite, validateReport } from './suite-runner.mjs'
 
@@ -41,18 +45,26 @@ describe('discover', () => {
 })
 
 describe('validateReport', () => {
-  it('accepts a report with passing tests only', () => {
+  it('accepts a report where every test passed', () => {
     expect(validateReport(passingReport)).toEqual([])
   })
   it('rejects an empty or stale report without counters', () => {
-    expect(validateReport({})).toEqual([expect.stringMatching(/lacks integer counters/)])
+    expect(validateReport({})).toEqual([expect.stringMatching(/lacks non-negative integer counters/)])
     expect(validateReport(undefined)).toHaveLength(1)
   })
-  it('rejects skipped and todo tests', () => {
-    expect(validateReport({ ...passingReport, numPendingTests: 1, numTodoTests: 2 })).toEqual(['1 skipped', '2 todo'])
+  it('rejects negative or fractional counters', () => {
+    expect(validateReport({ ...passingReport, numFailedTests: -1 })).toEqual([expect.stringMatching(/numFailedTests/)])
+    expect(validateReport({ ...passingReport, numPassedTests: 2.5 })).toEqual([expect.stringMatching(/numPassedTests/)])
   })
-  it('rejects a run where nothing passed', () => {
-    expect(validateReport({ ...passingReport, numTotalTests: 0, numPassedTests: 0 })).toEqual(['no test passed'])
+  it('rejects a run with zero total even if passed is positive', () => {
+    expect(validateReport({ ...passingReport, numTotalTests: 0, numPassedTests: 1 })).toEqual(['no test ran'])
+  })
+  it('rejects a run where passed does not equal total', () => {
+    expect(validateReport({ ...passingReport, numTotalTests: 3, numPassedTests: 1 })).toEqual(['1 of 3 tests passed'])
+  })
+  it('rejects failed, skipped and todo tests', () => {
+    const report = { numTotalTests: 4, numPassedTests: 4, numFailedTests: 1, numPendingTests: 1, numTodoTests: 2 }
+    expect(validateReport(report)).toEqual(['numFailedTests=1', 'numPendingTests=1', 'numTodoTests=2'])
   })
 })
 

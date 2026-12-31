@@ -1,43 +1,69 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+/**
+ * Tests for the public-contract report: the base-vs-head API diff in CI is only trustworthy if the
+ * report changes for every consumer-visible change (exports, declarations, runtime schemas) and
+ * stays byte-identical otherwise.
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
-import { buildApiReport } from './api-report.mjs'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { ApiReportError, buildApiReport } from './api-report.mjs'
 
-/** Creates a fake built package with the given lib-relative declaration files. */
-function fakePackage(files: Record<string, string>) {
+const created: string[] = []
+afterEach(() => {
+  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+/** Creates a fake built package: package.json plus lib-relative files. */
+function fakePackage(files: Record<string, string>, exportsMap: Record<string, unknown> = baseExports) {
   const dir = mkdtempSync(join(tmpdir(), 'api-report-'))
+  created.push(dir)
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '1.0.0', exports: exportsMap }))
   for (const [path, content] of Object.entries(files)) {
-    mkdirSync(join(dir, 'lib', path, '..'), { recursive: true })
+    mkdirSync(dirname(join(dir, 'lib', path)), { recursive: true })
     writeFileSync(join(dir, 'lib', path), content)
   }
   return dir
 }
 
+const baseExports = { '.': { types: './lib/index.d.ts', default: './lib/index.js' }, './session': './lib/session/index.js' }
 const base = {
   'index.d.ts': "export * from './common/index.js';\n//# sourceMappingURL=index.d.ts.map\n",
-  'common/index.d.ts': 'export declare const A = 1;\n//# sourceMappingURL=index.d.ts.map\n',
+  'common/index.d.ts': 'export declare const A = 1;\n',
   'common/index.js': 'export const A = 1;\n',
+  'session/request.schema.js': 'export const maxLength = 10;\n',
+  'session/request.schema.d.ts': 'export declare const maxLength: number;\n',
 }
 
 describe('buildApiReport', () => {
-  it('is identical for unchanged declarations and ignores source maps and JS output', () => {
-    const changedSourceMapOnly = { ...base, 'common/index.js': 'export const A = 2;\n' }
-    expect(buildApiReport(fakePackage(base))).toBe(buildApiReport(fakePackage(changedSourceMapOnly)))
+  it('is identical for unchanged contracts, ignoring source maps, non-schema JS and key order', () => {
+    const reordered = { './session': './lib/session/index.js', '.': { default: './lib/index.js', types: './lib/index.d.ts' } }
+    const changedImplementation = { ...base, 'common/index.js': 'export const A = 2;\n' }
+    expect(buildApiReport(fakePackage(changedImplementation, reordered))).toBe(buildApiReport(fakePackage(base)))
   })
 
-  it('orders files by path and excludes source-map comments', () => {
+  it('changes when a public subpath is removed even though declarations are identical', () => {
+    const { './session': _removed, ...withoutSession } = baseExports
+    expect(buildApiReport(fakePackage(base, withoutSession))).not.toBe(buildApiReport(fakePackage(base)))
+  })
+
+  it('changes when only a runtime validation schema changes', () => {
+    const stricter = { ...base, 'session/request.schema.js': 'export const maxLength = 5;\n' }
+    expect(buildApiReport(fakePackage(stricter))).not.toBe(buildApiReport(fakePackage(base)))
+  })
+
+  it('changes when an exported declaration changes', () => {
+    const added = { ...base, 'common/index.d.ts': 'export declare const A = 1;\nexport declare const B = 2;\n' }
+    expect(buildApiReport(fakePackage(added))).not.toBe(buildApiReport(fakePackage(base)))
+  })
+
+  it('orders files by path and strips source-map comments', () => {
     const report = buildApiReport(fakePackage(base))
     expect(report.indexOf('// ==== common/index.d.ts')).toBeLessThan(report.indexOf('// ==== index.d.ts'))
     expect(report).not.toContain('sourceMappingURL')
   })
 
-  it('changes when an export changes', () => {
-    const changed = { ...base, 'common/index.d.ts': 'export declare const A = 1;\nexport declare const B = 2;\n' }
-    expect(buildApiReport(fakePackage(changed))).not.toBe(buildApiReport(fakePackage(base)))
-  })
-
-  it('refuses an unbuilt package', () => {
-    expect(() => buildApiReport(fakePackage({ 'readme.txt': '' }))).toThrow(/build the package first/)
+  it('refuses an unbuilt package with a named error', () => {
+    expect(() => buildApiReport(fakePackage({}))).toThrow(ApiReportError)
   })
 })

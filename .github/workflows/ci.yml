@@ -47,8 +47,9 @@ jobs:
       - run: pnpm build
       - run: scripts/ci-gate.sh ${{ matrix.gate }}
 
-  # Public API diff of the contract package, base vs head (spec p.37). Reported in the job summary
-  # and as an artifact; "unchanged" is stated explicitly.
+  # Public contract diff of packages/api-v1, base vs head (spec pp.16, 37): package entry points,
+  # declarations and runtime schema modules (see scripts/api-report.mjs). Reported in the job
+  # summary and as an artifact; "unchanged" is stated explicitly; diff errors fail the job.
   api-diff:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -69,15 +70,17 @@ jobs:
           for side in base head; do
             (cd "$side" && pnpm install --frozen-lockfile && cd packages/api-v1 && pnpm exec tsc -b)
           done
-      - name: diff public declarations
+      - name: diff public contract (entry points, declarations, runtime schemas)
         run: |
           node head/scripts/api-report.mjs base/packages/api-v1 api-base.txt
           node head/scripts/api-report.mjs head/packages/api-v1 api-head.txt
-          if diff -u api-base.txt api-head.txt > api.diff; then
-            echo "Public API (packages/api-v1): **unchanged**" >> "$GITHUB_STEP_SUMMARY"
-          else
-            { echo "Public API (packages/api-v1): **changed**"; echo '```diff'; cat api.diff; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          status=0
+          diff -u api-base.txt api-head.txt > api.diff || status=$?
+          case "$status" in
+            0) echo "Public contract of packages/api-v1 (entry points, declarations, runtime schemas): **unchanged**" >> "$GITHUB_STEP_SUMMARY" ;;
+            1) { echo "Public contract of packages/api-v1 (entry points, declarations, runtime schemas): **changed**"; echo '```diff'; cat api.diff; echo '```'; } >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "::error title=api-diff::diff failed with status $status"; exit "$status" ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: api-diff

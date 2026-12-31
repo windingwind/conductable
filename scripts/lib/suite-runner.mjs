@@ -43,22 +43,28 @@ export function discover(suite, { suites, pending, glob }) {
   return { kind: 'run', files }
 }
 
+const COUNTERS = ['numTotalTests', 'numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests']
+const MUST_BE_ZERO = ['numFailedTests', 'numPendingTests', 'numTodoTests']
+
 /**
  * Returns the problems found in a vitest JSON report; empty means the run is valid evidence.
+ * A passing run has a positive total equal to the passed count and every other counter exactly 0.
  * @param {unknown} report
  * @returns {string[]}
  */
 export function validateReport(report) {
-  const counters = ['numTotalTests', 'numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests']
   const values = /** @type {Record<string, unknown>} */ (report ?? {})
-  const missing = counters.filter(name => !Number.isInteger(values[name]))
-  if (missing.length > 0) return [`report lacks integer counters: ${missing.join(', ')}`]
+  const malformed = COUNTERS.filter(name => !Number.isInteger(values[name]) || /** @type {number} */ (values[name]) < 0)
+  if (malformed.length > 0) return [`report lacks non-negative integer counters: ${malformed.join(', ')}`]
   const count = (/** @type {string} */ name) => /** @type {number} */ (values[name])
   const problems = []
-  if (count('numPassedTests') < 1) problems.push('no test passed')
-  if (count('numFailedTests') > 0) problems.push(`${count('numFailedTests')} failed`)
-  if (count('numPendingTests') > 0) problems.push(`${count('numPendingTests')} skipped`)
-  if (count('numTodoTests') > 0) problems.push(`${count('numTodoTests')} todo`)
+  if (count('numTotalTests') === 0) problems.push('no test ran')
+  else if (count('numPassedTests') !== count('numTotalTests')) {
+    problems.push(`${count('numPassedTests')} of ${count('numTotalTests')} tests passed`)
+  }
+  for (const name of MUST_BE_ZERO) {
+    if (count(name) !== 0) problems.push(`${name}=${count(name)}`)
+  }
   return problems
 }
 
