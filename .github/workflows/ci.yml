@@ -3,8 +3,12 @@ on:
   pull_request:
   push:
     branches: [main]
+
+permissions:
+  contents: read
+
 jobs:
-  deterministic:
+  checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,12 +27,12 @@ jobs:
         with:
           name: conductable-packages
           path: artifacts/packages/ci/
-  # Gates below exit 3 (NOT_VERIFIED) until implemented. They are reported, not hidden:
-  # continue-on-error keeps PRs mergeable during build-out but the job status shows the gap.
-  # Release CI must remove continue-on-error (AGENTS.md: R1 MUST gates cannot be skipped).
-  pending-gates:
+
+  # Gate suites that may still be empty during build-out. scripts/ci-gate.sh maps the runner's
+  # exit 3 (no tests = NOT_VERIFIED) to a visible warning; any other failure fails the job.
+  # Release CI must treat NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
+  gates:
     runs-on: ubuntu-latest
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -41,4 +45,15 @@ jobs:
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm ${{ matrix.gate }}
+      - run: scripts/ci-gate.sh ${{ matrix.gate }}
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks (full history)
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
+          ./gitleaks git --redact -c .gitleaks.toml --exit-code 1 .
