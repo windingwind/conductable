@@ -53,10 +53,14 @@ export type ActiveBindingsLookup = (
   participantId: ParticipantId,
 ) => readonly BindingRecordV1[] | Promise<readonly BindingRecordV1[]>
 
+/** Optional trusted host lookup returning the active wake trigger for a participant's current turn (M7). */
+export type TurnTriggerLookup = (participantId: ParticipantId) => HopTriggerV1 | undefined
+
 /** Options for constructing the v1 messaging runtime. */
 export interface MessagingRuntimeOptions {
   readonly repository: MessagingRepository
   readonly lookupActiveBindings?: ActiveBindingsLookup
+  readonly getTurnTrigger?: TurnTriggerLookup
   readonly standaloneOwnerId?: ParticipantId
   readonly resolveAddress?: EndpointAddressResolver
   readonly isTargetRunning?: TargetRunningProbe
@@ -94,6 +98,7 @@ interface InboxSubscriber {
 interface RuntimeState {
   readonly repository: MessagingRepository
   readonly lookupActiveBindings?: ActiveBindingsLookup
+  readonly getTurnTrigger?: TurnTriggerLookup
   readonly standaloneOwnerId: ParticipantId
   readonly transports: Map<string, EndpointTransportV1>
   readonly wakeupPolicies: Map<string, WakeupPolicyV1>
@@ -236,7 +241,7 @@ async function runCommand<K extends keyof MessagingCommandsV1>(
       const req = input as SendRequestV1
       const auth = await principal.authorize({ action: 'messaging.send', scopeId: req.scopeId })
       if (!auth.ok) return auth
-      const trigger = state.turnTriggers.get(actorId)
+      const trigger = state.getTurnTrigger?.(actorId) ?? state.turnTriggers.get(actorId)
       const receipt = state.repository.send(principal.namespace, actorId, actorEpoch, trigger, req)
       state.onWorkQueued?.()
       return ok(receipt) as ResultV1<MessagingCommandsV1[K]['output']>
@@ -250,7 +255,7 @@ async function runCommand<K extends keyof MessagingCommandsV1>(
       }
       const auth = await principal.authorize({ action: 'messaging.send', scopeId: target.scopeId })
       if (!auth.ok) return auth
-      const trigger = state.turnTriggers.get(actorId)
+      const trigger = state.getTurnTrigger?.(actorId) ?? state.turnTriggers.get(actorId)
       const receipt = state.repository.reply(principal.namespace, actorId, actorEpoch, trigger, req)
       state.onWorkQueued?.()
       return ok(receipt) as ResultV1<MessagingCommandsV1[K]['output']>
@@ -283,6 +288,7 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
   const state: RuntimeState = {
     repository: options.repository,
     ...(options.lookupActiveBindings !== undefined ? { lookupActiveBindings: options.lookupActiveBindings } : {}),
+    ...(options.getTurnTrigger !== undefined ? { getTurnTrigger: options.getTurnTrigger } : {}),
     standaloneOwnerId: options.standaloneOwnerId ?? 'owner',
     transports: new Map(),
     wakeupPolicies: new Map(),

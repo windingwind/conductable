@@ -149,7 +149,7 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
   })
 
   it('ORG-01: keeps stable participant across session replacement while invalidating old binding epoch and ending subscriptions', async () => {
-    const { db, access } = setupOrg()
+    const { db, access, runtime } = setupOrg()
     try {
       const tokens = new Map<string, { endpointRef: string; epoch: number }>()
       access.register('ingress', {
@@ -218,9 +218,15 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       )
       expect(eventsReceived).toBe(eventsBefore)
 
-      // Re-authenticating with old token fails closed; new token succeeds
+      // Re-authenticating with old token fails closed; resolveBinding distinguishes never-bound (NOT_FOUND) vs revoked/replaced (FORBIDDEN)
       const reauthOld = await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-1' })
       expect(reauthOld.ok).toBe(false)
+      const neverBound = await runtime.authority.resolveBinding({ endpointRef: 'codex:never-bound' })
+      expect(neverBound.ok).toBe(false)
+      if (!neverBound.ok) expect(neverBound.error.code).toBe('NOT_FOUND')
+      const replacedBound = await runtime.authority.resolveBinding({ endpointRef: 'dsh:session-A' })
+      expect(replacedBound.ok).toBe(false)
+      if (!replacedBound.ok) expect(replacedBound.error.code).toBe('FORBIDDEN')
       tokens.set('tok-2', { endpointRef: 'dsh:session-B', epoch: 2 })
       const leadClient2 = unwrapOk(
         await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-2' }),

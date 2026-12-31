@@ -71,6 +71,7 @@ interface MessageRow {
 
 interface DeliveryRow {
   id: string; message_id: string; recipient_id: string; endpoint_ref: string | null
+  wake_requested: number; wake_batch_id: string | null
   state: DeliveryState; attempts: number; next_attempt_at: number | null; claimed_until: number | null
   external_receipt_id: string | null; last_error_code: string | null; created_at: number; updated_at: number
 }
@@ -375,7 +376,7 @@ export class MessagingRepository {
     return row !== undefined
   }
 
-  /** Conditionally persist uncertain IN_DOUBT state and target endpoint BEFORE external I/O. */
+  /** Conditionally persist uncertain IN_DOUBT state, target endpoint, and wake metadata BEFORE external I/O. */
   beginExternalAttempt(
     deliveryId: DeliveryId,
     outboxId: string,
@@ -383,6 +384,8 @@ export class MessagingRepository {
     endpointRef: string,
     ts: number,
     batchParentId?: DeliveryId,
+    wakeRequested = false,
+    wakeBatchId?: string,
   ): boolean {
     return withTransaction(this.db, () => {
       const outboxRes = this.db
@@ -391,9 +394,9 @@ export class MessagingRepository {
       if (Number(outboxRes.changes) === 0) return false
       this.db
         .prepare(
-          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?",
+          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, wake_requested = ?, wake_batch_id = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?",
         )
-        .run(endpointRef, batchParentId ?? null, ts, deliveryId)
+        .run(endpointRef, batchParentId ?? null, wakeRequested ? 1 : 0, wakeBatchId ?? null, ts, deliveryId)
       return true
     })
   }
@@ -462,7 +465,7 @@ export class MessagingRepository {
   /** Atomically settle all members of a dispatched batch in one SQLite transaction. */
   settleBatch(
     entries: readonly BatchSettlementEntry[],
-    wakeRecord: { readonly participantId: string; readonly ts: number } | undefined,
+    wakeRecord: { readonly participantId: string; readonly ts: number; readonly batchId?: string } | undefined,
     ts: number,
     hookBetweenMembers?: () => void,
   ): void {
@@ -470,8 +473,8 @@ export class MessagingRepository {
     withTransaction(this.db, () => {
       if (wakeRecord) {
         this.db
-          .prepare('INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES (?, ?, ?)')
-          .run(`wk_${randomUUID()}`, wakeRecord.participantId, wakeRecord.ts)
+          .prepare('INSERT OR IGNORE INTO wakeup_events (id, participant_id, woken_at, batch_id) VALUES (?, ?, ?, ?)')
+          .run(`wk_${randomUUID()}`, wakeRecord.participantId, wakeRecord.ts, wakeRecord.batchId ?? null)
       }
       for (let i = 0; i < entries.length; i++) {
         if (i > 0 && hookBetweenMembers) hookBetweenMembers()
@@ -582,6 +585,11 @@ export class MessagingRepository {
           .prepare("UPDATE deliveries SET state = 'delivered', batch_parent_id = NULL, external_receipt_id = ?, last_error_code = NULL, updated_at = ? WHERE id = ?")
           .run(outcome.externalReceiptId ?? null, ts, deliveryId)
         this.db.prepare("UPDATE outbox SET status = 'done' WHERE delivery_id = ?").run(deliveryId)
+        if (row.wake_requested === 1) {
+          this.db
+            .prepare('INSERT OR IGNORE INTO wakeup_events (id, participant_id, woken_at, batch_id) VALUES (?, ?, ?, ?)')
+            .run(`wk_${randomUUID()}`, row.recipient_id, ts, row.wake_batch_id ?? row.id)
+        }
         const delivery = this.deliveryStatus(deliveryId)
         const msg = delivery ? this.getMessage(delivery.messageId) : undefined
         if (delivery && msg) emitted.push(...this.recordDeliveredEvents(delivery, msg, ts))

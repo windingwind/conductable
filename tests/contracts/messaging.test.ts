@@ -287,7 +287,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       },
     }
 
-    const { db, access, runtime } = setupStandaloneMessaging({
+    const { db, repo, access, runtime } = setupStandaloneMessaging({
       clock: () => now,
       maxAttempts: 2,
       retryDelayMs: 500,
@@ -323,6 +323,33 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect(await runtime.worker.reconcileInDoubt()).toBe(1)
       expect(reconciledAddress).toEqual({ providerId: 'fake-ep', accountId: 'agent-1' })
       expect(unwrapOk(await owner.query('delivery', { deliveryId: rLost.deliveryId })).state).toBe('delivered')
+      // Codex Major 3: reconciled lost-receipt wake MUST count toward wakeup budget (once per batch)
+      expect(repo.countRecentWakes('agent-1', 0)).toBe(1)
+
+      // With perParticipantBudget: 1, a second wake in the same window is downgraded to wake=false
+      const disposeBudget = runtime.registry.register('wakeupPolicy', {
+        id: 'budget-one',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 2_000,
+        perParticipantBudget: 1,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: true,
+      })
+      mode = 'ok'
+      unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('req-over-budget'),
+          to: 'agent-1',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'over budget' }],
+          delivery: 'wake',
+        }),
+      )
+      expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: false })
+      expect(deliveredLog.at(-1)?.wake).toBe(false)
+      disposeBudget()
 
       // 2. Confirmed retryable failure retries and dead-letters at maxAttempts
       mode = 'retryable_fail'
@@ -376,6 +403,8 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect(await runtime.worker.reconcileInDoubt()).toBe(2)
       expect(unwrapOk(await owner.query('delivery', { deliveryId: c1.deliveryId })).state).toBe('delivered')
       expect(unwrapOk(await owner.query('delivery', { deliveryId: c2.deliveryId })).state).toBe('delivered')
+      // Codex Major 3: a 2-member batch reconciled independently still counts as ONE wake per batch
+      expect(repo.countRecentWakes('agent-crash', 0)).toBe(1)
 
       // 4. Per-member partial success: primary=delivered, peer=dead_letter
       mode = 'partial'
@@ -610,6 +639,124 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     } finally {
       for (const dispose of disposers) await dispose()
     }
+
+    // Codex Majors 1, 2, 4 via real plugin apply() entry point (no lookupActiveBindings):
+    // - M6: unresolved wake sent BEFORE transport registers stays accepted (deferred), then delivers with wake=true once registered
+    // - Directive §6: isTargetRunning forwarded through apply() downgrades wake -> wake=false when target is running
+    // - M7: getTurnTrigger forwarded through apply() stamps hopCount & causationId on bound-client sends, and resets to hop 0 after turn ends
+    const pluginAccess = createTestAccessService()
+    const pluginProvided = new Map<string, unknown>([[ACCESS_SERVICE_KEY, pluginAccess]])
+    const pluginDisposers: Array<() => Promise<void> | void> = []
+    let targetRunning = false
+    let activeTrigger: { deliveryId: string; hopCount: number } | undefined
+    const pluginCtx = {
+      get: (k: string) => pluginProvided.get(k),
+      provide: (k: string, v: unknown) => { pluginProvided.set(k, v) },
+      effect: (fn: () => () => Promise<void> | void) => { pluginDisposers.push(fn()) },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    applyMessagingPlugin(pluginCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      retryDelayMs: 25,
+      isTargetRunning: () => targetRunning,
+      getTurnTrigger: () => activeTrigger,
+    })
+    const pluginRegistry = pluginProvided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+    const pluginOwner = unwrapOk(await pluginAccess.authenticate(OWNER_CRED)).messaging
+    try {
+      // M6 (no lookupActiveBindings): wake sent before transport registers MUST defer (state remains accepted)
+      const earlyWake = unwrapOk(
+        await pluginOwner.command('send', {
+          requestId: asRequestId('plug-m6-early-wake'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'early wake before transport' }],
+          delivery: 'wake',
+        }),
+      )
+      await new Promise(r => setTimeout(r, 40))
+      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyWake.deliveryId })).state).toBe('accepted')
+
+      // Register transport -> early wake is delivered with wake=true once retryDelayMs elapses
+      const pluginDeliveries: OutboundDeliveryV1[] = []
+      pluginRegistry.register('endpoint', {
+        id: 'plug-ep',
+        async deliver(_addr, outbound) {
+          pluginDeliveries.push(outbound)
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered', externalReceiptId: `ok-${m.deliveryId}` } }))
+        },
+      })
+      for (let i = 0; i < 30; i++) {
+        if (unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyWake.deliveryId })).state === 'delivered') break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyWake.deliveryId })).state).toBe('delivered')
+      const earlyOutbound = pluginDeliveries.find(d => d.members.some(m => m.deliveryId === earlyWake.deliveryId))
+      expect(earlyOutbound?.wake).toBe(true)
+
+      // Codex Major 2: isTargetRunning=true -> queueWhenRunning downgrades wake to wake=false
+      targetRunning = true
+      const runningWake = unwrapOk(
+        await pluginOwner.command('send', {
+          requestId: asRequestId('plug-running-wake'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'while running' }],
+          delivery: 'wake',
+        }),
+      )
+      for (let i = 0; i < 30; i++) {
+        if (unwrapOk(await pluginOwner.query('delivery', { deliveryId: runningWake.deliveryId })).state === 'delivered') break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      const runningOutbound = pluginDeliveries.find(d => d.members.some(m => m.deliveryId === runningWake.deliveryId))
+      expect(runningOutbound?.wake).toBe(false)
+      targetRunning = false
+
+      // Codex Major 1: getTurnTrigger wired through apply() stamps hop=4 & causationId on fresh send -> dead_letter;
+      // clearing trigger lets subsequent independent turn start at hop=0
+      activeTrigger = { deliveryId: runningWake.deliveryId, hopCount: 3 }
+      const triggeredSend = unwrapOk(
+        await pluginOwner.command('send', {
+          requestId: asRequestId('plug-m7-hop4'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'hop 4 in plugin' }],
+          delivery: 'wake',
+        }),
+      )
+      for (let i = 0; i < 30; i++) {
+        if (unwrapOk(await pluginOwner.query('delivery', { deliveryId: triggeredSend.deliveryId })).state === 'dead_letter') break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: triggeredSend.deliveryId })).state).toBe('dead_letter')
+
+      activeTrigger = undefined
+      const independentSend = unwrapOk(
+        await pluginOwner.command('send', {
+          requestId: asRequestId('plug-m7-independent'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'fresh independent turn' }],
+          delivery: 'inbox',
+        }),
+      )
+      for (let i = 0; i < 30; i++) {
+        if (unwrapOk(await pluginOwner.query('delivery', { deliveryId: independentSend.deliveryId })).state === 'delivered') break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      const indEntry = unwrapOk(await pluginOwner.query('inbox', {})).items.find(i => i.message.id === independentSend.messageId)
+      expect(indEntry?.message.hopCount).toBe(0)
+      expect(indEntry?.message.causationId).toBeUndefined()
+    } finally {
+      for (const dispose of pluginDisposers) await dispose()
+    }
   })
 
   it('M7 (turn-scoped hop context): alternating fresh sends hit maxHops, reply to older message cannot lower hopCount, clearing turn resets to 0', async () => {
@@ -741,7 +888,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
 
       const migrated = openMessagingDb(filePath)
       try {
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
         const backups = readdirSync(dir).filter(f => f.startsWith('legacy-msg.sqlite.v1-') && f.endsWith('.bak'))
         expect(backups.length).toBe(1)
 

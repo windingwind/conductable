@@ -123,16 +123,37 @@ export class OrganizationRepository {
     })
   }
 
-  /** Resolve the single active binding for `endpoint`, failing closed on unbound/ambiguous/epoch mismatch. */
-  resolveBinding(endpoint: VerifiedEndpointV1): ResolvedBindingV1 | undefined {
-    const rows = this.db
+  /**
+   * Resolve the single active binding for `endpoint`.
+   * Distinguishes `'never_bound'` (no binding row ever existed for `endpointRef`) from
+   * `'forbidden'` (revoked/replaced, ambiguous >1 active, or epoch mismatch).
+   */
+  resolveBindingDetailed(
+    endpoint: VerifiedEndpointV1,
+  ):
+    | { readonly kind: 'active'; readonly binding: ResolvedBindingV1 }
+    | { readonly kind: 'never_bound' }
+    | { readonly kind: 'forbidden' } {
+    const activeRows = this.db
       .prepare("SELECT id, participant_id, epoch FROM bindings WHERE endpoint_ref = ? AND status = 'active'")
       .all(endpoint.endpointRef) as Array<{ id: string; participant_id: string; epoch: number }>
-    if (rows.length !== 1) return undefined
-    const row = rows[0]
-    if (!row) return undefined
-    if (endpoint.epoch !== undefined && row.epoch !== endpoint.epoch) return undefined
-    return { bindingId: row.id, participantId: row.participant_id, epoch: row.epoch }
+    if (activeRows.length > 1) return { kind: 'forbidden' }
+    if (activeRows.length === 1) {
+      const row = activeRows[0]
+      if (!row) return { kind: 'forbidden' }
+      if (endpoint.epoch !== undefined && row.epoch !== endpoint.epoch) return { kind: 'forbidden' }
+      return { kind: 'active', binding: { bindingId: row.id, participantId: row.participant_id, epoch: row.epoch } }
+    }
+    const anyRow = this.db
+      .prepare('SELECT id FROM bindings WHERE endpoint_ref = ? LIMIT 1')
+      .get(endpoint.endpointRef)
+    return anyRow ? { kind: 'forbidden' } : { kind: 'never_bound' }
+  }
+
+  /** Resolve the single active binding for `endpoint`, failing closed on unbound/ambiguous/epoch mismatch. */
+  resolveBinding(endpoint: VerifiedEndpointV1): ResolvedBindingV1 | undefined {
+    const res = this.resolveBindingDetailed(endpoint)
+    return res.kind === 'active' ? res.binding : undefined
   }
 
   /** Return true while `bindingId` is active at the exact `epoch`. */
