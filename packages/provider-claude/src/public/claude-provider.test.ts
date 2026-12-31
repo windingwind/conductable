@@ -599,6 +599,58 @@ describe('ClaudeRuntimeProvider', () => {
     expect(settled[0]?.kind === 'command.settled' ? settled[0].outcome : undefined).toBe('in-doubt')
   })
 
+  it('M13: create(initialPrompt) throwing AbortError before init settles in-doubt while post-init AbortError preserves interrupt', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport, { initTimeoutMs: 50 })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const abortErr = new Error('aborted before init')
+    abortErr.name = 'AbortError'
+    const reqBeforeInit = asRequestId('create-abort-before-init')
+    const p1 = provider.create({
+      requestId: reqBeforeInit,
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hi',
+    })
+    await new Promise((r) => setTimeout(r, 5))
+    fake.turns[0]?.fail(abortErr)
+
+    const receipt1 = await p1
+    expect(receipt1.status).toBe('in-doubt')
+    expect(receipt1.error?.code).toBe('IN_DOUBT')
+    await new Promise((r) => setTimeout(r, 15))
+    const settled1 = events.filter((e) => e.kind === 'command.settled' && e.requestId === reqBeforeInit)
+    expect(settled1).toHaveLength(1)
+    expect(settled1[0]?.kind === 'command.settled' ? settled1[0].outcome : undefined).toBe('in-doubt')
+
+    // Post-init AbortError still settles as interrupted + completed.
+    const reqAfterInit = asRequestId('create-abort-after-init')
+    const p2 = provider.create({
+      requestId: reqAfterInit,
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hi',
+    })
+    await new Promise((r) => setTimeout(r, 5))
+    const turn2 = fake.turns[1]
+    if (!turn2?.params.sessionId) throw new Error('expected turn 2 with sessionId')
+    turn2.push({ kind: 'init', nativeSessionId: turn2.params.sessionId })
+    const receipt2 = await p2
+    expect(receipt2.status).toBe('accepted')
+    const abortAfter = new Error('aborted after init')
+    abortAfter.name = 'AbortError'
+    turn2.fail(abortAfter)
+    await new Promise((r) => setTimeout(r, 15))
+    const settled2 = events.filter((e) => e.kind === 'command.settled' && e.requestId === reqAfterInit)
+    expect(settled2).toHaveLength(1)
+    expect(settled2[0]?.kind === 'command.settled' ? settled2[0].outcome : undefined).toBe('completed')
+    const lastTurn2 = events
+      .filter((e) => e.kind === 'turn.completed' && e.sessionRef.id === receipt2.data?.sessionRef.id)
+      .at(-1)
+    expect(lastTurn2?.kind === 'turn.completed' ? lastTurn2.outcome : undefined).toBe('interrupted')
+  })
+
   it('M13: rejects empty create when injected transport omits persistPendingSession', async () => {
     const fake = makeFakeTransport()
     const noPersistTransport: ClaudeRuntimeTransport = {

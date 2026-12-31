@@ -64,13 +64,13 @@ export async function runClaudeTurn(
   const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
   if (!isCurrent()) return
   let handle: ClaudeTurnHandle | null = null
+  let sawMatchingInit = false
 
   try {
     handle = startTransportTurn(host, record, turnGen, execution, prompt, toolAttachment)
     record.activeTurn = handle
     let outcome: 'completed' | 'failed' | 'interrupted' = 'completed'
     let sawTerminalResult = false
-    let sawMatchingInit = false
 
     for await (const event of handle.events) {
       if (!isCurrent()) return
@@ -91,7 +91,7 @@ export async function runClaudeTurn(
     host.emitObserved(record, 'native-event')
   } catch (err) {
     if (!claimTurnSettlement(host, record, turnGen, execution, requestId, handle)) return
-    handleTurnFailure(host, record, execution, requestId, err)
+    handleTurnFailure(host, record, execution, requestId, !requireInit || sawMatchingInit, err)
     host.emitObserved(record, 'native-event')
   } finally {
     handle?.close()
@@ -275,10 +275,11 @@ function handleTurnFailure(
   record: ClaudeSessionRecord,
   execution: ExecutionRef,
   requestId: RequestId,
+  initSatisfied: boolean,
   err: unknown,
 ): void {
   host.expireSessionRequests(record.ref.nativeId)
-  if (err instanceof Error && err.name === 'AbortError') {
+  if (err instanceof Error && err.name === 'AbortError' && initSatisfied) {
     host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'interrupted' })
     host.emit({ kind: 'command.settled', requestId, outcome: 'completed', execution, sessionRef: record.ref })
     return
@@ -287,9 +288,13 @@ function handleTurnFailure(
     nativeId: record.ref.nativeId,
     reason: err instanceof Error ? err.name : 'unknown',
   })
-  const error = conductableError('UNAVAILABLE', 'Claude turn terminated unexpectedly.', {
-    nativeId: record.ref.nativeId,
-  })
+  const error = !initSatisfied
+    ? conductableError('IN_DOUBT', 'Claude create aborted before matching SDK init confirmation.', {
+        nativeId: record.ref.nativeId,
+      })
+    : conductableError('UNAVAILABLE', 'Claude turn terminated unexpectedly.', {
+        nativeId: record.ref.nativeId,
+      })
   host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'failed', error })
   host.emit({ kind: 'command.settled', requestId, outcome: 'in-doubt', execution, error, sessionRef: record.ref })
 }
