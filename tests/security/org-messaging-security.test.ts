@@ -125,7 +125,8 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
         }),
       ).rejects.toMatchObject({ code: 'FORBIDDEN' })
 
-      // B1 (Claude minor): same participant binding the same active endpoint twice returns existing binding (no duplicate active rows)
+      // B1 (Claude minor): same participant binding the same active endpoint twice returns existing binding (no duplicate active rows),
+      // while explicit replaceActiveExecution: true rotates the epoch cleanly
       const ownerRebind = await org.command('bindEndpoint', {
         requestId: 'rebind-owner-same-ep',
         caller: OWNER,
@@ -139,6 +140,23 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
         status: 'active',
       })
       expect(ownerActiveForDefault).toHaveLength(1)
+
+      const bobEp1 = await org.command('bindEndpoint', {
+        requestId: 'bind-bob-rotate-1',
+        caller: OWNER,
+        participantId: 'p_bob',
+        endpointRef: 'codex:bob-rotate-1',
+      })
+      const bobEp2 = await org.command('bindEndpoint', {
+        requestId: 'rotate-bob-same-ep',
+        caller: OWNER,
+        participantId: 'p_bob',
+        endpointRef: 'codex:bob-rotate-1',
+        replaceActiveExecution: true,
+      })
+      expect(bobEp2.epoch).toBe(bobEp1.epoch + 1)
+      expect(await org.query('verifyCallerBinding', { participantId: 'p_bob', endpointRef: 'codex:bob-rotate-1', epoch: bobEp1.epoch })).toBe(false)
+      expect(await org.query('verifyCallerBinding', { participantId: 'p_bob', endpointRef: 'codex:bob-rotate-1', epoch: bobEp2.epoch })).toBe(true)
 
       // Allowed in s_a before expiry, denied in s_b (cross-scope)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_a' })).allowed).toBe(true)

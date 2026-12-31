@@ -167,25 +167,27 @@ export class OrganizationRepository {
       }
 
       // Same participant rebinding the exact same already-active endpoint returns the existing binding
-      // instead of creating duplicate active rows for the same endpointRef.
-      const existingSame = this.db
-        .prepare("SELECT id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at FROM bindings WHERE endpoint_ref = ? AND participant_id = ? AND status = 'active'")
-        .get(req.endpointRef, req.participantId) as
-        | { id: string; participant_id: string; endpoint_ref: string; is_primary: number; epoch: number; status: EndpointBindingV1['status']; created_at: number; revoked_at: number | null }
-        | undefined
-      if (existingSame) {
-        const existingBinding: EndpointBindingV1 = {
-          id: existingSame.id,
-          participantId: existingSame.participant_id,
-          endpointRef: existingSame.endpoint_ref,
-          primary: existingSame.is_primary === 1,
-          epoch: existingSame.epoch,
-          status: existingSame.status,
-          createdAt: existingSame.created_at,
-          ...(existingSame.revoked_at !== null ? { revokedAt: existingSame.revoked_at } : {}),
+      // instead of creating duplicate active rows, unless explicit epoch rotation was requested.
+      if (req.replaceActiveExecution !== true) {
+        const existingSame = this.db
+          .prepare("SELECT id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at FROM bindings WHERE endpoint_ref = ? AND participant_id = ? AND status = 'active'")
+          .get(req.endpointRef, req.participantId) as
+          | { id: string; participant_id: string; endpoint_ref: string; is_primary: number; epoch: number; status: EndpointBindingV1['status']; created_at: number; revoked_at: number | null }
+          | undefined
+        if (existingSame) {
+          const existingBinding: EndpointBindingV1 = {
+            id: existingSame.id,
+            participantId: existingSame.participant_id,
+            endpointRef: existingSame.endpoint_ref,
+            primary: existingSame.is_primary === 1,
+            epoch: existingSame.epoch,
+            status: existingSame.status,
+            createdAt: existingSame.created_at,
+            ...(existingSame.revoked_at !== null ? { revokedAt: existingSame.revoked_at } : {}),
+          }
+          this.saveIdempotencyReceipt(req.caller.participantId, 'bindEndpoint', req.requestId, payloadHash, existingBinding, this.now())
+          return existingBinding
         }
-        this.saveIdempotencyReceipt(req.caller.participantId, 'bindEndpoint', req.requestId, payloadHash, existingBinding, this.now())
-        return existingBinding
       }
 
       const replace = req.replaceActiveExecution ?? participant.kind === 'agent'

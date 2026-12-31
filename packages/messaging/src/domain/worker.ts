@@ -319,11 +319,7 @@ export class DeliveryWorker {
         const outcome = await this.runBoundedReconcile(provider.reconcile(delivery.id, address))
         if (!outcome) continue
         const ts = this.now()
-        if (outcome.kind === 'delivered') {
-          this.repository.resolveInDoubt(delivery.id, 'delivered', outcome.externalReceiptId, ts)
-          resolved++
-        } else if (outcome.kind === 'failed' && !outcome.retryable) {
-          this.repository.resolveInDoubt(delivery.id, 'dead_letter', outcome.errorCode, ts)
+        if (this.repository.resolveInDoubtOutcome(delivery.id, outcome, ts)) {
           resolved++
         }
       } catch {

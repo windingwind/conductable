@@ -172,7 +172,13 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         } as unknown as SendMessageRequestV1),
       ).rejects.toMatchObject({ code: 'INVALID' })
 
-      expect((await service.worker.processOnce()).kind).toBe('delivered')
+      // Drain all due deliveries (msg-1 and msg-corr) so tie-breaking on random outbox IDs is deterministic
+      const drainedIds: string[] = []
+      for (let step = await service.worker.processOnce(); step.kind !== 'idle'; step = await service.worker.processOnce()) {
+        expect(step.kind).toBe('delivered')
+        if (step.kind === 'delivered') drainedIds.push(step.deliveryId)
+      }
+      expect(drainedIds).toContain(sent.deliveryId)
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
 
       const acked = await service.command('ack', OWNER_SENDER, { requestId: 'ack-1', deliveryId: sent.deliveryId })
@@ -672,6 +678,77 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: p1.deliveryId }))?.state).toBe('delivered')
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: p2.deliveryId }))?.state).toBe('dead_letter')
       partialMode = false
+
+      // 2b. Lost-receipt partial reconciliation: batch goes IN_DOUBT after transport drop;
+      //     reconcile returns memberReceipts (primary=delivered, peerFail=dead_letter, peerUncertain=in_doubt);
+      //     peerFail becomes dead_letter, peerUncertain is detached and independently reconciled on next pass.
+      const recPartDb = openMessagingDb(':memory:')
+      try {
+        const recPartRepo = new MessagingRepository(recPartDb, () => now)
+        const recPartService = createMessagingService({
+          repository: recPartRepo,
+          clock: () => now,
+          resolveAddress: id => ({ providerId: 'rec-part-ep', accountId: id }),
+        })
+        let recPrimaryId = ''
+        let recFailPeerId = ''
+        let recUncertainPeerId = ''
+        let secondPass = false
+        recPartService.register('endpoint', {
+          id: 'rec-part-ep',
+          supportsAtomicBatch: true,
+          async deliver() {
+            throw new SimulatedTransportDropError('lost-batch-receipt')
+          },
+          async reconcile(deliveryId): Promise<DeliveryReceiptV1> {
+            if (deliveryId === recPrimaryId) {
+              return {
+                kind: 'delivered',
+                externalReceiptId: 'rec-p-ok',
+                memberReceipts: {
+                  [recPrimaryId]: { kind: 'delivered', externalReceiptId: 'rec-p-ok' },
+                  [recFailPeerId]: { kind: 'failed', retryable: false, errorCode: 'REC_PEER_FAILED' },
+                  [recUncertainPeerId]: { kind: 'in_doubt', reason: 'still-checking-peer' },
+                },
+              }
+            }
+            if (deliveryId === recUncertainPeerId && secondPass) {
+              return { kind: 'delivered', externalReceiptId: 'rec-uncertain-ok' }
+            }
+            return { kind: 'in_doubt', reason: 'unexpected' }
+          },
+          subscribe: () => () => {},
+        })
+        const rp1 = await recPartService.command('send', OWNER_SENDER, {
+          requestId: 'rec-p1', to: 'agent-rec-part', scopeId: 'personal', kind: 'direct',
+          content: [{ kind: 'text', text: 'rp1' }], delivery: 'batch', priority: 2,
+        })
+        const rp2 = await recPartService.command('send', OWNER_SENDER, {
+          requestId: 'rec-p2', to: 'agent-rec-part', scopeId: 'personal', kind: 'direct',
+          content: [{ kind: 'text', text: 'rp2' }], delivery: 'batch', priority: 1,
+        })
+        const rp3 = await recPartService.command('send', OWNER_SENDER, {
+          requestId: 'rec-p3', to: 'agent-rec-part', scopeId: 'personal', kind: 'direct',
+          content: [{ kind: 'text', text: 'rp3' }], delivery: 'batch', priority: 0,
+        })
+        recPrimaryId = rp1.deliveryId
+        recFailPeerId = rp2.deliveryId
+        recUncertainPeerId = rp3.deliveryId
+        now += 2_500
+        expect((await recPartService.worker.processOnce()).kind).toBe('in_doubt')
+
+        expect(await recPartService.worker.reconcileInDoubt()).toBe(1)
+        expect((await recPartService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rp1.deliveryId }))?.state).toBe('delivered')
+        expect((await recPartService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rp2.deliveryId }))?.state).toBe('dead_letter')
+        expect((await recPartService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rp3.deliveryId }))?.state).toBe('IN_DOUBT')
+
+        // Uncertain peer was detached from batch_parent_id and is now independently reconcilable
+        secondPass = true
+        expect(await recPartService.worker.reconcileInDoubt()).toBe(1)
+        expect((await recPartService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rp3.deliveryId }))?.state).toBe('delivered')
+      } finally {
+        recPartDb.close()
+      }
 
       // 3. Non-atomic transport (supportsAtomicBatch omitted) sends batch members separately
       const separateCalls: OutboundMessageV1[] = []

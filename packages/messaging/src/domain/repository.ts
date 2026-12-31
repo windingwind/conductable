@@ -13,6 +13,7 @@ import type {
   AuthenticatedSenderV1,
   ContentPartV1,
   DeliveryId,
+  DeliveryReceiptV1,
   DeliveryRecordV1,
   DeliveryState,
   InboxItemV1,
@@ -513,23 +514,52 @@ export class MessagingRepository {
 
   /** Resolve an `IN_DOUBT` delivery AND all of its batch peers atomically after reconciliation evidence arrives. */
   resolveInDoubt(deliveryId: DeliveryId, nextState: 'delivered' | 'dead_letter', detail: string | undefined, ts: number): void {
-    withTransaction(this.db, () => {
+    const outcome: DeliveryReceiptV1 =
+      nextState === 'delivered'
+        ? { kind: 'delivered', ...(detail !== undefined ? { externalReceiptId: detail } : {}) }
+        : { kind: 'failed', retryable: false, errorCode: detail ?? 'reconcile-failed' }
+    this.resolveInDoubtOutcome(deliveryId, outcome, ts)
+  }
+
+  /**
+   * Apply a reconciliation `DeliveryReceiptV1` (including per-member `memberReceipts`)
+   * transactionally across an `IN_DOUBT` primary and its linked batch peers.
+   * Any peer whose outcome remains uncertain is detached (`batch_parent_id = NULL`) if
+   * the primary becomes terminal, keeping it independently reconcilable by `listInDoubt()`.
+   */
+  resolveInDoubtOutcome(deliveryId: DeliveryId, outcome: DeliveryReceiptV1, ts: number): boolean {
+    return withTransaction(this.db, () => {
       const groupRows = this.db
         .prepare("SELECT id FROM deliveries WHERE state = 'IN_DOUBT' AND (id = ? OR batch_parent_id = ?)")
         .all(deliveryId, deliveryId) as Array<{ id: string }>
+      const memberReceipts = outcome.kind === 'delivered' ? outcome.memberReceipts : undefined
+      const primaryOutcome = memberReceipts?.[deliveryId] ?? outcome
+      const primaryIsTerminal =
+        primaryOutcome.kind === 'delivered' || (primaryOutcome.kind === 'failed' && !primaryOutcome.retryable)
+
+      let settledAny = false
       for (const row of groupRows) {
-        if (nextState === 'delivered') {
+        const itemOutcome = memberReceipts?.[row.id] ?? outcome
+        if (itemOutcome.kind === 'delivered') {
           this.db
-            .prepare("UPDATE deliveries SET state = 'delivered', external_receipt_id = ?, last_error_code = NULL, updated_at = ? WHERE id = ?")
-            .run(detail ?? null, ts, row.id)
+            .prepare("UPDATE deliveries SET state = 'delivered', batch_parent_id = NULL, external_receipt_id = ?, last_error_code = NULL, updated_at = ? WHERE id = ?")
+            .run(itemOutcome.externalReceiptId ?? null, ts, row.id)
           this.db.prepare("UPDATE outbox SET status = 'done' WHERE delivery_id = ?").run(row.id)
-        } else {
+          settledAny = true
+        } else if (itemOutcome.kind === 'failed' && !itemOutcome.retryable) {
           this.db
-            .prepare("UPDATE deliveries SET state = 'dead_letter', last_error_code = ?, updated_at = ? WHERE id = ?")
-            .run(detail ?? 'reconcile-failed', ts, row.id)
+            .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, updated_at = ? WHERE id = ?")
+            .run(itemOutcome.errorCode, ts, row.id)
           this.db.prepare("UPDATE outbox SET status = 'dead_letter' WHERE delivery_id = ?").run(row.id)
+          settledAny = true
+        } else if (primaryIsTerminal && row.id !== deliveryId) {
+          const reason = itemOutcome.kind === 'in_doubt' ? itemOutcome.reason : itemOutcome.errorCode
+          this.db
+            .prepare("UPDATE deliveries SET batch_parent_id = NULL, last_error_code = ?, updated_at = ? WHERE id = ?")
+            .run(reason, ts, row.id)
         }
       }
+      return settledAny
     })
   }
 
