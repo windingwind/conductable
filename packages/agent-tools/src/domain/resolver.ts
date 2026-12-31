@@ -105,7 +105,9 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
       const endpointRef = endpointRefForSession(lookup.sessionRef)
       const authority = options.getAuthority()
       if (!authority) {
-        throw conductableError('UNAVAILABLE', 'authority adapter unavailable for session tool resolution')
+        // ADR-0006 §3 & D300(d): without organization authority (standalone), sessions are ordinary
+        // unattached sessions (undefined = no tools) so standalone send/resume still succeeds.
+        return undefined
       }
 
       const resolved = await authority.resolveBinding({ endpointRef })

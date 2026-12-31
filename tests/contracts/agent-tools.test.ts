@@ -511,9 +511,15 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         for (const d of plugDisposers) await d()
       }
 
-      // D300d: without organization (standalone), every agent tool & ref issuance returns UNAVAILABLE
+      // D300d: without organization (standalone), every agent tool & ref issuance returns UNAVAILABLE,
+      // while session send/resume lookup returns undefined (no tools) so standalone sessions still succeed.
       authorityPresent = false
       disposeAuthority()
+      const standaloneSessionLookup = await agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: ordinarySess })
+      expect(standaloneSessionLookup).toBeUndefined()
+      const standaloneAttachedSessionLookup = await agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: sess })
+      expect(standaloneAttachedSessionLookup).toBeUndefined()
+
       const noOrgDsh = await agentTools.invokeDshNativeTool({ agent: 'agent-1' }, 'conductable_inbox', {})
       expect(noOrgDsh.ok).toBe(false)
       if (!noOrgDsh.ok) expect(noOrgDsh.error.code).toBe('UNAVAILABLE')
