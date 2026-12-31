@@ -41,7 +41,7 @@ contract change once the ADR is accepted. Provider-side injection is done by L2/
 - Codex/Claude: one scoped MCP server (stdio bridge → loopback host ingress) adopting the P0-A design.
 - Endpoint bridge: `EndpointProviderV1` for agent participants delivering via `SessionServiceV1`
   (`inbox` vs `wake`/`batch` per messaging policy); running targets queue; uncertain delivery → IN_DOUBT.
-- Works with coordination/conductor absent; without organization installed, owner-only behaviour.
+- Works with coordination/conductor absent; when organization is absent, agent-tools ingress returns `UNAVAILABLE` (ADR-0007 §4).
 
 ## Done when
 ADR-0006 accepted; MSG-03 real: DSH→Codex→Claude→DSH and the reverse ring via tools, no conductor
