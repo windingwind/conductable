@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/organization.
+- insert:
+    - id: fleet-organization
+      name: '@fleet/organization'

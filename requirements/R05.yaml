@@ -1,0 +1,16 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R05
+title: Decisions, escalation and nested conductors
+source: spec v0.4 pp.13, 28
+approval: pending-owner-confirmation
+must:
+  - Ordinary native DSH sessions act as conductors; at least two conductor levels
+  - Arbitrarily deep serial escalation keeping the original Decision ID
+  - Multiple human decision makers routed by domain
+  - Decision bound to native request id, action digest and session generation; revision CAS on respond
+  - Approval applied only to the matching live native request; stale/expired requests rejected
+non_goals:
+  - Complex quorum / co-signing
+  - Resurrecting upstream requests that expired
+acceptance_tests: [DEC-01, DEC-02, DEC-03, E04]
+status: NOT_VERIFIED

@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/provider-codex.
+- insert:
+    - id: fleet-provider-codex
+      name: '@fleet/provider-codex'

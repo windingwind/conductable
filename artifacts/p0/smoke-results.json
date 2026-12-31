@@ -1,0 +1,10 @@
+{
+  "note": "P0 probes (spec p.23). Status values: PASS | FAIL | BLOCKED | NOT_VERIFIED. Update only with real evidence under fixtures/traces/ and artifacts/evidence/.",
+  "probes": {
+    "P0-A codex-active-tools": "NOT_VERIFIED",
+    "P0-B claude-native-behaviour": "NOT_VERIFIED",
+    "P0-C dsh-native": "NOT_VERIFIED",
+    "P0-D storage-and-remote": "NOT_VERIFIED",
+    "P0-E provider-lifecycle": "NOT_VERIFIED"
+  }
+}

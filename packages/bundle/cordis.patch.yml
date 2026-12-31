@@ -1,0 +1,30 @@
+# Fleet recommended composition (W0 scaffold).
+# Rows reference installed packages by name. Channel adapters are inserted disabled:
+# a user enables them in their profile cordis.patch.yml after authorizing credentials.
+- insert:
+    - id: fleet-session
+      name: '@fleet/session'
+    - id: fleet-provider-dsh
+      name: '@fleet/provider-dsh'
+    - id: fleet-provider-codex
+      name: '@fleet/provider-codex'
+    - id: fleet-provider-claude
+      name: '@fleet/provider-claude'
+    - id: fleet-organization
+      name: '@fleet/organization'
+    - id: fleet-messaging
+      name: '@fleet/messaging'
+    - id: fleet-coordination
+      name: '@fleet/coordination'
+    - id: fleet-agent-tools
+      name: '@fleet/agent-tools'
+    - id: fleet-conductor
+      name: '@fleet/conductor'
+    - id: fleet-channel-telegram
+      name: '@fleet/channel-telegram'
+      disabled: true
+    - id: fleet-channel-discord
+      name: '@fleet/channel-discord'
+      disabled: true
+    - id: fleet-ui
+      name: '@fleet/ui'

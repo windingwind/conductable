@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/provider-dsh.
+- insert:
+    - id: fleet-provider-dsh
+      name: '@fleet/provider-dsh'

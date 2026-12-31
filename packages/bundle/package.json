@@ -1,0 +1,47 @@
+{
+  "name": "@fleet/bundle",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Recommended, tested composition of Fleet plugins. Configuration only, no business logic.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": {
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {},
+  "engines": {
+    "dsh": ">=0.4.1-alpha.1 <0.5.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "fleet": {
+    "workPackage": "W6",
+    "requirements": [
+      "R07",
+      "R08"
+    ],
+    "layer": "composition"
+  },
+  "dependencies": {
+    "@fleet/session": "workspace:^",
+    "@fleet/provider-dsh": "workspace:^",
+    "@fleet/provider-codex": "workspace:^",
+    "@fleet/provider-claude": "workspace:^",
+    "@fleet/organization": "workspace:^",
+    "@fleet/messaging": "workspace:^",
+    "@fleet/coordination": "workspace:^",
+    "@fleet/agent-tools": "workspace:^",
+    "@fleet/conductor": "workspace:^",
+    "@fleet/channel-telegram": "workspace:^",
+    "@fleet/channel-discord": "workspace:^",
+    "@fleet/ui": "workspace:^"
+  }
+}

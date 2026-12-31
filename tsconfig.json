@@ -1,0 +1,53 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./packages/agent-tools"
+    },
+    {
+      "path": "./packages/api-v1"
+    },
+    {
+      "path": "./packages/channel-discord"
+    },
+    {
+      "path": "./packages/channel-telegram"
+    },
+    {
+      "path": "./packages/conductor"
+    },
+    {
+      "path": "./packages/coordination"
+    },
+    {
+      "path": "./packages/messaging"
+    },
+    {
+      "path": "./packages/organization"
+    },
+    {
+      "path": "./packages/provider-claude"
+    },
+    {
+      "path": "./packages/provider-codex"
+    },
+    {
+      "path": "./packages/provider-dsh"
+    },
+    {
+      "path": "./packages/session"
+    },
+    {
+      "path": "./packages/ui"
+    },
+    {
+      "path": "./examples/custom-client"
+    },
+    {
+      "path": "./examples/policy"
+    },
+    {
+      "path": "./examples/provider"
+    }
+  ]
+}

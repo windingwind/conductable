@@ -1,0 +1,16 @@
+# ADRs
+
+Status values: `Proposed` → `Accepted` / `Rejected` / `Superseded by NNNN`. An ADR records a technical
+route; it is **not** owner approval for scope, package-boundary, public-compatibility, security-model or
+release changes (AGENTS.md). Such ADRs carry `Owner approval: required` until a recorded approval
+reference is added.
+
+Template: Context · Decision · Alternatives considered · Consequences · Evidence / revisit trigger.
+
+| ADR | Title | Status |
+| --- | --- | --- |
+| [0001](0001-repo-and-toolchain.md) | Repository layout and toolchain | Accepted |
+| [0002](0002-dev-environments-and-isolation.md) | Development environments, pinning and isolation | Accepted |
+| [0003](0003-boundary-enforcement.md) | Machine-enforced package boundaries | Accepted |
+| [0004](0004-public-api-governance.md) | Public API v1 drafting and freeze procedure | Proposed |
+| [0005](0005-storage.md) | Durable storage backend | Proposed (blocked on P0-D) |

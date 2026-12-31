@@ -1,0 +1,16 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R01
+title: Three real, independent runtime providers
+source: spec v0.4 pp.13, 20, 22-25
+approval: pending-owner-confirmation
+must:
+  - Independent DSH, Codex and Claude Code providers running real harnesses
+  - Native session identity (SessionRef = providerInstanceId + nativeId), history and state
+  - create / resume / send / interrupt with requestId-bearing receipts (accepted | rejected | in-doubt)
+  - Native requests and approval round trips where the harness supports them; cold vs live distinguished
+  - Managed / adopted / observed ownership; only owned handles are stopped
+non_goals:
+  - Taking over arbitrary external live TUIs
+  - Generic ACP / AGY providers (later)
+acceptance_tests: [PROV-01, PROV-02, PROV-03, E01]
+status: NOT_VERIFIED

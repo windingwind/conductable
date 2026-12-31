@@ -1,0 +1,14 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R03
+title: Active, authenticated direct communication
+source: spec v0.4 pp.13, 26
+approval: pending-owner-confirmation
+must:
+  - DSH, Codex and Claude sessions actively send and reply via authenticated tools (no passive-only path)
+  - Sender identity bound by host at ingress (binding/epoch), never from LLM-supplied fields
+  - Durable inbox/outbox; accepted / delivered / processed distinguished; IN_DOUBT reconciled, never blindly retried
+  - No Conductor or LLM relay on the message path; wakeup with batching, cooldown, hop limit and budget
+non_goals:
+  - Downgrading to passive receive when a tool path is missing (must be BLOCKED instead)
+acceptance_tests: [MSG-01, MSG-02, MSG-03, E02]
+status: NOT_VERIFIED

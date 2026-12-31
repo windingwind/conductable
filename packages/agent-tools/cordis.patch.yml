@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/agent-tools.
+- insert:
+    - id: fleet-agent-tools
+      name: '@fleet/agent-tools'

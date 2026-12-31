@@ -1,0 +1,15 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R04
+title: Tasks distinct from execution
+source: spec v0.4 pp.13, 27
+approval: pending-owner-confirmation
+must:
+  - Task, Assignment, Run, Attempt and Turn are distinct objects
+  - Exclusive (atomic CAS claim) and collaborative assignments
+  - Explicit task completion with evidence; turn end never completes a task
+  - Independent reports across teams; bounded, auditable retry; no blind retry when uncertain
+non_goals:
+  - General workflow DSL
+  - Complex scheduling
+acceptance_tests: [TASK-01, TASK-02, TASK-03, E03]
+status: NOT_VERIFIED

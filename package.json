@@ -1,0 +1,40 @@
+{
+  "name": "fleet-root",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": ">=24.21.0"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.tests.json --noEmit",
+    "lint": "oxlint -c .oxlintrc.json packages examples tests scripts",
+    "clean": "pnpm -r run clean",
+    "test": "pnpm test:architecture && pnpm test:unit",
+    "test:architecture": "node scripts/run-suite.mjs architecture",
+    "test:unit": "node scripts/run-suite.mjs unit",
+    "test:contract": "node scripts/run-suite.mjs contract",
+    "test:integration": "node scripts/run-suite.mjs integration",
+    "test:security": "node scripts/run-suite.mjs security",
+    "test:e2e:fake": "node scripts/run-suite.mjs e2e",
+    "test:compat": "node scripts/run-suite.mjs compat",
+    "test:smoke:dsh": "node scripts/smoke.mjs dsh",
+    "test:smoke:codex": "node scripts/smoke.mjs codex",
+    "test:smoke:claude": "node scripts/smoke.mjs claude",
+    "test:smoke:channels": "node scripts/smoke.mjs channels",
+    "pack:all": "node scripts/pack-all.mjs",
+    "test:install": "node scripts/test-install.mjs",
+    "versions": "node scripts/record-versions.mjs",
+    "changeset": "changeset"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^3.2.0",
+    "@deepseek-ai/cordis": "4.3.1-alpha.1",
+    "@types/node": "^24.0.0",
+    "oxlint": "1.81.0",
+    "typescript": "~6.0.3",
+    "vitest": "~4.1.12",
+    "yaml": "^2.8.0"
+  }
+}

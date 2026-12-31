@@ -1,0 +1,13 @@
+node_modules/
+lib/
+*.tsbuildinfo
+coverage/
+.DS_Store
+# Generated evidence/artifacts: retained with the release evidence store, not in git.
+artifacts/evidence/
+artifacts/packages/
+artifacts/tmp/
+# Never commit secrets or isolated DSH homes.
+.env
+.env.*
+.dsh-home*/

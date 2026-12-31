@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/session.
+- insert:
+    - id: fleet-session
+      name: '@fleet/session'

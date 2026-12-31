@@ -1,0 +1,44 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  deterministic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm test:architecture
+      - run: pnpm test:unit
+      - run: pnpm pack:all ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-packages
+          path: artifacts/packages/ci/
+  # Gates below exit 3 (NOT_VERIFIED) until implemented. They are reported, not hidden:
+  # continue-on-error keeps PRs mergeable during build-out but the job status shows the gap.
+  # Release CI must remove continue-on-error (AGENTS.md: R1 MUST gates cannot be skipped).
+  pending-gates:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [test:contract, test:integration, test:security, test:e2e:fake, test:compat]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm ${{ matrix.gate }}

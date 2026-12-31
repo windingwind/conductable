@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/coordination.
+- insert:
+    - id: fleet-coordination
+      name: '@fleet/coordination'

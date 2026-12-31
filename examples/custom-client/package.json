@@ -1,0 +1,32 @@
+{
+  "name": "@fleet/example-custom-client",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Example custom endpoint/client using only the versioned API / authorized remote surface.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf lib *.tsbuildinfo"
+  },
+  "fleet": {
+    "layer": "example",
+    "requirements": "R06 / R07 / EXT-02"
+  },
+  "dependencies": {
+    "@fleet/api-v1": "workspace:^"
+  }
+}

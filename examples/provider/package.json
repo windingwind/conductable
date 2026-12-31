@@ -1,0 +1,48 @@
+{
+  "name": "@fleet/example-provider",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Example third-party runtime provider built only on @fleet/api-v1.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf lib *.tsbuildinfo"
+  },
+  "fleet": {
+    "layer": "example",
+    "requirements": "R07 / EXT-01"
+  },
+  "dependencies": {
+    "@fleet/api-v1": "workspace:^"
+  },
+  "engines": {
+    "dsh": ">=0.4.1-alpha.1 <0.5.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.3.1-alpha.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.3.1-alpha.1"
+  }
+}

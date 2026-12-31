@@ -1,0 +1,6 @@
+{
+  "note": "Per-provider capability observations (supported / available / authorized) from P0 probes. Empty until probed; absence means NOT_VERIFIED, never 'unsupported'.",
+  "dsh": {},
+  "codex": {},
+  "claude": {}
+}

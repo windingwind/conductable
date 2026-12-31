@@ -1,0 +1,15 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R02
+title: Organization: identities, scopes, relations, authority
+source: spec v0.4 pp.13, 18-19
+approval: pending-owner-confirmation
+must:
+  - Stable Participant ids (agent / human / service) independent of sessions and chat accounts
+  - Endpoint binding epochs; session replacement keeps the participant, old binding cannot act
+  - Arbitrary-depth acyclic management per scope; cross-group membership
+  - Reporting routes independent from management and authorization
+  - Default-deny grants, explicit delegation, temporary grants that expire
+non_goals:
+  - Complex multi-manager conflict DSL
+acceptance_tests: [ORG-01, ORG-02, ORG-03, AUTH-01, AUTH-02, AUTH-03, E03]
+status: NOT_VERIFIED

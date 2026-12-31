@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+  - examples/*
+
+# Deny dependency build scripts by default (pnpm strictDepBuilds); list reviewed exceptions only.
+allowBuilds:
+  esbuild: true

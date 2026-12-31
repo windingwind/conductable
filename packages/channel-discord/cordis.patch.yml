@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/channel-discord.
+- insert:
+    - id: fleet-channel-discord
+      name: '@fleet/channel-discord'

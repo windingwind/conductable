@@ -1,0 +1,9 @@
+{
+  "architecture": ["tests/architecture/**/*.test.ts"],
+  "unit": ["packages/*/src/**/*.test.ts", "examples/*/src/**/*.test.ts"],
+  "contract": ["tests/contracts/**/*.test.ts"],
+  "integration": ["tests/integration/**/*.test.ts"],
+  "security": ["tests/security/**/*.test.ts"],
+  "e2e": ["tests/e2e/**/*.test.ts"],
+  "compat": ["tests/compat/**/*.test.ts"]
+}

@@ -1,0 +1,32 @@
+{
+  "recordedAt": "2026-12-31T12:08:34.452Z",
+  "machine": {
+    "os": "darwin",
+    "osRelease": "27.0.0",
+    "arch": "arm64"
+  },
+  "fleetToolchain": {
+    "node": "v24.21.0",
+    "pnpm": "11.28.5"
+  },
+  "dsh": {
+    "desktopApp": "/Applications/DeepSeek Harness.app",
+    "cliVersion": "0.4.1-alpha.1",
+    "bundledRuntime": {
+      "schemaVersion": 1,
+      "node": "24.22.3",
+      "pnpm": "11.28.5"
+    },
+    "upstreamCheckout": {
+      "path": "../upstream/deepseek-harness",
+      "commit": "c66d0951286d8351e85186dc50d660ae2703ba4c",
+      "describe": "dsh-v0.4.1-alpha.1"
+    }
+  },
+  "codex": {
+    "cliVersion": "codex-cli 0.180.0"
+  },
+  "claude": {
+    "cliVersion": "2.1.346 (Claude Code)"
+  }
+}

@@ -1,0 +1,14 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R06
+title: Human endpoints and modes
+source: spec v0.4 pp.13, 29, 31
+approval: pending-owner-confirmation
+must:
+  - DSH UI, Telegram and Discord as independent plugins
+  - Two real human identities; one human may bind multiple endpoints; dedupe and revocation
+  - Custom endpoint/client example over the versioned API / authorized remote surface
+  - Personal mode (implicit owner scope) and organization mode
+non_goals:
+  - More platforms, mobile, complex SCM UI
+acceptance_tests: [E04, E06]
+status: NOT_VERIFIED

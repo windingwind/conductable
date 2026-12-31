@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/channel-telegram.
+- insert:
+    - id: fleet-channel-telegram
+      name: '@fleet/channel-telegram'

@@ -1,0 +1,15 @@
+# Acceptance contract. Changes require recorded owner approval (spec p.35).
+id: R07
+title: Versioned public API and extensibility
+source: spec v0.4 pp.13-17, 31
+approval: pending-owner-confirmation
+must:
+  - Versioned public API v1 (query / command / registration / events / domain edits, stable error codes)
+  - Independent external provider / policy / client example packages
+  - Frozen RC artifact compatibility tests without recompilation; minimal test-only v2 facade
+  - User patches and configuration retained across upgrades; simple organization templates
+non_goals:
+  - Full production v2
+  - Second-level plugin marketplace
+acceptance_tests: [EXT-01, EXT-02, COMP-01, COMP-02, COMP-03, E06, E07]
+status: NOT_VERIFIED

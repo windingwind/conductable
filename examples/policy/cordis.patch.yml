@@ -1,0 +1,3 @@
+- insert:
+    - id: fleet-example-policy
+      name: '@fleet/example-policy'

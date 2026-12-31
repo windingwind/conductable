@@ -1,0 +1,52 @@
+{
+  "name": "@fleet/api-v1",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Fleet public API v1: DTOs, schemas, service contracts, stable error codes. Contracts only, no implementation.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./common": {
+      "types": "./lib/common/index.d.ts",
+      "default": "./lib/common/index.js"
+    },
+    "./session": {
+      "types": "./lib/session/index.d.ts",
+      "default": "./lib/session/index.js"
+    },
+    "./organization": {
+      "types": "./lib/organization/index.d.ts",
+      "default": "./lib/organization/index.js"
+    },
+    "./messaging": {
+      "types": "./lib/messaging/index.d.ts",
+      "default": "./lib/messaging/index.js"
+    },
+    "./coordination": {
+      "types": "./lib/coordination/index.d.ts",
+      "default": "./lib/coordination/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf lib *.tsbuildinfo"
+  },
+  "fleet": {
+    "workPackage": "W1",
+    "requirements": [
+      "R07"
+    ],
+    "layer": "contract"
+  }
+}

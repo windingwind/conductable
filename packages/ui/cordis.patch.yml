@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/ui.
+- insert:
+    - id: fleet-ui
+      name: '@fleet/ui'

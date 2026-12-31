@@ -1,0 +1,4 @@
+# Standalone install layer for @fleet/messaging.
+- insert:
+    - id: fleet-messaging
+      name: '@fleet/messaging'
