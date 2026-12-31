@@ -3,8 +3,9 @@
  *
  * Two sections, each canonicalised so that two builds of the same contract are byte-identical and
  * CI can diff base against head:
- *   1. exports — `exports`, `main`, `types` from package.json, keys sorted recursively (removing a
- *      subpath breaks consumers even when every declaration still exists);
+ *   1. exports — `exports`, `main`, `types` from package.json; subpath keys sorted, condition order
+ *      kept because resolution is first-match (removing a subpath breaks consumers even when every
+ *      declaration still exists);
  *   2. declarations — built `lib/**\/*.d.ts`, sorted by path, source-map comments removed.
  * Runtime validation schemas are not covered yet (follow-up): a validation-only change does not
  * show up in this report.
@@ -45,14 +46,19 @@ function entryPoints(packageDir) {
   } catch (cause) {
     throw new ApiReportError(`cannot read ${packageDir}/package.json`, { cause })
   }
-  return canonical(Object.fromEntries(ENTRY_POINT_FIELDS.map(field => [field, manifest[field] ?? null])))
+  return Object.fromEntries(ENTRY_POINT_FIELDS.map(field => [field, field === 'exports' ? sortSubpaths(manifest.exports) : manifest[field] ?? null]))
 }
 
-/** Returns `value` with object keys sorted recursively; arrays keep their order. */
-function canonical(value) {
-  if (Array.isArray(value)) return value.map(canonical)
-  if (value === null || typeof value !== 'object') return value
-  return Object.fromEntries(Object.keys(value).toSorted().map(key => [key, canonical(value[key])]))
+/**
+ * Sorts the subpath keys of an exports map. Condition objects keep their written order, because Node
+ * and TypeScript resolve conditions first-match in that order.
+ */
+function sortSubpaths(exports) {
+  if (exports === undefined) return null
+  const isSubpathMap = exports !== null && typeof exports === 'object' && !Array.isArray(exports)
+    && Object.keys(exports).every(key => key.startsWith('.'))
+  if (!isSubpathMap) return exports
+  return Object.fromEntries(Object.keys(exports).toSorted().map(key => [key, exports[key]]))
 }
 
 function section(title, body) {

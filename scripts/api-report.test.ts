@@ -34,10 +34,15 @@ const base = {
 }
 
 describe('buildApiReport', () => {
-  it('is identical for unchanged contracts, ignoring source maps, JS output and key order', () => {
-    const reordered = { './session': './lib/session/index.js', '.': { default: './lib/index.js', types: './lib/index.d.ts' } }
+  it('is identical for unchanged contracts, ignoring source maps, JS output and subpath order', () => {
+    const reordered = { './session': './lib/session/index.js', '.': { types: './lib/index.d.ts', default: './lib/index.js' } }
     const changedImplementation = { ...base, 'common/index.js': 'export const A = 2;\n' }
     expect(buildApiReport(fakePackage(changedImplementation, reordered))).toBe(buildApiReport(fakePackage(base)))
+  })
+
+  it('changes when export conditions are reordered, since resolution is first-match', () => {
+    const swapped = { ...baseExports, '.': { default: './lib/index.js', types: './lib/index.d.ts' } }
+    expect(buildApiReport(fakePackage(base, swapped))).not.toBe(buildApiReport(fakePackage(base)))
   })
 
   it('changes when a public subpath is removed even though declarations are identical', () => {
