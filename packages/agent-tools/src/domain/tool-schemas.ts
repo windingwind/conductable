@@ -13,6 +13,7 @@ import {
   fail,
   isNonEmptyString,
   toConductableError,
+  type RequestId,
   type ResultV1,
 } from '@conductable/api-v1/common'
 import type {
@@ -133,6 +134,14 @@ function validateArgsRecord(rawArgs: unknown, allowedKeys: readonly string[]): R
   return { ok: true, value: rec }
 }
 
+function resolveRequestId(raw: unknown): ResultV1<RequestId> {
+  if (raw === undefined) return { ok: true, value: asRequestId(`req_${randomUUID()}`) }
+  if (!isNonEmptyString(raw)) {
+    return fail(conductableError('INVALID', 'requestId must be a non-empty string when supplied'))
+  }
+  return { ok: true, value: asRequestId(raw) }
+}
+
 /** Validate tool arguments and dispatch through the bound `MessagingClientV1`. */
 export async function executeAgentTool(
   messaging: MessagingClientV1,
@@ -148,9 +157,10 @@ export async function executeAgentTool(
         if (!isNonEmptyString(a['to']) || !isNonEmptyString(a['scopeId'])) {
           return fail(conductableError('INVALID', 'to and scopeId are required'))
         }
-        const requestId = asRequestId(isNonEmptyString(a['requestId']) ? a['requestId'] : `req_${randomUUID()}`)
+        const reqId = resolveRequestId(a['requestId'])
+        if (!reqId.ok) return reqId
         return messaging.command('send', {
-          requestId,
+          requestId: reqId.value,
           to: a['to'],
           scopeId: a['scopeId'],
           ...(isNonEmptyString(a['taskId']) ? { taskId: a['taskId'] } : {}),
@@ -166,9 +176,10 @@ export async function executeAgentTool(
         if (!checked.ok) return checked
         const a = checked.value
         if (!isNonEmptyString(a['replyTo'])) return fail(conductableError('INVALID', 'replyTo is required'))
-        const requestId = asRequestId(isNonEmptyString(a['requestId']) ? a['requestId'] : `req_${randomUUID()}`)
+        const reqId = resolveRequestId(a['requestId'])
+        if (!reqId.ok) return reqId
         return messaging.command('reply', {
-          requestId,
+          requestId: reqId.value,
           replyTo: a['replyTo'],
           content: a['content'] as readonly ContentPartV1[],
           ...(typeof a['delivery'] === 'string' ? { delivery: a['delivery'] as DeliveryMode } : {}),
@@ -180,8 +191,9 @@ export async function executeAgentTool(
         if (!checked.ok) return checked
         const a = checked.value
         if (!isNonEmptyString(a['deliveryId'])) return fail(conductableError('INVALID', 'deliveryId is required'))
-        const requestId = asRequestId(isNonEmptyString(a['requestId']) ? a['requestId'] : `req_${randomUUID()}`)
-        return messaging.command('ack', { requestId, deliveryId: a['deliveryId'] })
+        const reqId = resolveRequestId(a['requestId'])
+        if (!reqId.ok) return reqId
+        return messaging.command('ack', { requestId: reqId.value, deliveryId: a['deliveryId'] })
       }
       case 'conductable_inbox': {
         const checked = validateArgsRecord(rawArgs ?? {}, ['scopeId', 'states', 'limit', 'cursor'])

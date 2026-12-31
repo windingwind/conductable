@@ -15,13 +15,25 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import type { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY, type AccessPrincipalV1 } from '../../packages/api-v1/src/access/index.js'
-import { asRequestId, ok, type IdentityNamespace, type ResultV1 } from '../../packages/api-v1/src/common/index.js'
-import type { InboxEntryV1, SendReceiptV1 } from '../../packages/api-v1/src/messaging/index.js'
+import {
+  asRequestId,
+  ok,
+  toIsoTimestamp,
+  type IdentityNamespace,
+  type PayloadDigest,
+  type ResultV1,
+} from '../../packages/api-v1/src/common/index.js'
+import {
+  MESSAGING_SERVICE_KEY,
+  type InboxEntryV1,
+  type SendReceiptV1,
+} from '../../packages/api-v1/src/messaging/index.js'
 import {
   SESSION_SERVICE_KEY,
   makeSessionRef,
   type NativeSessionId,
   type ProviderInstanceId,
+  type SessionClientV1,
   type SessionRef,
   type ToolAttachmentResolverV1,
 } from '../../packages/api-v1/src/session/index.js'
@@ -31,6 +43,7 @@ import {
   apply as applyAgentToolsPlugin,
   createAgentToolsRuntime,
   type AgentToolsRuntime,
+  type DshToolRegistrationSpec,
 } from '../../packages/agent-tools/src/index.js'
 import {
   MessagingRepository,
@@ -235,14 +248,87 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       expect(forgedMcp.ok).toBe(false)
       if (!forgedMcp.ok) expect(forgedMcp.error.code).toBe('FORBIDDEN')
 
+      // Codex Minor: malformed supplied requestId rejected with INVALID; same-ID retry deduplicates
+      const emptyReqId = await codexMcp.callTool('conductable_send', {
+        requestId: '',
+        to: 'p_claude',
+        scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'bad-id' }],
+        delivery: 'inbox',
+      })
+      expect(emptyReqId.ok).toBe(false)
+      if (!emptyReqId.ok) expect(emptyReqId.error.code).toBe('INVALID')
+
+      const nonStringReqId = await codexMcp.callTool('conductable_send', {
+        requestId: 123,
+        to: 'p_claude',
+        scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'bad-id-num' }],
+        delivery: 'inbox',
+      })
+      expect(nonStringReqId.ok).toBe(false)
+      if (!nonStringReqId.ok) expect(nonStringReqId.error.code).toBe('INVALID')
+
+      const retry1 = unwrapOk(
+        await codexMcp.callTool<SendReceiptV1>('conductable_send', {
+          requestId: 'tool-idemp-1',
+          to: 'p_claude',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'idempotent' }],
+          delivery: 'inbox',
+        }),
+      )
+      const retry2 = unwrapOk(
+        await codexMcp.callTool<SendReceiptV1>('conductable_send', {
+          requestId: 'tool-idemp-1',
+          to: 'p_claude',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'idempotent' }],
+          delivery: 'inbox',
+        }),
+      )
+      expect(retry2.replayed).toBe(true)
+      expect(retry2.messageId).toBe(retry1.messageId)
+
       const drainAll = async () => {
         for (let step = await msgRuntime.worker.processOnce(); step.kind !== 'idle'; step = await msgRuntime.worker.processOnce()) {
           expect(step.kind).toBe('delivered')
         }
       }
+      await drainAll()
+
+      const receiveAndAck = async (
+        readInbox: () => Promise<ResultV1<{ items: InboxEntryV1[] }>>,
+        ackDelivery: (deliveryId: string) => Promise<ResultV1<unknown>>,
+        expected: { messageId: string; from: string; text: string; replyTo?: string },
+      ): Promise<void> => {
+        const inbox = unwrapOk(await readInbox())
+        const entry = inbox.items.find(i => i.message.id === expected.messageId)
+        if (!entry) throw new Error(`expected inbox entry for message ${expected.messageId}`)
+        expect(entry.message.from).toBe(expected.from)
+        expect(entry.message.content).toEqual([{ kind: 'text', text: expected.text }])
+        expect(entry.message.replyTo).toBe(expected.replyTo)
+        expect(entry.delivery.state).toBe('delivered')
+        unwrapOk(await ackDelivery(entry.delivery.id))
+        expect(msgRepo.deliveryStatus(entry.delivery.id)?.state).toBe('processed')
+      }
 
       // === FORWARD RING: DSH -> Codex -> Claude -> DSH (no conductor) ===
+      const activeTools = agentTools
+      const activeCodex = codexMcp
+      const activeClaude = claudeMcp
       const dshCtx = { agent: 'agent-1' }
+      const dshReadInbox = () => activeTools.invokeDshNativeTool(dshCtx, 'conductable_inbox', {}) as Promise<ResultV1<{ items: InboxEntryV1[] }>>
+      const dshAck = (deliveryId: string) => activeTools.invokeDshNativeTool(dshCtx, 'conductable_ack', { deliveryId })
+      const codexReadInbox = () => activeCodex.callTool<{ items: InboxEntryV1[] }>('conductable_inbox', {})
+      const codexAck = (deliveryId: string) => activeCodex.callTool('conductable_ack', { deliveryId })
+      const claudeReadInbox = () => activeClaude.callTool<{ items: InboxEntryV1[] }>('conductable_inbox', {})
+      const claudeAck = (deliveryId: string) => activeClaude.callTool('conductable_ack', { deliveryId })
+
       const m1 = unwrapOk(
         (await agentTools.invokeDshNativeTool(dshCtx, 'conductable_send', {
           to: 'p_codex',
@@ -254,13 +340,7 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       )
       expect(m1.state).toBe('accepted')
       await drainAll()
-
-      const codexInbox = unwrapOk(await codexMcp.callTool<{ items: InboxEntryV1[] }>('conductable_inbox', {}))
-      const codexEntry = codexInbox.items.find(i => i.message.id === m1.messageId)
-      expect(codexEntry?.message.from).toBe('p_dsh')
-      expect(codexEntry?.delivery.state).toBe('delivered')
-      unwrapOk(await codexMcp.callTool('conductable_ack', { deliveryId: m1.deliveryId }))
-      expect(msgRepo.deliveryStatus(m1.deliveryId)?.state).toBe('processed')
+      await receiveAndAck(codexReadInbox, codexAck, { messageId: m1.messageId, from: 'p_dsh', text: 'ring-fwd-1' })
 
       const m2 = unwrapOk(
         await codexMcp.callTool<SendReceiptV1>('conductable_send', {
@@ -272,12 +352,7 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         }),
       )
       await drainAll()
-
-      const claudeInbox = unwrapOk(await claudeMcp.callTool<{ items: InboxEntryV1[] }>('conductable_inbox', {}))
-      const claudeEntry = claudeInbox.items.find(i => i.message.id === m2.messageId)
-      expect(claudeEntry?.message.from).toBe('p_codex')
-      unwrapOk(await claudeMcp.callTool('conductable_ack', { deliveryId: m2.deliveryId }))
-      expect(msgRepo.deliveryStatus(m2.deliveryId)?.state).toBe('processed')
+      await receiveAndAck(claudeReadInbox, claudeAck, { messageId: m2.messageId, from: 'p_codex', text: 'ring-fwd-2' })
 
       const m3 = unwrapOk(
         await claudeMcp.callTool<SendReceiptV1>('conductable_send', {
@@ -289,14 +364,7 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         }),
       )
       await drainAll()
-
-      const dshInbox = unwrapOk(
-        (await agentTools.invokeDshNativeTool(dshCtx, 'conductable_inbox', {})) as ResultV1<{ items: InboxEntryV1[] }>,
-      )
-      const dshEntry = dshInbox.items.find(i => i.message.id === m3.messageId)
-      expect(dshEntry?.message.from).toBe('p_claude')
-      unwrapOk((await agentTools.invokeDshNativeTool(dshCtx, 'conductable_ack', { deliveryId: m3.deliveryId })) as ResultV1<unknown>)
-      expect(msgRepo.deliveryStatus(m3.deliveryId)?.state).toBe('processed')
+      await receiveAndAck(dshReadInbox, dshAck, { messageId: m3.messageId, from: 'p_claude', text: 'ring-fwd-3' })
 
       // === REVERSE RING via actual `reply` linked by `replyTo`: DSH -> Claude -> Codex -> DSH ===
       const rev1 = unwrapOk(
@@ -305,9 +373,13 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
           content: [{ kind: 'text', text: 'ring-rev-1' }],
         })) as ResultV1<SendReceiptV1>,
       )
-      expect(msgRepo.getMessage(rev1.messageId)?.replyTo).toBe(m3.messageId)
-      expect(msgRepo.getMessage(rev1.messageId)?.to).toBe('p_claude')
       await drainAll()
+      await receiveAndAck(claudeReadInbox, claudeAck, {
+        messageId: rev1.messageId,
+        from: 'p_dsh',
+        text: 'ring-rev-1',
+        replyTo: m3.messageId,
+      })
 
       const rev2 = unwrapOk(
         await claudeMcp.callTool<SendReceiptV1>('conductable_reply', {
@@ -315,9 +387,13 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
           content: [{ kind: 'text', text: 'ring-rev-2' }],
         }),
       )
-      expect(msgRepo.getMessage(rev2.messageId)?.replyTo).toBe(m2.messageId)
-      expect(msgRepo.getMessage(rev2.messageId)?.to).toBe('p_codex')
       await drainAll()
+      await receiveAndAck(codexReadInbox, codexAck, {
+        messageId: rev2.messageId,
+        from: 'p_claude',
+        text: 'ring-rev-2',
+        replyTo: m2.messageId,
+      })
 
       const rev3 = unwrapOk(
         await codexMcp.callTool<SendReceiptV1>('conductable_reply', {
@@ -325,11 +401,13 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
           content: [{ kind: 'text', text: 'ring-rev-3' }],
         }),
       )
-      expect(msgRepo.getMessage(rev3.messageId)?.replyTo).toBe(m1.messageId)
-      expect(msgRepo.getMessage(rev3.messageId)?.to).toBe('p_dsh')
       await drainAll()
-      unwrapOk((await agentTools.invokeDshNativeTool(dshCtx, 'conductable_ack', { deliveryId: rev3.deliveryId })) as ResultV1<unknown>)
-      expect(msgRepo.deliveryStatus(rev3.deliveryId)?.state).toBe('processed')
+      await receiveAndAck(dshReadInbox, dshAck, {
+        messageId: rev3.messageId,
+        from: 'p_codex',
+        text: 'ring-rev-3',
+        replyTo: m1.messageId,
+      })
     } finally {
       await codexMcp?.close()
       await claudeMcp?.close()
@@ -456,14 +534,64 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         await restartedRuntime.close()
       }
 
-      // Plugin apply() wires authority.onBindingInvalidated -> store.invalidateBinding so revoked tokens stop authenticating
+      // Plugin apply() wires:
+      // - authority.onBindingInvalidated -> store.invalidateBinding
+      // - DSH host `tools` registration for all 4 tools + disposal on unload (Codex Major 2)
+      // - Agent EndpointTransportV1 waking a fake SessionClientV1 with per-member receipts (Codex Major 3)
       const plugAccess = createTestAccessService()
       plugAccess.register('authority', orgRuntime.authority)
       plugAccess.register('view', orgRuntime.viewProvider)
-      plugAccess.register('view', msgRuntime.viewProvider)
+      const plugMsgDb = openMessagingDb(':memory:')
+      const plugMsgRepo = new MessagingRepository(plugMsgDb, () => 20_000)
+      const plugMsgRuntime = createMessagingRuntime({
+        repository: plugMsgRepo,
+        clock: () => 20_000,
+        lookupActiveBindings: participantId => orgRepo.listBindings({ participantId, status: 'active' }),
+      })
+      plugAccess.register('view', plugMsgRuntime.viewProvider)
+
       let registeredResolver: ToolAttachmentResolverV1 | undefined
+      const registeredHostTools = new Map<string, DshToolRegistrationSpec>()
+      const sessionSendCalls: Array<{ sessionId: string; content: string }> = []
+      let sessionSendMode: 'accepted' | 'in-doubt' = 'accepted'
+      const fakeSessionClient: SessionClientV1 = {
+        query: async () => ({ ok: false, error: { code: 'UNSUPPORTED', message: 'unused' } }),
+        async command(name, input) {
+          if (name === 'send') {
+            const sendIn = input as { sessionId: string; requestId: ReturnType<typeof asRequestId>; content: string }
+            sessionSendCalls.push({ sessionId: sendIn.sessionId, content: sendIn.content })
+            const ts = toIsoTimestamp(20_000)
+            const baseReceipt = {
+              requestId: sendIn.requestId,
+              operation: 'send' as const,
+              payloadDigest: `sha256:${'0'.repeat(64)}` as PayloadDigest,
+              sessionId: sendIn.sessionId as SessionRef['id'],
+              createdAt: ts,
+              updatedAt: ts,
+              replayed: false,
+            }
+            if (sessionSendMode === 'in-doubt') {
+              return ok({ ...baseReceipt, state: 'in-doubt' as const, error: { code: 'IN_DOUBT' as const, message: 'lost-session-ack' } })
+            }
+            return ok({ ...baseReceipt, state: 'dispatched' as const })
+          }
+          return { ok: false, error: { code: 'UNSUPPORTED', message: 'unused' } }
+        },
+        subscribe: () => () => {},
+      }
+
       const plugProvided = new Map<string, unknown>([
         [ACCESS_SERVICE_KEY, plugAccess],
+        [MESSAGING_SERVICE_KEY, plugMsgRuntime.registry],
+        [
+          'tools',
+          {
+            register(spec: DshToolRegistrationSpec) {
+              registeredHostTools.set(spec.name, spec)
+              return () => { registeredHostTools.delete(spec.name) }
+            },
+          },
+        ],
         [
           SESSION_SERVICE_KEY,
           {
@@ -481,10 +609,42 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         provide: (k: string, v: unknown) => { plugProvided.set(k, v) },
         effect: (fn: () => () => Promise<void> | void) => { plugDisposers.push(fn()) },
       } as unknown as Context
-      applyAgentToolsPlugin(plugCtx, { getAuthority: () => orgRuntime.authority })
-      for (let i = 0; i < 30 && !registeredResolver; i++) await new Promise(r => setTimeout(r, 10))
+      applyAgentToolsPlugin(plugCtx, {
+        getAuthority: () => orgRuntime.authority,
+        getSessionClient: () => fakeSessionClient,
+      })
+      for (let i = 0; i < 30 && registeredHostTools.size < 4; i++) await new Promise(r => setTimeout(r, 10))
       if (!registeredResolver) throw new Error('expected plugin to register toolAttachmentResolver')
+      expect(Array.from(registeredHostTools.keys()).toSorted()).toEqual([
+        'conductable_ack',
+        'conductable_inbox',
+        'conductable_reply',
+        'conductable_send',
+      ])
       try {
+        // Codex Major 2: invoke registered DSH host tool callback directly with ToolExecution.agent object & missing agent
+        unwrapOk(
+          await ownerClient.organization.command('commit', {
+            requestId: asRequestId('plug-grant-agent'),
+            changes: [{ kind: 'grantCapability', principalId: 'p_agent', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
+          }),
+        )
+        unwrapOk(
+          await ownerClient.organization.command('bindEndpoint', {
+            requestId: asRequestId('plug-dsh-bind'),
+            participantId: 'p_agent',
+            endpointRef: 'dsh:host-agent-1',
+            replaceActiveExecution: false,
+          }),
+        )
+        const hostInboxTool = registeredHostTools.get('conductable_inbox')
+        if (!hostInboxTool) throw new Error('expected conductable_inbox tool')
+        expect((await hostInboxTool.execute({}, { agent: { id: 'host-agent-1' } })).ok).toBe(true)
+        const missingAgentRes = await hostInboxTool.execute({}, {})
+        expect(missingAgentRes.ok).toBe(false)
+        if (!missingAgentRes.ok) expect(missingAgentRes.error.code).toBe('FORBIDDEN')
+
+        // Codex Major 3: agent EndpointTransportV1 wakes fake SessionClientV1 and preserves in-doubt
         const plugSess: SessionRef = makeSessionRef('codex' as ProviderInstanceId, 'plug-inv-1' as NativeSessionId)
         const plugBind = unwrapOk(
           await ownerClient.organization.command('bindEndpoint', {
@@ -493,6 +653,49 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
             endpointRef: 'codex:plug-inv-1',
           }),
         )
+        const plugOwner = unwrapOk(await plugAccess.authenticate(OWNER_CRED)).messaging
+        const wakeSent = unwrapOk(
+          await plugOwner.command('send', {
+            requestId: asRequestId('plug-wake-agent'),
+            to: 'p_agent',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'wake via agent transport' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await plugMsgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+        expect(sessionSendCalls).toHaveLength(1)
+        expect(sessionSendCalls[0]?.sessionId).toBe(plugSess.id)
+        expect(sessionSendCalls[0]?.content).toContain('wake via agent transport')
+        expect(plugMsgRepo.deliveryStatus(wakeSent.deliveryId)?.state).toBe('delivered')
+
+        sessionSendMode = 'in-doubt'
+        const uncertainWake = unwrapOk(
+          await plugOwner.command('send', {
+            requestId: asRequestId('plug-wake-indoubt'),
+            to: 'p_agent',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'uncertain wake' }],
+            delivery: 'wake',
+          }),
+        )
+        // Cooldown is 5s so use a fresh participant or set policy cooldown=0 to trigger wake immediately
+        const disposeNoCooldown = plugMsgRuntime.registry.register('wakeupPolicy', {
+          id: 'no-cooldown-test',
+          maxHops: 4,
+          cooldownMs: 0,
+          batchWindowMs: 2_000,
+          perParticipantBudget: 10,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: true,
+        })
+        expect(await plugMsgRuntime.worker.processOnce()).toMatchObject({ kind: 'in_doubt' })
+        expect(plugMsgRepo.deliveryStatus(uncertainWake.deliveryId)?.state).toBe('IN_DOUBT')
+        disposeNoCooldown()
+        sessionSendMode = 'accepted'
+
         const plugResolved = await registeredResolver.resolve({ kind: 'sessionRef', sessionRef: plugSess })
         const plugToken = plugResolved?.launch.env['CONDUCTABLE_BINDING_TOKEN']
         if (!plugToken) throw new Error('expected token from plugin resolver')
@@ -509,7 +712,10 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         if (!afterPlugRevoke.ok) expect(afterPlugRevoke.error.code).toBe('FORBIDDEN')
       } finally {
         for (const d of plugDisposers) await d()
+        plugMsgDb.close()
       }
+      // Verify unload disposed all 4 registered host tools
+      expect(registeredHostTools.size).toBe(0)
 
       // D300d: without organization (standalone), every agent tool & ref issuance returns UNAVAILABLE,
       // while session send/resume lookup returns undefined (no tools) so standalone sessions still succeed.

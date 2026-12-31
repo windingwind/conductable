@@ -35,7 +35,24 @@ export const AGENT_TOOLS_DSH_INGRESS_ID = 'conductable-agent-tools:dsh' as Ingre
 
 /** Minimal DSH native tool execution context shape (P0-C: `ToolExecution.agent`). */
 export interface DshToolExecutionContext {
-  readonly agent?: string
+  readonly agent?: string | { readonly id?: string }
+}
+
+/** Documented DSH host tool registration specification (P0-C `ctx.tools.register`). */
+export interface DshToolRegistrationSpec {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Readonly<Record<string, unknown>>
+  readonly output: {
+    readonly schema: Readonly<Record<string, unknown>>
+    render(args: unknown, value: unknown): readonly { readonly type: 'text'; readonly text: string }[]
+  }
+  execute(args: unknown, exec: DshToolExecutionContext): Promise<ResultV1<unknown>>
+}
+
+/** Documented DSH host `tools` service surface (`ctx.get('tools')`). */
+export interface DshHostToolsRegistry {
+  register(spec: DshToolRegistrationSpec): () => void
 }
 
 /** Options for creating the `@conductable/agent-tools` runtime. */
@@ -88,8 +105,10 @@ export async function createAgentToolsRuntime(options: AgentToolsRuntimeOptions)
     async verify(credential) {
       if (credential.kind !== 'hostCall') return undefined
       const ctx = credential.context as DshToolExecutionContext | null | undefined
-      if (!ctx || typeof ctx !== 'object' || !isNonEmptyString(ctx.agent)) return undefined
-      return { endpointRef: `dsh:${ctx.agent}` }
+      if (!ctx || typeof ctx !== 'object') return undefined
+      const agentId = typeof ctx.agent === 'string' ? ctx.agent : ctx.agent?.id
+      if (!isNonEmptyString(agentId)) return undefined
+      return { endpointRef: `dsh:${agentId}` }
     },
   }
 
