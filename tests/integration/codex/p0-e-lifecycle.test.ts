@@ -14,6 +14,7 @@ import { describe, expect, it } from 'vitest'
 import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
 import {
   asProviderInstanceId,
+  type HistoryEntryV1,
   type PendingRequest,
   type RuntimeEventV1,
 } from '../../../packages/api-v1/src/session/index.js'
@@ -46,6 +47,24 @@ class LifecycleProbeError extends Error {
     this.name = 'LifecycleProbeError'
     this.code = code
   }
+}
+
+/**
+ * Verifies that the post-restart recall turn specifically answered with `factCode`.
+ * Scoping to `recallTurnId` prevents an earlier turn that echoed `factCode` from
+ * masking a failed post-restart recall.
+ */
+function hasRecallInTurn(
+  items: readonly HistoryEntryV1[],
+  recallTurnId: string,
+  factCode: string,
+): boolean {
+  return items.some(
+    (entry) =>
+      entry.role === 'assistant' &&
+      entry.turnId === recallTurnId &&
+      entry.content.includes(factCode),
+  )
 }
 
 function waitForEvent<K extends RuntimeEventV1['kind']>(
@@ -95,6 +114,29 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
       return params?.['serverName'] === 'conductable' && metaObj?.['tool_name'] === 'conductable_send_message'
     })
     expect(hasConductableSendApproval).toBe(true)
+  })
+
+  it('M16: restricts post-restart recall check to recallTurnId so an earlier echo plus failed recall fails', () => {
+    const factCode = 'FACT-deadbeef'
+    const historyWithEarlierEchoAndFailedRecall: HistoryEntryV1[] = [
+      { id: 'u1', role: 'user', content: `Remember ${factCode}`, turnId: 'turn-1' },
+      { id: 'a1', role: 'assistant', content: `Got it: ${factCode}`, turnId: 'turn-1' },
+      { id: 'u3', role: 'user', content: 'What code did I ask you to remember?', turnId: 'turn-3' },
+      { id: 'a3', role: 'assistant', content: 'unknown', turnId: 'turn-3' },
+    ]
+    expect(hasRecallInTurn(historyWithEarlierEchoAndFailedRecall, 'turn-3', factCode)).toBe(false)
+
+    const historyWithSuccessfulRecall: HistoryEntryV1[] = [
+      ...historyWithEarlierEchoAndFailedRecall.slice(0, 3),
+      { id: 'a3', role: 'assistant', content: factCode, turnId: 'turn-3' },
+    ]
+    expect(hasRecallInTurn(historyWithSuccessfulRecall, 'turn-3', factCode)).toBe(true)
+
+    const historyWithOnlyUserPromptMatch: HistoryEntryV1[] = [
+      { id: 'u3', role: 'user', content: factCode, turnId: 'turn-3' },
+      { id: 'a3', role: 'assistant', content: 'unknown', turnId: 'turn-3' },
+    ]
+    expect(hasRecallInTurn(historyWithOnlyUserPromptMatch, 'turn-3', factCode)).toBe(false)
   })
 
   it.skipIf(!RUN_REAL_CODEX)(
@@ -229,14 +271,15 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
           content: 'What session code did I ask you to remember in our first turn? Reply with only that code.',
         })
         expect(recallSend.status).toBe('accepted')
-        expect((await recallDone).outcome).toBe('completed')
+        const recallCompletion = await recallDone
+        expect(recallCompletion.outcome).toBe('completed')
+        const recallTurnId =
+          recallCompletion.execution.turnId ?? recallCompletion.execution.nativeExecutionId
+        expect(recallTurnId).toBeTruthy()
 
         const hist = await provider.history(ref)
         expect(hist.items.length).toBeGreaterThanOrEqual(2)
-        const recalledByAssistant = hist.items.some(
-          (entry) => entry.role === 'assistant' && entry.content.includes(factCode),
-        )
-        expect(recalledByAssistant).toBe(true)
+        expect(hasRecallInTurn(hist.items, recallTurnId, factCode)).toBe(true)
         expect(broker.getInbox('p0e-target').length).toBe(0)
         passed = true
       } finally {
