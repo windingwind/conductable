@@ -12,7 +12,7 @@ WebSocket is experimental and not the first choice), implementing `RuntimeProvid
 
 ## Owns
 `packages/provider-codex/**`, `tests/contracts/provider-codex.test.ts`,
-`tests/integration/codex/**`, `fixtures/traces/codex/**`, `docs/blockers/L2-*.md`.
+`tests/integration/codex/**`, `tests/probes/codex/**`, `fixtures/traces/codex/**`, `docs/blockers/L2-*.md`.
 
 ## P0-A first (release-critical; spec p.23)
 1. Generate App Server protocol types for the pinned CLI (`codex app-server generate-ts` or the

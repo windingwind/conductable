@@ -1,0 +1,109 @@
+/**
+ * Bound organization view (`BoundClientV1.organization`) and the organization registry under
+ * `ORGANIZATION_SERVICE_KEY` (ADR-0007 §2). Views take no caller; results are `ResultV1`, lists page.
+ */
+import type { Disposer, IsoTimestamp, PageQueryV1, PageV1, ResultV1 } from '../common/index.js'
+import type { AuditEntryV1, BindingRecordV1, GrantRecordV1, OrganizationChangeEventV1, ParticipantRecordV1, RelationRecordV1, ScopeRecordV1 } from './records.js'
+import type {
+  AuditPageQueryV1,
+  AuthorityQueryV1,
+  BindEndpointInputV1,
+  BindEndpointReceiptV1,
+  BindingPageQueryV1,
+  CommitInputV1,
+  CommitReceiptV1,
+  GrantPageQueryV1,
+  ParticipantPageQueryV1,
+  RelationPageQueryV1,
+  RevocationReceiptV1,
+  RevokeInputV1,
+} from './requests.js'
+import type {
+  AuthorityDecisionV1,
+  ParticipantId,
+  PolicyDecisionV1,
+  PolicyId,
+  ReportResolutionResultV1,
+  ResolveReportRecipientsQueryV1,
+  ScopeId,
+} from './types.js'
+
+/** Named read-only queries of the bound organization view; results are limited to what the principal may read. */
+export interface OrganizationQueriesV1 {
+  /** Participants. */
+  participants: { readonly input: ParticipantPageQueryV1; readonly output: PageV1<ParticipantRecordV1> }
+  /** Scopes. */
+  scopes: { readonly input: PageQueryV1; readonly output: PageV1<ScopeRecordV1> }
+  /** Relations. */
+  relations: { readonly input: RelationPageQueryV1; readonly output: PageV1<RelationRecordV1> }
+  /** Endpoint bindings. */
+  bindings: { readonly input: BindingPageQueryV1; readonly output: PageV1<BindingRecordV1> }
+  /** Grants. */
+  grants: { readonly input: GrantPageQueryV1; readonly output: PageV1<GrantRecordV1> }
+  /** Audit entries. */
+  audit: { readonly input: AuditPageQueryV1; readonly output: PageV1<AuditEntryV1> }
+  /** Authority explanation for the bound principal. */
+  explainAuthority: { readonly input: AuthorityQueryV1; readonly output: AuthorityDecisionV1 }
+  /** Deterministic report-recipient resolution (spec p.19). */
+  resolveReportRecipients: { readonly input: ResolveReportRecipientsQueryV1; readonly output: ReportResolutionResultV1 }
+}
+
+/** Named commands of the bound organization view. */
+export interface OrganizationCommandsV1 {
+  /** Applies an atomic change set. */
+  commit: { readonly input: CommitInputV1; readonly output: CommitReceiptV1 }
+  /** Binds an endpoint to a participant. */
+  bindEndpoint: { readonly input: BindEndpointInputV1; readonly output: BindEndpointReceiptV1 }
+  /** Revokes a binding or grant. */
+  revoke: { readonly input: RevokeInputV1; readonly output: RevocationReceiptV1 }
+}
+
+/** Organization operations exposed to a bound client. */
+export interface OrganizationClientV1 {
+  /** Runs a read-only query; `FORBIDDEN` once the client is invalidated. */
+  query<K extends keyof OrganizationQueriesV1>(
+    name: K,
+    input: OrganizationQueriesV1[K]['input'],
+  ): Promise<ResultV1<OrganizationQueriesV1[K]['output']>>
+  /** Runs a command; a reused requestId with another payload is `CONFLICT`. */
+  command<K extends keyof OrganizationCommandsV1>(
+    name: K,
+    input: OrganizationCommandsV1[K]['input'],
+  ): Promise<ResultV1<OrganizationCommandsV1[K]['output']>>
+  /** Subscribes to readable organization events in `sequence` order; ends when the client is invalidated. */
+  subscribe(listener: (event: OrganizationChangeEventV1) => void): Disposer
+}
+
+/** Input to an authority policy; `actorId` is the authenticated participant, supplied by organization. */
+export interface AuthorityPolicyInputV1 {
+  /** Acting participant; absent for the local owner without a designated participant. */
+  readonly actorId?: ParticipantId
+  /** Action evaluated. */
+  readonly action: string
+  /** Scope evaluated. */
+  readonly scopeId: ScopeId
+  /** Resource evaluated. */
+  readonly resourceRef?: string
+  /** Target participant, when relevant. */
+  readonly targetParticipantId?: ParticipantId
+  /** True when the actor manages the target within the scope. */
+  readonly isManagerOfTarget: boolean
+  /** Evaluation time. */
+  readonly at: IsoTimestamp
+}
+
+/** Pluggable authority policy (spec p.17); `undefined` defers to default-deny. */
+export interface AuthorityPolicyV1 {
+  /** Policy id. */
+  readonly id: PolicyId
+  /** Display name. */
+  readonly name: string
+  /** Evaluates one request; must be pure and fast. */
+  evaluate(input: AuthorityPolicyInputV1): PolicyDecisionV1 | undefined
+}
+
+/** Registrations accepted under `ORGANIZATION_SERVICE_KEY`; operations go through `BoundClientV1.organization`. */
+export interface OrganizationRegistryV1 {
+  /** Registers an authority policy; a duplicate id throws `CONFLICT`. */
+  register(kind: 'policy', policy: AuthorityPolicyV1): Disposer
+}

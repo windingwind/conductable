@@ -1,15 +1,23 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
+# Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R04
 title: "Tasks distinct from execution"
-source: spec v0.4 pp.13, 27
-approval: pending-owner-confirmation
+source: spec v0.4 pp.13, 27, 36-37
+approval: owner-confirmed 2026-12-31
 must:
   - Task, Assignment, Run, Attempt and Turn are distinct objects
-  - Exclusive (atomic CAS claim) and collaborative assignments
+  - Exclusive (atomic CAS claim) and collaborative assignments; per-session active execution lease
   - Explicit task completion with evidence; turn end never completes a task
-  - Independent reports across teams; bounded, auditable retry; no blind retry when uncertain
+  - Independent reports across teams; bounded, auditable retry with a new attempt ID, reason and evidence per retry; no blind retry when uncertain (p.27)
+  - Cross-team task grants limited to the task and its expiry, revoked on complete / cancel (p.27)
 non_goals:
   - General workflow DSL
   - Complex scheduling
 acceptance_tests: [TASK-01, TASK-02, TASK-03, E03]
 status: NOT_VERIFIED
+status_evidence:
+  - "missing: packages/coordination is a stub; wave-2 coordination spec only proposed (open PR #21)"
+  - "missing: no TASK-01..03 tests; E03 not run"
