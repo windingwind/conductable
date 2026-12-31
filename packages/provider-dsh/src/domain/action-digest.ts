@@ -13,13 +13,117 @@ export function nowIso(): IsoTimestamp {
   return new Date().toISOString() as IsoTimestamp
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeValue)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).toSorted()) {
+      const v = (value as Record<string, unknown>)[key]
+      if (v !== undefined) out[key] = canonicalizeValue(v)
+    }
+    return out
+  }
+  return value
+}
+
 /** Computes a deterministic SHA-256 digest binding a volatile native request's kind and payload. */
 export function computeActionDigest(
   kind: PendingRequestKind,
   payload: Readonly<Record<string, unknown>>,
 ): string {
-  const canonical = JSON.stringify({ kind, payload })
+  const canonical = JSON.stringify(canonicalizeValue({ kind, payload }))
   return `sha256:${createHash('sha256').update(canonical).digest('hex')}`
+}
+
+function normalizeArguments(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    return raw
+  }
+}
+
+/** Looks up tool call arguments for `callId` from the session's `tool/call` or `assistant/message` events. */
+export function extractToolCallArguments(
+  events: readonly DshSessionEvent[],
+  callId: string | undefined,
+): unknown {
+  if (!callId) return undefined
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (!ev || typeof ev.data !== 'object' || ev.data === null) continue
+    const data = ev.data as Record<string, unknown>
+    if (ev.type === 'tool/call' && data['callId'] === callId && 'arguments' in data) {
+      return normalizeArguments(data['arguments'])
+    }
+    if (ev.type === 'assistant/message') {
+      const msg = (typeof data['message'] === 'object' && data['message'] !== null
+        ? data['message']
+        : data) as Record<string, unknown>
+      const content = msg['content']
+      if (!Array.isArray(content)) continue
+      for (const block of content) {
+        if (typeof block !== 'object' || block === null) continue
+        const b = block as Record<string, unknown>
+        if (b['type'] === 'tool-call' && b['id'] === callId && 'arguments' in b) {
+          return normalizeArguments(b['arguments'])
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+/** Outcome derived from a DSH `turn/end` session event after a `send` command settles. */
+export interface TurnSettlement {
+  /** Whether the turn completed normally or failed/aborted. */
+  readonly outcome: 'completed' | 'failed'
+  /** Native DSH `turn/end` reason kind when present (e.g. `'completed'`, `'aborted'`, `'error'`). */
+  readonly turnEndReason?: string
+}
+
+function readTurnEndKind(event: DshSessionEvent): string | undefined {
+  if (event.type !== 'turn/end' || typeof event.data !== 'object' || event.data === null) return undefined
+  const reason = (event.data as Record<string, unknown>)['reason']
+  if (typeof reason === 'string') return reason
+  if (typeof reason === 'object' && reason !== null) {
+    const kind = (reason as Record<string, unknown>)['kind']
+    if (typeof kind === 'string') return kind
+  }
+  return undefined
+}
+
+/** Derives the real command settlement outcome for `requestId` from durable DSH `turn/end` events. */
+export function resolveTurnOutcome(
+  events: readonly DshSessionEvent[],
+  baselineSeq: number,
+  requestId: string,
+): TurnSettlement {
+  const after = events.filter((ev) => ev.seq > baselineSeq)
+  const userIdx = after.findIndex(
+    (ev) =>
+      ev.type === 'user/message' &&
+      typeof ev.data === 'object' &&
+      ev.data !== null &&
+      (ev.data as Record<string, unknown>)['id'] === requestId,
+  )
+  let turnEnd: DshSessionEvent | undefined
+  if (userIdx >= 0) {
+    turnEnd = after.slice(userIdx + 1).find((ev) => ev.type === 'turn/end')
+  } else {
+    for (let i = after.length - 1; i >= 0; i -= 1) {
+      if (after[i]?.type === 'turn/end') {
+        turnEnd = after[i]
+        break
+      }
+    }
+  }
+  const kind = turnEnd ? readTurnEndKind(turnEnd) : undefined
+  if (!kind || kind === 'completed' || kind === 'max-tokens') {
+    return kind ? { outcome: 'completed', turnEndReason: kind } : { outcome: 'completed' }
+  }
+  return { outcome: 'failed', turnEndReason: kind }
 }
 
 function extractTextContent(content: unknown): string {

@@ -87,6 +87,57 @@ describe('PendingRequestTracker', () => {
     expect(await q.promise).toEqual({ answers: [] })
   })
 
+  it('includes tool arguments from tool/call events in actionDigest and rejects mismatched arguments', async () => {
+    const tracker = new PendingRequestTracker()
+    const makeAgentWithCall = (callId: string, argsJson: string): DshAgent => ({
+      ...FAKE_AGENT,
+      session: {
+        id: 'sess-1',
+        seq: 1,
+        snapshotEvents: () => [
+          { seq: 1, type: 'tool/call', data: { turn: 1, step: 1, callId, name: 'bash', arguments: argsJson } },
+        ],
+      },
+    })
+
+    const reqA = tracker.openApproval(
+      REF,
+      1,
+      { agent: makeAgentWithCall('c-a', '{"cmd":"ls","cwd":"/tmp"}'), toolName: 'bash', callId: 'c-a' },
+      () => {},
+    )
+    const reqASameCanonical = tracker.openApproval(
+      REF,
+      1,
+      { agent: makeAgentWithCall('c-a', '{"cwd":"/tmp","cmd":"ls"}'), toolName: 'bash', callId: 'c-a' },
+      () => {},
+    )
+    const reqB = tracker.openApproval(
+      REF,
+      1,
+      { agent: makeAgentWithCall('c-a', '{"cmd":"rm -rf /","cwd":"/tmp"}'), toolName: 'bash', callId: 'c-a' },
+      () => {},
+    )
+
+    expect(reqA.pending.detail).toMatchObject({
+      toolName: 'bash',
+      callId: 'c-a',
+      arguments: { cmd: 'ls', cwd: '/tmp' },
+    })
+    expect(reqA.pending.actionDigest).toBe(reqASameCanonical.pending.actionDigest)
+    expect(reqA.pending.actionDigest).not.toBe(reqB.pending.actionDigest)
+
+    // Digest for safe command cannot approve destructive command even with identical toolName and callId.
+    const mismatch = tracker.resolve(REF, reqB.pending.nativeRequestId, reqA.pending.actionDigest, 1, {
+      action: 'approve',
+    })
+    expect(mismatch.ok).toBe(false)
+    if (!mismatch.ok) expect(mismatch.error.code).toBe('CONFLICT')
+
+    tracker.expireAll()
+    await Promise.all([reqA.promise, reqASameCanonical.promise, reqB.promise])
+  })
+
   it('maps durable DSH session events to HistoryEntryV1 and ignores non-transcript events', () => {
     expect(mapDshHistoryEntry({ seq: 1, type: 'turn/start', data: {} })).toBeUndefined()
     expect(

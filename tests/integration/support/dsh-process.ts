@@ -15,7 +15,7 @@ import {
 import { DshActivationError, type ActivationErrorSummary } from './errors.js'
 
 const DEFAULT_BOOT_TIMEOUT_MS = 20_000
-const DEFAULT_SHUTDOWN_TIMEOUT_MS = 8_000
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000
 /** Grace window after readiness output for concurrent stderr activation warnings (A-L4-02). */
 const STDERR_FLUSH_GRACE_MS = 100
 
@@ -169,11 +169,12 @@ async function shutdownChild(
   if (child.exitCode !== null || child.signalCode !== null) {
     return { exitCode: child.exitCode, signal: child.signalCode }
   }
-  child.kill(options.signal ?? 'SIGINT')
+  const initialSignal = options.signal ?? 'SIGTERM'
+  child.kill(initialSignal)
   const first = await waitForChildExit(child, options.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS)
   if (first) return first
 
-  child.kill('SIGTERM')
+  child.kill(initialSignal === 'SIGTERM' ? 'SIGINT' : 'SIGTERM')
   const second = await waitForChildExit(child, 3_000)
   if (second) return second
 

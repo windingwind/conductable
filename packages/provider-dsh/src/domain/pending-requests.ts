@@ -14,7 +14,7 @@ import type {
   DshUserQuestionAnswer,
   DshUserQuestionRequest,
 } from '../infra/dsh-host-port.js'
-import { computeActionDigest, nowIso } from './action-digest.js'
+import { computeActionDigest, extractToolCallArguments, nowIso } from './action-digest.js'
 
 interface QuestionBatchState {
   readonly itemIds: readonly string[]
@@ -55,9 +55,14 @@ export class PendingRequestTracker {
     onExpired: (closed: PendingRequest) => void,
   ): { readonly pending: PendingRequest; readonly promise: Promise<DshApprovalOutcome> } {
     const nativeRequestId = `dsh-appr-${randomUUID()}`
+    const toolArguments =
+      req.arguments !== undefined
+        ? req.arguments
+        : extractToolCallArguments(req.agent.session.snapshotEvents(), req.callId)
     const detail = {
       toolName: req.toolName,
       ...(req.callId !== undefined ? { callId: req.callId } : {}),
+      ...(toolArguments !== undefined ? { arguments: toolArguments } : {}),
       ...(req.reason !== undefined ? { reason: req.reason } : {}),
     }
     const pending: PendingRequest = {

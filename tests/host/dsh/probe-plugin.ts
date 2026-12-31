@@ -69,13 +69,22 @@ export async function waitForProbeTrace(
   throw new DshHostError(`Timed out after ${timeoutMs}ms waiting for probe/done in ${tracePath}`)
 }
 
-/** Writes redacted JSONL probe events to `fixtures/traces/dsh/<version>/<scenario>.jsonl`. */
+/**
+ * Writes redacted JSONL probe events to `artifacts/traces/dsh/<version>/<scenario>.jsonl`.
+ *
+ * Committed fixture files under `fixtures/traces/dsh/` are NEVER rewritten during ordinary
+ * integration runs; set `CONDUCTABLE_UPDATE_TRACES=1` to explicitly promote a trace fixture.
+ */
 export function writeRedactedTraceFixture(
   dshVersion: string,
   scenario: string,
   events: readonly ProbeTraceEvent[],
 ): string {
-  const target = join(REPO_ROOT, 'fixtures', 'traces', 'dsh', dshVersion, `${scenario}.jsonl`)
+  const baseDir =
+    process.env.CONDUCTABLE_UPDATE_TRACES === '1'
+      ? join(REPO_ROOT, 'fixtures', 'traces', 'dsh', dshVersion)
+      : join(REPO_ROOT, 'artifacts', 'traces', 'dsh', dshVersion)
+  const target = join(baseDir, `${scenario}.jsonl`)
   mkdirSync(dirname(target), { recursive: true })
   const sanitized = events
     .map((event) =>

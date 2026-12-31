@@ -1,0 +1,8 @@
+{"ts":"2026-12-31T18:26:09.522Z","event":"prov-01/model-selected","provider":"deepseek-account","modelId":"deepseek-flash","modelName":"DeepSeek-V4.1-Flash"}
+{"ts":"2026-12-31T18:26:09.604Z","event":"prov-01/create-observed","createStatus":"accepted","discoveredManaged":true,"observedReadOnlyCode":"FORBIDDEN"}
+{"ts":"2026-12-31T18:26:10.752Z","event":"prov-01/real-send","status":"accepted","settledOutcome":"completed","hasAssistantReply":true,"repliedAck":true}
+{"ts":"2026-12-31T18:26:11.064Z","event":"prov-01/real-interrupt","sendStatus":"accepted","interruptStatus":"accepted","settledOutcome":"failed","turnEndReason":"aborted"}
+{"ts":"2026-12-31T18:26:13.400Z","event":"prov-01/real-approval","hasArgsInDetail":true,"badDigestCode":"CONFLICT","approveStatus":"accepted","settledOutcome":"completed","toolExecuted":true}
+{"ts":"2026-12-31T18:26:14.296Z","event":"prov-01/real-resume-recall","detachStatus":"accepted","coldLifecycle":"cold","coldHistoryCount":9,"resumeStatus":"accepted","nativeIdPreserved":true,"recallSettledOutcome":"completed","recalledToken":true}
+{"ts":"2026-12-31T18:26:14.337Z","event":"prov-01/dispose-ownership","managedDisposed":true,"externalStillAlive":true}
+{"ts":"2026-12-31T18:26:14.338Z","event":"probe/done","ok":true}

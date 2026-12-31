@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { asRequestId } from '@conductable/api-v1/common'
-import { asProviderInstanceId } from '@conductable/api-v1/session'
+import { asProviderInstanceId, type RuntimeEventV1 } from '@conductable/api-v1/session'
 import type {
   DshAgent,
   DshAgentHandle,
@@ -24,6 +24,8 @@ interface FakeAgent {
   events: DshSessionEvent[]
   disposedCount: number
   followupCount: number
+  nextTurnEndReason?: unknown
+  rejectWhenIdle?: boolean
 }
 
 function makeView(rec: FakeAgent): DshAgent {
@@ -38,21 +40,33 @@ function makeView(rec: FakeAgent): DshAgent {
     followup(msg) {
       rec.followupCount += 1
       rec.events.push({ seq: rec.events.length + 1, type: 'user/message', data: msg })
-      rec.events.push({
-        seq: rec.events.length + 1,
-        type: 'assistant/message',
-        data: { message: { content: [{ type: 'text', text: `reply-${rec.followupCount}` }] } },
-      })
+      const reason = rec.nextTurnEndReason ?? { kind: 'completed' }
+      rec.nextTurnEndReason = undefined
+      if (typeof reason === 'object' && reason !== null && (reason as { kind?: string }).kind === 'completed') {
+        rec.events.push({
+          seq: rec.events.length + 1,
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: `reply-${rec.followupCount}` }] } },
+        })
+      }
+      rec.events.push({ seq: rec.events.length + 1, type: 'turn/end', data: { turn: rec.followupCount, reason } })
     },
     steer() {},
     cancel() { rec.status = 'idle' },
-    whenIdle: () => Promise.resolve(),
+    whenIdle: () => {
+      if (rec.rejectWhenIdle) {
+        rec.rejectWhenIdle = false
+        return Promise.reject(new RangeError('driver crashed'))
+      }
+      return Promise.resolve()
+    },
   }
 }
 
 function makeTestPort(overrides?: {
   onCreateAgent?: () => Promise<void>
   onFlush?: () => Promise<void>
+  onResumeError?: () => Error | undefined
 }) {
   let nextId = 0
   let createCalls = 0
@@ -81,6 +95,11 @@ function makeTestPort(overrides?: {
       return makeHandle(rec)
     },
     async resumeAgent(sessionId) {
+      const injectedErr = overrides?.onResumeError?.()
+      if (injectedErr) throw injectedErr
+      if (live.has(sessionId)) {
+        throw new RangeError(`agent "${sessionId}" is already registered`)
+      }
       const rec: FakeAgent = {
         id: sessionId,
         status: 'idle',
@@ -123,6 +142,13 @@ function makeTestPort(overrides?: {
     seedColdExternal(id: string, events: DshSessionEvent[] = []) {
       persisted.set(id, { id, eventCount: events.length })
       persistedEvents.set(id, [...events])
+    },
+    seedLiveExternal(id: string, status: 'idle' | 'running' = 'running') {
+      const rec: FakeAgent = { id, status, events: [], disposedCount: 0, followupCount: 0 }
+      live.set(id, rec)
+      persisted.set(id, { id, eventCount: 0 })
+      persistedEvents.set(id, [])
+      return rec
     },
     triggerApproval(sessionId: string, toolName: string): Promise<DshApprovalOutcome> {
       const rec = live.get(sessionId)
@@ -369,6 +395,104 @@ describe('DshRuntimeProvider regressions', () => {
         { id: 'q2', selected: [], custom: 'hotfix-1' },
       ],
     })
+    await provider.dispose()
+  })
+
+  it('adopts an already-running external session without calling resumeAgent or disposing external ownership, and maps resume errors to receipts', async () => {
+    const fake = makeTestPort()
+    const extRec = fake.seedLiveExternal('ext-live-1', 'running')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: asProviderInstanceId('dsh:adopt-live') })
+
+    const discovered = await provider.discover()
+    const obs = discovered.items.find((i) => i.ref.nativeId === 'ext-live-1')
+    expect(obs?.ownership).toBe('observed')
+    expect(obs?.lifecycle).toBe('live')
+    if (!obs) return
+
+    const adopted = await provider.execute(obs.ref, {
+      kind: 'resume',
+      requestId: asRequestId('adopt-live-1'),
+      adopt: true,
+    })
+    expect(adopted.status).toBe('accepted')
+    expect((await provider.snapshot(obs.ref)).ownership).toBe('adopted')
+
+    const sendRes = await provider.execute(obs.ref, {
+      kind: 'send',
+      requestId: asRequestId('adopt-live-send'),
+      content: 'ping',
+    })
+    expect(sendRes.status).toBe('accepted')
+    expect(extRec.followupCount).toBe(1)
+
+    // Detaching a non-owning adopted live session returns it to observed without disposing the external agent.
+    await provider.execute(obs.ref, { kind: 'detach', requestId: asRequestId('adopt-live-detach') })
+    expect(extRec.disposedCount).toBe(0)
+    expect(fake.live.has('ext-live-1')).toBe(true)
+    expect((await provider.snapshot(obs.ref)).ownership).toBe('observed')
+
+    // Upstream resume failure on a cold session maps to a rejected receipt instead of throwing a raw Error.
+    const failingFake = makeTestPort({ onResumeError: () => new RangeError('agent "cold-fail" is already registered') })
+    failingFake.seedColdExternal('cold-fail')
+    const pFail = createDshRuntimeProvider(failingFake.port, { providerInstanceId: asProviderInstanceId('dsh:resume-err') })
+    const coldRef = (await pFail.discover()).items[0]?.ref
+    if (!coldRef) return
+    const failedReceipt = await pFail.execute(coldRef, {
+      kind: 'resume',
+      requestId: asRequestId('res-err-1'),
+      adopt: true,
+    })
+    expect(failedReceipt.status).toBe('rejected')
+    expect(failedReceipt.error?.code).toBe('CONFLICT')
+
+    await pFail.dispose()
+    await provider.dispose()
+  })
+
+  it('settles send commands with failed when the DSH turn ends with error, aborted, or driver rejection', async () => {
+    const fake = makeTestPort()
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: asProviderInstanceId('dsh:settle') })
+    const settledEvents: Extract<RuntimeEventV1, { kind: 'command.settled' }>[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'command.settled') settledEvents.push(ev)
+    })
+
+    const created = await provider.create({ requestId: asRequestId('st-c1') })
+    const ref = created.data?.sessionRef
+    if (!ref) return
+    const rec = fake.live.get(ref.nativeId)
+    if (!rec) return
+
+    // 1. Normal completion
+    rec.nextTurnEndReason = { kind: 'completed' }
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('st-ok'), content: 'ok' })
+    await new Promise((r) => setTimeout(r, 10))
+    const okEv = settledEvents.find((e) => e.requestId === 'st-ok')
+    expect(okEv?.outcome).toBe('completed')
+
+    // 2. Cancelled / aborted turn
+    rec.nextTurnEndReason = { kind: 'aborted', reason: { kind: 'user' } }
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('st-abort'), content: 'cancel me' })
+    await new Promise((r) => setTimeout(r, 10))
+    const abortEv = settledEvents.find((e) => e.requestId === 'st-abort')
+    expect(abortEv?.outcome).toBe('failed')
+    expect(abortEv?.detail).toMatchObject({ turnEndReason: 'aborted' })
+
+    // 3. Errored turn
+    rec.nextTurnEndReason = { kind: 'error', error: { code: 'SERVER', message: 'upstream 500' } }
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('st-err'), content: 'fail me' })
+    await new Promise((r) => setTimeout(r, 10))
+    const errEv = settledEvents.find((e) => e.requestId === 'st-err')
+    expect(errEv?.outcome).toBe('failed')
+    expect(errEv?.detail).toMatchObject({ turnEndReason: 'error' })
+
+    // 4. whenIdle rejection
+    rec.rejectWhenIdle = true
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('st-crash'), content: 'crash' })
+    await new Promise((r) => setTimeout(r, 10))
+    const crashEv = settledEvents.find((e) => e.requestId === 'st-crash')
+    expect(crashEv?.outcome).toBe('failed')
+
     await provider.dispose()
   })
 })

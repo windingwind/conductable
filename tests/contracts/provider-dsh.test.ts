@@ -68,7 +68,7 @@ function createFakeDshHostPort(): {
                 type: 'assistant/message',
                 data: { message: { role: 'assistant', content: [{ type: 'text', text: 'ack' }] } },
               })
-              rec.events.push({ seq: ++seqCounter, type: 'turn/end', data: { reason: 'completed' } })
+              rec.events.push({ seq: ++seqCounter, type: 'turn/end', data: { reason: { kind: 'completed' } } })
               rec.status = 'idle'
               for (const fn of statusListeners) fn(makeAgentView(rec), 'idle')
             }
@@ -81,7 +81,7 @@ function createFakeDshHostPort(): {
       },
       cancel() {
         if (rec.status === 'running') {
-          rec.events.push({ seq: ++seqCounter, type: 'turn/end', data: { reason: 'interrupted' } })
+          rec.events.push({ seq: ++seqCounter, type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } })
           rec.status = 'idle'
           for (const fn of statusListeners) fn(makeAgentView(rec), 'idle')
         }
@@ -123,8 +123,9 @@ function createFakeDshHostPort(): {
     async resumeAgent(sessionId) {
       const snap = persisted.get(sessionId)
       if (!snap) throw new RangeError(`Session not found: ${sessionId}`)
-      const existing = live.get(sessionId)
-      if (existing) return makeHandle(existing)
+      if (live.has(sessionId)) {
+        throw new RangeError(`agent "${sessionId}" is already registered`)
+      }
       const rec: FakeAgentRecord = {
         id: sessionId,
         ...(snap.cwd !== undefined ? { cwd: snap.cwd } : {}),

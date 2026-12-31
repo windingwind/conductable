@@ -54,8 +54,8 @@ export interface DshAgent {
   followup(message: DshUserMessage): void
   /** Submits steering input for the nearest step boundary. */
   steer(message: DshUserMessage): void
-  /** Aborts the active turn with a caller cancel cause. */
-  cancel(cause: 'user' | 'disposed'): void
+  /** Aborts the active turn with a structured caller cancel cause. */
+  cancel(cause: { readonly kind: 'user' | 'disposed' }): void
   /** Resolves once the agent's active driver reaches quiescence. */
   whenIdle(): Promise<void>
 }
@@ -86,8 +86,10 @@ export interface DshApprovalRequest {
   readonly agent: DshAgent
   /** Tool name requiring approval. */
   readonly toolName: string
-  /** Optional tool call identifier. */
+  /** Optional tool call identifier (links to the session's `tool/call` event). */
   readonly callId?: string
+  /** Optional explicit tool arguments; when omitted, looked up by `callId` from session events. */
+  readonly arguments?: unknown
   /** Optional human-readable reason. */
   readonly reason?: string
   /** Optional cancellation signal for this pending approval. */

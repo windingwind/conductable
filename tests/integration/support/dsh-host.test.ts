@@ -281,12 +281,17 @@ describe('isolated DSH host support (deterministic)', () => {
       dir,
       'dsh',
       `
-      process.stdout.write('dsh web: http://127.0.0.1:46666/?token=ok\\n')
-      setTimeout(() => { process.kill(process.pid, 'SIGTERM') }, 20)
+      process.stdout.write('dsh web: http://127.0.0.1:46666/?token=ok\\n', () => {
+        process.kill(process.pid, 'SIGTERM')
+      })
       `,
     )
 
-    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'signal-race' })
+    const host = await createIsolatedDshHost({
+      cliPath: fakeCli,
+      prefix: 'signal-race',
+      bootDeps: { stderrFlushGraceMs: 400 },
+    })
     hosts.push(host)
 
     const result = await host.boot({ allowActivationFailure: true })
