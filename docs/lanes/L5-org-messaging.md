@@ -6,7 +6,7 @@ Spec pp.17–19, 26, 29–32.
 ## Owns
 `packages/api-v1/src/organization/**`, `packages/api-v1/src/messaging/**`, `packages/organization/**`,
 `packages/messaging/**`, `tests/contracts/{organization,messaging}*.test.ts`,
-`tests/security/{org,messaging}*`, `tests/integration/storage/**`, `docs/adr/0005-storage.md`,
+`tests/security/{org,messaging}*`, `tests/host/storage/**`, `docs/adr/0005-storage.md`,
 `docs/blockers/L5-*.md`. Request `packages/api-v1/package.json` export changes via coordinator (L1 owns
 the file; subpaths already exist).
 
