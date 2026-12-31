@@ -439,4 +439,160 @@ describe('PR #15 dsh-codex-review3 Majors 1-5 regressions', () => {
       access.dispose()
     }
   })
+
+  it('Round-2 Major 1 (M3): two early create settlements (A then B) when receipt returns B applies and broadcasts B once', async () => {
+    const access = createAccessService()
+    const registry = createSessionRegistry()
+    const dView = access.register('view', { kind: 'session', open: p => registry.openView(p) })
+    const auth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+    if (!auth.ok) throw new TypeError('expected owner auth')
+    const client = auth.value.session
+
+    const base = createFakeProviderHarness({ id: 'fake:m3-two-early' })
+    const pid = base.provider.describe().id
+    const refA = makeSessionRef(pid, asNativeSessionId('early-a'))
+    let seq = 20
+    let emitter: ((ev: RuntimeEventV1) => void) | null = null
+
+    const custom: RuntimeProviderV1 = {
+      ...base.provider,
+      create: async input => {
+        const res = await base.provider.create(input)
+        // Emit unverified settlement for A first, then matching settlement for B (res.data.sessionRef).
+        seq += 1
+        emitter?.({
+          kind: 'command.settled',
+          providerInstanceId: pid,
+          generation: 1,
+          sequence: seq,
+          occurredAt: toIsoTimestamp(Date.now()),
+          source: 'native-event',
+          confidence: 'authoritative',
+          sessionRef: refA,
+          requestId: input.requestId,
+          outcome: 'failed',
+          error: conductableError('UNAVAILABLE', 'wrong session A'),
+        })
+        seq += 1
+        emitter?.({
+          kind: 'command.settled',
+          providerInstanceId: pid,
+          generation: 1,
+          sequence: seq,
+          occurredAt: toIsoTimestamp(Date.now()),
+          source: 'native-event',
+          confidence: 'authoritative',
+          ...(res.data?.sessionRef ? { sessionRef: res.data.sessionRef } : {}),
+          requestId: input.requestId,
+          outcome: 'completed',
+        })
+        return res
+      },
+    }
+    const wrapped = wrapEmitter(custom)
+    emitter = wrapped.emit
+    const dProv = registry.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: wrapped.provider.describe().supportedCapabilities, implementation: wrapped.provider })
+
+    try {
+      const seenSettled: RuntimeEventV1[] = []
+      const dSub = client.subscribe({ kinds: ['command.settled'] }, ev => seenSettled.push(ev))
+      const created = await client.command('create', { providerInstanceId: pid, requestId: asRequestId('m3-ab') })
+      await new Promise(r => setTimeout(r, 15))
+      expect(created.ok && created.value.state === 'completed').toBe(true)
+      expect(seenSettled).toHaveLength(1)
+      if (seenSettled[0]?.kind === 'command.settled') {
+        expect(seenSettled[0].outcome).toBe('completed')
+        expect(seenSettled[0].requestId).toBe(asRequestId('m3-ab'))
+      }
+      dSub()
+    } finally {
+      dProv()
+      base.dispose?.()
+      dView()
+      registry.dispose()
+      access.dispose()
+    }
+  })
+
+  it('Round-2 Major 2 (M4): same-epoch full rescan omitting target while resolver.resolve is held skips execute and releases attachment', async () => {
+    const access = createAccessService()
+    const registry = createSessionRegistry()
+    const dView = access.register('view', { kind: 'session', open: p => registry.openView(p) })
+    const auth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+    if (!auth.ok) throw new TypeError('expected owner auth')
+    const client = auth.value.session
+
+    const binding: SessionToolBindingV1 = {
+      bindingId: BIND_A,
+      participantId: PART_A,
+      toolsetRef: 'conductable-core' as ToolsetRef,
+      capabilityProfileRef: 'default' as CapabilityProfileRef,
+      epoch: 1,
+    }
+    const resolved = createResolvedToolAttachment(binding, {
+      kind: 'mcp-stdio',
+      serverName: 'conductable',
+      command: 'node',
+      args: ['bridge.js'],
+      env: {},
+    })
+
+    let releaseResolve: (() => void) | null = null
+    const releasedRefs: string[] = []
+    const resolver: ToolAttachmentResolverV1 = {
+      resolve: async () => {
+        await new Promise<void>(r => { releaseResolve = r })
+        return resolved
+      },
+      confirm: async () => binding,
+      release: async ref => { releasedRefs.push(ref) },
+    }
+
+    const base = createFakeProviderHarness({ id: 'fake:m4-resolve-omit' })
+    const pid = base.provider.describe().id
+    let returnEmpty = false
+    let executeCalls = 0
+    const prov: RuntimeProviderV1 = {
+      ...base.provider,
+      discover: async q => (returnEmpty ? { items: [] } : base.provider.discover(q)),
+      execute: async (ref, cmd, opts) => {
+        executeCalls += 1
+        return base.provider.execute(ref, cmd, opts)
+      },
+    }
+    const dRes = registry.register('toolAttachmentResolver', resolver)
+    const dProv = registry.register('provider', { id: pid, apiRange: '^1.0.0', capabilities: prov.describe().supportedCapabilities, implementation: prov })
+
+    try {
+      // Seed an observed session and confirm it in epoch 1 so adopting resume with toolAttachmentRef is valid.
+      const obsRef = await base.seedObservedSession?.()
+      if (!obsRef) throw new TypeError('expected seedObservedSession')
+      await registry.reconcileProvider(pid)
+
+      // Start adopting resume (held at resolver.resolve), then run a same-epoch full rescan that omits the session.
+      const pendingResume = client.command('resume', {
+        sessionId: obsRef.id,
+        requestId: asRequestId('m4-res-omit'),
+        adopt: true,
+        toolAttachmentRef: 'tref-omit' as ToolAttachmentRef,
+      })
+      await new Promise(r => setTimeout(r, 15))
+      returnEmpty = true
+      await registry.reconcileProvider(pid)
+
+      const trigger = releaseResolve as (() => void) | null
+      trigger?.()
+      const res = await pendingResume
+      expect(executeCalls).toBe(0)
+      expect(releasedRefs).toEqual(['tref-omit'])
+      expect(res.ok && res.value.state === 'in-doubt').toBe(true)
+    } finally {
+      dProv()
+      dRes()
+      base.dispose?.()
+      dView()
+      registry.dispose()
+      access.dispose()
+    }
+  })
 })

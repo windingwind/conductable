@@ -412,11 +412,12 @@ async function executeSessionDispatched(
     ? { toolAttachment: resolvedAttachment }
     : undefined
 
-  // Re-check registration currency and reservation transition immediately before provider I/O.
+  // Re-check registration currency, session confirmation, and reservation transition immediately before provider I/O.
   const current = ctx.registry.get(provider.id)
-  if (!current || current.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id) || !reservation.markDispatched()) {
+  const confirmed = ctx.getState().confirmedEpochs.get(obs.ref.id) === provider.epoch
+  if (!current || current.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id) || !confirmed || !reservation.markDispatched()) {
     if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
-    return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration changed or command became in-doubt before dispatch'))
+    return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration or session confirmation changed before dispatch'))
   }
 
   let spiReceipt

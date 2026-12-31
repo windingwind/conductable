@@ -104,6 +104,7 @@ interface InFlightEntry {
   readonly promise: Promise<ResultV1<SessionCommandReceiptV1>>
   reloaded: boolean
   earlySettlement?: ValidatedSettlement
+  pendingCreateSettlements?: Map<SessionId | '', ValidatedSettlement>
 }
 
 function noop(): void {}
@@ -267,11 +268,11 @@ export class CommandLedger {
         },
         finishAccepted: update => {
           const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
-          const rawEarly = entry.earlySettlement
-          const earlyMatches =
-            rawEarly !== undefined &&
-            (rawEarly.sessionId === undefined || update?.sessionId === undefined || rawEarly.sessionId === update.sessionId)
-          const early = earlyMatches ? rawEarly : undefined
+          const early =
+            meta.sessionId === undefined
+              ? ((update?.sessionId ? entry.pendingCreateSettlements?.get(update.sessionId) : undefined) ??
+                  entry.pendingCreateSettlements?.get(''))
+              : entry.earlySettlement
           const reloadInDoubt = !early && entry.reloaded
           const state = early ? early.outcome : reloadInDoubt ? 'in-doubt' : 'dispatched'
           const error = early
@@ -329,20 +330,25 @@ export class CommandLedger {
     if (active) {
       if (active.meta.providerInstanceId !== providerInstanceId) return undefined
       if (active.meta.dispatchEpoch !== registrationEpoch) return undefined
-      if (active.earlySettlement !== undefined) return undefined
-      if (sessionId !== undefined && active.meta.sessionId !== undefined && active.meta.sessionId !== sessionId) {
+      const now = this.clock()
+      // Create has no known target ref until receipt: keep the first candidate per session key until finishAccepted selects it.
+      if (active.meta.sessionId === undefined) {
+        const key: SessionId | '' = sessionId ?? ''
+        const candidates = active.pendingCreateSettlements ?? new Map<SessionId | '', ValidatedSettlement>()
+        active.pendingCreateSettlements = candidates
+        if (!candidates.has(key)) {
+          candidates.set(key, {
+            outcome,
+            updatedAt: now,
+            ...(sessionId ? { sessionId } : {}),
+            ...(error ? { error } : {}),
+            ...(rawEvent ? { deferredEvent: rawEvent } : {}),
+          })
+        }
         return undefined
       }
-      const now = this.clock()
-      // Create has no known target ref until receipt: defer applying & broadcasting until finishAccepted verifies it.
-      if (active.meta.sessionId === undefined) {
-        active.earlySettlement = {
-          outcome,
-          updatedAt: now,
-          ...(sessionId ? { sessionId } : {}),
-          ...(error ? { error } : {}),
-          ...(rawEvent ? { deferredEvent: rawEvent } : {}),
-        }
+      if (active.earlySettlement !== undefined) return undefined
+      if (sessionId !== undefined && active.meta.sessionId !== sessionId) {
         return undefined
       }
       active.earlySettlement = { outcome, updatedAt: now, ...(sessionId ? { sessionId } : {}), ...(error ? { error } : {}) }
