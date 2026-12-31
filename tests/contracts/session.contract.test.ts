@@ -161,12 +161,19 @@ describe('SessionServiceV1 contract (M2)', () => {
       expect((await svc.query('get', { sessionId: ref.id })).ref.id).toBe(ref.id)
       expect((await svc.query('commandStatus', { requestId: asRequestId('rel-create') })).receiptStatus).toBe('accepted')
 
-      // Re-register provider: generation bumps to 2, stale gen-1 pending request is expired.
+      // Re-register a restarted provider instance whose discover() has no live volatile pending requests.
+      const restartedProvider: RuntimeProviderV1 = {
+        ...harness.provider,
+        discover: async q => {
+          const page = await harness.provider.discover(q)
+          return { ...page, items: page.items.map(obs => ({ ...obs, pendingRequests: [] })) }
+        },
+      }
       const dispose2 = svc.register('provider', {
         id: pid,
         apiRange: '^1.0.0',
-        capabilities: harness.provider.describe().supportedCapabilities,
-        implementation: harness.provider,
+        capabilities: restartedProvider.describe().supportedCapabilities,
+        implementation: restartedProvider,
       })
       try {
         const staleResolve = await svc.command('resolveRequest', {

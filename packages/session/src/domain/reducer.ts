@@ -1,6 +1,8 @@
 /**
  * Pure, replayable session projection reducer (spec pp.20, 24-25).
- * Drops duplicate, out-of-order, and stale-generation events; flags sequence gaps for snapshot resync.
+ * Separates registration-epoch fencing from provider-reported event generation so a fresh provider
+ * instance starting at generation 1 after reload is accepted while duplicates/out-of-order/stale
+ * generations within the same registration are dropped.
  */
 import type {
   PendingRequest,
@@ -10,11 +12,13 @@ import type {
   SessionObservation,
 } from '@conductable/api-v1/session'
 
-/** Per-provider cursor tracking the highest seen generation and sequence number. */
+/** Per-provider cursor tracking registration epoch, provider generation, and sequence number. */
 export interface ProviderEventCursor {
-  /** Monotonic provider generation. */
-  readonly generation: number
-  /** Highest sequence number applied within `generation`. */
+  /** Monotonic registration epoch assigned by `ProviderRegistry`. */
+  readonly registrationEpoch: number
+  /** Highest provider-reported event generation seen within `registrationEpoch`. */
+  readonly providerGeneration: number
+  /** Highest sequence number applied within `(registrationEpoch, providerGeneration)`. */
   readonly lastSequence: number
 }
 
@@ -45,10 +49,7 @@ export function createProjectionState(
   return { sessions, cursors: new Map() }
 }
 
-function upsertPendingRequest(
-  obs: SessionObservation,
-  req: PendingRequest,
-): SessionObservation {
+function upsertPendingRequest(obs: SessionObservation, req: PendingRequest): SessionObservation {
   const next = obs.pendingRequests.filter(r => r.nativeRequestId !== req.nativeRequestId)
   next.push(req)
   return { ...obs, pendingRequests: next, observedAt: req.createdAt }
@@ -98,28 +99,38 @@ function applyEventBody(
   }
 }
 
-/** Applies a single `RuntimeEventV1`, fencing against `activeGeneration` and detecting sequence gaps. */
+/** Applies one `RuntimeEventV1` under `registrationEpoch`, dropping stale/duplicate/out-of-order events. */
 export function reduceRuntimeEvent(
   state: SessionProjectionState,
   event: RuntimeEventV1,
-  activeGeneration: number,
+  registrationEpoch: number,
 ): ReduceResult {
-  if (event.generation < activeGeneration) {
-    return { state, applied: false, needsResync: false }
-  }
   const prev = state.cursors.get(event.providerInstanceId)
-  if (prev && event.generation < prev.generation) {
-    return { state, applied: false, needsResync: false }
-  }
-  if (prev && event.generation === prev.generation && event.sequence <= prev.lastSequence) {
+  if (prev && registrationEpoch < prev.registrationEpoch) {
     return { state, applied: false, needsResync: false }
   }
 
-  const hasGap = prev !== undefined && event.generation === prev.generation && event.sequence > prev.lastSequence + 1
+  const sameEpoch = prev !== undefined && registrationEpoch === prev.registrationEpoch
+  if (sameEpoch && event.generation < prev.providerGeneration) {
+    return { state, applied: false, needsResync: false }
+  }
+  if (sameEpoch && event.generation === prev.providerGeneration && event.sequence <= prev.lastSequence) {
+    return { state, applied: false, needsResync: false }
+  }
+
+  const hasGap =
+    sameEpoch &&
+    event.generation === prev.providerGeneration &&
+    event.sequence > prev.lastSequence + 1
+
   const sessions = new Map(state.sessions)
   const bodyNeedsResync = applyEventBody(sessions, event)
   const cursors = new Map(state.cursors)
-  cursors.set(event.providerInstanceId, { generation: event.generation, lastSequence: event.sequence })
+  cursors.set(event.providerInstanceId, {
+    registrationEpoch,
+    providerGeneration: event.generation,
+    lastSequence: event.sequence,
+  })
 
   return {
     state: { sessions, cursors },
@@ -133,7 +144,7 @@ export function applySnapshotReconcile(
   state: SessionProjectionState,
   providerId: ProviderInstanceId,
   observations: readonly SessionObservation[],
-  generation: number,
+  registrationEpoch: number,
 ): SessionProjectionState {
   const sessions = new Map(state.sessions)
   for (const obs of observations) {
@@ -141,34 +152,26 @@ export function applySnapshotReconcile(
   }
   const cursors = new Map(state.cursors)
   const prev = cursors.get(providerId)
-  if (!prev || prev.generation < generation) {
-    cursors.set(providerId, { generation, lastSequence: 0 })
+  if (!prev || prev.registrationEpoch < registrationEpoch) {
+    cursors.set(providerId, { registrationEpoch, providerGeneration: 0, lastSequence: 0 })
   }
   return { sessions, cursors }
 }
 
-/** Expires volatile pending requests belonging to generations older than `minGeneration` (spec pp.24-25). */
-export function expireRequestsBeforeGeneration(
+/** Expires all volatile pending requests for `providerId` when a provider registration reloads (spec pp.24-25). */
+export function expireProviderPendingRequests(
   state: SessionProjectionState,
   providerId: ProviderInstanceId,
-  minGeneration: number,
 ): { readonly state: SessionProjectionState; readonly expiredRequests: readonly PendingRequest[] } {
   const sessions = new Map(state.sessions)
   const expiredRequests: PendingRequest[] = []
 
   for (const [id, obs] of sessions) {
-    if (obs.ref.providerInstanceId !== providerId) continue
-    const kept: PendingRequest[] = []
+    if (obs.ref.providerInstanceId !== providerId || obs.pendingRequests.length === 0) continue
     for (const req of obs.pendingRequests) {
-      if (req.generation < minGeneration) {
-        expiredRequests.push({ ...req, status: 'expired' })
-      } else {
-        kept.push(req)
-      }
+      expiredRequests.push({ ...req, status: 'expired' })
     }
-    if (kept.length !== obs.pendingRequests.length) {
-      sessions.set(id, { ...obs, pendingRequests: kept })
-    }
+    sessions.set(id, { ...obs, pendingRequests: [] })
   }
   return { state: { sessions, cursors: state.cursors }, expiredRequests }
 }

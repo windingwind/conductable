@@ -14,7 +14,7 @@ import {
 import {
   applySnapshotReconcile,
   createProjectionState,
-  expireRequestsBeforeGeneration,
+  expireProviderPendingRequests,
   reduceRuntimeEvent,
 } from './reducer.js'
 
@@ -140,8 +140,24 @@ describe('session state reducer', () => {
     state = applySnapshotReconcile(state, PROVIDER, [makeObs({ generation: 1, pendingRequests: [makePending(1)] })], 1)
     expect(state.sessions.get(REF.id)?.pendingRequests).toHaveLength(1)
 
-    const expired = expireRequestsBeforeGeneration(state, PROVIDER, 2)
+    const expired = expireProviderPendingRequests(state, PROVIDER)
     expect(expired.expiredRequests).toHaveLength(1)
     expect(expired.state.sessions.get(REF.id)?.pendingRequests).toHaveLength(0)
+  })
+
+  it('accepts a fresh provider instance starting at generation 1 on a newer registration epoch', () => {
+    let state = createProjectionState()
+    const base = {
+      providerInstanceId: PROVIDER,
+      occurredAt: nowIsoTimestamp(),
+      source: 'native-event' as const,
+      confidence: 'authoritative' as const,
+      sessionRef: REF,
+    }
+    state = reduceRuntimeEvent(state, { ...base, kind: 'session.observed', generation: 3, sequence: 10, observation: makeObs({ generation: 3 }) }, 1).state
+    // New registration epoch 2 with a fresh provider instance starting at generation 1, sequence 1.
+    const fresh = reduceRuntimeEvent(state, { ...base, kind: 'session.observed', generation: 1, sequence: 1, observation: makeObs({ generation: 1, activity: 'running' }) }, 2)
+    expect(fresh.applied).toBe(true)
+    expect(fresh.state.sessions.get(REF.id)?.activity).toBe('running')
   })
 })

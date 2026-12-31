@@ -1,6 +1,7 @@
 /**
- * Runtime provider registry with API range negotiation, duplicate rejection, and generation fencing.
- * Unloading/disposing a provider fences its generation and stops callbacks without deleting sessions (spec p.24).
+ * Runtime provider registry with API range negotiation, duplicate rejection, and registration-epoch fencing.
+ * Registration epochs are tracked independently from each provider instance's internal event generation
+ * so a fresh provider instance starting at generation 1 after reload is accepted cleanly (spec p.24).
  */
 import {
   conductableError,
@@ -16,12 +17,12 @@ import type {
 } from '@conductable/api-v1/session'
 import type { SessionRepository } from '../infra/repository.js'
 
-/** Active provider registration entry bound to a monotonic generation. */
+/** Active provider registration entry bound to a monotonic registration epoch. */
 export interface ActiveProviderEntry {
   /** Provider instance identifier. */
   readonly id: ProviderInstanceId
-  /** Monotonic generation assigned to this registration (incremented on reload). */
-  readonly generation: number
+  /** Monotonic registration epoch assigned by this registry (incremented on reload). */
+  readonly epoch: number
   /** Declared registration capabilities. */
   readonly capabilities: readonly string[]
   /** Optional owner namespace. */
@@ -61,19 +62,19 @@ function validateRegistrationSpec(spec: ProviderRegistrationV1, apiVersion: stri
   }
 }
 
-/** Tracks active providers and fences stale-generation callbacks across reloads. */
+/** Tracks active providers and fences stale-registration callbacks across reloads. */
 export class ProviderRegistry {
   private readonly active = new Map<ProviderInstanceId, { entry: ActiveProviderEntry; disposeSub: Disposer }>()
-  private readonly generations = new Map<ProviderInstanceId, number>()
+  private readonly epochs = new Map<ProviderInstanceId, number>()
 
   constructor(
     private readonly apiVersion: string,
     private readonly repo?: SessionRepository,
   ) {}
 
-  /** Returns the current monotonic generation for `id` (0 if never registered). */
-  getGeneration(id: ProviderInstanceId): number {
-    return this.generations.get(id) ?? this.repo?.getProviderGeneration(id) ?? 0
+  /** Returns the current monotonic registration epoch for `id` (0 if never registered). */
+  getEpoch(id: ProviderInstanceId): number {
+    return this.epochs.get(id) ?? this.repo?.getProviderGeneration(id) ?? 0
   }
 
   /** Returns the currently active registration entry for `id`, or `undefined` if unloaded. */
@@ -86,25 +87,25 @@ export class ProviderRegistry {
     return Array.from(this.active.values(), v => v.entry)
   }
 
-  /** Validates and registers `spec`, returning an idempotent disposer that fences its generation. */
+  /** Validates and registers `spec`, returning an idempotent disposer that fences its registration epoch. */
   register(
     spec: ProviderRegistrationV1,
-    onEvent: (event: RuntimeEventV1, generation: number) => void,
-    onDispose?: (id: ProviderInstanceId, generation: number) => void,
+    onEvent: (event: RuntimeEventV1, registrationEpoch: number) => void,
+    onDispose?: (id: ProviderInstanceId, registrationEpoch: number) => void,
   ): Disposer {
     validateRegistrationSpec(spec, this.apiVersion)
     if (this.active.has(spec.id)) {
       throw conductableError('CONFLICT', `Provider '${spec.id}' is already registered`)
     }
 
-    const generation = this.getGeneration(spec.id) + 1
-    this.generations.set(spec.id, generation)
-    this.repo?.setProviderGeneration(spec.id, generation)
+    const epoch = this.getEpoch(spec.id) + 1
+    this.epochs.set(spec.id, epoch)
+    this.repo?.setProviderGeneration(spec.id, epoch)
 
     let disposed = false
     const entry: ActiveProviderEntry = {
       id: spec.id,
-      generation,
+      epoch,
       capabilities: [...spec.capabilities],
       implementation: spec.implementation,
       ...(spec.namespace !== undefined ? { namespace: spec.namespace } : {}),
@@ -113,8 +114,8 @@ export class ProviderRegistry {
     const disposeSub = spec.implementation.subscribe(event => {
       if (disposed) return
       const current = this.active.get(spec.id)
-      if (!current || current.entry.generation !== generation) return
-      onEvent(event, generation)
+      if (!current || current.entry.epoch !== epoch) return
+      onEvent(event, epoch)
     })
 
     this.active.set(spec.id, { entry, disposeSub })
@@ -123,11 +124,11 @@ export class ProviderRegistry {
       if (disposed) return
       disposed = true
       const current = this.active.get(spec.id)
-      if (current && current.entry.generation === generation) {
+      if (current && current.entry.epoch === epoch) {
         this.active.delete(spec.id)
       }
       disposeSub()
-      onDispose?.(spec.id, generation)
+      onDispose?.(spec.id, epoch)
     }
   }
 

@@ -9,6 +9,7 @@ import { CommandLedger } from './ledger.js'
 
 const PROVIDER = asProviderInstanceId('fake:p1')
 const SESSION = asSessionId('sess_v1_test')
+function noop(): void {}
 
 describe('CommandLedger', () => {
   it('deduplicates on (requestId, caller, operation) without re-executing', async () => {
@@ -86,5 +87,46 @@ describe('CommandLedger', () => {
     )
     expect(conflict.status).toBe('rejected')
     expect(conflict.error?.code).toBe('CONFLICT')
+
+    // Reusing requestId on a different providerInstanceId also conflicts.
+    const otherProvider = asProviderInstanceId('fake:p2')
+    const providerConflict = await ledger.run(
+      { requestId: asRequestId('req-4'), caller: 'owner', operation: 'send', providerInstanceId: otherProvider, sessionId: SESSION },
+      async () => ({ requestId: asRequestId('req-4'), status: 'accepted' }),
+    )
+    expect(providerConflict.status).toBe('rejected')
+    expect(providerConflict.error?.code).toBe('CONFLICT')
+  })
+
+  it('deduplicates concurrent identical in-flight requests and rejects concurrent mismatches', async () => {
+    const ledger = new CommandLedger(new InMemorySessionRepository())
+    let calls = 0
+    let release: () => void = noop
+    const gate = new Promise<void>(r => { release = r })
+    const dispatch = async (): Promise<CommandReceiptV1> => {
+      calls += 1
+      await gate
+      return { requestId: asRequestId('req-concurrent'), status: 'accepted' }
+    }
+
+    const p1 = ledger.run(
+      { requestId: asRequestId('req-concurrent'), caller: 'owner', operation: 'send', providerInstanceId: PROVIDER, sessionId: SESSION },
+      dispatch,
+    )
+    const p2 = ledger.run(
+      { requestId: asRequestId('req-concurrent'), caller: 'owner', operation: 'send', providerInstanceId: PROVIDER, sessionId: SESSION },
+      dispatch,
+    )
+    const pMismatch = ledger.run(
+      { requestId: asRequestId('req-concurrent'), caller: 'owner', operation: 'detach', providerInstanceId: PROVIDER, sessionId: SESSION },
+      dispatch,
+    )
+    release()
+
+    const [r1, r2, rMis] = await Promise.all([p1, p2, pMismatch])
+    expect(calls).toBe(1)
+    expect(r1).toEqual(r2)
+    expect(rMis.status).toBe('rejected')
+    expect(rMis.error?.code).toBe('CONFLICT')
   })
 })

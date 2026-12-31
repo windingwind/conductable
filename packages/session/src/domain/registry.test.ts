@@ -84,7 +84,7 @@ describe('ProviderRegistry', () => {
       { id: pid, apiRange: '^1.0.0', capabilities: ['session.create'], implementation: provider },
       (_ev, gen) => received.push(gen),
     )
-    expect(registry.getGeneration(pid)).toBe(1)
+    expect(registry.getEpoch(pid)).toBe(1)
     dispose1()
     dispose1() // idempotent
 
@@ -107,7 +107,7 @@ describe('ProviderRegistry', () => {
       { id: pid, apiRange: '^1.0.0', capabilities: ['session.create'], implementation: provider },
       (_ev, gen) => received.push(gen),
     )
-    expect(registry.getGeneration(pid)).toBe(2)
+    expect(registry.getEpoch(pid)).toBe(2)
     dispose2()
   })
 })
