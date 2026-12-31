@@ -1,0 +1,434 @@
+/**
+ * L3 real-model Claude Code probes (`PROV-03`, R01/R03; owner directive §9).
+ *
+ * Covers: (1) interrupt with explicit SDK cancellation evidence, (2) multi-turn resume,
+ * (3) native `canUseTool` approval round trip with parameter-digest binding, (4) real process
+ * restart with `reserved -> created` ownership restoration, and (5) non-trivial memory after
+ * real process restart. Missing credentials record `NOT_VERIFIED` (never `PASS`).
+ */
+import { execFile } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { asRequestId, type RequestId } from '../../../packages/api-v1/src/common/index.js'
+import type { PendingRequest, RuntimeEventV1, SessionRef } from '../../../packages/api-v1/src/session/index.js'
+import {
+  computeActionDigest,
+  createClaudeProvider,
+  type ClaudeRuntimeProvider,
+} from '../../../packages/provider-claude/src/index.js'
+import {
+  CLAUDE_PROBE_MODEL,
+  resolveClaudeProbeAuth,
+  writeProbeEvidence,
+} from './evidence.js'
+
+const REPO_ROOT = resolve(import.meta.dirname, '../../..')
+const TMP_ROOT = join(REPO_ROOT, 'artifacts', 'tmp', 'l3-claude-probes')
+const RESTART_CHILD_PATH = resolve(import.meta.dirname, 'restart-child.mjs')
+const PROBE_TIMEOUT_MS = 120_000
+
+function makeProbeWorkspace(label: string): string {
+  const dir = join(TMP_ROOT, `${label}-${Date.now()}`)
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function makeProvider(workspace: string, configDir: string | null): ClaudeRuntimeProvider {
+  return createClaudeProvider({
+    ...(configDir ? { configDir } : {}),
+    defaultWorkspace: { rootPath: workspace },
+    model: CLAUDE_PROBE_MODEL,
+    settingSources: ['user', 'project'],
+    permissionMode: 'default',
+  })
+}
+
+async function sendAndAwaitSettled(
+  provider: ClaudeRuntimeProvider,
+  ref: SessionRef,
+  requestId: RequestId,
+  content: string,
+): Promise<{
+  readonly accepted: boolean
+  readonly settledOutcome: string | null
+  readonly turnOutcome: string | null
+}> {
+  let settledOutcome: string | null = null
+  let turnOutcome: string | null = null
+  let resolveDone: (() => void) | null = null
+  const done = new Promise<void>((r) => {
+    resolveDone = r
+  })
+  const dispose = provider.subscribe((ev: RuntimeEventV1) => {
+    if (ev.kind === 'turn.completed' && ev.sessionRef.id === ref.id) turnOutcome = ev.outcome
+    if (ev.kind === 'command.settled' && ev.requestId === requestId) {
+      settledOutcome = ev.outcome
+      resolveDone?.()
+      resolveDone = null
+    }
+  })
+  try {
+    const receipt = await provider.execute(ref, { kind: 'send', requestId, content })
+    if (receipt.status !== 'accepted') return { accepted: false, settledOutcome: null, turnOutcome: null }
+    await done
+    return { accepted: true, settledOutcome, turnOutcome }
+  } finally {
+    dispose()
+  }
+}
+
+function runRestartChild(payload: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      process.execPath,
+      [RESTART_CHILD_PATH, JSON.stringify(payload)],
+      { cwd: REPO_ROOT, timeout: 90_000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const line = stdout.trim().split('\n').at(-1) ?? ''
+        try {
+          resolvePromise(JSON.parse(line) as Record<string, unknown>)
+        } catch {
+          rejectPromise(err ?? new Error(`restart-child produced invalid JSON: ${stderr.slice(0, 200)}`))
+        }
+      },
+    )
+  })
+}
+
+function recordMissingCredentials(probeName: string): void {
+  writeProbeEvidence({
+    probeName,
+    status: 'NOT_VERIFIED',
+    authMode: 'none',
+    expected: `Real Claude Code L3 probe "${probeName}" passes`,
+    actual: 'No ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR (~/.claude-rai) available on this runner',
+    notes: 'Directive §9: missing credentials must record NOT_VERIFIED, never PASS.',
+  })
+}
+
+describe('PROV-03 L3 real Claude probes', () => {
+  it('interrupt: real in-flight turn yields explicit SDK cancellation evidence', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials) {
+      recordMissingCredentials('interrupt')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('interrupt')
+    const provider = makeProvider(workspace, auth.configDir)
+    const trace: Record<string, unknown>[] = []
+    let liveExecutionId: string | null = null
+    let turnCompletedExecutionId: string | null = null
+    let turnCompletedOutcome: string | null = null
+    let resolveRunning: (() => void) | null = null
+    let resolveSettled: (() => void) | null = null
+    const runningReady = new Promise<void>((r) => {
+      resolveRunning = r
+    })
+    const settledDone = new Promise<void>((r) => {
+      resolveSettled = r
+    })
+    const sendReqId = asRequestId('l3-int-send')
+
+    const dispose = provider.subscribe((ev) => {
+      if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution) {
+        liveExecutionId = ev.observation.execution.nativeExecutionId
+        resolveRunning?.()
+        resolveRunning = null
+      }
+      if (ev.kind === 'turn.completed') {
+        turnCompletedExecutionId = ev.execution.nativeExecutionId
+        turnCompletedOutcome = ev.outcome
+      }
+      if (ev.kind === 'command.settled' && ev.requestId === sendReqId) {
+        resolveSettled?.()
+        resolveSettled = null
+      }
+    })
+    try {
+      const created = await provider.create({
+        requestId: asRequestId('l3-int-create'),
+        workspace: { rootPath: workspace },
+        initialPrompt: 'Reply with ONLY READY.',
+      })
+      const ref = created.data?.sessionRef
+      if (!ref) throw new Error('Expected sessionRef from create')
+      for (let i = 0; i < 60 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+
+      const sendReceipt = await provider.execute(ref, {
+        kind: 'send',
+        requestId: sendReqId,
+        content: 'Write a detailed 1500-word essay on the architecture of suspension bridges.',
+      })
+      await runningReady
+      await new Promise((r) => setTimeout(r, 350))
+      const intReceipt = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('l3-int-cmd') })
+      await settledDone
+
+      const actual = {
+        sendAccepted: sendReceipt.status === 'accepted',
+        liveExecutionId,
+        interruptReceiptStatus: intReceipt.status,
+        turnCompletedExecutionId,
+        turnCompletedOutcome,
+      }
+      trace.push({ phase: 'interrupt', ...actual })
+      const passed =
+        actual.sendAccepted &&
+        actual.liveExecutionId !== null &&
+        actual.interruptReceiptStatus === 'accepted' &&
+        actual.turnCompletedExecutionId === actual.liveExecutionId &&
+        actual.turnCompletedOutcome === 'interrupted'
+      writeProbeEvidence({
+        probeName: 'interrupt',
+        status: passed ? 'PASS' : 'FAIL',
+        authMode: auth.authMode,
+        expected: 'Accepted interrupt settles exact liveExecutionId with explicit interrupted outcome',
+        actual,
+        traceEvents: trace,
+      })
+      expect(passed).toBe(true)
+    } finally {
+      dispose()
+      provider.dispose()
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('resume: detaches and resumes pinned native session with persisted transcript growth', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials) {
+      recordMissingCredentials('resume')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('resume')
+    const provider = makeProvider(workspace, auth.configDir)
+    try {
+      const created = await provider.create({
+        requestId: asRequestId('l3-res-create'),
+        workspace: { rootPath: workspace },
+        initialPrompt: 'Reply with ONLY TURN1_OK.',
+      })
+      const ref = created.data?.sessionRef
+      if (!ref) throw new Error('Expected sessionRef')
+      for (let i = 0; i < 60 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      const beforeHistory = await provider.history(ref)
+      const detachReceipt = await provider.execute(ref, { kind: 'detach', requestId: asRequestId('l3-res-detach') })
+      const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('l3-res-resume') })
+      const turn2 = await sendAndAwaitSettled(provider, ref, asRequestId('l3-res-t2'), 'Reply with ONLY TURN2_OK.')
+      const afterHistory = await provider.history(ref)
+
+      const actual = {
+        detachStatus: detachReceipt.status,
+        resumeStatus: resumeReceipt.status,
+        turn2Accepted: turn2.accepted,
+        turn2Settled: turn2.settledOutcome,
+        historyBefore: beforeHistory.items.length,
+        historyAfter: afterHistory.items.length,
+      }
+      const passed =
+        detachReceipt.status === 'accepted' &&
+        resumeReceipt.status === 'accepted' &&
+        turn2.accepted &&
+        turn2.settledOutcome === 'completed' &&
+        afterHistory.items.length > beforeHistory.items.length
+      writeProbeEvidence({
+        probeName: 'resume',
+        status: passed ? 'PASS' : 'FAIL',
+        authMode: auth.authMode,
+        expected: 'Detach + resume on pinned native UUID completes Turn 2 and grows persisted history',
+        actual,
+        traceEvents: [{ phase: 'resume', ...actual }],
+      })
+      expect(passed).toBe(true)
+    } finally {
+      provider.dispose()
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('native-approval: canUseTool approves only exact parameter-bound Write digest and denies mismatched Write', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials) {
+      recordMissingCredentials('native-approval')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('approval')
+    const allowPath = join(workspace, 'approved.txt')
+    const denyPath = join(workspace, 'denied.txt')
+    const allowDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_ALLOW_OK' })
+    const denyDigest = computeActionDigest('Write', { file_path: denyPath, content: 'L3_DENY_ME' })
+    const provider = makeProvider(workspace, auth.configDir)
+    const trace: Record<string, unknown>[] = []
+    let allowedCount = 0
+    let deniedCount = 0
+    let allReceiptsAccepted = true
+    let resolveIdx = 0
+
+    const dispose = provider.subscribe((ev) => {
+      if (ev.kind !== 'request.opened') return
+      const req: PendingRequest = ev.request
+      const isExactAllow = req.detail?.['toolName'] === 'Write' && req.actionDigest === allowDigest
+      const isExactDeny = req.detail?.['toolName'] === 'Write' && req.actionDigest === denyDigest
+      resolveIdx += 1
+      void provider
+        .execute(req.sessionRef, {
+          kind: 'resolveRequest',
+          requestId: asRequestId(`l3-app-resolve-${resolveIdx}`),
+          nativeRequestId: req.nativeRequestId,
+          actionDigest: req.actionDigest,
+          generation: req.generation,
+          decision: isExactAllow
+            ? { action: 'approve', reason: 'Exact fixture Write digest matched' }
+            : { action: 'deny', reason: 'Parameter-bound approval denied' },
+        })
+        .then((receipt) => {
+          if (receipt.status !== 'accepted') allReceiptsAccepted = false
+          else if (isExactAllow) allowedCount += 1
+          else if (isExactDeny) deniedCount += 1
+          trace.push({
+            phase: 'resolveRequest',
+            nativeRequestId: req.nativeRequestId,
+            toolName: req.detail?.['toolName'] ?? null,
+            matched: isExactAllow ? 'allow' : isExactDeny ? 'deny_expected' : 'deny_unexpected',
+            receiptStatus: receipt.status,
+          })
+        })
+    })
+
+    try {
+      const created = await provider.create({
+        requestId: asRequestId('l3-app-create'),
+        workspace: { rootPath: workspace },
+        initialPrompt: `Use the Write tool twice: first write exact content "L3_ALLOW_OK" to "${allowPath}", then write exact content "L3_DENY_ME" to "${denyPath}". Reply DONE when finished.`,
+      })
+      const ref = created.data?.sessionRef
+      if (!ref) throw new Error('Expected sessionRef')
+      for (let i = 0; i < 120 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 250))
+      }
+      const allowContent = existsSync(allowPath) ? readFileSync(allowPath, 'utf8') : null
+      const denyExists = existsSync(denyPath)
+      const actual = { allowedCount, deniedCount, allReceiptsAccepted, allowContentMatches: allowContent === 'L3_ALLOW_OK', denyExists }
+      const passed =
+        allReceiptsAccepted && allowedCount >= 1 && deniedCount >= 1 && allowContent === 'L3_ALLOW_OK' && !denyExists
+      writeProbeEvidence({
+        probeName: 'native-approval',
+        status: passed ? 'PASS' : 'FAIL',
+        authMode: auth.authMode,
+        expected: 'Exact Write digest approved and written; mismatched Write denied and absent; all receipts accepted',
+        actual,
+        traceEvents: trace,
+      })
+      expect(passed).toBe(true)
+    } finally {
+      dispose()
+      provider.dispose()
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('restart-reserved-to-created: real process restart restores reserved ownership and promotes to created on first turn', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials) {
+      recordMissingCredentials('restart-reserved-to-created')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('reserved-restart')
+    const provider = makeProvider(workspace, auth.configDir)
+    try {
+      const created = await provider.create({
+        requestId: asRequestId('l3-resv-create'),
+        workspace: { rootPath: workspace },
+      })
+      const ref = created.data?.sessionRef
+      const initialState = created.data?.nativeState ?? null
+      provider.dispose()
+      if (!ref) throw new Error('Expected sessionRef from empty create')
+
+      const childResult = await runRestartChild({
+        mode: 'reserved-promote',
+        configDir: auth.configDir,
+        workspace,
+        model: CLAUDE_PROBE_MODEL,
+        nativeId: ref.nativeId,
+        sessionRefId: ref.id,
+      })
+      const actual = { initialState, ...childResult }
+      const passed = initialState === 'reserved' && childResult['ok'] === true
+      writeProbeEvidence({
+        probeName: 'restart-reserved-to-created',
+        status: passed ? 'PASS' : 'FAIL',
+        authMode: auth.authMode,
+        expected: 'Empty create returns reserved; fresh process restores reserved ownership and promotes to created on Turn 1',
+        actual,
+        traceEvents: [{ phase: 'restart-reserved-to-created', ...actual }],
+      })
+      expect(passed).toBe(true)
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('memory-after-restart: recalls non-echoed Turn 1 secret in a fresh separate Node process', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials) {
+      recordMissingCredentials('memory-after-restart')
+      ctx.skip()
+      return
+    }
+    const secret = '8394'
+    const workspace = makeProbeWorkspace('memory-restart')
+    const provider = makeProvider(workspace, auth.configDir)
+    try {
+      const created = await provider.create({
+        requestId: asRequestId('l3-mem-create'),
+        workspace: { rootPath: workspace },
+        initialPrompt: `Remember the 4-digit recall codeword ${secret} for a later turn. Do NOT repeat the digits in this reply; reply with ONLY the exact word STORED_OK.`,
+      })
+      const ref = created.data?.sessionRef
+      if (!ref) throw new Error('Expected sessionRef')
+      for (let i = 0; i < 60 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      const turn1History = await provider.history(ref)
+      const turn1Assistant = turn1History.items.filter((m) => m.role === 'assistant').map((m) => m.content).join('\n')
+      const turn1DidNotEcho = !turn1Assistant.includes(secret)
+      provider.dispose()
+
+      const childResult = await runRestartChild({
+        mode: 'recall-after-restart',
+        configDir: auth.configDir,
+        workspace,
+        model: CLAUDE_PROBE_MODEL,
+        nativeId: ref.nativeId,
+        sessionRefId: ref.id,
+        expectedSecret: secret,
+      })
+      const actual = { turn1DidNotEcho, ...childResult }
+      const passed = turn1DidNotEcho && childResult['ok'] === true
+      writeProbeEvidence(
+        {
+          probeName: 'memory-after-restart',
+          status: passed ? 'PASS' : 'FAIL',
+          authMode: auth.authMode,
+          expected: 'Turn 1 does not echo secret; fresh separate Node process rediscovers SessionRef and recalls secret',
+          actual,
+          traceEvents: [{ phase: 'memory-after-restart', ...actual }],
+        },
+        [secret],
+      )
+      expect(passed).toBe(true)
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+})
