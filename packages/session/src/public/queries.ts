@@ -193,8 +193,8 @@ export async function handleCommandStatusQuery(
     throw conductableError('INVALID', 'CommandStatusQueryV1.requestId must be a non-empty string')
   }
   assertAuthorized(ctx, caller, 'commandStatus')
-  const record = ctx.ledger.getRecord(obj.value['requestId'] as CommandStatusV1['requestId'])
-  if (!record || record.caller !== caller.callerId) {
+  const record = ctx.ledger.getRecord(caller.callerId, obj.value['requestId'] as CommandStatusV1['requestId'])
+  if (!record) {
     throw conductableError('NOT_FOUND', 'Command not found')
   }
   return record.status

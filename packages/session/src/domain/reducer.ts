@@ -146,8 +146,6 @@ export function reduceRuntimeEvent(
 
 /** Options controlling authoritative snapshot reconciliation (M4). */
 export interface SnapshotReconcileOptions {
-  /** When true, removes sessions for `providerId` absent from `observations` (full `discover()` pass). */
-  readonly pruneMissing?: boolean
   /** Session IDs updated by full `session.observed`/`session.removed` events during `discover()`. */
   readonly preserveLiveIds?: ReadonlySet<SessionId>
   /** Pending-request deltas (`request.opened`/`updated`/`closed`) observed during `discover()` to merge onto snapshots. */
@@ -167,7 +165,11 @@ function mergePendingDeltas(
   return { ...obs, pendingRequests: next }
 }
 
-/** Reconciles authoritative snapshot observations for `providerId` without deleting other providers' sessions. */
+/**
+ * Reconciles authoritative snapshot observations for `providerId`.
+ * Sessions omitted from `observations` are retained in `sessions` for reads/history with their prior
+ * `confirmedEpochs` so writes remain UNAVAILABLE until reconfirmed (directive §4, M4).
+ */
 export function applySnapshotReconcile(
   state: SessionProjectionState,
   providerId: ProviderInstanceId,
@@ -177,27 +179,16 @@ export function applySnapshotReconcile(
 ): SessionProjectionState {
   const sessions = new Map(state.sessions)
   const confirmedEpochs = new Map(state.confirmedEpochs)
-  const reportedIds = new Set<SessionId>()
   const preserveLive = options?.preserveLiveIds
   const pendingDeltas = options?.pendingDeltas
 
   for (const obs of observations) {
     if (obs.ref.providerInstanceId !== providerId) continue
-    reportedIds.add(obs.ref.id)
     if (!preserveLive?.has(obs.ref.id)) {
       sessions.set(obs.ref.id, mergePendingDeltas(obs, pendingDeltas?.get(obs.ref.id)))
     }
     if (sessions.has(obs.ref.id)) {
       confirmedEpochs.set(obs.ref.id, registrationEpoch)
-    }
-  }
-
-  if (options?.pruneMissing) {
-    for (const [id, obs] of Array.from(sessions.entries())) {
-      if (obs.ref.providerInstanceId !== providerId) continue
-      if (reportedIds.has(id) || preserveLive?.has(id)) continue
-      sessions.delete(id)
-      confirmedEpochs.delete(id)
     }
   }
 

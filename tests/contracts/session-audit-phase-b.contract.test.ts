@@ -319,7 +319,7 @@ describe('Phase B audit regressions (M1, M3, M4, m1, m8)', () => {
     const prov1: RuntimeProviderV1 = {
       ...h1.provider,
       execute: async (ref, cmd) => {
-        if (cmd.kind === 'send' && cmd.requestId === 'r3-late') {
+        if (cmd.kind === 'send' && cmd.content === 'in-flight') {
           await lateExecGate
           return { requestId: cmd.requestId, status: 'accepted' }
         }

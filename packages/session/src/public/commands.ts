@@ -131,8 +131,15 @@ function dispatchCreateSync(
     return Promise.resolve(rejectReceipt(value.requestId, 'UNAVAILABLE', `Provider unavailable: ${pid}`))
   }
   return ctx.ledger.run(
-    { requestId: value.requestId, caller: caller.callerId, operation: 'create', providerInstanceId: pid, payloadDigest },
-    () => provider.implementation.create(value),
+    {
+      requestId: value.requestId,
+      caller: caller.callerId,
+      operation: 'create',
+      providerInstanceId: pid,
+      dispatchEpoch: provider.epoch,
+      payloadDigest,
+    },
+    dispatchRequestId => provider.implementation.create({ ...value, requestId: dispatchRequestId }),
   )
 }
 
@@ -176,10 +183,11 @@ function dispatchSessionSync(
       caller: caller.callerId,
       operation: cmd.kind,
       providerInstanceId: obs.ref.providerInstanceId,
+      dispatchEpoch: provider.epoch,
       payloadDigest,
       sessionId,
     },
-    () => provider.implementation.execute(obs.ref, cmd),
+    dispatchRequestId => provider.implementation.execute(obs.ref, { ...cmd, requestId: dispatchRequestId }),
   )
 }
 

@@ -381,10 +381,11 @@ describe('SessionServiceV1 security, expiry, and reload regressions', () => {
     expect(execCalls).toBe(0)
     d2()
 
-    // Case B: replacement discover() returns empty page -> vanished session is pruned (M4) and write never reaches execute.
+    // Case B: replacement discover() returns empty page -> retained for reads/history (M4), writes UNAVAILABLE until reconfirmed.
     const emptyProvider: RuntimeProviderV1 = {
       ...h1.provider,
       discover: async () => ({ items: [] }),
+      history: async () => ({ items: [{ id: 'h-1', role: 'user', content: 'preserved history' }] }),
       execute: async (ref, cmd) => {
         execCalls += 1
         return h1.provider.execute(ref, cmd)
@@ -394,7 +395,11 @@ describe('SessionServiceV1 security, expiry, and reload regressions', () => {
     try {
       const unconfirmedSend = await svc.command('send', { sessionId: ref1.id, requestId: asRequestId('fr-send-empty'), content: 'x' })
       expect(unconfirmedSend.status).toBe('rejected')
-      expect(['NOT_FOUND', 'UNAVAILABLE']).toContain(unconfirmedSend.error?.code)
+      expect(unconfirmedSend.error?.code).toBe('UNAVAILABLE')
+      expect((await svc.query('get', { sessionId: ref1.id })).ref.id).toBe(ref1.id)
+      const hist = await svc.query('history', { sessionId: ref1.id })
+      expect(hist.items).toHaveLength(1)
+      expect(hist.items[0]?.content).toBe('preserved history')
       expect(execCalls).toBe(0)
     } finally {
       d3()

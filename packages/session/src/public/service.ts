@@ -145,10 +145,11 @@ class SessionRuntime {
     }
   }
 
-  private broadcast(event: RuntimeEventV1): void {
+  private broadcast(event: RuntimeEventV1, restrictToCaller?: string): void {
     const sessionId = resolveEventSessionId(event)
     const readOp = sessionId !== undefined ? 'get' : 'list'
     for (const sub of Array.from(this.subscriptions)) {
+      if (restrictToCaller !== undefined && sub.caller.callerId !== restrictToCaller) continue
       if (!matchesFilter(sub.filter, event)) continue
       if (!this.policy.evaluate(sub.caller, readOp, sessionId).allowed) continue
       try {
@@ -179,44 +180,7 @@ class SessionRuntime {
     }
   }
 
-  async reconcileProvider(providerId: ProviderInstanceId): Promise<void> {
-    const entry = this.registry.get(providerId)
-    if (!entry) return
-    const allItems: SessionObservation[] = []
-    let cursor: Cursor | undefined
-    const seenCursors = new Set<string>()
-    for (;;) {
-      const page = await entry.implementation.discover(cursor ? { cursor } : undefined)
-      if (this.registry.get(providerId)?.epoch !== entry.epoch) return
-      allItems.push(...page.items)
-      if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
-      seenCursors.add(page.nextCursor)
-      cursor = page.nextCursor
-    }
-    const current = this.reconcileStatuses.get(providerId)
-    const preserveLiveIds = current?.epoch === entry.epoch ? current.fullTouched : undefined
-    const pendingDeltas = current?.epoch === entry.epoch ? current.pendingDeltas : undefined
-    this.persistState(
-      applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
-        pruneMissing: true,
-        ...(preserveLiveIds ? { preserveLiveIds } : {}),
-        ...(pendingDeltas ? { pendingDeltas } : {}),
-      }),
-    )
-    if (current && current.epoch === entry.epoch) {
-      current.status = 'ready'
-    } else {
-      this.reconcileStatuses.set(providerId, {
-        epoch: entry.epoch,
-        status: 'ready',
-        promise: Promise.resolve(),
-        fullTouched: new Set(),
-        pendingDeltas: new Map(),
-      })
-    }
-  }
-
-  startReconcile(providerId: ProviderInstanceId, epoch: number): void {
+  private createScanRecord(providerId: ProviderInstanceId, epoch: number): ReconcileStatus {
     const record: ReconcileStatus = {
       epoch,
       status: 'pending',
@@ -225,7 +189,38 @@ class SessionRuntime {
       pendingDeltas: new Map(),
     }
     this.reconcileStatuses.set(providerId, record)
-    record.promise = this.reconcileProvider(providerId).catch(() => {
+    return record
+  }
+
+  async reconcileProvider(providerId: ProviderInstanceId, existingScan?: ReconcileStatus): Promise<void> {
+    const entry = this.registry.get(providerId)
+    if (!entry) return
+    const scan = existingScan ?? this.createScanRecord(providerId, entry.epoch)
+    const allItems: SessionObservation[] = []
+    let cursor: Cursor | undefined
+    const seenCursors = new Set<string>()
+    for (;;) {
+      const page = await entry.implementation.discover(cursor ? { cursor } : undefined)
+      if (this.registry.get(providerId)?.epoch !== entry.epoch) return
+      if (this.reconcileStatuses.get(providerId) !== scan) return
+      allItems.push(...page.items)
+      if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
+      seenCursors.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
+    if (this.reconcileStatuses.get(providerId) !== scan) return
+    this.persistState(
+      applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
+        preserveLiveIds: scan.fullTouched,
+        pendingDeltas: scan.pendingDeltas,
+      }),
+    )
+    scan.status = 'ready'
+  }
+
+  startReconcile(providerId: ProviderInstanceId, epoch: number): void {
+    const record = this.createScanRecord(providerId, epoch)
+    record.promise = this.reconcileProvider(providerId, record).catch(() => {
       // Documented fallback: failed reconciliation keeps writes unavailable until a later reconcile succeeds.
       if (this.reconcileStatuses.get(providerId) === record) record.status = 'failed'
       this.logger?.warn(`conductable-session: snapshot reconcile failed for provider '${providerId}'`)
@@ -277,9 +272,21 @@ class SessionRuntime {
     }
     this.persistState(reduced.state)
     if (event.kind === 'command.settled') {
-      this.ledger.settle(event.requestId, event.providerInstanceId, event.outcome, event.error, event.detail)
+      const settled = this.ledger.settle(
+        event.requestId,
+        event.providerInstanceId,
+        registrationEpoch,
+        event.sessionRef?.id,
+        event.outcome,
+        event.error,
+        event.detail,
+      )
+      if (settled) {
+        this.broadcast({ ...event, requestId: settled.callerRequestId }, settled.caller)
+      }
+    } else {
+      this.broadcast(event)
     }
-    this.broadcast(event)
     if (reduced.needsResync) this.startReconcile(event.providerInstanceId, registrationEpoch)
   }
 
