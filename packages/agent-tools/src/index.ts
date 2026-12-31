@@ -103,6 +103,10 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
     if (session) {
       disposers.push(session.register('toolAttachmentResolver', rt.attachments.resolver))
     }
+    const authority = config?.getAuthority?.()
+    if (authority) {
+      disposers.push(authority.onBindingInvalidated(bindingId => rt.store.invalidateBinding(bindingId)))
+    }
   })
 
   ctx.effect(() => async () => {

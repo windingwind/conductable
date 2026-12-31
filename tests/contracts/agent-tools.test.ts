@@ -13,17 +13,22 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import type { AccessPrincipalV1 } from '../../packages/api-v1/src/access/index.js'
+import type { Context } from '@deepseek-ai/cordis'
+import { ACCESS_SERVICE_KEY, type AccessPrincipalV1 } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId, ok, type IdentityNamespace, type ResultV1 } from '../../packages/api-v1/src/common/index.js'
 import type { InboxEntryV1, SendReceiptV1 } from '../../packages/api-v1/src/messaging/index.js'
 import {
+  SESSION_SERVICE_KEY,
   makeSessionRef,
   type NativeSessionId,
   type ProviderInstanceId,
   type SessionRef,
+  type ToolAttachmentResolverV1,
 } from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import {
+  AGENT_TOOLS_MCP_INGRESS_ID,
+  apply as applyAgentToolsPlugin,
   createAgentToolsRuntime,
   type AgentToolsRuntime,
 } from '../../packages/agent-tools/src/index.js'
@@ -395,12 +400,37 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       const ordinarySess: SessionRef = makeSessionRef('codex' as ProviderInstanceId, 'ordinary-1' as NativeSessionId)
       expect(await agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: ordinarySess })).toBeUndefined()
 
-      // Confirm new ref -> cold resume resolves fresh token; revoke -> FORBIDDEN
+      // Confirm new ref -> concurrent second confirm rejects with CONFLICT; repeated resolve reuses one token (no pile-up)
       const ref2 = unwrapOk(await agentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_agent' }))
-      const bound = await agentTools.attachments.resolver.confirm(ref2, sess, ownerNs)
-      const resumed = await agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: sess })
-      expect(resumed?.binding.bindingId).toBe(bound.bindingId)
+      const [firstConfirm, secondConfirm] = await Promise.allSettled([
+        agentTools.attachments.resolver.confirm(ref2, sess, ownerNs),
+        agentTools.attachments.resolver.confirm(ref2, sess, ownerNs),
+      ])
+      expect(firstConfirm.status).toBe('fulfilled')
+      expect(secondConfirm.status).toBe('rejected')
+      if (secondConfirm.status === 'rejected') expect(secondConfirm.reason).toMatchObject({ code: 'CONFLICT' })
+      if (firstConfirm.status !== 'fulfilled') throw new Error('expected first confirm to succeed')
+      const bound = firstConfirm.value
 
+      const resumed1 = await agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: sess })
+      const resumed2 = await agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: sess })
+      expect(resumed1?.binding.bindingId).toBe(bound.bindingId)
+      expect(resumed1?.launch.env['CONDUCTABLE_BINDING_TOKEN']).toBe(resumed2?.launch.env['CONDUCTABLE_BINDING_TOKEN'])
+      expect(agentTools.store.activeTokenCount()).toBe(1)
+
+      // Oversized broker body (>256 KiB) rejected with 413 INVALID before authentication
+      const hugeResp = await fetch(agentTools.broker.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${resumed1?.launch.env['CONDUCTABLE_BINDING_TOKEN'] ?? ''}`,
+        },
+        body: JSON.stringify({ tool: 'conductable_inbox', args: { pad: 'x'.repeat(300_000) } }),
+      })
+      expect(hugeResp.status).toBe(413)
+      expect(await hugeResp.json()).toMatchObject({ ok: false, error: { code: 'INVALID' } })
+
+      // Revoke binding -> cold-restarted agent-tools runtime (fresh empty memory) MUST resolve FORBIDDEN, NOT undefined
       unwrapOk(
         await ownerClient.organization.command('revoke', {
           requestId: asRequestId('rev-life'),
@@ -408,6 +438,78 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         }),
       )
       await expect(agentTools.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: sess })).rejects.toMatchObject({ code: 'FORBIDDEN' })
+
+      const restartedRuntime = await createAgentToolsRuntime({
+        getAccess: () => access,
+        getAuthority: () => orgRuntime.authority,
+        bindExecutionEndpoint: async ({ participantId, endpointRef }) =>
+          ownerClient.organization.command('bindEndpoint', {
+            requestId: asRequestId(`restart_bind_${participantId}_${endpointRef}`),
+            participantId,
+            endpointRef,
+          }),
+      })
+      try {
+        await expect(restartedRuntime.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: sess })).rejects.toMatchObject({ code: 'FORBIDDEN' })
+        expect(await restartedRuntime.attachments.resolver.resolve({ kind: 'sessionRef', sessionRef: ordinarySess })).toBeUndefined()
+      } finally {
+        await restartedRuntime.close()
+      }
+
+      // Plugin apply() wires authority.onBindingInvalidated -> store.invalidateBinding so revoked tokens stop authenticating
+      const plugAccess = createTestAccessService()
+      plugAccess.register('authority', orgRuntime.authority)
+      plugAccess.register('view', orgRuntime.viewProvider)
+      plugAccess.register('view', msgRuntime.viewProvider)
+      let registeredResolver: ToolAttachmentResolverV1 | undefined
+      const plugProvided = new Map<string, unknown>([
+        [ACCESS_SERVICE_KEY, plugAccess],
+        [
+          SESSION_SERVICE_KEY,
+          {
+            apiVersion: '1.0.0',
+            register(kind: string, item: unknown) {
+              if (kind === 'toolAttachmentResolver') registeredResolver = item as ToolAttachmentResolverV1
+              return () => {}
+            },
+          },
+        ],
+      ])
+      const plugDisposers: Array<() => Promise<void> | void> = []
+      const plugCtx = {
+        get: (k: string) => plugProvided.get(k),
+        provide: (k: string, v: unknown) => { plugProvided.set(k, v) },
+        effect: (fn: () => () => Promise<void> | void) => { plugDisposers.push(fn()) },
+      } as unknown as Context
+      applyAgentToolsPlugin(plugCtx, { getAuthority: () => orgRuntime.authority })
+      for (let i = 0; i < 30 && !registeredResolver; i++) await new Promise(r => setTimeout(r, 10))
+      if (!registeredResolver) throw new Error('expected plugin to register toolAttachmentResolver')
+      try {
+        const plugSess: SessionRef = makeSessionRef('codex' as ProviderInstanceId, 'plug-inv-1' as NativeSessionId)
+        const plugBind = unwrapOk(
+          await ownerClient.organization.command('bindEndpoint', {
+            requestId: asRequestId('plug-inv-bind'),
+            participantId: 'p_agent',
+            endpointRef: 'codex:plug-inv-1',
+          }),
+        )
+        const plugResolved = await registeredResolver.resolve({ kind: 'sessionRef', sessionRef: plugSess })
+        const plugToken = plugResolved?.launch.env['CONDUCTABLE_BINDING_TOKEN']
+        if (!plugToken) throw new Error('expected token from plugin resolver')
+        expect((await plugAccess.authenticate({ kind: 'endpointBinding', ingressId: AGENT_TOOLS_MCP_INGRESS_ID, token: plugToken })).ok).toBe(true)
+
+        unwrapOk(
+          await ownerClient.organization.command('revoke', {
+            requestId: asRequestId('plug-inv-revoke'),
+            target: { kind: 'binding', bindingId: plugBind.bindingId },
+          }),
+        )
+        const afterPlugRevoke = await plugAccess.authenticate({ kind: 'endpointBinding', ingressId: AGENT_TOOLS_MCP_INGRESS_ID, token: plugToken })
+        expect(afterPlugRevoke.ok).toBe(false)
+        if (!afterPlugRevoke.ok) expect(afterPlugRevoke.error.code).toBe('FORBIDDEN')
+      } finally {
+        for (const d of plugDisposers) await d()
+      }
 
       // D300d: without organization (standalone), every agent tool & ref issuance returns UNAVAILABLE
       authorityPresent = false

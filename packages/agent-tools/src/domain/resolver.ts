@@ -71,8 +71,6 @@ export interface AttachmentController {
 
 /** Create the ADR-0006 `ToolAttachmentResolverV1` and requester-bound ref issuer. */
 export function createAttachmentController(options: AttachmentResolverOptions): AttachmentController {
-  const seenSessionEndpoints = new Set<EndpointRef>()
-
   const buildResolved = (binding: SessionToolBindingV1, token: string): ResolvedToolAttachmentV1 =>
     createResolvedToolAttachment(binding, {
       kind: 'mcp-stdio',
@@ -107,26 +105,19 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
       const endpointRef = endpointRefForSession(lookup.sessionRef)
       const authority = options.getAuthority()
       if (!authority) {
-        if (seenSessionEndpoints.has(endpointRef)) {
-          throw conductableError('UNAVAILABLE', 'authority adapter unavailable for attached session')
-        }
-        return undefined
+        throw conductableError('UNAVAILABLE', 'authority adapter unavailable for session tool resolution')
       }
 
       const resolved = await authority.resolveBinding({ endpointRef })
       if (!resolved.ok) {
-        // ADR-0006 §3: return undefined ONLY when no conductable binding ever existed for this session;
-        // revoked or ambiguous bindings fail closed with FORBIDDEN.
-        if (seenSessionEndpoints.has(endpointRef)) {
-          throw conductableError('FORBIDDEN', 'session endpoint binding is revoked or ambiguous')
-        }
-        return undefined
+        // ADR-0006 §3: return undefined ONLY on NOT_FOUND (never bound);
+        // revoked, replaced, or ambiguous bindings fail closed with FORBIDDEN even after restart.
+        if (resolved.error.code === 'NOT_FOUND') return undefined
+        throw resolved.error
       }
 
-      seenSessionEndpoints.add(endpointRef)
-      const token = options.store.mintToken()
-      options.store.activateToken({
-        token,
+      // Reuse the single credential for (bindingId, epoch) instead of minting per send/resume.
+      const cred = options.store.getOrMintForBinding({
         bindingId: resolved.value.bindingId,
         participantId: resolved.value.participantId,
         endpointRef,
@@ -140,7 +131,7 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
           capabilityProfileRef: DEFAULT_CAPABILITY_PROFILE_REF,
           epoch: resolved.value.epoch,
         },
-        token,
+        cred.token,
       )
     },
 
@@ -153,9 +144,11 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
       if (!pending || pending.requester !== requester || pending.status === 'released') {
         throw conductableError('FORBIDDEN', 'unknown, released, or requester-mismatched attachmentRef')
       }
-      if (pending.status === 'confirmed') {
+      if (pending.status === 'confirming' || pending.status === 'confirmed') {
         throw conductableError('CONFLICT', 'attachmentRef has already been confirmed')
       }
+      // Mark synchronously before any await so a concurrent second confirm fails with CONFLICT.
+      pending.status = 'confirming'
 
       const endpointRef = endpointRefForSession(sessionRef)
       let bound: ResultV1<{ readonly bindingId: BindingId; readonly epoch: number }>
@@ -171,7 +164,6 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
       }
 
       pending.status = 'confirmed'
-      seenSessionEndpoints.add(endpointRef)
       options.store.activateToken({
         token: pending.token,
         bindingId: bound.value.bindingId,

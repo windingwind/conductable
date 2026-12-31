@@ -19,7 +19,7 @@ export interface PendingAttachmentRecord {
   readonly toolsetRef: ToolsetRef
   readonly capabilityProfileRef: CapabilityProfileRef
   readonly token: string
-  status: 'pending' | 'confirmed' | 'released'
+  status: 'pending' | 'confirming' | 'confirmed' | 'released'
 }
 
 /** Active in-memory credential bound to one confirmed organization endpoint binding. */
@@ -37,6 +37,7 @@ export class EphemeralCredentialStore {
   private readonly pendingByRef = new Map<ToolAttachmentRef, PendingAttachmentRecord>()
   private readonly credentialsByToken = new Map<string, ActiveCredentialRecord>()
   private readonly tokensByBindingId = new Map<BindingId, Set<string>>()
+  private readonly activeByBindingEpoch = new Map<string, ActiveCredentialRecord>()
 
   /** Mint a cryptographically random 256-bit opaque bearer token. */
   mintToken(): string {
@@ -74,7 +75,7 @@ export class EphemeralCredentialStore {
   /** Release a pending attachment ref idempotently so its token can never activate. */
   releasePending(attachmentRef: ToolAttachmentRef): void {
     const rec = this.pendingByRef.get(attachmentRef)
-    if (rec && rec.status === 'pending') rec.status = 'released'
+    if (rec && (rec.status === 'pending' || rec.status === 'confirming')) rec.status = 'released'
   }
 
   /** Activate a credential for a confirmed `(bindingId, participantId, endpointRef, epoch)`. */
@@ -85,6 +86,7 @@ export class EphemeralCredentialStore {
     readonly endpointRef: EndpointRef
     readonly epoch: number
   }): ActiveCredentialRecord {
+    const key = `${params.bindingId}:${params.epoch}`
     const rec: ActiveCredentialRecord = {
       token: params.token,
       bindingId: params.bindingId,
@@ -94,6 +96,7 @@ export class EphemeralCredentialStore {
       status: 'active',
     }
     this.credentialsByToken.set(params.token, rec)
+    this.activeByBindingEpoch.set(key, rec)
     let set = this.tokensByBindingId.get(params.bindingId)
     if (!set) {
       set = new Set()
@@ -101,6 +104,27 @@ export class EphemeralCredentialStore {
     }
     set.add(params.token)
     return rec
+  }
+
+  /**
+   * Return the existing active credential for `(bindingId, epoch)` if one already exists,
+   * otherwise mint and activate a single credential for that binding+epoch (no token pile-up).
+   */
+  getOrMintForBinding(params: {
+    readonly bindingId: BindingId
+    readonly participantId: ParticipantId
+    readonly endpointRef: EndpointRef
+    readonly epoch: number
+  }): ActiveCredentialRecord {
+    const key = `${params.bindingId}:${params.epoch}`
+    const existing = this.activeByBindingEpoch.get(key)
+    if (existing && existing.status === 'active') return existing
+    return this.activateToken({ ...params, token: this.mintToken() })
+  }
+
+  /** Return the count of currently active in-memory credentials (for leak/pile-up verification). */
+  activeTokenCount(): number {
+    return this.credentialsByToken.size
   }
 
   /** Verify a presented bearer token; returns `undefined` for unknown, pending, or revoked tokens. */
@@ -117,7 +141,10 @@ export class EphemeralCredentialStore {
     this.tokensByBindingId.delete(bindingId)
     for (const tok of tokens) {
       const rec = this.credentialsByToken.get(tok)
-      if (rec) rec.status = 'revoked'
+      if (rec) {
+        rec.status = 'revoked'
+        this.activeByBindingEpoch.delete(`${rec.bindingId}:${rec.epoch}`)
+      }
       this.credentialsByToken.delete(tok)
     }
   }

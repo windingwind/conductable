@@ -10,17 +10,34 @@ import type { AccessServiceV1, IngressId } from '@conductable/api-v1/access'
 import { conductableError, fail, toConductableError, type ResultV1 } from '@conductable/api-v1/common'
 import { executeAgentTool } from '../domain/tool-schemas.js'
 
+/** Default maximum allowed JSON RPC request body size (256 KiB). */
+export const DEFAULT_MAX_BROKER_BODY_BYTES = 256 * 1024
+
 /** Running loopback broker handle. */
 export interface LoopbackBroker {
   readonly url: string
   close(): Promise<void>
 }
 
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
+function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
-    req.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+    let totalBytes = 0
+    let rejected = false
+    req.on('data', chunk => {
+      if (rejected) return
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      totalBytes += buf.length
+      if (totalBytes > maxBytes) {
+        rejected = true
+        req.resume()
+        reject(conductableError('INVALID', 'request body exceeds maximum allowed size'))
+        return
+      }
+      chunks.push(buf)
+    })
     req.on('end', () => {
+      if (rejected) return
       try {
         const raw = Buffer.concat(chunks).toString('utf8')
         resolve(raw.length > 0 ? JSON.parse(raw) : {})
@@ -28,7 +45,12 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
         reject(conductableError('INVALID', 'request body must be valid JSON'))
       }
     })
-    req.on('error', () => reject(conductableError('UNAVAILABLE', 'failed reading request stream')))
+    req.on('error', () => {
+      if (!rejected) {
+        rejected = true
+        reject(conductableError('UNAVAILABLE', 'failed reading request stream'))
+      }
+    })
   })
 }
 
@@ -49,6 +71,7 @@ function extractBearerToken(req: IncomingMessage): string | undefined {
 export async function startLoopbackBroker(
   getAccess: () => AccessServiceV1 | undefined,
   ingressId: IngressId,
+  maxBodyBytes = DEFAULT_MAX_BROKER_BODY_BYTES,
 ): Promise<LoopbackBroker> {
   const server: Server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== '/rpc') {
@@ -66,7 +89,7 @@ export async function startLoopbackBroker(
       return
     }
     try {
-      const body = (await readJsonBody(req)) as { tool?: unknown; args?: unknown }
+      const body = (await readJsonBody(req, maxBodyBytes)) as { tool?: unknown; args?: unknown }
       if (typeof body?.tool !== 'string') {
         writeJson(res, 400, fail(conductableError('INVALID', 'rpc body requires string tool name')))
         return
@@ -80,7 +103,9 @@ export async function startLoopbackBroker(
       const result = await executeAgentTool(auth.value.messaging, body.tool, body.args ?? {})
       writeJson(res, result.ok ? 200 : 400, result)
     } catch (err) {
-      writeJson(res, 400, fail(toConductableError(err)))
+      const mapped = toConductableError(err)
+      const status = mapped.message.includes('maximum allowed size') ? 413 : 400
+      writeJson(res, status, fail(mapped))
     }
   })
 
