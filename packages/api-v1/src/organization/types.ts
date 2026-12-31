@@ -4,6 +4,8 @@
  * Defines stable participant identities, hierarchical scopes, binding epochs, typed
  * relations, default-deny grants, deterministic report routing, and audit records
  * (spec pp.17-19, 30-31). Pure types and constants only — no implementation logic.
+ * Ids and enums here are current; the deprecated caller-bearing and epoch-millisecond types are
+ * replaced by `records.ts`, `requests.ts` and `client.ts` (ADR-0007).
  */
 import type { Disposer } from '../common/index.js'
 
@@ -37,7 +39,7 @@ export type WorkspaceRef = string
 /** Kind of organization participant (spec p.18). */
 export type ParticipantKind = 'agent' | 'human' | 'service'
 
-/** Stable identity record for an organization participant (spec p.18). */
+/** @deprecated removed before the M2 Integration Candidate; use `ParticipantRecordV1`. */
 export interface ParticipantV1 {
   readonly id: ParticipantId
   readonly kind: ParticipantKind
@@ -47,7 +49,7 @@ export interface ParticipantV1 {
   readonly updatedAt: number
 }
 
-/** Organizational unit / authorization scope (spec p.18). */
+/** @deprecated removed before the M2 Integration Candidate; use `ScopeRecordV1`. */
 export interface ScopeV1 {
   readonly id: ScopeId
   readonly name: string
@@ -61,7 +63,7 @@ export interface ScopeV1 {
 /** Lifecycle status of an endpoint binding. */
 export type BindingStatus = 'active' | 'revoked' | 'replaced'
 
-/** Host-verified binding between a participant and an execution or channel endpoint (spec p.18). */
+/** @deprecated removed before the M2 Integration Candidate; use `BindingRecordV1`. */
 export interface EndpointBindingV1 {
   readonly id: BindingId
   readonly participantId: ParticipantId
@@ -76,7 +78,7 @@ export interface EndpointBindingV1 {
 /** Typed organizational relation kinds; management and reporting stay distinct (spec pp.18-19). */
 export type RelationKind = 'memberOf' | 'manages' | 'reportsRoute' | 'grant'
 
-/** Typed directed relation within a scope (spec p.18). */
+/** @deprecated removed before the M2 Integration Candidate; use `RelationRecordV1`. */
 export interface RelationV1 {
   readonly id: RelationId
   readonly from: ParticipantId
@@ -91,7 +93,7 @@ export interface RelationV1 {
 /** Authorization effect for a grant; explicit deny always takes precedence over allow (spec p.19). */
 export type GrantEffect = 'allow' | 'deny'
 
-/** Scoped capability grant with optional expiry (spec p.19). */
+/** @deprecated removed before the M2 Integration Candidate; use `GrantRecordV1`. */
 export interface GrantV1 {
   readonly id: GrantId
   readonly principalId: ParticipantId
@@ -105,7 +107,7 @@ export interface GrantV1 {
   readonly createdAt: number
 }
 
-/** Durable audit log record produced on authorization checks and organization mutations (spec p.19). */
+/** @deprecated removed before the M2 Integration Candidate; use `AuditEntryV1`. */
 export interface AuditRecordV1 {
   readonly id: AuditId
   readonly timestamp: number
@@ -119,14 +121,14 @@ export interface AuditRecordV1 {
   readonly matchedRuleId?: string
 }
 
-/** Host-bound authenticated caller identity supplied at ingress, never from untrusted payload text. */
+/** @deprecated removed before the M2 Integration Candidate; use a bound client from `AccessServiceV1.authenticate` (ADR-0007 §2). */
 export interface CallerBindingV1 {
   readonly participantId: ParticipantId
   readonly endpointRef: EndpointRef
   readonly epoch: number
 }
 
-/** Typed organization edit operation for atomic `commit` change sets (spec p.17). */
+/** @deprecated removed before the M2 Integration Candidate; use `OrganizationEditV1`. */
 export type OrganizationChangeV1 =
   | {
       readonly kind: 'createParticipant'
@@ -190,7 +192,7 @@ export type OrganizationChangeV1 =
       readonly grantId: GrantId
     }
 
-/** Request payload for atomic `commit` command. */
+/** @deprecated removed before the M2 Integration Candidate; use `CommitInputV1`. */
 export interface OrganizationCommitRequestV1 {
   readonly requestId: string
   readonly caller: CallerBindingV1
@@ -198,7 +200,7 @@ export interface OrganizationCommitRequestV1 {
   readonly changes: readonly OrganizationChangeV1[]
 }
 
-/** Receipt returned by `commit`. */
+/** @deprecated removed before the M2 Integration Candidate; use `CommitReceiptV1`. */
 export interface OrganizationCommitReceiptV1 {
   readonly requestId: string
   readonly organizationRevision: number
@@ -207,7 +209,7 @@ export interface OrganizationCommitReceiptV1 {
   readonly deduplicated: boolean
 }
 
-/** Request payload for `bindEndpoint` command. */
+/** @deprecated removed before the M2 Integration Candidate; use `BindEndpointInputV1`. */
 export interface BindEndpointRequestV1 {
   readonly requestId: string
   readonly caller: CallerBindingV1
@@ -222,21 +224,21 @@ export type RevokeTargetV1 =
   | { readonly kind: 'binding'; readonly bindingId: BindingId }
   | { readonly kind: 'grant'; readonly grantId: GrantId }
 
-/** Request payload for `revoke` command. */
+/** @deprecated removed before the M2 Integration Candidate; use `RevokeInputV1`. */
 export interface RevokeRequestV1 {
   readonly requestId: string
   readonly caller: CallerBindingV1
   readonly target: RevokeTargetV1
 }
 
-/** Receipt returned by `revoke`. */
+/** @deprecated removed before the M2 Integration Candidate; use `RevocationReceiptV1`. */
 export interface RevokeReceiptV1 {
   readonly requestId: string
   readonly revoked: boolean
   readonly deduplicated: boolean
 }
 
-/** Input for `explainAuthority` query. */
+/** @deprecated removed before the M2 Integration Candidate; use `AuthorityQueryV1`. */
 export interface ExplainAuthorityQueryV1 {
   readonly caller: CallerBindingV1
   readonly action: string
@@ -272,7 +274,7 @@ export interface ReportResolutionResultV1 {
   readonly reason: string
 }
 
-/** Input passed to registered organization authority policies. */
+/** @deprecated removed before the M2 Integration Candidate; use `AuthorityPolicyInputV1`. */
 export interface AuthorityEvaluationInputV1 {
   readonly caller: CallerBindingV1
   readonly action: string
@@ -289,20 +291,20 @@ export interface PolicyDecisionV1 {
   readonly reason: string
 }
 
-/** Pluggable authority policy registered via `register('policy', ...)` (spec p.17). */
+/** @deprecated removed before the M2 Integration Candidate; use `AuthorityPolicyV1`. */
 export interface OrganizationPolicyV1 {
   readonly id: PolicyId
   readonly name: string
   evaluate(input: AuthorityEvaluationInputV1): PolicyDecisionV1 | undefined
 }
 
-/** Filter options for querying participants. */
+/** @deprecated removed before the M2 Integration Candidate; use `ParticipantPageQueryV1`. */
 export interface ParticipantsQueryV1 {
   readonly kind?: ParticipantKind
   readonly scopeId?: ScopeId
 }
 
-/** Filter options for querying relations. */
+/** @deprecated removed before the M2 Integration Candidate; use `RelationPageQueryV1`. */
 export interface RelationsQueryV1 {
   readonly scopeId?: ScopeId
   readonly kind?: RelationKind
@@ -310,14 +312,14 @@ export interface RelationsQueryV1 {
   readonly to?: ParticipantId
 }
 
-/** Filter options for querying endpoint bindings. */
+/** @deprecated removed before the M2 Integration Candidate; use `BindingPageQueryV1`. */
 export interface BindingsQueryV1 {
   readonly participantId?: ParticipantId
   readonly endpointRef?: EndpointRef
   readonly status?: BindingStatus
 }
 
-/** Filter options for querying grants. */
+/** @deprecated removed before the M2 Integration Candidate; use `GrantPageQueryV1`. */
 export interface GrantsQueryV1 {
   readonly principalId?: ParticipantId
   readonly scopeId?: ScopeId
@@ -325,20 +327,20 @@ export interface GrantsQueryV1 {
   readonly now?: number
 }
 
-/** Filter options for querying audit records. */
+/** @deprecated removed before the M2 Integration Candidate; use `AuditPageQueryV1`. */
 export interface AuditQueryV1 {
   readonly callerId?: ParticipantId
   readonly scopeId?: ScopeId
   readonly limit?: number
 }
 
-/** Post-commit domain event emitted by `@conductable/organization`. */
+/** @deprecated removed before the M2 Integration Candidate; use `OrganizationChangeEventV1`. */
 export type OrganizationEventV1 =
   | { readonly kind: 'committed'; readonly organizationRevision: number; readonly requestId: string }
   | { readonly kind: 'endpointBound'; readonly binding: EndpointBindingV1 }
   | { readonly kind: 'revoked'; readonly target: RevokeTargetV1 }
 
-/** Public v1 query/command/registration service contract for organization (spec p.17). */
+/** @deprecated removed before the M2 Integration Candidate; use `OrganizationRegistryV1` (registrations) and `BoundClientV1.organization` (operations). */
 export interface OrganizationServiceV1 {
   query(name: 'participants', params?: ParticipantsQueryV1): Promise<readonly ParticipantV1[]>
   query(name: 'scopes'): Promise<readonly ScopeV1[]>
