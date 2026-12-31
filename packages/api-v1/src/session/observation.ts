@@ -108,7 +108,7 @@ export interface SessionObservation {
   readonly metadata?: Readonly<Record<string, unknown>>
 }
 
-/** Standard v1 session capability identifiers. */
+/** Standard v1 session capability identifiers; `session.toolAttachment` is advertised by MCP-injecting providers only (ADR-0006 §1). */
 export const SESSION_CAPABILITIES = [
   'session.discover',
   'session.create',
@@ -122,6 +122,7 @@ export const SESSION_CAPABILITIES = [
   'request.approval',
   'request.question',
   'request.replay',
+  'session.toolAttachment',
 ] as const
 
 /** Known v1 capability name or forward-compatible custom capability identifier. */

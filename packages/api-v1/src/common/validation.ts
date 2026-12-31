@@ -2,13 +2,12 @@
  * Zero-dependency strict request validation, JSON value guards, and tolerant enum readers (ADR-0004 §4).
  * Kept dependency-free so `@conductable/api-v1` preserves its zero-runtime-dependency boundary.
  */
-import { conductableError, type ConductableErrorV1 } from './errors.js'
+import { conductableError } from './errors.js'
 import { isNonEmptyString, type Cursor, type PageQueryV1 } from './primitives.js'
+import { fail, ok, type ResultV1 } from './result.js'
 
-/** Discriminated validation outcome returned by v1 request validators. */
-export type ValidationResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: ConductableErrorV1 }
+/** Validation outcome returned by v1 request validators; the same shape as every `ResultV1`. */
+export type ValidationResult<T> = ResultV1<T>
 
 /** JSON primitive scalar value. */
 export type JsonPrimitive = string | number | boolean | null
@@ -21,16 +20,6 @@ export type JsonObject = { readonly [key: string]: JsonValue }
 
 /** JSON-serializable array. */
 export type JsonArray = readonly JsonValue[]
-
-/** Constructs a successful `ValidationResult`. */
-export function ok<T>(value: T): ValidationResult<T> {
-  return { ok: true, value }
-}
-
-/** Constructs a failed `ValidationResult` carrying a `ConductableErrorV1`. */
-export function fail<T = never>(error: ConductableErrorV1): ValidationResult<T> {
-  return { ok: false, error }
-}
 
 /** Returns true when `value` is a non-null plain object (`Object.prototype` or `null` prototype). */
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
