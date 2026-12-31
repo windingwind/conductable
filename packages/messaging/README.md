@@ -1,14 +1,26 @@
 # @conductable/messaging
 
-Durable inbox/outbox, endpoint routing and registration, delivery receipts, wakeup policy.
+Profile-scoped SQLite implementation of `MessagingServiceV1` (`conductableMessagingV1`).
 
-- Work package: **W3** (see `docs/architecture.md` and spec p.34)
-- Requirements: R03 (see `requirements/`)
-- Status: **W0 scaffold** — no capability implemented. Every acceptance item is `NOT_VERIFIED`.
+## Purpose
+Provides authenticated direct messaging with host-bound sender identity, transactional
+message + delivery + outbox commits with `requestId` dedupe, explicit-ack `processed` transitions,
+lease-based outbox delivery with retries/dead-letter and `IN_DOUBT` reconciliation, per-delivery
+endpoint deduplication, and wakeup controls (batching, cooldown, priority, hop limit, budget,
+running-target queueing). Works standalone without `@conductable/coordination` or `@conductable/conductor`.
 
-Compile-time dependencies: `@conductable/api-v1` only. Cross-plugin collaboration goes through
-public v1 services resolved at runtime via Cordis `inject`, never through imports of other conductable
-implementation packages (enforced by `tests/architecture`).
+## Public surface
+- Cordis plugin: `name = 'conductable-messaging'`, `apply(ctx, config)` providing `conductableMessagingV1`.
+- Contract: `@conductable/api-v1/messaging` (`MessagingServiceV1`, `EndpointProviderV1`, `WakeupPolicyV1`).
 
-Suggested internal layout (convention, not a requirement): `src/index.ts` (activation),
-`src/public/` (facade/adapter), `src/domain/`, `src/infra/` (I/O), `src/**/*.test.ts`.
+## Configuration
+- `dbPath?: string`: explicit SQLite path override (e.g. `:memory:` in tests). When omitted,
+  resolves `$DSH_HOME/data/profiles/<profileName>/conductable-messaging/messaging.sqlite` via host
+  `profileContext` + `dshPath` and fails closed if profile scope is unavailable (ADR-0005).
+- `journalMode?: 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'` (default `'WAL'`).
+- `standaloneOwnerId?: string`: owner participant ID permitted when `conductableOrganizationV1` is
+  absent (fail-closed owner-only policy, default `'owner'`).
+
+## Limits
+- Rejects any payload-supplied `from` field; sender identity must come from host-bound ingress.
+- `IN_DOUBT` deliveries are never blindly retried; they require `EndpointProviderV1.reconcile`.
