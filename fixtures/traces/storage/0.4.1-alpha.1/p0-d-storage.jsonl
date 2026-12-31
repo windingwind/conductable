@@ -1,0 +1,13 @@
+{"ts":"2026-12-31T12:50:52.392Z","phase":"write","probe":"dsh-native-storage-surface","hostRuntimeVersion":"0.4.1-alpha.1","nodeVersion":"v24.22.3","profileName":"p0d-alpha","pathResolver":"dshPath","resolvedInsideProfileDataDir":true,"dbPathSymbolic":"$DSH_HOME/data/profiles/p0d-alpha/conductable-p0-d/probe.sqlite","hasStorageService":true,"hasStorageDomainService":true,"hasJsonBackend":true,"hasSqliteBackend":false,"jsonBackendFacets":["kv"],"domainFacilityMethods":["closeAll","get","open"],"unknownSurfaceDetected":false}
+{"ts":"2026-12-31T12:50:52.393Z","phase":"write","probe":"fail-closed-profile-scope","status":"PASS","rejectedCodes":["INVALID_PROFILE_SCOPE","INVALID_PROFILE_SCOPE"]}
+{"ts":"2026-12-31T12:50:52.401Z","phase":"write","probe":"atomic-business-plus-outbox","status":"PASS","entity":{"id":"e1","name":"Lead","rev":1},"outbox":{"id":"o1","entity_id":"e1","request_id":"req-1"}}
+{"ts":"2026-12-31T12:50:52.401Z","phase":"write","probe":"injected-exception-rollback","status":"PASS","faultCode":"INJECTED_FAULT","faultStage":"before-commit","entityPresent":false,"outboxPresent":false}
+{"ts":"2026-12-31T12:50:52.401Z","phase":"write","probe":"unique-constraint-and-rollback","status":"PASS","errorCode":"ERR_SQLITE_ERROR","sqliteErrcode":2067,"entityRolledBack":true}
+{"ts":"2026-12-31T12:50:52.401Z","phase":"write","probe":"cas-conflict","status":"PASS","winnerChanges":1,"loserChanges":0,"preservedWinner":true}
+{"ts":"2026-12-31T12:50:52.407Z","phase":"write","probe":"consistent-backup-and-restore","status":"PASS","checkpointBusy":0,"restoredRev":2,"postBackupRowRemoved":true}
+{"ts":"2026-12-31T12:50:52.407Z","phase":"write","probe":"failure-cleanup-and-reopen","status":"PASS","faultCode":"INJECTED_FAULT","reopenedRev":2}
+{"ts":"2026-12-31T12:50:53.298Z","phase":"verify","probe":"restart-durability","profileName":"p0d-alpha","status":"PASS","entityRev":2,"rolledBackAbsent":true,"restoredAbsent":true}
+{"ts":"2026-12-31T12:50:53.964Z","phase":"write-marker","probe":"profile-isolation-p0d-alpha","profileName":"p0d-alpha","status":"PASS","ownPresent":true,"foreignAbsent":true}
+{"ts":"2026-12-31T12:50:54.732Z","phase":"write-marker","probe":"profile-isolation-p0d-beta","profileName":"p0d-beta","status":"PASS","ownPresent":true,"foreignAbsent":true}
+{"ts":"2026-12-31T12:50:55.330Z","phase":"verify-isolation","probe":"profile-isolation-p0d-alpha","profileName":"p0d-alpha","status":"PASS","ownPresent":true,"foreignAbsent":true}
+{"ts":"2026-12-31T12:50:55.881Z","phase":"verify-isolation","probe":"profile-isolation-p0d-beta","profileName":"p0d-beta","status":"PASS","ownPresent":true,"foreignAbsent":true}
