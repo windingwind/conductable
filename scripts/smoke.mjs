@@ -11,6 +11,7 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { STATUSES, writeEvidence } from './lib/evidence.mjs'
 
 const TARGETS = {
@@ -50,7 +51,8 @@ async function runTarget(name, ids) {
     return checkResult(await driver.run(), name)
   } catch (error) {
     // Only the error class and message are recorded: drivers must keep secrets out of messages.
-    return { status: 'FAIL', actual: `${error.name}: ${error.message}`, notes: 'driver threw' }
+    const actual = error instanceof Error ? `${error.name}: ${error.message}` : 'non-Error value thrown'
+    return { status: 'FAIL', actual, notes: 'driver threw' }
   }
 }
 
@@ -74,7 +76,7 @@ function checkResult(result, name) {
 function isObservation(value) {
   if (value == null) return false
   try {
-    return JSON.stringify(JSON.parse(JSON.stringify(value))) === JSON.stringify(value)
+    return isDeepStrictEqual(JSON.parse(JSON.stringify(value)), value)
   } catch {
     return false
   }

@@ -69,12 +69,18 @@ describe('smoke dispatcher', () => {
     expect(manifest).toMatchObject({ test: 'PROV-02', requirement: 'R01', mode: 'real' })
   })
 
-  it('turns a PASS whose observation is not JSON into FAIL', () => {
+  it.each(['() => 1', 'NaN', '{ x: undefined }'])('turns a PASS whose observation %s is not JSON into FAIL', actual => {
     const { exitCode, manifest } = runCodexSmoke(
-      `${IDS} export async function run() { return { status: 'PASS', expected: 'x', actual: () => 'x' } }`,
+      `${IDS} export async function run() { return { status: 'PASS', expected: 'x', actual: ${actual} } }`,
     )
     expect(exitCode).toBe(1)
     expect(manifest.status).toBe('FAIL')
+  })
+
+  it('records FAIL when a driver throws a non-Error value', () => {
+    const { exitCode, manifest } = runCodexSmoke(`${IDS} export async function run() { throw null }`)
+    expect(exitCode).toBe(1)
+    expect(manifest).toMatchObject({ status: 'FAIL', actual: 'non-Error value thrown' })
   })
 
   it('rejects a driver labelled with a different test id', () => {
