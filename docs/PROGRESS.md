@@ -27,3 +27,7 @@
 | 2026-12-31 | L4 | M2 DSH provider + P0-C/P0-D remote/P0-E | started | — | — |
 | 2026-12-31 | coord | per-lane assumption files | in review | — | — |
 | 2026-12-31 | coord | smoke dispatcher → lane drivers | in review | — | — |
+| 2026-12-31 | L5 | M2 organization + messaging (#11) | merged | e1ce557 | APPROVE |
+| 2026-12-31 | coord | smoke dispatcher (#16) | merged | 9ba63da | APPROVE |
+| 2026-12-31 | coord | review wording rule (#17) | merged | 3e3bea6 | APPROVE |
+| 2026-12-31 | L5 | wave 2: agent-tools (ADR-0006 first) | assigned | — | — |
