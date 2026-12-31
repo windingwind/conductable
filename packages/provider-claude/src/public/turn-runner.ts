@@ -1,0 +1,236 @@
+/**
+ * Executes a single Claude Code turn against `ClaudeRuntimeTransport` with strict generation and
+ * current-execution fencing, `try/finally` startup protection, and `in-doubt` missing-result handling.
+ */
+import { conductableError, nowIsoTimestamp, type RequestId } from '@conductable/api-v1/common'
+import type {
+  ExecutionRef,
+  ObservationSource,
+  ProviderInstanceId,
+  RuntimeEventV1,
+} from '@conductable/api-v1/session'
+import type { PendingRequestGate } from '../domain/pending-requests.js'
+import type { ClaudeSessionRecord } from '../domain/session-store.js'
+import type {
+  ClaudeLogger,
+  ClaudeRuntimeTransport,
+  ClaudeStreamEvent,
+  ClaudeTurnHandle,
+} from '../domain/types.js'
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+/** Typed internal error thrown when SDK `init.session_id` disagrees with the pinned native UUID. */
+class SdkSessionIdentityError extends Error {
+  readonly code = 'CONFLICT'
+  constructor(expectedNativeId: string) {
+    super(`SDK init session_id mismatch for ${expectedNativeId}`)
+    this.name = 'SdkSessionIdentityError'
+  }
+}
+
+/** Event payload without envelope fields (filled by `ClaudeRuntimeProvider`). */
+export type ProviderEventPayload = DistributiveOmit<
+  RuntimeEventV1,
+  'providerInstanceId' | 'generation' | 'sequence' | 'occurredAt' | 'source' | 'confidence'
+>
+
+/** Callbacks provided by `ClaudeRuntimeProvider` to `runClaudeTurn`. */
+export interface TurnRunnerHost {
+  readonly providerInstanceId: ProviderInstanceId
+  readonly generation: number
+  readonly transport: ClaudeRuntimeTransport
+  readonly gate: PendingRequestGate
+  readonly logger: ClaudeLogger
+  isCurrentTurn(record: ClaudeSessionRecord, generation: number, execution: ExecutionRef): boolean
+  emit(payload: ProviderEventPayload, source?: ObservationSource): void
+  emitObserved(record: ClaudeSessionRecord, source: ObservationSource): void
+  expireSessionRequests(nativeId: string): void
+}
+
+/** Runs one managed Claude turn with strict generation fencing and safe `try/finally` cleanup. */
+export async function runClaudeTurn(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  requestId: RequestId,
+  prompt: string,
+): Promise<void> {
+  const turnGen = host.generation
+  const execution = beginTurnExecution(host, record, turnGen, prompt)
+  let handle: ClaudeTurnHandle | null = null
+  const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
+
+  try {
+    handle = startTransportTurn(host, record, turnGen, execution, prompt)
+    record.activeTurn = handle
+    let outcome: 'completed' | 'failed' | 'interrupted' = 'completed'
+    let sawTerminalResult = false
+
+    for await (const event of handle.events) {
+      if (!isCurrent()) return
+      if (event.kind === 'result') sawTerminalResult = true
+      outcome = applyStreamEvent(host, record, turnGen, execution, event, outcome)
+    }
+    if (!isCurrent()) return
+    settleTurnStreamEnd(host, record, execution, requestId, sawTerminalResult, outcome)
+  } catch (err) {
+    if (!isCurrent()) return
+    handleTurnFailure(host, record, execution, requestId, err)
+  } finally {
+    handle?.close()
+    if (isCurrent()) {
+      if (record.activeTurn === handle) record.activeTurn = null
+      if (record.execution === execution) record.execution = null
+      record.activity = 'idle'
+      host.emitObserved(record, 'native-event')
+    }
+  }
+}
+
+function beginTurnExecution(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  turnGen: number,
+  prompt: string,
+): ExecutionRef {
+  record.turnCounter += 1
+  const execution: ExecutionRef = {
+    providerInstanceId: host.providerInstanceId,
+    nativeExecutionId: `${record.ref.nativeId}:turn-${record.turnCounter}`,
+    turnId: `turn-${record.turnCounter}`,
+    generation: turnGen,
+  }
+  record.execution = execution
+  record.activity = 'running'
+  record.localHistory.push({
+    id: `${execution.nativeExecutionId}:user`,
+    role: 'user',
+    content: prompt,
+    createdAt: nowIsoTimestamp(),
+    ...(execution.turnId ? { turnId: execution.turnId } : {}),
+  })
+  host.emitObserved(record, 'native-event')
+  return execution
+}
+
+function startTransportTurn(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  turnGen: number,
+  execution: ExecutionRef,
+  prompt: string,
+): ClaudeTurnHandle {
+  const identityParam = record.hasInitializedSdk
+    ? { resumeNativeId: record.ref.nativeId }
+    : { sessionId: record.ref.nativeId }
+  return host.transport.startTurn({
+    prompt,
+    cwd: record.workspace.rootPath,
+    ...identityParam,
+    onPermissionRequest: async (permPrompt) => {
+      if (!host.isCurrentTurn(record, turnGen, execution)) {
+        return { kind: 'deny', message: 'Turn is no longer active in current provider generation.' }
+      }
+      const opened = host.gate.openLive(record.ref, permPrompt, turnGen)
+      host.emit({ kind: 'request.opened', request: opened.request, sessionRef: record.ref })
+      host.emitObserved(record, 'native-event')
+      return opened.promise
+    },
+  })
+}
+
+function applyStreamEvent(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  turnGen: number,
+  execution: ExecutionRef,
+  event: ClaudeStreamEvent,
+  currentOutcome: 'completed' | 'failed' | 'interrupted',
+): 'completed' | 'failed' | 'interrupted' {
+  switch (event.kind) {
+    case 'init':
+      if (event.nativeSessionId !== record.ref.nativeId) {
+        throw new SdkSessionIdentityError(record.ref.nativeId)
+      }
+      record.hasInitializedSdk = true
+      return currentOutcome
+    case 'assistant_text':
+      record.localHistory.push({
+        id: `${execution.nativeExecutionId}:assistant:${record.localHistory.length}`,
+        role: 'assistant',
+        content: event.text,
+        createdAt: nowIsoTimestamp(),
+        ...(execution.turnId ? { turnId: execution.turnId } : {}),
+      })
+      return currentOutcome
+    case 'deferred_tool_use':
+      // Durable cross-process deferred approval store is Wave 2; expire explicitly in M2.
+      host.logger.warn('claude-provider expiring unsupported deferred tool use', {
+        nativeId: record.ref.nativeId,
+        toolUseId: event.toolUseId,
+      })
+      host.emit({
+        kind: 'request.closed',
+        sessionRef: record.ref,
+        nativeRequestId: event.toolUseId,
+        status: 'expired',
+        requestGeneration: turnGen,
+      })
+      return currentOutcome
+    case 'hook_observation':
+      // Hooks are labelled observations only; never infer authorization from them.
+      host.emitObserved(record, 'hook')
+      return currentOutcome
+    case 'result':
+      if (event.isError) return 'failed'
+      if (event.terminalReason === 'aborted_streaming' || event.terminalReason === 'aborted_tools') {
+        return 'interrupted'
+      }
+      return 'completed'
+  }
+}
+
+function settleTurnStreamEnd(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  execution: ExecutionRef,
+  requestId: RequestId,
+  sawTerminalResult: boolean,
+  outcome: 'completed' | 'failed' | 'interrupted',
+): void {
+  if (!sawTerminalResult) {
+    const error = conductableError('IN_DOUBT', 'Claude turn stream ended without a terminal result.', {
+      nativeId: record.ref.nativeId,
+    })
+    host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'unknown', error })
+    host.emit({ kind: 'command.settled', requestId, outcome: 'in-doubt', execution, error, sessionRef: record.ref })
+    return
+  }
+  host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome })
+  host.emit({
+    kind: 'command.settled',
+    requestId,
+    outcome: outcome === 'failed' ? 'failed' : 'completed',
+    execution,
+    sessionRef: record.ref,
+  })
+}
+
+function handleTurnFailure(
+  host: TurnRunnerHost,
+  record: ClaudeSessionRecord,
+  execution: ExecutionRef,
+  requestId: RequestId,
+  err: unknown,
+): void {
+  host.logger.warn('claude-provider turn failed', {
+    nativeId: record.ref.nativeId,
+    reason: err instanceof Error ? err.name : 'unknown',
+  })
+  host.expireSessionRequests(record.ref.nativeId)
+  const error = conductableError('UNAVAILABLE', 'Claude turn terminated unexpectedly.', {
+    nativeId: record.ref.nativeId,
+  })
+  host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'failed', error })
+  host.emit({ kind: 'command.settled', requestId, outcome: 'in-doubt', execution, error, sessionRef: record.ref })
+}

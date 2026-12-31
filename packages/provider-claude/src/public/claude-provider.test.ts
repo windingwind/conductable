@@ -1,0 +1,317 @@
+/**
+ * Unit & regression tests for ClaudeRuntimeProvider: pinned UUID rediscovery, strict generation
+ * fencing across reload, post-dispose rejection, synchronous startTurn throw, missing terminal
+ * result -> in-doubt, and explicit expiration of deferred_tool_use.
+ */
+import { describe, expect, it } from 'vitest'
+import { asRequestId } from '@conductable/api-v1/common'
+import type { HistoryEntryV1, RuntimeEventV1, SessionRef } from '@conductable/api-v1/session'
+import type {
+  ClaudePermissionOutcome,
+  ClaudeRuntimeTransport,
+  ClaudeStreamEvent,
+  ClaudeTurnHandle,
+  ClaudeTurnParams,
+  PersistedClaudeSession,
+} from '../domain/types.js'
+import { ClaudeRuntimeProvider } from './claude-provider.js'
+
+interface FakeTurnControl {
+  readonly params: ClaudeTurnParams
+  interrupted: boolean
+  closed: boolean
+  push(event: ClaudeStreamEvent): void
+  finish(): void
+  fail(err: Error): void
+}
+
+function makeFakeTransport(): {
+  readonly transport: ClaudeRuntimeTransport
+  readonly turns: FakeTurnControl[]
+  readonly historyByNativeId: Map<string, HistoryEntryV1[]>
+  readonly persisted: PersistedClaudeSession[]
+  autoComplete: boolean
+  throwOnStart: Error | null
+} {
+  const turns: FakeTurnControl[] = []
+  const historyByNativeId = new Map<string, HistoryEntryV1[]>()
+  const persisted: PersistedClaudeSession[] = []
+  const state = { autoComplete: true, throwOnStart: null as Error | null }
+
+  const transport: ClaudeRuntimeTransport = {
+    startTurn(params: ClaudeTurnParams): ClaudeTurnHandle {
+      if (state.throwOnStart) {
+        const err = state.throwOnStart
+        state.throwOnStart = null
+        throw err
+      }
+      const queue: ClaudeStreamEvent[] = []
+      let waiting: (() => void) | null = null
+      let done = false
+      let failure: Error | null = null
+      const wake = () => {
+        if (waiting) {
+          const fn = waiting
+          waiting = null
+          fn()
+        }
+      }
+      const control: FakeTurnControl = {
+        params,
+        interrupted: false,
+        closed: false,
+        push(ev) {
+          queue.push(ev)
+          wake()
+        },
+        finish() {
+          done = true
+          wake()
+        },
+        fail(err) {
+          failure = err
+          done = true
+          wake()
+        },
+      }
+      turns.push(control)
+      if (state.autoComplete) {
+        const sid = params.sessionId ?? params.resumeNativeId ?? 'fallback-id'
+        queue.push(
+          { kind: 'init', nativeSessionId: sid },
+          { kind: 'assistant_text', text: `echo:${params.prompt}` },
+          { kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' },
+        )
+        done = true
+      }
+      const events: AsyncIterable<ClaudeStreamEvent> = {
+        async *[Symbol.asyncIterator]() {
+          while (true) {
+            while (queue.length > 0) {
+              const next = queue.shift()
+              if (next) yield next
+            }
+            if (failure) throw failure
+            if (done) return
+            await new Promise<void>((r) => {
+              waiting = r
+            })
+          }
+        },
+      }
+      return {
+        events,
+        interrupt: async () => {
+          control.interrupted = true
+          control.push({ kind: 'result', isError: false, stopReason: 'interrupted', terminalReason: 'aborted_streaming' })
+          control.finish()
+        },
+        close: () => {
+          control.closed = true
+        },
+      }
+    },
+    listHistory: async (nativeId) => historyByNativeId.get(nativeId) ?? [],
+    discoverPersisted: async () => persisted,
+  }
+
+  return {
+    transport,
+    turns,
+    historyByNativeId,
+    persisted,
+    get autoComplete() {
+      return state.autoComplete
+    },
+    set autoComplete(v: boolean) {
+      state.autoComplete = v
+    },
+    get throwOnStart() {
+      return state.throwOnStart
+    },
+    set throwOnStart(v: Error | null) {
+      state.throwOnStart = v
+    },
+  }
+}
+
+async function createManaged(provider: ClaudeRuntimeProvider, reqId = 'create-1'): Promise<SessionRef> {
+  const receipt = await provider.create({ requestId: asRequestId(reqId), workspace: { rootPath: '/tmp/ws' } })
+  if (!receipt.data?.sessionRef) throw new Error('expected sessionRef')
+  return receipt.data.sessionRef
+}
+
+async function waitForIdle(provider: ClaudeRuntimeProvider, ref: SessionRef): Promise<void> {
+  for (let i = 0; i < 40; i += 1) {
+    if ((await provider.snapshot(ref)).activity === 'idle') return
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+
+describe('ClaudeRuntimeProvider', () => {
+  it('pins allocated UUID as SDK sessionId on first turn, resumes on turn 2, and preserves SessionRef on rediscovery', async () => {
+    const fake = makeFakeTransport()
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const ref = await createManaged(provider)
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('s1'), content: 'turn 1' })
+    await waitForIdle(provider, ref)
+    expect(fake.turns[0]?.params.sessionId).toBe(ref.nativeId)
+    expect(fake.turns[0]?.params.resumeNativeId).toBeUndefined()
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('s2'), content: 'turn 2' })
+    await waitForIdle(provider, ref)
+    expect(fake.turns[1]?.params.sessionId).toBeUndefined()
+    expect(fake.turns[1]?.params.resumeNativeId).toBe(ref.nativeId)
+
+    fake.persisted.push({ nativeId: ref.nativeId, cwd: '/tmp/ws', title: 'Pinned' })
+    const sameProviderDiscover = await provider.discover()
+    expect(sameProviderDiscover.items).toHaveLength(1)
+
+    const freshProvider = new ClaudeRuntimeProvider(fake.transport)
+    const freshDiscover = await freshProvider.discover()
+    expect(freshDiscover.items).toHaveLength(1)
+    expect(freshDiscover.items[0]?.ref.id).toBe(ref.id)
+  })
+
+  it('fences late turn-1 events and permission callbacks after reload without disrupting turn 2', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const ref = await createManaged(provider)
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('turn-1'), content: 'old turn' })
+    const turn1 = fake.turns[0]
+    if (!turn1) throw new Error('expected turn 1')
+
+    provider.reload('simulated reload mid-turn')
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('turn-2'), content: 'new turn' })
+    const turn2 = fake.turns[1]
+    if (!turn2) throw new Error('expected turn 2')
+
+    const latePerm: ClaudePermissionOutcome = await turn1.params.onPermissionRequest({
+      requestId: 'late-req',
+      toolUseId: 'late-tool',
+      toolName: 'Write',
+      input: { file_path: '/tmp/ws/late.txt', content: 'x' },
+      signal: new AbortController().signal,
+    })
+    expect(latePerm.kind).toBe('deny')
+
+    turn1.push({ kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' })
+    turn1.finish()
+    await new Promise((r) => setTimeout(r, 15))
+
+    expect(events.some((e) => e.kind === 'command.settled' && e.requestId === 'turn-1')).toBe(false)
+    expect((await provider.snapshot(ref)).activity).toBe('running')
+
+    turn2.push({ kind: 'init', nativeSessionId: ref.nativeId })
+    turn2.push({ kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' })
+    turn2.finish()
+    await waitForIdle(provider, ref)
+    expect(events.some((e) => e.kind === 'command.settled' && e.requestId === 'turn-2' && e.generation === 2)).toBe(true)
+  })
+
+  it('closes adapter-started turn on adopted session during reload while preserving adopted ownership and late-callback guard', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+
+    const observed = provider.seedObservedSession('adopted-reload-1', { rootPath: '/tmp/ws' }, 'External')
+    const adoptReceipt = await provider.execute(observed, {
+      kind: 'resume',
+      requestId: asRequestId('adopt-for-reload'),
+      adopt: true,
+    })
+    expect(adoptReceipt.status).toBe('accepted')
+
+    await provider.execute(observed, { kind: 'send', requestId: asRequestId('adopted-turn-1'), content: 'first' })
+    const turn1 = fake.turns[0]
+    if (!turn1) throw new Error('expected adopted turn 1')
+
+    provider.reload('reload during adopted turn')
+    expect(turn1.closed).toBe(true)
+    const snapAfterReload = await provider.snapshot(observed)
+    expect(snapAfterReload.ownership).toBe('adopted')
+    expect(snapAfterReload.activity).toBe('idle')
+
+    const latePerm = await turn1.params.onPermissionRequest({
+      requestId: 'adopted-late-req',
+      toolUseId: 'adopted-late-tool',
+      toolName: 'Write',
+      input: { file_path: '/tmp/ws/late.txt', content: 'x' },
+      signal: new AbortController().signal,
+    })
+    expect(latePerm.kind).toBe('deny')
+
+    turn1.push({ kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' })
+    turn1.finish()
+    await new Promise((r) => setTimeout(r, 10))
+
+    const send2 = await provider.execute(observed, {
+      kind: 'send',
+      requestId: asRequestId('adopted-turn-2'),
+      content: 'second after reload',
+    })
+    expect(send2.status).toBe('accepted')
+  })
+
+  it('rejects create and execute after dispose without starting transport', async () => {
+    const fake = makeFakeTransport()
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const ref = await createManaged(provider)
+    provider.dispose()
+
+    const c = await provider.create({ requestId: asRequestId('after-dispose-create') })
+    const s = await provider.execute(ref, { kind: 'send', requestId: asRequestId('after-dispose-send'), content: 'no' })
+    expect(c.status).toBe('rejected')
+    expect(c.error?.code).toBe('UNAVAILABLE')
+    expect(s.status).toBe('rejected')
+    expect(s.error?.code).toBe('UNAVAILABLE')
+    expect(fake.turns).toHaveLength(0)
+  })
+
+  it('handles synchronous startTurn throw and missing terminal result as in-doubt without wedging session', async () => {
+    const fake = makeFakeTransport()
+    fake.throwOnStart = new Error('sync spawn failure')
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const ref = await createManaged(provider)
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('sync-throw'), content: 'boom' })
+    await waitForIdle(provider, ref)
+    expect(events.some((e) => e.kind === 'command.settled' && e.requestId === 'sync-throw' && e.outcome === 'in-doubt')).toBe(true)
+
+    // Empty stream with no result event must settle as in-doubt, never completed.
+    fake.autoComplete = false
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('empty-stream'), content: 'eof' })
+    fake.turns[0]?.finish()
+    await waitForIdle(provider, ref)
+    expect(events.some((e) => e.kind === 'command.settled' && e.requestId === 'empty-stream' && e.outcome === 'in-doubt')).toBe(true)
+    expect(events.some((e) => e.kind === 'turn.completed' && e.outcome === 'unknown')).toBe(true)
+  })
+
+  it('expires unsupported deferred_tool_use events explicitly in M2', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const ref = await createManaged(provider)
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('defer-ev'), content: 'write' })
+    const turn = fake.turns[0]
+    turn?.push({ kind: 'init', nativeSessionId: ref.nativeId })
+    turn?.push({ kind: 'deferred_tool_use', toolUseId: 'toolu-def-1', toolName: 'Write', input: {} })
+    turn?.push({ kind: 'result', isError: false, stopReason: 'tool_deferred', terminalReason: 'tool_deferred' })
+    turn?.finish()
+    await waitForIdle(provider, ref)
+
+    expect(
+      events.some((e) => e.kind === 'request.closed' && e.nativeRequestId === 'toolu-def-1' && e.status === 'expired'),
+    ).toBe(true)
+  })
+})
