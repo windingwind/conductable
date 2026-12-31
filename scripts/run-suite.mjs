@@ -1,19 +1,37 @@
-// Runs one vitest suite. A suite with zero test files is NOT a pass: it exits 3 and prints
-// NOT_VERIFIED so CI and release gates cannot mistake an empty suite for success.
+// CLI for one gate suite: wires real I/O into scripts/lib/suite-runner.mjs (see its header for rules).
 import { spawnSync } from 'node:child_process'
-import { globSync, readFileSync } from 'node:fs'
+import { globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { EXIT, runSuite } from './lib/suite-runner.mjs'
 
-const suites = JSON.parse(readFileSync(new URL('../tests/suites.json', import.meta.url), 'utf8'))
+const readJson = path => JSON.parse(readFileSync(path, 'utf8'))
+
+function spawnVitest(suite, reportPath) {
+  const args = [
+    'exec', 'vitest', 'run',
+    '--project', suite,
+    '--reporter=default',
+    '--reporter=json',
+    `--outputFile.json=${reportPath}`,
+    ...process.argv.slice(3),
+  ]
+  const result = spawnSync('pnpm', args, { stdio: 'inherit' })
+  return result.status ?? EXIT.FAIL
+}
+
 const suite = process.argv[2]
-const patterns = suites[suite]
-if (!patterns) {
-  console.error(`unknown suite: ${suite} (expected one of ${Object.keys(suites).join(', ')})`)
-  process.exit(2)
+if (!suite) {
+  console.error('usage: run-suite.mjs <suite> [vitest args]')
+  process.exit(EXIT.USAGE)
 }
-const files = patterns.flatMap(p => globSync(p)).filter(f => !f.includes('node_modules'))
-if (files.length === 0) {
-  console.error(`[${suite}] NOT_VERIFIED: no tests exist for this gate yet.`)
-  process.exit(3)
-}
-const r = spawnSync('pnpm', ['exec', 'vitest', 'run', '--project', suite, ...process.argv.slice(3)], { stdio: 'inherit' })
-process.exit(r.status ?? 1)
+mkdirSync('artifacts/tmp', { recursive: true })
+const exitCode = runSuite(suite, {
+  suites: readJson(new URL('../tests/suites.json', import.meta.url)),
+  pending: readJson(new URL('../tests/pending-gates.json', import.meta.url)),
+  glob: pattern => globSync(pattern),
+  spawn: spawnVitest,
+  readReport: path => readJson(path),
+  removeFile: path => rmSync(path, { force: true }),
+  writeMarker: path => writeFileSync(path, `${new Date().toISOString()}\n`),
+  log: message => console.error(message),
+})
+process.exit(exitCode)
