@@ -122,6 +122,8 @@ function makeFakeTransport(): {
     },
     listHistory: async (nativeId) => historyByNativeId.get(nativeId) ?? [],
     discoverPersisted: async () => persisted,
+    persistPendingSession: async () => undefined,
+    clearPendingSession: async () => undefined,
   }
 
   return {
@@ -491,23 +493,35 @@ describe('ClaudeRuntimeProvider', () => {
 
     const reservedId = asNativeSessionId('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
     const adoptedId = asNativeSessionId('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb')
+    const promotedId = asNativeSessionId('cccccccc-cccc-4ccc-8ccc-cccccccccccc')
     fake.persisted.push({ nativeId: reservedId, cwd: '/tmp/ws-res', pending: true })
     fake.persisted.push({ nativeId: adoptedId, cwd: '/tmp/ws-ado', pending: false })
+    fake.persisted.push({ nativeId: promotedId, cwd: '/tmp/ws-pro', pending: false })
 
     const restarted = new ClaudeRuntimeProvider(fake.transport)
     await restarted.restoreOwnership([
       { nativeId: reservedId, ownership: 'managed', nativeState: 'reserved' },
       { nativeId: adoptedId, ownership: 'adopted', nativeState: 'created' },
+      { nativeId: promotedId, ownership: 'managed', nativeState: 'reserved' },
     ])
 
     const discovered = await restarted.discover()
     const resObs = discovered.items.find((i) => i.ref.nativeId === reservedId)
     const adoObs = discovered.items.find((i) => i.ref.nativeId === adoptedId)
+    const proObs = discovered.items.find((i) => i.ref.nativeId === promotedId)
     expect(resObs?.ownership).toBe('managed')
     expect(resObs?.nativeState).toBe('reserved')
     expect(adoObs?.ownership).toBe('adopted')
     expect(adoObs?.nativeState).toBe('created')
-    if (!resObs) throw new Error('expected restored reserved session')
+    // M13: stale reserved ownership reconciles to created when disk has positive native transcript evidence.
+    expect(proObs?.ownership).toBe('managed')
+    expect(proObs?.nativeState).toBe('created')
+    if (!resObs || !proObs) throw new Error('expected restored sessions')
+
+    await restarted.execute(proObs.ref, { kind: 'send', requestId: asRequestId('pro-send-1'), content: 'resume me' })
+    await waitForIdle(restarted, proObs.ref)
+    expect(fake.turns.at(-1)?.params.sessionId).toBeUndefined()
+    expect(fake.turns.at(-1)?.params.resumeNativeId).toBe(promotedId)
 
     await restarted.execute(resObs.ref, { kind: 'send', requestId: asRequestId('res-send-1'), content: 'first' })
     await waitForIdle(restarted, resObs.ref)
@@ -524,6 +538,84 @@ describe('ClaudeRuntimeProvider', () => {
     await expect(
       restarted.restoreOwnership([{ nativeId: reservedId, ownership: 'managed', nativeState: 'reserved' }]),
     ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+  })
+
+  it('M12: synchronous detach on running session.observed prevents transport startTurn', async () => {
+    const fake = makeFakeTransport()
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    let detached = false
+    provider.subscribe((e) => {
+      events.push(e)
+      if (e.kind === 'session.observed' && e.observation.activity === 'running' && !detached) {
+        detached = true
+        void provider.execute(e.observation.ref, { kind: 'detach', requestId: asRequestId('sync-obs-detach') })
+      }
+    })
+
+    const ref = await createManaged(provider, 'obs-detach-create')
+    const sendReceipt = await provider.execute(ref, {
+      kind: 'send',
+      requestId: asRequestId('obs-detach-send'),
+      content: 'never start',
+    })
+    expect(sendReceipt.status).toBe('accepted')
+    await new Promise((r) => setTimeout(r, 15))
+
+    expect(fake.turns).toHaveLength(0)
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'obs-detach-send')).toMatchObject([
+      { outcome: 'failed' },
+    ])
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'sync-obs-detach')).toMatchObject([
+      { outcome: 'completed' },
+    ])
+  })
+
+  it('M13: create(initialPrompt) with result-only stream (no init) settles in-doubt and never completed', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport, { initTimeoutMs: 50 })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const reqId = asRequestId('create-result-only')
+    const createPromise = provider.create({
+      requestId: reqId,
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hi',
+    })
+    await new Promise((r) => setTimeout(r, 5))
+    const turn = fake.turns[0]
+    if (!turn) throw new Error('expected turn')
+    turn.push({ kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' })
+    turn.finish()
+
+    const receipt = await createPromise
+    expect(receipt.status).toBe('in-doubt')
+    expect(receipt.error?.code).toBe('IN_DOUBT')
+    await new Promise((r) => setTimeout(r, 15))
+    const settled = events.filter((e) => e.kind === 'command.settled' && e.requestId === reqId)
+    expect(settled).toHaveLength(1)
+    expect(settled[0]?.kind === 'command.settled' ? settled[0].outcome : undefined).toBe('in-doubt')
+  })
+
+  it('M13: rejects empty create when injected transport omits persistPendingSession', async () => {
+    const fake = makeFakeTransport()
+    const noPersistTransport: ClaudeRuntimeTransport = {
+      startTurn: (p) => fake.transport.startTurn(p),
+      listHistory: (id, cwd) => fake.transport.listHistory(id, cwd),
+    }
+    const provider = new ClaudeRuntimeProvider(noPersistTransport)
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const receipt = await provider.create({
+      requestId: asRequestId('empty-no-persist'),
+      workspace: { rootPath: '/tmp/ws' },
+    })
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.error?.code).toBe('UNAVAILABLE')
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'empty-no-persist')).toHaveLength(0)
   })
 
   it('baseline: forwards per-dispatch mcp-stdio toolAttachment without leaking secrets into observations, receipts, or events', async () => {

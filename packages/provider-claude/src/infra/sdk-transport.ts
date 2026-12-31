@@ -173,17 +173,16 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
   constructor(
     private readonly config: ResolvedClaudeProviderConfig,
     private readonly logger: ClaudeLogger = NOOP_LOGGER,
+    private readonly queryFn: typeof query = query,
   ) {}
 
   /** Starts a real Claude Code turn via `sdk.query()` with explicit preset and settingSources. */
   startTurn(params: ClaudeTurnParams): ClaudeTurnHandle {
     const options = this.buildQueryOptions(params)
-    const activeQuery = query({ prompt: params.prompt, options })
-    let interruptRequested = false
+    const activeQuery = this.queryFn({ prompt: params.prompt, options })
     return {
-      events: streamSdkMessages(activeQuery, () => interruptRequested),
+      events: streamSdkMessages(activeQuery),
       interrupt: async () => {
-        interruptRequested = true
         await activeQuery.interrupt()
       },
       close: () => {
@@ -317,24 +316,32 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
   }
 }
 
-async function* streamSdkMessages(
-  activeQuery: Query,
-  wasInterrupted: () => boolean,
-): AsyncGenerator<ClaudeStreamEvent, void> {
+async function* streamSdkMessages(activeQuery: Query): AsyncGenerator<ClaudeStreamEvent, void> {
+  let sawExplicitCancellation = false
   try {
     for await (const msg of activeQuery) {
-      for (const ev of mapSdkMessage(msg, wasInterrupted())) yield ev
+      for (const ev of mapSdkMessage(msg)) {
+        if (
+          ev.kind === 'result' &&
+          (ev.stopReason === 'interrupted' ||
+            ev.terminalReason === 'aborted_streaming' ||
+            ev.terminalReason === 'aborted_tools')
+        ) {
+          sawExplicitCancellation = true
+        }
+        yield ev
+      }
     }
   } catch (err) {
-    if (wasInterrupted()) {
-      yield { kind: 'result', isError: false, stopReason: 'interrupted', terminalReason: 'aborted_streaming' }
-      return
-    }
+    // Claude Code 2.1.358 yields an explicit aborted_streaming/aborted_tools result before
+    // throwing a trailing "returned an error result" Error; preserve that explicit cancellation
+    // while letting any error without explicit cancellation evidence propagate as uncertain.
+    if (sawExplicitCancellation) return
     throw err
   }
 }
 
-function mapSdkMessage(msg: SDKMessage, interrupted: boolean): readonly ClaudeStreamEvent[] {
+function mapSdkMessage(msg: SDKMessage): readonly ClaudeStreamEvent[] {
   if (msg.type === 'system' && msg.subtype === 'init') {
     return [
       {
@@ -361,17 +368,11 @@ function mapSdkMessage(msg: SDKMessage, interrupted: boolean): readonly ClaudeSt
         input: msg.deferred_tool_use.input,
       })
     }
-    // Only mark interrupted when the turn did NOT finish with a natural non-error end_turn.
-    const abortedByInterrupt = interrupted && (msg.is_error || msg.stop_reason !== 'end_turn')
     out.push({
       kind: 'result',
-      isError: abortedByInterrupt ? false : msg.is_error,
-      stopReason: abortedByInterrupt ? 'interrupted' : msg.stop_reason,
-      ...(abortedByInterrupt
-        ? { terminalReason: 'aborted_streaming' }
-        : msg.terminal_reason
-          ? { terminalReason: msg.terminal_reason }
-          : {}),
+      isError: msg.is_error,
+      stopReason: msg.stop_reason,
+      ...(msg.terminal_reason ? { terminalReason: msg.terminal_reason } : {}),
       ...('result' in msg && typeof msg.result === 'string' ? { resultText: msg.result } : {}),
     })
     return out

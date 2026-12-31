@@ -3,6 +3,13 @@
  * CLI argument validation, and sentinel-secret redaction.
  */
 import { describe, expect, it } from 'vitest'
+import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
+import type { RuntimeEventV1 } from '../../../packages/api-v1/src/session/index.js'
+import {
+  ClaudeRuntimeProvider,
+  ClaudeSdkTransport,
+  resolveClaudeConfig,
+} from '../../../packages/provider-claude/src/index.js'
 import {
   ProbeArgumentError,
   ProbeRuntimeError,
@@ -16,6 +23,77 @@ import {
 } from './p0-b-policy.mjs'
 import { redactValue, summarizeMessage } from './p0-b-support.mjs'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
+
+async function runAdapterInterruptCase(mode: 'aborted_streaming' | 'max_tokens' | 'pipe_error') {
+  let releaseTurn: (() => void) | null = null
+  const fakeQueryFn = ((input: { readonly options?: { readonly sessionId?: string } }) => {
+    const sid = input.options?.sessionId ?? '11111111-1111-4111-8111-111111111111'
+    const gen = (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: sid, model: 'test', claude_code_version: '2.1.358' }
+      await new Promise<void>((r) => {
+        releaseTurn = r
+      })
+      if (mode === 'pipe_error') throw new Error('EPIPE: broken pipe')
+      if (mode === 'max_tokens') {
+        yield { type: 'result', subtype: 'success', is_error: false, stop_reason: 'max_tokens', terminal_reason: 'completed' }
+        return
+      }
+      yield {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        stop_reason: null,
+        terminal_reason: 'aborted_streaming',
+      }
+      throw new Error('Claude Code returned an error result: [ede_diagnostic]')
+    })()
+    return Object.assign(gen, {
+      interrupt: async () => {
+        releaseTurn?.()
+      },
+      close: () => {
+        releaseTurn?.()
+      },
+    })
+  }) as unknown as ConstructorParameters<typeof ClaudeSdkTransport>[2]
+
+  const transport = new ClaudeSdkTransport(resolveClaudeConfig({ configDir: '/tmp/unused-m16-case' }), undefined, fakeQueryFn)
+  const provider = new ClaudeRuntimeProvider(transport)
+  const events: RuntimeEventV1[] = []
+  provider.subscribe((e) => events.push(e))
+
+  const createReceipt = await provider.create({
+    requestId: asRequestId(`m16-create-${mode}`),
+    workspace: { rootPath: '/tmp/ws' },
+    initialPrompt: 'work',
+  })
+  const ref = createReceipt.data?.sessionRef
+  const liveExecutionId = createReceipt.data?.execution?.nativeExecutionId
+  if (!ref || !liveExecutionId) throw new Error('expected live create')
+
+  const intReceipt = await provider.execute(ref, {
+    kind: 'interrupt',
+    requestId: asRequestId(`m16-int-${mode}`),
+  })
+  for (let i = 0; i < 40; i += 1) {
+    if ((await provider.snapshot(ref)).activity === 'idle') break
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  const turnDone = events.find((e) => e.kind === 'turn.completed')
+  const settled = events.find((e) => e.kind === 'command.settled' && e.requestId === `m16-create-${mode}`)
+  provider.dispose()
+  return {
+    evidencePass: evaluateInterruptEvidence({
+      sendAccepted: createReceipt.status === 'accepted',
+      liveExecutionId,
+      interruptReceiptStatus: intReceipt.status,
+      turnCompletedExecutionId: turnDone?.kind === 'turn.completed' ? turnDone.execution.nativeExecutionId : null,
+      turnCompletedOutcome: turnDone?.kind === 'turn.completed' ? turnDone.outcome : null,
+    }),
+    turnOutcome: turnDone?.kind === 'turn.completed' ? turnDone.outcome : null,
+    settledOutcome: settled?.kind === 'command.settled' ? settled.outcome : null,
+  }
+}
 
 describe('P0-B scoped approval policy', () => {
   const ws = '/tmp/conductable-p0b-ws'
@@ -242,5 +320,16 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         turnCompletedOutcome: 'interrupted',
       }),
     ).toBe(true)
+  })
+
+  it('M16 adapter path: preserves SDK cancellation, keeps max_tokens natural, and reports pipe errors as uncertain', async () => {
+    const cancelled = await runAdapterInterruptCase('aborted_streaming')
+    expect(cancelled).toEqual({ evidencePass: true, turnOutcome: 'interrupted', settledOutcome: 'completed' })
+
+    const maxTokens = await runAdapterInterruptCase('max_tokens')
+    expect(maxTokens).toEqual({ evidencePass: false, turnOutcome: 'completed', settledOutcome: 'completed' })
+
+    const pipeError = await runAdapterInterruptCase('pipe_error')
+    expect(pipeError).toEqual({ evidencePass: false, turnOutcome: 'failed', settledOutcome: 'in-doubt' })
   })
 })

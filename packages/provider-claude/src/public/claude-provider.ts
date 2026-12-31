@@ -114,10 +114,13 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         throw toConductableError(err)
       }
       for (const item of persisted) {
-        if (!this.store.get(item.nativeId)) {
+        const existing = this.store.get(item.nativeId)
+        if (!existing) {
           this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title, {
             pending: item.pending === true,
           })
+        } else if (item.pending === false && !existing.hasInitializedSdk) {
+          existing.hasInitializedSdk = true
         }
       }
     }
@@ -173,16 +176,21 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     if (input.initialPrompt && isNonEmptyString(input.initialPrompt)) {
       return this.createWithInitialPrompt(record, input.requestId, input.initialPrompt, options?.toolAttachment)
     }
-    if (this.transport.persistPendingSession) {
-      try {
-        await this.transport.persistPendingSession({
-          nativeId: record.ref.nativeId,
-          cwd: record.workspace.rootPath,
-          ...(record.title !== null ? { title: record.title } : {}),
-        })
-      } catch {
-        return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Failed to persist native session identity.') }
+    if (!this.transport.persistPendingSession) {
+      return {
+        requestId: input.requestId,
+        status: 'rejected',
+        error: conductableError('UNAVAILABLE', 'Provider transport cannot persist pre-turn session identity.'),
       }
+    }
+    try {
+      await this.transport.persistPendingSession({
+        nativeId: record.ref.nativeId,
+        cwd: record.workspace.rootPath,
+        ...(record.title !== null ? { title: record.title } : {}),
+      })
+    } catch {
+      return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Failed to persist native session identity.') }
     }
     this.store.set(record)
     this.emitObserved(record, 'native-event')
@@ -240,7 +248,8 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     if (owned.length === 0) return
 
     const persistedById = new Map<string, PersistedClaudeSession>()
-    if (this.transport.discoverPersisted && owned.some((o) => !this.store.get(o.nativeId))) {
+    const needsDiskReconcile = owned.some((o) => !this.store.get(o.nativeId) || o.nativeState === 'reserved')
+    if (this.transport.discoverPersisted && needsDiskReconcile) {
       try {
         for (const item of await this.transport.discoverPersisted()) {
           persistedById.set(item.nativeId, item)
@@ -410,6 +419,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       requestId,
       prompt,
       toolAttachment,
+      Boolean(onInit),
     )
   }
 

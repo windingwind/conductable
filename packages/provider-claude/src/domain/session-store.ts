@@ -140,7 +140,7 @@ export function makeSessionRecord(params: {
   }
 }
 
-/** Applies persisted `OwnedSessionV1` entries onto `store` without waking cold agents. */
+/** Applies persisted `OwnedSessionV1` entries onto `store`, reconciling positive native transcript evidence. */
 export function applyRestoredOwnership(
   store: ClaudeSessionStore,
   owned: readonly OwnedSessionV1[],
@@ -150,13 +150,14 @@ export function applyRestoredOwnership(
   fallbackWorkspace: WorkspaceRef,
 ): void {
   for (const item of owned) {
+    const disk = persistedById.get(item.nativeId)
+    const hasNativeTranscript = item.nativeState === 'created' || disk?.pending === false
     const existing = store.get(item.nativeId)
     if (existing) {
       existing.ownership = item.ownership
-      existing.hasInitializedSdk = item.nativeState === 'created'
+      existing.hasInitializedSdk = existing.hasInitializedSdk || hasNativeTranscript
       continue
     }
-    const disk = persistedById.get(item.nativeId)
     store.set(
       makeSessionRecord({
         providerInstanceId,
@@ -165,7 +166,7 @@ export function applyRestoredOwnership(
         ownership: item.ownership,
         lifecycle: 'cold',
         connectivity,
-        hasInitializedSdk: item.nativeState === 'created',
+        hasInitializedSdk: hasNativeTranscript,
         title: disk?.title ?? null,
       }),
     )

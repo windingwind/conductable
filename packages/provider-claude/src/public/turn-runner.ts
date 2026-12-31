@@ -57,25 +57,37 @@ export async function runClaudeTurn(
   requestId: RequestId,
   prompt: string,
   toolAttachment?: ResolvedToolAttachmentV1,
+  requireInit = false,
 ): Promise<void> {
   const turnGen = host.generation
   const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
-  let handle: ClaudeTurnHandle | null = null
   const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
+  if (!isCurrent()) return
+  let handle: ClaudeTurnHandle | null = null
 
   try {
     handle = startTransportTurn(host, record, turnGen, execution, prompt, toolAttachment)
     record.activeTurn = handle
     let outcome: 'completed' | 'failed' | 'interrupted' = 'completed'
     let sawTerminalResult = false
+    let sawMatchingInit = false
 
     for await (const event of handle.events) {
       if (!isCurrent()) return
       if (event.kind === 'result') sawTerminalResult = true
       outcome = applyStreamEvent(host, record, turnGen, execution, event, outcome)
+      if (event.kind === 'init') sawMatchingInit = true
     }
     if (!claimTurnSettlement(host, record, turnGen, execution, requestId, handle)) return
-    settleTurnStreamEnd(host, record, execution, requestId, sawTerminalResult, outcome)
+    settleTurnStreamEnd(
+      host,
+      record,
+      execution,
+      requestId,
+      sawTerminalResult,
+      !requireInit || sawMatchingInit,
+      outcome,
+    )
     host.emitObserved(record, 'native-event')
   } catch (err) {
     if (!claimTurnSettlement(host, record, turnGen, execution, requestId, handle)) return
@@ -234,10 +246,14 @@ function settleTurnStreamEnd(
   execution: ExecutionRef,
   requestId: RequestId,
   sawTerminalResult: boolean,
+  initSatisfied: boolean,
   outcome: 'completed' | 'failed' | 'interrupted',
 ): void {
-  if (!sawTerminalResult) {
-    const error = conductableError('IN_DOUBT', 'Claude turn stream ended without a terminal result.', {
+  if (!sawTerminalResult || !initSatisfied) {
+    const message = !sawTerminalResult
+      ? 'Claude turn stream ended without a terminal result.'
+      : 'Claude create stream ended without matching SDK init confirmation.'
+    const error = conductableError('IN_DOUBT', message, {
       nativeId: record.ref.nativeId,
     })
     host.emit({ kind: 'turn.completed', sessionRef: record.ref, execution, outcome: 'unknown', error })
