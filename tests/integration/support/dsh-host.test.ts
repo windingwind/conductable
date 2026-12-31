@@ -109,7 +109,7 @@ describe('isolated DSH host support (deterministic)', () => {
     ).toThrow(DshArgumentError)
   })
 
-  it('refuses ~/.dsh directly and via symlink before creating an isolated home', async () => {
+  it('refuses ~/.dsh directly, via existing symlink, and via dangling symlink on a fresh HOME', async () => {
     const dir = await makeTempDir('symlink-guard')
     const fakeCli = writeFakeCli(dir, 'dsh', 'process.exit(0)')
     const ownerDsh = join(homedir(), '.dsh')
@@ -121,17 +121,33 @@ describe('isolated DSH host support (deterministic)', () => {
     await expect(
       createIsolatedDshHost({ cliPath: fakeCli, baseDir: linkPath }),
     ).rejects.toBeInstanceOf(DshArgumentError)
+
+    // Regression: dangling symlink pointing to a non-existent <freshHome>/.dsh must be rejected.
+    const freshHome = await makeTempDir('fresh-home')
+    const missingDsh = join(freshHome, '.dsh')
+    const danglingLink = join(dir, 'dangling-to-dsh')
+    symlinkSync(missingDsh, danglingLink)
+
+    expect(() => buildIsolatedEnv(danglingLink)).toThrow(DshArgumentError)
+    expect(() => buildIsolatedEnv(join(danglingLink, 'nested'))).toThrow(DshArgumentError)
+    await expect(
+      createIsolatedDshHost({ cliPath: fakeCli, baseDir: danglingLink }),
+    ).rejects.toBeInstanceOf(DshArgumentError)
   })
 
-  it('sanitizes ambient credentials during getDshVersion and enforces per-exec/per-boot overrides', async () => {
+  it('sanitizes ambient credentials and passes an isolated temporary DSH_HOME during getDshVersion', async () => {
     const dir = await makeTempDir('fake-env-proc')
+    const versionHomeFile = join(dir, 'version-dsh-home.txt')
     const fakeCli = writeFakeCli(
       dir,
       'dsh',
       `
+      const fs = require('node:fs')
       if (process.argv.includes('--version')) {
         const leaked = ['ANTHROPIC_AUTH_TOKEN', 'GH_TOKEN', 'DEEPSEEK_API_KEY'].filter((k) => k in process.env)
         if (leaked.length > 0) { console.error('LEAKED:' + leaked.join(',')); process.exit(2) }
+        if (!process.env.DSH_HOME) { console.error('MISSING_DSH_HOME'); process.exit(3) }
+        fs.writeFileSync(${JSON.stringify(versionHomeFile)}, process.env.DSH_HOME)
         console.log('0.4.1-alpha.1')
         process.exit(0)
       }
@@ -150,6 +166,11 @@ describe('isolated DSH host support (deterministic)', () => {
     process.env.ANTHROPIC_AUTH_TOKEN = 'sentinel-anthropic-ambient'
     try {
       expect(getDshVersion(fakeCli)).toBe('0.4.1-alpha.1')
+      const { existsSync, readFileSync } = await import('node:fs')
+      const seenHome = readFileSync(versionHomeFile, 'utf8').trim()
+      expect(seenHome.startsWith(TMP_BASE)).toBe(true)
+      expect(seenHome.startsWith(join(homedir(), '.dsh'))).toBe(false)
+      expect(existsSync(seenHome)).toBe(false)
 
       const host = await createIsolatedDshHost({
         cliPath: fakeCli,

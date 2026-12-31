@@ -5,11 +5,24 @@
  * `~/.dsh`, builds child env from a strict allowlist, and rejects reserved `DSH_*` overrides.
  */
 import { execFileSync } from 'node:child_process'
-import { accessSync, constants, existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { DshArgumentError } from './errors.js'
 
+const REPO_ROOT = resolve(import.meta.dirname, '../../..')
+const DEFAULT_TMP_BASE = join(REPO_ROOT, 'artifacts', 'tmp')
 const DEFAULT_DSH_APP = '/Applications/DeepSeek Harness.app'
 
 /** Baseline OS/runtime env vars permitted in isolated child processes; all credentials are excluded. */
@@ -66,12 +79,24 @@ export interface StartupLogFile {
   readonly content: string
 }
 
-/** Resolves the real filesystem path of `target`, or resolves the nearest existing ancestor. */
+function isDanglingSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink()
+  } catch {
+    // ENOENT / ENOTDIR means no symlink entry exists at this path; safe to walk up.
+    return false
+  }
+}
+
+/** Resolves the real filesystem path of `target`; rejects dangling symlinks with `DshArgumentError`. */
 export function resolveRealPath(target: string): string {
   const abs = resolve(target)
   const suffix: string[] = []
   let current = abs
   while (!existsSync(current)) {
+    if (isDanglingSymlink(current)) {
+      throw new DshArgumentError(`Refusing unresolved symlink "${current}" for isolated DSH path.`)
+    }
     const parent = dirname(current)
     if (parent === current) return abs
     suffix.unshift(current.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)))
@@ -138,14 +163,22 @@ export function resolveDshCli(options: ResolveDshCliOptions = {}): string {
   return candidate
 }
 
-/** Returns the trimmed `--version` string reported by `dsh` using a sanitized allowlist environment. */
+/** Returns the trimmed `--version` string reported by `dsh` using a sanitized env and temporary `DSH_HOME`. */
 export function getDshVersion(cliPath?: string): string {
   const bin = resolveDshCli(cliPath !== undefined ? { cliPath } : {})
-  return execFileSync(bin, ['--version'], {
-    encoding: 'utf8',
-    env: buildSanitizedBaseEnv(),
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
+  const realBase = assertNotOwnerDshHome(DEFAULT_TMP_BASE)
+  mkdirSync(realBase, { recursive: true })
+  const tempHome = mkdtempSync(join(realBase, 'dsh-version-'))
+  try {
+    const env = buildIsolatedEnv(tempHome)
+    return execFileSync(bin, ['--version'], {
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true })
+  }
 }
 
 /** Builds a frozen isolated `DSH_HOME` env from the safe allowlist; rejects `~/.dsh` and reserved overrides. */
