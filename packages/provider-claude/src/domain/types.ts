@@ -222,6 +222,10 @@ export interface ClaudeRuntimeTransport {
   listHistory(nativeId: string, cwd: string): Promise<readonly HistoryEntryV1[]>
   /** Optional cold discovery of persisted sessions on disk. */
   discoverPersisted?(workspaceRoot?: string): Promise<readonly PersistedClaudeSession[]>
+  /** Optional pre-turn persistence for `create()` without `initialPrompt` so restarts never return NOT_FOUND. */
+  persistPendingSession?(session: PersistedClaudeSession): Promise<void>
+  /** Optional cleanup once the first SDK `init` confirms native transcript persistence on disk. */
+  clearPendingSession?(nativeId: string): Promise<void>
 }
 
 /** Computes a deterministic SHA-256 digest binding `(toolName, input)` without leaking payloads. */

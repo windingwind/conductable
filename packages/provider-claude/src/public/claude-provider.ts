@@ -145,26 +145,31 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   /** Creates a managed session, persisting native identity before returning `accepted`. */
   async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     if (!isNonEmptyString(input.requestId)) {
-      return {
-        requestId: input.requestId,
-        status: 'rejected',
-        error: conductableError('INVALID', 'requestId must be a non-empty string.'),
-      }
+      return { requestId: input.requestId, status: 'rejected', error: conductableError('INVALID', 'requestId must be a non-empty string.') }
     }
     if (this.disposed) {
-      return {
-        requestId: input.requestId,
-        status: 'rejected',
-        error: conductableError('UNAVAILABLE', 'Provider has been disposed.'),
-      }
+      return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Provider has been disposed.') }
     }
     const existing = this.store.getCreateReceipt(input.requestId)
     if (existing) return existing
 
     const record = this.createManagedRecord(input)
+    if (input.initialPrompt && isNonEmptyString(input.initialPrompt)) {
+      return this.createWithInitialPrompt(record, input.requestId, input.initialPrompt)
+    }
+    if (this.transport.persistPendingSession) {
+      try {
+        await this.transport.persistPendingSession({
+          nativeId: record.ref.nativeId,
+          cwd: record.workspace.rootPath,
+          ...(record.title !== null ? { title: record.title } : {}),
+        })
+      } catch {
+        return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Failed to persist native session identity.') }
+      }
+    }
     this.store.set(record)
     this.emitObserved(record, 'native-event')
-
     const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
       requestId: input.requestId,
       status: 'accepted',
@@ -172,10 +177,6 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     }
     this.store.setCreateReceipt(input.requestId, receipt)
     this.emit({ kind: 'command.settled', requestId: input.requestId, outcome: 'completed', sessionRef: record.ref })
-
-    if (input.initialPrompt && isNonEmptyString(input.initialPrompt)) {
-      await this.dispatchTurn(record, input.requestId, input.initialPrompt)
-    }
     return receipt
   }
 
@@ -233,6 +234,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       workspace,
       title: title ?? null,
       execution: null,
+      activeRequestId: null,
       activeTurn: null,
       turnCounter: 0,
       localHistory: [],
@@ -280,6 +282,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       workspace,
       title: input.title ?? null,
       execution: null,
+      activeRequestId: null,
       activeTurn: null,
       turnCounter: 0,
       localHistory: [],
@@ -336,13 +339,30 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
 
   private handleDetach(record: ClaudeSessionRecord, requestId: RequestId): CommandReceiptV1 {
     this.expireSessionRequests(record.ref.nativeId)
+    const inFlightRequestId = record.activeRequestId
+    const inFlightExecution = record.execution
     if (record.activeTurn) {
       record.activeTurn.close()
       record.activeTurn = null
     }
     record.execution = null
+    record.activeRequestId = null
     record.activity = 'idle'
     record.lifecycle = 'cold'
+    if (inFlightRequestId && inFlightExecution) {
+      const abortErr = conductableError('UNAVAILABLE', 'Turn aborted because session was detached.', {
+        nativeId: record.ref.nativeId,
+      })
+      this.emit({ kind: 'turn.completed', sessionRef: record.ref, execution: inFlightExecution, outcome: 'interrupted', error: abortErr })
+      this.emit({
+        kind: 'command.settled',
+        requestId: inFlightRequestId,
+        outcome: 'failed',
+        execution: inFlightExecution,
+        error: abortErr,
+        sessionRef: record.ref,
+      })
+    }
     this.emitObserved(record, 'native-event')
     this.emit({ kind: 'command.settled', requestId, outcome: 'completed', sessionRef: record.ref })
     return { requestId, status: 'accepted' }
@@ -366,6 +386,32 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     return { requestId: cmd.requestId, status: 'accepted' }
   }
 
+  private async createWithInitialPrompt(
+    record: ClaudeSessionRecord,
+    requestId: RequestId,
+    initialPrompt: string,
+  ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+    this.store.set(record)
+    this.emitObserved(record, 'native-event')
+    await this.dispatchTurn(record, requestId, initialPrompt)
+    if (!record.hasInitializedSdk) {
+      return {
+        requestId,
+        status: 'in-doubt',
+        error: conductableError('IN_DOUBT', 'Initial Claude turn did not confirm session persistence.', {
+          nativeId: record.ref.nativeId,
+        }),
+      }
+    }
+    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+      requestId,
+      status: 'accepted',
+      data: { sessionRef: record.ref },
+    }
+    this.store.setCreateReceipt(requestId, receipt)
+    return receipt
+  }
+
   private dispatchTurn(record: ClaudeSessionRecord, requestId: RequestId, prompt: string): Promise<void> {
     return runClaudeTurn(
       {
@@ -378,6 +424,9 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         emit: (payload, source) => this.emit(payload, source),
         emitObserved: (rec, source) => this.emitObserved(rec, source),
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
+        onInitConfirmed: (rec) => {
+          void this.transport.clearPendingSession?.(rec.ref.nativeId).catch(() => undefined)
+        },
       },
       record,
       requestId,
@@ -397,6 +446,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         record.activeTurn = null
       }
       record.execution = null
+      record.activeRequestId = null
       record.activity = 'idle'
       if (record.ownership === 'managed') {
         record.lifecycle = 'cold'

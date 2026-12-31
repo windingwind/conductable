@@ -46,6 +46,7 @@ export interface TurnRunnerHost {
   emit(payload: ProviderEventPayload, source?: ObservationSource): void
   emitObserved(record: ClaudeSessionRecord, source: ObservationSource): void
   expireSessionRequests(nativeId: string): void
+  onInitConfirmed?(record: ClaudeSessionRecord): void
 }
 
 /** Runs one managed Claude turn with strict generation fencing and safe `try/finally` cleanup. */
@@ -56,7 +57,7 @@ export async function runClaudeTurn(
   prompt: string,
 ): Promise<void> {
   const turnGen = host.generation
-  const execution = beginTurnExecution(host, record, turnGen, prompt)
+  const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
   let handle: ClaudeTurnHandle | null = null
   const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
 
@@ -81,6 +82,7 @@ export async function runClaudeTurn(
     if (isCurrent()) {
       if (record.activeTurn === handle) record.activeTurn = null
       if (record.execution === execution) record.execution = null
+      if (record.activeRequestId === requestId) record.activeRequestId = null
       record.activity = 'idle'
       host.emitObserved(record, 'native-event')
     }
@@ -91,6 +93,7 @@ function beginTurnExecution(
   host: TurnRunnerHost,
   record: ClaudeSessionRecord,
   turnGen: number,
+  requestId: RequestId,
   prompt: string,
 ): ExecutionRef {
   record.turnCounter += 1
@@ -101,6 +104,7 @@ function beginTurnExecution(
     generation: turnGen,
   }
   record.execution = execution
+  record.activeRequestId = requestId
   record.activity = 'running'
   record.localHistory.push({
     id: `${execution.nativeExecutionId}:user`,
@@ -153,6 +157,7 @@ function applyStreamEvent(
         throw new SdkSessionIdentityError(record.ref.nativeId)
       }
       record.hasInitializedSdk = true
+      host.onInitConfirmed?.(record)
       return currentOutcome
     case 'assistant_text':
       record.localHistory.push({

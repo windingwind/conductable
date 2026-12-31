@@ -49,6 +49,8 @@ export interface ClaudeSessionRecord {
   title: string | null
   /** Active execution reference when a turn is in flight. */
   execution: ExecutionRef | null
+  /** RequestId of the in-flight `send`/`create` turn so mid-turn detach can settle it. */
+  activeRequestId: RequestId | null
   /** Active transport handle when a turn is in flight (never exposed in DTOs). */
   activeTurn: ClaudeTurnHandle | null
   /** Monotonic local turn counter for execution IDs. */

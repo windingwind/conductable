@@ -314,4 +314,60 @@ describe('ClaudeRuntimeProvider', () => {
       events.some((e) => e.kind === 'request.closed' && e.nativeRequestId === 'toolu-def-1' && e.status === 'expired'),
     ).toBe(true)
   })
+
+  it('M12: settles in-flight send when detached mid-turn and settles create(initialPrompt) exactly once', async () => {
+    const fake = makeFakeTransport()
+    fake.autoComplete = false
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const ref = await createManaged(provider)
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('in-flight-send'), content: 'long task' })
+    const detachReceipt = await provider.execute(ref, { kind: 'detach', requestId: asRequestId('detach-mid') })
+    expect(detachReceipt.status).toBe('accepted')
+
+    expect(events.some((e) => e.kind === 'command.settled' && e.requestId === 'in-flight-send' && e.outcome === 'failed')).toBe(true)
+    expect(events.some((e) => e.kind === 'command.settled' && e.requestId === 'detach-mid' && e.outcome === 'completed')).toBe(true)
+
+    // create() with initialPrompt must emit command.settled exactly once for that requestId.
+    fake.autoComplete = true
+    const createReqId = asRequestId('create-with-prompt')
+    const createReceipt = await provider.create({
+      requestId: createReqId,
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hello',
+    })
+    expect(createReceipt.status).toBe('accepted')
+    const settledForCreate = events.filter((e) => e.kind === 'command.settled' && e.requestId === createReqId)
+    expect(settledForCreate).toHaveLength(1)
+  })
+
+  it('M13: returns IN_DOUBT when create(initialPrompt) fails before SDK init, and persists pending session before accepting create()', async () => {
+    const fake = makeFakeTransport()
+    fake.throwOnStart = new Error('spawn failed before init')
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+
+    const inDoubt = await provider.create({
+      requestId: asRequestId('create-init-fail'),
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hello',
+    })
+    expect(inDoubt.status).toBe('in-doubt')
+    expect(inDoubt.error?.code).toBe('IN_DOUBT')
+
+    const failingPersistTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      persistPendingSession: async () => {
+        throw new Error('disk full')
+      },
+    }
+    const provider2 = new ClaudeRuntimeProvider(failingPersistTransport)
+    const rejected = await provider2.create({
+      requestId: asRequestId('create-persist-fail'),
+      workspace: { rootPath: '/tmp/ws' },
+    })
+    expect(rejected.status).toBe('rejected')
+    expect(rejected.error?.code).toBe('UNAVAILABLE')
+  })
 })
