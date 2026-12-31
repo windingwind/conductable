@@ -85,7 +85,7 @@ export interface DeliveryRecordV1 {
   readonly updatedAt: number
 }
 
-/** Request payload for `send`; intentionally omits `from` so callers cannot spoof sender identity. */
+/** Request payload for `send`; omits `from` and `hopCount` (both derived strictly by host). */
 export interface SendMessageRequestV1 {
   readonly requestId: string
   readonly to: ParticipantId
@@ -97,7 +97,6 @@ export interface SendMessageRequestV1 {
   readonly content: readonly ContentPartV1[]
   readonly delivery: DeliveryMode
   readonly priority?: number
-  readonly hopCount?: number
 }
 
 /** Request payload for `reply`; inherits scope/correlation and increments hop count from target message. */

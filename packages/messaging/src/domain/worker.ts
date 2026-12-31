@@ -138,8 +138,7 @@ export class DeliveryWorker {
     ts: number,
   ): Promise<ProcessOutcome> {
     const address = await this.resolveAddress(primary.delivery.recipientId)
-    const provider = address ? this.getProvider(address.providerId) : undefined
-    if (!address || !provider) {
+    if (!address) {
       if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
         return { kind: 'idle' }
       }
@@ -147,6 +146,15 @@ export class DeliveryWorker {
         this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)
       }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
+    }
+
+    const provider = this.getProvider(address.providerId)
+    if (!provider) {
+      // M6: missing endpoint provider leaves delivery pending (accepted) instead of falsely marking delivered.
+      const deferUntil = ts + this.retryDelayMs
+      this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts)
+      for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts)
+      return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
     }
 
     const epKey = encodeEndpointKey(address)
@@ -164,7 +172,9 @@ export class DeliveryWorker {
     if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts)) {
       return { kind: 'idle' }
     }
-    const activePeers = peers.filter(p => this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts))
+    const activePeers = peers.filter(p =>
+      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts, primary.delivery.id),
+    )
     const activeItems = [primary, ...activePeers]
 
     let receipt: DeliveryReceiptV1

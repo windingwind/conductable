@@ -142,6 +142,7 @@ function applySchemaV1(db: DatabaseSync): void {
       caller_id TEXT NOT NULL,
       operation TEXT NOT NULL,
       request_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
       receipt_json TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       PRIMARY KEY (caller_id, operation, request_id)
@@ -192,7 +193,23 @@ export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'W
   }
 }
 
-/** Execute `fn` inside one `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back on throw. */
+/** Map raw `node:sqlite` errors to stable `OrganizationError` v1 codes (audit m4). */
+export function mapSqliteError(err: unknown): OrganizationError | undefined {
+  if (!err || typeof err !== 'object' || (err as { code?: unknown }).code !== 'ERR_SQLITE_ERROR') return undefined
+  const errcode = typeof (err as { errcode?: unknown }).errcode === 'number' ? (err as { errcode: number }).errcode : 0
+  if (errcode === 2067 || errcode === 1555) {
+    return new OrganizationError('CONFLICT', 'duplicate record conflict', { sqliteErrcode: errcode })
+  }
+  if (errcode === 787) {
+    return new OrganizationError('NOT_FOUND', 'referenced entity not found', { sqliteErrcode: errcode })
+  }
+  if (errcode === 275 || errcode === 1299 || errcode === 3091) {
+    return new OrganizationError('INVALID', 'invalid entity field constraint', { sqliteErrcode: errcode })
+  }
+  return new OrganizationError('UNAVAILABLE', 'storage operation failed', { sqliteErrcode: errcode })
+}
+
+/** Execute `fn` inside one `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back and mapping SQLite errors. */
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec('BEGIN IMMEDIATE')
   try {
@@ -201,6 +218,8 @@ export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
     return result
   } catch (err) {
     if (db.isTransaction) db.exec('ROLLBACK')
+    const mapped = mapSqliteError(err)
+    if (mapped) throw mapped
     throw err
   }
 }

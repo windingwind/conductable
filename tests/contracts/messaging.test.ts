@@ -101,6 +101,31 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       })
       expect(dup.deduplicated).toBe(true)
 
+      // m5: same requestId + different payload -> CONFLICT
+      await expect(
+        service.command('send', OWNER_SENDER, {
+          requestId: 'msg-1',
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'different payload' }],
+          delivery: 'inbox',
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+      // M7: payload-supplied hopCount rejected with INVALID
+      await expect(
+        service.command('send', OWNER_SENDER, {
+          requestId: 'bad-hop',
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'forged hop' }],
+          delivery: 'inbox',
+          hopCount: 0,
+        } as unknown as SendMessageRequestV1),
+      ).rejects.toMatchObject({ code: 'INVALID' })
+
       expect((await service.worker.processOnce()).kind).toBe('delivered')
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
 
@@ -190,8 +215,35 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rFail.deliveryId }))?.state).toBe('dead_letter')
 
       // 3. Batch window anchored to first enqueue (t=20_000): defers at 20_000, releases together at 22_000;
-      //    M2: peer at hopCount >= maxHops (4) is excluded from batchMessages and suppressed separately
+      //    M2 & M7: peer derived at hopCount=4 via real causation chain is excluded from batchMessages and suppressed separately
       mode = 'ok'
+      now = 19_000
+      // Build a real 3-hop causation chain (h0 -> h1 -> h2 -> h3) first so next message with causationId=prevId has hopCount=4
+      let prevId = (
+        await service.command('send', OWNER_SENDER, {
+          requestId: 'req-chain-0',
+          to: 'agent-chain',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'hop-0' }],
+          delivery: 'inbox',
+        })
+      ).messageId
+      await service.worker.processOnce()
+      for (let hop = 1; hop <= 3; hop++) {
+        const step = await service.command('send', OWNER_SENDER, {
+          requestId: `req-chain-${hop}`,
+          to: 'agent-chain',
+          scopeId: 'personal',
+          causationId: prevId,
+          kind: 'direct',
+          content: [{ kind: 'text', text: `hop-${hop}` }],
+          delivery: 'inbox',
+        })
+        prevId = step.messageId
+        await service.worker.processOnce()
+      }
+
       now = 20_000
       await service.command('send', OWNER_SENDER, {
         requestId: 'req-b1',
@@ -201,7 +253,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         content: [{ kind: 'text', text: 'batch-1' }],
         delivery: 'batch',
       })
-      await service.command('send', OWNER_SENDER, {
+      const b2 = await service.command('send', OWNER_SENDER, {
         requestId: 'req-b2',
         to: 'agent-2',
         scopeId: 'personal',
@@ -210,20 +262,50 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         delivery: 'batch',
       })
       expect((await service.worker.processOnce()).kind).toBe('deferred')
+
       now = 22_000
       await service.command('send', OWNER_SENDER, {
         requestId: 'req-b-loop',
         to: 'agent-2',
         scopeId: 'personal',
+        causationId: prevId,
         kind: 'direct',
         content: [{ kind: 'text', text: 'batch-loop' }],
         delivery: 'batch',
-        hopCount: 4,
       })
       const batchOut = await service.worker.processOnce()
       expect(batchOut).toMatchObject({ kind: 'delivered', wake: true })
       expect(deliveredLog.at(-1)?.batchMessages?.length).toBe(1)
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: b2.deliveryId }))?.state).toBe('delivered')
       expect((await service.worker.processOnce()).kind).toBe('dead_letter')
+
+      // M5: when a batch of 2 goes IN_DOUBT, reconcileInDoubt settles BOTH primary and batch peer
+      mode = 'throw_after_effect'
+      now = 30_000
+      const ib1 = await service.command('send', OWNER_SENDER, {
+        requestId: 'req-ib1',
+        to: 'agent-3',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'indoubt-batch-1' }],
+        delivery: 'batch',
+      })
+      const ib2 = await service.command('send', OWNER_SENDER, {
+        requestId: 'req-ib2',
+        to: 'agent-3',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'indoubt-batch-2' }],
+        delivery: 'batch',
+      })
+      expect((await service.worker.processOnce()).kind).toBe('deferred')
+      now = 32_000
+      expect((await service.worker.processOnce()).kind).toBe('in_doubt')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: ib1.deliveryId }))?.state).toBe('IN_DOUBT')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: ib2.deliveryId }))?.state).toBe('IN_DOUBT')
+      expect(await service.worker.reconcileInDoubt()).toBe(1)
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: ib1.deliveryId }))?.state).toBe('delivered')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: ib2.deliveryId }))?.state).toBe('delivered')
 
       disposeEp()
     } finally {
@@ -333,7 +415,29 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     }
   })
 
-  it('M1: plugin apply() drives worker lifecycle and delivers wake messages to registered endpoints cleanly on shutdown', async () => {
+  it('M1, M5 & M6: plugin apply() drives delivery + IN_DOUBT reconciliation, and missing provider leaves delivery pending', async () => {
+    // M6: resolved address with missing provider leaves delivery pending (accepted), never delivered
+    const m6Db = openMessagingDb(':memory:')
+    try {
+      const m6Service = createMessagingService({
+        repository: new MessagingRepository(m6Db, () => 1_000),
+        clock: () => 1_000,
+        resolveAddress: id => ({ providerId: 'missing-provider', accountId: id }),
+      })
+      const sentMissing = await m6Service.command('send', OWNER_SENDER, {
+        requestId: 'm6-missing-ep',
+        to: 'owner',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'wait for provider' }],
+        delivery: 'wake',
+      })
+      expect(await m6Service.worker.processOnce()).toMatchObject({ kind: 'deferred', reason: 'endpoint-provider-missing' })
+      expect((await m6Service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sentMissing.deliveryId }))?.state).toBe('accepted')
+    } finally {
+      m6Db.close()
+    }
+
     const provided = new Map<string, unknown>()
     const disposers: Array<() => Promise<void> | void> = []
     const fakeCtx = {
@@ -346,11 +450,21 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
     const service = provided.get('conductableMessagingV1') as MessagingServiceV1
     const received: OutboundMessageV1[] = []
+    let throwOnce = true
+    let reconciled = 0
     service.register('endpoint', {
       id: 'fake-live',
       async deliver(_addr, msg) {
         received.push(msg)
+        if (throwOnce) {
+          throwOnce = false
+          throw new SimulatedTransportDropError('first-attempt-lost-receipt')
+        }
         return { kind: 'delivered', externalReceiptId: 'live-1' }
+      },
+      async reconcile(deliveryId) {
+        reconciled++
+        return { kind: 'delivered', externalReceiptId: `live-rec-${deliveryId}` }
       },
       subscribe: () => () => {},
     })
@@ -361,15 +475,17 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         to: 'owner',
         scopeId: 'personal',
         kind: 'direct',
-        content: [{ kind: 'text', text: 'wake through plugin' }],
+        content: [{ kind: 'text', text: 'wake and reconcile through plugin' }],
         delivery: 'wake',
       })
-      // Wait briefly for plugin's wired worker loop to drain
-      for (let i = 0; i < 20 && received.length === 0; i++) {
+      for (let i = 0; i < 30; i++) {
+        const st = await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId })
+        if (st?.state === 'delivered') break
         await new Promise(r => setTimeout(r, 10))
       }
       expect(received).toHaveLength(1)
       expect(received[0]?.wake).toBe(true)
+      expect(reconciled).toBe(1)
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
     } finally {
       for (const dispose of disposers) await dispose()

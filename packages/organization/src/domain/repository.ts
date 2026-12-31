@@ -4,7 +4,7 @@
  * Owns atomic transactions across participants, scopes, endpoint bindings,
  * relations, grants, audit records, outbox events, and idempotency keys.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   AuditQueryV1,
@@ -33,6 +33,10 @@ import { OrganizationError } from './errors.js'
 export const DEFAULT_PERSONAL_SCOPE_ID = 'personal'
 export const DEFAULT_OWNER_PARTICIPANT_ID = 'owner'
 export const DEFAULT_OWNER_ENDPOINT_REF = 'local:owner'
+
+function hashPayload(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+}
 
 /** SQLite repository owning all durable organization state. */
 export class OrganizationRepository {
@@ -77,13 +81,15 @@ export class OrganizationRepository {
     return row !== undefined
   }
 
-  /** Atomically commit a typed change set with optional CAS revision and idempotency dedupe. */
+  /** Atomically commit a typed change set with optional CAS revision and transactional idempotency dedupe. */
   commit(req: OrganizationCommitRequestV1, hookBeforeCommit?: () => void): OrganizationCommitReceiptV1 {
     if (!req.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
-    const cached = this.getIdempotencyReceipt<OrganizationCommitReceiptV1>(req.caller.participantId, 'commit', req.requestId)
-    if (cached) return { ...cached, deduplicated: true }
+    const payloadHash = hashPayload({ expectedRevision: req.expectedRevision ?? null, changes: req.changes })
 
     return withTransaction(this.db, () => {
+      const cached = this.checkIdempotency<OrganizationCommitReceiptV1>(req.caller.participantId, 'commit', req.requestId, payloadHash)
+      if (cached) return { ...cached, deduplicated: true }
+
       const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
       if (req.expectedRevision !== undefined && meta.rev !== req.expectedRevision) {
         throw new OrganizationError('CONFLICT', `organization revision mismatch: expected ${req.expectedRevision}, actual ${meta.rev}`, {
@@ -106,7 +112,7 @@ export class OrganizationRepository {
         deduplicated: false,
       }
       this.appendOutbox('committed', receipt, ts)
-      this.saveIdempotencyReceipt(req.caller.participantId, 'commit', req.requestId, receipt, ts)
+      this.saveIdempotencyReceipt(req.caller.participantId, 'commit', req.requestId, payloadHash, receipt, ts)
       if (hookBeforeCommit) hookBeforeCommit()
       return receipt
     })
@@ -115,14 +121,31 @@ export class OrganizationRepository {
   /** Bind an endpoint to a participant, advancing binding epoch when replacing an active execution binding. */
   bindEndpoint(req: BindEndpointRequestV1): EndpointBindingV1 {
     if (!req.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
-    const cached = this.getIdempotencyReceipt<EndpointBindingV1>(req.caller.participantId, 'bindEndpoint', req.requestId)
-    if (cached) return cached
+    const payloadHash = hashPayload({
+      participantId: req.participantId,
+      endpointRef: req.endpointRef,
+      primary: req.primary ?? true,
+      replaceActiveExecution: req.replaceActiveExecution ?? null,
+    })
 
     return withTransaction(this.db, () => {
+      const cached = this.checkIdempotency<EndpointBindingV1>(req.caller.participantId, 'bindEndpoint', req.requestId, payloadHash)
+      if (cached) return cached
+
       const participant = this.db.prepare('SELECT id, kind FROM participants WHERE id = ?').get(req.participantId) as
         | { id: string; kind: string }
         | undefined
       if (!participant) throw new OrganizationError('NOT_FOUND', `participant not found: ${req.participantId}`)
+
+      // Enforce one active binding per execution endpoint across participants (prevents endpoint hijacking / ambiguity).
+      const activeOwner = this.db
+        .prepare("SELECT participant_id FROM bindings WHERE endpoint_ref = ? AND status = 'active' AND participant_id != ?")
+        .get(req.endpointRef, req.participantId) as { participant_id: string } | undefined
+      if (activeOwner) {
+        throw new OrganizationError('CONFLICT', `endpoint ${req.endpointRef} is already actively bound to another participant`, {
+          endpointRef: req.endpointRef,
+        })
+      }
 
       const replace = req.replaceActiveExecution ?? participant.kind === 'agent'
       const ts = this.now()
@@ -148,7 +171,7 @@ export class OrganizationRepository {
         .prepare('INSERT INTO bindings (id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)')
         .run(binding.id, binding.participantId, binding.endpointRef, binding.primary ? 1 : 0, binding.epoch, binding.status, binding.createdAt)
       this.appendOutbox('endpointBound', binding, ts)
-      this.saveIdempotencyReceipt(req.caller.participantId, 'bindEndpoint', req.requestId, binding, ts)
+      this.saveIdempotencyReceipt(req.caller.participantId, 'bindEndpoint', req.requestId, payloadHash, binding, ts)
       return binding
     })
   }
@@ -156,10 +179,12 @@ export class OrganizationRepository {
   /** Revoke an endpoint binding or capability grant atomically with outbox recording. */
   revoke(req: RevokeRequestV1): RevokeReceiptV1 {
     if (!req.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
-    const cached = this.getIdempotencyReceipt<RevokeReceiptV1>(req.caller.participantId, 'revoke', req.requestId)
-    if (cached) return { ...cached, deduplicated: true }
+    const payloadHash = hashPayload({ target: req.target })
 
     return withTransaction(this.db, () => {
+      const cached = this.checkIdempotency<RevokeReceiptV1>(req.caller.participantId, 'revoke', req.requestId, payloadHash)
+      if (cached) return { ...cached, deduplicated: true }
+
       const ts = this.now()
       let changes = 0
       if (req.target.kind === 'binding') {
@@ -173,7 +198,7 @@ export class OrganizationRepository {
       }
       const receipt: RevokeReceiptV1 = { requestId: req.requestId, revoked: changes > 0, deduplicated: false }
       this.appendOutbox('revoked', { target: req.target, revoked: receipt.revoked }, ts)
-      this.saveIdempotencyReceipt(req.caller.participantId, 'revoke', req.requestId, receipt, ts)
+      this.saveIdempotencyReceipt(req.caller.participantId, 'revoke', req.requestId, payloadHash, receipt, ts)
       return receipt
     })
   }
@@ -336,16 +361,27 @@ export class OrganizationRepository {
       .run(`out_${randomUUID()}`, eventKind, JSON.stringify(payload), ts)
   }
 
-  private getIdempotencyReceipt<T>(callerId: string, operation: string, requestId: string): T | undefined {
+  private checkIdempotency<T>(callerId: string, operation: string, requestId: string, payloadHash: string): T | undefined {
     const row = this.db
-      .prepare('SELECT receipt_json FROM idempotency_keys WHERE caller_id = ? AND operation = ? AND request_id = ?')
-      .get(callerId, operation, requestId) as { receipt_json: string } | undefined
-    return row ? (JSON.parse(row.receipt_json) as T) : undefined
+      .prepare('SELECT payload_hash, receipt_json FROM idempotency_keys WHERE caller_id = ? AND operation = ? AND request_id = ?')
+      .get(callerId, operation, requestId) as { payload_hash: string; receipt_json: string } | undefined
+    if (!row) return undefined
+    if (row.payload_hash !== payloadHash) {
+      throw new OrganizationError('CONFLICT', `requestId ${requestId} reused with different payload`, { requestId, operation })
+    }
+    return JSON.parse(row.receipt_json) as T
   }
 
-  private saveIdempotencyReceipt(callerId: string, operation: string, requestId: string, receipt: unknown, ts: number): void {
+  private saveIdempotencyReceipt(
+    callerId: string,
+    operation: string,
+    requestId: string,
+    payloadHash: string,
+    receipt: unknown,
+    ts: number,
+  ): void {
     this.db
-      .prepare('INSERT INTO idempotency_keys (caller_id, operation, request_id, receipt_json, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(callerId, operation, requestId, JSON.stringify(receipt), ts)
+      .prepare('INSERT INTO idempotency_keys (caller_id, operation, request_id, payload_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(callerId, operation, requestId, payloadHash, JSON.stringify(receipt), ts)
   }
 }

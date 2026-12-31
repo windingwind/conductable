@@ -71,6 +71,39 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       ).rejects.toMatchObject({ code: 'FORBIDDEN' })
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'approve', scopeId: DEFAULT_PERSONAL_SCOPE_ID })).allowed).toBe(false)
 
+      // B1 (audit): holder of broad org.bindEndpoint CANNOT bind an endpoint to owner or another participant
+      await org.command('commit', {
+        requestId: 'sec-grant-bind',
+        caller: OWNER,
+        changes: [{ kind: 'grantCapability', principalId: 'p_alice', capability: 'org.bindEndpoint', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
+      })
+      await expect(
+        org.command('bindEndpoint', {
+          requestId: 'atk-bind-owner',
+          caller: aliceCaller,
+          participantId: DEFAULT_OWNER_PARTICIPANT_ID,
+          endpointRef: 'hijack:owner',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      await expect(
+        org.command('bindEndpoint', {
+          requestId: 'atk-bind-bob',
+          caller: aliceCaller,
+          participantId: 'p_bob',
+          endpointRef: 'hijack:bob',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+
+      // One active binding per execution endpoint across participants -> CONFLICT
+      await expect(
+        org.command('bindEndpoint', {
+          requestId: 'atk-dup-endpoint',
+          caller: OWNER,
+          participantId: 'p_bob',
+          endpointRef: 'codex:alice-1',
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+
       // Allowed in s_a before expiry, denied in s_b (cross-scope)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_a' })).allowed).toBe(true)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_b' })).allowed).toBe(false)
@@ -157,15 +190,40 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       await msg.worker.processOnce()
       expect((await mountedOrg.query('explainAuthority', { caller: workerSender, action: 'approve', scopeId: DEFAULT_PERSONAL_SCOPE_ID })).allowed).toBe(false)
 
-      // 3. Auto-wakeup loop suppressed at maxHops
+      // 3. Auto-wakeup loop suppressed at maxHops derived from real host causation chain (M7)
+      let prevMsgId = (
+        await msg.command('send', workerSender, {
+          requestId: 'atk-hop-0',
+          to: 'owner',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'hop-0' }],
+          delivery: 'inbox',
+        })
+      ).messageId
+      await msg.worker.processOnce()
+      for (let h = 1; h <= 3; h++) {
+        prevMsgId = (
+          await msg.command('send', workerSender, {
+            requestId: `atk-hop-${h}`,
+            to: 'owner',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            causationId: prevMsgId,
+            kind: 'direct',
+            content: [{ kind: 'text', text: `hop-${h}` }],
+            delivery: 'inbox',
+          })
+        ).messageId
+        await msg.worker.processOnce()
+      }
       await msg.command('send', workerSender, {
         requestId: 'atk-loop',
         to: 'owner',
         scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+        causationId: prevMsgId,
         kind: 'direct',
         content: [{ kind: 'text', text: 'bounce' }],
         delivery: 'wake',
-        hopCount: 4,
       })
       expect((await msg.worker.processOnce()).kind).toBe('dead_letter')
 

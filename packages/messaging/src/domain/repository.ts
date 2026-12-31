@@ -5,7 +5,7 @@
  * enforces explicit-ack-only `processed` transitions, and provides lease-based
  * outbox claiming and IN_DOUBT tracking.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   AckMessageReceiptV1,
@@ -110,6 +110,10 @@ function serializeValidatedContent(content: readonly ContentPartV1[]): string {
   }
 }
 
+function hashPayload(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+}
+
 /** SQLite repository owning durable messages, deliveries, outbox, and wakeup telemetry. */
 export class MessagingRepository {
   private readonly db: DatabaseSync
@@ -120,10 +124,13 @@ export class MessagingRepository {
     this.now = clock
   }
 
-  /** Atomically persist message + delivery (`accepted`) + outbox with `requestId` dedupe. */
+  /** Atomically persist message + delivery (`accepted`) + outbox with transactional `requestId` dedupe. */
   send(sender: AuthenticatedSenderV1, req: SendMessageRequestV1, hookBeforeCommit?: () => void): SendMessageReceiptV1 {
     if ('from' in req) {
       throw new MessagingError('FORBIDDEN', 'payload must not supply sender identity; sender is host-bound')
+    }
+    if ('hopCount' in req) {
+      throw new MessagingError('INVALID', 'payload must not supply hopCount; hopCount is derived by host from causation chain')
     }
     if (!req.requestId.trim() || !req.to.trim() || !req.scopeId.trim()) {
       throw new MessagingError('INVALID', 'requestId, to, and scopeId are required')
@@ -131,6 +138,8 @@ export class MessagingRepository {
     if (!VALID_MESSAGE_KINDS.has(req.kind)) throw new MessagingError('INVALID', `unknown message kind: ${String(req.kind)}`)
     if (!VALID_DELIVERY_MODES.has(req.delivery)) throw new MessagingError('INVALID', `unknown delivery mode: ${String(req.delivery)}`)
     const contentJson = serializeValidatedContent(req.content)
+    const parent = req.causationId ? this.getMessage(req.causationId) : undefined
+    const hopCount = parent ? parent.hopCount + 1 : 0
     return this.insertMessageAndOutbox(sender, 'send', {
       requestId: req.requestId,
       to: req.to,
@@ -142,7 +151,7 @@ export class MessagingRepository {
       contentJson,
       delivery: req.delivery,
       priority: req.priority ?? 0,
-      hopCount: req.hopCount ?? 0,
+      hopCount,
     }, hookBeforeCommit)
   }
 
@@ -181,10 +190,12 @@ export class MessagingRepository {
     if (!req.requestId.trim() || !req.deliveryId.trim()) {
       throw new MessagingError('INVALID', 'requestId and deliveryId are required')
     }
-    const cached = this.getIdempotency<AckMessageReceiptV1>(sender.participantId, 'ack', req.requestId)
-    if (cached) return { ...cached, deduplicated: true }
+    const payloadHash = hashPayload({ deliveryId: req.deliveryId })
 
     return withTransaction(this.db, () => {
+      const cached = this.checkIdempotency<AckMessageReceiptV1>(sender.participantId, 'ack', req.requestId, payloadHash)
+      if (cached) return { ...cached, deduplicated: true }
+
       const row = this.db.prepare('SELECT * FROM deliveries WHERE id = ?').get(req.deliveryId) as DeliveryRow | undefined
       if (!row) throw new MessagingError('NOT_FOUND', `delivery not found: ${req.deliveryId}`)
       if (row.recipient_id !== sender.participantId) {
@@ -196,7 +207,7 @@ export class MessagingRepository {
       const ts = this.now()
       this.db.prepare("UPDATE deliveries SET state = 'processed', updated_at = ? WHERE id = ?").run(ts, req.deliveryId)
       const receipt: AckMessageReceiptV1 = { deliveryId: req.deliveryId, state: 'processed', deduplicated: false }
-      this.saveIdempotency(sender.participantId, 'ack', req.requestId, receipt, ts)
+      this.saveIdempotency(sender.participantId, 'ack', req.requestId, payloadHash, receipt, ts)
       return receipt
     })
   }
@@ -277,6 +288,7 @@ export class MessagingRepository {
     expectedClaimedUntil: number,
     endpointRef: string,
     ts: number,
+    batchParentId?: DeliveryId,
   ): boolean {
     return withTransaction(this.db, () => {
       const outboxRes = this.db
@@ -284,8 +296,10 @@ export class MessagingRepository {
         .run(outboxId, expectedClaimedUntil)
       if (Number(outboxRes.changes) === 0) return false
       this.db
-        .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?")
-        .run(endpointRef, ts, deliveryId)
+        .prepare(
+          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?",
+        )
+        .run(endpointRef, batchParentId ?? null, ts, deliveryId)
       return true
     })
   }
@@ -406,25 +420,32 @@ export class MessagingRepository {
     })
   }
 
-  /** List all deliveries currently in `IN_DOUBT` state for reconciliation. */
+  /** List top-level deliveries currently in `IN_DOUBT` state for reconciliation (batch peers settle with primary). */
   listInDoubt(): DeliveryRecordV1[] {
-    const rows = this.db.prepare("SELECT * FROM deliveries WHERE state = 'IN_DOUBT' ORDER BY updated_at ASC").all() as unknown as DeliveryRow[]
+    const rows = this.db
+      .prepare("SELECT * FROM deliveries WHERE state = 'IN_DOUBT' AND batch_parent_id IS NULL ORDER BY updated_at ASC")
+      .all() as unknown as DeliveryRow[]
     return rows.map(rowToDelivery)
   }
 
-  /** Resolve an `IN_DOUBT` delivery after reconciliation evidence arrives. */
+  /** Resolve an `IN_DOUBT` delivery AND all of its batch peers atomically after reconciliation evidence arrives. */
   resolveInDoubt(deliveryId: DeliveryId, nextState: 'delivered' | 'dead_letter', detail: string | undefined, ts: number): void {
     withTransaction(this.db, () => {
-      if (nextState === 'delivered') {
-        this.db
-          .prepare("UPDATE deliveries SET state = 'delivered', external_receipt_id = ?, updated_at = ? WHERE id = ? AND state = 'IN_DOUBT'")
-          .run(detail ?? null, ts, deliveryId)
-        this.db.prepare("UPDATE outbox SET status = 'done' WHERE delivery_id = ?").run(deliveryId)
-      } else {
-        this.db
-          .prepare("UPDATE deliveries SET state = 'dead_letter', last_error_code = ?, updated_at = ? WHERE id = ? AND state = 'IN_DOUBT'")
-          .run(detail ?? 'reconcile-failed', ts, deliveryId)
-        this.db.prepare("UPDATE outbox SET status = 'dead_letter' WHERE delivery_id = ?").run(deliveryId)
+      const groupRows = this.db
+        .prepare("SELECT id FROM deliveries WHERE state = 'IN_DOUBT' AND (id = ? OR batch_parent_id = ?)")
+        .all(deliveryId, deliveryId) as Array<{ id: string }>
+      for (const row of groupRows) {
+        if (nextState === 'delivered') {
+          this.db
+            .prepare("UPDATE deliveries SET state = 'delivered', external_receipt_id = ?, last_error_code = NULL, updated_at = ? WHERE id = ?")
+            .run(detail ?? null, ts, row.id)
+          this.db.prepare("UPDATE outbox SET status = 'done' WHERE delivery_id = ?").run(row.id)
+        } else {
+          this.db
+            .prepare("UPDATE deliveries SET state = 'dead_letter', last_error_code = ?, updated_at = ? WHERE id = ?")
+            .run(detail ?? 'reconcile-failed', ts, row.id)
+          this.db.prepare("UPDATE outbox SET status = 'dead_letter' WHERE delivery_id = ?").run(row.id)
+        }
       }
     })
   }
@@ -460,10 +481,22 @@ export class MessagingRepository {
     },
     hookBeforeCommit?: () => void,
   ): SendMessageReceiptV1 {
-    const cached = this.getIdempotency<SendMessageReceiptV1>(sender.participantId, operation, fields.requestId)
-    if (cached) return { ...cached, deduplicated: true }
+    const payloadHash = hashPayload({
+      to: fields.to,
+      scopeId: fields.scopeId,
+      taskId: fields.taskId ?? null,
+      replyTo: fields.replyTo ?? null,
+      causationId: fields.causationId ?? null,
+      kind: fields.kind,
+      contentJson: fields.contentJson,
+      delivery: fields.delivery,
+      priority: fields.priority,
+    })
 
     return withTransaction(this.db, () => {
+      const cached = this.checkIdempotency<SendMessageReceiptV1>(sender.participantId, operation, fields.requestId, payloadHash)
+      if (cached) return { ...cached, deduplicated: true }
+
       const ts = this.now()
       const messageId = `msg_${randomUUID()}`
       const deliveryId = `del_${randomUUID()}`
@@ -490,29 +523,40 @@ export class MessagingRepository {
         )
       this.db
         .prepare(
-          "INSERT INTO deliveries (id, message_id, recipient_id, endpoint_ref, state, attempts, next_attempt_at, claimed_until, external_receipt_id, last_error_code, created_at, updated_at) VALUES (?, ?, ?, NULL, 'accepted', 0, ?, NULL, NULL, NULL, ?, ?)",
+          "INSERT INTO deliveries (id, message_id, recipient_id, endpoint_ref, batch_parent_id, state, attempts, next_attempt_at, claimed_until, external_receipt_id, last_error_code, created_at, updated_at) VALUES (?, ?, ?, NULL, NULL, 'accepted', 0, ?, NULL, NULL, NULL, ?, ?)",
         )
         .run(deliveryId, messageId, fields.to, ts, ts, ts)
       this.db
         .prepare("INSERT INTO outbox (id, delivery_id, status, priority, next_attempt_at, claimed_until, created_at) VALUES (?, ?, 'pending', ?, ?, NULL, ?)")
         .run(`out_${randomUUID()}`, deliveryId, fields.priority, ts, ts)
       const receipt: SendMessageReceiptV1 = { messageId, deliveryId, state: 'accepted', deduplicated: false }
-      this.saveIdempotency(sender.participantId, operation, fields.requestId, receipt, ts)
+      this.saveIdempotency(sender.participantId, operation, fields.requestId, payloadHash, receipt, ts)
       if (hookBeforeCommit) hookBeforeCommit()
       return receipt
     })
   }
 
-  private getIdempotency<T>(callerId: string, operation: string, requestId: string): T | undefined {
+  private checkIdempotency<T>(callerId: string, operation: string, requestId: string, payloadHash: string): T | undefined {
     const row = this.db
-      .prepare('SELECT receipt_json FROM idempotency_keys WHERE caller_id = ? AND operation = ? AND request_id = ?')
-      .get(callerId, operation, requestId) as { receipt_json: string } | undefined
-    return row ? (JSON.parse(row.receipt_json) as T) : undefined
+      .prepare('SELECT payload_hash, receipt_json FROM idempotency_keys WHERE caller_id = ? AND operation = ? AND request_id = ?')
+      .get(callerId, operation, requestId) as { payload_hash: string; receipt_json: string } | undefined
+    if (!row) return undefined
+    if (row.payload_hash !== payloadHash) {
+      throw new MessagingError('CONFLICT', `requestId ${requestId} reused with different payload`, { requestId, operation })
+    }
+    return JSON.parse(row.receipt_json) as T
   }
 
-  private saveIdempotency(callerId: string, operation: string, requestId: string, receipt: unknown, ts: number): void {
+  private saveIdempotency(
+    callerId: string,
+    operation: string,
+    requestId: string,
+    payloadHash: string,
+    receipt: unknown,
+    ts: number,
+  ): void {
     this.db
-      .prepare('INSERT INTO idempotency_keys (caller_id, operation, request_id, receipt_json, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(callerId, operation, requestId, JSON.stringify(receipt), ts)
+      .prepare('INSERT INTO idempotency_keys (caller_id, operation, request_id, payload_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(callerId, operation, requestId, payloadHash, JSON.stringify(receipt), ts)
   }
 }

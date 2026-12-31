@@ -187,6 +187,36 @@ function runQuery(state: ServiceState, name: string, params?: unknown): unknown 
   }
 }
 
+function authorizeBindEndpoint(state: ServiceState, req: BindEndpointRequestV1): void {
+  const decision = runExplainAuthority(state, {
+    caller: req.caller,
+    action: 'org.bindEndpoint',
+    scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+    resourceRef: req.participantId,
+    targetParticipantId: req.participantId,
+  })
+  if (!decision.allowed) {
+    throw new OrganizationError('FORBIDDEN', `caller ${req.caller.participantId} denied org.bindEndpoint for ${req.participantId}`, {
+      auditId: decision.auditId,
+      reason: decision.reason,
+    })
+  }
+  // B1: non-owner with broad org.bindEndpoint cannot bind endpoints onto another participant (especially owner)
+  // unless it holds an explicit resource-scoped allow grant targeting that exact participant.
+  if (req.caller.participantId !== DEFAULT_OWNER_PARTICIPANT_ID && req.participantId !== req.caller.participantId) {
+    if (req.participantId === DEFAULT_OWNER_PARTICIPANT_ID) {
+      throw new OrganizationError('FORBIDDEN', 'non-owner cannot bind an endpoint to owner')
+    }
+    const grants = state.repository.listGrants({ principalId: req.caller.participantId, now: state.now() })
+    const hasTargetedGrant = grants.some(
+      g => g.effect === 'allow' && g.capability === 'org.bindEndpoint' && g.resourceRef === req.participantId,
+    )
+    if (!hasTargetedGrant) {
+      throw new OrganizationError('FORBIDDEN', `caller ${req.caller.participantId} lacks authority over participant ${req.participantId}`)
+    }
+  }
+}
+
 function runCommand(state: ServiceState, name: string, params: unknown): unknown {
   switch (name) {
     case 'commit': {
@@ -198,7 +228,7 @@ function runCommand(state: ServiceState, name: string, params: unknown): unknown
     }
     case 'bindEndpoint': {
       const req = params as BindEndpointRequestV1
-      assertAuthorized(state, req.caller, 'org.bindEndpoint', DEFAULT_PERSONAL_SCOPE_ID)
+      authorizeBindEndpoint(state, req)
       const binding = state.repository.bindEndpoint(req)
       emitEvent(state, { kind: 'endpointBound', binding })
       return binding

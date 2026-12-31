@@ -64,6 +64,7 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
             const outcome = await service.worker.processOnce()
             if (outcome.kind === 'idle' || outcome.kind === 'deferred') break
           }
+          if (!stopped) await service.worker.reconcileInDoubt()
         } catch (err) {
           ctx.logger?.warn?.(`conductable-messaging worker error: ${err instanceof Error ? err.name : 'unknown'}`)
         } finally {

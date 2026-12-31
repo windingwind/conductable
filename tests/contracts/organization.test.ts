@@ -63,28 +63,48 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         }),
       ).rejects.toMatchObject({ code: 'INVALID' })
 
+      const changes: OrganizationChangeV1[] = [
+        { kind: 'createParticipant', ref: 'lead', participantKind: 'agent', name: 'Research Lead' },
+        { kind: 'createScope', ref: 'proj', name: 'Project Alpha', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+        { kind: 'addMember', memberId: 'lead', scopeId: 'proj' },
+      ]
       const receipt = await service.command('commit', {
         requestId: 'org-03-commit-1',
         caller: OWNER,
         expectedRevision: 1,
-        changes: [
-          { kind: 'createParticipant', ref: 'lead', participantKind: 'agent', name: 'Research Lead' },
-          { kind: 'createScope', ref: 'proj', name: 'Project Alpha', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
-          { kind: 'addMember', memberId: 'lead', scopeId: 'proj' },
-        ],
+        changes,
       })
       expect(receipt.appliedCount).toBe(3)
       expect(receipt.deduplicated).toBe(false)
       expect(receipt.createdIds.lead).toBeDefined()
       expect(receipt.createdIds.proj).toBeDefined()
 
+      // m5: same requestId + identical payload -> deduplicated; different payload -> CONFLICT
       const dup = await service.command('commit', {
         requestId: 'org-03-commit-1',
         caller: OWNER,
         expectedRevision: 1,
-        changes: [],
+        changes,
       })
       expect(dup.deduplicated).toBe(true)
+
+      await expect(
+        service.command('commit', {
+          requestId: 'org-03-commit-1',
+          caller: OWNER,
+          expectedRevision: 1,
+          changes: [],
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+      // m4: SQLite foreign-key error maps to stable v1 NOT_FOUND (never raw ERR_SQLITE_ERROR)
+      await expect(
+        service.command('commit', {
+          requestId: 'org-03-fk',
+          caller: OWNER,
+          changes: [{ kind: 'addMember', memberId: 'nonexistent_participant', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
+        }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
       expect((await service.query('audit', { callerId: OWNER.participantId })).length).toBeGreaterThanOrEqual(1)
     } finally {
       db.close()
