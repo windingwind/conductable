@@ -150,6 +150,8 @@ export interface SnapshotReconcileOptions {
   readonly preserveLiveIds?: ReadonlySet<SessionId>
   /** Pending-request deltas (`request.opened`/`updated`/`closed`) observed during `discover()` to merge onto snapshots. */
   readonly pendingDeltas?: ReadonlyMap<SessionId, ReadonlyMap<string, PendingRequest | 'closed'>>
+  /** When true (full `discover()` resync), sessions omitted from `observations` lose their current-epoch confirmation. */
+  readonly fullScan?: boolean
 }
 
 function mergePendingDeltas(
@@ -182,13 +184,24 @@ export function applySnapshotReconcile(
   const preserveLive = options?.preserveLiveIds
   const pendingDeltas = options?.pendingDeltas
 
+  const seenIds = new Set<SessionId>()
   for (const obs of observations) {
     if (obs.ref.providerInstanceId !== providerId) continue
+    seenIds.add(obs.ref.id)
     if (!preserveLive?.has(obs.ref.id)) {
       sessions.set(obs.ref.id, mergePendingDeltas(obs, pendingDeltas?.get(obs.ref.id)))
     }
     if (sessions.has(obs.ref.id)) {
       confirmedEpochs.set(obs.ref.id, registrationEpoch)
+    }
+  }
+
+  if (options?.fullScan) {
+    for (const [id, obs] of sessions) {
+      if (obs.ref.providerInstanceId !== providerId) continue
+      if (!seenIds.has(id) && !preserveLive?.has(id)) {
+        confirmedEpochs.delete(id)
+      }
     }
   }
 

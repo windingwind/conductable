@@ -123,7 +123,9 @@ class SessionRuntime {
     this.repo = options?.repository ?? new InMemorySessionRepository()
     this.clock = options?.clock ?? nowIsoTimestamp
     if (options?.logger) this.logger = options.logger
-    this.ledger = new CommandLedger(this.repo, this.clock)
+    this.ledger = new CommandLedger(this.repo, this.clock, (deferredEvent, namespace) => {
+      this.broadcast(deferredEvent, namespace)
+    })
     this.registry = new ProviderRegistry(SESSION_API_VERSION, this.repo)
     this.state = createProjectionState(this.repo.listSessions())
   }
@@ -247,6 +249,7 @@ class SessionRuntime {
       applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
         preserveLiveIds: scan.fullTouched,
         pendingDeltas: scan.pendingDeltas,
+        fullScan: true,
       }),
     )
     scan.status = 'ready'
@@ -313,6 +316,7 @@ class SessionRuntime {
         event.sessionRef?.id,
         event.outcome,
         event.error,
+        event,
       )
       if (settled) {
         this.broadcast({ ...event, requestId: settled.callerRequestId }, settled.namespace)

@@ -25,11 +25,12 @@ describe('CommandLedger (ADR-0007 §7)', () => {
     const d1 = await commandPayloadDigest('create', { requestId: 'req-1', title: 'same' })
     const d2 = await commandPayloadDigest('create', { requestId: 'req-1', title: 'other' })
 
-    const rA = ledger.reserve({ namespace: NS_A, requestId: asRequestId('req-1'), operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d1 })
-    const rB = ledger.reserve({ namespace: NS_B, requestId: asRequestId('req-1'), operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d1 })
-    expect(rA.correlationId).not.toBe(rB.correlationId)
-    rA.finishAccepted()
-    rB.finishAccepted()
+    const cA = ledger.reserve({ namespace: NS_A, requestId: asRequestId('req-1'), operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d1 })
+    const cB = ledger.reserve({ namespace: NS_B, requestId: asRequestId('req-1'), operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d1 })
+    if (cA.kind !== 'reserved' || cB.kind !== 'reserved') throw new TypeError('expected reserved')
+    expect(cA.handle.correlationId).not.toBe(cB.handle.correlationId)
+    cA.handle.finishAccepted()
+    cB.handle.finishAccepted()
 
     const replayA = await ledger.lookup({ namespace: NS_A, requestId: asRequestId('req-1'), payloadDigest: d1 })
     expect(replayA?.ok && replayA.value.replayed).toBe(true)
@@ -43,7 +44,9 @@ describe('CommandLedger (ADR-0007 §7)', () => {
     const ledger = new CommandLedger(repo)
     const d = await commandPayloadDigest('send', { requestId: 'req-2', content: 'hi' })
 
-    const handle = ledger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-2'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    const claim = ledger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-2'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    if (claim.kind !== 'reserved') throw new TypeError('expected reserved')
+    const handle = claim.handle
     expect(repo.getLedger(NS_OWNER, asRequestId('req-2'))?.record.state).toBe('reserved')
 
     // Concurrent lookup awaits the shared promise and marks replayed: true.
@@ -70,8 +73,10 @@ describe('CommandLedger (ADR-0007 §7)', () => {
     // Pre-command unknown ID is ignored.
     expect(ledger.settle(futureCorr, PROVIDER, 1, SESSION, 'completed')).toBeUndefined()
 
-    const handle = ledger.reserve({ namespace: NS_OWNER, requestId: reqId, operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
-    handle.markDispatched()
+    const claim = ledger.reserve({ namespace: NS_OWNER, requestId: reqId, operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    if (claim.kind !== 'reserved') throw new TypeError('expected reserved')
+    const handle = claim.handle
+    expect(handle.markDispatched()).toBe(true)
 
     // Wrong session, wrong epoch, wrong provider are all ignored.
     expect(ledger.settle(handle.correlationId, PROVIDER, 1, SESSION_B, 'completed')).toBeUndefined()
@@ -81,14 +86,17 @@ describe('CommandLedger (ADR-0007 §7)', () => {
     handle.finishAccepted()
     expect(ledger.getRecord(NS_OWNER, reqId)?.state).toBe('dispatched')
 
-    // Matching (provider, epoch, session) settles cleanly.
+    // Matching (provider, epoch, session) settles cleanly; contradictory later settlement on terminal record is rejected.
     const settled = ledger.settle(handle.correlationId, PROVIDER, 1, SESSION, 'completed')
     expect(settled?.record.state).toBe('completed')
     expect(settled?.callerRequestId).toBe(reqId)
+    expect(ledger.settle(handle.correlationId, PROVIDER, 1, SESSION, 'failed', conductableError('UNAVAILABLE', 'late'))).toBeUndefined()
+    expect(ledger.getRecord(NS_OWNER, reqId)?.state).toBe('completed')
 
     // Failure error stored cleanly.
-    const failHandle = ledger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-fail'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
-    failHandle.finishFailed(conductableError('FORBIDDEN', 'denied'))
+    const failClaim = ledger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-fail'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    if (failClaim.kind !== 'reserved') throw new TypeError('expected reserved')
+    failClaim.handle.finishFailed(conductableError('FORBIDDEN', 'denied'))
     expect(ledger.getRecord(NS_OWNER, asRequestId('req-fail'))?.state).toBe('failed')
   })
 })

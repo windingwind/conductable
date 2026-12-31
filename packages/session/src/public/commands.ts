@@ -12,6 +12,7 @@ import {
   isConductableErrorV1,
   isNonEmptyString,
   isPlainRecord,
+  ok,
   toConductableError,
   type ConductableErrorV1,
   type IsoTimestamp,
@@ -37,7 +38,12 @@ import {
   type ToolAttachmentRef,
   type ToolAttachmentResolverV1,
 } from '@conductable/api-v1/session'
-import { deriveFollowupCorrelationId, type CommandLedger } from '../domain/ledger.js'
+import {
+  deriveFollowupCorrelationId,
+  type CommandLedger,
+  type LedgerReservationHandle,
+  type LedgerReserveResult,
+} from '../domain/ledger.js'
 import { checkOwnershipForCommand } from '../domain/policy.js'
 import type { SessionProjectionState } from '../domain/reducer.js'
 import type { ActiveProviderEntry, ProviderRegistry } from '../domain/registry.js'
@@ -65,8 +71,40 @@ export interface CommandContext {
 }
 
 function providerSupports(entry: ActiveProviderEntry, cap: string): boolean {
-  if (entry.capabilities.includes(cap)) return true
-  return entry.implementation.describe().supportedCapabilities.includes(cap)
+  return entry.capabilities.includes(cap) && entry.implementation.describe().supportedCapabilities.includes(cap)
+}
+
+function requiredCapabilityForSessionCommand(
+  cmd: RuntimeCommandV1,
+  obs: SessionObservation,
+): string | undefined {
+  switch (cmd.kind) {
+    case 'resume':
+      return 'session.resume'
+    case 'send':
+      return 'session.send'
+    case 'steer':
+      return 'session.steer'
+    case 'interrupt':
+      return 'session.interrupt'
+    case 'detach':
+      return 'session.detach'
+    case 'resolveRequest': {
+      const pending = obs.pendingRequests.find(r => r.nativeRequestId === cmd.nativeRequestId && r.status === 'pending')
+      if (pending?.kind === 'approval') return 'request.approval'
+      if (pending?.kind === 'question') return 'request.question'
+      return undefined
+    }
+  }
+}
+
+async function resolveReserveConflictOrJoin(
+  claim: Exclude<LedgerReserveResult, { readonly kind: 'reserved' }>,
+): Promise<ResultV1<SessionCommandReceiptV1>> {
+  if (claim.kind === 'conflict') return fail(claim.error)
+  if (claim.kind === 'replayed') return claim.receipt
+  const res = await claim.promise
+  return res.ok ? ok({ ...res.value, replayed: true }) : res
 }
 
 function checkResolveRequestBinding(
@@ -156,17 +194,9 @@ async function executeCreateDispatched(
   principal: AccessPrincipalV1,
   provider: ActiveProviderEntry,
   value: CreateSessionInputV1,
-  payloadDigest: PayloadDigest,
+  reservation: LedgerReservationHandle,
 ): Promise<ResultV1<SessionCommandReceiptV1>> {
   const resolver = value.toolAttachmentRef ? ctx.getToolAttachmentResolver() : undefined
-  const reservation = ctx.ledger.reserve({
-    namespace: principal.namespace,
-    requestId: value.requestId,
-    operation: 'create',
-    providerInstanceId: provider.id,
-    dispatchEpoch: provider.epoch,
-    payloadDigest,
-  })
 
   let resolvedAttachment: ResolvedToolAttachmentV1 | undefined
   if (value.toolAttachmentRef && resolver) {
@@ -199,7 +229,13 @@ async function executeCreateDispatched(
     ? { toolAttachment: resolvedAttachment }
     : undefined
 
-  reservation.markDispatched()
+  // Re-check registration currency and reservation transition immediately before provider I/O.
+  const current = ctx.registry.get(provider.id)
+  if (!current || current.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id) || !reservation.markDispatched()) {
+    if (value.toolAttachmentRef && resolver) await safeRelease(ctx, resolver, value.toolAttachmentRef)
+    return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration changed or command became in-doubt before dispatch'))
+  }
+
   let spiReceipt
   try {
     spiReceipt = await provider.implementation.create(providerInput, dispatchOpts)
@@ -238,6 +274,10 @@ async function executeCreateDispatched(
   await ctx.onSessionCreated(provider.id, normalizedCreated)
 
   if (heldPrompt !== undefined) {
+    const currentForPrompt = ctx.registry.get(provider.id)
+    if (!currentForPrompt || currentForPrompt.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id)) {
+      return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration changed before held initialPrompt dispatch'))
+    }
     try {
       const sendRes = await provider.implementation.execute(
         normalizedCreated.sessionRef,
@@ -300,21 +340,37 @@ export async function handleCreateCommand(
   if (!provider || !ctx.isProviderReconciled(pid)) {
     return fail(conductableError('UNAVAILABLE', `Provider unavailable: ${pid}`))
   }
-  // Prompt-less creates require session.createEmpty BEFORE any ledger reservation.
-  if (value.initialPrompt === undefined && !providerSupports(provider, 'session.createEmpty')) {
+  // Check requested operation and effective provider input capabilities BEFORE any ledger reservation.
+  if (!providerSupports(provider, 'session.create')) {
+    return fail(conductableError('UNSUPPORTED', `Provider '${pid}' does not support session.create`))
+  }
+  const effectivePromptless = value.initialPrompt === undefined || value.toolAttachmentRef !== undefined
+  if (effectivePromptless && !providerSupports(provider, 'session.createEmpty')) {
     return fail(conductableError('UNSUPPORTED', `Provider '${pid}' does not support prompt-less create (session.createEmpty)`))
   }
   if (value.toolAttachmentRef !== undefined) {
     if (!providerSupports(provider, 'session.toolAttachment')) {
       return fail(conductableError('UNSUPPORTED', `Provider '${pid}' does not support session.toolAttachment`))
     }
+    if (value.initialPrompt !== undefined && !providerSupports(provider, 'session.send')) {
+      return fail(conductableError('UNSUPPORTED', `Provider '${pid}' does not support session.send for held initialPrompt`))
+    }
     if (!ctx.getToolAttachmentResolver()) {
       return fail(conductableError('UNAVAILABLE', 'ToolAttachmentResolverV1 is not registered'))
     }
   }
 
-  // 4-6. Reserve -> dispatch -> settle
-  return executeCreateDispatched(ctx, principal, provider, value, digestRes.value)
+  // 4-6. Atomically claim or join -> dispatch -> settle
+  const claim = ctx.ledger.reserve({
+    namespace: principal.namespace,
+    requestId: value.requestId,
+    operation: 'create',
+    providerInstanceId: provider.id,
+    dispatchEpoch: provider.epoch,
+    payloadDigest: digestRes.value,
+  })
+  if (claim.kind !== 'reserved') return resolveReserveConflictOrJoin(claim)
+  return executeCreateDispatched(ctx, principal, provider, value, claim.handle)
 }
 
 async function executeSessionDispatched(
@@ -323,19 +379,10 @@ async function executeSessionDispatched(
   provider: ActiveProviderEntry,
   obs: SessionObservation,
   cmd: RuntimeCommandV1,
-  payloadDigest: PayloadDigest,
+  reservation: LedgerReservationHandle,
   toolAttachmentRef: ToolAttachmentRef | undefined,
 ): Promise<ResultV1<SessionCommandReceiptV1>> {
   const resolver = ctx.getToolAttachmentResolver()
-  const reservation = ctx.ledger.reserve({
-    namespace: principal.namespace,
-    requestId: cmd.requestId,
-    operation: cmd.kind,
-    providerInstanceId: provider.id,
-    dispatchEpoch: provider.epoch,
-    payloadDigest,
-    sessionId: obs.ref.id,
-  })
 
   let resolvedAttachment: ResolvedToolAttachmentV1 | undefined
   if (toolAttachmentRef && resolver) {
@@ -365,7 +412,13 @@ async function executeSessionDispatched(
     ? { toolAttachment: resolvedAttachment }
     : undefined
 
-  reservation.markDispatched()
+  // Re-check registration currency and reservation transition immediately before provider I/O.
+  const current = ctx.registry.get(provider.id)
+  if (!current || current.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id) || !reservation.markDispatched()) {
+    if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
+    return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration changed or command became in-doubt before dispatch'))
+  }
+
   let spiReceipt
   try {
     spiReceipt = await provider.implementation.execute(obs.ref, { ...cmd, requestId: reservation.correlationId }, dispatchOpts)
@@ -459,6 +512,14 @@ export async function handleSessionCommand(
   )
   if (ownershipErr) return fail(ownershipErr)
 
+  const requiredCap = requiredCapabilityForSessionCommand(cmd, obs)
+  if (requiredCap && !providerSupports(provider, requiredCap)) {
+    return fail(conductableError('UNSUPPORTED', `Provider '${provider.id}' does not support ${requiredCap}`))
+  }
+  if (cmd.kind === 'resume' && cmd.adopt === true && !providerSupports(provider, 'session.adopt')) {
+    return fail(conductableError('UNSUPPORTED', `Provider '${provider.id}' does not support session.adopt`))
+  }
+
   if (cmd.kind === 'resolveRequest') {
     const bindingErr = checkResolveRequestBinding(obs, cmd, ctx.clock())
     if (bindingErr) return fail(bindingErr)
@@ -475,6 +536,16 @@ export async function handleSessionCommand(
     }
   }
 
-  // 4-6. Reserve -> dispatch -> settle
-  return executeSessionDispatched(ctx, principal, provider, obs, cmd, digestRes.value, toolAttachmentRef)
+  // 4-6. Atomically claim or join -> dispatch -> settle
+  const claim = ctx.ledger.reserve({
+    namespace: principal.namespace,
+    requestId: cmd.requestId,
+    operation: cmd.kind,
+    providerInstanceId: provider.id,
+    dispatchEpoch: provider.epoch,
+    payloadDigest: digestRes.value,
+    sessionId: obs.ref.id,
+  })
+  if (claim.kind !== 'reserved') return resolveReserveConflictOrJoin(claim)
+  return executeSessionDispatched(ctx, principal, provider, obs, cmd, claim.handle, toolAttachmentRef)
 }

@@ -25,33 +25,46 @@ export function timingSafeEqualSecret(candidate: string, expected: string): bool
   return timingSafeEqual(a, b)
 }
 
+const MIN_SECRET_LENGTH = 32
+
 /** File-backed local owner secret stored with mode 0600 inside a 0700 parent directory. */
 export class FileOwnerSecretStore implements OwnerSecretStore {
   private cached: string | null = null
 
   constructor(private readonly filePath: string) {}
 
+  private writeSecret(secret: string, flag: 'wx' | 'w'): string {
+    writeFileSync(this.filePath, `${secret}\n`, { encoding: 'utf8', mode: 0o600, flag })
+    chmodSync(this.filePath, 0o600)
+    this.cached = secret
+    return secret
+  }
+
   getOrCreateSecret(): string {
     if (this.cached !== null) return this.cached
     if (existsSync(this.filePath)) {
+      chmodSync(this.filePath, 0o600)
       const existing = readFileSync(this.filePath, 'utf8').trim()
-      if (existing.length > 0) {
+      if (existing.length >= MIN_SECRET_LENGTH) {
         this.cached = existing
         return existing
       }
+      // Pre-existing empty or undersized file: replace with a fresh 256-bit secret at mode 0600.
+      return this.writeSecret(generateOwnerSecret(), 'w')
     }
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 })
     const secret = generateOwnerSecret()
     try {
-      writeFileSync(this.filePath, `${secret}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-      chmodSync(this.filePath, 0o600)
-      this.cached = secret
-      return secret
+      return this.writeSecret(secret, 'wx')
     } catch {
-      // Another startup racer created the file first; read the persisted value.
+      // Another startup racer created the file first; enforce 0600 and validate length.
+      chmodSync(this.filePath, 0o600)
       const raced = readFileSync(this.filePath, 'utf8').trim()
-      this.cached = raced
-      return raced
+      if (raced.length >= MIN_SECRET_LENGTH) {
+        this.cached = raced
+        return raced
+      }
+      return this.writeSecret(secret, 'w')
     }
   }
 }

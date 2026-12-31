@@ -1,7 +1,7 @@
 /**
  * Unit tests for `AccessServiceV1` (ADR-0007 §3-5, §9) and `FileOwnerSecretStore` (mode 0600).
  */
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -47,6 +47,36 @@ describe('AccessServiceV1', () => {
       if (!ext.ok) expect(ext.error.code).toBe('UNAVAILABLE')
 
       access.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('tightens mode 0600 and replaces pre-existing short or empty owner.secret files so localOwner authenticates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-owner-secret-repair-'))
+    try {
+      // Minor 1: pre-existing short file with mode 0644 -> tightened to 0600 and replaced with 256-bit secret.
+      const shortPath = join(dir, 'short.secret')
+      writeFileSync(shortPath, 'abc\n', { encoding: 'utf8', mode: 0o644 })
+      chmodSync(shortPath, 0o644)
+      const access1 = createAccessService({ ownerSecretStore: new FileOwnerSecretStore(shortPath) })
+      const secret1 = access1.getOwnerSecret()
+      expect(secret1).not.toBe('abc')
+      expect(secret1.length).toBeGreaterThanOrEqual(32)
+      expect(statSync(shortPath).mode & 0o777).toBe(0o600)
+      expect((await access1.authenticate({ kind: 'localOwner', secret: secret1 })).ok).toBe(true)
+      access1.dispose()
+
+      // Minor 2: pre-existing empty file -> recovered with a valid secret so localOwner authenticates.
+      const emptyPath = join(dir, 'empty.secret')
+      writeFileSync(emptyPath, '', { encoding: 'utf8', mode: 0o644 })
+      chmodSync(emptyPath, 0o644)
+      const access2 = createAccessService({ ownerSecretStore: new FileOwnerSecretStore(emptyPath) })
+      const secret2 = access2.getOwnerSecret()
+      expect(secret2.length).toBeGreaterThanOrEqual(32)
+      expect(statSync(emptyPath).mode & 0o777).toBe(0o600)
+      expect((await access2.authenticate({ kind: 'localOwner', secret: secret2 })).ok).toBe(true)
+      access2.dispose()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

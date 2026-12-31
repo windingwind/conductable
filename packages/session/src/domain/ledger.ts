@@ -23,6 +23,7 @@ import {
 import type {
   CreateSessionReceiptDataV1,
   ProviderInstanceId,
+  RuntimeEventV1,
   SessionCommandOperation,
   SessionCommandReceiptV1,
   SessionCommandRecordV1,
@@ -59,15 +60,25 @@ export interface SettledCommandInfo {
   readonly record: SessionCommandRecordV1
 }
 
+/** Result of atomically claiming or joining a ledger reservation (M2). */
+export type LedgerReserveResult =
+  | { readonly kind: 'reserved'; readonly handle: LedgerReservationHandle }
+  | { readonly kind: 'joined'; readonly promise: Promise<ResultV1<SessionCommandReceiptV1>> }
+  | { readonly kind: 'replayed'; readonly receipt: ResultV1<SessionCommandReceiptV1> }
+  | { readonly kind: 'conflict'; readonly error: ConductableErrorV1 }
+
 /** Handle returned by `CommandLedger.reserve` for driving the `reserved -> dispatched -> settled` lifecycle. */
 export interface LedgerReservationHandle {
   /** Deterministic provider-facing correlation ID (never the caller's raw `requestId`). */
   readonly correlationId: RequestId
   /** Shared promise resolved when this reservation completes or fails (reused by concurrent duplicates). */
   readonly promise: Promise<ResultV1<SessionCommandReceiptV1>>
-  /** Transitions the persisted record from `reserved` to `dispatched`. */
-  markDispatched(): void
-  /** Finalizes the reservation after provider acceptance, applying any early settlement or reload `in-doubt`. */
+  /**
+   * Transitions the persisted record from `reserved` to `dispatched`.
+   * Returns `false` if the reservation was already marked `in-doubt`/reloaded and must not be dispatched.
+   */
+  markDispatched(): boolean
+  /** Finalizes the reservation after provider acceptance, applying any matching early settlement or reload `in-doubt`. */
   finishAccepted(update?: {
     readonly sessionId?: SessionId
     readonly created?: CreateSessionReceiptDataV1
@@ -82,7 +93,9 @@ export interface LedgerReservationHandle {
 interface ValidatedSettlement {
   readonly outcome: 'completed' | 'failed' | 'in-doubt'
   readonly updatedAt: IsoTimestamp
+  readonly sessionId?: SessionId
   readonly error?: ConductableErrorV1
+  readonly deferredEvent?: Extract<RuntimeEventV1, { readonly kind: 'command.settled' }>
 }
 
 interface InFlightEntry {
@@ -115,6 +128,10 @@ export class CommandLedger {
   constructor(
     private readonly repo: SessionRepository,
     private readonly clock: () => IsoTimestamp = nowIsoTimestamp,
+    private readonly onDeferredSettlement?: (
+      event: Extract<RuntimeEventV1, { readonly kind: 'command.settled' }>,
+      namespace: IdentityNamespace,
+    ) => void,
   ) {
     this.recoverUnresolved()
   }
@@ -166,11 +183,41 @@ export class CommandLedger {
   }
 
   /**
-   * Synchronously persists a `reserved` record and publishes the shared in-flight promise BEFORE
-   * entering provider or tool-resolver code (ADR-0007 §7 step 4, M2).
+   * Synchronously claims a new `reserved` entry or returns an existing in-flight/persisted entry
+   * (joining on digest match, returning `conflict` on mismatch) BEFORE entering provider code (M2).
    */
-  reserve(meta: LedgerReservationMeta): LedgerReservationHandle {
+  reserve(meta: LedgerReservationMeta): LedgerReserveResult {
     const composite = makeLedgerKey(meta.namespace, meta.requestId)
+    const incomingKey: LedgerKeyV1 = {
+      namespace: meta.namespace,
+      requestId: meta.requestId,
+      payloadDigest: meta.payloadDigest,
+    }
+    const existingActive = this.inFlight.get(composite)
+    if (existingActive) {
+      const storedKey: LedgerKeyV1 = {
+        namespace: existingActive.meta.namespace,
+        requestId: existingActive.meta.requestId,
+        payloadDigest: existingActive.meta.payloadDigest,
+      }
+      if (matchLedgerKey(storedKey, incomingKey) === 'conflict') {
+        return { kind: 'conflict', error: ledgerConflictError(meta.requestId) }
+      }
+      return { kind: 'joined', promise: existingActive.promise }
+    }
+    const existingStored = this.repo.getLedger(meta.namespace, meta.requestId)
+    if (existingStored) {
+      const storedKey: LedgerKeyV1 = {
+        namespace: existingStored.namespace,
+        requestId: existingStored.record.requestId,
+        payloadDigest: existingStored.record.payloadDigest,
+      }
+      if (matchLedgerKey(storedKey, incomingKey) === 'conflict') {
+        return { kind: 'conflict', error: ledgerConflictError(meta.requestId) }
+      }
+      return { kind: 'replayed', receipt: ok({ ...existingStored.record, replayed: true }) }
+    }
+
     const correlationId = deriveCorrelationId(meta.namespace, meta.requestId)
     const now = this.clock()
 
@@ -207,41 +254,54 @@ export class CommandLedger {
     }
 
     return {
-      correlationId,
-      promise,
-      markDispatched: () => {
-        const cur = this.repo.getLedger(meta.namespace, meta.requestId)
-        if (!cur || cur.record.state !== 'reserved') return
-        this.repo.putLedger({ ...cur, record: { ...cur.record, state: 'dispatched', updatedAt: this.clock() } })
-      },
-      finishAccepted: update => {
-        const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
-        const early = entry.earlySettlement
-        const reloadInDoubt = !early && entry.reloaded
-        const state = early ? early.outcome : reloadInDoubt ? 'in-doubt' : 'dispatched'
-        const error = early
-          ? early.error
-          : reloadInDoubt
-            ? conductableError('IN_DOUBT', 'Provider unloaded or reloaded before command settled; reconcile via snapshot')
-            : undefined
-        const nextRecord: SessionCommandRecordV1 = {
-          ...cur,
-          state,
-          updatedAt: early ? early.updatedAt : this.clock(),
-          ...(update?.sessionId ? { sessionId: update.sessionId } : {}),
-          ...(update?.created ? { created: update.created } : {}),
-          ...(update?.toolBinding ? { toolBinding: update.toolBinding } : {}),
-          ...(error ? { error } : {}),
-        }
-        return persistAndResolve(nextRecord)
-      },
-      finishFailed: error => {
-        const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
-        return persistAndResolve({ ...cur, state: 'failed', updatedAt: this.clock(), error })
-      },
-      finishInDoubt: error => {
-        const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
-        return persistAndResolve({ ...cur, state: 'in-doubt', updatedAt: this.clock(), error })
+      kind: 'reserved',
+      handle: {
+        correlationId,
+        promise,
+        markDispatched: () => {
+          if (entry.reloaded) return false
+          const cur = this.repo.getLedger(meta.namespace, meta.requestId)
+          if (!cur || cur.record.state !== 'reserved') return false
+          this.repo.putLedger({ ...cur, record: { ...cur.record, state: 'dispatched', updatedAt: this.clock() } })
+          return true
+        },
+        finishAccepted: update => {
+          const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
+          const rawEarly = entry.earlySettlement
+          const earlyMatches =
+            rawEarly !== undefined &&
+            (rawEarly.sessionId === undefined || update?.sessionId === undefined || rawEarly.sessionId === update.sessionId)
+          const early = earlyMatches ? rawEarly : undefined
+          const reloadInDoubt = !early && entry.reloaded
+          const state = early ? early.outcome : reloadInDoubt ? 'in-doubt' : 'dispatched'
+          const error = early
+            ? early.error
+            : reloadInDoubt
+              ? conductableError('IN_DOUBT', 'Provider unloaded or reloaded before command settled; reconcile via snapshot')
+              : undefined
+          const nextRecord: SessionCommandRecordV1 = {
+            ...cur,
+            state,
+            updatedAt: early ? early.updatedAt : this.clock(),
+            ...(update?.sessionId ? { sessionId: update.sessionId } : {}),
+            ...(update?.created ? { created: update.created } : {}),
+            ...(update?.toolBinding ? { toolBinding: update.toolBinding } : {}),
+            ...(error ? { error } : {}),
+          }
+          const receipt = persistAndResolve(nextRecord)
+          if (early?.deferredEvent) {
+            this.onDeferredSettlement?.({ ...early.deferredEvent, requestId: meta.requestId }, meta.namespace)
+          }
+          return receipt
+        },
+        finishFailed: error => {
+          const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
+          return persistAndResolve({ ...cur, state: 'failed', updatedAt: this.clock(), error })
+        },
+        finishInDoubt: error => {
+          const cur = this.repo.getLedger(meta.namespace, meta.requestId)?.record ?? initialRecord
+          return persistAndResolve({ ...cur, state: 'in-doubt', updatedAt: this.clock(), error })
+        },
       },
     }
   }
@@ -249,6 +309,8 @@ export class CommandLedger {
   /**
    * Settles a command ONLY when `correlationId` matches an existing reservation/record with matching
    * `providerInstanceId`, `registrationEpoch`, and (when supplied) target `sessionId` (M3).
+   * Early settlements for `create` (target ref not yet known) are deferred until `finishAccepted`
+   * confirms the created session ref. Terminal records (`completed` / `failed`) ignore later settlements.
    */
   settle(
     correlationId: RequestId,
@@ -257,6 +319,7 @@ export class CommandLedger {
     sessionId: SessionId | undefined,
     outcome: 'completed' | 'failed' | 'in-doubt',
     error?: ConductableErrorV1,
+    rawEvent?: Extract<RuntimeEventV1, { readonly kind: 'command.settled' }>,
   ): SettledCommandInfo | undefined {
     const owner = this.correlationIndex.get(correlationId)
     if (!owner) return undefined
@@ -266,11 +329,23 @@ export class CommandLedger {
     if (active) {
       if (active.meta.providerInstanceId !== providerInstanceId) return undefined
       if (active.meta.dispatchEpoch !== registrationEpoch) return undefined
+      if (active.earlySettlement !== undefined) return undefined
       if (sessionId !== undefined && active.meta.sessionId !== undefined && active.meta.sessionId !== sessionId) {
         return undefined
       }
       const now = this.clock()
-      active.earlySettlement = { outcome, updatedAt: now, ...(error ? { error } : {}) }
+      // Create has no known target ref until receipt: defer applying & broadcasting until finishAccepted verifies it.
+      if (active.meta.sessionId === undefined) {
+        active.earlySettlement = {
+          outcome,
+          updatedAt: now,
+          ...(sessionId ? { sessionId } : {}),
+          ...(error ? { error } : {}),
+          ...(rawEvent ? { deferredEvent: rawEvent } : {}),
+        }
+        return undefined
+      }
+      active.earlySettlement = { outcome, updatedAt: now, ...(sessionId ? { sessionId } : {}), ...(error ? { error } : {}) }
       const cur = this.repo.getLedger(owner.namespace, owner.requestId)?.record
       if (!cur) return undefined
       return {
@@ -283,6 +358,8 @@ export class CommandLedger {
     const stored = this.repo.getLedger(owner.namespace, owner.requestId)
     if (!stored) return undefined
     if (stored.providerInstanceId !== providerInstanceId || stored.dispatchEpoch !== registrationEpoch) return undefined
+    // Reject contradictory later settlements on terminal records.
+    if (stored.record.state === 'completed' || stored.record.state === 'failed') return undefined
     if (sessionId !== undefined && stored.record.sessionId !== undefined && stored.record.sessionId !== sessionId) {
       return undefined
     }
