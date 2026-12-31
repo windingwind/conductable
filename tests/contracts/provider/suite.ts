@@ -35,10 +35,10 @@ export interface ProviderContractHarness {
   readonly workspace?: WorkspaceRef
   /** Optional per-test cleanup callback invoked in `afterEach`. */
   readonly dispose?: () => Promise<void> | void
-  /** Optional hook to seed an observed (read-only) session for ownership tests (spec p.24). */
-  readonly seedObservedSession?: () => Promise<SessionRef> | SessionRef
-  /** Optional hook to open a pending native request on `ref` for digest/generation tests (spec pp.24-25). */
-  readonly triggerPendingRequest?: (ref: SessionRef) => Promise<PendingRequest> | PendingRequest
+  /** Required hook to seed an observed (read-only) session for ownership tests (spec p.24). */
+  readonly seedObservedSession: () => Promise<SessionRef> | SessionRef
+  /** Required hook to open a pending native request on `ref` for digest/generation tests (spec pp.24-25). */
+  readonly triggerPendingRequest: (ref: SessionRef) => Promise<PendingRequest> | PendingRequest
   /** Optional hook to await asynchronous turn/command settlement after `send`. */
   readonly waitForIdle?: (ref: SessionRef) => Promise<void> | void
 }
@@ -74,6 +74,118 @@ function assertMonotonicEvents(events: readonly RuntimeEventV1[], providerId: st
     if (prev !== undefined) expect(ev.sequence).toBeGreaterThan(prev)
     seqByGen.set(ev.generation, ev.sequence)
   }
+}
+
+/** Verifies `send` emits a request-correlated event (excluding `create`) and honors idempotent `Disposer`. */
+export async function checkSendAndSubscribe(harness: ProviderContractHarness): Promise<void> {
+  const events: RuntimeEventV1[] = []
+  const disposeSub = harness.provider.subscribe(ev => events.push(ev))
+  const ref = await createSession(harness, 'contract-send-create')
+  const countBeforeSend = events.length
+
+  const reqId = asRequestId('contract-send-1')
+  const receipt = await harness.provider.execute(ref, { kind: 'send', requestId: reqId, content: 'ping' })
+  assertValidReceipt(receipt, reqId)
+  expect(receipt.status).toBe('accepted')
+
+  const dup = await harness.provider.execute(ref, { kind: 'send', requestId: reqId, content: 'ping' })
+  assertValidReceipt(dup, reqId)
+  expect(dup.status).toBe('accepted')
+
+  await harness.waitForIdle?.(ref)
+  const sendEvents = events.slice(countBeforeSend)
+  expect(sendEvents.length, 'send must emit at least one event after create').toBeGreaterThan(0)
+  const hasCorrelated = sendEvents.some(ev => ev.kind === 'command.settled' && ev.requestId === reqId)
+  expect(hasCorrelated, `expected a command.settled event correlated to requestId '${reqId}'`).toBe(true)
+  assertMonotonicEvents(events, harness.provider.describe().id)
+
+  disposeSub()
+  disposeSub()
+  const countAfterDispose = events.length
+  await harness.provider.execute(ref, { kind: 'send', requestId: asRequestId('contract-send-2'), content: 'ping-2' })
+  await harness.waitForIdle?.(ref)
+  expect(events.length).toBe(countAfterDispose)
+}
+
+/** Verifies observed sessions are read-only; fails explicitly if `seedObservedSession` fixture is missing. */
+export async function checkObservedOwnership(harness: ProviderContractHarness): Promise<void> {
+  expect(
+    typeof harness.seedObservedSession,
+    'ProviderContractHarness.seedObservedSession is required for ownership contract verification',
+  ).toBe('function')
+
+  const observedRef = await harness.seedObservedSession()
+  const snap = await harness.provider.snapshot(observedRef)
+  assertValidObservation(snap, harness.provider.describe().id)
+  expect(snap.ownership).toBe('observed')
+
+  const sendReceipt = await harness.provider.execute(observedRef, {
+    kind: 'send',
+    requestId: asRequestId('contract-obs-send'),
+    content: 'must not mutate observed session',
+  })
+  assertValidReceipt(sendReceipt)
+  expect(sendReceipt.status).toBe('rejected')
+  expect(['FORBIDDEN', 'CONFLICT']).toContain(sendReceipt.error?.code)
+
+  const detachReceipt = await harness.provider.execute(observedRef, {
+    kind: 'detach',
+    requestId: asRequestId('contract-obs-detach'),
+  })
+  assertValidReceipt(detachReceipt)
+  expect(detachReceipt.status).toBe('rejected')
+  expect(['FORBIDDEN', 'CONFLICT']).toContain(detachReceipt.error?.code)
+  expect((await harness.provider.snapshot(observedRef)).ownership).toBe('observed')
+}
+
+/** Verifies `resolveRequest` digest/generation binding; fails explicitly if `triggerPendingRequest` is missing. */
+export async function checkPendingRequestBinding(harness: ProviderContractHarness): Promise<void> {
+  expect(
+    typeof harness.triggerPendingRequest,
+    'ProviderContractHarness.triggerPendingRequest is required for native-request contract verification',
+  ).toBe('function')
+
+  const ref = await createSession(harness, 'contract-req-create')
+  const pending = await harness.triggerPendingRequest(ref)
+  assertJsonSerializable(pending, 'PendingRequest')
+  expect(
+    (await harness.provider.snapshot(ref)).pendingRequests.some(r => r.nativeRequestId === pending.nativeRequestId),
+  ).toBe(true)
+
+  const badDigest = await harness.provider.execute(ref, {
+    kind: 'resolveRequest',
+    requestId: asRequestId('contract-req-bad-digest'),
+    nativeRequestId: pending.nativeRequestId,
+    actionDigest: `${pending.actionDigest}-tampered`,
+    generation: pending.generation,
+    decision: { action: 'approve' },
+  })
+  assertValidReceipt(badDigest)
+  expect(badDigest.status).toBe('rejected')
+  expect(['CONFLICT', 'INVALID']).toContain(badDigest.error?.code)
+
+  const badGen = await harness.provider.execute(ref, {
+    kind: 'resolveRequest',
+    requestId: asRequestId('contract-req-bad-gen'),
+    nativeRequestId: pending.nativeRequestId,
+    actionDigest: pending.actionDigest,
+    generation: pending.generation + 1,
+    decision: { action: 'approve' },
+  })
+  assertValidReceipt(badGen)
+  expect(badGen.status).toBe('rejected')
+  expect(['CONFLICT', 'EXPIRED']).toContain(badGen.error?.code)
+
+  const good = await harness.provider.execute(ref, {
+    kind: 'resolveRequest',
+    requestId: asRequestId('contract-req-good'),
+    nativeRequestId: pending.nativeRequestId,
+    actionDigest: pending.actionDigest,
+    generation: pending.generation,
+    decision: { action: 'approve', decisionId: 'dec-1' },
+  })
+  assertValidReceipt(good)
+  expect(good.status).toBe('accepted')
 }
 
 /** Registers the shared `RuntimeProviderV1` contract tests against `factory`. */
@@ -162,29 +274,7 @@ export function runProviderContractSuite(
     })
 
     it('execute(send) and subscribe() emit monotonic sequenced events and honor idempotent Disposer', async () => {
-      const harness = await setup()
-      const events: RuntimeEventV1[] = []
-      const disposeSub = harness.provider.subscribe(ev => events.push(ev))
-      const ref = await createSession(harness, 'contract-send-create')
-
-      const reqId = asRequestId('contract-send-1')
-      const receipt = await harness.provider.execute(ref, { kind: 'send', requestId: reqId, content: 'ping' })
-      assertValidReceipt(receipt, reqId)
-      expect(receipt.status).toBe('accepted')
-
-      const dup = await harness.provider.execute(ref, { kind: 'send', requestId: reqId, content: 'ping' })
-      assertValidReceipt(dup, reqId)
-      expect(dup.status).toBe('accepted')
-
-      await harness.waitForIdle?.(ref)
-      assertMonotonicEvents(events, harness.provider.describe().id)
-
-      disposeSub()
-      disposeSub()
-      const countAfterDispose = events.length
-      await harness.provider.execute(ref, { kind: 'send', requestId: asRequestId('contract-send-2'), content: 'ping-2' })
-      await harness.waitForIdle?.(ref)
-      expect(events.length).toBe(countAfterDispose)
+      await checkSendAndSubscribe(await setup())
     })
 
     it('execute() enforces capability states for interrupt and detach', async () => {
@@ -222,77 +312,12 @@ export function runProviderContractSuite(
       expect(receipt.error?.code).toBe('INVALID')
     })
 
-    it('enforces read-only ownership on observed sessions (when supported by harness)', async () => {
-      const harness = await setup()
-      if (!harness.seedObservedSession) return
-
-      const observedRef = await harness.seedObservedSession()
-      const snap = await harness.provider.snapshot(observedRef)
-      assertValidObservation(snap, harness.provider.describe().id)
-      expect(snap.ownership).toBe('observed')
-
-      const sendReceipt = await harness.provider.execute(observedRef, {
-        kind: 'send',
-        requestId: asRequestId('contract-obs-send'),
-        content: 'must not mutate observed session',
-      })
-      assertValidReceipt(sendReceipt)
-      expect(sendReceipt.status).toBe('rejected')
-      expect(['FORBIDDEN', 'CONFLICT']).toContain(sendReceipt.error?.code)
-
-      const detachReceipt = await harness.provider.execute(observedRef, {
-        kind: 'detach',
-        requestId: asRequestId('contract-obs-detach'),
-      })
-      assertValidReceipt(detachReceipt)
-      expect(detachReceipt.status).toBe('rejected')
-      expect(['FORBIDDEN', 'CONFLICT']).toContain(detachReceipt.error?.code)
-      expect((await harness.provider.snapshot(observedRef)).ownership).toBe('observed')
+    it('enforces read-only ownership on observed sessions', async () => {
+      await checkObservedOwnership(await setup())
     })
 
-    it('binds resolveRequest to nativeRequestId, actionDigest, and generation (when supported by harness)', async () => {
-      const harness = await setup()
-      if (!harness.triggerPendingRequest) return
-
-      const ref = await createSession(harness, 'contract-req-create')
-      const pending = await harness.triggerPendingRequest(ref)
-      assertJsonSerializable(pending, 'PendingRequest')
-      expect((await harness.provider.snapshot(ref)).pendingRequests.some(r => r.nativeRequestId === pending.nativeRequestId)).toBe(true)
-
-      const badDigest = await harness.provider.execute(ref, {
-        kind: 'resolveRequest',
-        requestId: asRequestId('contract-req-bad-digest'),
-        nativeRequestId: pending.nativeRequestId,
-        actionDigest: `${pending.actionDigest}-tampered`,
-        generation: pending.generation,
-        decision: { action: 'approve' },
-      })
-      assertValidReceipt(badDigest)
-      expect(badDigest.status).toBe('rejected')
-      expect(['CONFLICT', 'INVALID']).toContain(badDigest.error?.code)
-
-      const badGen = await harness.provider.execute(ref, {
-        kind: 'resolveRequest',
-        requestId: asRequestId('contract-req-bad-gen'),
-        nativeRequestId: pending.nativeRequestId,
-        actionDigest: pending.actionDigest,
-        generation: pending.generation + 1,
-        decision: { action: 'approve' },
-      })
-      assertValidReceipt(badGen)
-      expect(badGen.status).toBe('rejected')
-      expect(['CONFLICT', 'EXPIRED']).toContain(badGen.error?.code)
-
-      const good = await harness.provider.execute(ref, {
-        kind: 'resolveRequest',
-        requestId: asRequestId('contract-req-good'),
-        nativeRequestId: pending.nativeRequestId,
-        actionDigest: pending.actionDigest,
-        generation: pending.generation,
-        decision: { action: 'approve', decisionId: 'dec-1' },
-      })
-      assertValidReceipt(good)
-      expect(good.status).toBe('accepted')
+    it('binds resolveRequest to nativeRequestId, actionDigest, and generation', async () => {
+      await checkPendingRequestBinding(await setup())
     })
   })
 }
