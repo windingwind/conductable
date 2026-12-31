@@ -21,7 +21,7 @@ jobs:
       - run: pnpm pack:all ci
       - uses: actions/upload-artifact@v4
         with:
-          name: fleet-packages
+          name: conductable-packages
           path: artifacts/packages/ci/
   # Gates below exit 3 (NOT_VERIFIED) until implemented. They are reported, not hidden:
   # continue-on-error keeps PRs mergeable during build-out but the job status shows the gap.
