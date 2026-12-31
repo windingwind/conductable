@@ -47,18 +47,23 @@ Add optional `readonly toolAttachmentRef?: ToolAttachmentRef` to `CreateSessionI
 Because `ToolAttachmentRef` is an opaque lookup ID — **not** a bearer token, env map, or URL — it is
 safe to pass through `SessionServiceV1`, persist in the command ledger, and appear in diagnostics or
 redacted traces. Possessing a `ToolAttachmentRef` outside the host process grants zero access.
+A `ToolAttachmentRef` is issued only to a bound client that has authority over the target
+participant (ADR-0007 §2, §6), so a `create` caller cannot attach a session to a participant it
+could not bind directly.
 
 Once a session exists, **attachment follows the session, not individual callers**:
 - **Create-path confirmation (one-shot binding before first tool use):** At `create` time, the
   resolver only has `attachmentRef`; the provider returns `sessionRef`. The credential minted for
-  `attachmentRef` starts in a `pending` state and is **unusable** for any tool call until the host
-  associates the returned `sessionRef` with the authorized attachment **exactly once** (promoting
-  it to `active`). To prevent a first-turn tool call from racing ahead of confirmation (e.g., Codex
-  starting a turn on `initialPrompt` before returning the create receipt), `SessionServiceV1` holds
-  `initialPrompt` until the `sessionRef` ↔ attachment binding is confirmed, then dispatches the
-  initial turn. Any tool invocation received before confirmation is rejected at ingress with
-  `FORBIDDEN` (`attachment_unconfirmed`), and any failed `create` or failed confirmation immediately
-  invalidates the pending credential and `ToolAttachmentRef`.
+  `attachmentRef` starts in a `pending` state and is **unusable** for any tool call until
+  `SessionServiceV1` calls `resolver.confirm(attachmentRef, sessionRef)` after `provider.create`
+  succeeds and before it dispatches any held `initialPrompt` (preventing a first-turn tool call
+  from racing ahead of confirmation, e.g., on Codex where `thread/start` + `initialPrompt` starts
+  the turn before returning the create receipt). `confirm` creates the execution endpoint binding
+  for the participant the attachment was issued for — as the ingress that controls that endpoint
+  (ADR-0007 §6) — promotes the credential to `active`, and rejects any second `confirm` with
+  `CONFLICT`. Any tool invocation received before confirmation is rejected at ingress with
+  `FORBIDDEN` (`attachment_unconfirmed`), and any failed `create` or failed `confirm` immediately
+  releases the `ToolAttachmentRef` and invalidates the pending credential.
 - `SessionServiceV1` resolves and passes the `ResolvedToolAttachmentV1` on **every** provider
   dispatch (`create`, `resume`, and `execute`) for an attached session. Callers of later `send`,
   `resume`, UI, or conductor operations never need to re-pass an attachment ref.
@@ -89,23 +94,33 @@ export interface ToolAttachmentResolverV1 {
    * object in any DTO, command ledger, event, prompt, or trace.
    */
   resolve(lookup: ToolAttachmentLookupV1): Promise<ResolvedToolAttachmentV1 | undefined>
+  /**
+   * Confirm a created session's one-shot association with a pending attachmentRef after
+   * provider.create succeeds and before dispatching any held initialPrompt. Creates the
+   * execution endpoint binding as the controlling ingress, activates the credential, and
+   * rejects a second confirm with CONFLICT. Failed create/confirm releases the ref.
+   */
+  confirm(attachmentRef: ToolAttachmentRef, sessionRef: SessionRef): Promise<void>
 }
 ```
 - `SessionServiceV1.register('toolAttachmentResolver', resolver: ToolAttachmentResolverV1): Disposer`
   registers the active resolver (single active resolver; duplicate throws `CONFLICT`).
 - On `create` with `toolAttachmentRef`, `SessionServiceV1` resolves via `{ kind: 'attachmentRef',
-  attachmentRef }`. On `resume` and `execute`, `SessionServiceV1` resolves via `{ kind: 'sessionRef',
-  sessionRef }`.
+  attachmentRef }`, calls `provider.create` without `initialPrompt`, calls
+  `resolver.confirm(attachmentRef, sessionRef)` (releasing the ref on failure), and only then
+  dispatches any held `initialPrompt`. On `resume` and `execute`, `SessionServiceV1` resolves via
+  `{ kind: 'sessionRef', sessionRef }`.
 - `SessionServiceV1` passes the resolved `ResolvedToolAttachmentV1` to `RuntimeProviderV1.create` /
   `execute` via a non-persisted, non-serializable execution option (never copied into
   `CreateSessionInputV1`, `RuntimeCommandV1`, `CommandStatusV1`, or `RuntimeEventV1`).
 - **Resolver `undefined` vs fail-closed semantics:**
-  - For `{ kind: 'sessionRef', sessionRef }`, returning `undefined` means an **ordinary unattached
-    session** (no conductable tool attachment is required), so standalone `send`/`resume` dispatches
-    continue to work without MCP tools. If the session requires an attachment (e.g., was created
-    with a `toolAttachmentRef` or has an active/revoked conductable binding) and the resolver is
-    missing, the binding is revoked, or lookup is ambiguous, the dispatch MUST fail closed
-    (`FORBIDDEN` / `UNSUPPORTED`) rather than silently falling back to an unattached turn.
+  - For `{ kind: 'sessionRef', sessionRef }`, the resolver returns `undefined` **only** when no
+    conductable binding ever existed for that session (an ordinary unattached session, so standalone
+    `send`/`resume` dispatches continue to work without MCP tools). If a conductable binding is
+    revoked or ambiguous (>1 active binding), the resolver throws `FORBIDDEN` so fail-closed does
+    not depend on what `SessionServiceV1` knows locally. If a session was created with a
+    `toolAttachmentRef` and no resolver is registered, `SessionServiceV1` fails closed with
+    `UNSUPPORTED`.
   - For `{ kind: 'attachmentRef', attachmentRef }`, an attachment was explicitly requested: if the
     provider does not support `'session.toolAttachment'` or no resolver is registered, fail closed
     with `UNSUPPORTED`; if `resolve(...)` returns `undefined` or the ref is unknown, already
@@ -113,7 +128,7 @@ export interface ToolAttachmentResolverV1 {
 - **Unique execution binding lookup:** Any `sessionRef`-only lookup (on `resume`/`execute` or after
   restart) MUST match **exactly one** active execution binding for that session. If more than one
   active execution binding matches the same session/endpoint, the resolver MUST fail closed with
-  `FORBIDDEN` (consistent with ADR-0007 §5: at most one active binding per execution endpoint).
+  `FORBIDDEN` (consistent with ADR-0007 §6: at most one active binding per execution endpoint).
 
 ### 4. Per-provider behavior (L2 / L3 / L4)
 - **Codex (`@conductable/provider-codex`, L2):** advertises `'session.toolAttachment'`, consumes
@@ -149,16 +164,17 @@ export interface ToolAttachmentResolverV1 {
    DSH native tool invocation), `@conductable/agent-tools` extracts `Authorization: Bearer <token>`
    (or `ToolExecution.agent`), verifies the in-memory token record is `active` (not `pending` or
    revoked), and verifies `{ participantId, endpointRef, epoch }` against
-   `conductableOrganizationV1.query('verifyCallerBinding', ...)` (requiring an unambiguous single
-   active execution binding for that session/endpoint, or owner-only when organization is absent).
-   The resulting host-bound identity is supplied as **both** the command `sender` (`send`, `reply`,
-   `ack`) **and** the query `reader` (`InboxQueryV1.reader`, `DeliveryStatusQueryV1.reader`) on
-   `conductableMessagingV1`.
-   > **Note (ADR-0007 supersession):** ADR-0007 (PR #22) supersedes the `AuthenticatedSenderV1`
-   > sender/reader triples with an opaque host-minted principal passed as call context. Once
-   > ADR-0007 lands, ingress supplies that opaque principal as call context to
-   > `@conductable/messaging` instead of sender/reader triples; the credential isolation, one-shot
-   > create confirmation, and unique-binding lookup rules in this ADR remain unchanged.
+   `conductableOrganizationV1` (requiring an unambiguous single active execution binding for that
+   session/endpoint). When organization is absent, `@conductable/agent-tools` ingress returns
+   `UNAVAILABLE` (ADR-0007 §4). The resulting host-bound identity is supplied as **both** the
+   command `sender` (`send`, `reply`, `ack`) **and** the query `reader` (`InboxQueryV1.reader`,
+   `DeliveryStatusQueryV1.reader`) on `conductableMessagingV1`.
+   > **Note (ADR-0007 supersession):** ADR-0007 (`docs/adr/0007-identity-and-access.md`, §2)
+   > supersedes the `AuthenticatedSenderV1` sender/reader triples with a bound client obtained from
+   > `access.authenticate(credential)`. Once the ADR-0007 baseline lands, ingress authenticates the
+   > binding credential and calls messaging through the resulting bound client; the credential
+   > isolation, one-shot create confirmation, and unique-binding lookup rules in this ADR remain
+   > unchanged.
 5. **MSG-03 verification semantics:** Real three-provider rings (DSH→Codex→Claude→DSH and reverse)
    must exercise actual `reply` calls linked by `replyTo` and record distinct `accepted`, `delivered`,
    and `processed` (only after explicit `ack`) delivery states in the redacted trace.
@@ -171,8 +187,10 @@ export interface ToolAttachmentResolverV1 {
   ambiguity fails closed with `FORBIDDEN`), mints a fresh in-memory bearer token on the new
   loopback port, and returns the fresh `ResolvedToolAttachmentV1` — no caller has to re-pass a ref.
 - **Binding epoch rotation (`endpointBound`):** `@conductable/agent-tools` subscribes to
-  `conductableOrganizationV1.subscribe(...)`. When a participant's active binding is replaced
-  (`epoch: e -> e+1`), all in-memory tokens for `epoch <= e` are immediately invalidated. Subsequent
+  `conductableOrganizationV1.subscribe(...)`. Invalidation is keyed by binding
+  (`participantId + endpointRef + epoch`), not participant-wide, so rebinding one endpoint does not
+  cut off a participant's other sessions (ADR-0007 §6). When a binding is replaced (`epoch: e -> e+1`),
+  all in-memory tokens for that binding with `epoch <= e` are immediately invalidated. Subsequent
   tool calls from the old session fail at ingress with `FORBIDDEN` (`stale_binding_epoch`), both live
   and after restart.
 - **Revocation (`revoked`):** Revoking a binding immediately invalidates its in-memory tokens and
