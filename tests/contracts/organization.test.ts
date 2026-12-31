@@ -1,42 +1,43 @@
 /**
  * Public v1 contract tests for `@conductable/organization` (ORG-01, ORG-02, ORG-03).
  *
- * Verifies default personal org creation, stable participants with binding epochs,
- * generated N-level hierarchies (>= 4 depth), per-scope cycle rejection, one primary
- * manager per scope, cross-group membership, report-recipient authorization filtering,
- * strict variant validation, 0600 DB permissions, and audit records.
+ * Exercises the ADR-0007 bound client (`AccessServiceV1.authenticate`), `AuthorityAdapterV1`,
+ * ISO timestamps, cursor pagination, RFC 8785 canonical JSON idempotency, SQLite error
+ * mapping, and pre-PR `user_version=1 -> 2` migration with verified backup.
  */
 import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { CallerBindingV1, OrganizationChangeV1 } from '../../packages/api-v1/src/organization/index.js'
+import type { IngressId } from '../../packages/api-v1/src/access/index.js'
+import { asRequestId, isIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
+import type { OrganizationEditV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
 import {
-  DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
   OrganizationRepository,
-  createOrganizationService,
+  createOrganizationRuntime,
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
+import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
-const OWNER: CallerBindingV1 = {
-  participantId: DEFAULT_OWNER_PARTICIPANT_ID,
-  endpointRef: DEFAULT_OWNER_ENDPOINT_REF,
-  epoch: 1,
-}
+const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
+const TEST_INGRESS = 'ingress:test' as IngressId
 
 function setupOrg(clock: () => number = () => 10_000) {
   const db = openOrganizationDb(':memory:')
   const repo = new OrganizationRepository(db, clock)
   repo.ensureDefaultPersonalOrg()
-  const service = createOrganizationService({ repository: repo, clock })
-  return { db, repo, service }
+  const runtime = createOrganizationRuntime({ repository: repo, clock })
+  const access = createTestAccessService()
+  access.register('authority', runtime.authority)
+  access.register('view', runtime.viewProvider)
+  return { db, repo, runtime, access }
 }
 
 describe('ORG-01..03: @conductable/organization public v1 contract', () => {
-  it('ORG-03: creates default personal organization on first start, rejects invalid variants, and creates 0600 DB files', async () => {
+  it('ORG-03: creates default personal org, pages with cursors, uses ISO timestamps, canonicalizes JSON idempotency, and creates 0600 DBs', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'conductable-org-mode-'))
     const filePath = join(dir, 'org.sqlite')
     const fileDb = openOrganizationDb(filePath)
@@ -47,155 +48,197 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       rmSync(dir, { recursive: true, force: true })
     }
 
-    const { db, service } = setupOrg()
+    const { db, access } = setupOrg()
     try {
-      const scopes = await service.query('scopes')
-      expect(scopes.map(s => s.id)).toContain(DEFAULT_PERSONAL_SCOPE_ID)
-      const participants = await service.query('participants')
-      expect(participants.some(p => p.id === DEFAULT_OWNER_PARTICIPANT_ID && p.kind === 'human')).toBe(true)
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
 
-      // Unknown change variant rejected with INVALID before mutation
-      await expect(
-        service.command('commit', {
-          requestId: 'org-03-bogus',
-          caller: OWNER,
-          expectedRevision: 1,
-          changes: [{ kind: 'bogus' } as unknown as OrganizationChangeV1],
-        }),
-      ).rejects.toMatchObject({ code: 'INVALID' })
+      const scopesPage = unwrapOk(await owner.query('scopes', {}))
+      expect(scopesPage.items.map(s => s.id)).toContain(DEFAULT_PERSONAL_SCOPE_ID)
+      expect(isIsoTimestamp(scopesPage.items[0]?.createdAt)).toBe(true)
 
-      const changes: OrganizationChangeV1[] = [
+      const participantsPage = unwrapOk(await owner.query('participants', {}))
+      expect(participantsPage.items.some(p => p.id === DEFAULT_OWNER_PARTICIPANT_ID && p.kind === 'human')).toBe(true)
+
+      // Unknown edit variant rejected with INVALID before mutation
+      const badEdit = await owner.command('commit', {
+        requestId: asRequestId('org-03-bogus'),
+        expectedRevision: 1,
+        changes: [{ kind: 'bogus' } as unknown as OrganizationEditV1],
+      })
+      expect(badEdit.ok).toBe(false)
+      if (!badEdit.ok) expect(badEdit.error.code).toBe('INVALID')
+
+      const changes: OrganizationEditV1[] = [
         { kind: 'createParticipant', ref: 'lead', participantKind: 'agent', name: 'Research Lead' },
         { kind: 'createScope', ref: 'proj', name: 'Project Alpha', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
         { kind: 'addMember', memberId: 'lead', scopeId: 'proj' },
       ]
-      const receipt = await service.command('commit', {
-        requestId: 'org-03-commit-1',
-        caller: OWNER,
-        expectedRevision: 1,
-        changes,
-      })
+      const receipt = unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('org-03-commit-1'),
+          expectedRevision: 1,
+          changes,
+        }),
+      )
       expect(receipt.appliedCount).toBe(3)
-      expect(receipt.deduplicated).toBe(false)
-      expect(receipt.createdIds.lead).toBeDefined()
-      expect(receipt.createdIds.proj).toBeDefined()
+      expect(receipt.replayed).toBe(false)
+      expect(receipt.createdIds['lead']).toBeDefined()
+      expect(receipt.createdIds['proj']).toBeDefined()
 
-      // m5: same requestId + identical payload (even with reordered nested JSON keys) -> deduplicated;
-      // different payload or array order -> CONFLICT
-      const nestedChangesA: OrganizationChangeV1[] = [
+      // Cursor pagination (M18)
+      const page1 = unwrapOk(await owner.query('participants', { limit: 1 }))
+      expect(page1.items).toHaveLength(1)
+      if (!page1.nextCursor) throw new Error('expected nextCursor on page 1')
+      const page2 = unwrapOk(await owner.query('participants', { limit: 1, cursor: page1.nextCursor }))
+      expect(page2.items).toHaveLength(1)
+      expect(page2.items[0]?.id).not.toBe(page1.items[0]?.id)
+
+      // m5: canonical nested JSON deduplicates reordered keys; reordered array conflicts
+      const nestedChangesA: OrganizationEditV1[] = [
         { kind: 'createParticipant', id: 'p_canon', participantKind: 'agent', name: 'Canon' },
         { kind: 'addReportRoute', from: 'p_canon', to: DEFAULT_OWNER_PARTICIPANT_ID, scopeId: DEFAULT_PERSONAL_SCOPE_ID, eventCategory: 'sec' },
       ]
-      const nestedChangesReorderedKeys: OrganizationChangeV1[] = [
+      const nestedChangesReorderedKeys: OrganizationEditV1[] = [
         { participantKind: 'agent', name: 'Canon', id: 'p_canon', kind: 'createParticipant' },
         { eventCategory: 'sec', scopeId: DEFAULT_PERSONAL_SCOPE_ID, to: DEFAULT_OWNER_PARTICIPANT_ID, from: 'p_canon', kind: 'addReportRoute' },
       ]
-      const cA = await service.command('commit', {
-        requestId: 'org-03-canon',
-        caller: OWNER,
-        changes: nestedChangesA,
+      const cA = unwrapOk(await owner.command('commit', { requestId: asRequestId('org-03-canon'), changes: nestedChangesA }))
+      expect(cA.replayed).toBe(false)
+      const cReordered = unwrapOk(
+        await owner.command('commit', { requestId: asRequestId('org-03-canon'), changes: nestedChangesReorderedKeys }),
+      )
+      expect(cReordered.replayed).toBe(true)
+      const cDiffArray = await owner.command('commit', {
+        requestId: asRequestId('org-03-canon'),
+        changes: nestedChangesA.toReversed(),
       })
-      expect(cA.deduplicated).toBe(false)
-      const cReordered = await service.command('commit', {
-        requestId: 'org-03-canon',
-        caller: OWNER,
-        changes: nestedChangesReorderedKeys,
-      })
-      expect(cReordered.deduplicated).toBe(true)
-      await expect(
-        service.command('commit', {
-          requestId: 'org-03-canon',
-          caller: OWNER,
-          changes: [...nestedChangesA].reverse(),
-        }),
-      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      expect(cDiffArray.ok).toBe(false)
+      if (!cDiffArray.ok) expect(cDiffArray.error.code).toBe('CONFLICT')
 
-      const dup = await service.command('commit', {
-        requestId: 'org-03-commit-1',
-        caller: OWNER,
-        expectedRevision: 1,
-        changes,
-      })
-      expect(dup.deduplicated).toBe(true)
-
-      await expect(
-        service.command('commit', {
-          requestId: 'org-03-commit-1',
-          caller: OWNER,
+      const dup = unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('org-03-commit-1'),
           expectedRevision: 1,
-          changes: [],
+          changes,
         }),
-      ).rejects.toMatchObject({ code: 'CONFLICT' })
+      )
+      expect(dup.replayed).toBe(true)
 
-      // m4: SQLite foreign-key error maps to stable v1 NOT_FOUND (never raw ERR_SQLITE_ERROR)
-      await expect(
-        service.command('commit', {
-          requestId: 'org-03-fk',
-          caller: OWNER,
-          changes: [{ kind: 'addMember', memberId: 'nonexistent_participant', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
-        }),
-      ).rejects.toMatchObject({ code: 'NOT_FOUND' })
-      expect((await service.query('audit', { callerId: OWNER.participantId })).length).toBeGreaterThanOrEqual(1)
+      const conflict = await owner.command('commit', {
+        requestId: asRequestId('org-03-commit-1'),
+        expectedRevision: 1,
+        changes: [],
+      })
+      expect(conflict.ok).toBe(false)
+      if (!conflict.ok) expect(conflict.error.code).toBe('CONFLICT')
+
+      // m4: SQLite foreign-key error maps to stable v1 NOT_FOUND ResultV1
+      const fkErr = await owner.command('commit', {
+        requestId: asRequestId('org-03-fk'),
+        changes: [{ kind: 'addMember', memberId: 'nonexistent_participant', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
+      })
+      expect(fkErr.ok).toBe(false)
+      if (!fkErr.ok) expect(fkErr.error.code).toBe('NOT_FOUND')
+
+      const auditPage = unwrapOk(await owner.query('audit', {}))
+      expect(auditPage.items.length).toBeGreaterThanOrEqual(1)
+      expect(isIsoTimestamp(auditPage.items[0]?.at)).toBe(true)
     } finally {
       db.close()
     }
   })
 
-  it('ORG-01: keeps stable participant and relations across session replacement while rejecting old binding epoch', async () => {
-    const { db, service } = setupOrg()
+  it('ORG-01: keeps stable participant across session replacement while invalidating old binding epoch and ending subscriptions', async () => {
+    const { db, access } = setupOrg()
     try {
-      await service.command('commit', {
-        requestId: 'org-01-setup',
-        caller: OWNER,
-        changes: [
-          { kind: 'createParticipant', id: 'p_lead', participantKind: 'agent', name: 'Lead' },
-          { kind: 'createScope', id: 's_proj', name: 'Project', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
-          { kind: 'addMember', memberId: 'p_lead', scopeId: 's_proj' },
-          { kind: 'grantCapability', principalId: 'p_lead', capability: 'message', scopeId: 's_proj' },
-        ],
+      const tokens = new Map<string, { endpointRef: string; epoch: number }>()
+      access.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify(cred) {
+          return cred.kind === 'endpointBinding' ? tokens.get(cred.token) : undefined
+        },
       })
 
-      const b1 = await service.command('bindEndpoint', {
-        requestId: 'bind-1',
-        caller: OWNER,
-        participantId: 'p_lead',
-        endpointRef: 'dsh:session-A',
-      })
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('org-01-setup'),
+          changes: [
+            { kind: 'createParticipant', id: 'p_lead', participantKind: 'agent', name: 'Lead' },
+            { kind: 'createScope', id: 's_proj', name: 'Project', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+            { kind: 'addMember', memberId: 'p_lead', scopeId: 's_proj' },
+            { kind: 'grantCapability', principalId: 'p_lead', capability: 'messaging.send', scopeId: 's_proj' },
+          ],
+        }),
+      )
+
+      const b1 = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('bind-1'),
+          participantId: 'p_lead',
+          endpointRef: 'dsh:session-A',
+        }),
+      )
       expect(b1.epoch).toBe(1)
+      tokens.set('tok-1', { endpointRef: 'dsh:session-A', epoch: 1 })
 
-      const b2 = await service.command('bindEndpoint', {
-        requestId: 'bind-2',
-        caller: OWNER,
-        participantId: 'p_lead',
-        endpointRef: 'dsh:session-B',
-      })
+      const leadClient1 = unwrapOk(
+        await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-1' }),
+      )
+      let invalidated = false
+      let eventsReceived = 0
+      leadClient1.onInvalidated(() => { invalidated = true })
+      leadClient1.organization.subscribe(() => { eventsReceived++ })
+      expect(
+        unwrapOk(await leadClient1.organization.query('explainAuthority', { action: 'messaging.send', scopeId: 's_proj' })).allowed,
+      ).toBe(true)
+
+      // Replace binding -> epoch 2 invalidates client 1 immediately and ends its subscription
+      const b2 = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('bind-2'),
+          participantId: 'p_lead',
+          endpointRef: 'dsh:session-B',
+        }),
+      )
       expect(b2.epoch).toBe(2)
-      expect(await service.query('verifyCallerBinding', { participantId: 'p_lead', endpointRef: 'dsh:session-A', epoch: 1 })).toBe(false)
-      expect(await service.query('verifyCallerBinding', { participantId: 'p_lead', endpointRef: 'dsh:session-B', epoch: 2 })).toBe(true)
+      expect(invalidated).toBe(true)
+      expect(leadClient1.check().ok).toBe(false)
+      const staleRes = await leadClient1.organization.query('explainAuthority', { action: 'messaging.send', scopeId: 's_proj' })
+      expect(staleRes.ok).toBe(false)
+      if (!staleRes.ok) expect(staleRes.error.code).toBe('FORBIDDEN')
 
-      const oldAuth = await service.query('explainAuthority', {
-        caller: { participantId: 'p_lead', endpointRef: 'dsh:session-A', epoch: 1 },
-        action: 'message',
-        scopeId: 's_proj',
-      })
-      expect(oldAuth.allowed).toBe(false)
+      const eventsBefore = eventsReceived
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('org-01-after-replace'),
+          changes: [{ kind: 'createParticipant', id: 'p_after', participantKind: 'agent', name: 'After' }],
+        }),
+      )
+      expect(eventsReceived).toBe(eventsBefore)
 
-      const newAuth = await service.query('explainAuthority', {
-        caller: { participantId: 'p_lead', endpointRef: 'dsh:session-B', epoch: 2 },
-        action: 'message',
-        scopeId: 's_proj',
-      })
-      expect(newAuth.allowed).toBe(true)
+      // Re-authenticating with old token fails closed; new token succeeds
+      const reauthOld = await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-1' })
+      expect(reauthOld.ok).toBe(false)
+      tokens.set('tok-2', { endpointRef: 'dsh:session-B', epoch: 2 })
+      const leadClient2 = unwrapOk(
+        await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-2' }),
+      )
+      expect(
+        unwrapOk(await leadClient2.organization.query('explainAuthority', { action: 'messaging.send', scopeId: 's_proj' })).allowed,
+      ).toBe(true)
     } finally {
       db.close()
     }
   })
 
   it('ORG-02: supports N-level acyclic management (>= 5 depth), rejects cycles, allows cross-group membership, and filters report recipients', async () => {
-    const { db, service } = setupOrg()
+    const { db, access } = setupOrg()
     try {
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
       const depth = 5
-      const setupChanges: OrganizationChangeV1[] = [
+      const setupChanges: OrganizationEditV1[] = [
         { kind: 'createScope', id: 's_eng', name: 'Engineering', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
         { kind: 'createScope', id: 's_sec', name: 'Security', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
         ...Array.from({ length: depth }, (_, i) => ({
@@ -221,56 +264,61 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
           mandatoryHumanReview: true,
         },
       ]
-      await service.command('commit', { requestId: 'org-02-tree', caller: OWNER, changes: setupChanges })
+      unwrapOk(await owner.command('commit', { requestId: asRequestId('org-02-tree'), changes: setupChanges }))
 
-      await expect(
-        service.command('commit', {
-          requestId: 'org-02-cycle',
-          caller: OWNER,
-          changes: [{ kind: 'setManager', memberId: 'p_0', managerId: 'p_4', scopeId: 's_eng' }],
-        }),
-      ).rejects.toMatchObject({ code: 'CONFLICT' })
-
-      await service.command('commit', {
-        requestId: 'org-02-reassign',
-        caller: OWNER,
-        changes: [{ kind: 'setManager', memberId: 'p_4', managerId: 'p_1', scopeId: 's_eng', expectedRevision: 1 }],
+      const cycleRes = await owner.command('commit', {
+        requestId: asRequestId('org-02-cycle'),
+        changes: [{ kind: 'setManager', memberId: 'p_0', managerId: 'p_4', scopeId: 's_eng' }],
       })
-      const mgrEdges = await service.query('relations', { scopeId: 's_eng', kind: 'manages', to: 'p_4' })
+      expect(cycleRes.ok).toBe(false)
+      if (!cycleRes.ok) expect(cycleRes.error.code).toBe('CONFLICT')
+
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('org-02-reassign'),
+          changes: [{ kind: 'setManager', memberId: 'p_4', managerId: 'p_1', scopeId: 's_eng', expectedRevision: 1 }],
+        }),
+      )
+      const mgrEdges = unwrapOk(await owner.query('relations', { scopeId: 's_eng', kind: 'manages', to: 'p_4' })).items
       expect(mgrEdges).toHaveLength(1)
       expect(mgrEdges[0]?.from).toBe('p_1')
 
-      // Nonexistent explicit recipient is filtered out -> dead-letter when no fallback matches
-      const missingRes = await service.query('resolveReportRecipients', {
-        scopeId: 's_sec',
-        subjectParticipantId: 'p_4',
-        taskExplicitRecipients: ['missing'],
-      })
+      const missingRes = unwrapOk(
+        await owner.query('resolveReportRecipients', {
+          scopeId: 's_sec',
+          subjectParticipantId: 'p_4',
+          taskExplicitRecipients: ['missing'],
+        }),
+      )
       expect(missingRes.deadLetter).toBe(true)
       expect(missingRes.recipients).toEqual([])
 
-      // M4: participant with only resource-scoped read grant and no membership is NOT authorized for scope-wide report
-      await service.command('commit', {
-        requestId: 'org-02-res-only',
-        caller: OWNER,
-        changes: [
-          { kind: 'createParticipant', id: 'p_res_only', participantKind: 'agent', name: 'Resource Only' },
-          { kind: 'grantCapability', principalId: 'p_res_only', capability: 'read', scopeId: 's_sec', resourceRef: 'one' },
-        ],
-      })
-      const resOnlyReport = await service.query('resolveReportRecipients', {
-        scopeId: 's_sec',
-        subjectParticipantId: 'p_4',
-        taskExplicitRecipients: ['p_res_only'],
-      })
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('org-02-res-only'),
+          changes: [
+            { kind: 'createParticipant', id: 'p_res_only', participantKind: 'agent', name: 'Resource Only' },
+            { kind: 'grantCapability', principalId: 'p_res_only', capability: 'read', scopeId: 's_sec', resourceRef: 'one' },
+          ],
+        }),
+      )
+      const resOnlyReport = unwrapOk(
+        await owner.query('resolveReportRecipients', {
+          scopeId: 's_sec',
+          subjectParticipantId: 'p_4',
+          taskExplicitRecipients: ['p_res_only'],
+        }),
+      )
       expect(resOnlyReport.deadLetter).toBe(true)
       expect(resOnlyReport.recipients).toEqual([])
 
-      const secRoute = await service.query('resolveReportRecipients', {
-        scopeId: 's_eng',
-        subjectParticipantId: 'p_4',
-        eventCategory: 'security',
-      })
+      const secRoute = unwrapOk(
+        await owner.query('resolveReportRecipients', {
+          scopeId: 's_eng',
+          subjectParticipantId: 'p_4',
+          eventCategory: 'security',
+        }),
+      )
       expect(secRoute.recipients).toEqual([DEFAULT_OWNER_PARTICIPANT_ID])
     } finally {
       db.close()
@@ -308,35 +356,42 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
 
         const repo = new OrganizationRepository(migrated, () => 1_000)
         repo.ensureDefaultPersonalOrg()
-        const service = createOrganizationService({ repository: repo, clock: () => 1_000 })
-        const res = await service.command('commit', {
-          requestId: 'after-org-mig',
-          caller: OWNER,
-          changes: [{ kind: 'createParticipant', id: 'p_after', participantKind: 'agent', name: 'After' }],
-        })
+        const runtime = createOrganizationRuntime({ repository: repo, clock: () => 1_000 })
+        const access = createTestAccessService()
+        access.register('authority', runtime.authority)
+        access.register('view', runtime.viewProvider)
+        const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+
+        const res = unwrapOk(
+          await owner.command('commit', {
+            requestId: asRequestId('after-org-mig'),
+            changes: [{ kind: 'createParticipant', id: 'p_after', participantKind: 'agent', name: 'After' }],
+          }),
+        )
         expect(res.appliedCount).toBe(1)
 
-        // m4: BEGIN IMMEDIATE write-lock failure maps to OrganizationError UNAVAILABLE
+        // m4: BEGIN IMMEDIATE write-lock failure maps to UNAVAILABLE ResultV1
         migrated.exec('PRAGMA busy_timeout = 10')
         const locker = new DatabaseSync(filePath)
         try {
           locker.exec('BEGIN IMMEDIATE')
           locker.exec("INSERT INTO outbox (id, event_kind, payload_json, created_at) VALUES ('lock_1', 'test', '{}', 1)")
-          await expect(
-            service.command('commit', {
-              requestId: 'locked-commit',
-              caller: OWNER,
-              changes: [{ kind: 'createParticipant', id: 'p_locked', participantKind: 'agent', name: 'Locked' }],
-            }),
-          ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+          const lockedRes = await owner.command('commit', {
+            requestId: asRequestId('locked-commit'),
+            changes: [{ kind: 'createParticipant', id: 'p_locked', participantKind: 'agent', name: 'Locked' }],
+          })
+          expect(lockedRes.ok).toBe(false)
+          if (!lockedRes.ok) expect(lockedRes.error.code).toBe('UNAVAILABLE')
           locker.exec('ROLLBACK')
         } finally {
           locker.close()
         }
 
-        // m4: public read SQLite error maps to OrganizationError UNAVAILABLE
+        // m4: public read SQLite error maps to UNAVAILABLE ResultV1
         migrated.exec('DROP TABLE audit_records')
-        await expect(service.query('audit')).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+        const readRes = await owner.query('audit', {})
+        expect(readRes.ok).toBe(false)
+        if (!readRes.ok) expect(readRes.error.code).toBe('UNAVAILABLE')
       } finally {
         migrated.close()
       }

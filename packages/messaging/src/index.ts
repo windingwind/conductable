@@ -1,25 +1,31 @@
 /**
  * @conductable/messaging — DSH (Cordis) plugin entry.
  *
- * Provides `conductableMessagingV1` backed by a profile-scoped SQLite database
- * (ADR-0005), wires the outbox `DeliveryWorker` to the plugin lifecycle with clean
- * shutdown, and resolves recipient bindings to registered endpoints.
+ * Provides `MessagingRegistryV1` under `conductableMessagingV1`, registers the
+ * bound messaging view provider on `conductableAccessV1` when present, wires the
+ * outbox `DeliveryWorker` + `reconcileInDoubt` loop to the plugin lifecycle with
+ * clean shutdown, and delivers durable inbox events to live subscribers.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { MESSAGING_SERVICE_KEY, type MessagingServiceV1 } from '@conductable/api-v1/messaging'
-import { ORGANIZATION_SERVICE_KEY, type OrganizationServiceV1 } from '@conductable/api-v1/organization'
-import { MessagingRepository } from './domain/repository.js'
+import { ACCESS_SERVICE_KEY, type AccessServiceV1 } from '@conductable/api-v1/access'
+import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
+import { MessagingRepository, type RecordedInboxEvent } from './domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY, decideWakeup } from './domain/wakeup.js'
 import { DeliveryWorker } from './domain/worker.js'
 import { openMessagingDb, resolveMessagingDbPath, type JournalMode } from './infra/sqlite.js'
-import { createMessagingService, type MessagingServiceHandle } from './public/service.js'
+import {
+  createMessagingRuntime,
+  type ActiveBindingsLookup,
+  type MessagingRuntime,
+  type MessagingRuntimeOptions,
+} from './public/service.js'
 
 /** Cordis plugin name. */
 export const name = 'conductable-messaging'
 
-/** Optional organization authority service injection; fails closed to owner-only when absent. */
+/** Optional access service injection for registering the bound messaging view provider. */
 export const inject = {
-  [ORGANIZATION_SERVICE_KEY]: { required: false },
+  [ACCESS_SERVICE_KEY]: { required: false },
 } as const
 
 /** Optional plugin configuration (explicit `dbPath` overrides the profile-scoped default). */
@@ -28,22 +34,26 @@ export interface MessagingPluginConfig {
   readonly journalMode?: JournalMode
   readonly standaloneOwnerId?: string
   readonly pollIntervalMs?: number
+  readonly lookupActiveBindings?: ActiveBindingsLookup
 }
 
 export {
   DEFAULT_WAKEUP_POLICY,
   DeliveryWorker,
   MessagingRepository,
-  createMessagingService,
+  createMessagingRuntime,
   decideWakeup,
   openMessagingDb,
   resolveMessagingDbPath,
-  type MessagingServiceHandle,
+  type ActiveBindingsLookup,
+  type MessagingRuntime,
+  type MessagingRuntimeOptions,
+  type RecordedInboxEvent,
 }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    conductableMessagingV1: MessagingServiceV1
+    conductableMessagingV1: MessagingRegistryV1
   }
 }
 
@@ -54,17 +64,18 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
   try {
     let stopped = false
     let draining: Promise<void> | undefined
-    const repository = new MessagingRepository(db)
+    let notifyEvents: ((events: readonly RecordedInboxEvent[]) => void) | undefined
+    const repository = new MessagingRepository(db, undefined, events => notifyEvents?.(events))
 
     const kickDrain = () => {
       if (stopped || draining) return
       draining = (async () => {
         try {
           while (!stopped) {
-            const outcome = await service.worker.processOnce()
+            const outcome = await runtime.worker.processOnce()
             if (outcome.kind === 'idle' || outcome.kind === 'deferred') break
           }
-          if (!stopped) await service.worker.reconcileInDoubt()
+          if (!stopped) await runtime.worker.reconcileInDoubt()
         } catch (err) {
           ctx.logger?.warn?.(`conductable-messaging worker error: ${err instanceof Error ? err.name : 'unknown'}`)
         } finally {
@@ -73,19 +84,28 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       })()
     }
 
-    const service = createMessagingService({
+    const runtime = createMessagingRuntime({
       repository,
-      getOrganization: () => ctx.get(ORGANIZATION_SERVICE_KEY) as OrganizationServiceV1 | undefined,
       onWorkQueued: kickDrain,
       ...(config?.standaloneOwnerId !== undefined ? { standaloneOwnerId: config.standaloneOwnerId } : {}),
+      ...(config?.lookupActiveBindings !== undefined ? { lookupActiveBindings: config.lookupActiveBindings } : {}),
     })
+    notifyEvents = runtime.notifyInboxEvents
 
     const timer = setInterval(kickDrain, config?.pollIntervalMs ?? 25)
     timer.unref()
-    ctx.provide(MESSAGING_SERVICE_KEY, service)
+    ctx.provide(MESSAGING_SERVICE_KEY, runtime.registry)
+
+    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
+    const disposers: Array<() => void> = []
+    if (access) {
+      disposers.push(access.register('view', runtime.viewProvider))
+    }
+
     ctx.effect(() => async () => {
       stopped = true
       clearInterval(timer)
+      for (const dispose of disposers) dispose()
       if (draining) await draining
       db.close()
     })

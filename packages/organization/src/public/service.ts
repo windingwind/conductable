@@ -1,29 +1,53 @@
 /**
- * Public v1 facade implementing `OrganizationServiceV1`.
+ * Bound organization view provider, `AuthorityAdapterV1`, and `OrganizationRegistryV1`
+ * for `@conductable/organization` (ADR-0007 §2, §6, §10; directive §3, §8).
  *
- * Enforces scoped commit authority and owner-only grant edits (preventing
- * self-escalation), filters report recipients for existence/authorization, and
- * delegates durable mutations to `OrganizationRepository`.
+ * No request carries caller identity: the bound `AccessPrincipalV1` is the actor.
+ * All public client operations return `ResultV1`, list queries page with opaque cursors,
+ * timestamps are ISO-8601, and invalidations end dependent subscriptions immediately.
  */
-import type { Disposer } from '@conductable/api-v1'
 import type {
-  AuditQueryV1,
+  AccessPrincipalV1,
+  AccessSubjectV1,
+  AuthorityAdapterV1,
+  AuthorityRequestV1,
+  BoundViewProviderV1,
+  ResolvedBindingV1,
+  VerifiedEndpointV1,
+} from '@conductable/api-v1/access'
+import {
+  asCursor,
+  conductableError,
+  fail,
+  ok,
+  toConductableError,
+  type ConductableErrorV1,
+  type Disposer,
+  type PageQueryV1,
+  type PageV1,
+  type ResultV1,
+} from '@conductable/api-v1/common'
+import type {
+  AuditPageQueryV1,
   AuthorityDecisionV1,
-  BindEndpointRequestV1,
-  BindingsQueryV1,
-  CallerBindingV1,
-  ExplainAuthorityQueryV1,
-  GrantsQueryV1,
-  OrganizationChangeV1,
-  OrganizationCommitRequestV1,
-  OrganizationEventV1,
-  OrganizationPolicyV1,
-  OrganizationServiceV1,
+  AuthorityPolicyV1,
+  AuthorityQueryV1,
+  BindEndpointInputV1,
+  BindingId,
+  BindingPageQueryV1,
+  CommitInputV1,
+  GrantPageQueryV1,
+  OrganizationChangeEventV1,
+  OrganizationClientV1,
+  OrganizationCommandsV1,
+  OrganizationEditV1,
+  OrganizationQueriesV1,
+  OrganizationRegistryV1,
   ParticipantId,
-  ParticipantsQueryV1,
-  RelationsQueryV1,
+  ParticipantPageQueryV1,
+  RelationPageQueryV1,
   ResolveReportRecipientsQueryV1,
-  RevokeRequestV1,
+  RevokeInputV1,
   ScopeId,
 } from '@conductable/api-v1/organization'
 import { evaluateAuthority } from '../domain/authority.js'
@@ -34,38 +58,100 @@ import {
   DEFAULT_PERSONAL_SCOPE_ID,
   type OrganizationRepository,
 } from '../domain/repository.js'
-import { withSqliteErrorMapping } from '../infra/sqlite.js'
+import { mapSqliteError } from '../infra/sqlite.js'
 
-/** Options for constructing the v1 organization facade. */
-export interface OrganizationServiceOptions {
+/** Options for constructing the v1 organization runtime. */
+export interface OrganizationRuntimeOptions {
   readonly repository: OrganizationRepository
   readonly clock?: () => number
 }
 
-interface ServiceState {
+/** Assembled organization runtime ports registered on Cordis and `AccessServiceV1`. */
+export interface OrganizationRuntime {
+  readonly registry: OrganizationRegistryV1
+  readonly authority: AuthorityAdapterV1
+  readonly viewProvider: Extract<BoundViewProviderV1, { readonly kind: 'organization' }>
+}
+
+interface RuntimeState {
   readonly repository: OrganizationRepository
   readonly now: () => number
-  readonly policies: Map<string, OrganizationPolicyV1>
-  readonly listeners: Set<(event: OrganizationEventV1) => void>
+  readonly policies: Map<string, AuthorityPolicyV1>
+  readonly changeListeners: Set<(event: OrganizationChangeEventV1) => void>
+  readonly invalidationListeners: Set<(bindingId: BindingId) => void>
 }
 
-function emitEvent(state: ServiceState, event: OrganizationEventV1): void {
-  for (const listener of state.listeners) listener(event)
+function toBoundaryError(err: unknown): ConductableErrorV1 {
+  const mapped = mapSqliteError(err)
+  if (mapped) return conductableError(mapped.code, mapped.message, mapped.detail)
+  if (err instanceof OrganizationError) return conductableError(err.code, err.message, err.detail)
+  return toConductableError(err)
 }
 
-function runExplainAuthority(state: ServiceState, params: ExplainAuthorityQueryV1): AuthorityDecisionV1 {
-  const ts = params.now ?? state.now()
+function emitChange(state: RuntimeState, event: OrganizationChangeEventV1): void {
+  for (const listener of Array.from(state.changeListeners)) {
+    try {
+      listener(event)
+    } catch {
+      // Isolate subscriber exceptions (directive §4, §8).
+    }
+  }
+}
+
+function emitBindingInvalidated(state: RuntimeState, bindingId: BindingId): void {
+  for (const listener of Array.from(state.invalidationListeners)) {
+    try {
+      listener(bindingId)
+    } catch {
+      // Isolate invalidation listener exceptions.
+    }
+  }
+}
+
+function paginate<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
+  let offset = 0
+  if (query?.cursor !== undefined) {
+    const match = /^offset:(\d+)$/.exec(query.cursor)
+    if (!match) throw new OrganizationError('INVALID', 'invalid pagination cursor')
+    offset = Number(match[1])
+  }
+  const limit = query?.limit
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+    throw new OrganizationError('INVALID', 'page limit must be a positive integer')
+  }
+  const slice = limit !== undefined ? items.slice(offset, offset + limit) : items.slice(offset)
+  const nextOffset = offset + slice.length
+  const nextCursor = nextOffset < items.length ? asCursor(`offset:${nextOffset}`) : undefined
+  return {
+    items: slice,
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
+    total: items.length,
+  }
+}
+
+function evaluateAndAudit(
+  state: RuntimeState,
+  subject: AccessSubjectV1,
+  request: AuthorityRequestV1,
+): AuthorityDecisionV1 {
+  const ts = state.now()
+  const scopeId = request.scopeId ?? DEFAULT_PERSONAL_SCOPE_ID
+  const bindingActive =
+    subject.kind === 'localOwner'
+      ? true
+      : state.repository.isBindingActive(subject.bindingId, subject.epoch)
   const scopes = new Map(state.repository.listScopes().map(s => [s.id, s]))
   const managesEdges = state.repository
     .listRelations({ kind: 'manages' })
     .map(r => ({ scopeId: r.scopeId, managerId: r.from, memberId: r.to }))
   const outcome = evaluateAuthority({
-    caller: params.caller,
-    callerBindingActive: state.repository.verifyCallerBinding(params.caller),
-    action: params.action,
-    scopeId: params.scopeId,
-    ...(params.resourceRef !== undefined ? { resourceRef: params.resourceRef } : {}),
-    ...(params.targetParticipantId !== undefined ? { targetParticipantId: params.targetParticipantId } : {}),
+    subject,
+    bindingActive,
+    ownerParticipantId: DEFAULT_OWNER_PARTICIPANT_ID,
+    action: request.action,
+    scopeId,
+    ...(request.resourceRef !== undefined ? { resourceRef: request.resourceRef } : {}),
+    ...(request.targetParticipantId !== undefined ? { targetParticipantId: request.targetParticipantId } : {}),
     scopes,
     grants: state.repository.listGrants({ includeExpired: true }),
     managesEdges,
@@ -73,12 +159,12 @@ function runExplainAuthority(state: ServiceState, params: ExplainAuthorityQueryV
     now: ts,
   })
   const audit = state.repository.recordAudit({
-    timestamp: ts,
-    callerId: params.caller.participantId,
-    callerEpoch: params.caller.epoch,
-    action: params.action,
-    scopeId: params.scopeId,
-    ...(params.resourceRef !== undefined ? { resourceRef: params.resourceRef } : {}),
+    timestampMs: ts,
+    ...(subject.participantId !== undefined ? { actorId: subject.participantId } : {}),
+    actorEpoch: subject.kind === 'participant' ? subject.epoch : 0,
+    action: request.action,
+    scopeId,
+    ...(request.resourceRef !== undefined ? { resourceRef: request.resourceRef } : {}),
     decision: outcome.allowed ? 'allow' : 'deny',
     reason: outcome.reason,
     ...(outcome.matchedGrantId !== undefined
@@ -97,63 +183,61 @@ function runExplainAuthority(state: ServiceState, params: ExplainAuthorityQueryV
   }
 }
 
-function assertAuthorized(state: ServiceState, caller: CallerBindingV1, action: string, scopeId: ScopeId): void {
-  const decision = runExplainAuthority(state, { caller, action, scopeId })
-  if (!decision.allowed) {
-    throw new OrganizationError('FORBIDDEN', `caller ${caller.participantId} denied ${action} in ${scopeId}: ${decision.reason}`, {
-      auditId: decision.auditId,
-      reason: decision.reason,
-    })
-  }
+function actorIdOf(subject: AccessSubjectV1): ParticipantId {
+  return subject.participantId ?? DEFAULT_OWNER_PARTICIPANT_ID
 }
 
-function affectedScopeOfChange(change: OrganizationChangeV1, newScopeRefs: ReadonlyMap<string, ScopeId>): ScopeId {
-  switch (change.kind) {
-    case 'createScope': return change.parentUnitId ? (newScopeRefs.get(change.parentUnitId) ?? change.parentUnitId) : DEFAULT_PERSONAL_SCOPE_ID
+function isOwnerSubject(subject: AccessSubjectV1): boolean {
+  return subject.kind === 'localOwner' || subject.participantId === DEFAULT_OWNER_PARTICIPANT_ID
+}
+
+function affectedScopeOfEdit(edit: OrganizationEditV1, newScopeRefs: ReadonlyMap<string, ScopeId>): ScopeId {
+  switch (edit.kind) {
+    case 'createScope':
+      return edit.parentUnitId ? (newScopeRefs.get(edit.parentUnitId) ?? edit.parentUnitId) : DEFAULT_PERSONAL_SCOPE_ID
     case 'addMember':
     case 'removeMember':
     case 'setManager':
     case 'addReportRoute':
     case 'grantCapability':
-      return newScopeRefs.get(change.scopeId) ?? change.scopeId
+      return newScopeRefs.get(edit.scopeId) ?? edit.scopeId
     default:
       return DEFAULT_PERSONAL_SCOPE_ID
   }
 }
 
-function authorizeCommitChanges(state: ServiceState, req: OrganizationCommitRequestV1): void {
-  if (!Array.isArray(req.changes)) throw new OrganizationError('INVALID', 'changes must be an array')
+async function authorizeCommit(principal: AccessPrincipalV1, input: CommitInputV1): Promise<ResultV1<void>> {
+  if (!Array.isArray(input.changes)) return fail(conductableError('INVALID', 'changes must be an array'))
   const newScopeRefs = new Map<string, ScopeId>()
   const scopesToCheck = new Set<ScopeId>([DEFAULT_PERSONAL_SCOPE_ID])
 
-  for (const change of req.changes) {
-    if (!change || typeof change !== 'object' || typeof (change as { kind?: unknown }).kind !== 'string') {
-      throw new OrganizationError('INVALID', 'every organization change must have a valid kind')
+  for (const edit of input.changes) {
+    if (!edit || typeof edit !== 'object' || typeof (edit as { kind?: unknown }).kind !== 'string') {
+      return fail(conductableError('INVALID', 'every organization change must have a valid kind'))
     }
-    if (change.kind === 'grantCapability' || change.kind === 'revokeGrant') {
-      // M2 privilege-escalation guard: only the authorized owner may commit grant edits.
-      if (req.caller.participantId !== DEFAULT_OWNER_PARTICIPANT_ID || !state.repository.verifyCallerBinding(req.caller)) {
-        throw new OrganizationError('FORBIDDEN', 'only the authorized owner may modify grants')
-      }
+    if ((edit.kind === 'grantCapability' || edit.kind === 'revokeGrant') && !isOwnerSubject(principal.subject)) {
+      return fail(conductableError('FORBIDDEN', 'only the authorized owner may modify grants'))
     }
-    if (change.kind === 'createScope') {
-      const parentScope = change.parentUnitId ? (newScopeRefs.get(change.parentUnitId) ?? change.parentUnitId) : DEFAULT_PERSONAL_SCOPE_ID
-      if (change.ref) newScopeRefs.set(change.ref, parentScope)
-      if (change.id) newScopeRefs.set(change.id, parentScope)
+    if (edit.kind === 'createScope') {
+      const parentScope = edit.parentUnitId ? (newScopeRefs.get(edit.parentUnitId) ?? edit.parentUnitId) : DEFAULT_PERSONAL_SCOPE_ID
+      if (edit.ref) newScopeRefs.set(edit.ref, parentScope)
+      if (edit.id) newScopeRefs.set(edit.id, parentScope)
     }
-    scopesToCheck.add(affectedScopeOfChange(change, newScopeRefs))
+    scopesToCheck.add(affectedScopeOfEdit(edit, newScopeRefs))
   }
   for (const scopeId of scopesToCheck) {
-    assertAuthorized(state, req.caller, 'org.commit', scopeId)
+    const auth = await principal.authorize({ action: 'organization.commit', scopeId })
+    if (!auth.ok) return auth
   }
+  return ok(undefined)
 }
 
-function runResolveReportRecipients(state: ServiceState, params: ResolveReportRecipientsQueryV1) {
+function runResolveReportRecipients(state: RuntimeState, params: ResolveReportRecipientsQueryV1) {
   const scopes = new Map(state.repository.listScopes().map(s => [s.id, s]))
   const lineage = scopeLineage(scopes, params.scopeId)
   const participantIds = new Set(state.repository.listParticipants().map(p => p.id))
   const relations = state.repository.listRelations()
-  const activeGrants = state.repository.listGrants({ now: state.now() })
+  const activeGrants = state.repository.listGrants()
 
   const isAuthorizedRecipient = (id: ParticipantId): boolean => {
     if (!participantIds.has(id)) return false
@@ -173,100 +257,218 @@ function runResolveReportRecipients(state: ServiceState, params: ResolveReportRe
   return resolveReportRecipients({ ...params, scopes, relations, isAuthorizedRecipient })
 }
 
-function runQuery(state: ServiceState, name: string, params?: unknown): unknown {
-  switch (name) {
-    case 'participants': return state.repository.listParticipants(params as ParticipantsQueryV1 | undefined)
-    case 'scopes': return state.repository.listScopes()
-    case 'relations': return state.repository.listRelations(params as RelationsQueryV1 | undefined)
-    case 'bindings': return state.repository.listBindings(params as BindingsQueryV1 | undefined)
-    case 'grants': return state.repository.listGrants(params as GrantsQueryV1 | undefined)
-    case 'audit': return state.repository.listAudit(params as AuditQueryV1 | undefined)
-    case 'explainAuthority': return runExplainAuthority(state, params as ExplainAuthorityQueryV1)
-    case 'resolveReportRecipients': return runResolveReportRecipients(state, params as ResolveReportRecipientsQueryV1)
-    case 'verifyCallerBinding': return state.repository.verifyCallerBinding(params as CallerBindingV1)
-    default: throw new OrganizationError('INVALID', `unknown organization query: ${name}`)
-  }
-}
-
-function authorizeBindEndpoint(state: ServiceState, req: BindEndpointRequestV1): void {
-  const decision = runExplainAuthority(state, {
-    caller: req.caller,
-    action: 'org.bindEndpoint',
-    scopeId: DEFAULT_PERSONAL_SCOPE_ID,
-    resourceRef: req.participantId,
-    targetParticipantId: req.participantId,
-  })
-  if (!decision.allowed) {
-    throw new OrganizationError('FORBIDDEN', `caller ${req.caller.participantId} denied org.bindEndpoint for ${req.participantId}`, {
-      auditId: decision.auditId,
-      reason: decision.reason,
-    })
-  }
-  // B1: non-owner with broad org.bindEndpoint cannot bind endpoints onto another participant (especially owner)
-  // unless it holds an explicit resource-scoped allow grant targeting that exact participant.
-  if (req.caller.participantId !== DEFAULT_OWNER_PARTICIPANT_ID && req.participantId !== req.caller.participantId) {
-    if (req.participantId === DEFAULT_OWNER_PARTICIPANT_ID) {
-      throw new OrganizationError('FORBIDDEN', 'non-owner cannot bind an endpoint to owner')
-    }
-    const grants = state.repository.listGrants({ principalId: req.caller.participantId, now: state.now() })
-    const hasTargetedGrant = grants.some(
-      g => g.effect === 'allow' && g.capability === 'org.bindEndpoint' && g.resourceRef === req.participantId,
-    )
-    if (!hasTargetedGrant) {
-      throw new OrganizationError('FORBIDDEN', `caller ${req.caller.participantId} lacks authority over participant ${req.participantId}`)
-    }
-  }
-}
-
-function runCommand(state: ServiceState, name: string, params: unknown): unknown {
-  switch (name) {
-    case 'commit': {
-      const req = params as OrganizationCommitRequestV1
-      authorizeCommitChanges(state, req)
-      const receipt = state.repository.commit(req)
-      if (!receipt.deduplicated) emitEvent(state, { kind: 'committed', organizationRevision: receipt.organizationRevision, requestId: receipt.requestId })
-      return receipt
-    }
-    case 'bindEndpoint': {
-      const req = params as BindEndpointRequestV1
-      authorizeBindEndpoint(state, req)
-      const binding = state.repository.bindEndpoint(req)
-      emitEvent(state, { kind: 'endpointBound', binding })
-      return binding
-    }
-    case 'revoke': {
-      const req = params as RevokeRequestV1
-      if (req.target.kind === 'grant' && req.caller.participantId !== DEFAULT_OWNER_PARTICIPANT_ID) {
-        throw new OrganizationError('FORBIDDEN', 'only the authorized owner may revoke grants')
+async function runQuery<K extends keyof OrganizationQueriesV1>(
+  state: RuntimeState,
+  principal: AccessPrincipalV1,
+  name: K,
+  input: OrganizationQueriesV1[K]['input'],
+): Promise<ResultV1<OrganizationQueriesV1[K]['output']>> {
+  const chk = principal.check()
+  if (!chk.ok) return chk
+  try {
+    switch (name) {
+      case 'participants': {
+        const q = input as ParticipantPageQueryV1
+        return ok(paginate(state.repository.listParticipants(q), q)) as ResultV1<OrganizationQueriesV1[K]['output']>
       }
-      assertAuthorized(state, req.caller, 'org.revoke', DEFAULT_PERSONAL_SCOPE_ID)
-      const receipt = state.repository.revoke(req)
-      if (!receipt.deduplicated && receipt.revoked) emitEvent(state, { kind: 'revoked', target: req.target })
-      return receipt
+      case 'scopes': {
+        const q = input as PageQueryV1
+        return ok(paginate(state.repository.listScopes(), q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'relations': {
+        const q = input as RelationPageQueryV1
+        return ok(paginate(state.repository.listRelations(q), q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'bindings': {
+        const q = input as BindingPageQueryV1
+        const all = state.repository.listBindings(q)
+        const visible = isOwnerSubject(principal.subject)
+          ? all
+          : all.filter(b => b.participantId === principal.subject.participantId)
+        return ok(paginate(visible, q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'grants': {
+        const q = input as GrantPageQueryV1
+        const all = state.repository.listGrants(q)
+        const visible = isOwnerSubject(principal.subject)
+          ? all
+          : all.filter(g => g.principalId === principal.subject.participantId)
+        return ok(paginate(visible, q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'audit': {
+        const q = input as AuditPageQueryV1
+        const all = state.repository.listAudit(q)
+        const visible = isOwnerSubject(principal.subject)
+          ? all
+          : all.filter(a => a.actorId === principal.subject.participantId)
+        return ok(paginate(visible, q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'explainAuthority': {
+        const q = input as AuthorityQueryV1
+        const decision = evaluateAndAudit(state, principal.subject, {
+          action: q.action,
+          scopeId: q.scopeId,
+          ...(q.resourceRef !== undefined ? { resourceRef: q.resourceRef } : {}),
+          ...(q.targetParticipantId !== undefined ? { targetParticipantId: q.targetParticipantId } : {}),
+        })
+        return ok(decision) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'resolveReportRecipients': {
+        const q = input as ResolveReportRecipientsQueryV1
+        return ok(runResolveReportRecipients(state, q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      default:
+        return fail(conductableError('INVALID', `unknown organization query: ${String(name)}`))
     }
-    default: throw new OrganizationError('INVALID', `unknown organization command: ${name}`)
+  } catch (err) {
+    return fail(toBoundaryError(err))
   }
 }
 
-/** Create an `OrganizationServiceV1` backed by `OrganizationRepository`. */
-export function createOrganizationService(options: OrganizationServiceOptions): OrganizationServiceV1 {
-  const state: ServiceState = {
+async function runCommand<K extends keyof OrganizationCommandsV1>(
+  state: RuntimeState,
+  principal: AccessPrincipalV1,
+  name: K,
+  input: OrganizationCommandsV1[K]['input'],
+): Promise<ResultV1<OrganizationCommandsV1[K]['output']>> {
+  const chk = principal.check()
+  if (!chk.ok) return chk
+  try {
+    switch (name) {
+      case 'commit': {
+        const req = input as CommitInputV1
+        const auth = await authorizeCommit(principal, req)
+        if (!auth.ok) return auth
+        const { receipt, occurredAt } = state.repository.commit(principal.namespace, actorIdOf(principal.subject), req)
+        if (!receipt.replayed) {
+          emitChange(state, { kind: 'committed', sequence: receipt.organizationRevision, occurredAt, requestId: receipt.requestId })
+        }
+        return ok(receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
+      }
+      case 'bindEndpoint': {
+        const req = input as BindEndpointInputV1
+        const auth = await principal.authorize({
+          action: 'organization.bindEndpoint',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          resourceRef: req.participantId,
+          targetParticipantId: req.participantId,
+        })
+        if (!auth.ok) return auth
+        const res = state.repository.bindEndpoint(principal.namespace, isOwnerSubject(principal.subject), req)
+        for (const oldId of res.invalidatedBindingIds) emitBindingInvalidated(state, oldId)
+        if (!res.receipt.replayed) {
+          emitChange(state, { kind: 'endpointBound', sequence: res.sequence, occurredAt: res.occurredAt, binding: res.binding })
+        }
+        return ok(res.receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
+      }
+      case 'revoke': {
+        const req = input as RevokeInputV1
+        if (req.target.kind === 'grant' && !isOwnerSubject(principal.subject)) {
+          return fail(conductableError('FORBIDDEN', 'only the authorized owner may revoke grants'))
+        }
+        const auth = await principal.authorize({ action: 'organization.revoke', scopeId: DEFAULT_PERSONAL_SCOPE_ID })
+        if (!auth.ok) return auth
+        const res = state.repository.revoke(principal.namespace, req)
+        if (res.invalidatedBindingId !== undefined) emitBindingInvalidated(state, res.invalidatedBindingId)
+        if (!res.receipt.replayed && res.receipt.revoked) {
+          emitChange(state, { kind: 'revoked', sequence: res.sequence, occurredAt: res.occurredAt, target: req.target })
+        }
+        return ok(res.receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
+      }
+      default:
+        return fail(conductableError('INVALID', `unknown organization command: ${String(name)}`))
+    }
+  } catch (err) {
+    return fail(toBoundaryError(err))
+  }
+}
+
+/** Create the `@conductable/organization` registry, `AuthorityAdapterV1`, and bound view provider. */
+export function createOrganizationRuntime(options: OrganizationRuntimeOptions): OrganizationRuntime {
+  const state: RuntimeState = {
     repository: options.repository,
     now: options.clock ?? (() => Date.now()),
     policies: new Map(),
-    listeners: new Set(),
+    changeListeners: new Set(),
+    invalidationListeners: new Set(),
   }
 
-  return {
-    async query(name: string, params?: unknown): Promise<never> {
-      return withSqliteErrorMapping(() => runQuery(state, name, params)) as never
+  const authority: AuthorityAdapterV1 = {
+    async resolveBinding(endpoint: VerifiedEndpointV1): Promise<ResultV1<ResolvedBindingV1>> {
+      try {
+        const resolved = state.repository.resolveBinding(endpoint)
+        if (!resolved) {
+          return fail(conductableError('FORBIDDEN', `endpoint binding unavailable or ambiguous: ${endpoint.endpointRef}`))
+        }
+        return ok(resolved)
+      } catch (err) {
+        return fail(toBoundaryError(err))
+      }
     },
-    async command(name: string, params: unknown): Promise<never> {
-      return withSqliteErrorMapping(() => runCommand(state, name, params)) as never
+    isBindingActive(bindingId: BindingId, epoch: number): boolean {
+      try {
+        return state.repository.isBindingActive(bindingId, epoch)
+      } catch {
+        return false
+      }
     },
-    register(kind: 'policy', policy: OrganizationPolicyV1): Disposer {
-      if (kind !== 'policy') throw new OrganizationError('INVALID', `unsupported registration kind: ${String(kind)}`)
-      if (state.policies.has(policy.id)) throw new OrganizationError('CONFLICT', `policy already registered: ${policy.id}`)
+    ownerParticipant(): ParticipantId | undefined {
+      return DEFAULT_OWNER_PARTICIPANT_ID
+    },
+    async authorize(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>> {
+      try {
+        const decision = evaluateAndAudit(state, subject, request)
+        if (!decision.allowed) {
+          return fail(conductableError('FORBIDDEN', `denied ${request.action}: ${decision.reason}`, {
+            auditId: decision.auditId,
+            reason: decision.reason,
+          }))
+        }
+        return ok(undefined)
+      } catch (err) {
+        return fail(toBoundaryError(err))
+      }
+    },
+    onBindingInvalidated(listener: (bindingId: BindingId) => void): Disposer {
+      state.invalidationListeners.add(listener)
+      let disposed = false
+      return () => {
+        if (!disposed) {
+          disposed = true
+          state.invalidationListeners.delete(listener)
+        }
+      }
+    },
+  }
+
+  const viewProvider: Extract<BoundViewProviderV1, { readonly kind: 'organization' }> = {
+    kind: 'organization',
+    open(principal: AccessPrincipalV1): OrganizationClientV1 {
+      return {
+        query: (name, input) => runQuery(state, principal, name, input),
+        command: (name, input) => runCommand(state, principal, name, input),
+        subscribe(listener: (event: OrganizationChangeEventV1) => void): Disposer {
+          if (!principal.check().ok) return () => {}
+          state.changeListeners.add(listener)
+          let disposed = false
+          const stop = () => {
+            if (!disposed) {
+              disposed = true
+              state.changeListeners.delete(listener)
+              unsubInvalidation()
+            }
+          }
+          const unsubInvalidation = principal.onInvalidated(stop)
+          return stop
+        },
+      }
+    },
+  }
+
+  const registry: OrganizationRegistryV1 = {
+    register(kind: 'policy', policy: AuthorityPolicyV1): Disposer {
+      if (kind !== 'policy') throw conductableError('INVALID', `unsupported registration kind: ${String(kind)}`)
+      if (state.policies.has(policy.id)) throw conductableError('CONFLICT', `policy already registered: ${policy.id}`)
       state.policies.set(policy.id, policy)
       let disposed = false
       return () => {
@@ -276,15 +478,7 @@ export function createOrganizationService(options: OrganizationServiceOptions): 
         }
       }
     },
-    subscribe(listener: (event: OrganizationEventV1) => void): Disposer {
-      state.listeners.add(listener)
-      let disposed = false
-      return () => {
-        if (!disposed) {
-          disposed = true
-          state.listeners.delete(listener)
-        }
-      }
-    },
   }
+
+  return { registry, authority, viewProvider }
 }

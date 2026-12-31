@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { MessagingError } from '../domain/errors.js'
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
 
 /** Supported SQLite journal modes per ADR-0005. */
 export type JournalMode = 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'
@@ -53,7 +53,7 @@ export function resolveMessagingDbPath(ctx?: ProfilePathContext, explicitDbPath?
   return dbPath
 }
 
-function applySchemaV1(db: DatabaseSync): void {
+function applySchemaCurrent(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY,
@@ -124,6 +124,17 @@ function applySchemaV1(db: DatabaseSync): void {
       created_at INTEGER NOT NULL,
       PRIMARY KEY (caller_id, operation, request_id)
     ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS inbox_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      participant_id TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      delivery_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      occurred_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_inbox_events_participant_seq ON inbox_events(participant_id, seq ASC);
   `)
 }
 
@@ -132,7 +143,6 @@ function createOwnerOnlyFile(dbPath: string): void {
     const fd = openSync(dbPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600)
     closeSync(fd)
   } catch (err) {
-    // Existing DB file preserves its contents and permissions.
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
   }
 }
@@ -142,9 +152,9 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   return cols.some(c => c.name === column)
 }
 
-function backupAndVerifyV1(db: DatabaseSync, dbPath: string): void {
+function backupAndVerify(db: DatabaseSync, dbPath: string, fromVersion: number): void {
   if (dbPath === ':memory:') return
-  const backupPath = `${dbPath}.v1-${Date.now()}.bak`
+  const backupPath = `${dbPath}.v${fromVersion}-${Date.now()}.bak`
   const escaped = backupPath.replace(/'/g, "''")
   db.exec(`VACUUM INTO '${escaped}'`)
   const verifyDb = new DatabaseSync(backupPath, { readOnly: true })
@@ -158,13 +168,25 @@ function backupAndVerifyV1(db: DatabaseSync, dbPath: string): void {
   }
 }
 
-function migrateV1ToV2(db: DatabaseSync): void {
+function migrateToCurrent(db: DatabaseSync): void {
   if (!hasColumn(db, 'idempotency_keys', 'payload_hash')) {
     db.exec("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
   }
   if (!hasColumn(db, 'deliveries', 'batch_parent_id')) {
     db.exec('ALTER TABLE deliveries ADD COLUMN batch_parent_id TEXT')
   }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS inbox_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      participant_id TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      delivery_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      occurred_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_inbox_events_participant_seq ON inbox_events(participant_id, seq ASC);
+  `)
 }
 
 /** Open and migrate the messaging SQLite database; closes handle on any setup error. */
@@ -184,13 +206,13 @@ export function openMessagingDb(dbPath: string, journalMode: JournalMode = 'WAL'
     }
     if (row.user_version === 0) {
       withTransaction(db, () => {
-        applySchemaV1(db)
+        applySchemaCurrent(db)
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       })
-    } else if (row.user_version === 1) {
-      backupAndVerifyV1(db, dbPath)
+    } else if (row.user_version < SCHEMA_VERSION) {
+      backupAndVerify(db, dbPath, row.user_version)
       withTransaction(db, () => {
-        migrateV1ToV2(db)
+        migrateToCurrent(db)
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       })
     }
