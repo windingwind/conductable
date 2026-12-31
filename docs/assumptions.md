@@ -22,6 +22,7 @@ be resolved by implementers.
 | A-12 | `main` integrity is enforced by a post-push audit (`scripts/ci/check-main-via-pr.mjs`), not branch protection. Detection only: a direct or forced push still lands and must be reverted via PR. Owner: coordinator. | GitHub returns 403 for branch protection/rulesets on this private repo's plan. | Repo moves to GitHub Pro / team plan or becomes public → enable protection with required checks |
 | A-13 | CI downloads gitleaks 8.30.1 from its GitHub release and verifies the SHA-256 from the official checksums file before running it on private history. Owner: coordinator. | Avoids an Action with broader token access; trust rests on the pinned hash. | gitleaks version bump (update version + hash together) |
 | A-L5-01 | Stateful `@conductable/*` packages use Node's built-in `node:sqlite` (`DatabaseSync`) under `$DSH_HOME/data/profiles/<profile>/conductable-<dir>/` (ADR-0005). | Relies on Node >=24.21 / DSH bundled Node 24.22.3 exposing `node:sqlite` and host `profileContext` + `dshPath`; fails closed if profile scope is absent. | Any Node/DSH runtime downgrade or future DSH SQL storage facet |
+| A-L2-01 | Codex active tool injection relies on per-thread `config.mcp_servers` isolation on a single managed stdio App Server (verified on `codex-cli 0.180.0` in P0-A). | Future Codex CLI releases could change per-thread `config.mcp_servers` scoping or `mcpServer/elicitation/request` approval shape. | Every Codex CLI pin bump (re-run `tests/integration/codex/p0-a-active-comms.test.ts`) |
 
 ## Trade-offs taken
 
