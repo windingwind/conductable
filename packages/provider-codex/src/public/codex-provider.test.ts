@@ -556,4 +556,62 @@ describe('CodexRuntimeProvider regression suite', () => {
     expect(snap.execution?.turnId).toBe(newTurnId)
     await provider.dispose()
   })
+
+  it('M11: completes initialize/initialized before concurrent calls, retries after failed init, and hides raw RPC text', async () => {
+    // 1. Concurrent first calls must wait for initialize + initialized before any other RPC
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m11-init-race'),
+      createTransport: fake.createTransport,
+    })
+    await Promise.all([
+      provider.create({ requestId: asRequestId('m11-c1') }),
+      provider.discover(),
+    ])
+    const methods = fake.receivedFrames
+      .map((f) => f['method'])
+      .filter((m): m is string => typeof m === 'string')
+    expect(methods[0]).toBe('initialize')
+    expect(methods[1]).toBe('initialized')
+    await provider.dispose()
+
+    // 2. Failed first initialize is retried cleanly on subsequent connect()
+    let attempt = 0
+    const retryProvider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m11-retry'),
+      createTransport: () => {
+        attempt += 1
+        return attempt === 1
+          ? createFakeServer({ dropOnMethod: 'initialize' }).createTransport()
+          : createFakeServer().createTransport()
+      },
+    })
+    await expect(retryProvider.connect()).rejects.toBeDefined()
+    await retryProvider.connect()
+    const created = await retryProvider.create({ requestId: asRequestId('m11-after-retry') })
+    expect(created.status).toBe('accepted')
+    await retryProvider.dispose()
+
+    // 3. Raw RPC error text (with sentinel secret) is mapped to v1 code without echoing raw text
+    const rawSecret = 'SENTINEL_RAW_UPSTREAM_RPC_TEXT'
+    const rpcErrFake = createFakeServer({
+      rejectMethod: { method: 'turn/start', code: -32602, message: `secret=${rawSecret}` },
+    })
+    const errProvider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m11-rpc-map'),
+      createTransport: rpcErrFake.createTransport,
+    })
+    await errProvider.connect()
+    const ref = (await errProvider.create({ requestId: asRequestId('m11-c2') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+    const failedSend = await errProvider.execute(ref, {
+      kind: 'send',
+      requestId: asRequestId('m11-send-fail'),
+      content: 'hi',
+    })
+    expect(failedSend.status).toBe('rejected')
+    expect(failedSend.error?.code).toBe('INVALID')
+    expect(JSON.stringify(failedSend)).not.toContain(rawSecret)
+    await errProvider.dispose()
+  })
 })

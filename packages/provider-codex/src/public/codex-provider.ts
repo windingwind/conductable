@@ -36,6 +36,7 @@ import {
   type SessionObservation,
   type SessionRef,
 } from '@conductable/api-v1/session'
+import { mapCodexErrorToV1 } from '../domain/error-mapper.js'
 import {
   encodeWireRequestId,
   mapServerRequestToPending,
@@ -114,6 +115,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private readonly onTrace: ((frame: TraceFrame) => void) | undefined
 
   private client: CodexAppServerClient | null = null
+  private connectPromise: Promise<void> | null = null
+  private initialized = false
   private generation = 0
   private incarnationId = ''
   private sequence = 0
@@ -153,15 +156,26 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
   }
 
-  /** Connects or reconnects to the App Server, advancing generation and reconciling snapshots. */
-  async connect(): Promise<void> {
-    if (this.client && !this.client.isClosed) return
+  /** Connects or reconnects to the App Server, serializing concurrent callers until initialized. */
+  connect(): Promise<void> {
+    if (this.client && !this.client.isClosed && this.initialized) return Promise.resolve()
+    if (this.connectPromise) return this.connectPromise
+
+    const promise = this.runConnect().finally(() => {
+      this.connectPromise = null
+    })
+    this.connectPromise = promise
+    return promise
+  }
+
+  private async runConnect(): Promise<void> {
     const isReconnect = this.generation > 0
     const nextGen = (GENERATION_BY_PROVIDER.get(this.providerInstanceId) ?? 0) + 1
     GENERATION_BY_PROVIDER.set(this.providerInstanceId, nextGen)
     this.generation = nextGen
     this.incarnationId = randomUUID()
     this.sequence = 0
+    this.initialized = false
 
     const client = new CodexAppServerClient({
       transport: this.createTransport(),
@@ -169,12 +183,19 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       ...(this.onTrace ? { onTrace: this.onTrace } : {}),
     })
     this.wireClient(client)
-    this.client = client
 
-    await client.initialize({
-      clientInfo: DEFAULT_CLIENT_INFO,
-      capabilities: { experimentalApi: false, requestAttestation: false },
-    })
+    try {
+      await client.initialize({
+        clientInfo: DEFAULT_CLIENT_INFO,
+        capabilities: { experimentalApi: false, requestAttestation: false },
+      })
+    } catch (err) {
+      await client.dispose()
+      throw err
+    }
+
+    this.client = client
+    this.initialized = true
     this.connectivity = 'connected'
     this.emit({
       kind: 'provider.connectivity',
@@ -286,11 +307,15 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
     await this.ensureConnected()
     const client = this.client
-    if (!client || client.isClosed) {
+    if (!client || client.isClosed || !this.initialized) {
       throw conductableError('UNAVAILABLE', 'Codex App Server is disconnected')
     }
-    const res = await client.threadRead({ threadId: ref.nativeId, includeTurns: true })
-    return mapTurnsToHistoryPage(res.thread.turns, query)
+    try {
+      const res = await client.threadRead({ threadId: ref.nativeId, includeTurns: true })
+      return mapTurnsToHistoryPage(res.thread.turns, query)
+    } catch (err) {
+      throw mapCodexErrorToV1(err, 'history')
+    }
   }
 
   /** Subscribes to sequenced runtime events; returns an idempotent `Disposer`. */
@@ -434,6 +459,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
 
   private handleClientClose(closedGen: number, reason: string): void {
     if (closedGen !== this.generation) return
+    this.initialized = false
     this.connectivity = 'disconnected'
     const expired = Array.from(this.pendingRequests.values())
     this.pendingRequests.clear()
@@ -457,13 +483,13 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   private async ensureConnected(): Promise<void> {
-    if (this.client && !this.client.isClosed) return
+    if (this.client && !this.client.isClosed && this.initialized) return
     try { await this.connect() } catch { /* Callers surface UNAVAILABLE cleanly. */ }
   }
 
   private async requireConnectedClient(): Promise<CodexAppServerClient | null> {
     await this.ensureConnected()
-    return this.client && !this.client.isClosed ? this.client : null
+    return this.client && !this.client.isClosed && this.initialized ? this.client : null
   }
 
   private observe(

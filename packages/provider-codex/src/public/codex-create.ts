@@ -1,14 +1,10 @@
 /**
  * Managed Codex session creation helper (`thread/start` + optional `initialPrompt` turn).
  *
- * Extracted from `codex-provider.ts` to keep provider orchestration concise while guaranteeing
- * `sessionRef` retention and stable `in-doubt` receipts on post-dispatch transport failures.
+ * Split into focused helpers (CODE_STYLE §3) while guaranteeing `sessionRef` retention,
+ * safe v1 error mapping without raw RPC text, and stable partial-failure / `in-doubt` receipts.
  */
-import {
-  conductableError,
-  type CommandReceiptV1,
-  type IsoTimestamp,
-} from '@conductable/api-v1/common'
+import type { CommandReceiptV1, IsoTimestamp } from '@conductable/api-v1/common'
 import {
   asNativeSessionId,
   makeSessionRef,
@@ -18,8 +14,9 @@ import {
   type RuntimeEventV1,
   type SessionObservation,
 } from '@conductable/api-v1/session'
+import { isAmbiguousCodexError, mapCodexErrorToV1 } from '../domain/error-mapper.js'
 import type { TrackedSessionState } from '../domain/session-mapper.js'
-import { CodexClientError, CodexRpcError, type CodexAppServerClient } from '../infra/app-server-client.js'
+import type { CodexAppServerClient } from '../infra/app-server-client.js'
 
 /** Internal callbacks passed from `CodexRuntimeProvider` into `executeCreateSession`. */
 export interface CodexCreateContext {
@@ -37,8 +34,52 @@ export interface CodexCreateContext {
   emit(partial: { readonly kind: RuntimeEventV1['kind']; readonly [key: string]: unknown }): void
 }
 
-function isTransportFailure(err: unknown): boolean {
-  return err instanceof CodexClientError && (err.code === 'CLOSED' || err.code === 'WRITE_FAILED')
+function finalizeCreateFailure(
+  ctx: CodexCreateContext,
+  requestId: CreateSessionInputV1['requestId'],
+  err: unknown,
+  state?: TrackedSessionState,
+): CommandReceiptV1<CreateSessionReceiptDataV1> {
+  const ambiguous = isAmbiguousCodexError(err)
+  const error = mapCodexErrorToV1(err, state ? 'initialPrompt' : 'create')
+  const status = ambiguous ? 'in-doubt' : 'rejected'
+  const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+    requestId,
+    status,
+    error,
+    ...(state ? { data: { sessionRef: state.ref } } : {}),
+  }
+  if (state || ambiguous) ctx.createReceipts.set(requestId, receipt)
+  if (state) {
+    ctx.emit({ kind: 'session.observed', sessionRef: state.ref, observation: ctx.observe(state, 'native-event', 'authoritative') })
+  }
+  ctx.emit({
+    kind: 'command.settled',
+    ...(state ? { sessionRef: state.ref } : {}),
+    requestId,
+    outcome: ambiguous ? 'in-doubt' : 'failed',
+    error,
+  })
+  return receipt
+}
+
+async function dispatchInitialPrompt(
+  ctx: CodexCreateContext,
+  client: CodexAppServerClient,
+  state: TrackedSessionState,
+  prompt: string,
+): Promise<void> {
+  const turn = await client.turnStart({
+    threadId: state.ref.nativeId,
+    input: [{ type: 'text', text: prompt, text_elements: [] }],
+  })
+  state.activity = 'running'
+  state.execution = {
+    providerInstanceId: ctx.providerInstanceId,
+    nativeExecutionId: turn.turn.id,
+    turnId: turn.turn.id,
+    generation: ctx.generation,
+  }
 }
 
 /** Creates a managed Codex thread, optionally dispatches `initialPrompt`, and caches the receipt. */
@@ -51,18 +92,7 @@ export async function executeCreateSession(
   try {
     started = await client.threadStart({ cwd: input.workspace?.rootPath ?? ctx.defaultCwd ?? null })
   } catch (err) {
-    if (isTransportFailure(err)) {
-      const error = conductableError('IN_DOUBT', 'Transport closed before thread/start completed')
-      const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
-        requestId: input.requestId,
-        status: 'in-doubt',
-        error,
-      }
-      ctx.createReceipts.set(input.requestId, receipt)
-      ctx.emit({ kind: 'command.settled', requestId: input.requestId, outcome: 'in-doubt', error })
-      return receipt
-    }
-    throw err
+    return finalizeCreateFailure(ctx, input.requestId, err)
   }
 
   const nativeId = asNativeSessionId(started.thread.id)
@@ -79,53 +109,10 @@ export async function executeCreateSession(
 
   if (input.initialPrompt !== undefined && input.initialPrompt.length > 0) {
     try {
-      const turn = await client.turnStart({
-        threadId: nativeId,
-        input: [{ type: 'text', text: input.initialPrompt, text_elements: [] }],
-      })
-      state.activity = 'running'
-      state.execution = {
-        providerInstanceId: ctx.providerInstanceId,
-        nativeExecutionId: turn.turn.id,
-        turnId: turn.turn.id,
-        generation: ctx.generation,
-      }
-      } catch (err) {
-        if (isTransportFailure(err)) {
-          const error = conductableError(
-            'IN_DOUBT',
-            'Thread created, but transport closed before initialPrompt turn/start acknowledged',
-          )
-          const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
-            requestId: input.requestId,
-            status: 'in-doubt',
-            error,
-            data: { sessionRef: ref },
-          }
-          ctx.createReceipts.set(input.requestId, receipt)
-          ctx.emit({ kind: 'session.observed', sessionRef: ref, observation: ctx.observe(state, 'native-event', 'authoritative') })
-          ctx.emit({ kind: 'command.settled', sessionRef: ref, requestId: input.requestId, outcome: 'in-doubt', error })
-          return receipt
-        }
-        // Definitive turn/start rejection after thread/start succeeded: retain sessionRef and cache
-        // a stable partial-failure receipt so duplicate create(requestId) never creates another thread.
-        const errorCode = err instanceof CodexRpcError && err.code === -32602 ? 'INVALID' : 'UNAVAILABLE'
-        const error = conductableError(
-          errorCode,
-          'Thread created, but Codex rejected initialPrompt turn/start',
-          err instanceof CodexRpcError ? { rpcCode: err.code } : undefined,
-        )
-        const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
-          requestId: input.requestId,
-          status: 'rejected',
-          error,
-          data: { sessionRef: ref },
-        }
-        ctx.createReceipts.set(input.requestId, receipt)
-        ctx.emit({ kind: 'session.observed', sessionRef: ref, observation: ctx.observe(state, 'native-event', 'authoritative') })
-        ctx.emit({ kind: 'command.settled', sessionRef: ref, requestId: input.requestId, outcome: 'failed', error })
-        return receipt
-      }
+      await dispatchInitialPrompt(ctx, client, state, input.initialPrompt)
+    } catch (err) {
+      return finalizeCreateFailure(ctx, input.requestId, err, state)
+    }
   }
 
   const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {

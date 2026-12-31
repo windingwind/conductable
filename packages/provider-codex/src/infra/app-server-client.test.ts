@@ -231,4 +231,51 @@ describe('CodexAppServerClient', () => {
     })
     await noisyClient.dispose()
   })
+
+  it('M10: isolates throwing listeners, times out unanswered RPCs, and honours stdin back-pressure', async () => {
+    // 1. Throwing notification listener must not stop other listeners or subsequent frames
+    const fake = createFakeTransport()
+    const client = new CodexAppServerClient({
+      transport: fake.transport,
+      generation: 1,
+      requestTimeoutMs: 40,
+    })
+    const seen: string[] = []
+    client.onNotification(() => { throw new Error('listener boom') })
+    client.onNotification((ev) => seen.push(ev.notification.method))
+
+    fake.sendFromServer({ method: 'thread/started', params: {} })
+    fake.sendFromServer({ method: 'skills/changed', params: {} })
+    await new Promise((r) => setImmediate(r))
+    expect(seen).toEqual(['thread/started', 'skills/changed'])
+
+    // 2. Unanswered RPC times out with CodexClientError('TIMEOUT')
+    await expect(client.request('thread/read', { threadId: 'hang' })).rejects.toMatchObject({
+      code: 'TIMEOUT',
+    })
+    await client.dispose()
+
+    // 3. Back-pressure: write() returning false queues subsequent frames until drain
+    const bp = createFakeTransport()
+    const written: string[] = []
+    let pauseNext = true
+    const origWrite = bp.clientToServer.write.bind(bp.clientToServer)
+    bp.clientToServer.write = ((chunk: string | Uint8Array) => {
+      written.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      origWrite(chunk)
+      if (pauseNext) {
+        pauseNext = false
+        return false
+      }
+      return true
+    }) as typeof bp.clientToServer.write
+
+    const bpClient = new CodexAppServerClient({ transport: bp.transport, generation: 1 })
+    bpClient.notify('initialized')
+    bpClient.notify('second')
+    expect(written).toHaveLength(1)
+    bp.clientToServer.emit('drain')
+    expect(written).toHaveLength(2)
+    await bpClient.dispose()
+  })
 })

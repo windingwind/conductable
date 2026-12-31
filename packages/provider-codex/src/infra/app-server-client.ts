@@ -3,7 +3,8 @@
  *
  * Enforces exact `RequestId` typing (no string/number aliasing), fail-closed duplicate
  * server-request handling, native `serverRequest/resolved` invalidation, generation
- * fencing, streaming UTF-8 decoding, and post-close frame rejection.
+ * fencing, streaming UTF-8 decoding, listener exception isolation, per-request timeouts,
+ * `stdin.write()` back-pressure queuing, and post-close frame rejection.
  */
 import { StringDecoder } from 'node:string_decoder'
 import type { Disposer } from '@conductable/api-v1/common'
@@ -27,6 +28,8 @@ import type { TurnSteerResponse } from './protocol/v2/TurnSteerResponse.js'
 import type { CodexTransport } from './stdio-transport.js'
 
 export { spawnCodexAppServer, type CodexTransport, type SpawnCodexOptions } from './stdio-transport.js'
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 
 /** Wire-level JSON-RPC trace entry emitted when `onTrace` is configured. */
 export interface TraceFrame {
@@ -76,6 +79,8 @@ export interface CodexAppServerClientOptions {
   readonly transport: CodexTransport
   /** Monotonic connection generation for fencing responses; defaults to `1`. */
   readonly generation?: number
+  /** Default per-request RPC timeout in milliseconds; defaults to `30_000` (0 disables). */
+  readonly requestTimeoutMs?: number
   /** Optional observer invoked for every outbound and inbound JSON-RPC frame. */
   readonly onTrace?: (frame: TraceFrame) => void
 }
@@ -84,11 +89,13 @@ interface PendingClientRequest {
   readonly method: string
   readonly resolve: (value: unknown) => void
   readonly reject: (err: Error) => void
+  readonly timer: ReturnType<typeof setTimeout> | null
 }
 
 /** Stable internal error codes raised by `CodexAppServerClient` on invalid state or calls. */
 export type CodexClientErrorCode =
   | 'CLOSED'
+  | 'TIMEOUT'
   | 'STALE_GENERATION'
   | 'NOT_PENDING'
   | 'AMBIGUOUS_DUPLICATE'
@@ -133,11 +140,20 @@ function errorTag(err: Error): string {
   return typeof code === 'string' && code.length > 0 ? code : err.name
 }
 
+function safeInvoke<T>(fn: (arg: T) => void, arg: T): void {
+  try {
+    fn(arg)
+  } catch {
+    // Isolate failing subscribers so one throwing listener never halts frame dispatch or crashes the host.
+  }
+}
+
 /** Typed JSON-RPC client for a single Codex App Server connection generation. */
 export class CodexAppServerClient {
   /** Connection generation used to fence server-request responses. */
   readonly generation: number
   private readonly transport: CodexTransport
+  private readonly requestTimeoutMs: number
   private readonly onTrace: ((frame: TraceFrame) => void) | null
   private readonly decoder = new StringDecoder('utf8')
   private readonly pendingClient = new Map<RequestId, PendingClientRequest>()
@@ -146,6 +162,8 @@ export class CodexAppServerClient {
   private readonly notificationListeners = new Set<(ev: NotificationEnvelope) => void>()
   private readonly serverRequestListeners = new Set<(ev: ServerRequestEnvelope) => void>()
   private readonly closeListeners = new Set<(info: CloseInfo) => void>()
+  private readonly writeQueue: string[] = []
+  private writePaused = false
   private nextId = 1
   private sequence = 0
   private buffer = ''
@@ -155,6 +173,7 @@ export class CodexAppServerClient {
   constructor(options: CodexAppServerClientOptions) {
     this.transport = options.transport
     this.generation = options.generation ?? 1
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.onTrace = options.onTrace ?? null
 
     this.transport.stdout.on('data', (chunk: Buffer | string) => {
@@ -166,6 +185,7 @@ export class CodexAppServerClient {
     this.transport.stdout.on('close', () => this.handleClose('stdout_close'))
     this.transport.stdout.on('error', (err: Error) => this.handleClose(`stdout_error:${errorTag(err)}`))
     this.transport.stdin.on('error', (err: Error) => this.handleClose(`stdin_error:${errorTag(err)}`))
+    this.transport.stdin.on('drain', () => this.handleDrain())
     this.transport.onError?.((err: Error) => this.handleClose(`transport_error:${errorTag(err)}`))
   }
 
@@ -177,25 +197,19 @@ export class CodexAppServerClient {
   /** Subscribes to server notifications; returns an idempotent disposer. */
   onNotification(listener: (ev: NotificationEnvelope) => void): Disposer {
     this.notificationListeners.add(listener)
-    return () => {
-      this.notificationListeners.delete(listener)
-    }
+    return () => { this.notificationListeners.delete(listener) }
   }
 
   /** Subscribes to server-initiated requests; returns an idempotent disposer. */
   onServerRequest(listener: (ev: ServerRequestEnvelope) => void): Disposer {
     this.serverRequestListeners.add(listener)
-    return () => {
-      this.serverRequestListeners.delete(listener)
-    }
+    return () => { this.serverRequestListeners.delete(listener) }
   }
 
   /** Subscribes to transport close notifications; returns an idempotent disposer. */
   onClose(listener: (info: CloseInfo) => void): Disposer {
     this.closeListeners.add(listener)
-    return () => {
-      this.closeListeners.delete(listener)
-    }
+    return () => { this.closeListeners.delete(listener) }
   }
 
   /** Performs the `initialize` request followed by the `initialized` notification. */
@@ -235,28 +249,32 @@ export class CodexAppServerClient {
     return this.request<TurnInterruptResponse>('turn/interrupt', params)
   }
 
-  /** Sends a JSON-RPC request and resolves with its `result` or rejects on RPC/close error. */
-  request<T = unknown>(method: string, params?: unknown): Promise<T> {
+  /** Sends a JSON-RPC request and resolves with its `result` or rejects on RPC/timeout/close error. */
+  request<T = unknown>(method: string, params?: unknown, timeoutMs = this.requestTimeoutMs): Promise<T> {
     if (this.closed) {
-      return Promise.reject(
-        new CodexClientError('CLOSED', `CodexAppServerClient is closed (method=${method})`),
-      )
+      return Promise.reject(new CodexClientError('CLOSED', `CodexAppServerClient is closed (method=${method})`))
     }
     const id: RequestId = this.nextId++
     const frame: Record<string, unknown> =
-      params === undefined
-        ? { jsonrpc: '2.0', id, method }
-        : { jsonrpc: '2.0', id, method, params }
+      params === undefined ? { jsonrpc: '2.0', id, method } : { jsonrpc: '2.0', id, method, params }
 
     return new Promise<T>((resolve, reject) => {
-      this.pendingClient.set(id, {
-        method,
-        resolve: (value) => resolve(value as T),
-        reject,
-      })
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              const pending = this.pendingClient.get(id)
+              if (!pending) return
+              this.pendingClient.delete(id)
+              pending.reject(new CodexClientError('TIMEOUT', `Codex RPC timed out (method=${method})`))
+            }, timeoutMs)
+          : null
+      timer?.unref()
+
+      this.pendingClient.set(id, { method, resolve: (v) => resolve(v as T), reject, timer })
       try {
         this.writeFrame(frame)
       } catch (err) {
+        if (timer) clearTimeout(timer)
         this.pendingClient.delete(id)
         const tag = err instanceof Error ? errorTag(err) : 'unknown'
         this.handleClose(`write_error:${tag}`)
@@ -298,22 +316,13 @@ export class CodexAppServerClient {
       throw new CodexClientError('INVALID_ID', 'Server request id must be a string or finite number')
     }
     if (this.closed) {
-      throw new CodexClientError(
-        'CLOSED',
-        `CodexAppServerClient is closed; cannot resolve server request ${JSON.stringify(id)}`,
-      )
+      throw new CodexClientError('CLOSED', `CodexAppServerClient is closed; cannot resolve server request ${JSON.stringify(id)}`)
     }
     if (generation !== this.generation) {
-      throw new CodexClientError(
-        'STALE_GENERATION',
-        `Stale generation ${generation} for server request ${JSON.stringify(id)} (current=${this.generation})`,
-      )
+      throw new CodexClientError('STALE_GENERATION', `Stale generation ${generation} for server request ${JSON.stringify(id)} (current=${this.generation})`)
     }
     if (this.ambiguousServerIds.has(id)) {
-      throw new CodexClientError(
-        'AMBIGUOUS_DUPLICATE',
-        `Server request ${JSON.stringify(id)} was invalidated by a duplicate arrival`,
-      )
+      throw new CodexClientError('AMBIGUOUS_DUPLICATE', `Server request ${JSON.stringify(id)} was invalidated by a duplicate arrival`)
     }
     if (!this.pendingServer.has(id)) {
       throw new CodexClientError('NOT_PENDING', `Server request ${JSON.stringify(id)} is not pending`)
@@ -322,13 +331,30 @@ export class CodexAppServerClient {
   }
 
   private writeFrame(frame: Record<string, unknown>): void {
-    this.onTrace?.({
-      ts: new Date().toISOString(),
-      dir: 'out',
-      generation: this.generation,
-      frame,
-    })
-    this.transport.stdin.write(`${JSON.stringify(frame)}\n`)
+    if (this.onTrace) {
+      safeInvoke(this.onTrace, { ts: new Date().toISOString(), dir: 'out', generation: this.generation, frame })
+    }
+    this.writeQueue.push(`${JSON.stringify(frame)}\n`)
+    this.flushWrites()
+  }
+
+  private flushWrites(): void {
+    while (!this.closed && !this.writePaused && this.writeQueue.length > 0) {
+      const next = this.writeQueue.shift()
+      if (next === undefined) break
+      const canContinue = this.transport.stdin.write(next)
+      if (!canContinue) this.writePaused = true
+    }
+  }
+
+  private handleDrain(): void {
+    this.writePaused = false
+    try {
+      this.flushWrites()
+    } catch (err) {
+      const tag = err instanceof Error ? errorTag(err) : 'unknown'
+      this.handleClose(`write_error:${tag}`)
+    }
   }
 
   private handleData(chunk: string): void {
@@ -346,28 +372,19 @@ export class CodexAppServerClient {
 
   private handleMessage(msg: Record<string, unknown>): void {
     if (this.closed) return
-    this.onTrace?.({
-      ts: new Date().toISOString(),
-      dir: 'in',
-      generation: this.generation,
-      frame: msg,
-    })
-
+    if (this.onTrace) {
+      safeInvoke(this.onTrace, { ts: new Date().toISOString(), dir: 'in', generation: this.generation, frame: msg })
+    }
     const hasId = isRequestId(msg['id'])
     const hasMethod = typeof msg['method'] === 'string'
 
-    if (hasId && hasMethod) {
-      this.handleServerRequest(msg['id'] as RequestId, msg)
-    } else if (hasId && ('result' in msg || 'error' in msg)) {
-      this.handleClientResponse(msg['id'] as RequestId, msg)
-    } else if (hasMethod) {
-      this.handleNotification(msg)
-    }
+    if (hasId && hasMethod) this.handleServerRequest(msg['id'] as RequestId, msg)
+    else if (hasId && ('result' in msg || 'error' in msg)) this.handleClientResponse(msg['id'] as RequestId, msg)
+    else if (hasMethod) this.handleNotification(msg)
   }
 
   private handleServerRequest(id: RequestId, msg: Record<string, unknown>): void {
     if (this.pendingServer.has(id) || this.ambiguousServerIds.has(id)) {
-      // Fail closed on duplicate active request IDs so neither request can be mis-resolved.
       this.pendingServer.delete(id)
       this.ambiguousServerIds.add(id)
       return
@@ -378,13 +395,14 @@ export class CodexAppServerClient {
       sequence: ++this.sequence,
       request: msg as unknown as ServerRequest,
     }
-    for (const listener of this.serverRequestListeners) listener(envelope)
+    for (const listener of this.serverRequestListeners) safeInvoke(listener, envelope)
   }
 
   private handleClientResponse(id: RequestId, msg: Record<string, unknown>): void {
     const pending = this.pendingClient.get(id)
     if (!pending) return
     this.pendingClient.delete(id)
+    if (pending.timer) clearTimeout(pending.timer)
 
     if ('error' in msg && msg['error'] && typeof msg['error'] === 'object') {
       const errObj = msg['error'] as { code?: unknown; message?: unknown; data?: unknown }
@@ -413,12 +431,14 @@ export class CodexAppServerClient {
       sequence: ++this.sequence,
       notification: msg as unknown as ServerNotification,
     }
-    for (const listener of this.notificationListeners) listener(envelope)
+    for (const listener of this.notificationListeners) safeInvoke(listener, envelope)
   }
 
   private handleClose(reason: string): void {
     if (this.closed) return
     this.closed = true
+    this.writeQueue.length = 0
+    this.writePaused = false
     this.decoder.end()
 
     const expiredServerRequestIds = Array.from(this.pendingServer.values())
@@ -426,15 +446,14 @@ export class CodexAppServerClient {
     this.ambiguousServerIds.clear()
 
     const err = new CodexClientError('CLOSED', `CodexAppServerClient closed (${reason})`)
-    for (const pending of this.pendingClient.values()) pending.reject(err)
+    for (const pending of this.pendingClient.values()) {
+      if (pending.timer) clearTimeout(pending.timer)
+      pending.reject(err)
+    }
     this.pendingClient.clear()
 
-    const info: CloseInfo = {
-      generation: this.generation,
-      reason,
-      expiredServerRequestIds,
-    }
-    for (const listener of this.closeListeners) listener(info)
+    const info: CloseInfo = { generation: this.generation, reason, expiredServerRequestIds }
+    for (const listener of this.closeListeners) safeInvoke(listener, info)
   }
 }
 

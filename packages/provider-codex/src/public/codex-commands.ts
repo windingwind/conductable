@@ -19,12 +19,13 @@ import type {
   RuntimeEventV1,
   SessionObservation,
 } from '@conductable/api-v1/session'
+import { isAmbiguousCodexError, mapCodexErrorToV1 } from '../domain/error-mapper.js'
 import {
   mapDecisionToCodexResponse,
   type TrackedServerRequest,
 } from '../domain/pending-requests.js'
 import type { TrackedSessionState } from '../domain/session-mapper.js'
-import { CodexClientError, type CodexAppServerClient } from '../infra/app-server-client.js'
+import type { CodexAppServerClient } from '../infra/app-server-client.js'
 import type { UserInput } from '../infra/protocol/v2/UserInput.js'
 
 /** Internal host callbacks supplied by `CodexRuntimeProvider` to command handlers. */
@@ -61,22 +62,23 @@ function buildUserInputs(
   return { ok: true, input }
 }
 
-function isInDoubtTransportError(err: unknown): boolean {
-  return err instanceof CodexClientError && (err.code === 'CLOSED' || err.code === 'WRITE_FAILED')
-}
-
-function inDoubtReceipt(
+function handleCommandError(
   ctx: CodexCommandContext,
   session: TrackedSessionState,
   requestId: RequestId,
   operation: string,
+  err: unknown,
 ): CommandReceiptV1 {
-  const error = conductableError(
-    'IN_DOUBT',
-    `Transport closed before Codex acknowledged ${operation}; reconcile before retrying`,
-  )
-  ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId, outcome: 'in-doubt', error })
-  return { requestId, status: 'in-doubt', error }
+  const error = mapCodexErrorToV1(err, operation)
+  const ambiguous = isAmbiguousCodexError(err)
+  ctx.emit({
+    kind: 'command.settled',
+    sessionRef: session.ref,
+    requestId,
+    outcome: ambiguous ? 'in-doubt' : 'failed',
+    error,
+  })
+  return { requestId, status: ambiguous ? 'in-doubt' : 'rejected', error }
 }
 
 function matchesExecutionTarget(
@@ -124,8 +126,7 @@ async function executeResume(
   try {
     await client.threadResume({ threadId: session.ref.nativeId })
   } catch (err) {
-    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'resume')
-    throw err
+    return handleCommandError(ctx, session, requestId, 'resume', err)
   }
   session.lifecycle = 'live'
   if (adopt && session.ownership === 'observed') session.ownership = 'adopted'
@@ -153,8 +154,7 @@ async function executeSend(
   try {
     started = await client.turnStart({ threadId: session.ref.nativeId, input: built.input })
   } catch (err) {
-    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'send')
-    throw err
+    return handleCommandError(ctx, session, requestId, 'send', err)
   }
   session.activity = 'running'
   session.execution = {
@@ -196,8 +196,7 @@ async function executeSteer(
       input: [{ type: 'text', text: content, text_elements: [] }],
     })
   } catch (err) {
-    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'steer')
-    throw err
+    return handleCommandError(ctx, session, requestId, 'steer', err)
   }
   ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId, outcome: 'completed' })
   return { requestId, status: 'accepted' }
@@ -224,8 +223,7 @@ async function executeInterrupt(
   try {
     await client.turnInterrupt({ threadId: session.ref.nativeId, turnId })
   } catch (err) {
-    if (isInDoubtTransportError(err)) return inDoubtReceipt(ctx, session, requestId, 'interrupt')
-    throw err
+    return handleCommandError(ctx, session, requestId, 'interrupt', err)
   }
   ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId, outcome: 'completed' })
   return { requestId, status: 'accepted' }
