@@ -1,23 +1,26 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 # Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
-# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
-# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
+# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
+# Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R02
 title: "Organization: identities, scopes, relations, authority"
 source: spec v0.4 pp.13, 18-19, 30, 36-37
-approval: pending-owner-confirmation
+approval: owner-confirmed 2026-12-31
 must:
   - Stable Participant ids (agent / human / service) independent of sessions and chat accounts
   - Endpoint binding epochs; session replacement keeps the participant, old binding cannot act
-  - Arbitrary-depth acyclic management per scope; cross-group membership
-  - Reporting routes independent from management and authorization
-  - Default-deny grants, explicit delegation, temporary grants that expire
+  - Arbitrary-depth acyclic management per scope, one primary manager per scope; cross-group membership
+  - Reporting routes independent from management and authorization; deterministic resolution order, unroutable reports go to dead-letter, never dropped (p.19)
+  - Default-deny grants, explicit delegation, temporary grants that expire; defaults exclude interrupt, history read and approve (p.19)
+  - Standalone session uses owner-only policy; a missing organization authority adapter denies non-owner operations (p.30)
 non_goals:
   - Complex multi-manager conflict DSL
+  - "Not allowed: native runtime lineage granting authority or organization membership; it is read-only (p.19, p.37 E03)"
+  - "Not allowed: permissive fallback when the authority adapter is missing (p.30)"
 acceptance_tests: [ORG-01, ORG-02, ORG-03, AUTH-01, AUTH-02, AUTH-03, E03]
 status: NOT_VERIFIED
 status_evidence:
-  - "exists: deterministic ORG-01..03 (tests/contracts/organization.test.ts) and AUTH-01..03 (tests/security/org-messaging-security.test.ts) merged in #11"
-  - "gap: audit P0 findings B1 (bindEndpoint self-owner), B2 (caller-asserted identity), M8 (root-scope commit check) open; Phase-A fixes in open PR #25 (B1 partial), ADR-0007 still proposed"
-  - "gap: repo ORG-03 tests default personal org, not the spec ORG row items (cross-group report to independent human, temporary grant expiry) — mapping unconfirmed"
-  - "missing: E03 (Root->Lead->Sublead->Worker, real) not run; no evidence manifests"
+  - "exists: deterministic ORG-01..03 (tests/contracts/organization.test.ts) and AUTH-01..03 (tests/security/org-messaging-security.test.ts; one case combines AUTH-01/02) merged in #11"
+  - "gap: audit P0 findings B1, B2, M8 open; Phase-A fixes in open PR #25 (B1 partial). ADR-0007 Accepted (D298); its §4 (organization absent -> owner credential only) resolved by owner D300(d), not yet implemented"
+  - "missing: E03 (Root->Lead->Sublead->Worker, real) not run; no release evidence"

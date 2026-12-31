@@ -1,21 +1,27 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 # Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
-# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
-# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
+# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
+# Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R06
 title: "Human endpoints and modes"
-source: spec v0.4 pp.13, 18, 29, 31, 37
-approval: pending-owner-confirmation
+source: spec v0.4 pp.13, 18, 29, 31, 36-37
+approval: owner-confirmed 2026-12-31
 must:
   - DSH UI, Telegram and Discord as independent plugins
   - Two real human identities; one human may bind multiple endpoints; dedupe and revocation
   - Custom endpoint/client example over the versioned API / authorized remote surface
   - Personal mode (implicit owner scope) and organization mode
+  - Remote surface defaults to loopback; any public ingress has authentication, TLS, rate limit and scope (p.29)
+  - Each delivery independent, deduplicated and loop-protected; endpoint policy selects primary / backup channel (p.29)
+  - Real channels before release; fake transport only for deterministic CI (p.29)
 non_goals:
   - More platforms, mobile, complex SCM UI
-acceptance_tests: [E04, E06]
+  - "Not allowed: group / chat IDs or bot tokens as human identity (pp.18, 29)"
+# AUTH-02 (group impersonation, p.36) and the channel smoke gate (p.37 test:smoke:channels) attached per D301.
+acceptance_tests: [AUTH-02, E04, E06]
 status: NOT_VERIFIED
 status_evidence:
-  - "exists: default personal organization created on first start (repo ORG-03 contract test, #11)"
-  - "missing: packages/ui, channel-telegram, channel-discord are stubs; examples/custom-client is a scaffold (README/package.json only)"
-  - "missing: test bots/accounts and two real humans not provided (docs/assumptions.md Q-04); E04, E06 not run"
+  - "exists: default personal organization created on first start (repo ORG-03 contract test, #11); AUTH-01/02 combined security case (#11) does not cover channel ingress"
+  - "missing: packages/ui, channel-telegram, channel-discord are stubs; examples/custom-client is a scaffold (README/package.json only); no test:smoke:channels driver"
+  - "missing: test bots/accounts and two real humans not provided (Q-04); E04, E06 not run"

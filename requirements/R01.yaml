@@ -1,25 +1,28 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 # Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
-# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
-# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
+# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
+# Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R01
 title: "Three real, independent runtime providers"
 source: spec v0.4 pp.11, 13, 18, 20-25, 36-37
-approval: pending-owner-confirmation
+approval: owner-confirmed 2026-12-31
 must:
   - Independent DSH, Codex and Claude Code providers running real harnesses
   - Native session identity (SessionRef = providerInstanceId + nativeId), history and state
   - create / resume / send / interrupt with requestId-bearing receipts (accepted | rejected | in-doubt)
   - Native approval / question requests and their round trips where the harness supports them (by supported type); cold vs live distinguished
   - Managed / adopted / observed ownership; only owned handles are stopped
+  - Uninstalling or reloading a provider does not stop other owners' sessions and does not delete session data (pp.20, 37 E01)
+  - Required capabilities are never reported as capability=false to avoid acceptance (p.24); primary-path failure leads to an equivalent real route or BLOCKED (p.22)
 non_goals:
   - Taking over arbitrary external live TUIs
   - Generic ACP / AGY providers (later)
+  - "Not allowed: fake state, stubs or read-only substitutes for bidirectional capability (p.13)"
 acceptance_tests: [PROV-01, PROV-02, PROV-03, E01]
 status: NOT_VERIFIED
 status_evidence:
-  - "exists: Claude P0-B probes + contract suite merged (#6, #14); traces fixtures/traces/claude/0.3.358/{p0-b-*,p0-e-lifecycle,prov-03-smoke}.jsonl"
-  - "exists: Codex P0-A real active-comms probe merged (#7); trace fixtures/traces/codex/0.180.0/p0-a-active-comms.jsonl"
-  - "partial: PROV-03 smoke lacks interrupt and real process restart (audit M16); audit M12/M13 fixes in open PR #26"
-  - "missing: PROV-02 (Codex adapter, open PR #12), PROV-01 (DSH provider, open PR #18), session service (open PR #15) not merged"
-  - "missing: no artifacts/evidence/<test-id>/ manifests; E01 not run; artifacts/p0/smoke-results.json still all NOT_VERIFIED"
+  - "exists (merged): Claude P0-B probes + contract suite (#6, #14); traces fixtures/traces/claude/0.3.358/{p0-b-*,p0-e-lifecycle,prov-03-smoke}.jsonl; Codex P0-A real active-comms probe (#7), trace fixtures/traces/codex/0.180.0/p0-a-active-comms.jsonl"
+  - "lane runs (git-ignored, not release evidence): PROV-01 2026-12-31T18-26-14-921Z PASS (DSH 0.4.1-alpha.1, lane L4, PR #18 unmerged); PROV-02 2026-12-31T18-41-33-788Z BLOCKED (no dedicated authenticated test Codex home, lane L2); PROV-03 2026-12-31T18-25-26-267Z PASS (SDK 0.3.358, lane L3). All carry open M16 findings"
+  - "gap: merged PROV-03 smoke lacks interrupt and real process restart (M16); added coverage plus M12/M13 fixes only in open PR #26"
+  - "missing: Codex adapter (#12), DSH provider (#18) and session service (#15) not merged; no joint run on one candidate; E01 not run"

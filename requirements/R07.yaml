@@ -1,22 +1,25 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 # Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
-# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
-# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
+# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
+# Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R07
 title: "Versioned public API and extensibility"
 source: spec v0.4 pp.13-17, 31, 36-37
-approval: pending-owner-confirmation
+approval: owner-confirmed 2026-12-31
 must:
   - Versioned public API v1 (query / command / registration / events / domain edits, stable error codes)
   - Independent external provider / policy / client example packages
   - Frozen RC artifact compatibility tests without recompilation; minimal test-only v2 facade
   - User patches and configuration retained across upgrades; personal / team organization templates (p.31 - one personal default template, one two-level conductor team template)
+  - API-range negotiation rejects incompatible versions clearly (p.16, p.37 E07); compatibility declared against a Host support matrix (pp.15, 36 COMP)
 non_goals:
   - Full production v2
   - Second-level plugin marketplace
+# Deprecation window after 1.0 remains an owner policy (p.15, Q-03).
 acceptance_tests: [EXT-01, EXT-02, COMP-01, COMP-02, COMP-03, E06, E07]
 status: NOT_VERIFIED
 status_evidence:
-  - "exists: api-v1 draft session/organization/messaging contracts (#9, #11); ADR-0004 API governance"
-  - "gap: audit M18 (v1 inconsistent across domains), m8 open; ADR-0007 Accepted (D298); API not frozen, no RC candidate tarball"
+  - "exists: api-v1 draft session/organization/messaging contracts (#9, #11); ADR-0004 API governance; CI packs all packages (pack:all ci) and uploads the conductable-packages artifact per run"
+  - "gap: audit M18, m8 open; ADR-0007 Accepted (D298); API not frozen; CI pack output is not a frozen RC candidate tarball"
   - "missing: examples/{provider,policy,custom-client} are scaffolds; tests/compat empty and listed in tests/pending-gates.json; no templates; EXT/COMP/E06/E07 not run"
