@@ -96,6 +96,8 @@ export interface ToolAttachmentResolverV1 {
   /**
    * Confirms the one-shot association of a pending ref with the session the provider returned,
    * after `create` (or adopting `resume`) succeeds and before any held initial prompt is dispatched.
+   * An accepted attached create always has a `SessionRef` for this call: providers pre-allocate the native
+   * id (`nativeState: 'reserved'`) or reject the prompt-less create with `UNSUPPORTED` before acceptance.
    * `requester` is the presenting principal's namespace; a mismatch with the issuee rejects with `FORBIDDEN`.
    * Creates the execution endpoint binding as the controlling ingress, activates the credential and
    * resolves to the binding; a second confirm rejects with `CONFLICT`. A failed confirm releases the ref.

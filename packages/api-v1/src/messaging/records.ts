@@ -1,7 +1,8 @@
 /**
  * Messaging read models with ISO-8601 time (ADR-0007 §8, §10). `from` and `fromBindingEpoch` come from
- * the bound principal. `causationId` and `hopCount` come from the hop context: the latest wake delivery
- * to the principal's endpoint, held by messaging (see `nextHop`). This is the successor of the interim
+ * the bound principal. `causationId` and `hopCount` come from the hop context: the wake delivery that
+ * started the principal's current turn, held by messaging for that turn only and cleared afterwards, so
+ * a later independent human turn starts at hop 0 (see `nextHop`). This is the successor of the interim
  * `triggeringDeliveryId` field; no request can set, reset or lower them (M7).
  */
 import type { ConductableErrorV1, Cursor, IsoTimestamp } from '../common/index.js'
@@ -26,7 +27,7 @@ export interface MessageRecordV1 {
   readonly replyTo?: MessageId
   /** Conversation correlation id. */
   readonly correlationId: CorrelationId
-  /** Latest wake delivery to the sender's endpoint when it sent; host-derived from the hop context. */
+  /** Wake delivery that started the sender's current turn; absent for an independent turn. Host-derived. */
   readonly causationId?: CausationId
   /** Semantic kind. */
   readonly kind: MessageKind

@@ -11,4 +11,11 @@ describe('nextHop', () => {
     // A reply to M1 now must carry D4 and hop 4, not M1's chain position.
     expect(nextHop({ deliveryId: 'D4', hopCount: 3 })).toEqual({ causationId: 'D4', hopCount: 4 })
   })
+
+  it('starts a human send after the D4 turn ended at hop 0, because the trigger is cleared with the turn', () => {
+    let trigger: Parameters<typeof nextHop>[0] = { deliveryId: 'D4', hopCount: 3 }
+    expect(nextHop(trigger).hopCount).toBe(4)
+    trigger = undefined // the host ends the D4 turn; the next turn is an independent human send
+    expect(nextHop(trigger)).toEqual({ hopCount: 0 })
+  })
 })

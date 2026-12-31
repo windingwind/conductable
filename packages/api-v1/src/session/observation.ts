@@ -3,6 +3,7 @@
  * Tolerant enum readers map unrecognized forward-version values to `'unknown'` (ADR-0004 §4).
  */
 import { readEnumOrUnknown, type IsoTimestamp } from '../common/index.js'
+import type { NativeSessionState } from './commands.js'
 import type { ExecutionRef, ProviderInstanceId, SessionRef, WorkspaceRef } from './ids.js'
 
 /** Exhaustive session lifecycle states (`cold` vs `live` distinguished; spec p.20). */
@@ -90,6 +91,8 @@ export interface SessionObservation {
   readonly workspace?: WorkspaceRef
   /** Optional active execution/turn reference. */
   readonly execution?: ExecutionRef
+  /** Native state of `ref`; absent means `created`. `reserved` until the first turn writes the native transcript. */
+  readonly nativeState?: NativeSessionState
   /** Currently open volatile native requests on this session. */
   readonly pendingRequests: readonly PendingRequest[]
   /** Optional human-readable session title. */
@@ -108,7 +111,12 @@ export interface SessionObservation {
   readonly metadata?: Readonly<Record<string, unknown>>
 }
 
-/** Standard v1 session capability identifiers; `session.toolAttachment` is advertised by MCP-injecting providers only (ADR-0006 §1). */
+/**
+ * Standard v1 session capability identifiers. `session.toolAttachment` is advertised by MCP-injecting
+ * providers only (ADR-0006 §1). `session.createEmpty` is advertised by providers that pre-allocate native
+ * ids and so accept a create without `initialPrompt`; the session service rejects such a create with
+ * `UNSUPPORTED` at the capability check, before any ledger reservation (ADR-0007 §7 step 3).
+ */
 export const SESSION_CAPABILITIES = [
   'session.discover',
   'session.create',
@@ -123,6 +131,7 @@ export const SESSION_CAPABILITIES = [
   'request.question',
   'request.replay',
   'session.toolAttachment',
+  'session.createEmpty',
 ] as const
 
 /** Known v1 capability name or forward-compatible custom capability identifier. */

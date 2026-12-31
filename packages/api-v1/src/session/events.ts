@@ -3,7 +3,6 @@
  * Reducers drop stale generations and duplicates, and trigger snapshot resync on sequence gaps.
  */
 import type { ConductableErrorV1, IsoTimestamp, RequestId } from '../common/index.js'
-import type { SessionReservationRef } from './commands.js'
 import type { ExecutionRef, ProviderInstanceId, SessionRef } from './ids.js'
 import type {
   ObservationConfidence,
@@ -48,14 +47,6 @@ export type RuntimeEventV1 =
       readonly sessionRef: SessionRef
       /** Optional reason for removal. */
       readonly reason?: string
-    })
-  | (RuntimeEventBaseV1 & {
-      /** A pending create reservation obtained its native session id (M13). */
-      readonly kind: 'session.reservationResolved'
-      /** Reservation reference returned by the pending create. */
-      readonly reservationRef: SessionReservationRef
-      /** The native session now backing the reservation. */
-      readonly sessionRef: SessionRef
     })
   | (RuntimeEventBaseV1 & {
       /** Terminal settlement of a previously accepted command (`accepted` != done). */

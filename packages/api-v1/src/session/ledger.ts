@@ -6,7 +6,7 @@
  * namespace + requestId, never the caller's raw requestId.
  */
 import type { ConductableErrorV1, IsoTimestamp, PayloadDigest, RequestId } from '../common/index.js'
-import type { CreateSessionOutcomeV1, RuntimeCommandKind } from './commands.js'
+import type { CreateSessionReceiptDataV1, RuntimeCommandKind } from './commands.js'
 import type { SessionId } from './ids.js'
 import type { SessionToolBindingV1 } from './tool-attachment.js'
 
@@ -36,10 +36,10 @@ export interface SessionCommandRecordV1 {
   /** Target session, once known. */
   readonly sessionId?: SessionId
   /**
-   * Create outcome once the provider answered. A pending outcome is preserved (with its
-   * `reservationRef`) until `session.reservationResolved` replaces it with the native session.
+   * Create result once the provider answered. A `reserved` native state is preserved until the first
+   * turn produces the native transcript; the session then reports `created` through normal observation.
    */
-  readonly created?: CreateSessionOutcomeV1
+  readonly created?: CreateSessionReceiptDataV1
   /** Logical tool binding confirmed for this command's session (non-secret; ADR-0006 §2). */
   readonly toolBinding?: SessionToolBindingV1
   /** Failure detail when `state` is `failed` or `in-doubt`. */

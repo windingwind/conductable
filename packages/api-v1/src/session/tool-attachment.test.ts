@@ -9,13 +9,8 @@ import {
   isTerminalLedgerState,
   toSessionId,
   validateCreateSessionInput,
-  isPendingCreate,
   validateRuntimeCommand,
   type CapabilityProfileRef,
-  type CreateSessionOutcomeV1,
-  type ProviderInstanceId,
-  type SessionReservationRef,
-  type SessionRef,
   type ToolAttachmentLookupV1,
   type ToolAttachmentResolverV1,
   type SessionToolBindingV1,
@@ -78,22 +73,6 @@ describe('tool attachment requester binding', () => {
   it('requires the presenting namespace on ref lookups and confirm', () => {
     const checks: readonly true[] = [true satisfies RequesterRequired, true satisfies ConfirmTakesRequester]
     expect(checks.every(Boolean)).toBe(true)
-  })
-})
-
-describe('create outcomes', () => {
-  it('distinguishes a pending reservation from a native session', () => {
-    const native: CreateSessionOutcomeV1 = { sessionRef: {} as SessionRef }
-    const nativeTagged: CreateSessionOutcomeV1 = { kind: 'native', sessionRef: {} as SessionRef }
-    const pending: CreateSessionOutcomeV1 = {
-      kind: 'pending',
-      providerInstanceId: 'claude:local' as ProviderInstanceId,
-      reservationRef: 'res_1' as SessionReservationRef,
-    }
-    expect(isPendingCreate(native)).toBe(false)
-    expect(isPendingCreate(nativeTagged)).toBe(false)
-    expect(isPendingCreate(pending)).toBe(true)
-    if (isPendingCreate(pending)) expect(pending.reservationRef).toBe('res_1')
   })
 })
 

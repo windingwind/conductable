@@ -5,6 +5,7 @@
  */
 export * from './errors.js'
 export * from './result.js'
+export * from './boundary-error.js'
 export * from './primitives.js'
 export * from './time.js'
 export * from './validation.js'

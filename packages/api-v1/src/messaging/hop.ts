@@ -1,11 +1,13 @@
 /**
- * Host-derived hop accounting (ADR-0007 §8, M7). The hop context of a principal is the latest wake
- * delivery to its endpoint, held by messaging; every send or reply from that endpoint derives its
- * causation and hop count from it. Requests never carry these values, and `replyTo` never affects them.
+ * Host-derived hop accounting (ADR-0007 §8, M7, directive §6). The hop context of a principal is the
+ * wake delivery that started its current turn, held by messaging for that turn only; every send or
+ * reply during the turn derives causation and hop count from it. The host clears it when the turn ends,
+ * so a later independent (human-initiated) turn has no trigger and starts at hop 0. Requests never
+ * carry these values, and `replyTo` never affects them.
  */
 import type { DeliveryId } from './types.js'
 
-/** The wake delivery that started the sender's current turn, as recorded by messaging. */
+/** The wake delivery that started the sender's current turn; retained by messaging for that turn only. */
 export interface HopTriggerV1 {
   /** Delivery that woke the sender's endpoint. */
   readonly deliveryId: DeliveryId
@@ -21,7 +23,7 @@ export interface HopContextV1 {
   readonly hopCount: number
 }
 
-/** Derives the hop context of an outgoing send or reply from the sender's latest wake delivery. */
+/** Derives the hop context of an outgoing send or reply; pass `undefined` outside a delivery-started turn. */
 export function nextHop(trigger: HopTriggerV1 | undefined): HopContextV1 {
   if (trigger === undefined) return { hopCount: 0 }
   return { causationId: trigger.deliveryId, hopCount: trigger.hopCount + 1 }

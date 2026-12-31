@@ -3,8 +3,8 @@
  * Every side-effecting command carries a caller-supplied `requestId`; the session service ledgers it
  * (ADR-0007 §7) and providers see it only as a correlation key.
  */
-import type { Brand, IsoTimestamp, JsonObject, PageQueryV1, RequestId } from '../common/index.js'
-import type { ExecutionRef, ProviderInstanceId, SessionRef, WorkspaceRef } from './ids.js'
+import type { IsoTimestamp, JsonObject, PageQueryV1, RequestId } from '../common/index.js'
+import type { ExecutionRef, SessionRef, WorkspaceRef } from './ids.js'
 import type { ToolAttachmentRef } from './tool-attachment.js'
 
 /** Structured attachment passed with a `send` command. */
@@ -56,39 +56,29 @@ export interface CreateSessionInputV1 {
   readonly toolAttachmentRef?: ToolAttachmentRef
 }
 
-/** Acceptance payload returned in `create` command receipts once native identity is persisted. */
+/**
+ * Native state of a session id (M13). `reserved`: the provider pre-allocated and persisted the native
+ * id but no native transcript exists yet (e.g. Claude pins a pre-allocated UUID, T-L3-01); the first
+ * send starts the native session under that id. `created`: the native session exists.
+ */
+export const NATIVE_SESSION_STATES = ['reserved', 'created'] as const
+
+/** Union of native session states. */
+export type NativeSessionState = (typeof NATIVE_SESSION_STATES)[number]
+
+/** Acceptance payload of `create`; every accepted create carries a `SessionRef` with a native id. */
 export interface CreateSessionReceiptDataV1 {
-  /** Discriminant against `PendingSessionCreateV1`; absent means native (required once the provider lanes migrate). */
-  readonly kind?: 'native'
-  /** Canonical reference to the newly created session. */
+  /** Canonical reference to the newly created (or reserved) session. */
   readonly sessionRef: SessionRef
   /** Optional initial execution reference if a turn started immediately. */
   readonly execution?: ExecutionRef
+  /** Native state of `sessionRef`; absent means `created` (required once the provider lanes migrate). */
+  readonly nativeState?: NativeSessionState
 }
 
-/** Opaque logical reference of a persisted create reservation whose native id does not exist yet (M13). */
-export type SessionReservationRef = Brand<string, 'SessionReservationRef'>
-
-/**
- * Acceptance of a create whose native session id appears only later (e.g. Claude's first turn).
- * The provider has persisted the reservation; it is not a native session yet and must not be reported
- * as one. A `session.reservationResolved` event carrying the same ref supplies the `SessionRef`.
- */
-export interface PendingSessionCreateV1 {
-  /** Discriminant. */
-  readonly kind: 'pending'
-  /** Provider instance holding the reservation. */
-  readonly providerInstanceId: ProviderInstanceId
-  /** Logical reservation reference, stable until native confirmation. */
-  readonly reservationRef: SessionReservationRef
-}
-
-/** Result of a provider `create`: a native session, or an explicitly pending reservation. */
-export type CreateSessionOutcomeV1 = CreateSessionReceiptDataV1 | PendingSessionCreateV1
-
-/** Returns true when a create outcome is a pending reservation rather than a native session. */
-export function isPendingCreate(outcome: CreateSessionOutcomeV1): outcome is PendingSessionCreateV1 {
-  return outcome.kind === 'pending'
+/** Returns the native state of a create result, treating an absent field as `created`. */
+export function nativeStateOf(data: CreateSessionReceiptDataV1): NativeSessionState {
+  return data.nativeState ?? 'created'
 }
 
 /** Structured human or policy decision applied to a pending native request. */

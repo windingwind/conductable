@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { conductableError } from './errors.js'
-import { fail, ok, toConductableError } from './result.js'
+import { toConductableError } from './boundary-error.js'
+import { fail, ok } from './result.js'
 import { isWellFormedUnicode } from './primitives.js'
 
 describe('ResultV1', () => {
@@ -21,6 +22,16 @@ describe('ResultV1', () => {
     }
   })
 
+  it('copies nested plain JSON detail and maps a cyclic detail to the fallback', () => {
+    const detail = { path: ['a', 1], nested: { ok: true, n: null } }
+    const mapped = toConductableError({ code: 'CONFLICT', message: 'dup', detail })
+    expect(mapped).toEqual({ code: 'CONFLICT', message: 'dup', detail })
+    expect(mapped.detail).not.toBe(detail)
+    const cyclic: Record<string, unknown> = {}
+    cyclic['self'] = cyclic
+    expect(toConductableError({ code: 'CONFLICT', message: 'dup', detail: cyclic })).toEqual({ code: 'UNAVAILABLE', message: 'internal error' })
+  })
+
   it('maps error instances and DTO look-alikes with a recognized code to the fixed fallback', () => {
     const secret = 'RPC_SENTINEL'
     const lookAlikes: unknown[] = [
@@ -29,6 +40,10 @@ describe('ResultV1', () => {
       { code: 'CONFLICT', message: 'dup', data: { raw: secret } },
       { code: 'CONFLICT', message: 'dup', detail: new Error(secret) },
       { code: 'CONFLICT', message: 'dup', detail: [secret] },
+      { code: 'UNAVAILABLE', message: 'failed', detail: { cause: Object.assign(new Error(secret), { data: { raw: secret } }) } },
+      { code: 'CONFLICT', message: 'dup', detail: { size: 2n } },
+      { code: 'CONFLICT', message: 'dup', detail: { nested: { at: new Date(), note: secret } } },
+      { code: 'CONFLICT', message: 'dup', detail: { n: Number.NaN, note: secret } },
       Object.assign(Object.create({ inherited: secret }) as object, { code: 'CONFLICT', message: 'dup' }),
     ]
     for (const thrown of lookAlikes) {

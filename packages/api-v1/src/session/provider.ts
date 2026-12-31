@@ -9,7 +9,7 @@
  * SPI methods reject with a `ConductableErrorV1`; the session service maps rejections into results.
  */
 import type { CommandReceiptV1, Disposer, PageV1, PageQueryV1 } from '../common/index.js'
-import type { CreateSessionInputV1, CreateSessionOutcomeV1, HistoryEntryV1, HistoryQueryV1, RuntimeCommandV1 } from './commands.js'
+import type { CreateSessionInputV1, CreateSessionReceiptDataV1, HistoryEntryV1, NativeSessionState, HistoryQueryV1, RuntimeCommandV1 } from './commands.js'
 import type { RuntimeEventV1 } from './events.js'
 import type { NativeSessionId, ProviderInstanceId, SessionRef } from './ids.js'
 import type { CapabilitySet, SessionCapability, SessionLifecycle, SessionObservation, SessionOwnership } from './observation.js'
@@ -56,6 +56,8 @@ export interface OwnedSessionV1 {
   readonly nativeId: NativeSessionId
   /** Persisted ownership; `observed` sessions are not restored. */
   readonly ownership: Exclude<SessionOwnership, 'observed'>
+  /** Native state; `reserved` sessions are restored too, so a restart before the first send never repeats the create. */
+  readonly nativeState: NativeSessionState
 }
 
 /** Runtime Provider SPI implemented by every harness adapter (spec p.20). */
@@ -69,12 +71,17 @@ export interface RuntimeProviderV1 {
   /** Evaluates current supported/available/authorized capabilities globally or for `ref`. */
   capabilities(ref?: SessionRef): Promise<CapabilitySet>
   /**
-   * Creates a managed session and returns `accepted` only once a native id exists (native outcome) or a
-   * reservation is persisted (`PendingSessionCreateV1`, resolved later by `session.reservationResolved`).
+   * Creates a managed session. Every accepted create returns a `SessionRef` with a native id:
+   * - a provider that can pre-allocate the native id returns it at once with `nativeState: 'reserved'`
+   *   when no native transcript exists yet; the first send on that `SessionRef` starts the native
+   *   session under the pre-allocated id instead of resuming;
+   * - a provider that cannot pre-allocate does not advertise `session.createEmpty`; the session service
+   *   rejects a prompt-less create for it before reserving, and the provider itself rejects one with
+   *   `UNSUPPORTED` before acceptance.
    * With a tool attachment the session service omits `initialPrompt` and sends it after
    * `ToolAttachmentResolverV1.confirm` (ADR-0006 §2).
    */
-  create(input: CreateSessionInputV1, options?: ProviderDispatchOptionsV1): Promise<CommandReceiptV1<CreateSessionOutcomeV1>>
+  create(input: CreateSessionInputV1, options?: ProviderDispatchOptionsV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>>
   /** Executes a side-effecting command against `ref`; `cmd.requestId` is a correlation key, not a business ledger key. */
   execute(ref: SessionRef, cmd: RuntimeCommandV1, options?: ProviderDispatchOptionsV1): Promise<CommandReceiptV1>
   /**
