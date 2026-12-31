@@ -4,14 +4,8 @@
  * Pure helpers with no host I/O so approval binding and transcript mapping are trivially testable.
  */
 import { createHash } from 'node:crypto'
-import type { IsoTimestamp } from '@conductable/api-v1/common'
 import type { HistoryEntryV1, PendingRequestKind } from '@conductable/api-v1/session'
 import type { DshSessionEvent } from '../infra/dsh-host-port.js'
-
-/** Returns the current wall-clock time branded as an `IsoTimestamp`. */
-export function nowIso(): IsoTimestamp {
-  return new Date().toISOString() as IsoTimestamp
-}
 
 function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalizeValue)

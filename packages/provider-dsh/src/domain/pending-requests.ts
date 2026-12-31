@@ -6,7 +6,7 @@
  * expose one `PendingRequest` per question with its choices and settle only once all items answer.
  */
 import { randomUUID } from 'node:crypto'
-import { conductableError, type ConductableErrorV1 } from '@conductable/api-v1/common'
+import { conductableError, nowIsoTimestamp, type ConductableErrorV1 } from '@conductable/api-v1/common'
 import type { PendingRequest, RequestDecisionV1, SessionRef } from '@conductable/api-v1/session'
 import type {
   DshApprovalOutcome,
@@ -14,7 +14,7 @@ import type {
   DshUserQuestionAnswer,
   DshUserQuestionRequest,
 } from '../infra/dsh-host-port.js'
-import { computeActionDigest, extractToolCallArguments, nowIso } from './action-digest.js'
+import { computeActionDigest, extractToolCallArguments } from './action-digest.js'
 
 interface QuestionBatchState {
   readonly itemIds: readonly string[]
@@ -73,7 +73,7 @@ export class PendingRequestTracker {
       actionDigest: computeActionDigest('approval', detail),
       summary: req.reason ?? `Approve tool "${req.toolName}"`,
       generation,
-      createdAt: nowIso(),
+      createdAt: nowIsoTimestamp(),
       detail,
     }
     const promise = new Promise<DshApprovalOutcome>((resolve) => {
@@ -121,7 +121,7 @@ export class PendingRequestTracker {
           actionDigest: computeActionDigest('question', detail),
           summary: item.question,
           generation,
-          createdAt: nowIso(),
+          createdAt: nowIsoTimestamp(),
           detail,
         }
         requestIds.push(nativeRequestId)

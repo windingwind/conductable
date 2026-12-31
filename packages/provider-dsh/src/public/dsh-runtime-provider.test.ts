@@ -3,8 +3,8 @@
  * in-flight deduplication, reload-safe approval IDs, and multi-question round trips.
  */
 import { describe, expect, it } from 'vitest'
-import { asRequestId } from '@conductable/api-v1/common'
-import { asProviderInstanceId, type RuntimeEventV1 } from '@conductable/api-v1/session'
+import { asRequestId, isConductableErrorV1 } from '@conductable/api-v1/common'
+import { asNativeSessionId, asProviderInstanceId, makeSessionRef, type RuntimeEventV1 } from '@conductable/api-v1/session'
 import type {
   DshAgent,
   DshAgentHandle,
@@ -341,10 +341,21 @@ describe('DshRuntimeProvider regressions', () => {
     expect(fake.live.size).toBe(0)
 
     const fakeFlushFail = makeTestPort({
-      onFlush: async () => { throw new RangeError('disk full') },
+      onFlush: async () => { throw new RangeError('disk full secret-path /private/key') },
     })
     const pFlush = createDshRuntimeProvider(fakeFlushFail.port, { providerInstanceId: asProviderInstanceId('dsh:flush-fail') })
-    await expect(pFlush.create({ requestId: asRequestId('ff-1') })).rejects.toThrow('disk full')
+    let flushErr: unknown
+    try {
+      await pFlush.create({ requestId: asRequestId('ff-1') })
+    } catch (err) {
+      flushErr = err
+    }
+    expect(isConductableErrorV1(flushErr)).toBe(true)
+    if (isConductableErrorV1(flushErr)) {
+      expect(flushErr.code).toBe('UNAVAILABLE')
+      expect(flushErr.message).not.toContain('disk full')
+      expect(flushErr.message).not.toContain('/private/key')
+    }
     expect(fakeFlushFail.live.size).toBe(0)
     await pFlush.dispose()
   })
@@ -539,5 +550,61 @@ describe('DshRuntimeProvider regressions', () => {
     // Disposing the provider must release the acquired handle exactly once (not overwritten by handle-less racedLive).
     await provider.dispose()
     expect(acquiredRec?.disposedCount).toBe(1)
+  })
+
+  it('reports nativeState on create, advertises session.createEmpty (not toolAttachment), and restores managed/adopted/reserved ownership', async () => {
+    const fake = makeTestPort()
+    fake.seedColdExternal('persisted-managed-1')
+    fake.seedColdExternal('persisted-adopted-1')
+    const providerId = asProviderInstanceId('dsh:baseline')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: providerId })
+
+    expect(provider.describe().supportedCapabilities).toContain('session.createEmpty')
+    expect(provider.describe().supportedCapabilities).not.toContain('session.toolAttachment')
+    const caps = await provider.capabilities()
+    expect(caps.capabilities['session.createEmpty']?.supported).toBe(true)
+    expect(caps.capabilities['session.toolAttachment']?.supported).toBe(false)
+
+    const created = await provider.create({ requestId: asRequestId('corr-create-1') })
+    expect(created.status).toBe('accepted')
+    expect(created.data?.nativeState).toBe('created')
+
+    await provider.restoreOwnership([
+      { nativeId: asNativeSessionId('persisted-managed-1'), ownership: 'managed', nativeState: 'created' },
+      { nativeId: asNativeSessionId('persisted-adopted-1'), ownership: 'adopted', nativeState: 'created' },
+      { nativeId: asNativeSessionId('reserved-prealloc-1'), ownership: 'managed', nativeState: 'reserved' },
+    ])
+
+    const discovered = await provider.discover()
+    const managedObs = discovered.items.find((i) => i.ref.nativeId === 'persisted-managed-1')
+    const adoptedObs = discovered.items.find((i) => i.ref.nativeId === 'persisted-adopted-1')
+    const reservedObs = discovered.items.find((i) => i.ref.nativeId === 'reserved-prealloc-1')
+    expect(managedObs?.ownership).toBe('managed')
+    expect(adoptedObs?.ownership).toBe('adopted')
+    expect(reservedObs?.ownership).toBe('managed')
+    expect(reservedObs?.nativeState).toBe('reserved')
+
+    // Restored managed/adopted sessions resume without adopt=true and preserve ownership.
+    const managedRef = makeSessionRef(providerId, asNativeSessionId('persisted-managed-1'))
+    const resManaged = await provider.execute(managedRef, { kind: 'resume', requestId: asRequestId('corr-res-m') })
+    expect(resManaged.status).toBe('accepted')
+    expect((await provider.snapshot(managedRef)).ownership).toBe('managed')
+
+    const adoptedRef = makeSessionRef(providerId, asNativeSessionId('persisted-adopted-1'))
+    const resAdopted = await provider.execute(adoptedRef, { kind: 'resume', requestId: asRequestId('corr-res-a') })
+    expect(resAdopted.status).toBe('accepted')
+    expect((await provider.snapshot(adoptedRef)).ownership).toBe('adopted')
+
+    // Restored reserved session materializes under its pre-allocated nativeId on resume.
+    const reservedRef = makeSessionRef(providerId, asNativeSessionId('reserved-prealloc-1'))
+    const resReserved = await provider.execute(reservedRef, { kind: 'resume', requestId: asRequestId('corr-res-r') })
+    expect(resReserved.status).toBe('accepted')
+    const liveReserved = await provider.snapshot(reservedRef)
+    expect(liveReserved.lifecycle).toBe('live')
+    expect(liveReserved.ownership).toBe('managed')
+    expect(liveReserved.nativeState).toBe('created')
+    expect(liveReserved.ref.nativeId).toBe('reserved-prealloc-1')
+
+    await provider.dispose()
   })
 })

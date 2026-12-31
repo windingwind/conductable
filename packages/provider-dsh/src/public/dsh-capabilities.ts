@@ -4,6 +4,7 @@
  * Declares every required R01/R03/R05 capability honestly and derives per-session availability
  * and authorization from live vs cold lifecycle and managed/adopted vs observed ownership.
  */
+import { nowIsoTimestamp } from '@conductable/api-v1/common'
 import type {
   CapabilitySet,
   CapabilityState,
@@ -13,16 +14,18 @@ import type {
   SessionOwnership,
   SessionRef,
 } from '@conductable/api-v1/session'
-import { nowIso } from '../domain/action-digest.js'
 
 /** Static capability list supported by the native DSH provider. */
 export const SUPPORTED_DSH_CAPABILITIES: readonly SessionCapability[] = [
+  'session.discover',
   'session.create',
+  'session.createEmpty',
   'session.resume',
   'session.send',
   'session.steer',
   'session.interrupt',
   'session.detach',
+  'session.adopt',
   'session.history',
   'request.approval',
   'request.question',
@@ -60,17 +63,26 @@ export function buildDshCapabilities(params: {
   return {
     providerInstanceId,
     ...(sessionRef !== undefined ? { sessionRef } : {}),
-    observedAt: nowIso(),
+    observedAt: nowIsoTimestamp(),
     capabilities: {
+      'session.discover': cap(true, online, online, offlineReason),
       'session.create': cap(true, online, online, offlineReason),
+      'session.createEmpty': cap(true, online, online, offlineReason),
       'session.resume': cap(true, online, online, offlineReason),
       'session.send': cap(true, online && isLive, canMutate, offlineReason ?? observedReason ?? coldReason),
       'session.steer': cap(true, online && isLive, canMutate, offlineReason ?? observedReason ?? coldReason),
       'session.interrupt': cap(true, online && isLive, canMutate, offlineReason ?? observedReason ?? coldReason),
       'session.detach': cap(true, online && isLive, canMutate, offlineReason ?? observedReason ?? coldReason),
+      'session.adopt': cap(true, online, online, offlineReason),
       'session.history': cap(true, online, online, offlineReason),
       'request.approval': cap(true, canDriveLive, canMutate, offlineReason ?? observedReason ?? coldReason),
       'request.question': cap(true, canDriveLive, canMutate, offlineReason ?? observedReason ?? coldReason),
+      'session.toolAttachment': cap(
+        false,
+        false,
+        false,
+        'DSH uses native host tools; MCP toolAttachment is not required',
+      ),
       'tools.active': cap(true, online, online, offlineReason),
     },
   }

@@ -7,21 +7,22 @@
 import {
   asCursor,
   conductableError,
+  nowIsoTimestamp,
   type CommandReceiptV1,
-  type Page,
   type PageQueryV1,
+  type PageV1,
   type RequestId,
 } from '@conductable/api-v1/common'
 import {
   asNativeSessionId,
   makeSessionRef,
   type DiscoverQueryV1,
+  type NativeSessionState,
   type PendingRequest,
   type ProviderInstanceId,
   type SessionObservation,
   type SessionOwnership,
 } from '@conductable/api-v1/session'
-import { nowIso } from '../domain/action-digest.js'
 import type { DshAgent, DshPersistedSnapshot, DshUserMessage } from '../infra/dsh-host-port.js'
 
 /** Builds a DSH `UserMessage` payload for `agent.followup` or `agent.steer`. */
@@ -70,33 +71,37 @@ export function projectLiveObservation(params: {
     ownership: params.ownership,
     activity: params.agent.status,
     connectivity: params.disposed ? 'disconnected' : 'connected',
+    nativeState: 'created',
     ...(params.cwd ? { workspace: { rootPath: params.cwd } } : {}),
     ...(params.title ? { title: params.title } : {}),
     pendingRequests: [...params.pendingRequests],
-    observedAt: nowIso(),
+    observedAt: nowIsoTimestamp(),
     source: 'native-event',
     confidence: 'authoritative',
     generation: params.generation,
   }
 }
 
-/** Projects a cold persisted DSH snapshot into a read-only `SessionObservation`. */
+/** Projects a cold persisted (or reserved) DSH snapshot into a `SessionObservation`. */
 export function projectColdObservation(params: {
   readonly providerId: ProviderInstanceId
   readonly generation: number
   readonly disposed: boolean
   readonly snapshot: DshPersistedSnapshot
+  readonly ownership?: SessionOwnership
+  readonly nativeState?: NativeSessionState
 }): SessionObservation {
   const ref = makeSessionRef(params.providerId, asNativeSessionId(params.snapshot.id))
   return {
     ref,
     lifecycle: 'cold',
-    ownership: 'observed',
+    ownership: params.ownership ?? 'observed',
     activity: 'idle',
     connectivity: params.disposed ? 'disconnected' : 'connected',
+    nativeState: params.nativeState ?? 'created',
     ...(params.snapshot.cwd ? { workspace: { rootPath: params.snapshot.cwd } } : {}),
     pendingRequests: [],
-    observedAt: nowIso(),
+    observedAt: nowIsoTimestamp(),
     source: 'snapshot',
     confidence: 'high',
     generation: params.generation,
@@ -116,7 +121,7 @@ export function matchesDiscoverQuery(
 }
 
 /** Slices `items` according to `PageQueryV1` (`cursor` + `limit`), emitting `nextCursor` when more remain. */
-export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): Page<T> {
+export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
   let offset = 0
   if (query?.cursor !== undefined) {
     const parsed = Number(query.cursor)

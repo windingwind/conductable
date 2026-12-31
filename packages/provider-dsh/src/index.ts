@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   asProviderInstanceId,
   SESSION_SERVICE_KEY,
-  type SessionServiceV1,
+  type SessionRegistryV1,
 } from '@conductable/api-v1/session'
 import { createCordisDshHostPort } from './infra/dsh-host-port.js'
 import { SUPPORTED_DSH_CAPABILITIES } from './public/dsh-capabilities.js'
@@ -68,12 +68,12 @@ export function apply(ctx: Context, config: ProviderDshConfig = {}): void {
   ctx.effect(() => () => provider.dispose())
 
   ctx.inject([SESSION_SERVICE_KEY], (subCtx) => {
-    const sessionService = (subCtx as unknown as Record<string, SessionServiceV1 | undefined>)[
+    const sessionRegistry = (subCtx as unknown as Record<string, SessionRegistryV1 | undefined>)[
       SESSION_SERVICE_KEY
     ]
-    if (!sessionService) return
+    if (!sessionRegistry) return
     subCtx.effect(() =>
-      sessionService.register('provider', {
+      sessionRegistry.register('provider', {
         id: providerId,
         apiRange: '^1.0.0',
         capabilities: SUPPORTED_DSH_CAPABILITIES,
