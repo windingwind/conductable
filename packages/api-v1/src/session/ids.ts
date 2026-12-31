@@ -53,27 +53,45 @@ export interface WorkspaceRef {
   readonly branch?: string
 }
 
-/** Brands a non-empty string as `ProviderInstanceId`; throws `RangeError` otherwise. */
-export function asProviderInstanceId(value: string): ProviderInstanceId {
-  if (!isNonEmptyString(value)) {
-    throw new RangeError(`ProviderInstanceId must be a non-empty string, got ${JSON.stringify(value)}`)
+/** Returns true when `value` contains no lone UTF-16 surrogates (UTF-8 encoding is lossless). */
+export function isWellFormedUnicode(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false
+      i += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false
+    }
   }
+  return true
+}
+
+function assertWellFormedId(value: string, label: string): void {
+  if (!isNonEmptyString(value)) {
+    throw new RangeError(`${label} must be a non-empty string`)
+  }
+  if (!isWellFormedUnicode(value)) {
+    throw new RangeError(`${label} must be well-formed Unicode (no lone surrogates)`)
+  }
+}
+
+/** Brands a non-empty well-formed string as `ProviderInstanceId`; throws `RangeError` otherwise. */
+export function asProviderInstanceId(value: string): ProviderInstanceId {
+  assertWellFormedId(value, 'ProviderInstanceId')
   return value as ProviderInstanceId
 }
 
-/** Brands a non-empty string as `NativeSessionId`; throws `RangeError` otherwise. */
+/** Brands a non-empty well-formed string as `NativeSessionId`; throws `RangeError` otherwise. */
 export function asNativeSessionId(value: string): NativeSessionId {
-  if (!isNonEmptyString(value)) {
-    throw new RangeError(`NativeSessionId must be a non-empty string, got ${JSON.stringify(value)}`)
-  }
+  assertWellFormedId(value, 'NativeSessionId')
   return value as NativeSessionId
 }
 
-/** Brands a non-empty string as `SessionId`; throws `RangeError` otherwise. */
+/** Brands a non-empty well-formed string as `SessionId`; throws `RangeError` otherwise. */
 export function asSessionId(value: string): SessionId {
-  if (!isNonEmptyString(value)) {
-    throw new RangeError(`SessionId must be a non-empty string, got ${JSON.stringify(value)}`)
-  }
+  assertWellFormedId(value, 'SessionId')
   return value as SessionId
 }
 
@@ -82,6 +100,8 @@ export function toSessionId(
   providerInstanceId: ProviderInstanceId,
   nativeId: NativeSessionId,
 ): SessionId {
+  assertWellFormedId(providerInstanceId, 'ProviderInstanceId')
+  assertWellFormedId(nativeId, 'NativeSessionId')
   // Length-prefixed encoding prevents collisions when either component contains ':'.
   const payload = `${providerInstanceId.length}:${providerInstanceId}:${nativeId}`
   return `sess_v1_${Buffer.from(payload, 'utf8').toString('base64url')}` as SessionId

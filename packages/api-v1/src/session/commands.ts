@@ -2,7 +2,7 @@
  * Runtime command discriminated union, create input, request decisions, and history DTOs (spec pp.16, 20).
  * Every side-effecting command carries a caller-supplied `requestId` for ledger idempotency.
  */
-import type { IsoTimestamp, PageQueryV1, RequestId } from '../common/index.js'
+import type { IsoTimestamp, JsonObject, PageQueryV1, RequestId } from '../common/index.js'
 import type { ExecutionRef, SessionRef, WorkspaceRef } from './ids.js'
 
 /** Structured attachment passed with a `send` command. */
@@ -49,7 +49,7 @@ export interface CreateSessionInputV1 {
   /** Optional human-readable title. */
   readonly title?: string
   /** Optional JSON-serializable metadata. */
-  readonly metadata?: Readonly<Record<string, unknown>>
+  readonly metadata?: JsonObject
 }
 
 /** Acceptance payload returned in `create` command receipts once native identity is persisted. */

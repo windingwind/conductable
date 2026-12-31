@@ -6,9 +6,10 @@ import {
   conductableError,
   fail,
   isNonEmptyString,
-  isPlainRecord,
   ok,
+  validateJsonObject,
   validateStrictObject,
+  type JsonObject,
   type RequestId,
   type ValidationResult,
 } from '../common/index.js'
@@ -102,7 +103,7 @@ export function validateCreateSessionInput(
     workspace?: WorkspaceRef
     initialPrompt?: string
     title?: string
-    metadata?: Readonly<Record<string, unknown>>
+    metadata?: JsonObject
   } = { requestId: requestId as RequestId }
 
   if (obj.value['workspace'] !== undefined) {
@@ -114,10 +115,9 @@ export function validateCreateSessionInput(
   if (!strings.ok) return strings
   const metadata = obj.value['metadata']
   if (metadata !== undefined) {
-    if (!isPlainRecord(metadata)) {
-      return fail(conductableError('INVALID', `${label}.metadata must be a plain object`))
-    }
-    out.metadata = metadata
+    const validMeta = validateJsonObject(metadata, `${label}.metadata`)
+    if (!validMeta.ok) return validMeta
+    out.metadata = validMeta.value
   }
   return ok(out)
 }

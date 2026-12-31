@@ -13,6 +13,7 @@ import {
   type ValidationResult,
 } from '../common/index.js'
 import type { MessageAttachmentV1, RequestDecisionV1, RuntimeCommandV1 } from './commands.js'
+import type { ExecutionRef } from './ids.js'
 import { validateExecutionRef } from './validation.js'
 
 function requireRequestId(rec: Record<string, unknown>, label: string): ValidationResult<RequestId> {
@@ -116,7 +117,7 @@ function validateInterrupt(value: Record<string, unknown>): ValidationResult<Run
   if (!obj.ok) return obj
   const reqId = requireRequestId(obj.value, 'interrupt')
   if (!reqId.ok) return reqId
-  const out: { kind: 'interrupt'; requestId: RequestId; execution?: ReturnType<typeof validateExecutionRef> extends ValidationResult<infer T> ? T : never; reason?: string } = {
+  const out: { kind: 'interrupt'; requestId: RequestId; execution?: ExecutionRef; reason?: string } = {
     kind: 'interrupt',
     requestId: reqId.value,
   }
@@ -190,9 +191,13 @@ const COMMAND_VALIDATORS: Readonly<Record<string, (v: Record<string, unknown>) =
 /** Strictly validates any `RuntimeCommandV1` variant, rejecting unknown kinds and extra fields. */
 export function validateRuntimeCommand(value: unknown): ValidationResult<RuntimeCommandV1> {
   if (!isPlainRecord(value)) return fail(conductableError('INVALID', 'RuntimeCommandV1 must be a plain object'))
+  if (!Object.hasOwn(value, 'kind')) return fail(conductableError('INVALID', 'RuntimeCommandV1.kind is required'))
   const kind = value['kind']
   if (typeof kind !== 'string') return fail(conductableError('INVALID', 'RuntimeCommandV1.kind must be a string'))
+  if (!Object.hasOwn(COMMAND_VALIDATORS, kind)) {
+    return fail(conductableError('INVALID', 'Unknown RuntimeCommandV1.kind'))
+  }
   const validator = COMMAND_VALIDATORS[kind]
-  if (!validator) return fail(conductableError('INVALID', `Unknown RuntimeCommandV1.kind: ${kind}`))
+  if (!validator) return fail(conductableError('INVALID', 'Unknown RuntimeCommandV1.kind'))
   return validator(value)
 }
