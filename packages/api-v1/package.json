@@ -1,8 +1,8 @@
 {
-  "name": "@fleet/api-v1",
+  "name": "@conductable/api-v1",
   "version": "0.0.0",
   "private": true,
-  "description": "Fleet public API v1: DTOs, schemas, service contracts, stable error codes. Contracts only, no implementation.",
+  "description": "conductable public API v1: DTOs, schemas, service contracts, stable error codes. Contracts only, no implementation.",
   "license": "UNLICENSED",
   "type": "module",
   "main": "lib/index.js",
@@ -42,7 +42,7 @@
     "build": "tsc -b",
     "clean": "rm -rf lib *.tsbuildinfo"
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W1",
     "requirements": [
       "R07"

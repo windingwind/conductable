@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/agent-tools.
+# Standalone install layer for @conductable/agent-tools.
 - insert:
-    - id: fleet-agent-tools
-      name: '@fleet/agent-tools'
+    - id: conductable-agent-tools
+      name: '@conductable/agent-tools'

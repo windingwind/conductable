@@ -1,5 +1,5 @@
 /**
- * @fleet/api-v1/organization — public contract (NOT YET DEFINED, W0 scaffold).
+ * @conductable/api-v1/organization — public contract (NOT YET DEFINED, W0 scaffold).
  *
  * Owner: W3 (R02). Spec pp.17, 18, 19, 30, 31.
  *
@@ -16,4 +16,4 @@
  */
 
 /** Cordis service key under which the v1 organization facade is provided (spec pp.15-16). Part of the v1 contract. */
-export const ORGANIZATION_SERVICE_KEY = 'fleetOrganizationV1' as const
+export const ORGANIZATION_SERVICE_KEY = 'conductableOrganizationV1' as const

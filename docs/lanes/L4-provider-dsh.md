@@ -1,10 +1,13 @@
-# L4 — `@fleet/provider-dsh` + host integration harness
+# L4 — `@conductable/provider-dsh` + host integration harness
 
 Work package W2a + probes P0-C, P0-D(remote), P0-E(dsh) · Requirements R01, R03, R05 · Spec pp.21–25, 29.
 Host: official DSH 0.4.1-alpha.1; source reference `upstream/deepseek-harness` @ `c66d0951`.
 
+Process and quality: [lane rules](README.md) (naming, PR flow, completion line) and
+[`docs/CODE_STYLE.md`](../CODE_STYLE.md) apply in full.
+
 ## Scope
-Native DSH sessions as a Fleet runtime provider using documented host services, plus the shared
+Native DSH sessions as a conductable runtime provider using documented host services, plus the shared
 isolated-host test harness every lane uses for integration tests.
 
 ## Owns
@@ -21,7 +24,7 @@ never copied from `~/.dsh`. Announce to the coordinator when usable.
 Native session create, resume, send, interrupt; native request (approval / user question) round trip;
 tool execution recorded with caller identity — an identity-sensitive operation without an agent caller
 (`ToolExecution.agent` missing) must fail; tool/event registration, dispose, hot reload; never dispose
-handles Fleet does not own. Read first: `docs/cordis-primer.md`, `docs/capability-seams.md`,
+handles conductable does not own. Read first: `docs/cordis-primer.md`, `docs/capability-seams.md`,
 `docs/agent-lifecycle.md`, `docs/tool-execution-pipeline.md`, `packages/core/{agent,session}`,
 `packages/session/session-persistence*`, `packages/interaction/{user-approval,user-questions}`.
 

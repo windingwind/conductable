@@ -1,4 +1,4 @@
-# @fleet/agent-tools
+# @conductable/agent-tools
 
 DSH tools, scoped MCP and agent endpoint bridge with host-bound caller identity.
 
@@ -6,8 +6,8 @@ DSH tools, scoped MCP and agent endpoint bridge with host-bound caller identity.
 - Requirements: R03 (see `requirements/`)
 - Status: **W0 scaffold** — no capability implemented. Every acceptance item is `NOT_VERIFIED`.
 
-Compile-time dependencies: `@fleet/api-v1` only. Cross-plugin collaboration goes through
-public v1 services resolved at runtime via Cordis `inject`, never through imports of other Fleet
+Compile-time dependencies: `@conductable/api-v1` only. Cross-plugin collaboration goes through
+public v1 services resolved at runtime via Cordis `inject`, never through imports of other conductable
 implementation packages (enforced by `tests/architecture`).
 
 Suggested internal layout (convention, not a requirement): `src/index.ts` (activation),

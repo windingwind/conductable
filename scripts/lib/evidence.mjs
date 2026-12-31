@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 
 export const STATUSES = ['PASS', 'FAIL', 'BLOCKED', 'NOT_VERIFIED', 'NOT_APPLICABLE']
 
-export function fleetCommit() {
+export function conductableCommit() {
   try {
     return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
   } catch {
@@ -28,7 +28,7 @@ export function writeEvidence(m) {
     test: m.test,
     status: m.status,
     mode: m.mode,
-    fleetCommit: fleetCommit(),
+    conductableCommit: conductableCommit(),
     versions: m.versions ?? {},
     environment: { os: process.platform, arch: process.arch, node: process.version, ...(m.environment ?? {}) },
     command: m.command ?? process.argv.slice(1).join(' '),

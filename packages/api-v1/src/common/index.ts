@@ -4,7 +4,7 @@
  */
 
 /** Semantic version of the public API contract implemented by this package build. */
-export const FLEET_API_MAJOR = 1 as const
+export const CONDUCTABLE_API_MAJOR = 1 as const
 
 /**
  * Stable error codes (spec p.16). Codes are part of the public contract; `detail` may grow.
@@ -21,15 +21,15 @@ export const ERROR_CODES = [
   'IN_DOUBT',
 ] as const
 
-export type FleetErrorCode = (typeof ERROR_CODES)[number]
+export type ConductableErrorCode = (typeof ERROR_CODES)[number]
 
-export interface FleetErrorV1 {
-  readonly code: FleetErrorCode
+export interface ConductableErrorV1 {
+  readonly code: ConductableErrorCode
   readonly message: string
   readonly detail?: Readonly<Record<string, unknown>>
 }
 
-export function isFleetErrorCode(value: unknown): value is FleetErrorCode {
+export function isConductableErrorCode(value: unknown): value is ConductableErrorCode {
   return typeof value === 'string' && (ERROR_CODES as readonly string[]).includes(value)
 }
 

@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/channel-discord",
+  "name": "@conductable/channel-discord",
   "version": "0.0.0",
   "private": true,
   "description": "Discord endpoint provider (Messaging transport).",
@@ -32,7 +32,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W5",
     "requirements": [
       "R06"
@@ -40,7 +40,7 @@
     "layer": "plugin"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.1-alpha.1"

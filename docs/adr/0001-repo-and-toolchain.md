@@ -13,9 +13,9 @@ with lint/TS/build/architecture tests, CI and changesets.
   Aligned with upstream DSH (`typescript ^6.0.3`); TS 7 is deliberately not adopted yet.
 - vitest `~4.1.12` with one project per gate suite (`tests/suites.json`); oxlint `1.81.0` (upstream
   pin); changesets for independent SemVer.
-- Node for Fleet builds: `.node-version` = 24.22.3 (the DSH bundled runtime). Root `engines.node`
+- Node for conductable builds: `.node-version` = 24.22.3 (the DSH bundled runtime). Root `engines.node`
   allows `>=24.21.0` so the current dev machine (24.21.0) works; CI uses 24.22.3.
-- Package scope `@fleet/*` as named in the spec (npm scope ownership: open question, see
+- Package scope `@conductable/*` as named in the spec (npm scope ownership: open question, see
   `docs/assumptions.md`).
 
 ## Alternatives

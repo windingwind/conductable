@@ -16,11 +16,11 @@ the runner.
 DSH="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
 export DSH_HOME="$PWD/artifacts/tmp/dsh-home-<purpose>"      # never ~/.dsh
 pnpm build
-"$DSH" plugin --profile fleet-dev add "$PWD/packages/<pkg>"   # dev link install
-"$DSH" --profile fleet-dev --dump-config                     # verify '# == @fleet/<pkg>' layer
-"$DSH" --profile fleet-dev                                   # boot; activation failures exit 1 and
+"$DSH" plugin --profile conductable-dev add "$PWD/packages/<pkg>"   # dev link install
+"$DSH" --profile conductable-dev --dump-config                     # verify '# == @conductable/<pkg>' layer
+"$DSH" --profile conductable-dev                                   # boot; activation failures exit 1 and
                                                              # write $DSH_HOME/logs/startup-*.log
-"$DSH" plugin --profile fleet-dev remove @fleet/<pkg>
+"$DSH" plugin --profile conductable-dev remove @conductable/<pkg>
 ```
 Link installs warn that peers are not resolved from the link target; the host intercepts
 `@deepseek-ai/*` peers at runtime. Link installs are for iteration only — install acceptance uses

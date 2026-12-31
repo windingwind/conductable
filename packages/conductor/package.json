@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/conductor",
+  "name": "@conductable/conductor",
   "version": "0.0.0",
   "private": true,
   "description": "Event-driven automation using ordinary native DSH sessions as (nested) conductors.",
@@ -32,7 +32,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W4",
     "requirements": [
       "R05"
@@ -40,7 +40,7 @@
     "layer": "plugin"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.1-alpha.1"

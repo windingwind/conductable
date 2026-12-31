@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/provider-claude.
+# Standalone install layer for @conductable/provider-claude.
 - insert:
-    - id: fleet-provider-claude
-      name: '@fleet/provider-claude'
+    - id: conductable-provider-claude
+      name: '@conductable/provider-claude'

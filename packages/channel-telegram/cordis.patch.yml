@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/channel-telegram.
+# Standalone install layer for @conductable/channel-telegram.
 - insert:
-    - id: fleet-channel-telegram
-      name: '@fleet/channel-telegram'
+    - id: conductable-channel-telegram
+      name: '@conductable/channel-telegram'

@@ -1,30 +1,30 @@
-# Fleet recommended composition (W0 scaffold).
+# conductable recommended composition (W0 scaffold).
 # Rows reference installed packages by name. Channel adapters are inserted disabled:
 # a user enables them in their profile cordis.patch.yml after authorizing credentials.
 - insert:
-    - id: fleet-session
-      name: '@fleet/session'
-    - id: fleet-provider-dsh
-      name: '@fleet/provider-dsh'
-    - id: fleet-provider-codex
-      name: '@fleet/provider-codex'
-    - id: fleet-provider-claude
-      name: '@fleet/provider-claude'
-    - id: fleet-organization
-      name: '@fleet/organization'
-    - id: fleet-messaging
-      name: '@fleet/messaging'
-    - id: fleet-coordination
-      name: '@fleet/coordination'
-    - id: fleet-agent-tools
-      name: '@fleet/agent-tools'
-    - id: fleet-conductor
-      name: '@fleet/conductor'
-    - id: fleet-channel-telegram
-      name: '@fleet/channel-telegram'
+    - id: conductable-session
+      name: '@conductable/session'
+    - id: conductable-provider-dsh
+      name: '@conductable/provider-dsh'
+    - id: conductable-provider-codex
+      name: '@conductable/provider-codex'
+    - id: conductable-provider-claude
+      name: '@conductable/provider-claude'
+    - id: conductable-organization
+      name: '@conductable/organization'
+    - id: conductable-messaging
+      name: '@conductable/messaging'
+    - id: conductable-coordination
+      name: '@conductable/coordination'
+    - id: conductable-agent-tools
+      name: '@conductable/agent-tools'
+    - id: conductable-conductor
+      name: '@conductable/conductor'
+    - id: conductable-channel-telegram
+      name: '@conductable/channel-telegram'
       disabled: true
-    - id: fleet-channel-discord
-      name: '@fleet/channel-discord'
+    - id: conductable-channel-discord
+      name: '@conductable/channel-discord'
       disabled: true
-    - id: fleet-ui
-      name: '@fleet/ui'
+    - id: conductable-ui
+      name: '@conductable/ui'

@@ -1,8 +1,8 @@
 {
-  "name": "@fleet/example-policy",
+  "name": "@conductable/example-policy",
   "version": "0.0.0",
   "private": true,
-  "description": "Example third-party policy plugin built only on @fleet/api-v1.",
+  "description": "Example third-party policy plugin built only on @conductable/api-v1.",
   "license": "UNLICENSED",
   "type": "module",
   "main": "lib/index.js",
@@ -24,12 +24,12 @@
     "build": "tsc -b",
     "clean": "rm -rf lib *.tsbuildinfo"
   },
-  "fleet": {
+  "conductable": {
     "layer": "example",
     "requirements": "R07 / EXT-01"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "engines": {
     "dsh": ">=0.4.1-alpha.1 <0.5.0"

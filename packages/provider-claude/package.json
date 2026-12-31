@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/provider-claude",
+  "name": "@conductable/provider-claude",
   "version": "0.0.0",
   "private": true,
   "description": "Claude Code provider (Claude Agent SDK; CLI stream / ACP as documented fallbacks).",
@@ -32,7 +32,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W2c",
     "requirements": [
       "R01",
@@ -41,7 +41,7 @@
     "layer": "plugin"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.1-alpha.1"

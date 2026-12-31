@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/channel-discord.
+# Standalone install layer for @conductable/channel-discord.
 - insert:
-    - id: fleet-channel-discord
-      name: '@fleet/channel-discord'
+    - id: conductable-channel-discord
+      name: '@conductable/channel-discord'

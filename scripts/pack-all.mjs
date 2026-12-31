@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { fleetCommit } from './lib/evidence.mjs'
+import { conductableCommit } from './lib/evidence.mjs'
 
 const stamp = process.argv[2] ?? new Date().toISOString().replace(/[:.]/g, '-')
 const out = resolve('artifacts', 'packages', stamp)
@@ -28,5 +28,5 @@ for (const dir of dirs) {
   console.log(`packed ${pkg.name}@${pkg.version} -> ${file}`)
 }
 writeFileSync(join(out, 'SHA256SUMS'), entries.map(e => `${e.sha256}  ${e.file}`).join('\n') + '\n')
-writeFileSync(join(out, 'manifest.json'), JSON.stringify({ fleetCommit: fleetCommit(), createdAt: new Date().toISOString(), packages: entries }, null, 2) + '\n')
+writeFileSync(join(out, 'manifest.json'), JSON.stringify({ conductableCommit: conductableCommit(), createdAt: new Date().toISOString(), packages: entries }, null, 2) + '\n')
 console.log(`\n${entries.length} packages -> ${out}`)

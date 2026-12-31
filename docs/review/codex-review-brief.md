@@ -1,6 +1,6 @@
 # Codex review brief
 
-You review every change to Fleet before the coordinator merges it. You do not implement features;
+You review every change to conductable before the coordinator merges it. You do not implement features;
 you may propose patches in review comments. Report findings to the coordinator (`deepseek-harness`
 agent-deck session) as a list ranked by severity: `blocker` / `major` / `minor`, each with
 file:line, the violated source (spec page, AGENTS.md section, ADR, requirement id) and a concrete fix.
@@ -32,11 +32,18 @@ Commit range: initial `main` commit(s) by the coordinator. Answer explicitly:
 6. **Hygiene.** Toolchain pins vs upstream, lockfile, `.gitignore` (no secrets, no `lib/`,
    tsbuildinfo not shipped in tarballs), doc redundancy.
 
+## Verdict mechanics
+Reviews happen on GitHub PRs (`gh pr view|diff <n>`). Post one PR comment
+(`gh pr review <n> --comment --body-file <f>`) whose first line is exactly `VERDICT: APPROVE` or
+`VERDICT: REQUEST-CHANGES`. Blocking (REQUEST-CHANGES) whenever any of these fails: correctness, tests,
+naming consistency (**conductable**), `docs/CODE_STYLE.md` / web-falcor core standard, recorded
+assumptions/trade-offs.
+
 ## Ongoing reviews (each lane PR / branch)
 Check, in this order:
 1. **Scope & ownership:** only lane-owned files changed; requirement/test ids referenced; no R1 scope
    reduction, boundary merge, compatibility or security-model change without recorded owner approval.
-2. **Contracts:** `@fleet/api-v1` diffs are minimal, JSON-serializable, no host types / live handles /
+2. **Contracts:** `@conductable/api-v1` diffs are minimal, JSON-serializable, no host types / live handles /
    secrets; strict requests, tolerant readers; stable error codes; receipts vs final events separated.
 3. **Truthfulness:** no mock presented as real; no `capability=false` dodging a MUST; no passive path
    standing in for active communication (R03); no approval replay across generations/restarts; IN_DOUBT
@@ -49,4 +56,4 @@ Check, in this order:
 6. **Gates:** `pnpm lint typecheck build test` green; added suites actually run (not empty);
    architecture test untouched unless coordinator-approved.
 
-Verdict per review: `approve` / `approve-with-minor` / `changes-required`.
+Verdict format: see §Verdict mechanics.

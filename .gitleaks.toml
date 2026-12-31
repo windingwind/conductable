@@ -3,6 +3,6 @@
 useDefault = true
 
 [[allowlists]]
-description = "Public Cordis service-key names exported by @fleet/api-v1 (e.g. fleetOrganizationV1); not credentials"
+description = "Public Cordis service-key names exported by @conductable/api-v1 (e.g. conductableOrganizationV1; pre-rename history uses the fleet* prefix); not credentials"
 regexTarget = "secret"
-regexes = ['''^fleet[A-Z][A-Za-z]+V[0-9]+$''']
+regexes = ['''^(fleet|conductable)[A-Z][A-Za-z]+V[0-9]+$''']

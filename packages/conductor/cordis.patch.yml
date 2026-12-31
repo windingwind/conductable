@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/conductor.
+# Standalone install layer for @conductable/conductor.
 - insert:
-    - id: fleet-conductor
-      name: '@fleet/conductor'
+    - id: conductable-conductor
+      name: '@conductable/conductor'
