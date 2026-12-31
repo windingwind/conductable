@@ -1,5 +1,6 @@
 node_modules/
-lib/
+/packages/*/lib/
+/examples/*/lib/
 *.tsbuildinfo
 coverage/
 .DS_Store
@@ -11,3 +12,17 @@ artifacts/tmp/
 .env
 .env.*
 .dsh-home*/
+*.env
+.credentials*
+credentials*.json
+credentials*.yaml
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.token
+.npmrc.local
+auth.json
+.dsh/

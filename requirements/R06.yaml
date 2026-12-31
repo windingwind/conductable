@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 id: R06
-title: Human endpoints and modes
+title: "Human endpoints and modes"
 source: spec v0.4 pp.13, 29, 31
 approval: pending-owner-confirmation
 must:

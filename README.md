@@ -15,7 +15,7 @@ packages/    14 independently packable DSH plugin packages (see docs/architectur
 examples/    third-party provider / policy / custom-client examples (api-v1 only)
 tests/       architecture | contracts | integration | e2e | security | compat
 fixtures/    redacted traces (per provider/version), org, db, legacy-plugins (frozen RC tarballs)
-requirements/ R01–R08 acceptance contracts (owner-approved; do not edit to make tests pass)
+requirements/ R01–R08 acceptance contracts (pending owner confirmation; scope locked — do not edit to make tests pass)
 docs/        architecture, adr/, api/, ops/, lanes/ (work-package specs), upstream-matrix, assumptions
 artifacts/   p0/ observations (tracked); evidence/, packages/, tmp/ are generated (ignored)
 scripts/     gate runners, packing, evidence writer

@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 id: R07
-title: Versioned public API and extensibility
+title: "Versioned public API and extensibility"
 source: spec v0.4 pp.13-17, 31
 approval: pending-owner-confirmation
 must:

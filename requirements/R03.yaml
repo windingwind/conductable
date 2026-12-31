@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 id: R03
-title: Active, authenticated direct communication
+title: "Active, authenticated direct communication"
 source: spec v0.4 pp.13, 26
 approval: pending-owner-confirmation
 must:

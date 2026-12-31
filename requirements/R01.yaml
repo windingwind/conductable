@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 id: R01
-title: Three real, independent runtime providers
+title: "Three real, independent runtime providers"
 source: spec v0.4 pp.13, 20, 22-25
 approval: pending-owner-confirmation
 must:

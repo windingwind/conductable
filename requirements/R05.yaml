@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 id: R05
-title: Decisions, escalation and nested conductors
+title: "Decisions, escalation and nested conductors"
 source: spec v0.4 pp.13, 28
 approval: pending-owner-confirmation
 must:

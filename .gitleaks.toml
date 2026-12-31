@@ -1,0 +1,8 @@
+# Extends the default gitleaks rules. Allowlist entries must be narrow and justified.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public Cordis service-key names exported by @fleet/api-v1 (e.g. fleetOrganizationV1); not credentials"
+regexTarget = "secret"
+regexes = ['''^fleet[A-Z][A-Za-z]+V[0-9]+$''']
