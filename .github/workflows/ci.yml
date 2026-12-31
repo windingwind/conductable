@@ -28,8 +28,8 @@ jobs:
           name: conductable-packages
           path: artifacts/packages/ci/
 
-  # Gate suites that may still be empty during build-out. scripts/ci-gate.sh maps the runner's
-  # exit 3 (no tests = NOT_VERIFIED) to a visible warning; any other failure fails the job.
+  # Gate suites. Only suites listed in tests/pending-gates.json may be empty; scripts/ci-gate.sh
+  # downgrades their NOT_VERIFIED exit to a warning. Every other failure fails the job.
   # Release CI must treat NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
   gates:
     runs-on: ubuntu-latest
@@ -47,20 +47,67 @@ jobs:
       - run: pnpm build
       - run: scripts/ci-gate.sh ${{ matrix.gate }}
 
+  # Public API diff of the contract package, base vs head (spec p.37). Reported in the job summary
+  # and as an artifact; "unchanged" is stated explicitly.
+  api-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: head/.node-version
+      - run: corepack enable
+      - name: build contract package (base and head)
+        run: |
+          for side in base head; do
+            (cd "$side" && pnpm install --frozen-lockfile && cd packages/api-v1 && pnpm exec tsc -b)
+          done
+      - name: diff public declarations
+        run: |
+          node head/scripts/api-report.mjs base/packages/api-v1 api-base.txt
+          node head/scripts/api-report.mjs head/packages/api-v1 api-head.txt
+          if diff -u api-base.txt api-head.txt > api.diff; then
+            echo "Public API (packages/api-v1): **unchanged**" >> "$GITHUB_STEP_SUMMARY"
+          else
+            { echo "Public API (packages/api-v1): **changed**"; echo '```diff'; cat api.diff; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: api-diff
+          path: |
+            api-base.txt
+            api-head.txt
+            api.diff
+
   secret-scan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: gitleaks (full history)
+          persist-credentials: false
+      - name: gitleaks (full history, pinned + checksum-verified binary)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLo "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
           ./gitleaks git --redact -c .gitleaks.toml --exit-code 1 .
 
-  # Branch protection is unavailable for this private repo on the current GitHub plan, so direct
-  # pushes to main cannot be prevented. This job makes them visible: a main commit that did not
-  # come from a merged PR fails CI and must be reverted through a PR.
+  # Detection only, not prevention: branch protection is unavailable for this private repo on the
+  # current GitHub plan. scripts/ci/check-main-via-pr.mjs fails when a push to main contains any
+  # commit that is not the squash-merge commit of a merged PR into main, or when main was forced,
+  # reset or recreated. A failure must be repaired by a revert PR.
   main-via-pr:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -68,12 +115,13 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - name: commit must belong to a merged pull request
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - name: every introduced commit is a squash-merged PR into main
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          merged=$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" --jq '[.[] | select(.merged_at != null)] | length')
-          if [ "$merged" -eq 0 ]; then
-            echo "::error title=Direct push to main::${{ github.sha }} is not from a merged PR"
-            exit 1
-          fi
+        run: node scripts/ci/check-main-via-pr.mjs

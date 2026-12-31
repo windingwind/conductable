@@ -17,6 +17,10 @@ be resolved by implementers.
 | A-07 | Bundle inserts channel rows `disabled: true`; enabling is a user patch. | Spec p.12 "channels by user authorization"; means a fresh bundle install has no channel active. | — |
 | A-08 | Dev machine Node is 24.21.0 while the DSH runtime and CI use 24.22.3. | Minor drift; host code runs on the Electron-embedded Node, not either of these. | Local upgrade |
 | A-09 | conductable tarballs built by `pack:all` reference siblings by exact `0.0.0`; clean-install testing needs a staging registry. | Tarball paths alone cannot satisfy inter-package deps. | W6 implements `test:install` |
+| A-10 | Empty gate suites are tolerated only while listed in `tests/pending-gates.json`; CI shows them as NOT_VERIFIED warnings. Owner: coordinator. | Keeps build-out PRs mergeable without hiding failures; a suite that gains tests must leave the list, a listed suite that loses tests fails. | Each suite's first tests (retire entry); release CI must fail on NOT_VERIFIED |
+| A-11 | The repository allows squash merges only (merge commits and rebase merges disabled). Owner: coordinator. | Each merged PR is exactly one first-parent commit on `main`, which the main-via-PR audit relies on. | Change of merge policy |
+| A-12 | `main` integrity is enforced by a post-push audit (`scripts/ci/check-main-via-pr.mjs`), not branch protection. Detection only: a direct or forced push still lands and must be reverted via PR. Owner: coordinator. | GitHub returns 403 for branch protection/rulesets on this private repo's plan. | Repo moves to GitHub Pro / team plan or becomes public → enable protection with required checks |
+| A-13 | CI downloads gitleaks 8.30.1 from its GitHub release and verifies the SHA-256 from the official checksums file before running it on private history. Owner: coordinator. | Avoids an Action with broader token access; trust rests on the pinned hash. | gitleaks version bump (update version + hash together) |
 
 ## Trade-offs taken
 

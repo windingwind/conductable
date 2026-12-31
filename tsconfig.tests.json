@@ -1,5 +1,18 @@
 {
   "extends": "./tsconfig.base.json",
-  "compilerOptions": { "composite": false, "noEmit": true, "declaration": false, "declarationMap": false },
-  "include": ["tests/**/*.ts", "packages/*/src/**/*.test.ts", "examples/*/src/**/*.test.ts", "vitest.config.ts"]
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "allowJs": true,
+    "checkJs": false
+  },
+  "include": [
+    "tests/**/*.ts",
+    "packages/*/src/**/*.test.ts",
+    "examples/*/src/**/*.test.ts",
+    "vitest.config.ts",
+    "scripts/**/*.test.ts"
+  ]
 }
