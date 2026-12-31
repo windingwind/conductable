@@ -1,45 +1,47 @@
 # Triage: independent audit 2026-12-31
 
-Source: `/Volumes/xyw/deepseek-harness/audit/AUDIT-20261231.md` (read-only, outside the repo). The audit
-read #11 and #14 before they merged; lanes check each finding at the current head and either fix it or
-reply "already fixed at <sha>" with the covering test. Rules: same as reviews (proportional, simplest
-fix, no infrastructure beyond what the design needs).
+Source: audit report `AUDIT-20261231.md` and owner directive `2026-12-31-M2-audit-response.md` (both
+outside the repo under `/Volumes/xyw/deepseek-harness/`). Priorities are the owner's (directive §2):
+**P0** blocks dependent work, **P1** must be fixed before the M2 joint gates, **P2** quality, in
+parallel. All findings are accepted. The audit read #11 and #14 before they merged; their fixes land in
+the contract pass. Lanes check each item at the current head and fix it or show the covering test.
+Delivery per finding (directive §11): status, commit, regression test id, command, environment
+versions, log. Audit repro scripts are preserved at `/Volumes/xyw/deepseek-harness/audit/repro/` and
+become repository tests.
 
-Phases: **A** before any wave-2 lane starts · **B** current M2 fix rounds · **C** after A, before W6.
-
-| # | Finding (short) | Decision | Owner | Phase |
+| # | Finding (short) | Decision | Owner | P |
 | --- | --- | --- | --- | --- |
-| B1 | `bindEndpoint` holder can bind itself as owner | Accept: authority over the target participant plus host-verified endpoint association; one active binding per execution endpoint (ADR-0007 §5) | L5 | A |
-| B2 | Caller-asserted identity; constant owner triple; default owner view in session | Accept: ADR-0007 (opaque principals minted at ingress), owner approval required | coord (ADR), L5, L1 | A |
-| M1 | Session retry with same requestId returns a different result | Accept: replay after the caller is authenticated and matched, before mutable execution checks (ADR-0007 §6) | L1 (#15) | B |
-| M2 | Crash during dispatch executes a command twice | Accept: durable reservation before dispatch, reserved → IN_DOUBT on restart; lands with ledger persistence | L1 (M3) | C |
-| M3 | Provider events not checked against their registrant | Accept: check `providerInstanceId` and command ownership | L1 (#15) | B |
-| M4 | Reload reconciliation off spec p.24 | Accept: remaining cases (stale snapshot, vanished sessions, accepted → IN_DOUBT, expired request events) | L1 (#15) | B |
-| M5 | IN_DOUBT never reconciled in production; batch members never settle | Accept: worker drives `reconcileInDoubt`; settle every batch member | L5 | A |
-| M6 | Missing endpoint provider counted as delivered | Accept: a delivery that needs a missing transport stays pending; a confirmed durable-inbox delivery needs none | L5 | A |
-| M7 | `hopCount` supplied by sender | Accept: host derives hops; wake-driven turns carry the triggering delivery context into every send (ADR-0007 §7); the two-agent `send` loop is the acceptance case | L5 (+ agent-tools) | A |
-| M8 | Org commits always checked at root scope; no delegation | Accept: ADR-0007 §5 (replaces the M2 owner-only simplification) | L5 | A |
-| M9 | No per-session tool injection in the session contract | Accept: ADR-0006 (#20) | L1, L2, L3 | A |
-| M10 | Codex listener exception crashes host; no request timeout | Accept: isolate listeners, request timeout, honour back-pressure | L2 (#12) | B |
-| M11 | Codex init race; raw RPC errors leak | Accept: initialize before use, map errors to v1 codes | L2 (#12) | B |
-| M12 | Claude adopted/detached sessions hang; double settle on create | Accept: verify at head (part fixed in #14); fix the rest | L3 | B |
-| M13 | Claude returns accepted before the session is persisted | Accept: no accepted receipt before the SDK session exists; else IN_DOUBT | L3 | B |
-| M14 | DSH adopting a running session fails; settlement hard-coded to completed | Accept | L4 (#18) | B |
-| M15 | Ownership only in memory; providers each keep an idempotency ledger | Accept: ledger only in session (drop provider idempotency from the shared suite), ownership restore input on registration | L1 contract, L2–L4 | C |
-| M16 | Smoke/P0-E PASS overclaims (no interrupt, scripted DSH model, trivial recall) | Accept: smoke covers interrupt/resume/approval or reports NOT_VERIFIED; scripted model is not `mode: real` (DSH account available for a real model run); Claude P0-E checks the new reply and labels in-process reload as such | L2, L3, L4 | B |
-| M17 | CI skips deterministic integration tests; credentialed probes mixed in | Accept: split credentialed probes into their own suite; deterministic integration runs in CI | coord | A |
-| M18 | v1 inconsistent across domains, marked 1.0.0 | Accept: ADR-0007 §9 (receipts/errors, paging, ISO time, prerelease version, provider registration ranges); messaging `subscribe` deferred to its first consumer (W5) | L5, L1, L2–L4 | A |
-| M19 | Requirements R01–R08 unconfirmed by owner | Accept: owner question Q-06; asked via conductor | coord | A |
-| m1 | Throwing subscriber blocks later subscribers | Accept | L1 (#15) | B |
-| m2 | Three digest algorithms; DSH digest omits tool arguments | Accept: DSH digest covers arguments (L4, #18); shared digest helper → follow-up | L4 | B |
-| m3 | Boundary test misses some import forms | Accept: switch to a TS-parser scan (also W0 issue #2) | coord | C |
-| m4 | Raw SQLite errors cross the boundary; pre-migration backup missing | Accept errors (with M18); backup → R08 work | L5 | A / C |
-| m5 | Idempotency check outside `BEGIN IMMEDIATE`; mismatched payload silently dropped | Accept: check inside the transaction, mismatch → CONFLICT | L5 | A |
-| m6 | Claude child inherits full host env; global `CLAUDE_CONFIG_DIR` | Accept: env allowlist for the child, and no process-wide `CLAUDE_CONFIG_DIR` change (pass it to the child only) | L3 | B |
-| m7 | DSH tests rewrite committed traces; flaky shutdown assertion | Accept | L4 (#18) | B |
-| m8 | `Buffer` in api-v1 breaks browser UI | Accept: `TextEncoder` | L1 | A |
-| m9 | Status docs stale (API README, ADR index, upstream matrix) | Accept | coord | A |
-| m10 | Direct push that edits `ci.yml` can disable the main audit | Accept: record in A-12 | coord | A |
-| m11 | Long factory functions | Accept: in the fix rounds above | L1, L2 | B |
+| B1 | `bindEndpoint` holder can bind itself as owner | Authority over target participant and endpoint; one active binding per execution endpoint (ADR-0007 §6) | L5 | P0 |
+| B2 | Caller-asserted identity; fixed owner credential; default owner view | Bound clients from trusted ingress (ADR-0007 §1–5) | coord contract, L5, L1 | P0 |
+| M8 | Org commits checked at root scope; no delegation | Authorize every affected resource and scope; bounded delegation (ADR-0007 §6) | L5 | P0 |
+| M9 | No per-session tool binding in the contract | Session tool binding contract (ADR-0006, directive §5) | coord contract, L1, L2–L4, L5 | P0 |
+| M18 | v1 inconsistent across domains | ADR-0007 §10, no version change; messaging inbound subscription included | coord contract, L5, L1 | P0 |
+| m8 | `Buffer` in api-v1 | `TextEncoder`; browser consumer test | L1 | P0 |
+| M1 | Same requestId returns a different result | Ledger order ADR-0007 §7 | L1 | P0 |
+| M2 | Crash during dispatch executes twice | Durable reservation before dispatch; unknown → IN_DOUBT | L1 | P0 |
+| M3 | Provider events not checked against registrant | Source bound to the registration handle; instance, generation, session and command ownership checked | L1 | P0 |
+| M4 | Reload reconciliation off spec p.24 | Re-register → reconcile → resume delivery; cursor/sequence so stale snapshots never win; missing sessions marked unavailable, not deleted; pending approvals restored or expired with events | L1 | P0 |
+| M15 | Ownership only in memory; per-provider ledgers | Ledger only in session; persist managed/adopted ownership and native ids; drop provider ledger requirement from the shared suite | L1, L2–L4 | P0 |
+| m5 | Idempotency outside the transaction | Inside `BEGIN IMMEDIATE`; different payload → CONFLICT | L5 | P0 |
+| M5 | IN_DOUBT never reconciled; batch members unsettled | Production reconcile path; per-member correlation and settlement | L5 | P0 |
+| M6 | Missing endpoint provider counted as delivered | Wait or report unavailable; confirmed durable-inbox delivery needs no provider | L5 | P0 |
+| M7 | `hopCount` supplied by sender | Host-derived hops and budgets (ADR-0007 §8); two-agent loop is an acceptance case | L5 | P0 |
+| m2 | Approval digests differ; DSH omits arguments | Digest covers action and key arguments, bound to request, session, generation, expiry; one binding semantic across providers | L2–L4 | P0 |
+| m6 | Claude inherits host credentials; global `CLAUDE_CONFIG_DIR` | Child env allowlist; no process-wide override across awaits | L3 | P0 |
+| M10 | Codex listener exception, no timeout/back-pressure | Isolate listeners, timeouts, back-pressure | L2 | P1 |
+| M11 | Codex init race, raw errors | Single init barrier, cleanup and reconnect, error mapping | L2 | P1 |
+| M12 | Claude adopt/detach hangs; double settle | Reconcile running state; exactly one settlement per send | L3 | P1 |
+| M13 | Claude accepted before persisted | Persist a logical reservation with explicit pending state until the native id exists | L3 | P1 |
+| M14 | DSH adopt of registered agent; `whenIdle` as success | Legal adopt path, handle ownership, error mapping; no success inferred from `whenIdle` | L4 | P1 |
+| M16 | Smoke/P0-E overclaims | Interrupt, resume, approval, real process restart, non-trivial recall for all three; scripted model labelled; missing credentials → NOT_VERIFIED | L2–L4 | P1 |
+| M17 | CI skips deterministic integration; probes mixed in | Test layers L1–L4 (directive §9): `tests/integration` L1, `tests/host` L2, `tests/probes` L3 (#23) | coord | P1 |
+| m7 | Tests rewrite traces; flaky shutdown | Write to `artifacts/`, promote explicitly; fix the race, no reruns | L4 | P1 |
+| M19, m9 | Requirements unconfirmed; stale status docs | Reconcile R01–R08 with spec v0.4, update real status, submit to the owner (D299); never self-approve | coord | P1 |
+| m1 | Throwing subscriber blocks others | Isolate subscribers | L1 | P1 |
+| m3 | Boundary test misses import forms | Cover dynamic import, `createRequire`, aliases | coord | P1 |
+| m4 | Raw SQLite errors; no pre-migration backup | Structured error mapping; backup and verified restore before migration | L5 | P1 |
+| m10 | CI audit can be disabled by the same PR | Needs repository protection or an independent trusted gate (open question to owner) | coord | P1 |
+| m11 | Long functions; duplicated SQLite helpers | By readability and real reuse; no mechanical splitting; no boundary-breaking dedupe | all | P2 |
 
-Wave 2 (L5 agent-tools, L3 coordination) starts when phase A contracts are merged.
+Order (directive §10): ADR-0006/0007 → coordinator api-v1 contract baseline → parallel implementation on
+that baseline → M2 Integration Candidate with joint gates → independent review → wave 2.
