@@ -23,6 +23,8 @@ be resolved by implementers.
 | A-13 | CI downloads gitleaks 8.30.1 from its GitHub release and verifies the SHA-256 from the official checksums file before running it on private history. Owner: coordinator. | Avoids an Action with broader token access; trust rests on the pinned hash. | gitleaks version bump (update version + hash together) |
 | A-L5-01 | Stateful `@conductable/*` packages use Node's built-in `node:sqlite` (`DatabaseSync`) under `$DSH_HOME/data/profiles/<profile>/conductable-<dir>/` (ADR-0005). | Relies on Node >=24.21 / DSH bundled Node 24.22.3 exposing `node:sqlite` and host `profileContext` + `dshPath`; fails closed if profile scope is absent. | Any Node/DSH runtime downgrade or future DSH SQL storage facet |
 | A-L2-01 | Codex active tool injection relies on per-thread `config.mcp_servers` isolation on a single managed stdio App Server (verified on `codex-cli 0.180.0` in P0-A). | Future Codex CLI releases could change per-thread `config.mcp_servers` scoping or `mcpServer/elicitation/request` approval shape. | Every Codex CLI pin bump (re-run `tests/integration/codex/p0-a-active-comms.test.ts`) |
+| A-L1-01 | `SESSION_API_VERSION` is `'1.0.0'` while `@conductable/api-v1` package version remains `0.0.0` during drafting. | Allows providers to register with `apiRange: '^1.0.0'` during P0/P1; contract remains draft until L2–L4 P0 validation and ADR-0004 freeze. | Freeze of `api-v1/session` after L2–L4 P0 |
+| A-L1-02 | `toSessionId(providerInstanceId, nativeId)` derives deterministic opaque `sess_v1_<base64url>` IDs using length-prefixed encoding. | Avoids a central ID allocator at the provider SPI layer while preventing delimiter collisions; callers must still treat `SessionId` as opaque. | If remote/sharded providers need non-deterministic aliases |
 
 ## Trade-offs taken
 
@@ -32,6 +34,7 @@ be resolved by implementers.
 | T-02 | Boundary rules as one regex-based architecture test (ADR-0003). | dependency-cruiser: extra config/dependency. Computed import specifiers are not caught. |
 | T-03 | api-v1 subpaths ship only service keys + contract inventories until lanes define them. | Pre-writing full DTOs from the spec would freeze shapes before P0 evidence (spec p.16). |
 | T-L5-01 | Profile-local `node:sqlite` per package with `PRAGMA user_version` migrations (ADR-0005). | DSH `ctx.storageDomain`: KV-only (no multi-table transactions, secondary unique constraints, or SQL CAS) and `storage-sqlite` is not mounted by default in `dsh-base`. |
+| T-L1-01 | `api-v1/common` includes a minimal zero-dependency semver comparator (`satisfiesApiRange`) and strict object validator instead of adding `semver`/`zod`. | Preserves `api-v1`'s zero-runtime-dependency boundary (`tests/architecture/boundaries.test.ts`); does not support prerelease or OR (`||`) ranges. |
 
 ## Open questions for the owner
 
