@@ -1,3 +1,6 @@
+/**
+ * Deterministic unit tests for `CodexAppServerClient` using in-memory PassThrough fakes.
+ */
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import {
@@ -57,7 +60,7 @@ describe('CodexAppServerClient', () => {
     })
 
     const initPromise = client.initialize({
-      clientInfo: { name: 'fleet-test', title: 'Fleet Test', version: '0.0.0' },
+      clientInfo: { name: 'conductable-test', title: 'Conductable Test', version: '0.0.0' },
       capabilities: { experimentalApi: false, requestAttestation: false },
     })
 
