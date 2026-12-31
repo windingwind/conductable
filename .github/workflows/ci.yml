@@ -28,7 +28,8 @@ jobs:
           name: conductable-packages
           path: artifacts/packages/ci/
 
-  # Gate suites (test:integration needs a real host/credentials and runs locally, see PR #10).
+  # Gate suites. test:integration is deterministic and runs here; test:host (pinned DSH CLI) and
+  # test:probes (real provider credentials) run locally with evidence in the PR body.
   # Only suites listed in tests/pending-gates.json may be empty; scripts/ci-gate.sh
   # downgrades their NOT_VERIFIED exit to a warning. Every other failure fails the job.
   # Release CI must treat NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
@@ -37,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [test:contract, test:security, test:e2e:fake, test:compat]
+        gate: [test:integration, test:contract, test:security, test:e2e:fake, test:compat]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
