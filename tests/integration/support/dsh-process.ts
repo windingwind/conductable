@@ -2,7 +2,7 @@
  * Spawning, readiness detection, activation auditing, and graceful shutdown for a `dsh` process.
  *
  * Guards child ownership from spawn through handoff, compares startup logs per boot, checks both
- * `exitCode` and `signalCode`, and escalates shutdown `SIGINT -> SIGTERM -> SIGKILL`.
+ * `exitCode` and `signalCode`, and escalates shutdown `SIGTERM -> SIGINT -> SIGKILL`.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { parseInactiveWarnings, type InactiveEntry } from './dsh-config.js'
@@ -55,7 +55,7 @@ export interface BootOptions {
 
 /** Options for shutting down a booted DSH child process. */
 export interface ShutdownOptions {
-  /** Initial signal sent to trigger Cordis disposal; defaults to `'SIGINT'`. */
+  /** Initial signal sent to trigger Cordis disposal; defaults to `'SIGTERM'`. */
   signal?: NodeJS.Signals
   /** Milliseconds to wait after the initial signal before escalating; defaults to `8_000`. */
   timeoutMs?: number

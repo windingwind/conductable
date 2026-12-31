@@ -11,7 +11,7 @@ import {
   makeSessionRef,
 } from '@conductable/api-v1/session'
 import type { DshAgent } from '../infra/dsh-host-port.js'
-import { computeActionDigest, mapDshHistoryEntry } from './action-digest.js'
+import { computeActionDigest, mapDshHistoryEntry, resolveTurnOutcome } from './action-digest.js'
 import { PendingRequestTracker } from './pending-requests.js'
 
 const REF = makeSessionRef(asProviderInstanceId('dsh:unit'), asNativeSessionId('sess-1'))
@@ -154,5 +154,39 @@ describe('PendingRequestTracker', () => {
         data: { message: { content: [{ type: 'text', text: 'world' }] } },
       }),
     ).toEqual({ id: 'dsh-ev-3', role: 'assistant', content: 'world' })
+  })
+
+  it('returns in-doubt from resolveTurnOutcome when event list is empty or has no matching user/message + turn/end', () => {
+    expect(resolveTurnOutcome([], 0, 'req-1')).toEqual({ outcome: 'in-doubt' })
+    expect(
+      resolveTurnOutcome(
+        [{ seq: 1, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }],
+        0,
+        'req-1',
+      ),
+    ).toEqual({ outcome: 'in-doubt' })
+    expect(
+      resolveTurnOutcome(
+        [
+          { seq: 1, type: 'user/message', data: { id: 'other-req' } },
+          { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+        ],
+        0,
+        'req-1',
+      ),
+    ).toEqual({ outcome: 'in-doubt' })
+    expect(
+      resolveTurnOutcome([{ seq: 1, type: 'user/message', data: { id: 'req-1' } }], 0, 'req-1'),
+    ).toEqual({ outcome: 'in-doubt' })
+    expect(
+      resolveTurnOutcome(
+        [
+          { seq: 1, type: 'user/message', data: { id: 'req-1' } },
+          { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+        ],
+        0,
+        'req-1',
+      ),
+    ).toEqual({ outcome: 'completed', turnEndReason: 'completed' })
   })
 })

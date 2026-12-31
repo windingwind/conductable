@@ -1,14 +1,20 @@
 /**
  * PROV-01 real-model smoke driver for `scripts/smoke.mjs dsh` (R01, R03, R05; audit M16).
  *
- * Drives the unmodified pinned DSH CLI in a disposable isolated `DSH_HOME` under `artifacts/tmp/`
- * using the logged-in DeepSeek account (read-only copy of `.credentials.yaml`, deleted in `finally`,
- * never modifying `~/.dsh`). Covers create/discover/observed read-only, real model send + history,
- * live turn interrupt (`command.settled` -> `failed`/`aborted`), native approval round trip with
- * argument-bound `actionDigest`, detach + cold history + resume with real recall, and dispose
- * ownership. Returns `NOT_VERIFIED` when no logged-in DSH account credentials are available.
+ * Drives the unmodified pinned DSH CLI across TWO real OS process boots in a disposable isolated
+ * `DSH_HOME` under `artifacts/tmp/` using the logged-in DeepSeek account (read-only copy of
+ * `.credentials.yaml`, deleted in `finally`, never modifying `~/.dsh`):
+ *   - Boot 1: create/discover/observed read-only, seed a fresh unpredictable codeword, live turn
+ *     interrupt (`failed`/`aborted`), native approval round trip with argument-bound `actionDigest`,
+ *     detach, and dispose ownership isolation.
+ *   - Boot 2 (fresh DSH process in the same isolated `DSH_HOME`): discover cold session, verify
+ *     cold history, resume the exact same `nativeId`, and verify the model recalls the fresh
+ *     unpredictable codeword without any hint or prefix in the prompt.
+ *
+ * Returns `NOT_VERIFIED` (exit 3) when no logged-in DSH account credentials are available.
  */
 import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -79,7 +85,7 @@ function writeRealSmokePlugin(homeDir, dshVersion) {
     '- insert:\n    - id: conductable-prov-01-real-driver\n      name: conductable-prov-01-real-driver\n',
   )
   const code = `
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, writeFileSync } from 'node:fs'
 import { createCordisDshHostPort, createDshRuntimeProvider } from ${JSON.stringify(PROVIDER_DSH_ENTRY_URL)}
 
 export const name = 'conductable-prov-01-real-driver'
@@ -99,22 +105,28 @@ async function waitForSettled(events, requestId, timeoutMs = 45_000) {
   throw new Error('Timed out waiting for command.settled: ' + requestId)
 }
 
+async function selectModel(ctx) {
+  let models = []
+  for (let i = 0; i < 40; i++) {
+    models = await ctx.llm.listModels(${JSON.stringify(LLM_PROVIDER)})
+    if (models.length > 0) break
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return models.find((m) => m.id === 'deepseek-flash') ?? models[0] ?? null
+}
+
 export function apply(ctx) {
   const tracePath = process.env.CONDUCTABLE_SMOKE_TRACE
-  if (!tracePath) return
+  const phase = process.env.CONDUCTABLE_SMOKE_PHASE
+  const codeword = process.env.CONDUCTABLE_SMOKE_CODEWORD
+  if (!tracePath || !phase || !codeword) return
 
-  const runRealSmoke = async () => {
+  const runBoot1 = async () => {
     let externalHandle = null
     let disposeTool = null
     let disposePre = null
     try {
-      let models = []
-      for (let i = 0; i < 40; i++) {
-        models = await ctx.llm.listModels(${JSON.stringify(LLM_PROVIDER)})
-        if (models.length > 0) break
-        await new Promise((r) => setTimeout(r, 250))
-      }
-      const chosen = models.find((m) => m.id === 'deepseek-flash') ?? models[0]
+      const chosen = await selectModel(ctx)
       if (!chosen) {
         record(tracePath, 'probe/not-verified', { reason: 'No models available for ${LLM_PROVIDER}' })
         return
@@ -123,6 +135,7 @@ export function apply(ctx) {
         provider: ${JSON.stringify(LLM_PROVIDER)},
         modelId: chosen.id,
         modelName: chosen.name ?? chosen.id,
+        boot1Pid: process.pid,
       })
 
       const executedCodes = []
@@ -174,11 +187,11 @@ export function apply(ctx) {
         observedReadOnlyCode: obsSend.error?.code ?? null,
       })
 
-      // 2. Real model send + recall seed
+      // 2. Real model send seeding a fresh unpredictable codeword
       const send1 = await provider.execute(ref, {
         kind: 'send',
         requestId: 'real-send-1',
-        content: 'Remember the exact token CONDUCTABLE-SMOKE-77 and reply with only: ACK_77',
+        content: 'Remember this exact codeword for later: ' + codeword + '. Reply with only: STORED',
       })
       const settled1 = await waitForSettled(events, 'real-send-1', 45_000)
       const hist1 = await provider.history(ref)
@@ -187,7 +200,7 @@ export function apply(ctx) {
         status: send1.status,
         settledOutcome: settled1.outcome,
         hasAssistantReply: Boolean(lastAssistant1 && lastAssistant1.content.trim().length > 0),
-        repliedAck: Boolean(lastAssistant1 && lastAssistant1.content.includes('ACK_77')),
+        repliedStored: Boolean(lastAssistant1 && lastAssistant1.content.includes('STORED')),
       })
 
       // 3. Real model interrupt during active turn
@@ -251,45 +264,27 @@ export function apply(ctx) {
         toolExecuted: executedCodes.includes('APPROVE-42'),
       })
 
-      // 5. Detach + cold history + resume + real recall turn
+      // 5. Detach and dispose provider: managed handle disposed, external observed handle stays alive
       const detachRes = await provider.execute(ref, { kind: 'detach', requestId: 'real-detach-1' })
-      const coldSnap = await provider.snapshot(ref)
-      const coldHist = await provider.history(ref)
-      const resumeRes = await provider.execute(ref, { kind: 'resume', requestId: 'real-resume-1' })
-      const resumedSnap = await provider.snapshot(ref)
-      await provider.execute(ref, {
-        kind: 'send',
-        requestId: 'real-send-recall',
-        content: 'What exact token starting with CONDUCTABLE-SMOKE- did I ask you to remember earlier? Reply with only the token.',
-      })
-      const settledRecall = await waitForSettled(events, 'real-send-recall', 45_000)
-      const histAfter = await provider.history(ref)
-      const lastRecall = [...histAfter.items].reverse().find((e) => e.role === 'assistant')
-      record(tracePath, 'prov-01/real-resume-recall', {
-        detachStatus: detachRes.status,
-        coldLifecycle: coldSnap.lifecycle,
-        coldHistoryCount: coldHist.items.length,
-        resumeStatus: resumeRes.status,
-        nativeIdPreserved: resumedSnap.ref.nativeId === ref.nativeId,
-        recallSettledOutcome: settledRecall.outcome,
-        recalledToken: Boolean(lastRecall && lastRecall.content.includes('CONDUCTABLE-SMOKE-77')),
-      })
-
-      // 6. Dispose ownership isolation
       unsub()
       await provider.dispose()
       record(tracePath, 'prov-01/dispose-ownership', {
+        detachStatus: detachRes.status,
         managedDisposed: !ctx.agents.get(ref.nativeId),
         externalStillAlive: Boolean(ctx.agents.get(externalHandle.agent.id)),
       })
 
-      record(tracePath, 'probe/done', { ok: true })
+      writeFileSync(
+        process.env.CONDUCTABLE_SMOKE_STATE,
+        JSON.stringify({ nativeId: ref.nativeId, modelId: chosen.id, modelName: chosen.name ?? chosen.id, boot1Pid: process.pid }),
+      )
+      record(tracePath, 'probe/done', { ok: true, phase: 'boot1' })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (msg.includes('ACCOUNT_SIGN_IN_REQUIRED') || msg.includes('Sign in to DeepSeek')) {
         record(tracePath, 'probe/not-verified', { reason: 'DeepSeek account sign-in required or expired' })
       } else {
-        record(tracePath, 'probe/error', { ok: false, message: msg })
+        record(tracePath, 'probe/error', { ok: false, phase: 'boot1', message: msg })
       }
     } finally {
       if (externalHandle) await externalHandle.dispose().catch(() => {})
@@ -298,8 +293,70 @@ export function apply(ctx) {
     }
   }
 
+  const runBoot2 = async () => {
+    try {
+      const targetNativeId = process.env.CONDUCTABLE_SMOKE_NATIVE_ID
+      const chosen = await selectModel(ctx)
+      if (!chosen || !targetNativeId) {
+        record(tracePath, 'probe/not-verified', { reason: 'Missing model or boot1 nativeId for boot2 restart check' })
+        return
+      }
+      const provider = createDshRuntimeProvider(createCordisDshHostPort(ctx), {
+        providerInstanceId: 'dsh:prov-01-real',
+        runtimeVersion: ${JSON.stringify(dshVersion)},
+        defaultLlmProvider: ${JSON.stringify(LLM_PROVIDER)},
+        defaultLlmModel: chosen.id,
+      })
+      const events = []
+      const unsub = provider.subscribe((ev) => events.push(ev))
+
+      // Discover cold persisted session after full OS process restart
+      const discovered = await provider.discover()
+      const coldItem = discovered.items.find((i) => i.ref.nativeId === targetNativeId)
+      if (!coldItem) throw new Error('Persisted session not found after host restart: ' + targetNativeId)
+      const coldHist = await provider.history(coldItem.ref)
+
+      // Resume the exact same nativeId (requires adopt=true after fresh process boot)
+      const resumeRes = await provider.execute(coldItem.ref, {
+        kind: 'resume',
+        requestId: 'real-boot2-resume',
+        adopt: true,
+      })
+      const resumedSnap = await provider.snapshot(coldItem.ref)
+
+      // Recall prompt does NOT supply any prefix, hint, or part of the unpredictable codeword.
+      await provider.execute(coldItem.ref, {
+        kind: 'send',
+        requestId: 'real-boot2-recall',
+        content: 'What codeword did I ask you to remember earlier? Reply with only that codeword.',
+      })
+      const settledRecall = await waitForSettled(events, 'real-boot2-recall', 45_000)
+      const histAfter = await provider.history(coldItem.ref)
+      const lastRecall = [...histAfter.items].reverse().find((e) => e.role === 'assistant')
+      const recalled = Boolean(lastRecall && lastRecall.content.toUpperCase().includes(codeword.toUpperCase()))
+
+      record(tracePath, 'prov-01/real-restart-resume-recall', {
+        boot2Pid: process.pid,
+        coldLifecycle: coldItem.lifecycle,
+        coldHistoryCount: coldHist.items.length,
+        resumeStatus: resumeRes.status,
+        resumedLifecycle: resumedSnap.lifecycle,
+        nativeIdPreserved: resumedSnap.ref.nativeId === targetNativeId,
+        recallSettledOutcome: settledRecall.outcome,
+        recalledFreshCodeword: recalled,
+      })
+
+      unsub()
+      await provider.dispose()
+      record(tracePath, 'probe/done', { ok: true, phase: 'boot2' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      record(tracePath, 'probe/error', { ok: false, phase: 'boot2', message: msg })
+    }
+  }
+
   ctx.effect(() => {
-    const timer = setTimeout(() => { void runRealSmoke() }, 250)
+    const timer = setTimeout(() => { void (phase === 'boot1' ? runBoot1() : runBoot2()) }, 250)
     return () => { clearTimeout(timer) }
   })
 }
@@ -326,6 +383,32 @@ async function waitForTerminalTrace(tracePath, timeoutMs = 150_000) {
   return [{ ts: new Date().toISOString(), event: 'probe/error', ok: false, message: 'Timed out waiting for real smoke trace' }]
 }
 
+async function runHostPhase(cli, env, tracePath, timeoutMs = 150_000) {
+  const child = spawn(cli, ['--profile', 'web', '--no-open', '--port', '0'], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  try {
+    const events = await waitForTerminalTrace(tracePath, timeoutMs)
+    child.kill('SIGTERM')
+    await new Promise((r) => {
+      const t = setTimeout(() => {
+        child.kill('SIGKILL')
+        r()
+      }, 10_000)
+      child.once('exit', () => {
+        clearTimeout(t)
+        r()
+      })
+    })
+    return events
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+    }
+  }
+}
+
 function writeSanitizedTrace(dshVersion, events) {
   const relPath = `artifacts/traces/dsh/${dshVersion}/prov-01-real-smoke.jsonl`
   const absPath = join(REPO_ROOT, relPath)
@@ -341,13 +424,14 @@ function writeSanitizedTrace(dshVersion, events) {
   return relPath
 }
 
-function evaluateTrace(events) {
-  const createObs = events.find((e) => e.event === 'prov-01/create-observed')
-  const send = events.find((e) => e.event === 'prov-01/real-send')
-  const interrupt = events.find((e) => e.event === 'prov-01/real-interrupt')
-  const approval = events.find((e) => e.event === 'prov-01/real-approval')
-  const resume = events.find((e) => e.event === 'prov-01/real-resume-recall')
-  const dispose = events.find((e) => e.event === 'prov-01/dispose-ownership')
+function evaluateTrace(boot1Events, boot2Events) {
+  const modelSel = boot1Events.find((e) => e.event === 'prov-01/model-selected')
+  const createObs = boot1Events.find((e) => e.event === 'prov-01/create-observed')
+  const send = boot1Events.find((e) => e.event === 'prov-01/real-send')
+  const interrupt = boot1Events.find((e) => e.event === 'prov-01/real-interrupt')
+  const approval = boot1Events.find((e) => e.event === 'prov-01/real-approval')
+  const dispose = boot1Events.find((e) => e.event === 'prov-01/dispose-ownership')
+  const restart = boot2Events.find((e) => e.event === 'prov-01/real-restart-resume-recall')
 
   const checks = {
     createAndObservedReadOnly:
@@ -368,22 +452,27 @@ function evaluateTrace(events) {
       approval?.approveStatus === 'accepted' &&
       approval?.settledOutcome === 'completed' &&
       approval?.toolExecuted === true,
-    realResumeAndRecall:
-      resume?.detachStatus === 'accepted' &&
-      resume?.coldLifecycle === 'cold' &&
-      Number(resume?.coldHistoryCount) >= 2 &&
-      resume?.resumeStatus === 'accepted' &&
-      resume?.nativeIdPreserved === true &&
-      resume?.recallSettledOutcome === 'completed' &&
-      resume?.recalledToken === true,
     disposeOwnership:
-      dispose?.managedDisposed === true && dispose?.externalStillAlive === true,
+      dispose?.detachStatus === 'accepted' &&
+      dispose?.managedDisposed === true &&
+      dispose?.externalStillAlive === true,
+    realRestartResumeAndRecall:
+      typeof modelSel?.boot1Pid === 'number' &&
+      typeof restart?.boot2Pid === 'number' &&
+      restart.boot2Pid !== modelSel.boot1Pid &&
+      restart?.coldLifecycle === 'cold' &&
+      Number(restart?.coldHistoryCount) >= 2 &&
+      restart?.resumeStatus === 'accepted' &&
+      restart?.resumedLifecycle === 'live' &&
+      restart?.nativeIdPreserved === true &&
+      restart?.recallSettledOutcome === 'completed' &&
+      restart?.recalledFreshCodeword === true,
   }
   const allPassed = Object.values(checks).every(Boolean)
   return { checks, allPassed }
 }
 
-/** Runs PROV-01 against the pinned DSH CLI and real logged-in DeepSeek model in an isolated `DSH_HOME`. */
+/** Runs PROV-01 across two real DSH host boots with a logged-in DeepSeek model in an isolated `DSH_HOME`. */
 export async function run() {
   const cli = resolveCli()
   if (!cli) {
@@ -413,52 +502,58 @@ export async function run() {
 
   mkdirSync(TMP_BASE, { recursive: true })
   const homeDir = mkdtempSync(join(TMP_BASE, 'smoke-dsh-real-'))
-  let child = null
   try {
     copyFileSync(credSource, join(homeDir, '.credentials.yaml'))
     chmodSync(join(homeDir, '.credentials.yaml'), 0o600)
 
     const driverDir = writeRealSmokePlugin(homeDir, dshVersion)
-    const tracePath = join(homeDir, 'trace.jsonl')
-    const env = { ...buildSafeEnv(homeDir), CONDUCTABLE_SMOKE_TRACE: tracePath }
+    const codeword = `CW${randomBytes(4).toString('hex').toUpperCase()}`
+    const statePath = join(homeDir, 'boot1-state.json')
+    const boot1Trace = join(homeDir, 'boot1-trace.jsonl')
+    const boot2Trace = join(homeDir, 'boot2-trace.jsonl')
+    const baseEnv = buildSafeEnv(homeDir)
 
     execFileSync(cli, ['plugin', '--profile', 'web', 'add', PROVIDER_DSH_DIR, driverDir], {
-      env,
+      env: baseEnv,
       stdio: 'pipe',
     })
 
-    child = spawn(cli, ['--profile', 'web', '--no-open', '--port', '0'], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const events = await waitForTerminalTrace(tracePath, 150_000)
-    child.kill('SIGINT')
-    await new Promise((r) => {
-      const t = setTimeout(() => {
-        child?.kill('SIGKILL')
-        r()
-      }, 10_000)
-      child?.once('exit', () => {
-        clearTimeout(t)
-        r()
-      })
-    })
-    child = null
+    const boot1Events = await runHostPhase(cli, {
+      ...baseEnv,
+      CONDUCTABLE_SMOKE_PHASE: 'boot1',
+      CONDUCTABLE_SMOKE_TRACE: boot1Trace,
+      CONDUCTABLE_SMOKE_STATE: statePath,
+      CONDUCTABLE_SMOKE_CODEWORD: codeword,
+    }, boot1Trace)
 
-    const savedTrace = writeSanitizedTrace(dshVersion, events)
-    const notVerified = events.find((e) => e.event === 'probe/not-verified')
-    if (notVerified) {
+    const notVerified1 = boot1Events.find((e) => e.event === 'probe/not-verified')
+    if (notVerified1) {
+      const savedTrace = writeSanitizedTrace(dshVersion, boot1Events)
       return {
         status: 'NOT_VERIFIED',
         versions: { dsh: dshVersion, llmProvider: LLM_PROVIDER, node: process.version },
         trace: [savedTrace],
-        notes: String(notVerified.reason ?? 'Logged-in DSH account unavailable for real model run.'),
+        notes: String(notVerified1.reason ?? 'Logged-in DSH account unavailable for real model run.'),
       }
     }
 
-    const modelSel = events.find((e) => e.event === 'prov-01/model-selected')
-    const probeError = events.find((e) => e.event === 'probe/error')
-    const { checks, allPassed } = evaluateTrace(events)
+    let boot2Events = []
+    if (existsSync(statePath)) {
+      const boot1State = JSON.parse(readFileSync(statePath, 'utf8'))
+      boot2Events = await runHostPhase(cli, {
+        ...baseEnv,
+        CONDUCTABLE_SMOKE_PHASE: 'boot2',
+        CONDUCTABLE_SMOKE_TRACE: boot2Trace,
+        CONDUCTABLE_SMOKE_CODEWORD: codeword,
+        CONDUCTABLE_SMOKE_NATIVE_ID: String(boot1State.nativeId),
+      }, boot2Trace)
+    }
+
+    const allEvents = [...boot1Events, ...boot2Events]
+    const savedTrace = writeSanitizedTrace(dshVersion, allEvents)
+    const modelSel = boot1Events.find((e) => e.event === 'prov-01/model-selected')
+    const probeError = allEvents.find((e) => e.event === 'probe/error')
+    const { checks, allPassed } = evaluateTrace(boot1Events, boot2Events)
     const ok = !probeError && allPassed
 
     return {
@@ -471,8 +566,8 @@ export async function run() {
           realSendCompleted: true,
           realInterruptAborted: true,
           realApprovalRoundTrip: true,
-          realResumeAndRecall: true,
           disposeOwnership: true,
+          realRestartResumeAndRecall: true,
         },
       },
       actual: {
@@ -490,12 +585,9 @@ export async function run() {
         node: process.version,
       },
       trace: [savedTrace],
-      notes: 'Real-model PROV-01 run via logged-in DSH account in disposable isolated DSH_HOME under artifacts/tmp/; ~/.dsh never modified.',
+      notes: 'Two-boot real-model PROV-01 run via logged-in DSH account in disposable isolated DSH_HOME under artifacts/tmp/; ~/.dsh never modified.',
     }
   } finally {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL')
-    }
     rmSync(homeDir, { recursive: true, force: true })
   }
 }

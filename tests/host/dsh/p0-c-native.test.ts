@@ -12,7 +12,7 @@ import {
   createIsolatedDshHost,
   getDshVersion,
   type IsolatedDshHost,
-} from '../support/index.js'
+} from '../../integration/support/index.js'
 import { waitForProbeTrace, writeProbePlugin, writeRedactedTraceFixture } from './probe-plugin.js'
 
 const P0_C_PLUGIN_CODE = `

@@ -6,7 +6,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { DshHostError } from '../support/index.js'
+import { DshHostError } from '../../integration/support/index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 

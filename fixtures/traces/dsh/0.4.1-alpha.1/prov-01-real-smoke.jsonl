@@ -1,8 +1,9 @@
-{"ts":"2026-12-31T18:26:09.522Z","event":"prov-01/model-selected","provider":"deepseek-account","modelId":"deepseek-flash","modelName":"DeepSeek-V4.1-Flash"}
-{"ts":"2026-12-31T18:26:09.604Z","event":"prov-01/create-observed","createStatus":"accepted","discoveredManaged":true,"observedReadOnlyCode":"FORBIDDEN"}
-{"ts":"2026-12-31T18:26:10.752Z","event":"prov-01/real-send","status":"accepted","settledOutcome":"completed","hasAssistantReply":true,"repliedAck":true}
-{"ts":"2026-12-31T18:26:11.064Z","event":"prov-01/real-interrupt","sendStatus":"accepted","interruptStatus":"accepted","settledOutcome":"failed","turnEndReason":"aborted"}
-{"ts":"2026-12-31T18:26:13.400Z","event":"prov-01/real-approval","hasArgsInDetail":true,"badDigestCode":"CONFLICT","approveStatus":"accepted","settledOutcome":"completed","toolExecuted":true}
-{"ts":"2026-12-31T18:26:14.296Z","event":"prov-01/real-resume-recall","detachStatus":"accepted","coldLifecycle":"cold","coldHistoryCount":9,"resumeStatus":"accepted","nativeIdPreserved":true,"recallSettledOutcome":"completed","recalledToken":true}
-{"ts":"2026-12-31T18:26:14.337Z","event":"prov-01/dispose-ownership","managedDisposed":true,"externalStillAlive":true}
-{"ts":"2026-12-31T18:26:14.338Z","event":"probe/done","ok":true}
+{"ts":"2026-12-31T20:32:43.610Z","event":"prov-01/model-selected","provider":"deepseek-account","modelId":"deepseek-flash","modelName":"DeepSeek-V4.1-Flash","boot1Pid":28260}
+{"ts":"2026-12-31T20:32:43.704Z","event":"prov-01/create-observed","createStatus":"accepted","discoveredManaged":true,"observedReadOnlyCode":"FORBIDDEN"}
+{"ts":"2026-12-31T20:32:45.298Z","event":"prov-01/real-send","status":"accepted","settledOutcome":"completed","hasAssistantReply":true,"repliedStored":true}
+{"ts":"2026-12-31T20:32:45.632Z","event":"prov-01/real-interrupt","sendStatus":"accepted","interruptStatus":"accepted","settledOutcome":"failed","turnEndReason":"aborted"}
+{"ts":"2026-12-31T20:32:59.242Z","event":"prov-01/real-approval","hasArgsInDetail":true,"badDigestCode":"CONFLICT","approveStatus":"accepted","settledOutcome":"completed","toolExecuted":true}
+{"ts":"2026-12-31T20:32:59.286Z","event":"prov-01/dispose-ownership","detachStatus":"accepted","managedDisposed":true,"externalStillAlive":true}
+{"ts":"2026-12-31T20:32:59.287Z","event":"probe/done","ok":true,"phase":"boot1"}
+{"ts":"2026-12-31T20:33:08.352Z","event":"prov-01/real-restart-resume-recall","boot2Pid":29219,"coldLifecycle":"cold","coldHistoryCount":9,"resumeStatus":"accepted","resumedLifecycle":"live","nativeIdPreserved":true,"recallSettledOutcome":"completed","recalledFreshCodeword":true}
+{"ts":"2026-12-31T20:33:08.356Z","event":"probe/done","ok":true,"phase":"boot2"}

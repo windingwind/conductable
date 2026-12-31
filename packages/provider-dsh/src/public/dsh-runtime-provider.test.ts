@@ -26,6 +26,7 @@ interface FakeAgent {
   followupCount: number
   nextTurnEndReason?: unknown
   rejectWhenIdle?: boolean
+  suppressTurnEvents?: boolean
 }
 
 function makeView(rec: FakeAgent): DshAgent {
@@ -39,6 +40,10 @@ function makeView(rec: FakeAgent): DshAgent {
     },
     followup(msg) {
       rec.followupCount += 1
+      if (rec.suppressTurnEvents) {
+        rec.suppressTurnEvents = false
+        return
+      }
       rec.events.push({ seq: rec.events.length + 1, type: 'user/message', data: msg })
       const reason = rec.nextTurnEndReason ?? { kind: 'completed' }
       rec.nextTurnEndReason = undefined
@@ -66,6 +71,7 @@ function makeView(rec: FakeAgent): DshAgent {
 function makeTestPort(overrides?: {
   onCreateAgent?: () => Promise<void>
   onFlush?: () => Promise<void>
+  onResumeAgent?: () => Promise<void>
   onResumeError?: () => Error | undefined
 }) {
   let nextId = 0
@@ -95,6 +101,7 @@ function makeTestPort(overrides?: {
       return makeHandle(rec)
     },
     async resumeAgent(sessionId) {
+      if (overrides?.onResumeAgent) await overrides.onResumeAgent()
       const injectedErr = overrides?.onResumeError?.()
       if (injectedErr) throw injectedErr
       if (live.has(sessionId)) {
@@ -493,6 +500,44 @@ describe('DshRuntimeProvider regressions', () => {
     const crashEv = settledEvents.find((e) => e.requestId === 'st-crash')
     expect(crashEv?.outcome).toBe('failed')
 
+    // 5. Missing correlation (whenIdle resolves without matching user/message + turn/end) -> in-doubt
+    rec.suppressTurnEvents = true
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('st-indoubt'), content: 'missing events' })
+    await new Promise((r) => setTimeout(r, 10))
+    const inDoubtEv = settledEvents.find((e) => e.requestId === 'st-indoubt')
+    expect(inDoubtEv?.outcome).toBe('in-doubt')
+    expect(inDoubtEv?.error?.code).toBe('IN_DOUBT')
+
     await provider.dispose()
+  })
+
+  it('preserves owned handle release when two concurrent resumes race on the same cold session', async () => {
+    const gates: Array<() => void> = []
+    const fake = makeTestPort({
+      onResumeAgent: () => new Promise<void>((resolve) => { gates.push(resolve) }),
+    })
+    fake.seedColdExternal('cold-race-1')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: asProviderInstanceId('dsh:race') })
+    const ref = (await provider.discover()).items[0]?.ref
+    if (!ref) return
+
+    const p1 = provider.execute(ref, { kind: 'resume', requestId: asRequestId('race-r1'), adopt: true })
+    const p2 = provider.execute(ref, { kind: 'resume', requestId: asRequestId('race-r2'), adopt: true })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(gates).toHaveLength(2)
+
+    // First resume acquires the owning handle; second sees "already registered" and hits racedLive.
+    gates[0]?.()
+    await p1
+    const acquiredRec = fake.live.get('cold-race-1')
+    expect(acquiredRec).toBeDefined()
+
+    gates[1]?.()
+    const r2 = await p2
+    expect(r2.status).toBe('accepted')
+
+    // Disposing the provider must release the acquired handle exactly once (not overwritten by handle-less racedLive).
+    await provider.dispose()
+    expect(acquiredRec?.disposedCount).toBe(1)
   })
 })

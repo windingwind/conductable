@@ -373,6 +373,10 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     let registered = false
     try {
       if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider disposed during resume')
+      if (this.owned.has(ref.nativeId)) {
+        this.emitSettled(requestId, ref, 'completed')
+        return makeAcceptedReceipt(requestId)
+      }
       this.detachedManagedIds.delete(ref.nativeId)
       this.owned.set(ref.nativeId, { ownership: adopt ? 'adopted' : 'managed', agent: handle.agent, handle })
       registered = true
@@ -391,6 +395,10 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     adopt: boolean,
   ): CommandReceiptV1 {
     if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider is disposed')
+    if (this.owned.has(ref.nativeId)) {
+      this.emitSettled(requestId, ref, 'completed')
+      return makeAcceptedReceipt(requestId)
+    }
     this.detachedManagedIds.delete(ref.nativeId)
     this.owned.set(ref.nativeId, { ownership: adopt ? 'adopted' : 'managed', agent: live })
     this.emitObserved(this.observeLive(live))
@@ -407,12 +415,13 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       this.activeSendAbortFlags.set(ref.nativeId, flags)
     }
     flags.add(abortFlag)
-    live.followup(makeDshUserMessage(requestId, content))
+    const message = makeDshUserMessage(requestId, content)
+    live.followup(message)
     void live.whenIdle().then(
       () => {
         flags.delete(abortFlag)
         if (this.disposed) return
-        const settlement = resolveTurnOutcome(live.session.snapshotEvents(), baselineSeq, requestId)
+        const settlement = resolveTurnOutcome(live.session.snapshotEvents(), baselineSeq, message.id)
         if (settlement.outcome === 'completed' && !abortFlag.aborted) {
           this.emitSettled(
             requestId,
@@ -420,6 +429,15 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
             'completed',
             undefined,
             settlement.turnEndReason ? { turnEndReason: settlement.turnEndReason } : undefined,
+          )
+          return
+        }
+        if (settlement.outcome === 'in-doubt' && !abortFlag.aborted) {
+          this.emitSettled(
+            requestId,
+            ref,
+            'in-doubt',
+            conductableError('IN_DOUBT', 'DSH turn settlement could not be correlated from session events'),
           )
           return
         }

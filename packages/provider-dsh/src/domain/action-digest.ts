@@ -77,8 +77,8 @@ export function extractToolCallArguments(
 
 /** Outcome derived from a DSH `turn/end` session event after a `send` command settles. */
 export interface TurnSettlement {
-  /** Whether the turn completed normally or failed/aborted. */
-  readonly outcome: 'completed' | 'failed'
+  /** Whether the turn completed normally, failed/aborted, or lacked correlation (`in-doubt`). */
+  readonly outcome: 'completed' | 'failed' | 'in-doubt'
   /** Native DSH `turn/end` reason kind when present (e.g. `'completed'`, `'aborted'`, `'error'`). */
   readonly turnEndReason?: string
 }
@@ -94,7 +94,13 @@ function readTurnEndKind(event: DshSessionEvent): string | undefined {
   return undefined
 }
 
-/** Derives the real command settlement outcome for `requestId` from durable DSH `turn/end` events. */
+/**
+ * Derives the real command settlement outcome for `requestId` from durable DSH session events.
+ *
+ * Requires both a matching `user/message` (`data.id === requestId`) after `baselineSeq` and a
+ * subsequent `turn/end` event with a recognized reason; returns `'in-doubt'` when correlation
+ * is missing so `whenIdle()` alone can never falsely settle an unconfirmed send as completed.
+ */
 export function resolveTurnOutcome(
   events: readonly DshSessionEvent[],
   baselineSeq: number,
@@ -108,20 +114,12 @@ export function resolveTurnOutcome(
       ev.data !== null &&
       (ev.data as Record<string, unknown>)['id'] === requestId,
   )
-  let turnEnd: DshSessionEvent | undefined
-  if (userIdx >= 0) {
-    turnEnd = after.slice(userIdx + 1).find((ev) => ev.type === 'turn/end')
-  } else {
-    for (let i = after.length - 1; i >= 0; i -= 1) {
-      if (after[i]?.type === 'turn/end') {
-        turnEnd = after[i]
-        break
-      }
-    }
-  }
+  if (userIdx < 0) return { outcome: 'in-doubt' }
+  const turnEnd = after.slice(userIdx + 1).find((ev) => ev.type === 'turn/end')
   const kind = turnEnd ? readTurnEndKind(turnEnd) : undefined
-  if (!kind || kind === 'completed' || kind === 'max-tokens') {
-    return kind ? { outcome: 'completed', turnEndReason: kind } : { outcome: 'completed' }
+  if (!kind) return { outcome: 'in-doubt' }
+  if (kind === 'completed' || kind === 'max-tokens') {
+    return { outcome: 'completed', turnEndReason: kind }
   }
   return { outcome: 'failed', turnEndReason: kind }
 }

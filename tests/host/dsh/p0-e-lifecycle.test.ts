@@ -15,7 +15,7 @@ import {
   createIsolatedDshHost,
   getDshVersion,
   type IsolatedDshHost,
-} from '../support/index.js'
+} from '../../integration/support/index.js'
 import {
   waitForProbeTrace,
   writeProbePlugin,
