@@ -19,7 +19,7 @@ non_goals:
   - More platforms, mobile, complex SCM UI
   - "Not allowed: group / chat IDs or bot tokens as human identity (pp.18, 29)"
 # AUTH-02 (group impersonation, p.36) and the channel smoke gate (p.37 test:smoke:channels) attached per D301.
-acceptance_tests: [AUTH-02, E04, E06]
+acceptance_tests: [AUTH-02, E04, E04-channels, E06]
 status: NOT_VERIFIED
 status_evidence:
   - "exists: default personal organization created on first start (repo ORG-03 contract test, #11); AUTH-01/02 combined security case (#11) does not cover channel ingress"
