@@ -56,4 +56,4 @@ Check, in this order:
 6. **Gates:** `pnpm lint typecheck build test` green; added suites actually run (not empty);
    architecture test untouched unless coordinator-approved.
 
-Verdict per review: `approve` / `approve-with-minor` / `changes-required`.
+Verdict format: see §Verdict mechanics.

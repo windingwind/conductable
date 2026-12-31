@@ -2,17 +2,33 @@
   "test": "W0-HOST-PROBE",
   "requirement": "W0",
   "status": "PASS",
-  "scope": "Scaffold plugin package is accepted by the official host's plugin flow and boots without activation failure. This is a dev link probe, NOT the INSTALL-01 clean-install gate (tarball/staging registry), which remains NOT_VERIFIED.",
+  "scope": "Scaffold plugin package is accepted by the official host's plugin flow and boots without activation failure. Dev link probe only, NOT the INSTALL-01 clean-install gate (tarball/staging registry), which remains NOT_VERIFIED.",
   "host": { "artifact": "DeepSeek Harness.app 0.4.1-alpha.1 (macOS arm64, official, unmodified)", "cli": "Contents/Resources/runtime/cli/bin/dsh", "upstreamCommit": "c66d0951286d8351e85186dc50d660ae2703ba4c" },
-  "environment": { "DSH_HOME": "conductable/artifacts/tmp/dsh-home-w0 (isolated, disposable)", "profile": "conductable-w0" },
-  "commands": [
-    "DSH_HOME=$PWD/artifacts/tmp/dsh-home-w0 dsh plugin --profile conductable-w0 add $PWD/packages/session",
-    "DSH_HOME=... dsh --profile conductable-w0 --dump-config   # shows '# == @conductable/session' layer with row conductable-session",
-    "DSH_HOME=... dsh --profile conductable-w0 </dev/null       # still running after 12s, SIGTERM; no activation-failure report"
+  "runs": [
+    {
+      "conductableRevision": "68bbcdc (rename to conductable)",
+      "recordedAt": "2026-12-31",
+      "environment": { "DSH_HOME": "fleet/artifacts/tmp/dsh-home-rename-68bbcdc (fresh, isolated, disposable)", "profile": "conductable-w0" },
+      "commands": [
+        "pnpm build",
+        "DSH_HOME=... dsh plugin --profile conductable-w0 add $PWD/packages/session",
+        "DSH_HOME=... dsh --profile conductable-w0 --dump-config",
+        "DSH_HOME=... dsh --profile conductable-w0 </dev/null   # observed for 12s, then SIGTERM"
+      ],
+      "observations": [
+        "dump-config shows layer '# == @conductable/session' with row id conductable-session, name '@conductable/session'",
+        "process still running after 12s; no activation-failure report on stderr; no $DSH_HOME/logs/startup-*.log written"
+      ]
+    },
+    {
+      "conductableRevision": "fe60205 (pre-rename, package @fleet/session)",
+      "recordedAt": "2026-12-31",
+      "environment": { "DSH_HOME": "fleet/artifacts/tmp/dsh-home-w0", "profile": "fleet-w0" },
+      "observations": ["same procedure and result with the pre-rename package name; superseded by the run above"]
+    }
   ],
-  "observations": [
-    "pnpm warns that a link: install does not resolve peer @deepseek-ai/cordis from the target node_modules; the host's peer interception handles it at runtime (docs/user/develop/basic/publish.md). Tarball installs will not hit this warning.",
+  "notes": [
+    "pnpm warns that a link: install does not resolve peer @deepseek-ai/cordis from the target node_modules; the host intercepts @deepseek-ai/* peers at runtime (upstream docs/user/develop/basic/publish.md). Tarball installs do not hit this warning.",
     "Electron prints 'codesign_util.cc task_name_for_pid' on stderr in ELECTRON_RUN_AS_NODE mode; unrelated to conductable."
-  ],
-  "recordedAt": "2026-12-31"
+  ]
 }
