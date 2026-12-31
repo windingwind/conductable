@@ -1,4 +1,4 @@
-# Implementation lanes (wave 1)
+# Implementation lanes
 
 Coordinator: the Claude `deepseek-harness` session (merges, scheduling, cross-lane decisions).
 Reviewer: Codex lane, brief in [`../review/codex-review-brief.md`](../review/codex-review-brief.md).
@@ -12,8 +12,9 @@ Reviewer: Codex lane, brief in [`../review/codex-review-brief.md`](../review/cod
 | L5 | [L5-org-messaging](L5-org-messaging.md) | `lane/L5-org-messaging` | api-v1 (organization, messaging), organization, messaging | W3 (minus agent-tools), P0-D(storage) |
 
 Remote: `windingwind/conductable` (private). Worktrees live at `/Volumes/xyw/deepseek-harness/worktrees/<lane>` and branch from `main`.
-Wave 2 (assigned after wave-1 contracts merge): agent-tools (W3), coordination + conductor (W4),
-channels + ui + custom client (W5), bundle/release/compat/install (W6).
+Wave 2 (assigned as wave-1 lanes free up): agent-tools (W3) → L5, spec [L5-agent-tools](L5-agent-tools.md);
+coordination + conductor (W4), channels + ui + custom client (W5), bundle/release/compat/install (W6)
+to be assigned.
 
 ## Rules for every lane
 
