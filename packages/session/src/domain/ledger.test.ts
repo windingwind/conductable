@@ -39,6 +39,21 @@ describe('CommandLedger', () => {
     expect(ledger.getStatus(asRequestId('req-2'))?.state).toBe('completed')
   })
 
+  it('reconciles a settlement event that arrives synchronously before dispatch resolves', async () => {
+    const ledger = new CommandLedger(new InMemorySessionRepository())
+    const reqId = asRequestId('req-early')
+    await ledger.run(
+      { requestId: reqId, caller: 'owner', operation: 'send', providerInstanceId: PROVIDER, sessionId: SESSION },
+      async () => {
+        ledger.settle(reqId, 'completed')
+        return { requestId: reqId, status: 'accepted' }
+      },
+    )
+    const status = ledger.getStatus(reqId)
+    expect(status?.receiptStatus).toBe('accepted')
+    expect(status?.state).toBe('completed')
+  })
+
   it('records IN_DOUBT on uncertain transport failure and never re-sends on retry', async () => {
     const ledger = new CommandLedger(new InMemorySessionRepository())
     let calls = 0

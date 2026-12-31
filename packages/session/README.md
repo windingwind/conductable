@@ -1,14 +1,20 @@
 # @conductable/session
 
-Runtime session registry, lifecycle, command ledger and native request tracking.
+Runtime session registry, lifecycle projection, durable command ledger, and volatile native request
+tracking (Work package W1 · R01, R08).
 
-- Work package: **W1** (see `docs/architecture.md` and spec p.34)
-- Requirements: R01, R08 (see `requirements/`)
-- Status: **W0 scaffold** — no capability implemented. Every acceptance item is `NOT_VERIFIED`.
+## Public surface
+- **Cordis plugin**: exports `name = 'conductable-session'` and `apply(ctx)` providing
+  `conductableSessionV1` (`SessionServiceV1` from `@conductable/api-v1/session`).
+- **Factory**: `createSessionService(options)` for deterministic testing and standalone wiring
+  (supports `attachAuthorityAdapter`, `asCaller`, `reconcileProvider`, `dispose`).
 
-Compile-time dependencies: `@conductable/api-v1` only. Cross-plugin collaboration goes through
-public v1 services resolved at runtime via Cordis `inject`, never through imports of other conductable
-implementation packages (enforced by `tests/architecture`).
+## Configuration & policy
+- Standalone installs enforce an explicit **owner-only** policy (`OWNER_CALLER`).
+- When an organization `AuthorityAdapter` is attached, non-owner operations delegate to it; if the
+  adapter is detached/unloaded, non-owner operations fail closed (`FORBIDDEN`).
 
-Suggested internal layout (convention, not a requirement): `src/index.ts` (activation),
-`src/public/` (facade/adapter), `src/domain/`, `src/infra/` (I/O), `src/**/*.test.ts`.
+## Limits (M2)
+- Persistence is isolated behind a package-private `SessionRepository` using an in-memory adapter;
+  ADR-0005 profile-local `node:sqlite` persistence and real-host recovery/integration gates remain
+  `NOT_VERIFIED` until M3.

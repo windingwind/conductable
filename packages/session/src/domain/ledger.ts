@@ -32,8 +32,17 @@ export interface LedgerCommandMeta {
   readonly sessionId?: SessionId
 }
 
+interface PendingSettlement {
+  readonly outcome: 'completed' | 'failed' | 'in-doubt'
+  readonly updatedAt: IsoTimestamp
+  readonly error?: ConductableErrorV1
+  readonly detail?: Readonly<Record<string, unknown>>
+}
+
 /** Coordinates idempotent command execution and settlement backed by a `SessionRepository`. */
 export class CommandLedger {
+  private readonly pendingSettlements = new Map<RequestId, PendingSettlement>()
+
   constructor(
     private readonly repo: SessionRepository,
     private readonly clock: () => IsoTimestamp = nowIsoTimestamp,
@@ -81,7 +90,7 @@ export class CommandLedger {
     return receipt
   }
 
-  /** Transitions a previously accepted or in-doubt command to its terminal outcome. */
+  /** Transitions a previously accepted or in-doubt command to its terminal outcome (buffers early events). */
   settle(
     requestId: RequestId,
     outcome: 'completed' | 'failed' | 'in-doubt',
@@ -89,7 +98,15 @@ export class CommandLedger {
     detail?: Readonly<Record<string, unknown>>,
   ): CommandStatusV1 | undefined {
     const existing = this.repo.getLedger(requestId)
-    if (!existing) return undefined
+    if (!existing) {
+      this.pendingSettlements.set(requestId, {
+        outcome,
+        updatedAt: this.clock(),
+        ...(error ? { error } : {}),
+        ...(detail ? { detail } : {}),
+      })
+      return undefined
+    }
     const nextStatus: CommandStatusV1 = {
       ...existing.status,
       state: outcome,
@@ -103,16 +120,20 @@ export class CommandLedger {
 
   private recordReceipt<TData>(meta: LedgerCommandMeta, receipt: CommandReceiptV1<TData>): void {
     const now = this.clock()
+    const early = this.pendingSettlements.get(meta.requestId)
+    if (early) this.pendingSettlements.delete(meta.requestId)
+    const applyEarly = early !== undefined && receipt.status !== 'rejected'
     const status: CommandStatusV1 = {
       requestId: meta.requestId,
       operation: meta.operation,
       providerInstanceId: meta.providerInstanceId,
       receiptStatus: receipt.status,
-      state: receipt.status,
+      state: applyEarly ? early.outcome : receipt.status,
       createdAt: now,
-      updatedAt: now,
+      updatedAt: applyEarly ? early.updatedAt : now,
       ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
-      ...(receipt.error ? { error: receipt.error } : {}),
+      ...(applyEarly && early.error ? { error: early.error } : receipt.error ? { error: receipt.error } : {}),
+      ...(applyEarly && early.detail ? { detail: early.detail } : {}),
     }
     this.repo.putLedger({
       caller: meta.caller,
