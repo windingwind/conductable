@@ -19,7 +19,7 @@ import {
   type SessionObservation,
 } from '@conductable/api-v1/session'
 import type { TrackedSessionState } from '../domain/session-mapper.js'
-import { CodexClientError, type CodexAppServerClient } from '../infra/app-server-client.js'
+import { CodexClientError, CodexRpcError, type CodexAppServerClient } from '../infra/app-server-client.js'
 
 /** Internal callbacks passed from `CodexRuntimeProvider` into `executeCreateSession`. */
 export interface CodexCreateContext {
@@ -90,25 +90,42 @@ export async function executeCreateSession(
         turnId: turn.turn.id,
         generation: ctx.generation,
       }
-    } catch (err) {
-      if (isTransportFailure(err)) {
+      } catch (err) {
+        if (isTransportFailure(err)) {
+          const error = conductableError(
+            'IN_DOUBT',
+            'Thread created, but transport closed before initialPrompt turn/start acknowledged',
+          )
+          const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+            requestId: input.requestId,
+            status: 'in-doubt',
+            error,
+            data: { sessionRef: ref },
+          }
+          ctx.createReceipts.set(input.requestId, receipt)
+          ctx.emit({ kind: 'session.observed', sessionRef: ref, observation: ctx.observe(state, 'native-event', 'authoritative') })
+          ctx.emit({ kind: 'command.settled', sessionRef: ref, requestId: input.requestId, outcome: 'in-doubt', error })
+          return receipt
+        }
+        // Definitive turn/start rejection after thread/start succeeded: retain sessionRef and cache
+        // a stable partial-failure receipt so duplicate create(requestId) never creates another thread.
+        const errorCode = err instanceof CodexRpcError && err.code === -32602 ? 'INVALID' : 'UNAVAILABLE'
         const error = conductableError(
-          'IN_DOUBT',
-          'Thread created, but transport closed before initialPrompt turn/start acknowledged',
+          errorCode,
+          'Thread created, but Codex rejected initialPrompt turn/start',
+          err instanceof CodexRpcError ? { rpcCode: err.code } : undefined,
         )
         const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
           requestId: input.requestId,
-          status: 'in-doubt',
+          status: 'rejected',
           error,
           data: { sessionRef: ref },
         }
         ctx.createReceipts.set(input.requestId, receipt)
         ctx.emit({ kind: 'session.observed', sessionRef: ref, observation: ctx.observe(state, 'native-event', 'authoritative') })
-        ctx.emit({ kind: 'command.settled', sessionRef: ref, requestId: input.requestId, outcome: 'in-doubt', error })
+        ctx.emit({ kind: 'command.settled', sessionRef: ref, requestId: input.requestId, outcome: 'failed', error })
         return receipt
       }
-      throw err
-    }
   }
 
   const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {

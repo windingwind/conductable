@@ -13,6 +13,8 @@ import { CodexRuntimeProvider } from './codex-provider.js'
 
 interface FakeServerOptions {
   readonly dropOnMethod?: string
+  readonly rejectMethod?: { readonly method: string; readonly code: number; readonly message: string }
+  readonly holdThreadRead?: boolean
   readonly pages?: ReadonlyArray<{ readonly data: unknown[]; readonly nextCursor: string | null }>
 }
 
@@ -22,6 +24,7 @@ function createFakeServer(opts: FakeServerOptions = {}) {
   let activeS2c: PassThrough | null = null
   const threads = new Map<string, { id: string; cwd: string; status: FakeThreadStatus; name: null; turns: unknown[] }>()
   const receivedFrames: Array<Record<string, unknown>> = []
+  const heldThreadReads: Array<() => void> = []
   let nextThread = 1
   let nextTurn = 1
 
@@ -51,6 +54,10 @@ function createFakeServer(opts: FakeServerOptions = {}) {
           s2c.end()
           return
         }
+        if (opts.rejectMethod && opts.rejectMethod.method === method) {
+          send({ id, error: { code: opts.rejectMethod.code, message: opts.rejectMethod.message } })
+          return
+        }
         if (method === 'initialize') {
           send({ id, result: { userAgent: 'fake/0.180.0', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'macos' } })
         } else if (method === 'thread/list') {
@@ -71,8 +78,15 @@ function createFakeServer(opts: FakeServerOptions = {}) {
           send({ id, result: { thread } })
         } else if (method === 'thread/read' || method === 'thread/resume') {
           const thread = threads.get(String(params['threadId']))
-          if (thread) send({ id, result: { thread } })
-          else send({ id, error: { code: -32004, message: 'not found' } })
+          const reply = () => {
+            if (thread) send({ id, result: { thread: { ...thread } } })
+            else send({ id, error: { code: -32004, message: 'not found' } })
+          }
+          if (method === 'thread/read' && opts.holdThreadRead) {
+            heldThreadReads.push(reply)
+          } else {
+            reply()
+          }
         } else if (method === 'turn/start') {
           const turnId = `turn-${nextTurn++}`
           send({ id, result: { turn: { id: turnId, items: [], status: 'inProgress', error: null } } })
@@ -104,6 +118,9 @@ function createFakeServer(opts: FakeServerOptions = {}) {
     },
     emit(msg: Record<string, unknown>) {
       activeS2c?.write(`${JSON.stringify(msg)}\n`)
+    },
+    releaseHeldThreadReads() {
+      while (heldThreadReads.length > 0) heldThreadReads.shift()?.()
     },
     crash() {
       activeS2c?.end()
@@ -480,6 +497,63 @@ describe('CodexRuntimeProvider regression suite', () => {
     const discovered = await provider.discover()
     expect(discovered.items).toHaveLength(101)
     expect(discovered.items.some((i) => i.ref.nativeId === 't-101')).toBe(true)
+    await provider.dispose()
+  })
+
+  it('M3/M4 (RPC reject): caches stable partial-failure receipt with sessionRef on definitive turn/start error without duplicate thread/start', async () => {
+    const fake = createFakeServer({
+      rejectMethod: { method: 'turn/start', code: -32602, message: 'invalid turn params' },
+    })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m3m4-rpc-reject'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+
+    const r1 = await provider.create({ requestId: asRequestId('init-rpc-err-1'), initialPrompt: 'hi' })
+    expect(r1.status).toBe('rejected')
+    expect(r1.error?.code).toBe('INVALID')
+    expect(r1.data?.sessionRef).toBeDefined()
+
+    const r2 = await provider.create({ requestId: asRequestId('init-rpc-err-1'), initialPrompt: 'hi' })
+    expect(r2).toEqual(r1)
+    expect(fake.receivedFrames.filter((f) => f['method'] === 'thread/start')).toHaveLength(1)
+    await provider.dispose()
+  })
+
+  it('M2 (held thread/read race): does not erase a newer execution when an older thread/read reply resolves late', async () => {
+    const fake = createFakeServer({ holdThreadRead: true })
+    fake.seedThread('t-race', { type: 'active', activeFlags: [] })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m2-race'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+
+    const discovered = await provider.discover()
+    const ref = discovered.items.find((i) => i.ref.nativeId === 't-race')?.ref
+    if (!ref) throw new Error('expected t-race')
+
+    // Emit completion for unknown active turn -> queues a held thread/read returning idle
+    fake.setThreadStatus('t-race', { type: 'idle' })
+    fake.emit({ method: 'turn/completed', params: { threadId: 't-race', turn: { id: 'turn-old', status: 'completed', items: [] } } })
+    await new Promise((r) => setImmediate(r))
+
+    // Adopt, refresh discovery to idle, and start a brand-new turn while the old thread/read is still in flight
+    await provider.discover()
+    await provider.execute(ref, { kind: 'resume', requestId: asRequestId('race-adopt'), adopt: true })
+    const sent = await provider.execute(ref, { kind: 'send', requestId: asRequestId('race-send'), content: 'new turn' })
+    expect(sent.status).toBe('accepted')
+    expect((await provider.snapshot(ref)).activity).toBe('running')
+    const newTurnId = (await provider.snapshot(ref)).execution?.turnId
+    expect(newTurnId).toBeDefined()
+
+    // Release the stale held idle thread/read reply: must NOT clear the newer running execution
+    fake.releaseHeldThreadReads()
+    await new Promise((r) => setImmediate(r))
+    const snap = await provider.snapshot(ref)
+    expect(snap.activity).toBe('running')
+    expect(snap.execution?.turnId).toBe(newTurnId)
     await provider.dispose()
   })
 })

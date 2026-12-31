@@ -58,11 +58,14 @@ export async function reconcileUnknownActiveCompletion(
   emit: (partial: { readonly kind: RuntimeEventV1['kind']; readonly [key: string]: unknown }) => void,
 ): Promise<void> {
   if (!client || client.isClosed) return
+  const expectedState = sessions.get(nativeId)
+  if (!expectedState || expectedState.activity !== 'running' || expectedState.execution !== undefined) return
   try {
     const res = await client.threadRead({ threadId: nativeId, includeTurns: false })
     if (expectedGeneration !== currentGeneration()) return
     const current = sessions.get(nativeId)
-    if (!current) return
+    // Apply only if the exact same tracked state is still running without a newer execution.
+    if (current !== expectedState || current.activity !== 'running' || current.execution !== undefined) return
     const reconciled = trackedStateFromThread(providerInstanceId, res.thread, current)
     sessions.set(nativeId, reconciled)
     if (reconciled.activity === 'idle') {
