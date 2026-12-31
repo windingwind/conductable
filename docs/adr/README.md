@@ -15,4 +15,4 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0004](0004-public-api-governance.md) | Public API v1 drafting and freeze procedure | Proposed |
 | [0005](0005-storage.md) | Durable storage backend | Accepted |
 | [0006](0006-tool-attachment.md) | Scoped tool attachment and credential isolation | Accepted (#20) |
-| [0007](0007-host-bound-identity.md) | Host-bound identity and v1 contract alignment | Proposed (owner approval) |
+| [0007](0007-host-bound-identity.md) | Host-bound identity, scoped authority and v1 contract alignment | Accepted (owner D298) |
