@@ -81,5 +81,7 @@ channels + ui + custom client (W5), bundle/release/compat/install (W6).
   `fixtures/traces/storage/` belongs to L5.
 - `tests/integration/support/` (L4): isolated-host helpers (spawn pinned `dsh` with temp `DSH_HOME`,
   link-install packages, wait for activation, collect logs). Other lanes consume, do not fork.
+- Real smoke drivers: `tests/smoke/<target>.mjs` belongs to the provider lane (dsh → L4, codex → L2,
+  claude → L3); contract and rules in `tests/smoke/README.md`. `scripts/smoke.mjs` (coordinator) dispatches.
 - Tests may import package sources by relative path (`../../packages/<pkg>/src/...`); package code may
   not (architecture test).
