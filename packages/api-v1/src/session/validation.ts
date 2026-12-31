@@ -8,6 +8,7 @@ import {
   isNonEmptyString,
   ok,
   validateJsonObject,
+  validateJsonValue,
   validateStrictObject,
   type JsonObject,
   type RequestId,
@@ -15,6 +16,7 @@ import {
 } from '../common/index.js'
 import type { CreateSessionInputV1 } from './commands.js'
 import type { ExecutionRef, ProviderInstanceId, WorkspaceRef } from './ids.js'
+import type { ToolAttachmentRef } from './tool-attachment.js'
 
 function copyOptionalStrings<K extends string>(
   src: Record<string, unknown>,
@@ -90,7 +92,7 @@ export function validateCreateSessionInput(
   const label = 'CreateSessionInputV1'
   const obj = validateStrictObject(
     value,
-    ['requestId', 'workspace', 'initialPrompt', 'title', 'metadata'],
+    ['requestId', 'workspace', 'initialPrompt', 'title', 'metadata', 'toolAttachmentRef'],
     label,
   )
   if (!obj.ok) return obj
@@ -104,6 +106,7 @@ export function validateCreateSessionInput(
     initialPrompt?: string
     title?: string
     metadata?: JsonObject
+    toolAttachmentRef?: ToolAttachmentRef
   } = { requestId: requestId as RequestId }
 
   if (obj.value['workspace'] !== undefined) {
@@ -119,5 +122,14 @@ export function validateCreateSessionInput(
     if (!validMeta.ok) return validMeta
     out.metadata = validMeta.value
   }
-  return ok(out)
+  const toolAttachmentRef = obj.value['toolAttachmentRef']
+  if (toolAttachmentRef !== undefined) {
+    if (!isNonEmptyString(toolAttachmentRef)) {
+      return fail(conductableError('INVALID', `${label}.toolAttachmentRef must be a non-empty string`))
+    }
+    out.toolAttachmentRef = toolAttachmentRef as ToolAttachmentRef
+  }
+  // Re-check the whole payload so every string is digestible before a ledger reservation (ADR-0007 §7).
+  const digestible = validateJsonValue(out, label)
+  return digestible.ok ? ok(out) : digestible
 }

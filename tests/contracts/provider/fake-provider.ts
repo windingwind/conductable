@@ -44,6 +44,8 @@ export interface FakeProviderOptions {
   readonly id?: string
   /** Optional workspace reference passed through to the harness. */
   readonly workspace?: WorkspaceRef
+  /** Advertise `session.createEmpty` (pre-allocated native ids); defaults to true. When false, prompt-less creates are rejected `UNSUPPORTED` before any reservation. */
+  readonly createEmpty?: boolean
 }
 
 function buildCapabilityMap(isObserved: boolean): Record<string, CapabilityState> {
@@ -81,7 +83,7 @@ class FakeProviderRuntime {
   private readonly commandLedger = new Map<string, CommandReceiptV1>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
 
-  constructor(id: string) {
+  constructor(id: string, readonly createEmpty: boolean) {
     this.providerId = asProviderInstanceId(id)
   }
 
@@ -112,7 +114,7 @@ class FakeProviderRuntime {
       displayName: 'Fake Contract Provider (test-only)',
       version: '0.0.0-test',
       runtimeVersion: 'fake-1.0.0',
-      supportedCapabilities: [...SESSION_CAPABILITIES],
+      supportedCapabilities: SESSION_CAPABILITIES.filter(cap => this.createEmpty || cap !== 'session.createEmpty'),
     }
   }
 
@@ -140,6 +142,13 @@ class FakeProviderRuntime {
     const validated = validateCreateSessionInput(input)
     if (!validated.ok) {
       return { requestId: (input?.requestId ?? 'invalid') as CreateSessionInputV1['requestId'], status: 'rejected', error: validated.error }
+    }
+    if (!this.createEmpty && validated.value.initialPrompt === undefined) {
+      return {
+        requestId: validated.value.requestId,
+        status: 'rejected',
+        error: conductableError('UNSUPPORTED', 'create without initialPrompt requires session.createEmpty'),
+      }
     }
     const existing = this.createLedger.get(validated.value.requestId)
     if (existing) return existing
@@ -328,7 +337,7 @@ class FakeProviderRuntime {
 
 /** Creates a fresh in-memory fake `ProviderContractHarness` for contract-suite self-testing. */
 export function createFakeProviderHarness(options?: FakeProviderOptions): ProviderContractHarness {
-  const runtime = new FakeProviderRuntime(options?.id ?? 'fake:contract-test')
+  const runtime = new FakeProviderRuntime(options?.id ?? 'fake:contract-test', options?.createEmpty ?? true)
   const provider: RuntimeProviderV1 = {
     describe: () => runtime.describe(),
     discover: q => runtime.discover(q),
