@@ -110,8 +110,27 @@ function serializeValidatedContent(content: readonly ContentPartV1[]): string {
   }
 }
 
+/** Per-member settlement descriptor committed atomically inside `settleBatch`. */
+export type BatchSettlementEntry =
+  | { readonly kind: 'delivered'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly externalReceiptId?: string }
+  | { readonly kind: 'in_doubt'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly reason: string; readonly detachFromBatchParent?: boolean }
+  | { readonly kind: 'failed'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly retryable: boolean; readonly errorCode: string; readonly attempts: number; readonly maxAttempts: number; readonly retryDelayMs: number }
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJson)
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).toSorted()) {
+      const entry = (value as Record<string, unknown>)[key]
+      if (entry !== undefined) sorted[key] = canonicalizeJson(entry)
+    }
+    return sorted
+  }
+  return value
+}
+
 function hashPayload(payload: unknown): string {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+  return createHash('sha256').update(JSON.stringify(canonicalizeJson(payload))).digest('hex')
 }
 
 /** SQLite repository owning durable messages, deliveries, outbox, and wakeup telemetry. */
@@ -138,17 +157,21 @@ export class MessagingRepository {
     if (!VALID_MESSAGE_KINDS.has(req.kind)) throw new MessagingError('INVALID', `unknown message kind: ${String(req.kind)}`)
     if (!VALID_DELIVERY_MODES.has(req.delivery)) throw new MessagingError('INVALID', `unknown delivery mode: ${String(req.delivery)}`)
     const contentJson = serializeValidatedContent(req.content)
+    const triggerMsg = this.resolveTriggeringMessage(sender)
     const parent = req.causationId ? this.getMessage(req.causationId) : undefined
-    const hopCount = parent ? parent.hopCount + 1 : 0
+    const effectiveCausationId = parent ? req.causationId : triggerMsg?.id
+    const hopCount = Math.max(parent ? parent.hopCount + 1 : 0, triggerMsg ? triggerMsg.hopCount + 1 : 0)
     return this.insertMessageAndOutbox(sender, 'send', {
       requestId: req.requestId,
       to: req.to,
       scopeId: req.scopeId,
       ...(req.taskId !== undefined ? { taskId: req.taskId } : {}),
       correlationId: req.correlationId ?? `cor_${randomUUID()}`,
-      ...(req.causationId !== undefined ? { causationId: req.causationId } : {}),
+      requestedCorrelationId: req.correlationId ?? null,
+      ...(effectiveCausationId !== undefined ? { causationId: effectiveCausationId } : {}),
       kind: req.kind,
       contentJson,
+      canonicalContent: canonicalizeJson(req.content),
       delivery: req.delivery,
       priority: req.priority ?? 0,
       hopCount,
@@ -167,8 +190,10 @@ export class MessagingRepository {
       throw new MessagingError('INVALID', `unknown delivery mode: ${String(req.delivery)}`)
     }
     const contentJson = serializeValidatedContent(req.content)
+    const triggerMsg = this.resolveTriggeringMessage(sender)
     const target = this.getMessage(req.replyTo)
     if (!target) throw new MessagingError('NOT_FOUND', `reply target message not found: ${req.replyTo}`)
+    const hopCount = Math.max(target.hopCount + 1, triggerMsg ? triggerMsg.hopCount + 1 : 0)
     return this.insertMessageAndOutbox(sender, 'reply', {
       requestId: req.requestId,
       to: target.from,
@@ -176,12 +201,14 @@ export class MessagingRepository {
       ...(target.taskId !== undefined ? { taskId: target.taskId } : {}),
       replyTo: target.id,
       correlationId: target.correlationId,
+      requestedCorrelationId: null,
       causationId: target.id,
       kind: 'reply',
       contentJson,
+      canonicalContent: canonicalizeJson(req.content),
       delivery: req.delivery ?? target.delivery,
       priority: req.priority ?? target.priority,
-      hopCount: target.hopCount + 1,
+      hopCount,
     })
   }
 
@@ -363,6 +390,62 @@ export class MessagingRepository {
     })
   }
 
+  /**
+   * Atomically settle all members of a dispatched batch (including mixed/partial outcomes
+   * and wake telemetry) in one SQLite transaction so a crash between members never leaves
+   * an orphaned `IN_DOUBT` peer under a terminal primary.
+   */
+  settleBatch(
+    entries: readonly BatchSettlementEntry[],
+    wakeRecord: { readonly participantId: string; readonly ts: number } | undefined,
+    ts: number,
+    hookBetweenMembers?: () => void,
+  ): void {
+    withTransaction(this.db, () => {
+      if (wakeRecord) {
+        this.db
+          .prepare('INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES (?, ?, ?)')
+          .run(`wk_${randomUUID()}`, wakeRecord.participantId, wakeRecord.ts)
+      }
+      for (let i = 0; i < entries.length; i++) {
+        if (i > 0 && hookBetweenMembers) hookBetweenMembers()
+        const entry = entries[i]
+        if (!entry) continue
+        if (entry.kind === 'delivered') {
+          this.db
+            .prepare('INSERT OR IGNORE INTO delivery_endpoints_sent (delivery_id, endpoint_key, sent_at) VALUES (?, ?, ?)')
+            .run(entry.deliveryId, entry.endpointRef, ts)
+          this.db
+            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .run(entry.endpointRef, entry.externalReceiptId ?? null, ts, entry.deliveryId)
+          this.db.prepare("UPDATE outbox SET status = 'done', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
+        } else if (entry.kind === 'in_doubt') {
+          if (entry.detachFromBatchParent) {
+            this.db
+              .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = NULL, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+              .run(entry.endpointRef, entry.reason, ts, entry.deliveryId)
+          } else {
+            this.db
+              .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+              .run(entry.endpointRef, entry.reason, ts, entry.deliveryId)
+          }
+          this.db.prepare("UPDATE outbox SET status = 'in_doubt', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
+        } else if (entry.retryable && entry.attempts < entry.maxAttempts) {
+          const nextAt = ts + entry.retryDelayMs
+          this.db
+            .prepare("UPDATE deliveries SET state = 'accepted', batch_parent_id = NULL, last_error_code = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .run(entry.errorCode, nextAt, ts, entry.deliveryId)
+          this.db.prepare("UPDATE outbox SET status = 'pending', next_attempt_at = ?, claimed_until = NULL WHERE id = ?").run(nextAt, entry.outboxId)
+        } else {
+          this.db
+            .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .run(entry.errorCode, ts, entry.deliveryId)
+          this.db.prepare("UPDATE outbox SET status = 'dead_letter', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
+        }
+      }
+    })
+  }
+
   /** Mark delivery as `delivered` and retire its outbox entry. */
   markDelivered(deliveryId: DeliveryId, outboxId: string, endpointRef: string, externalReceiptId: string | undefined, ts: number): void {
     withTransaction(this.db, () => {
@@ -471,12 +554,26 @@ export class MessagingRepository {
     this.db.prepare('INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES (?, ?, ?)').run(`wk_${randomUUID()}`, participantId, ts)
   }
 
+  private resolveTriggeringMessage(sender: AuthenticatedSenderV1): MessageV1 | undefined {
+    if (sender.triggeringDeliveryId === undefined) return undefined
+    const triggerDelivery = this.deliveryStatus(sender.triggeringDeliveryId)
+    if (!triggerDelivery) {
+      throw new MessagingError('NOT_FOUND', `triggering delivery not found: ${sender.triggeringDeliveryId}`)
+    }
+    const triggerMsg = this.getMessage(triggerDelivery.messageId)
+    if (!triggerMsg) {
+      throw new MessagingError('NOT_FOUND', `triggering message not found: ${triggerDelivery.messageId}`)
+    }
+    return triggerMsg
+  }
+
   private insertMessageAndOutbox(
     sender: AuthenticatedSenderV1,
     operation: 'send' | 'reply',
     fields: {
       requestId: string; to: string; scopeId: string; taskId?: string; replyTo?: string
-      correlationId: string; causationId?: string; kind: MessageV1['kind']; contentJson: string
+      correlationId: string; requestedCorrelationId: string | null; causationId?: string
+      kind: MessageV1['kind']; contentJson: string; canonicalContent: unknown
       delivery: MessageV1['delivery']; priority: number; hopCount: number
     },
     hookBeforeCommit?: () => void,
@@ -486,9 +583,10 @@ export class MessagingRepository {
       scopeId: fields.scopeId,
       taskId: fields.taskId ?? null,
       replyTo: fields.replyTo ?? null,
+      correlationId: fields.requestedCorrelationId,
       causationId: fields.causationId ?? null,
       kind: fields.kind,
-      contentJson: fields.contentJson,
+      content: fields.canonicalContent,
       delivery: fields.delivery,
       priority: fields.priority,
     })

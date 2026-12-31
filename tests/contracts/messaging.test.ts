@@ -5,9 +5,10 @@
  * lost-receipt IN_DOUBT parking without blind resend, first-enqueue-anchored batch
  * release, and live endpoint delivery wired through plugin `apply()`.
  */
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   DeliveryReceiptV1,
@@ -113,6 +114,51 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         }),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
 
+      // m5: same requestId + different explicit correlationId -> CONFLICT (not deduplicated)
+      await service.command('send', OWNER_SENDER, {
+        requestId: 'msg-corr',
+        to: 'owner',
+        scopeId: 'personal',
+        correlationId: 'c1',
+        kind: 'direct',
+        content: [{ kind: 'json', value: { a: 1, nested: { x: 1, y: [2, 1] } } }],
+        delivery: 'inbox',
+      })
+      await expect(
+        service.command('send', OWNER_SENDER, {
+          requestId: 'msg-corr',
+          to: 'owner',
+          scopeId: 'personal',
+          correlationId: 'c2',
+          kind: 'direct',
+          content: [{ kind: 'json', value: { a: 1, nested: { x: 1, y: [2, 1] } } }],
+          delivery: 'inbox',
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+
+      // m5: reordered nested JSON object keys deduplicate; reordered arrays conflict
+      const canonDup = await service.command('send', OWNER_SENDER, {
+        requestId: 'msg-corr',
+        to: 'owner',
+        scopeId: 'personal',
+        correlationId: 'c1',
+        kind: 'direct',
+        content: [{ kind: 'json', value: { nested: { y: [2, 1], x: 1 }, a: 1 } }],
+        delivery: 'inbox',
+      })
+      expect(canonDup.deduplicated).toBe(true)
+      await expect(
+        service.command('send', OWNER_SENDER, {
+          requestId: 'msg-corr',
+          to: 'owner',
+          scopeId: 'personal',
+          correlationId: 'c1',
+          kind: 'direct',
+          content: [{ kind: 'json', value: { nested: { y: [1, 2], x: 1 }, a: 1 } }],
+          delivery: 'inbox',
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+
       // M7: payload-supplied hopCount rejected with INVALID
       await expect(
         service.command('send', OWNER_SENDER, {
@@ -154,6 +200,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
 
     const fakeProvider: EndpointProviderV1 = {
       id: 'fake-ep',
+      supportsAtomicBatch: true,
       async deliver(_address, msg): Promise<DeliveryReceiptV1> {
         externalEffects++
         deliveredLog.push(msg)
@@ -489,6 +536,363 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
     } finally {
       for (const dispose of disposers) await dispose()
+    }
+  })
+
+  it('M6 (default resolver): preserves configured transport address before registration, then delivers once registered', async () => {
+    let now = 1_000
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    try {
+      const orgRepo = new OrganizationRepository(orgDb, () => now)
+      orgRepo.ensureDefaultPersonalOrg()
+      const org = createOrganizationService({ repository: orgRepo, clock: () => now })
+      await org.command('commit', {
+        requestId: 'm6-def-setup',
+        caller: OWNER_SENDER,
+        changes: [{ kind: 'createParticipant', id: 'p_wait', participantKind: 'agent', name: 'Waiter' }],
+      })
+      await org.command('bindEndpoint', {
+        requestId: 'm6-def-bind',
+        caller: OWNER_SENDER,
+        participantId: 'p_wait',
+        endpointRef: 'missing:abc',
+      })
+
+      // Use default resolver (no custom resolveAddress override)
+      const msg = createMessagingService({
+        repository: new MessagingRepository(msgDb, () => now),
+        getOrganization: () => org,
+        clock: () => now,
+        retryDelayMs: 500,
+      })
+      const sent = await msg.command('send', OWNER_SENDER, {
+        requestId: 'm6-def-send',
+        to: 'p_wait',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'hold until provider mounts' }],
+        delivery: 'wake',
+      })
+      expect(await msg.worker.processOnce()).toMatchObject({ kind: 'deferred', reason: 'endpoint-provider-missing' })
+      expect((await msg.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('accepted')
+
+      const delivered: OutboundMessageV1[] = []
+      msg.register('endpoint', {
+        id: 'missing',
+        async deliver(_addr, outbound) {
+          delivered.push(outbound)
+          return { kind: 'delivered', externalReceiptId: 'late-reg-1' }
+        },
+        subscribe: () => () => {},
+      })
+      now += 600
+      expect(await msg.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+      expect(delivered).toHaveLength(1)
+      expect((await msg.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
+    } finally {
+      msgDb.close()
+      orgDb.close()
+    }
+  })
+
+  it('M5 (batch atomicity, partial success, separate non-atomic sends, bounded/isolated reconcile)', async () => {
+    let now = 1_000
+    const db = openMessagingDb(':memory:')
+    let crashMidBatch = false
+    try {
+      const repo = new MessagingRepository(db, () => now)
+      const calls: OutboundMessageV1[] = []
+      let partialMode = false
+      const service = createMessagingService({
+        repository: repo,
+        clock: () => now,
+        reconcileTimeoutMs: 25,
+        resolveAddress: id => ({ providerId: id === 'agent-nonbatch' ? 'single-ep' : 'batch-ep', accountId: id }),
+        onBeforeBatchPeerSettle: () => {
+          if (crashMidBatch) throw new Error('simulated-crash-between-batch-members')
+        },
+      })
+
+      service.register('endpoint', {
+        id: 'batch-ep',
+        supportsAtomicBatch: true,
+        async deliver(_addr, outbound): Promise<DeliveryReceiptV1> {
+          calls.push(outbound)
+          if (partialMode && outbound.batchDeliveryIds?.[0]) {
+            return {
+              kind: 'delivered',
+              externalReceiptId: 'p-ok',
+              memberReceipts: {
+                [outbound.deliveryId]: { kind: 'delivered', externalReceiptId: 'p-ok' },
+                [outbound.batchDeliveryIds[0]]: { kind: 'failed', retryable: false, errorCode: 'PEER_REJECTED' },
+              },
+            }
+          }
+          return { kind: 'delivered', externalReceiptId: 'batch-ok' }
+        },
+        async reconcile(deliveryId): Promise<DeliveryReceiptV1> {
+          return { kind: 'delivered', externalReceiptId: `rec-${deliveryId}` }
+        },
+        subscribe: () => () => {},
+      })
+
+      // 1. Interruption between member writes rolls back atomically; both stay IN_DOUBT and reconcile together
+      const c1 = await service.command('send', OWNER_SENDER, {
+        requestId: 'crash-b1', to: 'agent-crash', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 'b1' }], delivery: 'batch',
+      })
+      const c2 = await service.command('send', OWNER_SENDER, {
+        requestId: 'crash-b2', to: 'agent-crash', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 'b2' }], delivery: 'batch',
+      })
+      now += 2_500
+      crashMidBatch = true
+      await expect(service.worker.processOnce()).rejects.toThrow('simulated-crash-between-batch-members')
+      crashMidBatch = false
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: c1.deliveryId }))?.state).toBe('IN_DOUBT')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: c2.deliveryId }))?.state).toBe('IN_DOUBT')
+      expect(await service.worker.reconcileInDoubt()).toBe(1)
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: c1.deliveryId }))?.state).toBe('delivered')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: c2.deliveryId }))?.state).toBe('delivered')
+
+      // 2. Partial success via memberReceipts settles primary=delivered and peer=dead_letter atomically
+      partialMode = true
+      now += 10_000
+      const p1 = await service.command('send', OWNER_SENDER, {
+        requestId: 'part-b1', to: 'agent-part', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 'p1' }], delivery: 'batch', priority: 1,
+      })
+      const p2 = await service.command('send', OWNER_SENDER, {
+        requestId: 'part-b2', to: 'agent-part', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 'p2' }], delivery: 'batch', priority: 0,
+      })
+      now += 2_500
+      expect((await service.worker.processOnce()).kind).toBe('delivered')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: p1.deliveryId }))?.state).toBe('delivered')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: p2.deliveryId }))?.state).toBe('dead_letter')
+      partialMode = false
+
+      // 3. Non-atomic transport (supportsAtomicBatch omitted) sends batch members separately
+      const separateCalls: OutboundMessageV1[] = []
+      service.register('endpoint', {
+        id: 'single-ep',
+        async deliver(_addr, outbound) {
+          separateCalls.push(outbound)
+          return { kind: 'delivered', externalReceiptId: `sep-${separateCalls.length}` }
+        },
+        subscribe: () => () => {},
+      })
+      now += 10_000
+      const s1 = await service.command('send', OWNER_SENDER, {
+        requestId: 'sep-b1', to: 'agent-nonbatch', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 's1' }], delivery: 'batch',
+      })
+      const s2 = await service.command('send', OWNER_SENDER, {
+        requestId: 'sep-b2', to: 'agent-nonbatch', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 's2' }], delivery: 'batch',
+      })
+      now += 2_500
+      expect((await service.worker.processOnce()).kind).toBe('delivered')
+      expect(separateCalls).toHaveLength(2)
+      expect(separateCalls[0]?.batchMessages).toBeUndefined()
+      expect(separateCalls[1]?.batchMessages).toBeUndefined()
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: s1.deliveryId }))?.state).toBe('delivered')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: s2.deliveryId }))?.state).toBe('delivered')
+
+      // 4. Bounded reconcile timeout + per-item failure isolation
+      const isoDb = openMessagingDb(':memory:')
+      try {
+        const isoRepo = new MessagingRepository(isoDb, () => now)
+        const isoService = createMessagingService({
+          repository: isoRepo,
+          clock: () => now,
+          reconcileTimeoutMs: 20,
+          resolveAddress: id => ({ providerId: 'flaky-rec', accountId: id }),
+        })
+        const ids: string[] = []
+        isoService.register('endpoint', {
+          id: 'flaky-rec',
+          async deliver() {
+            throw new SimulatedTransportDropError('drop')
+          },
+          async reconcile(deliveryId) {
+            if (deliveryId === ids[0]) throw new Error('reconcile-boom')
+            if (deliveryId === ids[1]) return new Promise<DeliveryReceiptV1>(() => {})
+            return { kind: 'delivered', externalReceiptId: 'rec-third' }
+          },
+          subscribe: () => () => {},
+        })
+        for (let i = 0; i < 3; i++) {
+          const r = await isoService.command('send', OWNER_SENDER, {
+            requestId: `iso-${i}`, to: `agent-iso-${i}`, scopeId: 'personal', kind: 'direct',
+            content: [{ kind: 'text', text: `iso-${i}` }], delivery: 'inbox',
+          })
+          ids.push(r.deliveryId)
+          expect((await isoService.worker.processOnce()).kind).toBe('in_doubt')
+        }
+        expect(await isoService.worker.reconcileInDoubt()).toBe(1)
+        const [id0, id1, id2] = ids
+        if (!id0 || !id1 || !id2) throw new Error('expected 3 delivery ids')
+        expect((await isoService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: id0 }))?.state).toBe('IN_DOUBT')
+        expect((await isoService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: id1 }))?.state).toBe('IN_DOUBT')
+        expect((await isoService.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: id2 }))?.state).toBe('delivered')
+      } finally {
+        isoDb.close()
+      }
+    } finally {
+      db.close()
+    }
+  })
+
+  it('M7 (host triggeringDeliveryId): alternating fresh sends hit maxHops and reply to older message cannot lower hopCount', async () => {
+    const db = openMessagingDb(':memory:')
+    try {
+      const repo = new MessagingRepository(db, () => 1_000)
+      const service = createMessagingService({ repository: repo, clock: () => 1_000 })
+
+      // Root send (independent initiation, no triggeringDeliveryId) -> hop 0
+      const root = await service.command('send', OWNER_SENDER, {
+        requestId: 'm7-0', to: 'owner', scopeId: 'personal', kind: 'direct',
+        content: [{ kind: 'text', text: 'root' }], delivery: 'inbox',
+      })
+      await service.worker.processOnce()
+
+      // Alternating fresh sends without causationId, carrying host triggeringDeliveryId -> hops 1, 2, 3, 4
+      let prevDeliveryId = root.deliveryId
+      for (let hop = 1; hop <= 3; hop++) {
+        const next = await service.command(
+          'send',
+          { ...OWNER_SENDER, triggeringDeliveryId: prevDeliveryId },
+          {
+            requestId: `m7-fresh-${hop}`,
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: `fresh-${hop}` }],
+            delivery: 'inbox',
+          },
+        )
+        expect(repo.getMessage(next.messageId)?.hopCount).toBe(hop)
+        prevDeliveryId = next.deliveryId
+        await service.worker.processOnce()
+      }
+
+      // Hop 4 fresh send is suppressed as dead_letter
+      const atLimit = await service.command(
+        'send',
+        { ...OWNER_SENDER, triggeringDeliveryId: prevDeliveryId },
+        {
+          requestId: 'm7-fresh-4',
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'fresh-4' }],
+          delivery: 'wake',
+        },
+      )
+      expect(repo.getMessage(atLimit.messageId)?.hopCount).toBe(4)
+      expect((await service.worker.processOnce()).kind).toBe('dead_letter')
+
+      // Replying to the hop-0 root during a hop-3 turn cannot lower hopCount below 4
+      const replyOld = await service.command(
+        'reply',
+        { ...OWNER_SENDER, triggeringDeliveryId: prevDeliveryId },
+        {
+          requestId: 'm7-reply-old',
+          replyTo: root.messageId,
+          content: [{ kind: 'text', text: 'reply to old root' }],
+        },
+      )
+      expect(repo.getMessage(replyOld.messageId)?.hopCount).toBe(4)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('m4 & migration: maps BEGIN IMMEDIATE lock + public read errors, and migrates pre-PR user_version=1 DB with verified backup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-mig-'))
+    const filePath = join(dir, 'legacy-msg.sqlite')
+    try {
+      // Seed a legacy user_version=1 DB missing payload_hash and batch_parent_id
+      const legacy = new DatabaseSync(filePath)
+      try {
+        legacy.exec(`
+          CREATE TABLE messages (
+            id TEXT PRIMARY KEY, from_id TEXT NOT NULL, from_binding_epoch INTEGER NOT NULL,
+            to_id TEXT NOT NULL, scope_id TEXT NOT NULL, task_id TEXT, reply_to TEXT,
+            correlation_id TEXT NOT NULL, causation_id TEXT, kind TEXT NOT NULL,
+            content_json TEXT NOT NULL, delivery_mode TEXT NOT NULL, priority INTEGER NOT NULL,
+            hop_count INTEGER NOT NULL, created_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE TABLE deliveries (
+            id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id),
+            recipient_id TEXT NOT NULL, endpoint_ref TEXT, state TEXT NOT NULL,
+            attempts INTEGER NOT NULL, next_attempt_at INTEGER, claimed_until INTEGER,
+            external_receipt_id TEXT, last_error_code TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE TABLE outbox (
+            id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+            status TEXT NOT NULL, priority INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL,
+            claimed_until INTEGER, created_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE TABLE delivery_endpoints_sent (
+            delivery_id TEXT NOT NULL REFERENCES deliveries(id), endpoint_key TEXT NOT NULL,
+            sent_at INTEGER NOT NULL, PRIMARY KEY (delivery_id, endpoint_key)
+          ) STRICT;
+          CREATE TABLE wakeup_events (
+            id TEXT PRIMARY KEY, participant_id TEXT NOT NULL, woken_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE TABLE idempotency_keys (
+            caller_id TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT NULL,
+            receipt_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+            PRIMARY KEY (caller_id, operation, request_id)
+          ) STRICT;
+          PRAGMA user_version = 1;
+        `)
+      } finally {
+        legacy.close()
+      }
+
+      // Reopen via openMessagingDb -> backs up and migrates to user_version=2
+      const migrated = openMessagingDb(filePath)
+      try {
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+        const backups = readdirSync(dir).filter(f => f.startsWith('legacy-msg.sqlite.v1-') && f.endsWith('.bak'))
+        expect(backups.length).toBe(1)
+
+        const service = createMessagingService({ repository: new MessagingRepository(migrated, () => 1_000), clock: () => 1_000 })
+        const sent = await service.command('send', OWNER_SENDER, {
+          requestId: 'after-mig', to: 'owner', scopeId: 'personal', kind: 'direct',
+          content: [{ kind: 'text', text: 'works after migration' }], delivery: 'inbox',
+        })
+        expect(sent.state).toBe('accepted')
+
+        // m4: BEGIN IMMEDIATE write-lock failure maps to MessagingError UNAVAILABLE
+        migrated.exec('PRAGMA busy_timeout = 10')
+        const locker = new DatabaseSync(filePath)
+        try {
+          locker.exec('BEGIN IMMEDIATE')
+          locker.exec("INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES ('lock_1', 'owner', 1)")
+          await expect(
+            service.command('send', OWNER_SENDER, {
+              requestId: 'locked-send', to: 'owner', scopeId: 'personal', kind: 'direct',
+              content: [{ kind: 'text', text: 'blocked' }], delivery: 'inbox',
+            }),
+          ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+          locker.exec('ROLLBACK')
+        } finally {
+          locker.close()
+        }
+
+        // m4: public read SQLite error maps to MessagingError UNAVAILABLE (not raw ERR_SQLITE_ERROR)
+        migrated.exec('PRAGMA foreign_keys = OFF; DROP TABLE deliveries;')
+        await expect(service.query('inbox', { reader: OWNER_SENDER, participantId: 'owner' })).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+      } finally {
+        migrated.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

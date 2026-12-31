@@ -34,6 +34,7 @@ import {
   DEFAULT_PERSONAL_SCOPE_ID,
   type OrganizationRepository,
 } from '../domain/repository.js'
+import { withSqliteErrorMapping } from '../infra/sqlite.js'
 
 /** Options for constructing the v1 organization facade. */
 export interface OrganizationServiceOptions {
@@ -258,10 +259,10 @@ export function createOrganizationService(options: OrganizationServiceOptions): 
 
   return {
     async query(name: string, params?: unknown): Promise<never> {
-      return runQuery(state, name, params) as never
+      return withSqliteErrorMapping(() => runQuery(state, name, params)) as never
     },
     async command(name: string, params: unknown): Promise<never> {
-      return runCommand(state, name, params) as never
+      return withSqliteErrorMapping(() => runCommand(state, name, params)) as never
     },
     register(kind: 'policy', policy: OrganizationPolicyV1): Disposer {
       if (kind !== 'policy') throw new OrganizationError('INVALID', `unsupported registration kind: ${String(kind)}`)

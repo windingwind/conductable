@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { MessagingError } from '../domain/errors.js'
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 2
 
 /** Supported SQLite journal modes per ADR-0005. */
 export type JournalMode = 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'
@@ -137,6 +137,36 @@ function createOwnerOnlyFile(dbPath: string): void {
   }
 }
 
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+  return cols.some(c => c.name === column)
+}
+
+function backupAndVerifyV1(db: DatabaseSync, dbPath: string): void {
+  if (dbPath === ':memory:') return
+  const backupPath = `${dbPath}.v1-${Date.now()}.bak`
+  const escaped = backupPath.replace(/'/g, "''")
+  db.exec(`VACUUM INTO '${escaped}'`)
+  const verifyDb = new DatabaseSync(backupPath, { readOnly: true })
+  try {
+    const check = verifyDb.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined
+    if (check?.quick_check !== 'ok') {
+      throw new MessagingError('UNAVAILABLE', 'pre-migration messaging DB backup verification failed')
+    }
+  } finally {
+    verifyDb.close()
+  }
+}
+
+function migrateV1ToV2(db: DatabaseSync): void {
+  if (!hasColumn(db, 'idempotency_keys', 'payload_hash')) {
+    db.exec("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
+  }
+  if (!hasColumn(db, 'deliveries', 'batch_parent_id')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN batch_parent_id TEXT')
+  }
+}
+
 /** Open and migrate the messaging SQLite database; closes handle on any setup error. */
 export function openMessagingDb(dbPath: string, journalMode: JournalMode = 'WAL'): DatabaseSync {
   if (dbPath !== ':memory:') {
@@ -152,20 +182,23 @@ export function openMessagingDb(dbPath: string, journalMode: JournalMode = 'WAL'
     if (row.user_version > SCHEMA_VERSION) {
       throw new MessagingError('UNSUPPORTED', `unsupported messaging schema version ${row.user_version}`)
     }
-    if (row.user_version < SCHEMA_VERSION) {
-      db.exec('BEGIN IMMEDIATE')
-      try {
+    if (row.user_version === 0) {
+      withTransaction(db, () => {
         applySchemaV1(db)
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-        db.exec('COMMIT')
-      } catch (err) {
-        if (db.isTransaction) db.exec('ROLLBACK')
-        throw err
-      }
+      })
+    } else if (row.user_version === 1) {
+      backupAndVerifyV1(db, dbPath)
+      withTransaction(db, () => {
+        migrateV1ToV2(db)
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+      })
     }
     return db
   } catch (err) {
     db.close()
+    const mapped = mapSqliteError(err)
+    if (mapped) throw mapped
     throw err
   }
 }
@@ -186,15 +219,28 @@ export function mapSqliteError(err: unknown): MessagingError | undefined {
   return new MessagingError('UNAVAILABLE', 'storage operation failed', { sqliteErrcode: errcode })
 }
 
-/** Execute `fn` inside one `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back and mapping SQLite errors. */
-export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE')
+/** Execute a read/write SQLite operation mapping raw `ERR_SQLITE_ERROR` to `MessagingError`. */
+export function withSqliteErrorMapping<T>(fn: () => T): T {
   try {
+    return fn()
+  } catch (err) {
+    const mapped = mapSqliteError(err)
+    if (mapped) throw mapped
+    throw err
+  }
+}
+
+/** Execute `fn` inside one `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back only if acquired and mapping SQLite errors. */
+export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  let began = false
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    began = true
     const result = fn()
     db.exec('COMMIT')
     return result
   } catch (err) {
-    if (db.isTransaction) db.exec('ROLLBACK')
+    if (began && db.isTransaction) db.exec('ROLLBACK')
     const mapped = mapSqliteError(err)
     if (mapped) throw mapped
     throw err

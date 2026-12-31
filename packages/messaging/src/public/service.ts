@@ -23,6 +23,7 @@ import { MessagingError } from '../domain/errors.js'
 import type { MessagingRepository } from '../domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY } from '../domain/wakeup.js'
 import { DeliveryWorker, type EndpointAddressResolver, type TargetRunningProbe } from '../domain/worker.js'
+import { mapSqliteError } from '../infra/sqlite.js'
 
 /** Options for constructing the v1 messaging facade. */
 export interface MessagingServiceOptions {
@@ -35,6 +36,8 @@ export interface MessagingServiceOptions {
   readonly clock?: () => number
   readonly maxAttempts?: number
   readonly retryDelayMs?: number
+  readonly reconcileTimeoutMs?: number
+  readonly onBeforeBatchPeerSettle?: () => void
 }
 
 /** Extended messaging facade exposing the delivery worker for runtime/test execution. */
@@ -86,11 +89,11 @@ async function authorizeActor(
   }
 }
 
-function parseBindingEndpointRef(endpointRef: string, providers: ReadonlyMap<string, EndpointProviderV1>): EndpointAddressV1 | undefined {
+function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undefined {
   const parts = endpointRef.split(':')
   const providerId = parts[0]
   const accountId = parts[1]
-  if (!providerId || !accountId || !providers.has(providerId)) return undefined
+  if (!providerId || !accountId) return undefined
   return {
     providerId,
     accountId,
@@ -104,12 +107,15 @@ async function resolveDefaultAddress(state: MessagingState, participantId: strin
   if (org) {
     const bindings = await org.query('bindings', { participantId, status: 'active' })
     const sorted = bindings.toSorted((a, b) => Number(b.primary) - Number(a.primary) || b.epoch - a.epoch)
+    let fallbackUnregistered: EndpointAddressV1 | undefined
     for (const binding of sorted) {
-      const parsed = parseBindingEndpointRef(binding.endpointRef, state.providers)
-      if (parsed) return parsed
+      const parsed = parseBindingEndpointRef(binding.endpointRef)
+      if (!parsed) continue
+      if (state.providers.has(parsed.providerId)) return parsed
+      if (!fallbackUnregistered) fallbackUnregistered = parsed
     }
-    // With organization installed, never widen delivery beyond configured active bindings.
-    return undefined
+    // M6: preserve configured transport address even before provider registration so worker defers instead of marking delivered.
+    return fallbackUnregistered
   }
   if (state.providers.size === 1) {
     const onlyProviderId = state.providers.keys().next().value
@@ -219,17 +225,31 @@ export function createMessagingService(options: MessagingServiceOptions): Messag
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
     ...(options.retryDelayMs !== undefined ? { retryDelayMs: options.retryDelayMs } : {}),
+    ...(options.reconcileTimeoutMs !== undefined ? { reconcileTimeoutMs: options.reconcileTimeoutMs } : {}),
+    ...(options.onBeforeBatchPeerSettle !== undefined ? { onBeforeBatchPeerSettle: options.onBeforeBatchPeerSettle } : {}),
   })
 
   return {
     worker,
     async query(name: string, params: unknown): Promise<never> {
-      if (name === 'inbox') return (await handleInboxQuery(state, params as InboxQueryV1)) as never
-      if (name === 'deliveryStatus') return (await handleDeliveryStatusQuery(state, params as DeliveryStatusQueryV1)) as never
-      throw new MessagingError('INVALID', `unknown messaging query: ${name}`)
+      try {
+        if (name === 'inbox') return (await handleInboxQuery(state, params as InboxQueryV1)) as never
+        if (name === 'deliveryStatus') return (await handleDeliveryStatusQuery(state, params as DeliveryStatusQueryV1)) as never
+        throw new MessagingError('INVALID', `unknown messaging query: ${name}`)
+      } catch (err) {
+        const mapped = mapSqliteError(err)
+        if (mapped) throw mapped
+        throw err
+      }
     },
     async command(name: string, sender: AuthenticatedSenderV1, params: unknown): Promise<never> {
-      return (await handleCommand(state, name, sender, params)) as never
+      try {
+        return (await handleCommand(state, name, sender, params)) as never
+      } catch (err) {
+        const mapped = mapSqliteError(err)
+        if (mapped) throw mapped
+        throw err
+      }
     },
     register(kind: string, item: unknown): Disposer {
       if (kind === 'endpoint') {

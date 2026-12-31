@@ -48,6 +48,12 @@ export interface AuthenticatedSenderV1 {
   readonly participantId: ParticipantId
   readonly endpointRef: EndpointRef
   readonly epoch: number
+  /**
+   * Optional host-bound delivery ID that triggered the current turn (M7 / ADR-0007 §8).
+   * When present, `send` and `reply` derive a hop count at least `trigger.hopCount + 1`
+   * so omitting `causationId` or replying to an older message cannot reset loop limits.
+   */
+  readonly triggeringDeliveryId?: DeliveryId
 }
 
 /** Durable message record (spec p.26). */
@@ -164,11 +170,17 @@ export interface OutboundMessageV1 {
   readonly message: MessageV1
   readonly wake: boolean
   readonly batchMessages?: readonly MessageV1[]
+  readonly batchDeliveryIds?: readonly DeliveryId[]
 }
 
 /** Outcome returned by an `EndpointProviderV1.deliver` or `reconcile` call. */
 export type DeliveryReceiptV1 =
-  | { readonly kind: 'delivered'; readonly externalReceiptId?: string }
+  | {
+      readonly kind: 'delivered'
+      readonly externalReceiptId?: string
+      /** Optional per-member outcomes for transports that confirm batched deliveries individually. */
+      readonly memberReceipts?: Readonly<Record<DeliveryId, DeliveryReceiptV1>>
+    }
   | { readonly kind: 'in_doubt'; readonly reason: string }
   | { readonly kind: 'failed'; readonly retryable: boolean; readonly errorCode: string }
 
@@ -185,6 +197,8 @@ export interface VerifiedInboundV1 {
 /** Transport SPI implemented by channels and agent bridges (spec p.29). */
 export interface EndpointProviderV1 {
   readonly id: EndpointProviderId
+  /** True when `deliver` confirms `batchMessages` atomically (or returns `memberReceipts`). */
+  readonly supportsAtomicBatch?: boolean
   deliver(address: EndpointAddressV1, msg: OutboundMessageV1): Promise<DeliveryReceiptV1>
   reconcile?(deliveryId: DeliveryId, address: EndpointAddressV1): Promise<DeliveryReceiptV1>
   subscribe(handler: (event: VerifiedInboundV1) => void): Disposer

@@ -34,8 +34,21 @@ export const DEFAULT_PERSONAL_SCOPE_ID = 'personal'
 export const DEFAULT_OWNER_PARTICIPANT_ID = 'owner'
 export const DEFAULT_OWNER_ENDPOINT_REF = 'local:owner'
 
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJson)
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).toSorted()) {
+      const entry = (value as Record<string, unknown>)[key]
+      if (entry !== undefined) sorted[key] = canonicalizeJson(entry)
+    }
+    return sorted
+  }
+  return value
+}
+
 function hashPayload(payload: unknown): string {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+  return createHash('sha256').update(JSON.stringify(canonicalizeJson(payload))).digest('hex')
 }
 
 /** SQLite repository owning all durable organization state. */
@@ -137,14 +150,42 @@ export class OrganizationRepository {
         | undefined
       if (!participant) throw new OrganizationError('NOT_FOUND', `participant not found: ${req.participantId}`)
 
-      // Enforce one active binding per execution endpoint across participants (prevents endpoint hijacking / ambiguity).
-      const activeOwner = this.db
-        .prepare("SELECT participant_id FROM bindings WHERE endpoint_ref = ? AND status = 'active' AND participant_id != ?")
-        .get(req.endpointRef, req.participantId) as { participant_id: string } | undefined
-      if (activeOwner) {
+      // B1: enforce one active binding per endpoint across participants, and reject non-owner
+      // binding of an endpoint that has any binding row (active or revoked) for another participant.
+      const otherRows = this.db
+        .prepare('SELECT participant_id, status FROM bindings WHERE endpoint_ref = ? AND participant_id != ?')
+        .all(req.endpointRef, req.participantId) as Array<{ participant_id: string; status: string }>
+      if (otherRows.some(r => r.status === 'active')) {
         throw new OrganizationError('CONFLICT', `endpoint ${req.endpointRef} is already actively bound to another participant`, {
           endpointRef: req.endpointRef,
         })
+      }
+      if (otherRows.length > 0 && req.caller.participantId !== DEFAULT_OWNER_PARTICIPANT_ID) {
+        throw new OrganizationError('FORBIDDEN', `endpoint ${req.endpointRef} belongs to another participant`, {
+          endpointRef: req.endpointRef,
+        })
+      }
+
+      // Same participant rebinding the exact same already-active endpoint returns the existing binding
+      // instead of creating duplicate active rows for the same endpointRef.
+      const existingSame = this.db
+        .prepare("SELECT id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at FROM bindings WHERE endpoint_ref = ? AND participant_id = ? AND status = 'active'")
+        .get(req.endpointRef, req.participantId) as
+        | { id: string; participant_id: string; endpoint_ref: string; is_primary: number; epoch: number; status: EndpointBindingV1['status']; created_at: number; revoked_at: number | null }
+        | undefined
+      if (existingSame) {
+        const existingBinding: EndpointBindingV1 = {
+          id: existingSame.id,
+          participantId: existingSame.participant_id,
+          endpointRef: existingSame.endpoint_ref,
+          primary: existingSame.is_primary === 1,
+          epoch: existingSame.epoch,
+          status: existingSame.status,
+          createdAt: existingSame.created_at,
+          ...(existingSame.revoked_at !== null ? { revokedAt: existingSame.revoked_at } : {}),
+        }
+        this.saveIdempotencyReceipt(req.caller.participantId, 'bindEndpoint', req.requestId, payloadHash, existingBinding, this.now())
+        return existingBinding
       }
 
       const replace = req.replaceActiveExecution ?? participant.kind === 'agent'

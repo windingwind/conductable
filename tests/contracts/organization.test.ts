@@ -6,9 +6,10 @@
  * manager per scope, cross-group membership, report-recipient authorization filtering,
  * strict variant validation, 0600 DB permissions, and audit records.
  */
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { CallerBindingV1, OrganizationChangeV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
 import {
@@ -79,7 +80,36 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(receipt.createdIds.lead).toBeDefined()
       expect(receipt.createdIds.proj).toBeDefined()
 
-      // m5: same requestId + identical payload -> deduplicated; different payload -> CONFLICT
+      // m5: same requestId + identical payload (even with reordered nested JSON keys) -> deduplicated;
+      // different payload or array order -> CONFLICT
+      const nestedChangesA: OrganizationChangeV1[] = [
+        { kind: 'createParticipant', id: 'p_canon', participantKind: 'agent', name: 'Canon' },
+        { kind: 'addReportRoute', from: 'p_canon', to: DEFAULT_OWNER_PARTICIPANT_ID, scopeId: DEFAULT_PERSONAL_SCOPE_ID, eventCategory: 'sec' },
+      ]
+      const nestedChangesReorderedKeys: OrganizationChangeV1[] = [
+        { participantKind: 'agent', name: 'Canon', id: 'p_canon', kind: 'createParticipant' },
+        { eventCategory: 'sec', scopeId: DEFAULT_PERSONAL_SCOPE_ID, to: DEFAULT_OWNER_PARTICIPANT_ID, from: 'p_canon', kind: 'addReportRoute' },
+      ]
+      const cA = await service.command('commit', {
+        requestId: 'org-03-canon',
+        caller: OWNER,
+        changes: nestedChangesA,
+      })
+      expect(cA.deduplicated).toBe(false)
+      const cReordered = await service.command('commit', {
+        requestId: 'org-03-canon',
+        caller: OWNER,
+        changes: nestedChangesReorderedKeys,
+      })
+      expect(cReordered.deduplicated).toBe(true)
+      await expect(
+        service.command('commit', {
+          requestId: 'org-03-canon',
+          caller: OWNER,
+          changes: [...nestedChangesA].reverse(),
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
+
       const dup = await service.command('commit', {
         requestId: 'org-03-commit-1',
         caller: OWNER,
@@ -244,6 +274,74 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(secRoute.recipients).toEqual([DEFAULT_OWNER_PARTICIPANT_ID])
     } finally {
       db.close()
+    }
+  })
+
+  it('m4 & migration: maps BEGIN IMMEDIATE lock + public read errors, and migrates pre-PR user_version=1 DB with verified backup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-org-mig-'))
+    const filePath = join(dir, 'legacy-org.sqlite')
+    try {
+      const legacy = new DatabaseSync(filePath)
+      try {
+        legacy.exec(`
+          CREATE TABLE org_meta (id INTEGER PRIMARY KEY CHECK (id = 1), rev INTEGER NOT NULL) STRICT;
+          INSERT INTO org_meta (id, rev) VALUES (1, 1);
+          CREATE TABLE participants (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, rev INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) STRICT;
+          CREATE TABLE scopes (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_unit_id TEXT REFERENCES scopes(id), workspace_ref TEXT, rev INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) STRICT;
+          CREATE TABLE bindings (id TEXT PRIMARY KEY, participant_id TEXT NOT NULL REFERENCES participants(id), endpoint_ref TEXT NOT NULL, is_primary INTEGER NOT NULL, epoch INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER, UNIQUE(participant_id, endpoint_ref, epoch)) STRICT;
+          CREATE TABLE relations (id TEXT PRIMARY KEY, from_id TEXT NOT NULL REFERENCES participants(id), kind TEXT NOT NULL, to_id TEXT NOT NULL, scope_id TEXT NOT NULL REFERENCES scopes(id), rev INTEGER NOT NULL, metadata_json TEXT, created_at INTEGER NOT NULL) STRICT;
+          CREATE TABLE grants (id TEXT PRIMARY KEY, principal_id TEXT NOT NULL REFERENCES participants(id), capability TEXT NOT NULL, scope_id TEXT NOT NULL REFERENCES scopes(id), resource_ref TEXT, effect TEXT NOT NULL, expires_at INTEGER, granted_by TEXT NOT NULL, rev INTEGER NOT NULL, created_at INTEGER NOT NULL) STRICT;
+          CREATE TABLE audit_records (id TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, caller_id TEXT NOT NULL, caller_epoch INTEGER NOT NULL, action TEXT NOT NULL, scope_id TEXT NOT NULL, resource_ref TEXT, decision TEXT NOT NULL, reason TEXT NOT NULL, matched_rule_id TEXT) STRICT;
+          CREATE TABLE outbox (id TEXT PRIMARY KEY, event_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;
+          CREATE TABLE idempotency_keys (caller_id TEXT NOT NULL, operation TEXT NOT NULL, request_id TEXT NOT NULL, receipt_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (caller_id, operation, request_id)) STRICT;
+          PRAGMA user_version = 1;
+        `)
+      } finally {
+        legacy.close()
+      }
+
+      const migrated = openOrganizationDb(filePath)
+      try {
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+        const backups = readdirSync(dir).filter(f => f.startsWith('legacy-org.sqlite.v1-') && f.endsWith('.bak'))
+        expect(backups.length).toBe(1)
+
+        const repo = new OrganizationRepository(migrated, () => 1_000)
+        repo.ensureDefaultPersonalOrg()
+        const service = createOrganizationService({ repository: repo, clock: () => 1_000 })
+        const res = await service.command('commit', {
+          requestId: 'after-org-mig',
+          caller: OWNER,
+          changes: [{ kind: 'createParticipant', id: 'p_after', participantKind: 'agent', name: 'After' }],
+        })
+        expect(res.appliedCount).toBe(1)
+
+        // m4: BEGIN IMMEDIATE write-lock failure maps to OrganizationError UNAVAILABLE
+        migrated.exec('PRAGMA busy_timeout = 10')
+        const locker = new DatabaseSync(filePath)
+        try {
+          locker.exec('BEGIN IMMEDIATE')
+          locker.exec("INSERT INTO outbox (id, event_kind, payload_json, created_at) VALUES ('lock_1', 'test', '{}', 1)")
+          await expect(
+            service.command('commit', {
+              requestId: 'locked-commit',
+              caller: OWNER,
+              changes: [{ kind: 'createParticipant', id: 'p_locked', participantKind: 'agent', name: 'Locked' }],
+            }),
+          ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+          locker.exec('ROLLBACK')
+        } finally {
+          locker.close()
+        }
+
+        // m4: public read SQLite error maps to OrganizationError UNAVAILABLE
+        migrated.exec('DROP TABLE audit_records')
+        await expect(service.query('audit')).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+      } finally {
+        migrated.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

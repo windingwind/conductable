@@ -104,6 +104,42 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
         }),
       ).rejects.toMatchObject({ code: 'CONFLICT' })
 
+      // B1 (Claude review): non-owner cannot claim an endpoint previously bound to another participant even after revoke
+      const bobBinding = await org.command('bindEndpoint', {
+        requestId: 'bind-bob-thread',
+        caller: OWNER,
+        participantId: 'p_bob',
+        endpointRef: 'codex:bob-thread-1',
+      })
+      await org.command('revoke', {
+        requestId: 'revoke-bob-thread',
+        caller: OWNER,
+        target: { kind: 'binding', bindingId: bobBinding.id },
+      })
+      await expect(
+        org.command('bindEndpoint', {
+          requestId: 'atk-claim-revoked-bob',
+          caller: aliceCaller,
+          participantId: 'p_alice',
+          endpointRef: 'codex:bob-thread-1',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+
+      // B1 (Claude minor): same participant binding the same active endpoint twice returns existing binding (no duplicate active rows)
+      const ownerRebind = await org.command('bindEndpoint', {
+        requestId: 'rebind-owner-same-ep',
+        caller: OWNER,
+        participantId: DEFAULT_OWNER_PARTICIPANT_ID,
+        endpointRef: DEFAULT_OWNER_ENDPOINT_REF,
+      })
+      expect(ownerRebind.id).toBe('bind_owner_default')
+      const ownerActiveForDefault = await org.query('bindings', {
+        participantId: DEFAULT_OWNER_PARTICIPANT_ID,
+        endpointRef: DEFAULT_OWNER_ENDPOINT_REF,
+        status: 'active',
+      })
+      expect(ownerActiveForDefault).toHaveLength(1)
+
       // Allowed in s_a before expiry, denied in s_b (cross-scope)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_a' })).allowed).toBe(true)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_b' })).allowed).toBe(false)

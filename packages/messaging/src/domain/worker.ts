@@ -14,7 +14,7 @@ import type {
   EndpointProviderV1,
   WakeupPolicyV1,
 } from '@conductable/api-v1/messaging'
-import type { ClaimedOutboxItem, MessagingRepository } from './repository.js'
+import type { BatchSettlementEntry, ClaimedOutboxItem, MessagingRepository } from './repository.js'
 import { DEFAULT_WAKEUP_POLICY, decideWakeup } from './wakeup.js'
 
 /** Resolves a participant ID to its target endpoint address for outbound delivery. */
@@ -36,6 +36,8 @@ export interface DeliveryWorkerOptions {
   readonly leaseMs?: number
   readonly maxAttempts?: number
   readonly retryDelayMs?: number
+  readonly reconcileTimeoutMs?: number
+  readonly onBeforeBatchPeerSettle?: () => void
 }
 
 /** Result of processing one outbox item. */
@@ -83,6 +85,8 @@ export class DeliveryWorker {
   private readonly leaseMs: number
   private readonly maxAttempts: number
   private readonly retryDelayMs: number
+  private readonly reconcileTimeoutMs: number
+  private readonly onBeforeBatchPeerSettle?: () => void
 
   constructor(options: DeliveryWorkerOptions) {
     this.repository = options.repository
@@ -94,6 +98,10 @@ export class DeliveryWorker {
     this.leaseMs = options.leaseMs ?? 10_000
     this.maxAttempts = options.maxAttempts ?? 3
     this.retryDelayMs = options.retryDelayMs ?? 1_000
+    this.reconcileTimeoutMs = options.reconcileTimeoutMs ?? 5_000
+    if (options.onBeforeBatchPeerSettle !== undefined) {
+      this.onBeforeBatchPeerSettle = options.onBeforeBatchPeerSettle
+    }
   }
 
   /** Claim and process at most one due outbox item (plus any due batch peers). */
@@ -168,6 +176,16 @@ export class DeliveryWorker {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
+    // Transports that cannot confirm a batch atomically receive each member separately so a single
+    // primary receipt is never applied to peers without member-specific evidence (M5).
+    if (peers.length > 0 && !provider.supportsAtomicBatch) {
+      const primaryOutcome = await this.dispatchSingle(primary, address, epKey, provider, shouldWake, ts)
+      for (const peer of peers) {
+        await this.dispatchSingle(peer, address, epKey, provider, false, ts)
+      }
+      return primaryOutcome
+    }
+
     // Conditionally transition pending -> IN_DOUBT on our exact claim BEFORE external I/O.
     if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts)) {
       return { kind: 'idle' }
@@ -183,7 +201,12 @@ export class DeliveryWorker {
         deliveryId: primary.delivery.id,
         message: primary.message,
         wake: shouldWake,
-        ...(activePeers.length > 0 ? { batchMessages: activePeers.map(p => p.message) } : {}),
+        ...(activePeers.length > 0
+          ? {
+              batchMessages: activePeers.map(p => p.message),
+              batchDeliveryIds: activePeers.map(p => p.delivery.id),
+            }
+          : {}),
       }
       receipt = await provider.deliver(address, outbound)
     } catch {
@@ -192,6 +215,35 @@ export class DeliveryWorker {
     }
 
     return this.settleReceipt(activeItems, epKey, shouldWake, receipt)
+  }
+
+  private async dispatchSingle(
+    item: ClaimedOutboxItem,
+    address: EndpointAddressV1,
+    epKey: string,
+    provider: EndpointProviderV1,
+    shouldWake: boolean,
+    ts: number,
+  ): Promise<ProcessOutcome> {
+    if (this.repository.hasSentToEndpoint(item.delivery.id, epKey)) {
+      return this.repository.markDeliveredIfClaimed(item.delivery.id, item.outboxId, item.claimedUntil, epKey, undefined, ts)
+        ? { kind: 'delivered', deliveryId: item.delivery.id, wake: false }
+        : { kind: 'idle' }
+    }
+    if (!this.repository.beginExternalAttempt(item.delivery.id, item.outboxId, item.claimedUntil, epKey, ts)) {
+      return { kind: 'idle' }
+    }
+    let receipt: DeliveryReceiptV1
+    try {
+      receipt = await provider.deliver(address, {
+        deliveryId: item.delivery.id,
+        message: item.message,
+        wake: shouldWake,
+      })
+    } catch {
+      return { kind: 'in_doubt', deliveryId: item.delivery.id, reason: 'transport-exception' }
+    }
+    return this.settleReceipt([item], epKey, shouldWake, receipt)
   }
 
   private settleReceipt(
@@ -203,54 +255,94 @@ export class DeliveryWorker {
     const primary = items[0]
     if (!primary) return { kind: 'idle' }
     const afterTs = this.now()
+    const memberReceipts = receipt.kind === 'delivered' ? receipt.memberReceipts : undefined
+    const primaryReceipt = memberReceipts?.[primary.delivery.id] ?? receipt
+    const primaryIsTerminal = primaryReceipt.kind !== 'in_doubt'
 
-    if (receipt.kind === 'delivered') {
-      if (shouldWake) this.repository.recordWake(primary.delivery.recipientId, afterTs)
-      for (const item of items) {
-        this.repository.recordEndpointSent(item.delivery.id, epKey, afterTs)
-        this.repository.markDelivered(item.delivery.id, item.outboxId, epKey, receipt.externalReceiptId, afterTs)
+    const entries: BatchSettlementEntry[] = items.map(item => {
+      const itemReceipt = memberReceipts?.[item.delivery.id] ?? receipt
+      if (itemReceipt.kind === 'delivered') {
+        return {
+          kind: 'delivered',
+          deliveryId: item.delivery.id,
+          outboxId: item.outboxId,
+          endpointRef: epKey,
+          ...(itemReceipt.externalReceiptId !== undefined ? { externalReceiptId: itemReceipt.externalReceiptId } : {}),
+        }
       }
+      if (itemReceipt.kind === 'in_doubt') {
+        return {
+          kind: 'in_doubt',
+          deliveryId: item.delivery.id,
+          outboxId: item.outboxId,
+          endpointRef: epKey,
+          reason: itemReceipt.reason,
+          detachFromBatchParent: primaryIsTerminal && item.delivery.id !== primary.delivery.id,
+        }
+      }
+      return {
+        kind: 'failed',
+        deliveryId: item.delivery.id,
+        outboxId: item.outboxId,
+        retryable: itemReceipt.retryable,
+        errorCode: itemReceipt.errorCode,
+        attempts: item.delivery.attempts,
+        maxAttempts: this.maxAttempts,
+        retryDelayMs: this.retryDelayMs,
+      }
+    })
+
+    const anyDelivered = entries.some(e => e.kind === 'delivered')
+    const wakeRecord = shouldWake && anyDelivered ? { participantId: primary.delivery.recipientId, ts: afterTs } : undefined
+    this.repository.settleBatch(entries, wakeRecord, afterTs, this.onBeforeBatchPeerSettle)
+
+    if (primaryReceipt.kind === 'delivered') {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: shouldWake }
     }
-    if (receipt.kind === 'in_doubt') {
-      for (const item of items) this.repository.markInDoubt(item.delivery.id, item.outboxId, epKey, receipt.reason, afterTs)
-      return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: receipt.reason }
+    if (primaryReceipt.kind === 'in_doubt') {
+      return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: primaryReceipt.reason }
     }
-    for (const item of items) {
-      this.repository.failOrDeadLetter(
-        item.delivery.id,
-        item.outboxId,
-        receipt.retryable,
-        receipt.errorCode,
-        item.delivery.attempts,
-        this.maxAttempts,
-        this.retryDelayMs,
-        afterTs,
-      )
-    }
-    const dead = !receipt.retryable || primary.delivery.attempts >= this.maxAttempts
+    const dead = !primaryReceipt.retryable || primary.delivery.attempts >= this.maxAttempts
     return dead
-      ? { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: receipt.errorCode }
-      : { kind: 'retried', deliveryId: primary.delivery.id, errorCode: receipt.errorCode }
+      ? { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: primaryReceipt.errorCode }
+      : { kind: 'retried', deliveryId: primary.delivery.id, errorCode: primaryReceipt.errorCode }
   }
 
-  /** Reconcile `IN_DOUBT` deliveries against their persisted endpoint without blindly resending. */
+  /** Reconcile `IN_DOUBT` deliveries with bounded per-item timeout and failure isolation. */
   async reconcileInDoubt(): Promise<number> {
     let resolved = 0
     for (const delivery of this.repository.listInDoubt()) {
-      const address = parseEndpointKey(delivery.endpointRef) ?? (await this.resolveAddress(delivery.recipientId))
-      const provider = address ? this.getProvider(address.providerId) : undefined
-      if (!address || !provider?.reconcile) continue
-      const outcome = await provider.reconcile(delivery.id, address)
-      const ts = this.now()
-      if (outcome.kind === 'delivered') {
-        this.repository.resolveInDoubt(delivery.id, 'delivered', outcome.externalReceiptId, ts)
-        resolved++
-      } else if (outcome.kind === 'failed' && !outcome.retryable) {
-        this.repository.resolveInDoubt(delivery.id, 'dead_letter', outcome.errorCode, ts)
-        resolved++
+      try {
+        const address = parseEndpointKey(delivery.endpointRef) ?? (await this.resolveAddress(delivery.recipientId))
+        const provider = address ? this.getProvider(address.providerId) : undefined
+        if (!address || !provider?.reconcile) continue
+        const outcome = await this.runBoundedReconcile(provider.reconcile(delivery.id, address))
+        if (!outcome) continue
+        const ts = this.now()
+        if (outcome.kind === 'delivered') {
+          this.repository.resolveInDoubt(delivery.id, 'delivered', outcome.externalReceiptId, ts)
+          resolved++
+        } else if (outcome.kind === 'failed' && !outcome.retryable) {
+          this.repository.resolveInDoubt(delivery.id, 'dead_letter', outcome.errorCode, ts)
+          resolved++
+        }
+      } catch {
+        // Isolate per-item reconcile failure: keep item IN_DOUBT and continue scanning.
       }
     }
     return resolved
+  }
+
+  private async runBoundedReconcile(pending: Promise<DeliveryReceiptV1>): Promise<DeliveryReceiptV1 | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const timeout = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), this.reconcileTimeoutMs)
+        timer.unref?.()
+      })
+      return await Promise.race([pending, timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 }
