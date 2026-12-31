@@ -20,5 +20,5 @@ acceptance_tests: [REC-01, REC-02, AUTH-01, AUTH-02, AUTH-03, E01, E02, E03, E04
 status: NOT_VERIFIED
 status_evidence:
   - "exists: P0-D storage probe + ADR-0005 (#8, trace fixtures/traces/storage/0.4.1-alpha.1/p0-d-storage.jsonl); org/messaging restart integration test; Claude P0-E lifecycle trace; AUTH-01..03 deterministic (#11)"
-  - "gap: audit M2, M4, M15 (ledger/reload/ownership persistence), m4 (pre-migration backup), m10 (CI bypass) open; M16 real-restart coverage missing"
+  - "gap: audit M2, M4, M15 (ledger/reload/ownership persistence), m4 (pre-migration backup), m10 (CI bypass; D300b gate rule adopted, audit at the Integration Candidate); M16 real-restart coverage missing"
   - "missing: REC-01/02 not implemented; E01-E07 not run; scripts/test-install.mjs is a scaffold that always records NOT_VERIFIED; no rollback, pack:all or upgrade evidence"

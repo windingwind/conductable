@@ -11,7 +11,7 @@ proposed (P-xx), not applied. Status is evidence-based: PASS only when every acc
 | ID | Title | Reference fixes applied | Proposed scope changes (owner) | Status | Key evidence / gaps |
 | --- | --- | --- | --- | --- | --- |
 | R01 | Three real providers | source + pp.11, 18, 21, 36-37; must 4 adds "question" requests "by supported type" (p.13) | P-01, P-02 | NOT_VERIFIED | Claude P0-B + contract suite (#6, #14), Codex P0-A (#7) real traces. PROV-03 lacks interrupt and real restart (M16). PROV-02 #12, PROV-01 #18, session #15 still open. E01 not run |
-| R02 | Organization | source + pp.30, 36-37 | P-03, P-04 | NOT_VERIFIED | ORG-01..03 and AUTH-01..03 deterministic (#11). B1/B2/M8 open (#25 partial, ADR-0007 proposed). E03 not run |
+| R02 | Organization | source + pp.30, 36-37 | P-03, P-04 | NOT_VERIFIED | ORG-01..03 and AUTH-01..03 deterministic (#11). B1/B2/M8 open (#25 partial; ADR-0007 Accepted, D298). E03 not run |
 | R03 | Direct communication | source + pp.22-23, 36-37 | P-05 | NOT_VERIFIED | MSG-01/02 deterministic (#11). Codex A↔B real send/reply + revoked binding (#7). M5/M6/M7 in #25, M9/ADR-0006 in #20. agent-tools is a stub. No MSG-03 test, E02 not run |
 | R04 | Tasks vs execution | source + pp.36-37 | P-06 | NOT_VERIFIED | coordination is a stub (spec PR #21 open). No TASK tests |
 | R05 | Decisions, conductors | source + pp.25, 30, 36-37 | P-07, P-08 | NOT_VERIFIED | Only provider-level approval round trips (Claude canUseTool, Codex elicitation). m2 open. coordination/conductor are stubs. No DEC tests |

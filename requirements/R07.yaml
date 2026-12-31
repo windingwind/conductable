@@ -18,5 +18,5 @@ acceptance_tests: [EXT-01, EXT-02, COMP-01, COMP-02, COMP-03, E06, E07]
 status: NOT_VERIFIED
 status_evidence:
   - "exists: api-v1 draft session/organization/messaging contracts (#9, #11); ADR-0004 API governance"
-  - "gap: audit M18 (v1 inconsistent across domains), m8 open; ADR-0007 proposed; API not frozen, no RC candidate tarball"
+  - "gap: audit M18 (v1 inconsistent across domains), m8 open; ADR-0007 Accepted (D298); API not frozen, no RC candidate tarball"
   - "missing: examples/{provider,policy,custom-client} are scaffolds; tests/compat empty and listed in tests/pending-gates.json; no templates; EXT/COMP/E06/E07 not run"
