@@ -57,10 +57,9 @@ jobs:
   # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
   host:
     if: github.event_name == 'pull_request'
+    # No concurrency group: a group keeps only one pending job and cancels older queued ones, while the
+    # single runner already runs host jobs one at a time.
     runs-on: [self-hosted, dsh-host]
-    concurrency:
-      group: dsh-host
-      cancel-in-progress: false
     env:
       DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
     steps:
@@ -74,6 +73,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test:host
+      # The runner workspace is reused across jobs on a small disk; drop isolated DSH homes and evidence.
+      - if: always()
+        run: rm -rf artifacts/tmp artifacts/evidence
 
   api-diff:
     if: github.event_name == 'pull_request'
