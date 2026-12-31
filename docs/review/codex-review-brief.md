@@ -52,9 +52,9 @@ no open Blocker/Major remains and CI is green.
 ## Verdict mechanics
 Reviews happen on GitHub PRs (`gh pr view|diff <n>`). Post one PR comment
 (`gh pr review <n> --comment --body-file <f>`) whose first line is exactly `VERDICT: APPROVE` or
-`VERDICT: REQUEST-CHANGES`. Blocking (REQUEST-CHANGES) whenever any of these fails: correctness, tests,
-naming consistency (**conductable**), `docs/CODE_STYLE.md` / web-falcor core standard, recorded
-assumptions/trade-offs.
+`VERDICT: REQUEST-CHANGES`. Checklist for every PR: correctness, tests, naming consistency (**conductable**), `docs/CODE_STYLE.md`
+/ web-falcor core standard, recorded assumptions/trade-offs. Severity — and therefore whether a failure
+blocks — follows review rules 1–2.
 
 ## Ongoing reviews (each lane PR / branch)
 Check, in this order:
