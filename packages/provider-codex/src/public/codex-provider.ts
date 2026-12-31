@@ -13,11 +13,12 @@ import {
   type ConductableErrorV1,
   type Disposer,
   type IsoTimestamp,
-  type Page,
+  type PageV1,
   type RequestId,
 } from '@conductable/api-v1/common'
 import {
   asProviderInstanceId,
+  makeSessionRef,
   toSessionId,
   validateCreateSessionInput,
   validateRuntimeCommand,
@@ -27,7 +28,9 @@ import {
   type DiscoverQueryV1,
   type HistoryEntryV1,
   type HistoryQueryV1,
+  type OwnedSessionV1,
   type ProviderDescriptorV1,
+  type ProviderDispatchOptionsV1,
   type ProviderInstanceId,
   type RuntimeCommandV1,
   type RuntimeEventV1,
@@ -77,6 +80,8 @@ const DEFAULT_CLIENT_INFO = {
   version: PROVIDER_PACKAGE_VERSION,
 }
 
+const MAX_TRANSIENT_CREATE_CORRELATIONS = 64
+
 // Carries monotonic generations across in-process reloads for the same providerInstanceId.
 const GENERATION_BY_PROVIDER = new Map<string, number>()
 
@@ -125,9 +130,9 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private connectivity: SessionConnectivity = 'disconnected'
   private readonly sessions = new Map<string, TrackedSessionState>()
   private readonly pendingRequests = new Map<string, TrackedServerRequest>()
-  private readonly createReceipts = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
+  // Bounded transient correlation cache for create retries (not a business ledger; cleared on dispose).
+  private readonly recentCreateCorrelation = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
   private readonly inflightCreates = new Map<string, Promise<CommandReceiptV1<CreateSessionReceiptDataV1>>>()
-  private readonly commandReceipts = new Map<string, CommandReceiptV1>()
   private readonly inflightCommands = new Map<string, Promise<CommandReceiptV1>>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
 
@@ -227,7 +232,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Lists discoverable sessions across all native pages without waking cold threads. */
-  async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
+  async discover(query?: DiscoverQueryV1): Promise<PageV1<SessionObservation>> {
     await this.ensureConnected()
     await refreshAllNativeThreads(this.client, this.providerInstanceId, this.sessions)
     return paginateDiscoveredSessions(this.sessions.values(), query, (s) =>
@@ -266,19 +271,22 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Creates a managed Codex thread, persisting `nativeId` before returning `accepted`. */
-  create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+  create(
+    input: CreateSessionInputV1,
+    options?: ProviderDispatchOptionsV1,
+  ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     const validated = validateCreateSessionInput(input)
     if (!validated.ok) return Promise.resolve(this.rejected(input.requestId, validated.error))
 
     const reqId = validated.value.requestId
-    const settled = this.createReceipts.get(reqId)
-    if (settled) return Promise.resolve(settled)
+    const correlated = this.recentCreateCorrelation.get(reqId)
+    if (correlated) return Promise.resolve(correlated)
 
     const inflight = this.inflightCreates.get(reqId)
     if (inflight) return inflight
 
     // Reserve in-flight promise synchronously before any await so concurrent duplicates share it.
-    const promise = this.runCreate(validated.value).finally(() => {
+    const promise = this.runCreate(validated.value, options).finally(() => {
       this.inflightCreates.delete(reqId)
     })
     this.inflightCreates.set(reqId, promise)
@@ -286,7 +294,11 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Executes a validated `RuntimeCommandV1` against `ref` and returns an immediate receipt. */
-  execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+  execute(
+    ref: SessionRef,
+    cmd: RuntimeCommandV1,
+    options?: ProviderDispatchOptionsV1,
+  ): Promise<CommandReceiptV1> {
     const validated = validateRuntimeCommand(cmd)
     if (!validated.ok) return Promise.resolve(this.rejected(cmd.requestId, validated.error))
 
@@ -297,22 +309,38 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
 
     const reqId = validated.value.requestId
-    const settled = this.commandReceipts.get(reqId)
-    if (settled) return Promise.resolve(settled)
-
     const inflight = this.inflightCommands.get(reqId)
     if (inflight) return inflight
 
     // Reserve in-flight promise synchronously before any await so concurrent duplicates share it.
-    const promise = this.runExecute(ref, validated.value).finally(() => {
+    const promise = this.runExecute(ref, validated.value, options).finally(() => {
       this.inflightCommands.delete(reqId)
     })
     this.inflightCommands.set(reqId, promise)
     return promise
   }
 
+  /** Restores persisted managed/adopted ownership (including reserved sessions) before reconciliation. */
+  async restoreOwnership(owned: readonly OwnedSessionV1[]): Promise<void> {
+    for (const entry of owned) {
+      const existing = this.sessions.get(entry.nativeId)
+      if (existing) {
+        existing.ownership = entry.ownership
+        existing.nativeState = entry.nativeState
+      } else {
+        this.sessions.set(entry.nativeId, {
+          ref: makeSessionRef(this.providerInstanceId, entry.nativeId),
+          lifecycle: 'cold',
+          ownership: entry.ownership,
+          activity: 'idle',
+          nativeState: entry.nativeState,
+        })
+      }
+    }
+  }
+
   /** Reads paginated native transcript history for `ref` via `thread/read`. */
-  async history(ref: SessionRef, query?: HistoryQueryV1): Promise<Page<HistoryEntryV1>> {
+  async history(ref: SessionRef, query?: HistoryQueryV1): Promise<PageV1<HistoryEntryV1>> {
     if (!isCanonicalRef(this.providerInstanceId, ref)) {
       throw conductableError('NOT_FOUND', `Session ref does not belong to ${this.providerInstanceId}`)
     }
@@ -343,13 +371,26 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     const initializing = this.initializingClient
     this.client = null
     this.initializingClient = null
+    this.recentCreateCorrelation.clear()
     this.listeners.clear()
     if (active) await active.dispose()
     if (initializing && initializing !== active) await initializing.dispose()
   }
 
+  private recordCreateCorrelation(
+    requestId: RequestId,
+    receipt: CommandReceiptV1<CreateSessionReceiptDataV1>,
+  ): void {
+    this.recentCreateCorrelation.set(requestId, receipt)
+    if (this.recentCreateCorrelation.size > MAX_TRANSIENT_CREATE_CORRELATIONS) {
+      const oldest = this.recentCreateCorrelation.keys().next().value
+      if (oldest !== undefined) this.recentCreateCorrelation.delete(oldest)
+    }
+  }
+
   private async runCreate(
     input: CreateSessionInputV1,
+    options?: ProviderDispatchOptionsV1,
   ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     const client = await this.requireConnectedClient()
     if (!client) {
@@ -361,17 +402,22 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         generation: this.generation,
         defaultCwd: this.defaultCwd,
         sessions: this.sessions,
-        createReceipts: this.createReceipts,
         now: this.now,
+        recordCreateCorrelation: (id, receipt) => this.recordCreateCorrelation(id, receipt),
         observe: (s, src, conf) => this.observe(s, src, conf),
         emit: (partial) => this.emit(partial),
       },
       client,
       input,
+      options,
     )
   }
 
-  private async runExecute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+  private async runExecute(
+    ref: SessionRef,
+    cmd: RuntimeCommandV1,
+    options?: ProviderDispatchOptionsV1,
+  ): Promise<CommandReceiptV1> {
     const session = this.sessions.get(ref.nativeId)
     if (!session) {
       return this.rejected(cmd.requestId, conductableError('NOT_FOUND', `Session not found: ${ref.nativeId}`))
@@ -384,7 +430,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       return this.rejected(cmd.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
     }
 
-    const receipt = await executeCodexCommand(
+    return executeCodexCommand(
       {
         providerInstanceId: this.providerInstanceId,
         generation: this.generation,
@@ -396,11 +442,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       client,
       session,
       cmd,
+      options,
     )
-    if (receipt.status === 'accepted' || receipt.status === 'in-doubt') {
-      this.commandReceipts.set(cmd.requestId, receipt)
-    }
-    return receipt
   }
 
   private wireClient(client: CodexAppServerClient): void {

@@ -6,8 +6,17 @@
  */
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { asRequestId } from '@conductable/api-v1/common'
-import { asNativeSessionId, asProviderInstanceId, makeSessionRef, type RuntimeEventV1 } from '@conductable/api-v1/session'
+import { asRequestId, isConductableErrorV1, toConductableError } from '@conductable/api-v1/common'
+import type { BindingId, ParticipantId } from '@conductable/api-v1/organization'
+import {
+  asNativeSessionId,
+  asProviderInstanceId,
+  createResolvedToolAttachment,
+  makeSessionRef,
+  type CapabilityProfileRef,
+  type RuntimeEventV1,
+  type ToolsetRef,
+} from '@conductable/api-v1/session'
 import type { CodexTransport } from '../infra/app-server-client.js'
 import { CodexRuntimeProvider } from './codex-provider.js'
 
@@ -673,5 +682,153 @@ describe('CodexRuntimeProvider regression suite', () => {
     heldInit.releaseHeldInitializes()
     await expect(connectPromise).rejects.toMatchObject({ code: 'IN_DOUBT' })
     expect(heldInit.getCloseCount()).toBeGreaterThanOrEqual(1)
+  })
+
+  it('M15 / baseline: restoreOwnership preserves managed, adopted, and reserved sessions across discover and execute', async () => {
+    const fake = createFakeServer()
+    fake.seedThread('t-managed', { type: 'idle' })
+    fake.seedThread('t-adopted', { type: 'idle' })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:restore-ownership'),
+      createTransport: fake.createTransport,
+    })
+
+    await provider.restoreOwnership([
+      { nativeId: asNativeSessionId('t-managed'), ownership: 'managed', nativeState: 'created' },
+      { nativeId: asNativeSessionId('t-adopted'), ownership: 'adopted', nativeState: 'created' },
+      { nativeId: asNativeSessionId('t-reserved'), ownership: 'managed', nativeState: 'reserved' },
+    ])
+
+    const reservedRef = makeSessionRef(asProviderInstanceId('codex:restore-ownership'), asNativeSessionId('t-reserved'))
+    const reservedSnap = await provider.snapshot(reservedRef)
+    expect(reservedSnap.ownership).toBe('managed')
+    expect(reservedSnap.nativeState).toBe('reserved')
+
+    await provider.connect()
+    const discovered = await provider.discover()
+    const managedObs = discovered.items.find((i) => i.ref.nativeId === 't-managed')
+    const adoptedObs = discovered.items.find((i) => i.ref.nativeId === 't-adopted')
+    expect(managedObs?.ownership).toBe('managed')
+    expect(managedObs?.nativeState).toBe('created')
+    expect(adoptedObs?.ownership).toBe('adopted')
+    expect(adoptedObs?.nativeState).toBe('created')
+
+    if (!adoptedObs) throw new Error('expected adopted session')
+    const sendReceipt = await provider.execute(adoptedObs.ref, {
+      kind: 'send',
+      requestId: asRequestId('corr-send-adopted'),
+      content: 'hello restored adopted',
+    })
+    expect(sendReceipt.status).toBe('accepted')
+    await provider.dispose()
+  })
+
+  it('baseline: advertises session.createEmpty + session.toolAttachment, reports nativeState on create, and injects mcp-stdio without leaking env', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:tool-attach'),
+      createTransport: fake.createTransport,
+    })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((ev) => events.push(ev))
+    await provider.connect()
+
+    const desc = provider.describe()
+    expect(desc.supportedCapabilities).toContain('session.createEmpty')
+    expect(desc.supportedCapabilities).toContain('session.toolAttachment')
+    const caps = await provider.capabilities()
+    expect(caps.capabilities['session.createEmpty']).toMatchObject({ supported: true, available: true, authorized: true })
+    expect(caps.capabilities['session.toolAttachment']).toMatchObject({ supported: true, available: true, authorized: true })
+
+    const secretToken = 'SENTINEL_EPHEMERAL_TOOL_TOKEN'
+    const attachment = createResolvedToolAttachment(
+      {
+        bindingId: 'bind-1' as BindingId,
+        participantId: 'part-1' as ParticipantId,
+        toolsetRef: 'conductable-core' as ToolsetRef,
+        capabilityProfileRef: 'default' as CapabilityProfileRef,
+        epoch: 1,
+      },
+      {
+        kind: 'mcp-stdio',
+        serverName: 'conductable',
+        command: '/usr/bin/node',
+        args: ['/opt/bridge.mjs'],
+        env: { CONDUCTABLE_BINDING_TOKEN: secretToken },
+      },
+    )
+
+    const created = await provider.create(
+      { requestId: asRequestId('corr-create-attach') },
+      { toolAttachment: attachment },
+    )
+    expect(created.status).toBe('accepted')
+    expect(created.data?.nativeState).toBe('created')
+    expect(JSON.stringify(created)).not.toContain(secretToken)
+    const ref = created.data?.sessionRef
+    if (!ref) throw new Error('expected sessionRef')
+
+    const startFrame = fake.receivedFrames.find((f) => f['method'] === 'thread/start')
+    const startConfig = (startFrame?.['params'] as Record<string, unknown> | undefined)?.['config'] as Record<string, unknown> | undefined
+    expect(startConfig).toEqual({
+      mcp_servers: {
+        conductable: {
+          command: '/usr/bin/node',
+          args: ['/opt/bridge.mjs'],
+          env: { CONDUCTABLE_BINDING_TOKEN: secretToken },
+        },
+      },
+    })
+
+    const resumed = await provider.execute(
+      ref,
+      { kind: 'resume', requestId: asRequestId('corr-resume-attach') },
+      { toolAttachment: attachment },
+    )
+    expect(resumed.status).toBe('accepted')
+    expect(JSON.stringify(resumed)).not.toContain(secretToken)
+    expect(JSON.stringify(events)).not.toContain(secretToken)
+
+    const resumeFrame = fake.receivedFrames.find((f) => f['method'] === 'thread/resume')
+    const resumeConfig = (resumeFrame?.['params'] as Record<string, unknown> | undefined)?.['config'] as Record<string, unknown> | undefined
+    expect(resumeConfig).toEqual(startConfig)
+    await provider.dispose()
+  })
+
+  it('baseline (directive §4 & §8): uses correlation id for settlement without a provider business command ledger and rejects SPI calls with ConductableErrorV1', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:corr-and-errors'),
+      createTransport: fake.createTransport,
+    })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((ev) => events.push(ev))
+    await provider.connect()
+
+    const ref = (await provider.create({ requestId: asRequestId('corr-c-1') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    const corrId = asRequestId('corr-send-1')
+    const first = await provider.execute(ref, { kind: 'send', requestId: corrId, content: 'one' })
+    const second = await provider.execute(ref, { kind: 'send', requestId: corrId, content: 'two' })
+    expect(first.status).toBe('accepted')
+    expect(second.status).toBe('accepted')
+    // No persistent provider-side business command ledger: sequential execute dispatches again.
+    expect(fake.receivedFrames.filter((f) => f['method'] === 'turn/start')).toHaveLength(2)
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === corrId)).toHaveLength(2)
+
+    // SPI snapshot() and history() reject with plain ConductableErrorV1 values surviving toConductableError.
+    const missing = makeSessionRef(asProviderInstanceId('codex:corr-and-errors'), asNativeSessionId('missing-id'))
+    for (const op of [() => provider.snapshot(missing), () => provider.history(missing)]) {
+      let caught: unknown
+      try {
+        await op()
+      } catch (err) {
+        caught = err
+      }
+      expect(isConductableErrorV1(caught)).toBe(true)
+      expect(toConductableError(caught).code).toBe('NOT_FOUND')
+    }
+    await provider.dispose()
   })
 })

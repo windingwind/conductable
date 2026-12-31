@@ -4,7 +4,7 @@
  * Extracted from `codex-provider.ts` to keep provider orchestration concise (CODE_STYLE §2)
  * and ensure all native pages are followed to exhaustion with repeat-cursor protection.
  */
-import { asCursor, type Page } from '@conductable/api-v1/common'
+import { asCursor, type PageV1 } from '@conductable/api-v1/common'
 import type {
   DiscoverQueryV1,
   ProviderInstanceId,
@@ -115,12 +115,12 @@ export async function refreshAllNativeThreads(
   }
 }
 
-/** Filters and cursor-paginates tracked sessions into a `Page<SessionObservation>`. */
+/** Filters and cursor-paginates tracked sessions into a `PageV1<SessionObservation>`. */
 export function paginateDiscoveredSessions(
   sessions: Iterable<TrackedSessionState>,
   query: DiscoverQueryV1 | undefined,
   observe: (state: TrackedSessionState) => SessionObservation,
-): Page<SessionObservation> {
+): PageV1<SessionObservation> {
   const items = Array.from(sessions)
     .filter((s) => !query?.lifecycle || query.lifecycle.includes(s.lifecycle))
     .filter((s) => !query?.ownership || query.ownership.includes(s.ownership))

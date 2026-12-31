@@ -14,6 +14,7 @@ import {
 import type {
   ExecutionRef,
   MessageAttachmentV1,
+  ProviderDispatchOptionsV1,
   ProviderInstanceId,
   RuntimeCommandV1,
   RuntimeEventV1,
@@ -24,7 +25,7 @@ import {
   mapDecisionToCodexResponse,
   type TrackedServerRequest,
 } from '../domain/pending-requests.js'
-import type { TrackedSessionState } from '../domain/session-mapper.js'
+import { buildToolAttachmentConfig, type TrackedSessionState } from '../domain/session-mapper.js'
 import type { CodexAppServerClient } from '../infra/app-server-client.js'
 import type { UserInput } from '../infra/protocol/v2/UserInput.js'
 
@@ -99,10 +100,11 @@ export async function executeCodexCommand(
   client: CodexAppServerClient,
   session: TrackedSessionState,
   cmd: RuntimeCommandV1,
+  options?: ProviderDispatchOptionsV1,
 ): Promise<CommandReceiptV1> {
   switch (cmd.kind) {
     case 'resume':
-      return executeResume(ctx, client, session, cmd.requestId, cmd.adopt === true)
+      return executeResume(ctx, client, session, cmd.requestId, cmd.adopt === true, options)
     case 'send':
       return executeSend(ctx, client, session, cmd.requestId, cmd.content, cmd.attachments)
     case 'steer':
@@ -122,13 +124,24 @@ async function executeResume(
   session: TrackedSessionState,
   requestId: RequestId,
   adopt: boolean,
+  options?: ProviderDispatchOptionsV1,
 ): Promise<CommandReceiptV1> {
+  let config: { [key in string]?: import('../infra/protocol/serde_json/JsonValue.js').JsonValue } | undefined
+  if (options?.toolAttachment) {
+    const built = buildToolAttachmentConfig(options.toolAttachment)
+    if (!built.ok) return ctx.rejected(requestId, built.error)
+    config = built.config
+  }
   try {
-    await client.threadResume({ threadId: session.ref.nativeId })
+    await client.threadResume({
+      threadId: session.ref.nativeId,
+      ...(config ? { config } : {}),
+    })
   } catch (err) {
     return handleCommandError(ctx, session, requestId, 'resume', err)
   }
   session.lifecycle = 'live'
+  session.nativeState = 'created'
   if (adopt && session.ownership === 'observed') session.ownership = 'adopted'
   ctx.emit({
     kind: 'session.observed',

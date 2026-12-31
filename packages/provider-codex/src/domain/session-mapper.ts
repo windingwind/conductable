@@ -1,7 +1,13 @@
 /**
  * Pure normalization mappers from Codex App Server thread/turn payloads to v1 Session DTOs.
  */
-import { asCursor, type IsoTimestamp, type Page } from '@conductable/api-v1/common'
+import {
+  asCursor,
+  conductableError,
+  type ConductableErrorV1,
+  type IsoTimestamp,
+  type PageV1,
+} from '@conductable/api-v1/common'
 import {
   asNativeSessionId,
   makeSessionRef,
@@ -10,10 +16,12 @@ import {
   type ExecutionRef,
   type HistoryEntryV1,
   type HistoryQueryV1,
+  type NativeSessionState,
   type ObservationConfidence,
   type ObservationSource,
   type PendingRequest,
   type ProviderInstanceId,
+  type ResolvedToolAttachmentV1,
   type SessionActivity,
   type SessionCapability,
   type SessionConnectivity,
@@ -23,6 +31,7 @@ import {
   type SessionRef,
   type WorkspaceRef,
 } from '@conductable/api-v1/session'
+import type { JsonValue } from '../infra/protocol/serde_json/JsonValue.js'
 import type { Thread } from '../infra/protocol/v2/Thread.js'
 import type { ThreadItem } from '../infra/protocol/v2/ThreadItem.js'
 import type { Turn } from '../infra/protocol/v2/Turn.js'
@@ -31,6 +40,7 @@ import type { Turn } from '../infra/protocol/v2/Turn.js'
 export const CODEX_SUPPORTED_CAPABILITIES: readonly SessionCapability[] = [
   'session.discover',
   'session.create',
+  'session.createEmpty',
   'session.resume',
   'session.send',
   'session.steer',
@@ -38,6 +48,7 @@ export const CODEX_SUPPORTED_CAPABILITIES: readonly SessionCapability[] = [
   'session.detach',
   'session.adopt',
   'session.history',
+  'session.toolAttachment',
   'request.approval',
   'request.question',
 ] as const
@@ -52,6 +63,8 @@ export interface TrackedSessionState {
   ownership: SessionOwnership
   /** Current turn execution activity. */
   activity: SessionActivity
+  /** Native session state (`reserved` before first native write, `created` once allocated). */
+  nativeState?: NativeSessionState
   /** Optional workspace bound to this thread. */
   workspace?: WorkspaceRef
   /** Optional active turn execution reference. */
@@ -77,6 +90,7 @@ export function buildSessionObservation(
     ownership: state.ownership,
     activity: state.activity,
     connectivity,
+    ...(state.nativeState ? { nativeState: state.nativeState } : {}),
     ...(state.workspace ? { workspace: state.workspace } : {}),
     ...(state.execution ? { execution: state.execution } : {}),
     pendingRequests,
@@ -108,9 +122,35 @@ export function trackedStateFromThread(
     lifecycle,
     ownership: existing?.ownership ?? 'observed',
     activity: isActive ? 'running' : 'idle',
+    nativeState: 'created',
     ...(workspace ? { workspace } : {}),
     ...(isActive && existing?.execution ? { execution: existing.execution } : {}),
     ...(title !== undefined ? { title } : {}),
+  }
+}
+
+/** Builds Codex per-thread `mcp_servers` config from a resolved `mcp-stdio` tool attachment. */
+export function buildToolAttachmentConfig(
+  attachment: ResolvedToolAttachmentV1,
+): { ok: true; config: { [key in string]?: JsonValue } } | { ok: false; error: ConductableErrorV1 } {
+  const { launch } = attachment
+  if (launch.kind !== 'mcp-stdio' || !launch.serverName || !launch.command) {
+    return {
+      ok: false,
+      error: conductableError('UNSUPPORTED', 'Codex supports only mcp-stdio tool attachments'),
+    }
+  }
+  return {
+    ok: true,
+    config: {
+      mcp_servers: {
+        [launch.serverName]: {
+          command: launch.command,
+          args: [...launch.args],
+          env: { ...launch.env },
+        },
+      },
+    },
   }
 }
 
@@ -142,9 +182,11 @@ export function buildCodexCapabilities(
   const capabilities: Record<string, CapabilityState> = {
     'session.discover': capState(true, connected, true),
     'session.create': capState(true, connected, true),
+    'session.createEmpty': capState(true, connected, true),
     'session.resume': capState(true, connected, true),
     'session.adopt': capState(true, connected, true),
     'session.history': capState(true, connected, true),
+    'session.toolAttachment': capState(true, connected, true),
     'session.send': capState(true, connected && (!session || isLive), canMutate, obsReason),
     'session.steer': capState(true, connected && isRunning, canMutate, obsReason),
     'session.interrupt': capState(
@@ -188,11 +230,11 @@ function itemToHistoryEntry(item: ThreadItem, turnId: string): HistoryEntryV1 | 
   return null
 }
 
-/** Converts Codex thread turns into a cursor-paginated `Page<HistoryEntryV1>`. */
+/** Converts Codex thread turns into a cursor-paginated `PageV1<HistoryEntryV1>`. */
 export function mapTurnsToHistoryPage(
   turns: readonly Turn[],
   query?: HistoryQueryV1,
-): Page<HistoryEntryV1> {
+): PageV1<HistoryEntryV1> {
   const entries: HistoryEntryV1[] = []
   for (const turn of turns) {
     for (const item of turn.items) {
