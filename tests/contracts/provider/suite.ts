@@ -52,15 +52,27 @@ export interface ProviderContractSuiteOptions {
   readonly suiteName?: string
 }
 
+function supportsEmptyCreate(harness: ProviderContractHarness): boolean {
+  return harness.provider.describe().supportedCapabilities.includes('session.createEmpty')
+}
+
+/**
+ * Creates a managed session for a test. Providers without `session.createEmpty` cannot accept a
+ * prompt-less create, so setup supplies an initial prompt and waits for that first turn to settle.
+ */
 async function createSession(harness: ProviderContractHarness, requestId: string, title?: string): Promise<SessionRef> {
+  const needsPrompt = !supportsEmptyCreate(harness)
   const input = {
     requestId: asRequestId(requestId),
     ...(harness.workspace ? { workspace: harness.workspace } : {}),
     ...(title !== undefined ? { title } : {}),
+    ...(needsPrompt ? { initialPrompt: 'contract setup' } : {}),
   }
   const receipt = await harness.provider.create(input)
   assertValidReceipt(receipt, requestId)
-  return requireCreatedRef(receipt)
+  const ref = requireCreatedRef(receipt)
+  if (needsPrompt) await harness.waitForIdle?.(ref)
+  return ref
 }
 
 function assertMonotonicEvents(events: readonly RuntimeEventV1[], providerId: string): void {
@@ -250,6 +262,20 @@ export function runProviderContractSuite(
 
       const duplicateRef = await createSession(harness, 'contract-create-1', 'contract test')
       expect(duplicateRef.id).toBe(ref.id)
+    })
+
+    it('create() without initialPrompt follows session.createEmpty: native ref when advertised, UNSUPPORTED before reservation otherwise', async () => {
+      const harness = await setup()
+      const requestId = asRequestId('contract-create-empty')
+      const receipt = await harness.provider.create({ requestId, ...(harness.workspace ? { workspace: harness.workspace } : {}) })
+      assertValidReceipt(receipt, requestId)
+      if (supportsEmptyCreate(harness)) {
+        assertValidSessionRef(requireCreatedRef(receipt), harness.provider.describe().id)
+        return
+      }
+      expect(receipt.status).toBe('rejected')
+      expect(receipt.error?.code).toBe('UNSUPPORTED')
+      expect((await harness.provider.discover()).items).toHaveLength(0)
     })
 
     it('create() rejects empty requestId with INVALID', async () => {

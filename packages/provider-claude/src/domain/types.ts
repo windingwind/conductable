@@ -92,6 +92,7 @@ export const CLAUDE_PROVIDER_VERSION = '0.0.0' as const
 export const CLAUDE_SUPPORTED_CAPABILITIES: readonly SessionCapability[] = [
   'session.discover',
   'session.create',
+  'session.createEmpty',
   'session.resume',
   'session.send',
   'session.interrupt',

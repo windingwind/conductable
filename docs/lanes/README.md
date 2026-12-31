@@ -67,8 +67,10 @@ to be assigned.
 5. Fix only Blocker/Major review findings (and cheap Minors); the coordinator posts a triage comment
    when scope needs trimming. Follow-ups are not part of the milestone.
 6. Host- or credential-dependent tests (real DSH, Codex, Claude runs) are not run by GitHub CI; run them
-   locally in isolated homes and put the command, versions and result in the PR body. GitHub CI
-   does not run `test:integration`.
+   locally in isolated homes and put the command, versions and result in the PR body. Suites:
+   `tests/integration/` is deterministic (no host, no credentials) and runs in CI; `tests/host/`
+   needs the pinned DSH CLI (`pnpm test:host`, CI job `host` on the project's self-hosted macOS runner); `tests/probes/` needs real provider credentials
+   (`pnpm test:probes`). Put each test in the directory matching what it needs.
 7. Pushes to `main` are refused locally by `scripts/git-hooks/pre-push` (installed into the shared
    hooks directory by `sh scripts/install-git-hooks.sh`; already installed for all worktrees on this
    machine).

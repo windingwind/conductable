@@ -21,7 +21,7 @@ atomic business-row + outbox writes. Otherwise, conductable adopts profile-local
   launcher-owned `ProfileContext` (`name`, `runtimeVersion`, `dir`, `home`) for profiles launched by `dsh`.
 
 ## Real-Host Runtime Observations (pinned DSH `0.4.1-alpha.1`, bundled Node `v24.22.3`)
-Executed via `tests/integration/storage/p0-d-storage.test.ts` (redacted trace in
+Executed via `tests/host/storage/p0-d-storage.test.ts` (redacted trace in
 `fixtures/traces/storage/0.4.1-alpha.1/p0-d-storage.jsonl`) against the pinned official DSH CLI
 (`DSH_CLI`) with a scrubbed environment in an isolated `DSH_HOME` under `artifacts/tmp/`:
 - Runtime inspection (`dsh-native-storage-surface`): `hostRuntimeVersion: "0.4.1-alpha.1"`,
@@ -88,7 +88,7 @@ by each stateful conductable package (`@conductable/organization`, `@conductable
   on `ctx.storage`.
 
 ## Evidence
-- Real-host integration test: `tests/integration/storage/p0-d-storage.test.ts` (consumes `DSH_CLI`;
+- Real-host integration test: `tests/host/storage/p0-d-storage.test.ts` (consumes `DSH_CLI`;
   will switch to L4's `tests/integration/support/` harness after PR #5 merges)
 - Redacted real-host trace: `fixtures/traces/storage/0.4.1-alpha.1/p0-d-storage.jsonl`
 - Local provisioned-host command:
