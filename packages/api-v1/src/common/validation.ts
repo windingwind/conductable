@@ -124,7 +124,7 @@ export function validateJsonObject(
   }
   ancestors.add(value)
   try {
-    const out: Record<string, JsonValue> = {}
+    const out = Object.create(null) as Record<string, JsonValue>
     for (const key of Object.keys(value)) {
       const member = validateJsonValue(value[key], `${label}.${key}`, ancestors)
       if (!member.ok) return member

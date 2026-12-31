@@ -78,6 +78,16 @@ describe('api-v1 session contract primitives', () => {
     const cyclic: Record<string, unknown> = {}
     cyclic['self'] = cyclic
     expect(validateCreateSessionInput({ requestId: 'req-1', metadata: cyclic }).ok).toBe(false)
+
+    // Own "__proto__" key in metadata must survive JSON round trip without leaking onto prototype.
+    const protoMetaInput = JSON.parse('{"requestId":"req-1","metadata":{"__proto__":{"marker":true}}}') as unknown
+    const protoMeta = validateCreateSessionInput(protoMetaInput)
+    expect(protoMeta.ok).toBe(true)
+    if (protoMeta.ok && protoMeta.value.metadata) {
+      expect(Object.hasOwn(protoMeta.value.metadata, '__proto__')).toBe(true)
+      expect('marker' in protoMeta.value.metadata).toBe(false)
+      expect(JSON.stringify(protoMeta.value.metadata)).toBe('{"__proto__":{"marker":true}}')
+    }
   })
 
   it('validates RuntimeCommandV1 strictly across command kinds', () => {
