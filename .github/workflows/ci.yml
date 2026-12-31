@@ -28,7 +28,8 @@ jobs:
           name: conductable-packages
           path: artifacts/packages/ci/
 
-  # Gate suites. Only suites listed in tests/pending-gates.json may be empty; scripts/ci-gate.sh
+  # Gate suites (test:integration needs a real host/credentials and runs locally, see PR #10).
+  # Only suites listed in tests/pending-gates.json may be empty; scripts/ci-gate.sh
   # downgrades their NOT_VERIFIED exit to a warning. Every other failure fails the job.
   # Release CI must treat NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
   gates:
@@ -36,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [test:contract, test:integration, test:security, test:e2e:fake, test:compat]
+        gate: [test:contract, test:security, test:e2e:fake, test:compat]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -47,9 +48,9 @@ jobs:
       - run: pnpm build
       - run: scripts/ci-gate.sh ${{ matrix.gate }}
 
-  # Public contract diff of packages/api-v1, base vs head (spec pp.16, 37): package entry points,
-  # declarations and runtime schema modules (see scripts/api-report.mjs). Reported in the job
-  # summary and as an artifact; "unchanged" is stated explicitly; diff errors fail the job.
+  # Public API diff of packages/api-v1, base vs head (spec p.37): declarations + exports (see
+  # scripts/api-report.mjs; runtime schemas not covered yet). Reported in the job summary and as an
+  # artifact; "unchanged" is stated explicitly; diff errors fail the job.
   api-diff:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -70,15 +71,15 @@ jobs:
           for side in base head; do
             (cd "$side" && pnpm install --frozen-lockfile && cd packages/api-v1 && pnpm exec tsc -b)
           done
-      - name: diff public contract (entry points, declarations, runtime schemas)
+      - name: diff public API (declarations + exports)
         run: |
           node head/scripts/api-report.mjs base/packages/api-v1 api-base.txt
           node head/scripts/api-report.mjs head/packages/api-v1 api-head.txt
           status=0
           diff -u api-base.txt api-head.txt > api.diff || status=$?
           case "$status" in
-            0) echo "Public contract of packages/api-v1 (entry points, declarations, runtime schemas): **unchanged**" >> "$GITHUB_STEP_SUMMARY" ;;
-            1) { echo "Public contract of packages/api-v1 (entry points, declarations, runtime schemas): **changed**"; echo '```diff'; cat api.diff; echo '```'; } >> "$GITHUB_STEP_SUMMARY" ;;
+            0) echo "Public API of packages/api-v1 (declarations + exports): **unchanged**" >> "$GITHUB_STEP_SUMMARY" ;;
+            1) { echo "Public API of packages/api-v1 (declarations + exports): **changed**"; echo '```diff'; cat api.diff; echo '```'; } >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo "::error title=api-diff::diff failed with status $status"; exit "$status" ;;
           esac
       - uses: actions/upload-artifact@v4

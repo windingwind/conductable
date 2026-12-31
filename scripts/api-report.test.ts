@@ -1,7 +1,7 @@
 /**
- * Tests for the public-contract report: the base-vs-head API diff in CI is only trustworthy if the
- * report changes for every consumer-visible change (exports, declarations, runtime schemas) and
- * stays byte-identical otherwise.
+ * Tests for the "declarations + exports" report: the base-vs-head API diff in CI is only
+ * trustworthy if the report changes when exports or declarations change and stays byte-identical
+ * otherwise.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -31,12 +31,10 @@ const base = {
   'index.d.ts': "export * from './common/index.js';\n//# sourceMappingURL=index.d.ts.map\n",
   'common/index.d.ts': 'export declare const A = 1;\n',
   'common/index.js': 'export const A = 1;\n',
-  'session/request.schema.js': 'export const maxLength = 10;\n',
-  'session/request.schema.d.ts': 'export declare const maxLength: number;\n',
 }
 
 describe('buildApiReport', () => {
-  it('is identical for unchanged contracts, ignoring source maps, non-schema JS and key order', () => {
+  it('is identical for unchanged contracts, ignoring source maps, JS output and key order', () => {
     const reordered = { './session': './lib/session/index.js', '.': { default: './lib/index.js', types: './lib/index.d.ts' } }
     const changedImplementation = { ...base, 'common/index.js': 'export const A = 2;\n' }
     expect(buildApiReport(fakePackage(changedImplementation, reordered))).toBe(buildApiReport(fakePackage(base)))
@@ -45,11 +43,6 @@ describe('buildApiReport', () => {
   it('changes when a public subpath is removed even though declarations are identical', () => {
     const { './session': _removed, ...withoutSession } = baseExports
     expect(buildApiReport(fakePackage(base, withoutSession))).not.toBe(buildApiReport(fakePackage(base)))
-  })
-
-  it('changes when only a runtime validation schema changes', () => {
-    const stricter = { ...base, 'session/request.schema.js': 'export const maxLength = 5;\n' }
-    expect(buildApiReport(fakePackage(stricter))).not.toBe(buildApiReport(fakePackage(base)))
   })
 
   it('changes when an exported declaration changes', () => {

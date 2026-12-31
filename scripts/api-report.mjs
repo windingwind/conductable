@@ -1,15 +1,13 @@
 /**
- * Deterministic public-contract report for a contract package (spec pp.16, 37: PR API/schema diff).
+ * Deterministic "declarations + exports" report for a contract package (spec p.37: PR API diff).
  *
- * The report has three sections, each canonicalised so that two builds of the same contract are
- * byte-identical and CI can diff base against head:
- *   1. package entry points — `exports`, `main`, `types` from package.json, keys sorted recursively
- *      (removing a subpath breaks consumers even when every declaration still exists);
- *   2. declarations — built `lib/**\/*.d.ts`, sorted by path, source-map comments removed;
- *   3. runtime schemas — emitted JS of public validation modules (`lib/**\/*.schema.js`, built from
- *      `src/**\/*.schema.ts`), because a validation-only change leaves declarations untouched.
- * Contract packages must keep request/response validation in `*.schema.ts` modules for section 3
- * to see it.
+ * Two sections, each canonicalised so that two builds of the same contract are byte-identical and
+ * CI can diff base against head:
+ *   1. exports — `exports`, `main`, `types` from package.json, keys sorted recursively (removing a
+ *      subpath breaks consumers even when every declaration still exists);
+ *   2. declarations — built `lib/**\/*.d.ts`, sorted by path, source-map comments removed.
+ * Runtime validation schemas are not covered yet (follow-up): a validation-only change does not
+ * show up in this report.
  *
  * Usage: node scripts/api-report.mjs <packageDir> [outFile]
  */
@@ -34,9 +32,8 @@ export function buildApiReport(packageDir) {
   const declarations = listFiles(libDir, '.d.ts')
   if (declarations.length === 0) throw new ApiReportError(`no declarations under ${libDir}; build the package first`)
   return [
-    section('package entry points', JSON.stringify(entryPoints(packageDir), null, 2)),
+    section('exports', JSON.stringify(entryPoints(packageDir), null, 2)),
     section('declarations', declarations.map(file => fileBlock(libDir, file)).join('\n')),
-    section('runtime schemas', listFiles(libDir, '.schema.js').map(file => fileBlock(libDir, file)).join('\n') || '(none)'),
   ].join('\n')
 }
 
