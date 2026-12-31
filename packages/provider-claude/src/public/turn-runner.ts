@@ -7,6 +7,7 @@ import type {
   ExecutionRef,
   ObservationSource,
   ProviderInstanceId,
+  ResolvedToolAttachmentV1,
   RuntimeEventV1,
 } from '@conductable/api-v1/session'
 import type { PendingRequestGate } from '../domain/pending-requests.js'
@@ -55,6 +56,7 @@ export async function runClaudeTurn(
   record: ClaudeSessionRecord,
   requestId: RequestId,
   prompt: string,
+  toolAttachment?: ResolvedToolAttachmentV1,
 ): Promise<void> {
   const turnGen = host.generation
   const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
@@ -62,7 +64,7 @@ export async function runClaudeTurn(
   const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
 
   try {
-    handle = startTransportTurn(host, record, turnGen, execution, prompt)
+    handle = startTransportTurn(host, record, turnGen, execution, prompt, toolAttachment)
     record.activeTurn = handle
     let outcome: 'completed' | 'failed' | 'interrupted' = 'completed'
     let sawTerminalResult = false
@@ -148,6 +150,7 @@ function startTransportTurn(
   turnGen: number,
   execution: ExecutionRef,
   prompt: string,
+  toolAttachment?: ResolvedToolAttachmentV1,
 ): ClaudeTurnHandle {
   const identityParam = record.hasInitializedSdk
     ? { resumeNativeId: record.ref.nativeId }
@@ -156,6 +159,7 @@ function startTransportTurn(
     prompt,
     cwd: record.workspace.rootPath,
     ...identityParam,
+    ...(toolAttachment ? { toolAttachment } : {}),
     onPermissionRequest: async (permPrompt) => {
       if (!host.isCurrentTurn(record, turnGen, execution)) {
         return { kind: 'deny', message: 'Turn is no longer active in current provider generation.' }

@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import type {
   HistoryEntryV1,
   ProviderInstanceId,
+  ResolvedToolAttachmentV1,
   SessionCapability,
   WorkspaceRef,
 } from '@conductable/api-v1/session'
@@ -99,6 +100,7 @@ export const CLAUDE_SUPPORTED_CAPABILITIES: readonly SessionCapability[] = [
   'session.detach',
   'session.adopt',
   'session.history',
+  'session.toolAttachment',
   'request.approval',
 ] as const
 
@@ -197,6 +199,8 @@ export interface ClaudeTurnParams {
   readonly sessionId?: string
   /** Existing native session UUID passed via SDK `resume` on subsequent turns. */
   readonly resumeNativeId?: string
+  /** Optional non-persisted stdio MCP tool attachment injected for this turn only (ADR-0006). */
+  readonly toolAttachment?: ResolvedToolAttachmentV1
   /** Callback invoked when Claude Code requests live tool permission (`canUseTool`). */
   readonly onPermissionRequest: (prompt: ClaudePermissionPrompt) => Promise<ClaudePermissionOutcome>
 }

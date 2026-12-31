@@ -18,7 +18,7 @@ import {
   type SDKMessage,
   type SessionMessage,
 } from '@anthropic-ai/claude-agent-sdk'
-import type { HistoryEntryV1 } from '@conductable/api-v1/session'
+import type { HistoryEntryV1, ResolvedToolAttachmentV1 } from '@conductable/api-v1/session'
 import {
   NOOP_LOGGER,
   type ClaudeLogger,
@@ -99,6 +99,27 @@ export function buildSubprocessEnv(
     env['CLAUDE_CONFIG_DIR'] = configDir
   }
   return env
+}
+
+/**
+ * Merges static config MCP servers with an optional per-dispatch stdio `ResolvedToolAttachmentV1`.
+ * Never mutates `baseMcpServers` and never copies `launch.env` into Claude's subprocess environment.
+ */
+export function buildMcpServers(
+  baseMcpServers: Readonly<Record<string, unknown>>,
+  toolAttachment?: ResolvedToolAttachmentV1,
+): NonNullable<Options['mcpServers']> | undefined {
+  const merged: Record<string, unknown> = { ...baseMcpServers }
+  if (toolAttachment?.launch.kind === 'mcp-stdio') {
+    const { serverName, command, args, env } = toolAttachment.launch
+    merged[serverName] = {
+      type: 'stdio',
+      command,
+      args: [...args],
+      env: { ...env },
+    }
+  }
+  return Object.keys(merged).length > 0 ? (merged as NonNullable<Options['mcpServers']>) : undefined
 }
 
 /** Builds minimal env `{ CLAUDE_CONFIG_DIR, PATH, HOME }` for local transcript-read child processes. */
@@ -272,6 +293,7 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
         : { behavior: 'deny', message: outcome.message }
     }
 
+    const mcpServers = buildMcpServers(this.config.mcpServers, params.toolAttachment)
     return {
       cwd: params.cwd,
       env,
@@ -289,9 +311,7 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
       settingSources: [...this.config.settingSources],
       permissionMode: this.config.permissionMode,
       persistSession: true,
-      ...(Object.keys(this.config.mcpServers).length > 0
-        ? { mcpServers: this.config.mcpServers as NonNullable<Options['mcpServers']> }
-        : {}),
+      ...(mcpServers ? { mcpServers } : {}),
       canUseTool,
     }
   }

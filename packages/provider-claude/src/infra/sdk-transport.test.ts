@@ -8,8 +8,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import type { BindingId, ParticipantId } from '@conductable/api-v1/organization'
+import {
+  createResolvedToolAttachment,
+  type CapabilityProfileRef,
+  type ToolsetRef,
+} from '@conductable/api-v1/session'
 import { resolveClaudeConfig } from '../domain/types.js'
-import { ClaudeSdkTransport, buildScopedReadEnv, buildSubprocessEnv } from './sdk-transport.js'
+import { ClaudeSdkTransport, buildMcpServers, buildScopedReadEnv, buildSubprocessEnv } from './sdk-transport.js'
 
 describe('ClaudeSdkTransport env allowlist and configDir isolation', () => {
   it('filters out other providers credentials and cloud USE flags while preserving allowlisted vars and lowercase proxies', () => {
@@ -88,5 +94,38 @@ describe('ClaudeSdkTransport env allowlist and configDir isolation', () => {
       else process.env['CLAUDE_CONFIG_DIR'] = original
       rmSync(tempDir, { recursive: true, force: true })
     }
+  })
+
+  it('merges mcp-stdio toolAttachment into SDK mcpServers without mutating static config or subprocess env', () => {
+    const baseConfig: Record<string, unknown> = { existing: { type: 'stdio', command: 'echo' } }
+    const attachment = createResolvedToolAttachment(
+      {
+        bindingId: 'bind-sdk-1' as BindingId,
+        participantId: 'part-sdk-1' as ParticipantId,
+        toolsetRef: 'conductable.core' as ToolsetRef,
+        capabilityProfileRef: 'default' as CapabilityProfileRef,
+        epoch: 2,
+      },
+      {
+        kind: 'mcp-stdio',
+        serverName: 'conductable',
+        command: '/usr/bin/node',
+        args: ['mcp-bridge.mjs', '--stdio'],
+        env: { CONDUCTABLE_BINDING_TOKEN: 'ephemeral-tok', CONDUCTABLE_BROKER_URL: 'http://127.0.0.1:9999' },
+      },
+    )
+
+    const merged = buildMcpServers(baseConfig, attachment)
+    expect(merged).toEqual({
+      existing: { type: 'stdio', command: 'echo' },
+      conductable: {
+        type: 'stdio',
+        command: '/usr/bin/node',
+        args: ['mcp-bridge.mjs', '--stdio'],
+        env: { CONDUCTABLE_BINDING_TOKEN: 'ephemeral-tok', CONDUCTABLE_BROKER_URL: 'http://127.0.0.1:9999' },
+      },
+    })
+    expect(baseConfig['conductable']).toBeUndefined()
+    expect(buildMcpServers({})).toBeUndefined()
   })
 })

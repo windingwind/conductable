@@ -1,33 +1,38 @@
 /**
  * In-memory session state store and pagination helpers for `@conductable/provider-claude`.
  *
- * Separates session state transitions, ownership checks, and idempotency ledgers from transport
- * execution so `ClaudeRuntimeProvider` stays focused and under 300 lines.
+ * Separates session state transitions, ownership tracking, and transient correlation dedup from
+ * transport execution so `ClaudeRuntimeProvider` stays focused and under 500 lines.
+ * The durable business command ledger lives solely in `@conductable/session` (ADR-0007 §7).
  */
 import {
   asCursor,
   nowIsoTimestamp,
   type CommandReceiptV1,
-  type Page,
   type PageQueryV1,
+  type PageV1,
   type RequestId,
 } from '@conductable/api-v1/common'
-import type {
-  CreateSessionReceiptDataV1,
-  ExecutionRef,
-  HistoryEntryV1,
-  ObservationConfidence,
-  ObservationSource,
-  PendingRequest,
-  SessionActivity,
-  SessionConnectivity,
-  SessionLifecycle,
-  SessionObservation,
-  SessionOwnership,
-  SessionRef,
-  WorkspaceRef,
+import {
+  asNativeSessionId,
+  makeSessionRef,
+  type CreateSessionReceiptDataV1,
+  type ExecutionRef,
+  type HistoryEntryV1,
+  type ObservationConfidence,
+  type ObservationSource,
+  type OwnedSessionV1,
+  type PendingRequest,
+  type ProviderInstanceId,
+  type SessionActivity,
+  type SessionConnectivity,
+  type SessionLifecycle,
+  type SessionObservation,
+  type SessionOwnership,
+  type SessionRef,
+  type WorkspaceRef,
 } from '@conductable/api-v1/session'
-import type { ClaudeTurnHandle } from './types.js'
+import type { ClaudeTurnHandle, PersistedClaudeSession } from './types.js'
 
 /** Mutable internal session record tracked by `@conductable/provider-claude`. */
 export interface ClaudeSessionRecord {
@@ -59,11 +64,11 @@ export interface ClaudeSessionRecord {
   readonly localHistory: HistoryEntryV1[]
 }
 
-/** Stores session records and per-requestId idempotency receipts. */
+/** Stores session records and transient in-memory correlation receipts (never a business ledger). */
 export class ClaudeSessionStore {
   private readonly sessions = new Map<string, ClaudeSessionRecord>()
-  private readonly createReceipts = new Map<RequestId, CommandReceiptV1<CreateSessionReceiptDataV1>>()
-  private readonly commandReceipts = new Map<RequestId, CommandReceiptV1>()
+  private readonly createCorrelations = new Map<RequestId, CommandReceiptV1<CreateSessionReceiptDataV1>>()
+  private readonly commandCorrelations = new Map<RequestId, CommandReceiptV1>()
 
   /** Inserts or replaces a session record keyed by `ref.nativeId`. */
   set(record: ClaudeSessionRecord): void {
@@ -80,24 +85,90 @@ export class ClaudeSessionStore {
     return [...this.sessions.values()]
   }
 
-  /** Returns a cached `create` receipt for `requestId`, if already recorded. */
-  getCreateReceipt(requestId: RequestId): CommandReceiptV1<CreateSessionReceiptDataV1> | undefined {
-    return this.createReceipts.get(requestId)
+  /** Returns a transient `create` correlation receipt for `requestId`, if seen in this process. */
+  getCreateCorrelation(requestId: RequestId): CommandReceiptV1<CreateSessionReceiptDataV1> | undefined {
+    return this.createCorrelations.get(requestId)
   }
 
-  /** Caches a `create` receipt for idempotency. */
-  setCreateReceipt(requestId: RequestId, receipt: CommandReceiptV1<CreateSessionReceiptDataV1>): void {
-    this.createReceipts.set(requestId, receipt)
+  /** Records a transient `create` correlation receipt for in-flight/retry deduplication. */
+  setCreateCorrelation(requestId: RequestId, receipt: CommandReceiptV1<CreateSessionReceiptDataV1>): void {
+    this.createCorrelations.set(requestId, receipt)
   }
 
-  /** Returns a cached `execute` receipt for `requestId`, if already recorded. */
-  getCommandReceipt(requestId: RequestId): CommandReceiptV1 | undefined {
-    return this.commandReceipts.get(requestId)
+  /** Returns a transient `execute` correlation receipt for `requestId`, if seen in this process. */
+  getCommandCorrelation(requestId: RequestId): CommandReceiptV1 | undefined {
+    return this.commandCorrelations.get(requestId)
   }
 
-  /** Caches an `execute` receipt for idempotency. */
-  setCommandReceipt(requestId: RequestId, receipt: CommandReceiptV1): void {
-    this.commandReceipts.set(requestId, receipt)
+  /** Records a transient `execute` correlation receipt for in-flight/retry deduplication. */
+  setCommandCorrelation(requestId: RequestId, receipt: CommandReceiptV1): void {
+    this.commandCorrelations.set(requestId, receipt)
+  }
+
+  /** Clears transient correlation entries (called on provider dispose). */
+  clearCorrelations(): void {
+    this.createCorrelations.clear()
+    this.commandCorrelations.clear()
+  }
+}
+
+/** Creates a fresh internal `ClaudeSessionRecord` with idle execution state. */
+export function makeSessionRecord(params: {
+  readonly providerInstanceId: ProviderInstanceId
+  readonly nativeId: string
+  readonly workspace: WorkspaceRef
+  readonly ownership: SessionOwnership
+  readonly lifecycle: SessionLifecycle
+  readonly connectivity: SessionConnectivity
+  readonly hasInitializedSdk: boolean
+  readonly title?: string | null
+}): ClaudeSessionRecord {
+  return {
+    ref: makeSessionRef(params.providerInstanceId, asNativeSessionId(params.nativeId)),
+    hasInitializedSdk: params.hasInitializedSdk,
+    lifecycle: params.lifecycle,
+    ownership: params.ownership,
+    activity: 'idle',
+    connectivity: params.connectivity,
+    workspace: params.workspace,
+    title: params.title ?? null,
+    execution: null,
+    activeRequestId: null,
+    activeTurn: null,
+    turnCounter: 0,
+    localHistory: [],
+  }
+}
+
+/** Applies persisted `OwnedSessionV1` entries onto `store` without waking cold agents. */
+export function applyRestoredOwnership(
+  store: ClaudeSessionStore,
+  owned: readonly OwnedSessionV1[],
+  persistedById: ReadonlyMap<string, PersistedClaudeSession>,
+  providerInstanceId: ProviderInstanceId,
+  connectivity: SessionConnectivity,
+  fallbackWorkspace: WorkspaceRef,
+): void {
+  for (const item of owned) {
+    const existing = store.get(item.nativeId)
+    if (existing) {
+      existing.ownership = item.ownership
+      existing.hasInitializedSdk = item.nativeState === 'created'
+      continue
+    }
+    const disk = persistedById.get(item.nativeId)
+    store.set(
+      makeSessionRecord({
+        providerInstanceId,
+        nativeId: item.nativeId,
+        workspace: disk ? { rootPath: disk.cwd } : fallbackWorkspace,
+        ownership: item.ownership,
+        lifecycle: 'cold',
+        connectivity,
+        hasInitializedSdk: item.nativeState === 'created',
+        title: disk?.title ?? null,
+      }),
+    )
   }
 }
 
@@ -118,6 +189,7 @@ export function toSessionObservation(
     connectivity: record.connectivity,
     workspace: record.workspace,
     ...(record.execution ? { execution: record.execution } : {}),
+    nativeState: record.hasInitializedSdk ? 'created' : 'reserved',
     pendingRequests,
     ...(record.title !== null ? { title: record.title } : {}),
     observedAt: nowIsoTimestamp(),
@@ -125,12 +197,11 @@ export function toSessionObservation(
     confidence,
     generation,
     ...(sequence !== undefined ? { sequence } : {}),
-    ...(!record.hasInitializedSdk ? { metadata: { nativeSessionState: 'pending' } } : {}),
   }
 }
 
-/** Slices an array into a cursor-paginated `Page<T>` using numeric offset cursors. */
-export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): Page<T> {
+/** Slices an array into a cursor-paginated `PageV1<T>` using numeric offset cursors. */
+export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
   const offset = query?.cursor ? parseCursorOffset(query.cursor) : 0
   const limit = query?.limit && query.limit > 0 ? Math.floor(query.limit) : items.length || 50
   const slice = items.slice(offset, offset + limit)

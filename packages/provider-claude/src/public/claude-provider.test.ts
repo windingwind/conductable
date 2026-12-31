@@ -5,7 +5,16 @@
  */
 import { describe, expect, it } from 'vitest'
 import { asRequestId } from '@conductable/api-v1/common'
-import type { HistoryEntryV1, RuntimeEventV1, SessionRef } from '@conductable/api-v1/session'
+import type { BindingId, ParticipantId } from '@conductable/api-v1/organization'
+import {
+  asNativeSessionId,
+  createResolvedToolAttachment,
+  type CapabilityProfileRef,
+  type HistoryEntryV1,
+  type RuntimeEventV1,
+  type SessionRef,
+  type ToolsetRef,
+} from '@conductable/api-v1/session'
 import type {
   ClaudePermissionOutcome,
   ClaudeRuntimeTransport,
@@ -397,22 +406,27 @@ describe('ClaudeRuntimeProvider', () => {
     expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === 'reentrant-detach')).toHaveLength(1)
   })
 
-  it('M13: preserves pending provenance across rediscovery (uses sessionId on first SDK turn, resume thereafter)', async () => {
+  it('M13: preserves reserved provenance across rediscovery (uses sessionId on first SDK turn, resume thereafter)', async () => {
     const fake = makeFakeTransport()
     const provider1 = new ClaudeRuntimeProvider(fake.transport)
-    const ref = await createManaged(provider1, 'create-pending')
-    expect((await provider1.snapshot(ref)).metadata).toEqual({ nativeSessionState: 'pending' })
+    const receipt = await provider1.create({ requestId: asRequestId('create-pending'), workspace: { rootPath: '/tmp/ws' } })
+    expect(receipt.status).toBe('accepted')
+    expect(receipt.data?.nativeState).toBe('reserved')
+    const ref = receipt.data?.sessionRef
+    if (!ref) throw new Error('expected sessionRef')
+    expect((await provider1.snapshot(ref)).nativeState).toBe('reserved')
     fake.persisted.push({ nativeId: ref.nativeId, cwd: '/tmp/ws', pending: true })
     provider1.dispose()
 
     const provider2 = new ClaudeRuntimeProvider(fake.transport)
     const page = await provider2.discover({ workspaceRoot: '/tmp/ws' })
-    expect(page.items[0]?.metadata).toEqual({ nativeSessionState: 'pending' })
+    expect(page.items[0]?.nativeState).toBe('reserved')
     await provider2.execute(ref, { kind: 'resume', requestId: asRequestId('adopt-pending'), adopt: true })
     await provider2.execute(ref, { kind: 'send', requestId: asRequestId('first-turn'), content: 'hello' })
     await waitForIdle(provider2, ref)
     expect(fake.turns[0]?.params.sessionId).toBe(ref.nativeId)
     expect(fake.turns[0]?.params.resumeNativeId).toBeUndefined()
+    expect((await provider2.snapshot(ref)).nativeState).toBe('created')
 
     await provider2.execute(ref, { kind: 'send', requestId: asRequestId('second-turn'), content: 'again' })
     await waitForIdle(provider2, ref)
@@ -458,5 +472,124 @@ describe('ClaudeRuntimeProvider', () => {
     expect(receipt2.status).toBe('in-doubt')
     expect(receipt2.error?.code).toBe('IN_DOUBT')
     provider.dispose()
+  })
+
+  it('baseline: reports nativeState created on create(initialPrompt), advertises createEmpty + toolAttachment, and restores ownership incl. reserved', async () => {
+    const fake = makeFakeTransport()
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const desc = provider.describe()
+    expect(desc.supportedCapabilities).toContain('session.createEmpty')
+    expect(desc.supportedCapabilities).toContain('session.toolAttachment')
+
+    const created = await provider.create({
+      requestId: asRequestId('create-prompt-state'),
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hello',
+    })
+    expect(created.status).toBe('accepted')
+    expect(created.data?.nativeState).toBe('created')
+
+    const reservedId = asNativeSessionId('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+    const adoptedId = asNativeSessionId('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb')
+    fake.persisted.push({ nativeId: reservedId, cwd: '/tmp/ws-res', pending: true })
+    fake.persisted.push({ nativeId: adoptedId, cwd: '/tmp/ws-ado', pending: false })
+
+    const restarted = new ClaudeRuntimeProvider(fake.transport)
+    await restarted.restoreOwnership([
+      { nativeId: reservedId, ownership: 'managed', nativeState: 'reserved' },
+      { nativeId: adoptedId, ownership: 'adopted', nativeState: 'created' },
+    ])
+
+    const discovered = await restarted.discover()
+    const resObs = discovered.items.find((i) => i.ref.nativeId === reservedId)
+    const adoObs = discovered.items.find((i) => i.ref.nativeId === adoptedId)
+    expect(resObs?.ownership).toBe('managed')
+    expect(resObs?.nativeState).toBe('reserved')
+    expect(adoObs?.ownership).toBe('adopted')
+    expect(adoObs?.nativeState).toBe('created')
+    if (!resObs) throw new Error('expected restored reserved session')
+
+    await restarted.execute(resObs.ref, { kind: 'send', requestId: asRequestId('res-send-1'), content: 'first' })
+    await waitForIdle(restarted, resObs.ref)
+    const lastTwo = fake.turns.slice(-1)[0]
+    expect(lastTwo?.params.sessionId).toBe(reservedId)
+    expect(lastTwo?.params.resumeNativeId).toBeUndefined()
+
+    await restarted.execute(resObs.ref, { kind: 'send', requestId: asRequestId('res-send-2'), content: 'second' })
+    await waitForIdle(restarted, resObs.ref)
+    expect(fake.turns.at(-1)?.params.sessionId).toBeUndefined()
+    expect(fake.turns.at(-1)?.params.resumeNativeId).toBe(reservedId)
+
+    restarted.dispose()
+    await expect(
+      restarted.restoreOwnership([{ nativeId: reservedId, ownership: 'managed', nativeState: 'reserved' }]),
+    ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+  })
+
+  it('baseline: forwards per-dispatch mcp-stdio toolAttachment without leaking secrets into observations, receipts, or events', async () => {
+    const fake = makeFakeTransport()
+    const provider = new ClaudeRuntimeProvider(fake.transport)
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+
+    const secretToken = 'secret-binding-token-xyz'
+    const attachment = createResolvedToolAttachment(
+      {
+        bindingId: 'bind-1' as BindingId,
+        participantId: 'part-1' as ParticipantId,
+        toolsetRef: 'conductable.core' as ToolsetRef,
+        capabilityProfileRef: 'default' as CapabilityProfileRef,
+        epoch: 1,
+      },
+      {
+        kind: 'mcp-stdio',
+        serverName: 'conductable',
+        command: 'node',
+        args: ['bridge.mjs'],
+        env: { CONDUCTABLE_BINDING_TOKEN: secretToken, CONDUCTABLE_BROKER_URL: 'http://127.0.0.1:4321' },
+      },
+    )
+
+    const created = await provider.create(
+      { requestId: asRequestId('att-create'), workspace: { rootPath: '/tmp/ws' }, initialPrompt: 'hi' },
+      { toolAttachment: attachment },
+    )
+    expect(created.status).toBe('accepted')
+    const ref = created.data?.sessionRef
+    if (!ref) throw new Error('expected sessionRef')
+    await waitForIdle(provider, ref)
+    expect(fake.turns[0]?.params.toolAttachment).toBe(attachment)
+
+    const sendReceipt = await provider.execute(
+      ref,
+      { kind: 'send', requestId: asRequestId('att-send'), content: 'follow-up' },
+      { toolAttachment: attachment },
+    )
+    await waitForIdle(provider, ref)
+    expect(fake.turns[1]?.params.toolAttachment).toBe(attachment)
+
+    const obs = await provider.snapshot(ref)
+    const serialized = JSON.stringify({ created, sendReceipt, obs, events })
+    expect(serialized).not.toContain(secretToken)
+  })
+
+  it('baseline: converts raw transport errors into boundary-safe ConductableErrorV1 without leaking raw text', async () => {
+    const fake = makeFakeTransport()
+    const rawSecret = 'raw-native-crash-secret-path'
+    const failingTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      discoverPersisted: async () => {
+        throw new Error(rawSecret)
+      },
+      listHistory: async () => {
+        throw new Error(rawSecret)
+      },
+    }
+    const provider = new ClaudeRuntimeProvider(failingTransport)
+    const ref = await createManaged(provider, 'err-create')
+
+    await expect(provider.discover()).rejects.toMatchObject({ code: 'UNAVAILABLE', message: 'internal error' })
+    await expect(provider.history(ref)).rejects.toMatchObject({ code: 'UNAVAILABLE', message: 'internal error' })
+    await expect(provider.history(ref)).rejects.not.toMatchObject({ message: expect.stringContaining(rawSecret) })
   })
 })
