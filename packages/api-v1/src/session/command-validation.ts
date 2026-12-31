@@ -8,6 +8,7 @@ import {
   isNonEmptyString,
   isPlainRecord,
   ok,
+  validateJsonValue,
   validateStrictObject,
   type RequestId,
   type ValidationResult,
@@ -199,5 +200,9 @@ export function validateRuntimeCommand(value: unknown): ValidationResult<Runtime
   }
   const validator = COMMAND_VALIDATORS[kind]
   if (!validator) return fail(conductableError('INVALID', 'Unknown RuntimeCommandV1.kind'))
-  return validator(value)
+  const result = validator(value)
+  if (!result.ok) return result
+  // Every string must be digestible before a ledger reservation (ADR-0007 §7).
+  const digestible = validateJsonValue(result.value, `RuntimeCommandV1(${kind})`)
+  return digestible.ok ? result : digestible
 }
