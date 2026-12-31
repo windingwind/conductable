@@ -31,9 +31,10 @@ Send the ADR to the coordinator. `api-v1/session` is L1-owned: the coordinator d
 contract change once the ADR is accepted. Provider-side injection is done by L2/L3 in their packages.
 
 ## Must implement
-- Host-bound identity: credential minted per `{participantId, sessionRef, bindingEpoch}` from the
-  organization binding; sender resolved only from the credential at ingress; tool schemas have no
-  sender field. Revoked binding or old epoch → `FORBIDDEN`, live and after restart.
+- Host-bound identity: one credential per binding `{participantId, sessionRef, bindingEpoch}`, even
+  when sessions share one App Server (P0-A); sender **and** reader (`InboxQueryV1`,
+  `DeliveryStatusQueryV1`) resolved only from the credential at ingress; tool schemas have no sender
+  or reader field. Revoked binding or old epoch → `FORBIDDEN`, live and after restart.
 - Tools: `send`, `reply`, `ack`, `inbox`, `deliveryStatus` mapped 1:1 to `MessagingServiceV1`; requestId
   passthrough for dedupe; stable v1 error codes; untrusted content never changes authority.
 - DSH: native tool registration through the host's documented tool API; missing caller agent → reject.
@@ -44,7 +45,8 @@ contract change once the ADR is accepted. Provider-side injection is done by L2/
 
 ## Done when
 ADR-0006 accepted; MSG-03 real: DSH→Codex→Claude→DSH and the reverse ring via tools, no conductor
-turn, trace with real caller and delivery/ack (redacted); AUTH cases for forged sender, old epoch and
+turn, each hop answered by an actual `reply` linked by `replyTo`, and the redacted trace shows the real
+caller and accepted, delivered and processed-after-explicit-ack as distinct states; AUTH cases for forged sender, old epoch and
 revoked binding; E02 evidence recorded (or BLOCKED with evidence if a provider path is missing —
 never a passive-receive fallback).
 
