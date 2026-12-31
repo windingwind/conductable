@@ -20,7 +20,7 @@ const TOOLS = [
   {
     name: 'conductable_send_message',
     description:
-      'Send a direct message to another Conductable participant. Your sender identity is bound automatically by the Conductable host.',
+      'Send a direct message to another conductable participant. Your sender identity is bound automatically by the conductable host.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -34,7 +34,7 @@ const TOOLS = [
   },
   {
     name: 'conductable_read_inbox',
-    description: 'Read messages addressed to you in your Conductable inbox.',
+    description: 'Read messages addressed to you in your conductable inbox.',
     inputSchema: {
       type: 'object',
       properties: {},

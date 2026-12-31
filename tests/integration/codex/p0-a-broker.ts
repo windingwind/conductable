@@ -94,6 +94,19 @@ function writeJson(res: ServerResponse, statusCode: number, body: unknown): void
   res.end(text)
 }
 
+/** Typed broker error raised when the probe HTTP server cannot bind. */
+export class ProbeBrokerError extends Error {
+  /** Machine-readable broker error code. */
+  readonly code: string
+
+  /** Creates a typed probe broker error. */
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'ProbeBrokerError'
+    this.code = code
+  }
+}
+
 /** In-process loopback broker used by P0-A to test host-bound active tool communication. */
 export class P0AProbeBroker {
   private readonly server: Server
@@ -118,7 +131,7 @@ export class P0AProbeBroker {
       this.server.listen(0, '127.0.0.1', () => {
         const addr = this.server.address()
         if (!addr || typeof addr === 'string') {
-          reject(new Error('Failed to bind ephemeral loopback port'))
+          reject(new ProbeBrokerError('BIND_FAILED', 'Failed to bind ephemeral loopback port'))
           return
         }
         this.url = `http://127.0.0.1:${addr.port}`

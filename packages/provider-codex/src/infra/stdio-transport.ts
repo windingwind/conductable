@@ -1,8 +1,8 @@
 /**
  * Managed stdio child-process transport for the Codex App Server.
  *
- * Keeps process spawning and teardown separate from JSON-RPC framing so
- * `CodexAppServerClient` can be tested with in-memory stream fakes without mocks.
+ * Keeps process spawning, stderr draining, error propagation, and teardown separate
+ * from JSON-RPC framing so `CodexAppServerClient` can be tested with stream fakes.
  */
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
@@ -17,6 +17,8 @@ export interface CodexTransport {
   readonly stdout: Readable
   /** Optional diagnostic stderr stream from a child process. */
   readonly stderr?: Readable
+  /** Optional listener registration for process-level transport errors (e.g. spawn ENOENT). */
+  onError?(listener: (err: Error) => void): void
   /** Releases the underlying transport or terminates the owned child process; idempotent. */
   close(): void | Promise<void>
 }
@@ -36,7 +38,7 @@ export interface SpawnCodexOptions {
 }
 
 function terminateChild(child: ChildProcessByStdio<Writable, Readable, Readable>): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
     return Promise.resolve()
   }
   return new Promise((resolve) => {
@@ -72,13 +74,37 @@ export function spawnCodexAppServer(options: SpawnCodexOptions = {}): CodexTrans
   if (options.onStderr) {
     const onStderr = options.onStderr
     child.stderr.on('data', (chunk: Buffer) => onStderr(chunk.toString('utf8')))
+  } else {
+    // Always drain stderr so noisy child output cannot fill the OS pipe buffer and stall.
+    child.stderr.resume()
   }
+
+  const errorListeners = new Set<(err: Error) => void>()
+  let deferredError: Error | null = null
+  const dispatchError = (err: Error) => {
+    if (errorListeners.size === 0) {
+      deferredError = err
+      return
+    }
+    for (const listener of errorListeners) listener(err)
+  }
+
+  child.on('error', dispatchError)
+  child.stdin.on('error', dispatchError)
 
   let closed = false
   return {
     stdin: child.stdin,
     stdout: child.stdout,
     stderr: child.stderr,
+    onError(listener: (err: Error) => void): void {
+      errorListeners.add(listener)
+      if (deferredError) {
+        const err = deferredError
+        deferredError = null
+        listener(err)
+      }
+    },
     close(): Promise<void> {
       if (closed) return Promise.resolve()
       closed = true
