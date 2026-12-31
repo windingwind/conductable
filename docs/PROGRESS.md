@@ -26,3 +26,4 @@
 | 2026-12-31 | L2/L3 | M2 provider adapters (port 53e9252 / ef50856) | started | — | — |
 | 2026-12-31 | L4 | M2 DSH provider + P0-C/P0-D remote/P0-E | started | — | — |
 | 2026-12-31 | coord | per-lane assumption files | in review | — | — |
+| 2026-12-31 | coord | smoke dispatcher → lane drivers | in review | — | — |
