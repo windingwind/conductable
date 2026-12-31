@@ -130,12 +130,19 @@ export interface AckMessageReceiptV1 {
   readonly deduplicated: boolean
 }
 
-/** Query filter for `inbox`. */
+/** Query filter for `inbox`; requires host-bound authenticated `reader`. */
 export interface InboxQueryV1 {
+  readonly reader: AuthenticatedSenderV1
   readonly participantId: ParticipantId
   readonly scopeId?: ScopeId
   readonly states?: readonly DeliveryState[]
   readonly limit?: number
+}
+
+/** Query filter for `deliveryStatus`; requires host-bound authenticated `reader`. */
+export interface DeliveryStatusQueryV1 {
+  readonly reader: AuthenticatedSenderV1
+  readonly deliveryId: DeliveryId
 }
 
 /** Combined message + delivery item returned by `inbox`. */
@@ -198,7 +205,7 @@ export interface WakeupPolicyV1 {
 /** Public v1 query/command/registration service contract for messaging (spec pp.17, 26, 29). */
 export interface MessagingServiceV1 {
   query(name: 'inbox', params: InboxQueryV1): Promise<readonly InboxItemV1[]>
-  query(name: 'deliveryStatus', params: { readonly deliveryId: DeliveryId }): Promise<DeliveryRecordV1 | undefined>
+  query(name: 'deliveryStatus', params: DeliveryStatusQueryV1): Promise<DeliveryRecordV1 | undefined>
 
   command(name: 'send', sender: AuthenticatedSenderV1, params: SendMessageRequestV1): Promise<SendMessageReceiptV1>
   command(name: 'reply', sender: AuthenticatedSenderV1, params: ReplyMessageRequestV1): Promise<SendMessageReceiptV1>

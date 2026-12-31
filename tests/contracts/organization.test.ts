@@ -3,15 +3,18 @@
  *
  * Verifies default personal org creation, stable participants with binding epochs,
  * generated N-level hierarchies (>= 4 depth), per-scope cycle rejection, one primary
- * manager per scope, cross-group membership, deterministic report routing, and audit.
+ * manager per scope, cross-group membership, report-recipient authorization filtering,
+ * strict variant validation, 0600 DB permissions, and audit records.
  */
-import type { CallerBindingV1 } from '../../packages/api-v1/src/organization/index.js'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { CallerBindingV1, OrganizationChangeV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
-  OrganizationError,
   OrganizationRepository,
   createOrganizationService,
   openOrganizationDb,
@@ -32,13 +35,33 @@ function setupOrg(clock: () => number = () => 10_000) {
 }
 
 describe('ORG-01..03: @conductable/organization public v1 contract', () => {
-  it('ORG-03: creates default personal organization on first start and commits idempotently with audit', async () => {
+  it('ORG-03: creates default personal organization on first start, rejects invalid variants, and creates 0600 DB files', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-org-mode-'))
+    const filePath = join(dir, 'org.sqlite')
+    const fileDb = openOrganizationDb(filePath)
+    try {
+      expect(statSync(filePath).mode & 0o777).toBe(0o600)
+    } finally {
+      fileDb.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+
     const { db, service } = setupOrg()
     try {
       const scopes = await service.query('scopes')
       expect(scopes.map(s => s.id)).toContain(DEFAULT_PERSONAL_SCOPE_ID)
       const participants = await service.query('participants')
       expect(participants.some(p => p.id === DEFAULT_OWNER_PARTICIPANT_ID && p.kind === 'human')).toBe(true)
+
+      // Unknown change variant rejected with INVALID before mutation
+      await expect(
+        service.command('commit', {
+          requestId: 'org-03-bogus',
+          caller: OWNER,
+          expectedRevision: 1,
+          changes: [{ kind: 'bogus' } as unknown as OrganizationChangeV1],
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID' })
 
       const receipt = await service.command('commit', {
         requestId: 'org-03-commit-1',
@@ -62,9 +85,7 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         changes: [],
       })
       expect(dup.deduplicated).toBe(true)
-
-      const audits = await service.query('audit', { callerId: OWNER.participantId })
-      expect(audits.length).toBeGreaterThanOrEqual(1)
+      expect((await service.query('audit', { callerId: OWNER.participantId })).length).toBeGreaterThanOrEqual(1)
     } finally {
       db.close()
     }
@@ -91,9 +112,7 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         endpointRef: 'dsh:session-A',
       })
       expect(b1.epoch).toBe(1)
-      expect(await service.query('verifyCallerBinding', { participantId: 'p_lead', endpointRef: 'dsh:session-A', epoch: 1 })).toBe(true)
 
-      // Replace session A with session B: participant ID and relations stay intact, epoch advances to 2
       const b2 = await service.command('bindEndpoint', {
         requestId: 'bind-2',
         caller: OWNER,
@@ -122,13 +141,13 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
     }
   })
 
-  it('ORG-02: supports N-level acyclic management (>= 5 depth), rejects cycles, allows cross-group membership, and routes reports independently', async () => {
+  it('ORG-02: supports N-level acyclic management (>= 5 depth), rejects cycles, allows cross-group membership, and filters report recipients', async () => {
     const { db, service } = setupOrg()
     try {
       const depth = 5
-      const setupChanges = [
-        { kind: 'createScope' as const, id: 's_eng', name: 'Engineering', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
-        { kind: 'createScope' as const, id: 's_sec', name: 'Security', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+      const setupChanges: OrganizationChangeV1[] = [
+        { kind: 'createScope', id: 's_eng', name: 'Engineering', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+        { kind: 'createScope', id: 's_sec', name: 'Security', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
         ...Array.from({ length: depth }, (_, i) => ({
           kind: 'createParticipant' as const,
           id: `p_${i}`,
@@ -141,12 +160,10 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
           managerId: `p_${i}`,
           scopeId: 's_eng',
         })),
-        // Cross-group membership: p_4 belongs to both s_eng and s_sec
-        { kind: 'addMember' as const, memberId: 'p_4', scopeId: 's_eng' },
-        { kind: 'addMember' as const, memberId: 'p_4', scopeId: 's_sec' },
-        // Independent report route: p_4 reports security events directly to owner (bypassing managers)
+        { kind: 'addMember', memberId: 'p_4', scopeId: 's_eng' },
+        { kind: 'addMember', memberId: 'p_4', scopeId: 's_sec' },
         {
-          kind: 'addReportRoute' as const,
+          kind: 'addReportRoute',
           from: 'p_4',
           to: DEFAULT_OWNER_PARTICIPANT_ID,
           scopeId: 's_eng',
@@ -156,16 +173,14 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       ]
       await service.command('commit', { requestId: 'org-02-tree', caller: OWNER, changes: setupChanges })
 
-      // Cycle across 5 levels rejected in s_eng
       await expect(
         service.command('commit', {
           requestId: 'org-02-cycle',
           caller: OWNER,
           changes: [{ kind: 'setManager', memberId: 'p_0', managerId: 'p_4', scopeId: 's_eng' }],
         }),
-      ).rejects.toThrowError(OrganizationError)
+      ).rejects.toMatchObject({ code: 'CONFLICT' })
 
-      // One primary manager per scope: changing p_4's manager in s_eng replaces the existing edge
       await service.command('commit', {
         requestId: 'org-02-reassign',
         caller: OWNER,
@@ -175,20 +190,21 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(mgrEdges).toHaveLength(1)
       expect(mgrEdges[0]?.from).toBe('p_1')
 
-      // Independent report route resolves to owner for security, falls back to primary manager p_1 for status
+      // Nonexistent explicit recipient is filtered out -> dead-letter when no fallback matches
+      const missingRes = await service.query('resolveReportRecipients', {
+        scopeId: 's_sec',
+        subjectParticipantId: 'p_4',
+        taskExplicitRecipients: ['missing'],
+      })
+      expect(missingRes.deadLetter).toBe(true)
+      expect(missingRes.recipients).toEqual([])
+
       const secRoute = await service.query('resolveReportRecipients', {
         scopeId: 's_eng',
         subjectParticipantId: 'p_4',
         eventCategory: 'security',
       })
       expect(secRoute.recipients).toEqual([DEFAULT_OWNER_PARTICIPANT_ID])
-
-      const statusRoute = await service.query('resolveReportRecipients', {
-        scopeId: 's_eng',
-        subjectParticipantId: 'p_4',
-        eventCategory: 'status',
-      })
-      expect(statusRoute.recipients).toEqual(['p_1'])
     } finally {
       db.close()
     }

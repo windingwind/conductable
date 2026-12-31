@@ -1,8 +1,9 @@
 /**
  * Pure wakeup policy evaluation for `@conductable/messaging`.
  *
- * Enforces hop limits (anti-loop), per-participant cooldown, batching window,
- * wakeup budgets, and default queueing when the target is already running (spec p.26).
+ * Enforces hop limits (anti-loop), per-participant cooldown, first-enqueue-anchored
+ * batching window, wakeup budgets, and default queueing when the target is running
+ * (spec p.26).
  */
 import type { DeliveryMode, WakeupPolicyV1 } from '@conductable/api-v1/messaging'
 
@@ -23,6 +24,8 @@ export interface WakeupDecisionInput {
   readonly deliveryMode: DeliveryMode
   readonly hopCount: number
   readonly targetRunning: boolean
+  /** Timestamp when the message was first enqueued; anchors batch window expiry. */
+  readonly enqueuedAt: number
   readonly lastWakeAt?: number
   readonly recentWakeCount: number
   readonly now: number
@@ -54,7 +57,10 @@ export function decideWakeup(input: WakeupDecisionInput): WakeupDecision {
     return { kind: 'batch', deferUntil: input.lastWakeAt + policy.cooldownMs, reason: 'cooldown-active' }
   }
   if (input.deliveryMode === 'batch') {
-    return { kind: 'batch', deferUntil: input.now + policy.batchWindowMs, reason: 'batch-window' }
+    const batchReadyAt = input.enqueuedAt + policy.batchWindowMs
+    if (input.now < batchReadyAt) {
+      return { kind: 'batch', deferUntil: batchReadyAt, reason: 'batch-window' }
+    }
   }
   return { kind: 'wake' }
 }

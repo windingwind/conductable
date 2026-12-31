@@ -54,9 +54,17 @@ function loadManagesEdges(db: DatabaseSync, scopeId: ScopeId): ManagesEdge[] {
   return rows.map(r => ({ scopeId: r.scope_id, managerId: r.from_id, memberId: r.to_id }))
 }
 
+const VALID_PARTICIPANT_KINDS = new Set(['agent', 'human', 'service'])
+const VALID_GRANT_EFFECTS = new Set(['allow', 'deny'])
+
 function applyCreateParticipant(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'createParticipant' }>): void {
   const id = c.id ?? `p_${randomUUID()}`
-  if (c.name.trim().length === 0) throw new OrganizationError('INVALID', 'participant name must not be empty')
+  if (!VALID_PARTICIPANT_KINDS.has(c.participantKind)) {
+    throw new OrganizationError('INVALID', `invalid participantKind: ${String(c.participantKind)}`)
+  }
+  if (typeof c.name !== 'string' || c.name.trim().length === 0) {
+    throw new OrganizationError('INVALID', 'participant name must not be empty')
+  }
   ctx.db
     .prepare('INSERT INTO participants (id, kind, name, rev, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)')
     .run(id, c.participantKind, c.name, ctx.now, ctx.now)
@@ -140,17 +148,23 @@ function applyAddReportRoute(ctx: ApplyContext, c: Extract<OrganizationChangeV1,
 
 function applyGrantCapability(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'grantCapability' }>): void {
   const id = c.id ?? `gr_${randomUUID()}`
+  const effect = c.effect ?? 'allow'
+  if (!VALID_GRANT_EFFECTS.has(effect)) throw new OrganizationError('INVALID', `invalid grant effect: ${String(effect)}`)
+  if (typeof c.capability !== 'string' || c.capability.trim().length === 0) {
+    throw new OrganizationError('INVALID', 'grant capability must not be empty')
+  }
   const principalId = resolveRef(ctx.refs, c.principalId)
   const scopeId = resolveRef(ctx.refs, c.scopeId)
   ctx.db
     .prepare(
       'INSERT INTO grants (id, principal_id, capability, scope_id, resource_ref, effect, expires_at, granted_by, rev, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)',
     )
-    .run(id, principalId, c.capability, scopeId, c.resourceRef ?? null, c.effect ?? 'allow', c.expiresAt ?? null, ctx.callerId, ctx.now)
+    .run(id, principalId, c.capability, scopeId, c.resourceRef ?? null, effect, c.expiresAt ?? null, ctx.callerId, ctx.now)
 }
 
-/** Apply a single `OrganizationChangeV1` inside an active transaction. */
+/** Apply a single `OrganizationChangeV1` inside an active transaction, rejecting unknown variants. */
 export function applyOrganizationChange(ctx: ApplyContext, change: OrganizationChangeV1): void {
+  if (!change || typeof change !== 'object') throw new OrganizationError('INVALID', 'change must be an object')
   switch (change.kind) {
     case 'createParticipant': applyCreateParticipant(ctx, change); return
     case 'updateParticipant': applyUpdateParticipant(ctx, change); return
@@ -167,5 +181,9 @@ export function applyOrganizationChange(ctx: ApplyContext, change: OrganizationC
     case 'revokeGrant':
       ctx.db.prepare('DELETE FROM grants WHERE id = ?').run(change.grantId)
       return
+    default: {
+      const unknownKind = (change as { kind?: unknown }).kind
+      throw new OrganizationError('INVALID', `unknown organization change kind: ${String(unknownKind)}`, { kind: unknownKind })
+    }
   }
 }

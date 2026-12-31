@@ -107,6 +107,8 @@ export interface ReportResolutionInput {
   readonly eventCategory?: string
   readonly taskRequesterId?: ParticipantId
   readonly taskExplicitRecipients?: readonly ParticipantId[]
+  /** Optional predicate filtering candidates for existence and read authorization. */
+  readonly isAuthorizedRecipient?: (participantId: ParticipantId) => boolean
 }
 
 function matchesCategory(rel: RelationV1, eventCategory?: string): boolean {
@@ -127,7 +129,13 @@ function sortRoutes(routes: readonly RelationV1[]): RelationV1[] {
   })
 }
 
-function addUnique(target: ParticipantId[], seen: Set<ParticipantId>, id: ParticipantId): void {
+function addAuthorizedUnique(
+  target: ParticipantId[],
+  seen: Set<ParticipantId>,
+  id: ParticipantId,
+  isAuthorized?: (participantId: ParticipantId) => boolean,
+): void {
+  if (isAuthorized && !isAuthorized(id)) return
   if (!seen.has(id)) {
     seen.add(id)
     target.push(id)
@@ -141,13 +149,15 @@ function addUnique(target: ParticipantId[], seen: Set<ParticipantId>, id: Partic
  * 3. Scope report routes (nearest scope first, sorted by priority DESC then stable ID ASC)
  * 4. Task requester
  * 5. Primary manager of subject in scope lineage
- * Returns `deadLetter: true` when no recipient matches (never silently drops).
+ * Candidates are filtered for existence and authorization before selecting fallbacks;
+ * returns `deadLetter: true` when no authorized recipient matches (never silently drops).
  */
 export function resolveReportRecipients(input: ReportResolutionInput): ReportResolutionResultV1 {
   const lineage = scopeLineage(input.scopes, input.scopeId)
   const recipients: ParticipantId[] = []
   const seen = new Set<ParticipantId>()
   const reasons: string[] = []
+  const add = (id: ParticipantId) => addAuthorizedUnique(recipients, seen, id, input.isAuthorizedRecipient)
 
   const matchingRoutes = (scopeId: ScopeId, mandatoryOnly: boolean): RelationV1[] =>
     sortRoutes(
@@ -163,32 +173,34 @@ export function resolveReportRecipients(input: ReportResolutionInput): ReportRes
 
   for (const sId of lineage) {
     for (const rel of matchingRoutes(sId, true)) {
-      addUnique(recipients, seen, rel.to)
-      reasons.push(`mandatory-human-review:${sId}`)
+      const before = recipients.length
+      add(rel.to)
+      if (recipients.length > before) reasons.push(`mandatory-human-review:${sId}`)
     }
   }
   if (input.taskExplicitRecipients && input.taskExplicitRecipients.length > 0) {
-    for (const id of input.taskExplicitRecipients) addUnique(recipients, seen, id)
-    reasons.push('task-explicit')
+    const before = recipients.length
+    for (const id of input.taskExplicitRecipients) add(id)
+    if (recipients.length > before) reasons.push('task-explicit')
   }
   for (const sId of lineage) {
-    const routes = matchingRoutes(sId, false)
-    if (routes.length > 0) {
-      for (const rel of routes) addUnique(recipients, seen, rel.to)
-      reasons.push(`scope-route:${sId}`)
-    }
+    const before = recipients.length
+    for (const rel of matchingRoutes(sId, false)) add(rel.to)
+    if (recipients.length > before) reasons.push(`scope-route:${sId}`)
   }
   if (recipients.length === 0 && input.taskRequesterId) {
-    addUnique(recipients, seen, input.taskRequesterId)
-    reasons.push('task-requester')
+    add(input.taskRequesterId)
+    if (recipients.length > 0) reasons.push('task-requester')
   }
   if (recipients.length === 0) {
     for (const sId of lineage) {
       const mgr = input.relations.find(r => r.kind === 'manages' && r.scopeId === sId && r.to === input.subjectParticipantId)
       if (mgr) {
-        addUnique(recipients, seen, mgr.from)
-        reasons.push(`primary-manager:${sId}`)
-        break
+        add(mgr.from)
+        if (recipients.length > 0) {
+          reasons.push(`primary-manager:${sId}`)
+          break
+        }
       }
     }
   }

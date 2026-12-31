@@ -1,6 +1,6 @@
 /**
  * Colocated unit tests for wakeup policy decisions (hop limit, cooldown,
- * batching, per-participant budget, and running-target queueing).
+ * first-enqueue-anchored batching, per-participant budget, and running-target queueing).
  */
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_WAKEUP_POLICY, decideWakeup } from './wakeup.js'
@@ -12,6 +12,7 @@ describe('decideWakeup', () => {
       deliveryMode: 'wake',
       hopCount: 4,
       targetRunning: false,
+      enqueuedAt: 10_000,
       recentWakeCount: 0,
       now: 10_000,
     })
@@ -24,6 +25,7 @@ describe('decideWakeup', () => {
       deliveryMode: 'wake',
       hopCount: 0,
       targetRunning: true,
+      enqueuedAt: 10_000,
       recentWakeCount: 0,
       now: 10_000,
     })
@@ -34,43 +36,46 @@ describe('decideWakeup', () => {
       deliveryMode: 'wake',
       hopCount: 0,
       targetRunning: false,
+      enqueuedAt: 10_000,
       recentWakeCount: 5,
       now: 10_000,
     })
     expect(overBudget).toEqual({ kind: 'queue_inbox', reason: 'wakeup-budget-exhausted' })
   })
 
-  it('batches during cooldown or batch delivery mode and wakes otherwise', () => {
+  it('anchors batch window to enqueuedAt and releases once elapsed', () => {
     const cooldown = decideWakeup({
       policy: DEFAULT_WAKEUP_POLICY,
       deliveryMode: 'wake',
       hopCount: 0,
       targetRunning: false,
+      enqueuedAt: 10_000,
       lastWakeAt: 8_000,
       recentWakeCount: 1,
       now: 10_000,
     })
     expect(cooldown).toEqual({ kind: 'batch', deferUntil: 13_000, reason: 'cooldown-active' })
 
-    const batchMode = decideWakeup({
+    const batchDeferred = decideWakeup({
       policy: DEFAULT_WAKEUP_POLICY,
       deliveryMode: 'batch',
       hopCount: 0,
       targetRunning: false,
+      enqueuedAt: 10_000,
       recentWakeCount: 0,
-      now: 10_000,
+      now: 10_500,
     })
-    expect(batchMode).toEqual({ kind: 'batch', deferUntil: 12_000, reason: 'batch-window' })
+    expect(batchDeferred).toEqual({ kind: 'batch', deferUntil: 12_000, reason: 'batch-window' })
 
-    const wake = decideWakeup({
+    const batchReleased = decideWakeup({
       policy: DEFAULT_WAKEUP_POLICY,
-      deliveryMode: 'wake',
-      hopCount: 1,
+      deliveryMode: 'batch',
+      hopCount: 0,
       targetRunning: false,
-      lastWakeAt: 1_000,
-      recentWakeCount: 1,
-      now: 10_000,
+      enqueuedAt: 10_000,
+      recentWakeCount: 0,
+      now: 12_000,
     })
-    expect(wake).toEqual({ kind: 'wake' })
+    expect(batchReleased).toEqual({ kind: 'wake' })
   })
 })

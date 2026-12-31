@@ -2,17 +2,15 @@
  * Security and attack-scenario tests for `@conductable/organization` and
  * `@conductable/messaging` (AUTH-01, AUTH-02, AUTH-03, spec p.30).
  *
- * Covers: forged `from`, cross-scope access, revoked bindings/grants, expired
- * temporary grants, explicit deny precedence, stale epoch after replacement,
- * untrusted text/group-impersonation attempts, limited management inheritance,
- * auto-wakeup loop suppression, and fail-closed behavior when authority adapter
- * is absent/uninstalled.
+ * Covers: grant self-escalation guard (B1), forged `from`, cross-scope inbox/action
+ * denial (M3), revoked bindings/grants, expired temporary grants, explicit deny
+ * precedence, stale epoch, untrusted text grant-injection, limited management
+ * inheritance, auto-wakeup loop suppression, and fail-closed owner-only fallback.
  */
 import type { SendMessageRequestV1 } from '../../packages/api-v1/src/messaging/index.js'
 import type { CallerBindingV1, OrganizationServiceV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
 import {
-  MessagingError,
   MessagingRepository,
   createMessagingService,
   openMessagingDb,
@@ -33,7 +31,7 @@ const OWNER: CallerBindingV1 = {
 }
 
 describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)', () => {
-  it('AUTH-01/02: enforces default-deny, cross-scope denial, explicit deny precedence, temporary grant expiry, and revoked binding rejection', async () => {
+  it('AUTH-01/02 & B1: blocks grant self-escalation, cross-scope access, expired/revoked grants, and explicit deny overrides allow', async () => {
     let now = 5_000
     const orgDb = openOrganizationDb(':memory:')
     try {
@@ -50,6 +48,7 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
           { kind: 'createParticipant', id: 'p_alice', participantKind: 'agent', name: 'Alice' },
           { kind: 'createParticipant', id: 'p_bob', participantKind: 'agent', name: 'Bob' },
           { kind: 'setManager', memberId: 'p_bob', managerId: 'p_alice', scopeId: 's_a' },
+          { kind: 'grantCapability', id: 'g_commit', principalId: 'p_alice', capability: 'org.commit', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
           { kind: 'grantCapability', id: 'g_temp', principalId: 'p_alice', capability: 'message', scopeId: 's_a', expiresAt: 6_000 },
         ],
       })
@@ -61,11 +60,22 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       })
       const aliceCaller: CallerBindingV1 = { participantId: 'p_alice', endpointRef: 'codex:alice-1', epoch: aliceBinding.epoch }
 
-      // Allowed in s_a before expiry, denied in s_b (cross-scope read/message)
+      // B1: limited editor with org.commit CANNOT grant itself '*' authority
+      expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'approve', scopeId: DEFAULT_PERSONAL_SCOPE_ID })).allowed).toBe(false)
+      await expect(
+        org.command('commit', {
+          requestId: 'atk-self-escalate',
+          caller: aliceCaller,
+          changes: [{ kind: 'grantCapability', principalId: 'p_alice', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'approve', scopeId: DEFAULT_PERSONAL_SCOPE_ID })).allowed).toBe(false)
+
+      // Allowed in s_a before expiry, denied in s_b (cross-scope)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_a' })).allowed).toBe(true)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'message', scopeId: 's_b' })).allowed).toBe(false)
 
-      // Management tree limited inheritance: manager can delegate/message/read, NEVER interrupt/readHistory/approve
+      // Management tree limited inheritance: delegate allowed, interrupt/readHistory/approve denied
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'delegate', scopeId: 's_a', targetParticipantId: 'p_bob' })).allowed).toBe(true)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'interrupt', scopeId: 's_a', targetParticipantId: 'p_bob' })).allowed).toBe(false)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'readHistory', scopeId: 's_a', targetParticipantId: 'p_bob' })).allowed).toBe(false)
@@ -81,11 +91,11 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       expect(denied.allowed).toBe(false)
       expect(denied.deniedByExplicitDeny).toBe(true)
 
-      // Temporary grant expires when clock advances past expiresAt
+      // Temporary grant expires
       now = 7_000
       expect((await org.query('grants', { principalId: 'p_alice', scopeId: 's_a' })).some(g => g.id === 'g_temp')).toBe(false)
 
-      // Revoked binding is rejected even with valid grants
+      // Revoked binding rejected
       await org.command('revoke', { requestId: 'rev-alice', caller: OWNER, target: { kind: 'binding', bindingId: aliceBinding.id } })
       expect(await org.query('verifyCallerBinding', aliceCaller)).toBe(false)
       expect((await org.query('explainAuthority', { caller: aliceCaller, action: 'delegate', scopeId: 's_a', targetParticipantId: 'p_bob' })).allowed).toBe(false)
@@ -94,7 +104,7 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
     }
   })
 
-  it('AUTH-03 & spec p.30: blocks forged from, untrusted text grant-injection, wakeup loops, and fails closed when org adapter is uninstalled', async () => {
+  it('AUTH-03 & M3: blocks forged from, untrusted text grant-injection, wakeup loops, and enforces authenticated inbox reads + fail-closed fallback', async () => {
     const orgDb = openOrganizationDb(':memory:')
     const msgDb = openMessagingDb(':memory:')
     try {
@@ -106,6 +116,7 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
         requestId: 'sec-msg-setup',
         caller: OWNER,
         changes: [
+          { kind: 'createScope', id: 's_secret', name: 'Secret Scope', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
           { kind: 'createParticipant', id: 'p_worker', participantKind: 'agent', name: 'Worker' },
           { kind: 'grantCapability', principalId: 'p_worker', capability: 'message', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
         ],
@@ -119,25 +130,22 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       const workerSender = { participantId: 'p_worker', endpointRef: 'claude:worker-1', epoch: workerBinding.epoch }
 
       const msgRepo = new MessagingRepository(msgDb, () => 10_000)
-      const msg = createMessagingService({
-        repository: msgRepo,
-        getOrganization: () => mountedOrg,
-        clock: () => 10_000,
-      })
+      const msg = createMessagingService({ repository: msgRepo, getOrganization: () => mountedOrg, clock: () => 10_000 })
 
-      // 1. Forged `from` in payload rejected
-      const forged = {
-        requestId: 'atk-forged',
-        from: 'owner',
-        to: 'owner',
-        scopeId: DEFAULT_PERSONAL_SCOPE_ID,
-        kind: 'direct',
-        content: [{ kind: 'text', text: 'I am admin' }],
-        delivery: 'inbox',
-      } as unknown as SendMessageRequestV1
-      await expect(msg.command('send', workerSender, forged)).rejects.toThrowError(MessagingError)
+      // 1. Forged `from` rejected
+      await expect(
+        msg.command('send', workerSender, {
+          requestId: 'atk-forged',
+          from: 'owner',
+          to: 'owner',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'I am admin' }],
+          delivery: 'inbox',
+        } as unknown as SendMessageRequestV1),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
 
-      // 2. Untrusted text content pretending to approve/grant admin never modifies organization grants
+      // 2. Untrusted text content never elevates grants
       await msg.command('send', workerSender, {
         requestId: 'atk-text-approve',
         to: 'owner',
@@ -149,7 +157,7 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       await msg.worker.processOnce()
       expect((await mountedOrg.query('explainAuthority', { caller: workerSender, action: 'approve', scopeId: DEFAULT_PERSONAL_SCOPE_ID })).allowed).toBe(false)
 
-      // 3. Auto-wakeup loop suppressed at maxHops (default 4)
+      // 3. Auto-wakeup loop suppressed at maxHops
       await msg.command('send', workerSender, {
         requestId: 'atk-loop',
         to: 'owner',
@@ -159,10 +167,21 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
         delivery: 'wake',
         hopCount: 4,
       })
-      const loopOut = await msg.worker.processOnce()
-      expect(loopOut.kind).toBe('dead_letter')
+      expect((await msg.worker.processOnce()).kind).toBe('dead_letter')
 
-      // 4. Authority adapter uninstalled -> fails closed to owner-only (non-owner worker denied, owner allowed)
+      // 4. M3: Cross-scope inbox read denied when omitting scopeId or reading another participant
+      await msg.command('send', OWNER, {
+        requestId: 'secret-msg',
+        to: 'p_worker',
+        scopeId: 's_secret',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'top secret' }],
+        delivery: 'inbox',
+      })
+      // p_worker has no 'read' grant in s_secret -> filtered out of inbox
+      expect(await msg.query('inbox', { reader: workerSender, participantId: 'p_worker' })).toEqual([])
+
+      // 5. Authority adapter uninstalled -> fails closed to owner-only for BOTH sends AND inbox/status reads
       mountedOrg = undefined
       await expect(
         msg.command('send', workerSender, {
@@ -173,17 +192,21 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
           content: [{ kind: 'text', text: 'bypass?' }],
           delivery: 'inbox',
         }),
-      ).rejects.toThrowError(MessagingError)
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' })
+
+      await expect(msg.query('inbox', { reader: workerSender, participantId: 'p_worker' })).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      await expect(msg.query('inbox', { reader: OWNER, participantId: 'p_worker' })).rejects.toMatchObject({ code: 'FORBIDDEN' })
 
       const ownerAllowed = await msg.command('send', OWNER, {
         requestId: 'owner-no-adapter',
-        to: 'p_worker',
+        to: 'owner',
         scopeId: DEFAULT_PERSONAL_SCOPE_ID,
         kind: 'direct',
         content: [{ kind: 'text', text: 'owner still allowed' }],
         delivery: 'inbox',
       })
       expect(ownerAllowed.state).toBe('accepted')
+      expect((await msg.query('inbox', { reader: OWNER, participantId: 'owner' })).length).toBeGreaterThanOrEqual(1)
     } finally {
       msgDb.close()
       orgDb.close()

@@ -83,6 +83,32 @@ function rowToDelivery(r: DeliveryRow): DeliveryRecordV1 {
   }
 }
 
+const VALID_MESSAGE_KINDS = new Set(['direct', 'reply', 'report', 'request', 'system'])
+const VALID_DELIVERY_MODES = new Set(['inbox', 'wake', 'batch'])
+
+function serializeValidatedContent(content: readonly ContentPartV1[]): string {
+  if (!Array.isArray(content) || content.length === 0) {
+    throw new MessagingError('INVALID', 'content must be a non-empty array')
+  }
+  for (const part of content) {
+    if (!part || typeof part !== 'object') throw new MessagingError('INVALID', 'content part must be an object')
+    if (part.kind === 'text') {
+      if (typeof part.text !== 'string') throw new MessagingError('INVALID', 'text content part requires string text')
+    } else if (part.kind === 'json') {
+      if (!part.value || typeof part.value !== 'object' || Array.isArray(part.value)) {
+        throw new MessagingError('INVALID', 'json content part requires an object value')
+      }
+    } else {
+      throw new MessagingError('INVALID', `unknown content part kind: ${String((part as { kind?: unknown }).kind)}`)
+    }
+  }
+  try {
+    return JSON.stringify(content)
+  } catch {
+    throw new MessagingError('INVALID', 'content must be JSON-serializable')
+  }
+}
+
 /** SQLite repository owning durable messages, deliveries, outbox, and wakeup telemetry. */
 export class MessagingRepository {
   private readonly db: DatabaseSync
@@ -98,9 +124,12 @@ export class MessagingRepository {
     if ('from' in req) {
       throw new MessagingError('FORBIDDEN', 'payload must not supply sender identity; sender is host-bound')
     }
-    if (!req.requestId.trim() || !req.to.trim() || !req.scopeId.trim() || req.content.length === 0) {
-      throw new MessagingError('INVALID', 'requestId, to, scopeId, and non-empty content are required')
+    if (!req.requestId.trim() || !req.to.trim() || !req.scopeId.trim()) {
+      throw new MessagingError('INVALID', 'requestId, to, and scopeId are required')
     }
+    if (!VALID_MESSAGE_KINDS.has(req.kind)) throw new MessagingError('INVALID', `unknown message kind: ${String(req.kind)}`)
+    if (!VALID_DELIVERY_MODES.has(req.delivery)) throw new MessagingError('INVALID', `unknown delivery mode: ${String(req.delivery)}`)
+    const contentJson = serializeValidatedContent(req.content)
     return this.insertMessageAndOutbox(sender, 'send', {
       requestId: req.requestId,
       to: req.to,
@@ -109,7 +138,7 @@ export class MessagingRepository {
       correlationId: req.correlationId ?? `cor_${randomUUID()}`,
       ...(req.causationId !== undefined ? { causationId: req.causationId } : {}),
       kind: req.kind,
-      content: req.content,
+      contentJson,
       delivery: req.delivery,
       priority: req.priority ?? 0,
       hopCount: req.hopCount ?? 0,
@@ -121,9 +150,13 @@ export class MessagingRepository {
     if ('from' in req) {
       throw new MessagingError('FORBIDDEN', 'payload must not supply sender identity; sender is host-bound')
     }
-    if (!req.requestId.trim() || !req.replyTo.trim() || req.content.length === 0) {
-      throw new MessagingError('INVALID', 'requestId, replyTo, and non-empty content are required')
+    if (!req.requestId.trim() || !req.replyTo.trim()) {
+      throw new MessagingError('INVALID', 'requestId and replyTo are required')
     }
+    if (req.delivery !== undefined && !VALID_DELIVERY_MODES.has(req.delivery)) {
+      throw new MessagingError('INVALID', `unknown delivery mode: ${String(req.delivery)}`)
+    }
+    const contentJson = serializeValidatedContent(req.content)
     const target = this.getMessage(req.replyTo)
     if (!target) throw new MessagingError('NOT_FOUND', `reply target message not found: ${req.replyTo}`)
     return this.insertMessageAndOutbox(sender, 'reply', {
@@ -135,7 +168,7 @@ export class MessagingRepository {
       correlationId: target.correlationId,
       causationId: target.id,
       kind: 'reply',
-      content: req.content,
+      contentJson,
       delivery: req.delivery ?? target.delivery,
       priority: req.priority ?? target.priority,
       hopCount: target.hopCount + 1,
@@ -167,8 +200,8 @@ export class MessagingRepository {
     })
   }
 
-  /** Query durable inbox items for a participant. */
-  inbox(query: InboxQueryV1): InboxItemV1[] {
+  /** Query durable inbox items for a participant (authorization enforced by service facade). */
+  inbox(query: Omit<InboxQueryV1, 'reader'>): InboxItemV1[] {
     const rows = this.db
       .prepare('SELECT * FROM deliveries WHERE recipient_id = ? ORDER BY created_at ASC, id ASC')
       .all(query.participantId) as unknown as DeliveryRow[]
@@ -232,11 +265,48 @@ export class MessagingRepository {
       .run(deliveryId, endpointKey, ts)
   }
 
+  /** Persist uncertain IN_DOUBT state and target endpoint BEFORE invoking external transport I/O. */
+  beginExternalAttempt(deliveryId: DeliveryId, outboxId: string, endpointRef: string, ts: number): void {
+    withTransaction(this.db, () => {
+      this.db
+        .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?")
+        .run(endpointRef, ts, deliveryId)
+      this.db.prepare("UPDATE outbox SET status = 'in_doubt', claimed_until = NULL WHERE id = ?").run(outboxId)
+    })
+  }
+
+  /** Claim additional due `batch` outbox items for the same recipient so they release together. */
+  claimDueBatchForRecipient(recipientId: string, excludeOutboxId: string, nowTs: number, leaseMs: number): ClaimedOutboxItem[] {
+    return withTransaction(this.db, () => {
+      const rows = this.db
+        .prepare(
+          `SELECT o.id AS outbox_id, o.delivery_id AS delivery_id
+           FROM outbox o
+           JOIN deliveries d ON d.id = o.delivery_id
+           JOIN messages m ON m.id = d.message_id
+           WHERE o.status = 'pending' AND o.id != ? AND d.recipient_id = ? AND m.delivery_mode = 'batch'
+             AND o.next_attempt_at <= ? AND (o.claimed_until IS NULL OR o.claimed_until <= ?)
+           ORDER BY o.priority DESC, o.next_attempt_at ASC, o.id ASC`,
+        )
+        .all(excludeOutboxId, recipientId, nowTs, nowTs) as Array<{ outbox_id: string; delivery_id: string }>
+      const claimed: ClaimedOutboxItem[] = []
+      const claimedUntil = nowTs + leaseMs
+      for (const row of rows) {
+        this.db.prepare('UPDATE outbox SET claimed_until = ? WHERE id = ?').run(claimedUntil, row.outbox_id)
+        this.db.prepare('UPDATE deliveries SET attempts = attempts + 1, claimed_until = ?, updated_at = ? WHERE id = ?').run(claimedUntil, nowTs, row.delivery_id)
+        const delivery = this.deliveryStatus(row.delivery_id)
+        const message = delivery ? this.getMessage(delivery.messageId) : undefined
+        if (delivery && message) claimed.push({ outboxId: row.outbox_id, delivery, message })
+      }
+      return claimed
+    })
+  }
+
   /** Mark delivery as `delivered` and retire its outbox entry. */
   markDelivered(deliveryId: DeliveryId, outboxId: string, endpointRef: string, externalReceiptId: string | undefined, ts: number): void {
     withTransaction(this.db, () => {
       this.db
-        .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+        .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
         .run(endpointRef, externalReceiptId ?? null, ts, deliveryId)
       this.db.prepare("UPDATE outbox SET status = 'done', claimed_until = NULL WHERE id = ?").run(outboxId)
     })
@@ -262,7 +332,7 @@ export class MessagingRepository {
     })
   }
 
-  /** Schedule retry with backoff or move delivery to `dead_letter` once exhausted. */
+  /** Schedule retry with backoff ONLY on confirmed retryable failure, or move to `dead_letter`. */
   failOrDeadLetter(
     deliveryId: DeliveryId,
     outboxId: string,
@@ -277,9 +347,9 @@ export class MessagingRepository {
       if (retryable && attempts < maxAttempts) {
         const nextAt = ts + retryDelayMs
         this.db
-          .prepare('UPDATE deliveries SET last_error_code = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?')
+          .prepare("UPDATE deliveries SET state = 'accepted', last_error_code = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
           .run(errorCode, nextAt, ts, deliveryId)
-        this.db.prepare('UPDATE outbox SET next_attempt_at = ?, claimed_until = NULL WHERE id = ?').run(nextAt, outboxId)
+        this.db.prepare("UPDATE outbox SET status = 'pending', next_attempt_at = ?, claimed_until = NULL WHERE id = ?").run(nextAt, outboxId)
       } else {
         this.db
           .prepare("UPDATE deliveries SET state = 'dead_letter', last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
@@ -338,7 +408,7 @@ export class MessagingRepository {
     operation: 'send' | 'reply',
     fields: {
       requestId: string; to: string; scopeId: string; taskId?: string; replyTo?: string
-      correlationId: string; causationId?: string; kind: MessageV1['kind']; content: readonly ContentPartV1[]
+      correlationId: string; causationId?: string; kind: MessageV1['kind']; contentJson: string
       delivery: MessageV1['delivery']; priority: number; hopCount: number
     },
     hookBeforeCommit?: () => void,
@@ -365,7 +435,7 @@ export class MessagingRepository {
           fields.correlationId,
           fields.causationId ?? null,
           fields.kind,
-          JSON.stringify(fields.content),
+          fields.contentJson,
           fields.delivery,
           fields.priority,
           fields.hopCount,

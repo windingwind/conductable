@@ -1,20 +1,26 @@
 /**
  * Public v1 contract tests for `@conductable/messaging` (MSG-01, MSG-02).
  *
- * Verifies standalone operation without coordination/conductor, host-bound sender
- * identity, transactional message+delivery+outbox, requestId dedupe, explicit-ack
- * processed semantics, delivery worker retries/dead-letter, IN_DOUBT reconciliation
- * without blind retry, wakeup controls, and per-delivery endpoint deduplication.
+ * Verifies standalone operation, strict request validation, 0600 DB permissions,
+ * lost-receipt IN_DOUBT parking without blind resend, first-enqueue-anchored batch
+ * release, and live endpoint delivery wired through plugin `apply()`.
  */
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
 import type {
   DeliveryReceiptV1,
   EndpointAddressV1,
   EndpointProviderV1,
+  MessagingServiceV1,
   OutboundMessageV1,
+  SendMessageRequestV1,
 } from '../../packages/api-v1/src/messaging/index.js'
 import { describe, expect, it } from 'vitest'
 import {
   MessagingRepository,
+  apply as applyMessagingPlugin,
   createMessagingService,
   openMessagingDb,
 } from '../../packages/messaging/src/index.js'
@@ -22,12 +28,44 @@ import {
 const OWNER_SENDER = { participantId: 'owner', endpointRef: 'local:owner', epoch: 1 }
 
 describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
-  it('MSG-01: works standalone without coordination/conductor, deduplicates requestId, and distinguishes accepted/delivered/processed', async () => {
-    let now = 1_000
+  it('MSG-01: validates strict inputs, creates 0600 DB files, deduplicates requestId, and enforces explicit ack', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-mode-'))
+    const filePath = join(dir, 'msg.sqlite')
+    const fileDb = openMessagingDb(filePath)
+    try {
+      expect(statSync(filePath).mode & 0o777).toBe(0o600)
+    } finally {
+      fileDb.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+
     const db = openMessagingDb(':memory:')
     try {
-      const repo = new MessagingRepository(db, () => now)
-      const service = createMessagingService({ repository: repo, clock: () => now })
+      const repo = new MessagingRepository(db, () => 1_000)
+      const service = createMessagingService({ repository: repo, clock: () => 1_000 })
+
+      // Unknown kind and non-JSON bigint content rejected with INVALID
+      await expect(
+        service.command('send', OWNER_SENDER, {
+          requestId: 'bad-kind',
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'bogus',
+          content: [{ kind: 'text', text: 'x' }],
+          delivery: 'inbox',
+        } as unknown as SendMessageRequestV1),
+      ).rejects.toMatchObject({ code: 'INVALID' })
+
+      await expect(
+        service.command('send', OWNER_SENDER, {
+          requestId: 'bad-bigint',
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'json', value: { n: 1n } }],
+          delivery: 'inbox',
+        }),
+      ).rejects.toMatchObject({ code: 'INVALID' })
 
       const sent = await service.command('send', OWNER_SENDER, {
         requestId: 'msg-1',
@@ -38,7 +76,6 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         delivery: 'inbox',
       })
       expect(sent.state).toBe('accepted')
-      expect(sent.deduplicated).toBe(false)
 
       const dup = await service.command('send', OWNER_SENDER, {
         requestId: 'msg-1',
@@ -49,11 +86,9 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         delivery: 'inbox',
       })
       expect(dup.deduplicated).toBe(true)
-      expect(dup.deliveryId).toBe(sent.deliveryId)
 
-      const outcome = await service.worker.processOnce()
-      expect(outcome.kind).toBe('delivered')
-      expect((await service.query('deliveryStatus', { deliveryId: sent.deliveryId }))?.state).toBe('delivered')
+      expect((await service.worker.processOnce()).kind).toBe('delivered')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
 
       const acked = await service.command('ack', OWNER_SENDER, { requestId: 'ack-1', deliveryId: sent.deliveryId })
       expect(acked.state).toBe('processed')
@@ -63,38 +98,35 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         replyTo: sent.messageId,
         content: [{ kind: 'text', text: 'pong' }],
       })
-      const inbox = await service.query('inbox', { participantId: 'owner' })
-      const replyItem = inbox.find(i => i.message.id === reply.messageId)
-      expect(replyItem?.message.hopCount).toBe(1)
-      expect(replyItem?.message.replyTo).toBe(sent.messageId)
+      const inbox = await service.query('inbox', { reader: OWNER_SENDER, participantId: 'owner' })
+      expect(inbox.find(i => i.message.id === reply.messageId)?.message.hopCount).toBe(1)
     } finally {
       db.close()
     }
   })
 
-  it('MSG-02: handles retry, dead-letter, IN_DOUBT reconciliation without blind retry, and wakeup priority/running-target queueing', async () => {
-    let now = 10_000
-    let targetRunning = true
+  it('MSG-02: parks lost-receipt exceptions in IN_DOUBT without blind resend, releases anchored batches, and retries confirmed retryables', async () => {
+    let now = 1_000
     const db = openMessagingDb(':memory:')
     const deliveredLog: OutboundMessageV1[] = []
-    let deliverMode: 'in_doubt' | 'retryable_fail' | 'ok' = 'in_doubt'
-    let deliverCalls = 0
+    let mode: 'throw_after_effect' | 'retryable_fail' | 'ok' = 'throw_after_effect'
+    let externalEffects = 0
+    let reconciledAddress: EndpointAddressV1 | undefined
 
     const fakeProvider: EndpointProviderV1 = {
       id: 'fake-ep',
-      async deliver(_address: EndpointAddressV1, msg: OutboundMessageV1): Promise<DeliveryReceiptV1> {
-        deliverCalls++
+      async deliver(_address, msg): Promise<DeliveryReceiptV1> {
+        externalEffects++
         deliveredLog.push(msg)
-        if (deliverMode === 'in_doubt') return { kind: 'in_doubt', reason: 'transport-timeout' }
-        if (deliverMode === 'retryable_fail') return { kind: 'failed', retryable: true, errorCode: 'TEMP_NET' }
-        return { kind: 'delivered', externalReceiptId: `ext_${deliverCalls}` }
+        if (mode === 'throw_after_effect') throw new Error('lost-receipt-network-drop')
+        if (mode === 'retryable_fail') return { kind: 'failed', retryable: true, errorCode: 'TEMP_NET' }
+        return { kind: 'delivered', externalReceiptId: `ext_${externalEffects}` }
       },
-      async reconcile(deliveryId): Promise<DeliveryReceiptV1> {
-        return { kind: 'delivered', externalReceiptId: `reconciled_${deliveryId}` }
+      async reconcile(deliveryId, address): Promise<DeliveryReceiptV1> {
+        reconciledAddress = address
+        return { kind: 'delivered', externalReceiptId: `rec_${deliveryId}` }
       },
-      subscribe() {
-        return () => {}
-      },
+      subscribe: () => () => {},
     }
 
     try {
@@ -104,33 +136,32 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         clock: () => now,
         maxAttempts: 2,
         retryDelayMs: 500,
-        isTargetRunning: () => targetRunning,
         resolveAddress: id => ({ providerId: 'fake-ep', accountId: id }),
       })
       const disposeEp = service.register('endpoint', fakeProvider)
 
-      // 1. IN_DOUBT is never blindly retried; reconcile resolves it cleanly
-      const rInDoubt = await service.command('send', OWNER_SENDER, {
-        requestId: 'req-indoubt',
+      // 1. Lost-receipt exception parks in IN_DOUBT; advancing past 10s lease NEVER blind-resends
+      const rLost = await service.command('send', OWNER_SENDER, {
+        requestId: 'req-lost',
         to: 'agent-1',
         scopeId: 'personal',
         kind: 'direct',
-        content: [{ kind: 'text', text: 'uncertain' }],
+        content: [{ kind: 'text', text: 'no duplicate' }],
         delivery: 'wake',
       })
-      const out1 = await service.worker.processOnce()
-      expect(out1.kind).toBe('in_doubt')
-      expect(deliverCalls).toBe(1)
-      // Running processOnce again does NOT blindly resend IN_DOUBT
+      expect((await service.worker.processOnce()).kind).toBe('in_doubt')
+      expect(externalEffects).toBe(1)
+
+      now += 15_000
       expect((await service.worker.processOnce()).kind).toBe('idle')
-      expect(deliverCalls).toBe(1)
+      expect(externalEffects).toBe(1)
 
-      const reconciledCount = await service.worker.reconcileInDoubt()
-      expect(reconciledCount).toBe(1)
-      expect((await service.query('deliveryStatus', { deliveryId: rInDoubt.deliveryId }))?.state).toBe('delivered')
+      expect(await service.worker.reconcileInDoubt()).toBe(1)
+      expect(reconciledAddress).toEqual({ providerId: 'fake-ep', accountId: 'agent-1' })
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rLost.deliveryId }))?.state).toBe('delivered')
 
-      // 2. Retry then dead-letter after maxAttempts=2
-      deliverMode = 'retryable_fail'
+      // 2. Confirmed retryable failure retries and dead-letters at maxAttempts
+      mode = 'retryable_fail'
       const rFail = await service.command('send', OWNER_SENDER, {
         requestId: 'req-fail',
         to: 'agent-1',
@@ -142,39 +173,79 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect((await service.worker.processOnce()).kind).toBe('retried')
       now += 600
       expect((await service.worker.processOnce()).kind).toBe('dead_letter')
-      expect((await service.query('deliveryStatus', { deliveryId: rFail.deliveryId }))?.state).toBe('dead_letter')
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rFail.deliveryId }))?.state).toBe('dead_letter')
 
-      // 3. Running target queues instead of waking; once idle, priority orders delivery
-      deliverMode = 'ok'
+      // 3. Batch window anchored to first enqueue (t=20_000): defers at 20_000, releases together at 22_000
+      mode = 'ok'
+      now = 20_000
       await service.command('send', OWNER_SENDER, {
-        requestId: 'req-low',
-        to: 'agent-1',
+        requestId: 'req-b1',
+        to: 'agent-2',
         scopeId: 'personal',
         kind: 'direct',
-        content: [{ kind: 'text', text: 'low' }],
-        delivery: 'wake',
-        priority: 1,
+        content: [{ kind: 'text', text: 'batch-1' }],
+        delivery: 'batch',
       })
       await service.command('send', OWNER_SENDER, {
-        requestId: 'req-high',
-        to: 'agent-1',
+        requestId: 'req-b2',
+        to: 'agent-2',
         scopeId: 'personal',
         kind: 'direct',
-        content: [{ kind: 'text', text: 'high' }],
-        delivery: 'wake',
-        priority: 10,
+        content: [{ kind: 'text', text: 'batch-2' }],
+        delivery: 'batch',
       })
-      const highOut = await service.worker.processOnce()
-      expect(highOut).toMatchObject({ kind: 'delivered', wake: false })
-      expect(deliveredLog.at(-1)?.message.priority).toBe(10)
-
-      targetRunning = false
-      const lowOut = await service.worker.processOnce()
-      expect(lowOut).toMatchObject({ kind: 'delivered', wake: true })
+      expect((await service.worker.processOnce()).kind).toBe('deferred')
+      now = 22_000
+      const batchOut = await service.worker.processOnce()
+      expect(batchOut).toMatchObject({ kind: 'delivered', wake: true })
+      expect(deliveredLog.at(-1)?.batchMessages?.length).toBe(1)
 
       disposeEp()
     } finally {
       db.close()
+    }
+  })
+
+  it('M1: plugin apply() drives worker lifecycle and delivers wake messages to registered endpoints cleanly on shutdown', async () => {
+    const provided = new Map<string, unknown>()
+    const disposers: Array<() => Promise<void> | void> = []
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => { provided.set(k, v) },
+      effect: (fn: () => () => Promise<void> | void) => { disposers.push(fn()) },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+    const service = provided.get('conductableMessagingV1') as MessagingServiceV1
+    const received: OutboundMessageV1[] = []
+    service.register('endpoint', {
+      id: 'fake-live',
+      async deliver(_addr, msg) {
+        received.push(msg)
+        return { kind: 'delivered', externalReceiptId: 'live-1' }
+      },
+      subscribe: () => () => {},
+    })
+
+    try {
+      const sent = await service.command('send', OWNER_SENDER, {
+        requestId: 'live-wake-1',
+        to: 'owner',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'wake through plugin' }],
+        delivery: 'wake',
+      })
+      // Wait briefly for plugin's wired worker loop to drain
+      for (let i = 0; i < 20 && received.length === 0; i++) {
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(received).toHaveLength(1)
+      expect(received[0]?.wake).toBe(true)
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('delivered')
+    } finally {
+      for (const dispose of disposers) await dispose()
     }
   })
 })

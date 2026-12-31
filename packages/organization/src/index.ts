@@ -7,7 +7,6 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { ORGANIZATION_SERVICE_KEY, type OrganizationServiceV1 } from '@conductable/api-v1/organization'
-import { OrganizationError } from './domain/errors.js'
 import {
   DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
@@ -30,7 +29,6 @@ export {
   DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
-  OrganizationError,
   OrganizationRepository,
   createOrganizationService,
   openOrganizationDb,

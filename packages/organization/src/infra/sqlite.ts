@@ -6,7 +6,7 @@
  * failing closed if host `profileContext` or `dshPath` is unavailable unless an explicit
  * `dbPath` override is supplied.
  */
-import { mkdirSync } from 'node:fs'
+import { closeSync, constants, mkdirSync, openSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { OrganizationError } from '../domain/errors.js'
@@ -149,10 +149,21 @@ function applySchemaV1(db: DatabaseSync): void {
   `)
 }
 
+function createOwnerOnlyFile(dbPath: string): void {
+  try {
+    const fd = openSync(dbPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600)
+    closeSync(fd)
+  } catch (err) {
+    // Existing DB file preserves its contents and permissions.
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+  }
+}
+
 /** Open and migrate the organization SQLite database; closes handle on any setup error. */
 export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'WAL'): DatabaseSync {
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 })
+    createOwnerOnlyFile(dbPath)
   }
   const db = new DatabaseSync(dbPath)
   try {

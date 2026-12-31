@@ -1,15 +1,16 @@
 /**
  * Public v1 facade implementing `MessagingServiceV1`.
  *
- * Works standalone (fail-closed owner-only policy when `@conductable/organization`
- * is absent) or composed with `OrganizationServiceV1` for scoped authority checks,
- * without ever requiring `@conductable/coordination` or `@conductable/conductor`.
+ * Enforces host-bound authentication on both commands and queries (`inbox`,
+ * `deliveryStatus`), resolves recipient bindings to registered endpoints, and
+ * fails closed to owner-only when `@conductable/organization` is absent.
  */
 import type { Disposer } from '@conductable/api-v1'
 import type {
   AckMessageRequestV1,
   AuthenticatedSenderV1,
-  DeliveryId,
+  DeliveryStatusQueryV1,
+  EndpointAddressV1,
   EndpointProviderV1,
   InboxQueryV1,
   MessagingServiceV1,
@@ -26,12 +27,11 @@ import { DeliveryWorker, type EndpointAddressResolver, type TargetRunningProbe }
 /** Options for constructing the v1 messaging facade. */
 export interface MessagingServiceOptions {
   readonly repository: MessagingRepository
-  /** Optional organization service; when absent, enforces fail-closed owner-only authorization. */
   readonly getOrganization?: () => OrganizationServiceV1 | undefined
-  /** Owner participant ID permitted in standalone mode when organization is absent. */
   readonly standaloneOwnerId?: string
   readonly resolveAddress?: EndpointAddressResolver
   readonly isTargetRunning?: TargetRunningProbe
+  readonly onWorkQueued?: () => void
   readonly clock?: () => number
   readonly maxAttempts?: number
   readonly retryDelayMs?: number
@@ -42,112 +42,224 @@ export interface MessagingServiceHandle extends MessagingServiceV1 {
   readonly worker: DeliveryWorker
 }
 
+interface MessagingState {
+  readonly repository: MessagingRepository
+  readonly getOrg: () => OrganizationServiceV1 | undefined
+  readonly standaloneOwnerId: string
+  readonly providers: Map<string, EndpointProviderV1>
+  readonly onWorkQueued?: () => void
+  activeWakeupPolicy: WakeupPolicyV1
+}
+
+function assertValidCredentials(actor: AuthenticatedSenderV1 | undefined): asserts actor is AuthenticatedSenderV1 {
+  if (!actor || !actor.participantId.trim() || !actor.endpointRef.trim() || !Number.isInteger(actor.epoch) || actor.epoch < 1) {
+    throw new MessagingError('FORBIDDEN', 'invalid host-bound caller credentials')
+  }
+}
+
+async function authorizeActor(
+  state: MessagingState,
+  actor: AuthenticatedSenderV1 | undefined,
+  action: string,
+  scopeId: string,
+  targetParticipantId?: string,
+): Promise<void> {
+  assertValidCredentials(actor)
+  const org = state.getOrg()
+  if (!org) {
+    if (actor.participantId !== state.standaloneOwnerId) {
+      throw new MessagingError('FORBIDDEN', `authority adapter unavailable; non-owner ${actor.participantId} denied ${action}`)
+    }
+    return
+  }
+  const decision = await org.query('explainAuthority', {
+    caller: actor,
+    action,
+    scopeId,
+    ...(targetParticipantId !== undefined ? { targetParticipantId } : {}),
+  })
+  if (!decision.allowed) {
+    throw new MessagingError('FORBIDDEN', `caller ${actor.participantId} denied ${action} in ${scopeId}: ${decision.reason}`, {
+      reason: decision.reason,
+      auditId: decision.auditId,
+    })
+  }
+}
+
+function parseBindingEndpointRef(endpointRef: string, providers: ReadonlyMap<string, EndpointProviderV1>): EndpointAddressV1 | undefined {
+  const parts = endpointRef.split(':')
+  const providerId = parts[0]
+  const accountId = parts[1]
+  if (!providerId || !accountId || !providers.has(providerId)) return undefined
+  return {
+    providerId,
+    accountId,
+    ...(parts[2] ? { conversationId: parts[2] } : {}),
+    ...(parts[3] ? { threadId: parts[3] } : {}),
+  }
+}
+
+async function resolveDefaultAddress(state: MessagingState, participantId: string): Promise<EndpointAddressV1 | undefined> {
+  const org = state.getOrg()
+  if (org) {
+    const bindings = await org.query('bindings', { participantId, status: 'active' })
+    const sorted = bindings.toSorted((a, b) => Number(b.primary) - Number(a.primary) || b.epoch - a.epoch)
+    for (const binding of sorted) {
+      const parsed = parseBindingEndpointRef(binding.endpointRef, state.providers)
+      if (parsed) return parsed
+    }
+  }
+  if (state.providers.size === 1) {
+    const onlyProviderId = state.providers.keys().next().value
+    if (typeof onlyProviderId === 'string') return { providerId: onlyProviderId, accountId: participantId }
+  }
+  return undefined
+}
+
+async function handleInboxQuery(state: MessagingState, params: InboxQueryV1) {
+  assertValidCredentials(params?.reader)
+  const org = state.getOrg()
+  if (!org) {
+    if (params.reader.participantId !== state.standaloneOwnerId || params.participantId !== state.standaloneOwnerId) {
+      throw new MessagingError('FORBIDDEN', 'authority adapter unavailable; only owner may read own inbox')
+    }
+    return state.repository.inbox(params)
+  }
+  if (!(await org.query('verifyCallerBinding', params.reader))) {
+    throw new MessagingError('FORBIDDEN', 'invalid or stale reader binding')
+  }
+  if (params.scopeId) {
+    await authorizeActor(state, params.reader, 'read', params.scopeId, params.participantId)
+  }
+  const raw = state.repository.inbox(params)
+  const allowed: typeof raw = []
+  for (const item of raw) {
+    const isSelf = params.reader.participantId === item.delivery.recipientId
+    const decision = await org.query('explainAuthority', {
+      caller: params.reader,
+      action: 'read',
+      scopeId: item.message.scopeId,
+      ...(isSelf ? {} : { targetParticipantId: item.delivery.recipientId }),
+    })
+    if (decision.allowed && (isSelf || decision.reason !== 'default-deny')) allowed.push(item)
+  }
+  return allowed
+}
+
+async function handleDeliveryStatusQuery(state: MessagingState, params: DeliveryStatusQueryV1) {
+  assertValidCredentials(params?.reader)
+  const delivery = state.repository.deliveryStatus(params.deliveryId)
+  if (!delivery) return undefined
+  const msg = state.repository.getMessage(delivery.messageId)
+  if (!msg) return undefined
+
+  const org = state.getOrg()
+  if (!org) {
+    if (params.reader.participantId !== state.standaloneOwnerId) {
+      throw new MessagingError('FORBIDDEN', 'authority adapter unavailable; non-owner denied deliveryStatus')
+    }
+    return delivery
+  }
+  if (params.reader.participantId === msg.from || params.reader.participantId === delivery.recipientId) {
+    if (!(await org.query('verifyCallerBinding', params.reader))) {
+      throw new MessagingError('FORBIDDEN', 'invalid or stale reader binding')
+    }
+    return delivery
+  }
+  await authorizeActor(state, params.reader, 'read', msg.scopeId, delivery.recipientId)
+  return delivery
+}
+
+async function handleCommand(state: MessagingState, name: string, sender: AuthenticatedSenderV1, params: unknown) {
+  switch (name) {
+    case 'send': {
+      const req = params as SendMessageRequestV1
+      await authorizeActor(state, sender, 'message', req.scopeId)
+      const receipt = state.repository.send(sender, req)
+      state.onWorkQueued?.()
+      return receipt
+    }
+    case 'reply': {
+      const req = params as ReplyMessageRequestV1
+      const target = state.repository.getMessage(req.replyTo)
+      if (!target) throw new MessagingError('NOT_FOUND', `reply target message not found: ${req.replyTo}`)
+      await authorizeActor(state, sender, 'message', target.scopeId)
+      const receipt = state.repository.reply(sender, req)
+      state.onWorkQueued?.()
+      return receipt
+    }
+    case 'ack': {
+      const req = params as AckMessageRequestV1
+      const delivery = state.repository.deliveryStatus(req.deliveryId)
+      if (!delivery) throw new MessagingError('NOT_FOUND', `delivery not found: ${req.deliveryId}`)
+      const msg = state.repository.getMessage(delivery.messageId)
+      if (!msg) throw new MessagingError('NOT_FOUND', `message not found: ${delivery.messageId}`)
+      await authorizeActor(state, sender, 'read', msg.scopeId)
+      return state.repository.ack(sender, req)
+    }
+    default:
+      throw new MessagingError('INVALID', `unknown messaging command: ${name}`)
+  }
+}
+
 /** Create a `MessagingServiceV1` backed by `MessagingRepository` and `DeliveryWorker`. */
 export function createMessagingService(options: MessagingServiceOptions): MessagingServiceHandle {
-  const { repository } = options
-  const getOrg = options.getOrganization ?? (() => undefined)
-  const standaloneOwnerId = options.standaloneOwnerId ?? 'owner'
-  const providers = new Map<string, EndpointProviderV1>()
-  let activeWakeupPolicy: WakeupPolicyV1 = DEFAULT_WAKEUP_POLICY
-
-  async function authorizeSender(sender: AuthenticatedSenderV1, action: string, scopeId: string): Promise<void> {
-    if (!sender.participantId.trim() || !sender.endpointRef.trim() || !Number.isInteger(sender.epoch) || sender.epoch < 1) {
-      throw new MessagingError('FORBIDDEN', 'invalid host-bound sender credentials')
-    }
-    const org = getOrg()
-    if (!org) {
-      // Fail-closed owner-only policy when organization authority adapter is absent/uninstalled (spec p.30).
-      if (sender.participantId !== standaloneOwnerId) {
-        throw new MessagingError('FORBIDDEN', `authority adapter unavailable; non-owner ${sender.participantId} denied ${action}`)
-      }
-      return
-    }
-    const decision = await org.query('explainAuthority', { caller: sender, action, scopeId })
-    if (!decision.allowed) {
-      throw new MessagingError('FORBIDDEN', `sender ${sender.participantId} denied ${action} in ${scopeId}: ${decision.reason}`, {
-        reason: decision.reason,
-        auditId: decision.auditId,
-      })
-    }
+  const state: MessagingState = {
+    repository: options.repository,
+    getOrg: options.getOrganization ?? (() => undefined),
+    standaloneOwnerId: options.standaloneOwnerId ?? 'owner',
+    providers: new Map(),
+    ...(options.onWorkQueued !== undefined ? { onWorkQueued: options.onWorkQueued } : {}),
+    activeWakeupPolicy: DEFAULT_WAKEUP_POLICY,
   }
 
   const worker = new DeliveryWorker({
-    repository,
-    getProvider: id => providers.get(id),
-    getWakeupPolicy: () => activeWakeupPolicy,
-    ...(options.resolveAddress !== undefined ? { resolveAddress: options.resolveAddress } : {}),
+    repository: state.repository,
+    getProvider: id => state.providers.get(id),
+    getWakeupPolicy: () => state.activeWakeupPolicy,
+    resolveAddress: options.resolveAddress ?? (id => resolveDefaultAddress(state, id)),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
     ...(options.retryDelayMs !== undefined ? { retryDelayMs: options.retryDelayMs } : {}),
   })
 
-  const service: MessagingServiceHandle = {
+  return {
     worker,
-
     async query(name: string, params: unknown): Promise<never> {
-      switch (name) {
-        case 'inbox': return repository.inbox(params as InboxQueryV1) as never
-        case 'deliveryStatus': return repository.deliveryStatus((params as { deliveryId: DeliveryId }).deliveryId) as never
-        default: throw new MessagingError('INVALID', `unknown messaging query: ${name}`)
-      }
+      if (name === 'inbox') return (await handleInboxQuery(state, params as InboxQueryV1)) as never
+      if (name === 'deliveryStatus') return (await handleDeliveryStatusQuery(state, params as DeliveryStatusQueryV1)) as never
+      throw new MessagingError('INVALID', `unknown messaging query: ${name}`)
     },
-
     async command(name: string, sender: AuthenticatedSenderV1, params: unknown): Promise<never> {
-      switch (name) {
-        case 'send': {
-          const req = params as SendMessageRequestV1
-          await authorizeSender(sender, 'message', req.scopeId)
-          return repository.send(sender, req) as never
-        }
-        case 'reply': {
-          const req = params as ReplyMessageRequestV1
-          const target = repository.getMessage(req.replyTo)
-          if (!target) throw new MessagingError('NOT_FOUND', `reply target message not found: ${req.replyTo}`)
-          await authorizeSender(sender, 'message', target.scopeId)
-          return repository.reply(sender, req) as never
-        }
-        case 'ack': {
-          const req = params as AckMessageRequestV1
-          const delivery = repository.deliveryStatus(req.deliveryId)
-          if (!delivery) throw new MessagingError('NOT_FOUND', `delivery not found: ${req.deliveryId}`)
-          const msg = repository.getMessage(delivery.messageId)
-          if (!msg) throw new MessagingError('NOT_FOUND', `message not found: ${delivery.messageId}`)
-          await authorizeSender(sender, 'read', msg.scopeId)
-          return repository.ack(sender, req) as never
-        }
-        default: throw new MessagingError('INVALID', `unknown messaging command: ${name}`)
-      }
+      return (await handleCommand(state, name, sender, params)) as never
     },
-
     register(kind: string, item: unknown): Disposer {
       if (kind === 'endpoint') {
         const provider = item as EndpointProviderV1
-        if (providers.has(provider.id)) throw new MessagingError('CONFLICT', `endpoint provider already registered: ${provider.id}`)
-        providers.set(provider.id, provider)
+        if (state.providers.has(provider.id)) throw new MessagingError('CONFLICT', `endpoint provider already registered: ${provider.id}`)
+        state.providers.set(provider.id, provider)
         let disposed = false
         return () => {
           if (!disposed) {
             disposed = true
-            providers.delete(provider.id)
+            state.providers.delete(provider.id)
           }
         }
       }
       if (kind === 'wakeupPolicy') {
         const policy = item as WakeupPolicyV1
-        const previous = activeWakeupPolicy
-        activeWakeupPolicy = policy
+        const previous = state.activeWakeupPolicy
+        state.activeWakeupPolicy = policy
         let disposed = false
         return () => {
           if (!disposed) {
             disposed = true
-            if (activeWakeupPolicy === policy) activeWakeupPolicy = previous
+            if (state.activeWakeupPolicy === policy) state.activeWakeupPolicy = previous
           }
         }
       }
       throw new MessagingError('INVALID', `unsupported messaging registration kind: ${kind}`)
     },
   }
-
-  return service
 }

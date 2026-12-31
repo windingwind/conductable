@@ -53,8 +53,8 @@ async function runVerifyPhase(org, msg, traceFile) {
   const participants = await org.query('participants')
   const leadPresent = participants.some(p => p.id === 'p_lead' && p.name === 'Lead Agent')
   const bindingValid = await org.query('verifyCallerBinding', { participantId: 'p_lead', endpointRef: 'dsh:sess-1', epoch: 1 })
-  const inbox = await msg.query('inbox', { participantId: 'owner', scopeId: 's_proj' })
-  const msgPresent = inbox.some(item => item.message.from === 'p_lead' && item.delivery.state === 'accepted')
+  const inbox = await msg.query('inbox', { reader: OWNER, participantId: 'owner', scopeId: 's_proj' })
+  const msgPresent = inbox.some(item => item.message.from === 'p_lead' && (item.delivery.state === 'accepted' || item.delivery.state === 'delivered'))
   emit(traceFile, {
     phase: 'verify',
     status: leadPresent && bindingValid && msgPresent ? 'PASS' : 'FAIL',
