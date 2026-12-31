@@ -1,0 +1,162 @@
+/**
+ * Shared runtime helpers for P0-B Claude Code real probes.
+ *
+ * Isolates SDK loading, environment setup, strict allowlist trace projection, credential
+ * redaction, and staged trace writing (ignored artifacts/tmp by default; promoted on request).
+ */
+import { createRequire } from 'node:module'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { canonicalActionDigest } from './p0-b-policy.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+/** Absolute repository root for resolving workspace packages and trace output paths. */
+export const REPO_ROOT = resolve(HERE, '../../..')
+/** Tracked fixture directory for promoted, verified, redacted P0-B JSONL traces. */
+export const PROMOTED_TRACE_DIR = join(REPO_ROOT, 'fixtures/traces/claude/0.3.358')
+/** Disposable temp workspace root under artifacts/tmp/ (never ~/.dsh). */
+export const TMP_ROOT = join(REPO_ROOT, 'artifacts/tmp/p0-b-claude')
+/** Default gitignored trace output directory for ad-hoc probe runs. */
+export const STAGED_TRACE_DIR = join(TMP_ROOT, 'traces')
+
+const HOME = homedir()
+const DEFAULT_CONFIG_DIR = join(HOME, '.claude-rai')
+/** Model used for real P0-B probe turns (overridable via CONDUCTABLE_CLAUDE_PROBE_MODEL). */
+export const PROBE_MODEL = process.env.CONDUCTABLE_CLAUDE_PROBE_MODEL || 'claude-haiku-4-5-20251001'
+
+/** Load the exact-pinned Claude Agent SDK and zod from @conductable/provider-claude. */
+export async function loadPinnedSdk() {
+  const req = createRequire(join(REPO_ROOT, 'packages/provider-claude/package.json'))
+  const sdk = await import(req.resolve('@anthropic-ai/claude-agent-sdk'))
+  const { z } = await import(req.resolve('zod'))
+  return { sdk, z }
+}
+
+/** Build subprocess env and align process.env.CLAUDE_CONFIG_DIR for in-process history APIs. */
+export function prepareProbeEnv() {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || DEFAULT_CONFIG_DIR
+  if (!process.env.ANTHROPIC_API_KEY && !process.env.CLAUDE_CONFIG_DIR) {
+    process.env.CLAUDE_CONFIG_DIR = configDir
+  }
+  const env = { ...process.env }
+  if (!env.ANTHROPIC_API_KEY) env.CLAUDE_CONFIG_DIR = configDir
+  return env
+}
+
+/** Recursively redact paths, emails, Bearer tokens, API keys, and secret fields. */
+export function redactValue(value, extraPaths = []) {
+  if (typeof value === 'string') return redactString(value, extraPaths)
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, extraPaths))
+  if (!value || typeof value !== 'object') return value
+  const out = {}
+  for (const [k, v] of Object.entries(value)) {
+    const isSecret = k !== 'apiKeySource' && /token|secret|apikey|api_key|authorization|password|cookie/i.test(k)
+    out[k] = isSecret ? '<REDACTED>' : redactValue(v, extraPaths)
+  }
+  return out
+}
+
+function redactString(input, extraPaths) {
+  let out = input
+  for (const target of extraPaths) {
+    if (target) out = out.split(target).join('<REDACTED_PATH>')
+  }
+  return out
+    .split(HOME)
+    .join('<HOME>')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer <REDACTED>')
+    .replace(/\bAuthorization\s*:\s*\S+(?:\s+\S+)?/gi, 'Authorization: <REDACTED>')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<REDACTED_EMAIL>')
+    .replace(/sk-ant-[A-Za-z0-9_-]+/g, '<REDACTED_KEY>')
+}
+
+/** Allowlisted projection of an SDK stream message (omits raw tool inputs and raw diagnostics). */
+export function summarizeMessage(msg) {
+  const base = { type: msg.type, subtype: msg.subtype, session_id: msg.session_id, uuid: msg.uuid }
+  if (msg.type === 'system' && msg.subtype === 'init') return summarizeInit(base, msg)
+  if (msg.type === 'assistant') return { ...base, content: summarizeBlocks(msg.message?.content) }
+  if (msg.type === 'user') return { ...base, content: summarizeUserContent(msg.message?.content) }
+  if (msg.type === 'result') return summarizeResult(base, msg)
+  return base
+}
+
+function summarizeInit(base, msg) {
+  const tools = Array.isArray(msg.tools) ? msg.tools : []
+  const servers = Array.isArray(msg.mcp_servers)
+    ? msg.mcp_servers.map((s) => ({ name: s.name, status: s.status, source: s.source }))
+    : []
+  return {
+    ...base,
+    model: msg.model,
+    apiKeySource: msg.apiKeySource,
+    permissionMode: msg.permissionMode,
+    claude_code_version: msg.claude_code_version,
+    mcp_servers: servers,
+    tool_count: tools.length,
+    has_conductable_ping: tools.includes('mcp__conductable__conductable_ping'),
+  }
+}
+
+function summarizeBlocks(content) {
+  if (!Array.isArray(content)) return []
+  return content.map((b) => {
+    if (b.type === 'text') return { type: 'text', text: String(b.text ?? '').slice(0, 240) }
+    if (b.type === 'tool_use') {
+      return {
+        type: 'tool_use',
+        id: b.id,
+        name: b.name,
+        inputDigest: canonicalActionDigest(b.name, b.input ?? {}),
+      }
+    }
+    return { type: b.type }
+  })
+}
+
+function summarizeUserContent(content) {
+  if (typeof content === 'string') return [{ type: 'text', text: content.slice(0, 240) }]
+  if (!Array.isArray(content)) return []
+  return content.map((b) => {
+    if (typeof b === 'string') return { type: 'text', text: b.slice(0, 240) }
+    if (b.type !== 'tool_result') return { type: b.type }
+    return { type: 'tool_result', tool_use_id: b.tool_use_id, is_error: Boolean(b.is_error) }
+  })
+}
+
+function summarizeResult(base, msg) {
+  const deferred = msg.deferred_tool_use
+  return {
+    ...base,
+    is_error: Boolean(msg.is_error),
+    num_turns: msg.num_turns,
+    stop_reason: msg.stop_reason,
+    terminal_reason: msg.terminal_reason,
+    resultSummary: typeof msg.result === 'string' ? msg.result.slice(0, 240) : '',
+    ...(deferred
+      ? {
+          deferred_tool_use: {
+            id: deferred.id,
+            name: deferred.name,
+            inputDigest: canonicalActionDigest(deferred.name, deferred.input ?? {}),
+          },
+        }
+      : {}),
+  }
+}
+
+/** Write redacted JSONL trace to staged artifacts/tmp (or tracked fixtures when promoted). */
+export function writeTrace(filename, events, redactPaths, promote = false) {
+  const dir = promote ? PROMOTED_TRACE_DIR : STAGED_TRACE_DIR
+  mkdirSync(dir, { recursive: true })
+  const outPath = join(dir, filename)
+  const body = events.map((e) => JSON.stringify(redactValue(e, redactPaths))).join('\n') + '\n'
+  writeFileSync(outPath, body, 'utf8')
+  return outPath
+}
+
+/** Emit a line to stdout without using console.log (oxlint no-console). */
+export function writeLine(line) {
+  process.stdout.write(`${line}\n`)
+}
