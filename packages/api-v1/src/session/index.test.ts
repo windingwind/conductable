@@ -89,5 +89,13 @@ describe('api-v1 session contract primitives', () => {
 
     expect(validateRuntimeCommand({ kind: 'send', requestId: 'r7', content: 'hi', extra: 1 }).ok).toBe(false)
     expect(validateRuntimeCommand({ kind: 'bogus', requestId: 'r8' }).ok).toBe(false)
+
+    // Validation rejections must never echo prompt/message payloads (CODE_STYLE §10).
+    const secret = 'SENTINEL_SECRET_VALUE_999'
+    const rejected = validateRuntimeCommand({ kind: 'send', requestId: '', content: secret })
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) {
+      expect(JSON.stringify(rejected.error)).not.toContain(secret)
+    }
   })
 })
