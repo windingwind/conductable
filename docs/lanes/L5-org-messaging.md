@@ -1,4 +1,4 @@
-# L5 — Public API v1 (organization, messaging) + `@fleet/organization` + `@fleet/messaging`
+# L5 — Public API v1 (organization, messaging) + `@conductable/organization` + `@conductable/messaging`
 
 Work package W3 (agent-tools is wave 2) + probe P0-D(storage) · Requirements R02, R03, R08 ·
 Spec pp.17–19, 26, 29–32.

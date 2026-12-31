@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/example-custom-client",
+  "name": "@conductable/example-custom-client",
   "version": "0.0.0",
   "private": true,
   "description": "Example custom endpoint/client using only the versioned API / authorized remote surface.",
@@ -22,11 +22,11 @@
     "build": "tsc -b",
     "clean": "rm -rf lib *.tsbuildinfo"
   },
-  "fleet": {
+  "conductable": {
     "layer": "example",
     "requirements": "R06 / R07 / EXT-02"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   }
 }

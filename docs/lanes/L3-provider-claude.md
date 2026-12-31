@@ -1,8 +1,11 @@
-# L3 — `@fleet/provider-claude`
+# L3 — `@conductable/provider-claude`
 
 Work package W2c + probes P0-B, P0-E(claude) · Requirements R01, R03 · Spec pp.21–25.
 Local CLI: Claude Code 2.1.346. Pin the Claude Agent SDK version you actually use (and its bundled
 binary) in `docs/upstream-matrix.md`; do not mix conclusions across versions.
+
+Process and quality: [lane rules](README.md) (naming, PR flow, completion line) and
+[`docs/CODE_STYLE.md`](../CODE_STYLE.md) apply in full.
 
 ## Scope
 A real Claude Code runtime provider, Claude Agent SDK first; supported CLI structured stream or ACP v1
@@ -27,7 +30,7 @@ A real Claude Code runtime provider, Claude Agent SDK first; supported CLI struc
 - create / resume / send / interrupt / history with native session id; stable provider instance id.
 - `canUseTool` callback held pending while running → `PendingRequest`; resolve only the matching
   live request; defer/resume only if P0-B proves it; otherwise cross-process recovery = expired.
-- MCP injection for Fleet tools with host-bound identity (design shared with agent-tools, wave 2).
+- MCP injection for conductable tools with host-bound identity (design shared with agent-tools, wave 2).
 - Hooks only as labelled observations; never infer authorization from them.
 
 ## Done when
@@ -35,4 +38,4 @@ Contract suite passes; PROV-03 real smoke PASS evidence; P0-B results (approve/d
 recorded with traces; configuration/preset behaviour documented in the package README (short).
 
 ## Do not
-Use unapproved auth flows; silently drop user settings; expand permissions; import other Fleet packages.
+Use unapproved auth flows; silently drop user settings; expand permissions; import other conductable packages.

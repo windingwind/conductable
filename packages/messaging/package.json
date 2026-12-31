@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/messaging",
+  "name": "@conductable/messaging",
   "version": "0.0.0",
   "private": true,
   "description": "Durable inbox/outbox, endpoint routing and registration, delivery receipts, wakeup policy.",
@@ -32,7 +32,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W3",
     "requirements": [
       "R03"
@@ -40,7 +40,7 @@
     "layer": "plugin"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.1-alpha.1"

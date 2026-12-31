@@ -3,9 +3,9 @@
 Status: Accepted.
 
 ## Decision
-- Workspace layout: `/Volumes/xyw/deepseek-harness/{fleet,upstream/deepseek-harness,worktrees}`.
+- Workspace layout: `/Volumes/xyw/deepseek-harness/{conductable,upstream/deepseek-harness,worktrees}`.
   `upstream/deepseek-harness` is a read-only checkout at tag `dsh-v0.4.1-alpha.1`
-  (`c66d0951`), matching the installed official Desktop build. It is never a Fleet dependency.
+  (`c66d0951`), matching the installed official Desktop build. It is never a conductable dependency.
 - Primary integration baseline: the installed, unmodified official `DeepSeek Harness.app`
   0.4.1-alpha.1 (macOS arm64) and its CLI `Contents/Resources/runtime/cli/bin/dsh`. This is a
   preview; the owner-confirmed RC/stable target replaces it when available (`docs/upstream-matrix.md`).

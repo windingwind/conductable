@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/provider-codex.
+# Standalone install layer for @conductable/provider-codex.
 - insert:
-    - id: fleet-provider-codex
-      name: '@fleet/provider-codex'
+    - id: conductable-provider-codex
+      name: '@conductable/provider-codex'

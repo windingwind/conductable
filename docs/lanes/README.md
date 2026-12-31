@@ -11,13 +11,19 @@ Reviewer: Codex lane, brief in [`../review/codex-review-brief.md`](../review/cod
 | L4 | [L4-provider-dsh](L4-provider-dsh.md) | `lane/L4-provider-dsh` | provider-dsh, host test harness | W2a, P0-C, P0-D(remote), P0-E(dsh) |
 | L5 | [L5-org-messaging](L5-org-messaging.md) | `lane/L5-org-messaging` | api-v1 (organization, messaging), organization, messaging | W3 (minus agent-tools), P0-D(storage) |
 
-Worktrees live at `/Volumes/xyw/deepseek-harness/worktrees/<lane>` and branch from `main`.
+Remote: `windingwind/conductable` (private). Worktrees live at `/Volumes/xyw/deepseek-harness/worktrees/<lane>` and branch from `main`.
 Wave 2 (assigned after wave-1 contracts merge): agent-tools (W3), coordination + conductor (W4),
 channels + ui + custom client (W5), bundle/release/compat/install (W6).
 
 ## Rules for every lane
 
-1. Read `AGENTS.md`, the spec pages cited in your lane file, `docs/architecture.md`,
+0. **Naming:** the project is **conductable**. Use that name for package names (`@conductable/*`),
+   module/namespace names, service keys (`conductable*V1`), CLI/binary names, doc titles, README, PR
+   titles, commit scopes and config keys. "DeepSeek Harness"/"DSH"/`dsh` only denote the upstream
+   product or its CLI (e.g. the DSH provider in L4), never this project. The spec PDF keeps its working
+   name *Fleet*; the local checkout directory `fleet/` is a path, not a name.
+
+1. Read `AGENTS.md`, `docs/CODE_STYLE.md` (quality bar: core code of windingwind/web-falcor), the spec pages cited in your lane file, `docs/architecture.md`,
    `docs/assumptions.md`, and the relevant `requirements/R0x.yaml` before writing code.
 2. Touch only the files your lane owns. Need a change elsewhere (root config, another lane's package,
    `tests/architecture`, `scripts/`, `requirements/`) → message the coordinator; do not edit.
@@ -41,6 +47,23 @@ channels + ui + custom client (W5), bundle/release/compat/install (W6).
 9. Integrate `main` into your branch (`git merge main`) when the coordinator announces a main update.
 8. Contract changes in `packages/api-v1` are separate commits with a `.d.ts` diff in the message.
    Only the owning lane edits a subpath; consumers request changes through the coordinator.
+
+## PR flow
+
+1. Commit on your lane branch in your worktree; `git push -u origin lane/<id>`.
+2. Open a PR to `main` with `gh pr create` (existing gh login; no new tokens). Title
+   `<scope>: <summary>` with a conductable scope (e.g. `session:`, `provider-codex:`). Body per
+   `.github/pull_request_template.md`: what changed, requirement/test ids, tests run with results,
+   evidence paths, every hidden assumption/trade-off, and confirmation that `docs/CODE_STYLE.md` was
+   followed.
+3. CI must be green (checks, gates, secret-scan). Codex reviews (`gh pr diff`) and posts a PR comment
+   starting `VERDICT: APPROVE` or `VERDICT: REQUEST-CHANGES`. Fix, push, re-request review via the
+   coordinator.
+4. The coordinator squash-merges APPROVE + green PRs in dependency order and updates
+   `docs/PROGRESS.md`. On conflicts, rebase your branch on `origin/main` and force-push **your own
+   lane branch only** (`--force-with-lease`). Never push to `main`; CI flags any `main` commit not from a
+   merged PR.
+5. One PR per milestone; keep PRs reviewable (prefer < ~800 changed lines excluding generated files).
 
 ## Shared test layout
 

@@ -18,7 +18,7 @@ const REQUIRED_PACKAGES = [
   'ui', 'bundle',
 ] as const
 const REQUIRED_EXAMPLES = ['provider', 'policy', 'custom-client'] as const
-const API = '@fleet/api-v1'
+const API = '@conductable/api-v1'
 const CHANNELS = ['channel-telegram', 'channel-discord']
 
 interface Pkg {
@@ -45,7 +45,7 @@ const packages = REQUIRED_PACKAGES.map(n => load('packages', n))
 const examples = REQUIRED_EXAMPLES.filter(n => existsSync(join(ROOT, 'examples', n))).map(n => load('examples', n))
 const byDir = (n: string) => packages.find(p => p.rel === `packages/${n}`)!
 const allDeps = (p: Pkg) => ({ ...p.json.dependencies, ...p.json.peerDependencies, ...p.json.optionalDependencies })
-const fleetDeps = (p: Pkg) => Object.keys(allDeps(p)).filter(d => d.startsWith('@fleet/'))
+const conductableDeps = (p: Pkg) => Object.keys(allDeps(p)).filter(d => d.startsWith('@conductable/'))
 const pluginPackages = packages.filter(p => !['packages/api-v1', 'packages/bundle'].includes(p.rel))
 
 function walk(dir: string): string[] {
@@ -70,8 +70,8 @@ describe('workspace shape', () => {
     const dirs = readdirSync(join(ROOT, 'packages')).filter(d => statSync(join(ROOT, 'packages', d)).isDirectory()).toSorted()
     expect(dirs).toEqual([...REQUIRED_PACKAGES].toSorted())
   })
-  it('names packages @fleet/<dir>', () => {
-    for (const p of packages) expect(p.json.name, p.rel).toBe(`@fleet/${p.rel.split('/')[1]}`)
+  it('names packages @conductable/<dir>', () => {
+    for (const p of packages) expect(p.json.name, p.rel).toBe(`@conductable/${p.rel.split('/')[1]}`)
   })
   it('ships the provider / policy / custom-client extension examples', () => {
     expect(examples.map(e => e.rel)).toEqual(REQUIRED_EXAMPLES.map(n => `examples/${n}`))
@@ -84,17 +84,17 @@ describe('compile-time dependency direction', () => {
     expect(Object.keys(api.json.dependencies ?? {})).toEqual([])
     expect(Object.keys(api.json.peerDependencies ?? {}).filter(d => !d.startsWith('@deepseek-ai/cordis'))).toEqual([])
   })
-  it('plugin packages depend on no Fleet package other than api-v1', () => {
+  it('plugin packages depend on no conductable package other than api-v1', () => {
     for (const p of pluginPackages) {
-      expect(fleetDeps(p).filter(d => d !== API), p.rel).toEqual([])
+      expect(conductableDeps(p).filter(d => d !== API), p.rel).toEqual([])
     }
   })
-  it('examples depend on no Fleet package other than api-v1', () => {
-    for (const e of examples) expect(fleetDeps(e).filter(d => d !== API), e.rel).toEqual([])
+  it('examples depend on no conductable package other than api-v1', () => {
+    for (const e of examples) expect(conductableDeps(e).filter(d => d !== API), e.rel).toEqual([])
   })
   it('bundle composes every plugin package and nothing else', () => {
     const bundle = byDir('bundle')
-    expect(fleetDeps(bundle).toSorted()).toEqual(pluginPackages.map(p => p.json.name).toSorted())
+    expect(conductableDeps(bundle).toSorted()).toEqual(pluginPackages.map(p => p.json.name).toSorted())
   })
   it('bundle contains no source code (composition only, no business logic)', () => {
     const files = walk(byDir('bundle').dir).filter(f => SOURCE.test(f))
@@ -117,8 +117,8 @@ describe('source import rules', () => {
           if (spec.startsWith('.')) {
             const target = resolve(dirname(f), spec)
             if (!(target + sep).startsWith(join(p.dir, 'src') + sep) && target !== join(p.dir, 'src')) violations.push(`${where} (relative import escapes package src)`)
-          } else if (spec.startsWith('@fleet/')) {
-            if (p.rel === 'packages/api-v1') violations.push(`${where} (api-v1 must not import Fleet packages)`)
+          } else if (spec.startsWith('@conductable/')) {
+            if (p.rel === 'packages/api-v1') violations.push(`${where} (api-v1 must not import conductable packages)`)
             else if (!apiExports.includes(spec)) violations.push(`${where} (only ${apiExports.join(', ')} allowed)`)
           } else if (/^@deepseek-ai\/[^/]+\/(src|lib)(\/|$)/.test(spec)) {
             violations.push(`${where} (deep import into DSH internals)`)
@@ -161,7 +161,7 @@ describe('DSH plugin manifests', () => {
     const inserted = rows.flatMap(r => r.insert ?? [])
     expect(inserted.map(r => r.name).toSorted()).toEqual(pluginPackages.map(p => p.json.name).toSorted())
     for (const r of inserted) {
-      const isChannel = CHANNELS.some(c => r.name === `@fleet/${c}`)
+      const isChannel = CHANNELS.some(c => r.name === `@conductable/${c}`)
       expect(r.disabled === true, r.name).toBe(isChannel)
     }
   })

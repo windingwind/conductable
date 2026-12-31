@@ -5,7 +5,7 @@ Status: Proposed — decision blocked on probe P0-D (owner: lane L5, see `docs/l
 ## Context
 Spec p.32: prefer DSH native storage (`ctx.storage` / `storageDomain`, SQLite backend) **if** it
 provides same-domain transactions, unique constraints, CAS and atomic outbox writes. Otherwise use a
-profile-local SQLite owned by Fleet. Upstream packages to evaluate at the pinned revision:
+profile-local SQLite owned by conductable. Upstream packages to evaluate at the pinned revision:
 `@deepseek-ai/dsh-storage`, `dsh-storage-domain`, `dsh-storage-sqlite`
 (`upstream/deepseek-harness/packages/storage/`, `docs/persistence-catalog.md`).
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ERROR_CODES, isFleetErrorCode } from './index.js'
+import { ERROR_CODES, isConductableErrorCode } from './index.js'
 
 describe('api-v1 common error codes', () => {
   it('keeps the stable v1 error code set from the spec', () => {
@@ -8,7 +8,7 @@ describe('api-v1 common error codes', () => {
     ])
   })
   it('rejects unknown codes', () => {
-    expect(isFleetErrorCode('IN_DOUBT')).toBe(true)
-    expect(isFleetErrorCode('TIMEOUT')).toBe(false)
+    expect(isConductableErrorCode('IN_DOUBT')).toBe(true)
+    expect(isConductableErrorCode('TIMEOUT')).toBe(false)
   })
 })

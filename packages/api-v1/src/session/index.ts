@@ -1,5 +1,5 @@
 /**
- * @fleet/api-v1/session — public contract (NOT YET DEFINED, W0 scaffold).
+ * @conductable/api-v1/session — public contract (NOT YET DEFINED, W0 scaffold).
  *
  * Owner: W1 (R01). Spec pp.16, 17, 20, 24, 25.
  *
@@ -19,4 +19,4 @@
  */
 
 /** Cordis service key under which the v1 session facade is provided (spec pp.15-16). Part of the v1 contract. */
-export const SESSION_SERVICE_KEY = 'fleetSessionV1' as const
+export const SESSION_SERVICE_KEY = 'conductableSessionV1' as const

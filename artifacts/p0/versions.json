@@ -5,7 +5,7 @@
     "osRelease": "27.0.0",
     "arch": "arm64"
   },
-  "fleetToolchain": {
+  "conductableToolchain": {
     "node": "v24.21.0",
     "pnpm": "11.28.5"
   },

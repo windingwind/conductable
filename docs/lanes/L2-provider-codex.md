@@ -1,7 +1,10 @@
-# L2 — `@fleet/provider-codex`
+# L2 — `@conductable/provider-codex`
 
 Work package W2b + probes P0-A, P0-E(codex) · Requirements R01, R03 · Spec pp.21–25, 26.
 Pinned: codex-cli 0.180.0 (`codex --version`); record any change in `docs/upstream-matrix.md`.
+
+Process and quality: [lane rules](README.md) (naming, PR flow, completion line) and
+[`docs/CODE_STYLE.md`](../CODE_STYLE.md) apply in full.
 
 ## Scope
 A real Codex runtime provider over the Codex **App Server** (stdio first, Unix socket if needed;
@@ -16,7 +19,7 @@ WebSocket is experimental and not the first choice), implementing `RuntimeProvid
    pinned equivalent); commit generated types under `src/infra/protocol/` with the generator command
    and version in a header. Never hand-edit generated files.
 2. Create two real threads A and B bound to two test participant identities. In a real turn, A calls a
-   Fleet send tool; B receives it and actively replies via the tool. After restart / binding revocation
+   conductable send tool; B receives it and actively replies via the tool. After restart / binding revocation
    of A, calls with A's old identity are rejected.
 3. Find the per-thread / per-process scoped tool path: per-thread MCP config if supported (must be
    measured, not assumed) → otherwise separate App Server instance or controlled per-participant config
@@ -42,5 +45,5 @@ The tool server itself belongs to agent-tools (wave 2); for P0-A build the minim
 P0-A outcome recorded (PASS or BLOCKER) with redacted trace; restart/approval semantics covered.
 
 ## Do not
-Scrape terminal output for state; expand Codex sandbox/approval policy; depend on other Fleet
-packages; ship a Fleet daemon to keep Codex alive.
+Scrape terminal output for state; expand Codex sandbox/approval policy; depend on other conductable
+packages; ship a conductable daemon to keep Codex alive.

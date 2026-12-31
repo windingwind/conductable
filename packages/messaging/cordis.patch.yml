@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/messaging.
+# Standalone install layer for @conductable/messaging.
 - insert:
-    - id: fleet-messaging
-      name: '@fleet/messaging'
+    - id: conductable-messaging
+      name: '@conductable/messaging'

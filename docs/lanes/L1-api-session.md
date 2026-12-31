@@ -1,6 +1,9 @@
-# L1 — Public API v1 (common, session) + `@fleet/session`
+# L1 — Public API v1 (common, session) + `@conductable/session`
 
 Work package W1 · Requirements R01, R07, R08 · Spec pp.14–17, 20, 24–25, 32.
+
+Process and quality: [lane rules](README.md) (naming, PR flow, completion line) and
+[`docs/CODE_STYLE.md`](../CODE_STYLE.md) apply in full.
 
 ## Scope
 Define the session contract that the three provider lanes implement, and the session service that owns
@@ -28,7 +31,7 @@ the runtime registry, lifecycle projection, durable command ledger and native re
   (query/command/register/subscribe per spec p.16 and inventory p.17).
 
 ## Must implement (session)
-- Plugin providing `fleetSessionV1`; provider registration validates apiRange/capabilities/namespace,
+- Plugin providing `conductableSessionV1`; provider registration validates apiRange/capabilities/namespace,
   rejects duplicate keys, returns disposer; disposed generation's callbacks are ignored.
 - Command ledger: every command carries requestId; idempotent on (requestId, caller, operation);
   `accepted ≠ done`; unknown outcome → `IN_DOUBT`, reconcile via snapshot, never re-send.
@@ -50,7 +53,7 @@ the runtime registry, lifecycle projection, durable command ledger and native re
 ## Done when
 `tests/contracts/provider/**` and `session*` contract tests pass; unit tests cover reducer
 (duplicate/out-of-order/stale), ledger idempotency and IN_DOUBT, registration negative cases;
-`.d.ts` reviewed by Codex; no `@fleet/*` import other than api-v1; no host types leak into DTOs.
+`.d.ts` reviewed by Codex; no `@conductable/*` import other than api-v1; no host types leak into DTOs.
 
 ## Do not
 Import providers; put protocol branches into session; expose live handles/secrets in DTOs; create a

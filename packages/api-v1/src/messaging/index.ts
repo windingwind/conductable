@@ -1,5 +1,5 @@
 /**
- * @fleet/api-v1/messaging — public contract (NOT YET DEFINED, W0 scaffold).
+ * @conductable/api-v1/messaging — public contract (NOT YET DEFINED, W0 scaffold).
  *
  * Owner: W3 (R03). Spec pp.17, 26, 29.
  *
@@ -16,4 +16,4 @@
  */
 
 /** Cordis service key under which the v1 messaging facade is provided (spec pp.15-16). Part of the v1 contract. */
-export const MESSAGING_SERVICE_KEY = 'fleetMessagingV1' as const
+export const MESSAGING_SERVICE_KEY = 'conductableMessagingV1' as const

@@ -32,13 +32,13 @@ importers:
 
   examples/custom-client:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../../packages/api-v1
 
   examples/policy:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../../packages/api-v1
     devDependencies:
@@ -48,7 +48,7 @@ importers:
 
   examples/provider:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../../packages/api-v1
     devDependencies:
@@ -58,7 +58,7 @@ importers:
 
   packages/agent-tools:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -70,46 +70,46 @@ importers:
 
   packages/bundle:
     dependencies:
-      '@fleet/agent-tools':
+      '@conductable/agent-tools':
         specifier: workspace:^
         version: link:../agent-tools
-      '@fleet/channel-discord':
+      '@conductable/channel-discord':
         specifier: workspace:^
         version: link:../channel-discord
-      '@fleet/channel-telegram':
+      '@conductable/channel-telegram':
         specifier: workspace:^
         version: link:../channel-telegram
-      '@fleet/conductor':
+      '@conductable/conductor':
         specifier: workspace:^
         version: link:../conductor
-      '@fleet/coordination':
+      '@conductable/coordination':
         specifier: workspace:^
         version: link:../coordination
-      '@fleet/messaging':
+      '@conductable/messaging':
         specifier: workspace:^
         version: link:../messaging
-      '@fleet/organization':
+      '@conductable/organization':
         specifier: workspace:^
         version: link:../organization
-      '@fleet/provider-claude':
+      '@conductable/provider-claude':
         specifier: workspace:^
         version: link:../provider-claude
-      '@fleet/provider-codex':
+      '@conductable/provider-codex':
         specifier: workspace:^
         version: link:../provider-codex
-      '@fleet/provider-dsh':
+      '@conductable/provider-dsh':
         specifier: workspace:^
         version: link:../provider-dsh
-      '@fleet/session':
+      '@conductable/session':
         specifier: workspace:^
         version: link:../session
-      '@fleet/ui':
+      '@conductable/ui':
         specifier: workspace:^
         version: link:../ui
 
   packages/channel-discord:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -119,7 +119,7 @@ importers:
 
   packages/channel-telegram:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -129,7 +129,7 @@ importers:
 
   packages/conductor:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -139,7 +139,7 @@ importers:
 
   packages/coordination:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -149,7 +149,7 @@ importers:
 
   packages/messaging:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -159,7 +159,7 @@ importers:
 
   packages/organization:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -169,7 +169,7 @@ importers:
 
   packages/provider-claude:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -179,7 +179,7 @@ importers:
 
   packages/provider-codex:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -189,7 +189,7 @@ importers:
 
   packages/provider-dsh:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -199,7 +199,7 @@ importers:
 
   packages/session:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:
@@ -209,7 +209,7 @@ importers:
 
   packages/ui:
     dependencies:
-      '@fleet/api-v1':
+      '@conductable/api-v1':
         specifier: workspace:^
         version: link:../api-v1
     devDependencies:

@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/agent-tools",
+  "name": "@conductable/agent-tools",
   "version": "0.0.0",
   "private": true,
   "description": "DSH tools, scoped MCP and agent endpoint bridge with host-bound caller identity.",
@@ -32,7 +32,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W3",
     "requirements": [
       "R03"
@@ -40,7 +40,7 @@
     "layer": "plugin"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.1-alpha.1"

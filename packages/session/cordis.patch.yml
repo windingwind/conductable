@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/session.
+# Standalone install layer for @conductable/session.
 - insert:
-    - id: fleet-session
-      name: '@fleet/session'
+    - id: conductable-session
+      name: '@conductable/session'

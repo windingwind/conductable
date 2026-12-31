@@ -1,8 +1,8 @@
 {
-  "name": "@fleet/bundle",
+  "name": "@conductable/bundle",
   "version": "0.0.0",
   "private": true,
-  "description": "Recommended, tested composition of Fleet plugins. Configuration only, no business logic.",
+  "description": "Recommended, tested composition of conductable plugins. Configuration only, no business logic.",
   "license": "UNLICENSED",
   "type": "module",
   "exports": {
@@ -22,7 +22,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W6",
     "requirements": [
       "R07",
@@ -31,17 +31,17 @@
     "layer": "composition"
   },
   "dependencies": {
-    "@fleet/session": "workspace:^",
-    "@fleet/provider-dsh": "workspace:^",
-    "@fleet/provider-codex": "workspace:^",
-    "@fleet/provider-claude": "workspace:^",
-    "@fleet/organization": "workspace:^",
-    "@fleet/messaging": "workspace:^",
-    "@fleet/coordination": "workspace:^",
-    "@fleet/agent-tools": "workspace:^",
-    "@fleet/conductor": "workspace:^",
-    "@fleet/channel-telegram": "workspace:^",
-    "@fleet/channel-discord": "workspace:^",
-    "@fleet/ui": "workspace:^"
+    "@conductable/session": "workspace:^",
+    "@conductable/provider-dsh": "workspace:^",
+    "@conductable/provider-codex": "workspace:^",
+    "@conductable/provider-claude": "workspace:^",
+    "@conductable/organization": "workspace:^",
+    "@conductable/messaging": "workspace:^",
+    "@conductable/coordination": "workspace:^",
+    "@conductable/agent-tools": "workspace:^",
+    "@conductable/conductor": "workspace:^",
+    "@conductable/channel-telegram": "workspace:^",
+    "@conductable/channel-discord": "workspace:^",
+    "@conductable/ui": "workspace:^"
   }
 }

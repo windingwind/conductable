@@ -1,5 +1,5 @@
 {
-  "name": "@fleet/coordination",
+  "name": "@conductable/coordination",
   "version": "0.0.0",
   "private": true,
   "description": "Tasks, assignments, runs/attempts, reports, decisions and escalation.",
@@ -32,7 +32,7 @@
       "patch": "./cordis.patch.yml"
     }
   },
-  "fleet": {
+  "conductable": {
     "workPackage": "W4",
     "requirements": [
       "R04",
@@ -41,7 +41,7 @@
     "layer": "plugin"
   },
   "dependencies": {
-    "@fleet/api-v1": "workspace:^"
+    "@conductable/api-v1": "workspace:^"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.1-alpha.1"

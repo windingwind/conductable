@@ -10,13 +10,13 @@ be resolved by implementers.
 | --- | --- | --- | --- |
 | A-01 | Development host is the installed official DSH 0.4.1-alpha.1 preview, not an RC/stable build. | Spec requires owner-confirmed RC; none confirmed yet. Results do not transfer automatically. | Owner names RC/stable target |
 | A-02 | `engines.dsh` is `>=0.4.1-alpha.1 <0.5.0`. | Matches pinned host line only; 0.4.0 RCs untested. | Each host bump |
-| A-03 | Package names use npm scope `@fleet/*` (from spec). | Scope ownership on npm unverified; renaming later touches every manifest and import. | Owner confirms distribution channel |
+| A-03 | Package names use npm scope `@conductable/*` (from spec). | Scope ownership on npm unverified; renaming later touches every manifest and import. | Owner confirms distribution channel |
 | A-04 | Plugin packages declare `license: UNLICENSED` and `private: true`. | Internal until release; license is an owner decision. | Release planning |
 | A-05 | `@deepseek-ai/cordis` is the only host peer at W0; lanes add `@deepseek-ai/dsh-*` peers only for documented services they use. | Each extra peer widens the host coupling surface. | Per lane PR |
 | A-06 | Isolated `DSH_HOME` homes have no credentials; model-calling tests provision them explicitly. | Prevents accidental use of the owner's profile/quota without record. | — |
 | A-07 | Bundle inserts channel rows `disabled: true`; enabling is a user patch. | Spec p.12 "channels by user authorization"; means a fresh bundle install has no channel active. | — |
 | A-08 | Dev machine Node is 24.21.0 while the DSH runtime and CI use 24.22.3. | Minor drift; host code runs on the Electron-embedded Node, not either of these. | Local upgrade |
-| A-09 | Fleet tarballs built by `pack:all` reference siblings by exact `0.0.0`; clean-install testing needs a staging registry. | Tarball paths alone cannot satisfy inter-package deps. | W6 implements `test:install` |
+| A-09 | conductable tarballs built by `pack:all` reference siblings by exact `0.0.0`; clean-install testing needs a staging registry. | Tarball paths alone cannot satisfy inter-package deps. | W6 implements `test:install` |
 
 ## Trade-offs taken
 
@@ -34,4 +34,4 @@ be resolved by implementers.
 | Q-02 | Claude provider authentication path permitted for distribution (API key vs. other official method). | L3 / R01 Claude, release |
 | Q-03 | Deprecation window policy for api-v1 after 1.0 (ADR-0004 proposes ≥6 months + 2 minors). | API freeze |
 | Q-04 | Dedicated test bots/accounts for Telegram and Discord and two real human identities. | W5, E04 |
-| Q-05 | License for Fleet packages. | Release |
+| Q-05 | License for conductable packages. | Release |

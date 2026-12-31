@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/ui.
+# Standalone install layer for @conductable/ui.
 - insert:
-    - id: fleet-ui
-      name: '@fleet/ui'
+    - id: conductable-ui
+      name: '@conductable/ui'

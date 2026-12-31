@@ -1,4 +1,4 @@
-# Standalone install layer for @fleet/provider-dsh.
+# Standalone install layer for @conductable/provider-dsh.
 - insert:
-    - id: fleet-provider-dsh
-      name: '@fleet/provider-dsh'
+    - id: conductable-provider-dsh
+      name: '@conductable/provider-dsh'

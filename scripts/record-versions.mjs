@@ -15,7 +15,7 @@ const upstream = process.env.DSH_UPSTREAM ?? '../upstream/deepseek-harness'
 const data = {
   recordedAt: new Date().toISOString(),
   machine: { os: platform(), osRelease: release(), arch: arch() },
-  fleetToolchain: { node: process.version, pnpm: run('pnpm', ['--version']) },
+  conductableToolchain: { node: process.version, pnpm: run('pnpm', ['--version']) },
   dsh: {
     desktopApp: existsSync(dshApp) ? dshApp : null,
     cliVersion: existsSync(dshCli) ? run(dshCli, ['--version']) : null,
