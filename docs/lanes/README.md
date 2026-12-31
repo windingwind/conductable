@@ -36,6 +36,9 @@ channels + ui + custom client (W5), bundle/release/compat/install (W6).
    Package README stays short: purpose, public surface, configuration, limits. No experiment logs.
 7. Small commits on your branch; PR description per `.github/pull_request_template.md`. Report to the
    coordinator at each milestone with: what is PASS (with evidence path) / NOT_VERIFIED / BLOCKED.
+   When an assigned task is done, end the final message with exactly one line
+   `===AGENTDECK_DONE=== status=<ok|fail> summary=<one line>`; for a question start a line with `NEED:`.
+9. Integrate `main` into your branch (`git merge main`) when the coordinator announces a main update.
 8. Contract changes in `packages/api-v1` are separate commits with a `.d.ts` diff in the message.
    Only the owning lane edits a subpath; consumers request changes through the coordinator.
 
