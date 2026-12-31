@@ -52,6 +52,29 @@ jobs:
   # Public API diff of packages/api-v1, base vs head (spec p.37): declarations + exports (see
   # scripts/api-report.mjs; runtime schemas not covered yet). Reported in the job summary and as an
   # artifact; "unchanged" is stated explicitly; diff errors fail the job.
+  # L2 host tests (owner decision D300a): real pinned DSH CLI on the self-hosted macOS runner of this
+  # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
+  # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
+  host:
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, dsh-host]
+    concurrency:
+      group: dsh-host
+      cancel-in-progress: false
+    env:
+      DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test:host
+
   api-diff:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
