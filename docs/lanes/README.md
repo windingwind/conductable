@@ -38,7 +38,7 @@ channels + ui + custom client (W5), bundle/release/compat/install (W6).
 5. Real runs: isolated `DSH_HOME` under `artifacts/tmp/`; Codex/Claude/DSH accounts are the ones
    configured in agent-deck; never commit credentials or unredacted traces. Redacted traces go to
    `fixtures/traces/<provider>/<version>/<scenario>.jsonl`.
-6. Every new hidden assumption or trade-off → a row in `docs/assumptions.md` in the same commit.
+6. Every new hidden assumption or trade-off → a row in `docs/assumptions/<lane>.md` (project-wide: `docs/assumptions.md`) in the same commit.
    Package README stays short: purpose, public surface, configuration, limits. No experiment logs.
 7. Small commits on your branch; PR description per `.github/pull_request_template.md`. Report to the
    coordinator at each milestone with: what is PASS (with evidence path) / NOT_VERIFIED / BLOCKED.
