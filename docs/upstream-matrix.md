@@ -12,9 +12,9 @@ for development, **not** compatibility claims; a row becomes "supported" only wi
 | `@deepseek-ai/cordis` | 4.3.1-alpha.1 (host copy); peer range `~4.3.1-alpha.1` | host `app.asar`, `dsh-base` deps | |
 | conductable `engines.dsh` | `>=0.4.1-alpha.1 <0.5.0` | package manifests | to be narrowed/extended only with evidence |
 | Codex CLI | codex-cli 0.180.0 | `codex --version` | P0-A pending |
-| Claude Code CLI | 2.1.346 | `claude --version` | spec review cited 2.1.358 / SDK 0.3.358; P0-B must pin the SDK actually used and not mix version conclusions |
-| Claude Agent SDK | not yet selected | — | P0-B |
-| ACP (fallback) | not yet selected | — | only if P0-B main path fails |
+| Claude Code CLI (host PATH) | 2.1.346 | `claude --version` | host-installed binary; **not** used by `@conductable/provider-claude` (SDK uses its own bundled 2.1.358) |
+| Claude Agent SDK | 0.3.358 (bundled Claude Code 2.1.358) | `packages/provider-claude/package.json`, `fixtures/traces/claude/0.3.358/p0-b-*.jsonl` | P0-B feasibility probes PASS (`apiKeyHelper` via `claude-rai` slot; `zod@4.6.7` exact-pinned); distribution auth (`Q-02`), `P0-E`, `PROV-03` pending |
+| ACP (fallback) | not needed | — | main SDK path verified by P0-B |
 
 Relevant upstream packages to evaluate for reuse (not dependencies until a lane decides with evidence):
 `dsh-subagent-codex`, `dsh-subagent-claude-code`, `dsh-subagent-acp` (one-shot delegation — spec p.21

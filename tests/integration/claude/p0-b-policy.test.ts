@@ -1,0 +1,137 @@
+/**
+ * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
+ * CLI argument validation, and sentinel-secret redaction.
+ */
+import { describe, expect, it } from 'vitest'
+import {
+  ProbeArgumentError,
+  ProbeRuntimeError,
+  assertAllChecksPassed,
+  canonicalActionDigest,
+  createDeferredApprovalGate,
+  createScopedApprovalPolicy,
+  isPathInsideWorkspace,
+  parseScenarioArg,
+} from './p0-b-policy.mjs'
+import { redactValue, summarizeMessage } from './p0-b-support.mjs'
+
+describe('P0-B scoped approval policy', () => {
+  const ws = '/tmp/conductable-p0b-ws'
+  const policy = createScopedApprovalPolicy({
+    workspaceRoot: ws,
+    allowedWritePath: 'approved.txt',
+    expectedWriteContent: 'ALLOW_OK',
+    allowedMcpTool: 'mcp__conductable__conductable_ping',
+    allowedMcpServer: 'conductable',
+  })
+
+  it('allows only exact in-workspace Write with expected content and trusted SDK MCP tool', () => {
+    expect(
+      policy('Write', { file_path: `${ws}/approved.txt`, content: 'ALLOW_OK' }, {}),
+    ).toEqual({ behavior: 'allow' })
+    expect(
+      policy(
+        'mcp__conductable__conductable_ping',
+        { note: 'hi' },
+        { mcpServer: { name: 'conductable', source: 'sdk' } },
+      ),
+    ).toEqual({ behavior: 'allow' })
+  })
+
+  it('denies outside-workspace paths, wrong content, untrusted MCP sources, and unrelated tools', () => {
+    expect(isPathInsideWorkspace(ws, `${ws}/../approved.txt`)).toBe(false)
+    expect(policy('Write', { file_path: '/etc/approved.txt', content: 'ALLOW_OK' }, {}).behavior).toBe('deny')
+    expect(policy('Write', { file_path: `${ws}/../approved.txt`, content: 'ALLOW_OK' }, {}).behavior).toBe('deny')
+    expect(policy('Write', { file_path: `${ws}/approved.txt`, content: 'TAMPERED' }, {}).behavior).toBe('deny')
+    expect(policy('Bash', { command: 'rm -rf /' }, {}).behavior).toBe('deny')
+    expect(
+      policy(
+        'mcp__conductable__conductable_ping',
+        { note: 'spoof' },
+        { mcpServer: { name: 'conductable', source: 'project' } },
+      ).behavior,
+    ).toBe('deny')
+  })
+})
+
+describe('P0-B deferred approval gate', () => {
+  const originalInput = { file_path: '/tmp/ws/deferred.txt', content: 'DEFERRED_OK' }
+  const digest = canonicalActionDigest('Write', originalInput)
+
+  it('approves exact (session, toolUseId, toolName, digest) once and rejects replay', () => {
+    const gate = createDeferredApprovalGate({
+      sessionId: 'sess-1',
+      toolUseId: 'toolu-1',
+      toolName: 'Write',
+      actionDigest: digest,
+    })
+
+    expect(gate.evaluatePreToolUse('sess-1', 'toolu-1', 'Write', originalInput)).toEqual({
+      allowed: true,
+      reason: 'matched',
+    })
+    expect(gate.evaluateCanUseTool('sess-1', 'toolu-1', 'Write', originalInput)).toEqual({
+      allowed: true,
+      reason: 'matched',
+    })
+    expect(gate.evaluatePreToolUse('sess-1', 'toolu-1', 'Write', originalInput)).toEqual({
+      allowed: false,
+      reason: 'replay_rejected',
+    })
+    expect(gate.evaluateCanUseTool('sess-1', 'toolu-1', 'Write', originalInput)).toEqual({
+      allowed: false,
+      reason: 'unapproved_tool_call',
+    })
+  })
+
+  it('denies wrong session, changed input, and unrelated tools in both callbacks', () => {
+    const gate = createDeferredApprovalGate({
+      sessionId: 'sess-1',
+      toolUseId: 'toolu-1',
+      toolName: 'Write',
+      actionDigest: digest,
+    })
+
+    expect(gate.evaluatePreToolUse('sess-other', 'toolu-1', 'Write', originalInput).reason).toBe('session_mismatch')
+    expect(
+      gate.evaluatePreToolUse('sess-1', 'toolu-1', 'Write', { ...originalInput, content: 'CHANGED' }).reason,
+    ).toBe('input_digest_mismatch')
+    expect(gate.evaluatePreToolUse('sess-1', 'toolu-1', 'Bash', originalInput).reason).toBe('tool_name_mismatch')
+    expect(gate.evaluateCanUseTool('sess-1', 'toolu-unrelated', 'Bash', { command: 'ls' }).reason).toBe(
+      'unapproved_tool_call',
+    )
+  })
+})
+
+describe('P0-B CLI validation and trace redaction', () => {
+  it('throws typed ProbeArgumentError for unknown scenarios and ProbeRuntimeError for false checks', () => {
+    expect(parseScenarioArg('all')).toBe('all')
+    expect(() => parseScenarioArg('99')).toThrow(ProbeArgumentError)
+    expect(() => assertAllChecksPassed('P0-B.1', { ok: true, bad: false })).toThrow(ProbeRuntimeError)
+    expect(() => assertAllChecksPassed('P0-B.1', {})).toThrow(ProbeRuntimeError)
+  })
+
+  it('redacts Bearer tokens, API keys, emails, and strips raw tool inputs from trace summaries', () => {
+    const sentinelBearer = 'SENTINEL_BEARER_TOKEN_XYZ123'
+    const sentinelKey = 'sk-ant-SENTINEL_KEY_98765'
+    const redacted = redactValue({
+      stderr: `Authorization: Bearer ${sentinelBearer} key=${sentinelKey} user@example.com`,
+      apiKeySource: 'apiKeyHelper',
+    })
+    const serialized = JSON.stringify(redacted)
+    expect(serialized).not.toContain(sentinelBearer)
+    expect(serialized).not.toContain(sentinelKey)
+    expect(serialized).not.toContain('user@example.com')
+    expect(serialized).toContain('apiKeyHelper')
+
+    const summary = summarizeMessage({
+      type: 'assistant',
+      session_id: 's1',
+      uuid: 'u1',
+      message: {
+        content: [{ type: 'tool_use', id: 't1', name: 'Write', input: { secret: sentinelBearer } }],
+      },
+    })
+    expect(JSON.stringify(summary)).not.toContain(sentinelBearer)
+  })
+})
