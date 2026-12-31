@@ -24,7 +24,7 @@ export const test = 'PROV-02'
 
 const PINNED_CODEX_VERSION = 'codex-cli 0.180.0'
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
-const MCP_BRIDGE_PATH = resolve(REPO_ROOT, 'tests/integration/codex/p0-a-mcp-bridge.mjs')
+const MCP_BRIDGE_PATH = resolve(REPO_ROOT, 'tests/probes/codex/p0-a-mcp-bridge.mjs')
 const WORK_DIR = resolve(REPO_ROOT, 'artifacts/tmp/smoke-codex')
 const LOG_DIR = resolve(WORK_DIR, 'logs')
 
