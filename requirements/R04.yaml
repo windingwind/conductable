@@ -1,7 +1,10 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R04
 title: "Tasks distinct from execution"
-source: spec v0.4 pp.13, 27
+source: spec v0.4 pp.13, 27, 36-37
 approval: pending-owner-confirmation
 must:
   - Task, Assignment, Run, Attempt and Turn are distinct objects
@@ -13,3 +16,6 @@ non_goals:
   - Complex scheduling
 acceptance_tests: [TASK-01, TASK-02, TASK-03, E03]
 status: NOT_VERIFIED
+status_evidence:
+  - "missing: packages/coordination is a stub; wave-2 coordination spec only proposed (open PR #21)"
+  - "missing: no TASK-01..03 tests; E03 not run"

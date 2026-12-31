@@ -1,7 +1,10 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R03
 title: "Active, authenticated direct communication"
-source: spec v0.4 pp.13, 26
+source: spec v0.4 pp.13, 22-23, 26, 36-37
 approval: pending-owner-confirmation
 must:
   - DSH, Codex and Claude sessions actively send and reply via authenticated tools (no passive-only path)
@@ -12,3 +15,7 @@ non_goals:
   - Downgrading to passive receive when a tool path is missing (must be BLOCKED instead)
 acceptance_tests: [MSG-01, MSG-02, MSG-03, E02]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists: messaging domain + deterministic MSG-01/02 merged (#11); Codex P0-A real A->B send/reply with revoked-binding rejection (#7 trace)"
+  - "gap: audit M5 (IN_DOUBT never reconciled), M6, M7 (sender-supplied hopCount) fixes in open PR #25; M9 session tool binding contract (ADR-0006) open PR #20"
+  - "missing: agent-tools package is a stub; MSG-03 (DSH->Codex->Claude->DSH and reverse, no conductor turn) has no test; E02 not run"

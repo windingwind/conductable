@@ -1,16 +1,25 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R01
 title: "Three real, independent runtime providers"
-source: spec v0.4 pp.13, 20, 22-25
+source: spec v0.4 pp.11, 13, 18, 20-25, 36-37
 approval: pending-owner-confirmation
 must:
   - Independent DSH, Codex and Claude Code providers running real harnesses
   - Native session identity (SessionRef = providerInstanceId + nativeId), history and state
   - create / resume / send / interrupt with requestId-bearing receipts (accepted | rejected | in-doubt)
-  - Native requests and approval round trips where the harness supports them; cold vs live distinguished
+  - Native approval / question requests and their round trips where the harness supports them (by supported type); cold vs live distinguished
   - Managed / adopted / observed ownership; only owned handles are stopped
 non_goals:
   - Taking over arbitrary external live TUIs
   - Generic ACP / AGY providers (later)
 acceptance_tests: [PROV-01, PROV-02, PROV-03, E01]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists: Claude P0-B probes + contract suite merged (#6, #14); traces fixtures/traces/claude/0.3.358/{p0-b-*,p0-e-lifecycle,prov-03-smoke}.jsonl"
+  - "exists: Codex P0-A real active-comms probe merged (#7); trace fixtures/traces/codex/0.180.0/p0-a-active-comms.jsonl"
+  - "partial: PROV-03 smoke lacks interrupt and real process restart (audit M16); audit M12/M13 fixes in open PR #26"
+  - "missing: PROV-02 (Codex adapter, open PR #12), PROV-01 (DSH provider, open PR #18), session service (open PR #15) not merged"
+  - "missing: no artifacts/evidence/<test-id>/ manifests; E01 not run; artifacts/p0/smoke-results.json still all NOT_VERIFIED"

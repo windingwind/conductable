@@ -1,7 +1,10 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R05
 title: "Decisions, escalation and nested conductors"
-source: spec v0.4 pp.13, 28
+source: spec v0.4 pp.13, 25, 28, 30, 36-37
 approval: pending-owner-confirmation
 must:
   - Ordinary native DSH sessions act as conductors; at least two conductor levels
@@ -14,3 +17,7 @@ non_goals:
   - Resurrecting upstream requests that expired
 acceptance_tests: [DEC-01, DEC-02, DEC-03, E04]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists (provider-level only): Claude canUseTool approve/deny round trip (prov-03-smoke trace); Codex native elicitation requests in P0-A trace"
+  - "gap: audit m2 (approval digest semantics differ across providers) open"
+  - "missing: packages/coordination and packages/conductor are stubs (spec PR #21 open); no DEC-01..03 tests; E04 not run"

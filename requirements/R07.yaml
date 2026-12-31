@@ -1,15 +1,22 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R07
 title: "Versioned public API and extensibility"
-source: spec v0.4 pp.13-17, 31
+source: spec v0.4 pp.13-17, 31, 36-37
 approval: pending-owner-confirmation
 must:
   - Versioned public API v1 (query / command / registration / events / domain edits, stable error codes)
   - Independent external provider / policy / client example packages
   - Frozen RC artifact compatibility tests without recompilation; minimal test-only v2 facade
-  - User patches and configuration retained across upgrades; simple organization templates
+  - User patches and configuration retained across upgrades; personal / team organization templates (p.31 - one personal default template, one two-level conductor team template)
 non_goals:
   - Full production v2
   - Second-level plugin marketplace
 acceptance_tests: [EXT-01, EXT-02, COMP-01, COMP-02, COMP-03, E06, E07]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists: api-v1 draft session/organization/messaging contracts (#9, #11); ADR-0004 API governance"
+  - "gap: audit M18 (v1 inconsistent across domains), m8 open; ADR-0007 proposed; API not frozen, no RC candidate tarball"
+  - "missing: examples/{provider,policy,custom-client} are scaffolds; tests/compat empty and listed in tests/pending-gates.json; no templates; EXT/COMP/E06/E07 not run"

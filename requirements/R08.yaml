@@ -1,15 +1,24 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R08
 title: "Recovery, security, audit and release gates"
-source: spec v0.4 pp.13, 25, 30, 32, 36-37
+source: spec v0.4 pp.13, 15, 25, 30, 32, 34, 36-37
 approval: pending-owner-confirmation
 must:
   - Host/provider/client restart recovery with reconcile; native requests continue only with evidence
   - Scoped authorization and audit; spec p.30 attack scenarios tested
   - Real smoke for three providers and channels; E01-E07
-  - Migration, backup, rollback; clean install and upgrade on the packaged host
+  - Migration, backup, rollback; compatibility and install gates (Host support matrix; clean-profile pack/install/upgrade on the packaged host)
 non_goals:
   - Isolation against malicious same-UID processes
   - Arbitrary host compatibility
-acceptance_tests: [REC-01, REC-02, AUTH-01, AUTH-02, AUTH-03, E05, E07, INSTALL-01]
+# E01-E07: assigned to R08 by the spec p.13 contract row.
+# INSTALL-01: repo-defined id (scripts/test-install.mjs); not in the spec test tables pp.36-37 - owner to confirm.
+acceptance_tests: [REC-01, REC-02, AUTH-01, AUTH-02, AUTH-03, E01, E02, E03, E04, E05, E06, E07, INSTALL-01]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists: P0-D storage probe + ADR-0005 (#8, trace fixtures/traces/storage/0.4.1-alpha.1/p0-d-storage.jsonl); org/messaging restart integration test; Claude P0-E lifecycle trace; AUTH-01..03 deterministic (#11)"
+  - "gap: audit M2, M4, M15 (ledger/reload/ownership persistence), m4 (pre-migration backup), m10 (CI bypass) open; M16 real-restart coverage missing"
+  - "missing: REC-01/02 not implemented; E01-E07 not run; scripts/test-install.mjs is a scaffold that always records NOT_VERIFIED; no rollback, pack:all or upgrade evidence"

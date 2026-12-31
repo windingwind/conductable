@@ -1,7 +1,10 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R06
 title: "Human endpoints and modes"
-source: spec v0.4 pp.13, 29, 31
+source: spec v0.4 pp.13, 18, 29, 31, 37
 approval: pending-owner-confirmation
 must:
   - DSH UI, Telegram and Discord as independent plugins
@@ -12,3 +15,7 @@ non_goals:
   - More platforms, mobile, complex SCM UI
 acceptance_tests: [E04, E06]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists: default personal organization created on first start (repo ORG-03 contract test, #11)"
+  - "missing: packages/ui, channel-telegram, channel-discord are stubs; examples/custom-client is a scaffold (README/package.json only)"
+  - "missing: test bots/accounts and two real humans not provided (docs/assumptions.md Q-04); E04, E06 not run"

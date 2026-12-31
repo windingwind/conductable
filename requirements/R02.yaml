@@ -1,7 +1,10 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Only reference/verbatim fixes applied; scope-relevant proposals await the owner.
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE.
 id: R02
 title: "Organization: identities, scopes, relations, authority"
-source: spec v0.4 pp.13, 18-19
+source: spec v0.4 pp.13, 18-19, 30, 36-37
 approval: pending-owner-confirmation
 must:
   - Stable Participant ids (agent / human / service) independent of sessions and chat accounts
@@ -13,3 +16,8 @@ non_goals:
   - Complex multi-manager conflict DSL
 acceptance_tests: [ORG-01, ORG-02, ORG-03, AUTH-01, AUTH-02, AUTH-03, E03]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists: deterministic ORG-01..03 (tests/contracts/organization.test.ts) and AUTH-01..03 (tests/security/org-messaging-security.test.ts) merged in #11"
+  - "gap: audit P0 findings B1 (bindEndpoint self-owner), B2 (caller-asserted identity), M8 (root-scope commit check) open; Phase-A fixes in open PR #25 (B1 partial), ADR-0007 still proposed"
+  - "gap: repo ORG-03 tests default personal org, not the spec ORG row items (cross-group report to independent human, temporary grant expiry) — mapping unconfirmed"
+  - "missing: E03 (Root->Lead->Sublead->Worker, real) not run; no evidence manifests"
