@@ -169,7 +169,7 @@ export interface ToolAttachmentResolverV1 {
    `UNAVAILABLE` (ADR-0007 §4). The resulting host-bound identity is supplied as **both** the
    command `sender` (`send`, `reply`, `ack`) **and** the query `reader` (`InboxQueryV1.reader`,
    `DeliveryStatusQueryV1.reader`) on `conductableMessagingV1`.
-   > **Note (ADR-0007 supersession):** ADR-0007 (`docs/adr/0007-identity-and-access.md`, §2)
+   > **Note (ADR-0007 supersession):** ADR-0007 (`docs/adr/0007-host-bound-identity.md`, §2)
    > supersedes the `AuthenticatedSenderV1` sender/reader triples with a bound client obtained from
    > `access.authenticate(credential)`. Once the ADR-0007 baseline lands, ingress authenticates the
    > binding credential and calls messaging through the resulting bound client; the credential
