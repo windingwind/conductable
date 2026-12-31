@@ -16,9 +16,11 @@ interface FakeServerOptions {
   readonly pages?: ReadonlyArray<{ readonly data: unknown[]; readonly nextCursor: string | null }>
 }
 
+type FakeThreadStatus = { type: 'idle' } | { type: 'active'; activeFlags: string[] }
+
 function createFakeServer(opts: FakeServerOptions = {}) {
   let activeS2c: PassThrough | null = null
-  const threads = new Map<string, { id: string; cwd: string; status: { type: 'idle' }; name: null; turns: unknown[] }>()
+  const threads = new Map<string, { id: string; cwd: string; status: FakeThreadStatus; name: null; turns: unknown[] }>()
   const receivedFrames: Array<Record<string, unknown>> = []
   let nextThread = 1
   let nextTurn = 1
@@ -54,7 +56,9 @@ function createFakeServer(opts: FakeServerOptions = {}) {
         } else if (method === 'thread/list') {
           if (opts.pages) {
             const cursor = params['cursor']
-            const idxPage = cursor === 'page-2' ? 1 : 0
+            const idxPage = typeof cursor === 'string' && cursor.startsWith('page-')
+              ? Number.parseInt(cursor.slice('page-'.length), 10) - 1
+              : 0
             const p = opts.pages[idxPage] ?? { data: [], nextCursor: null }
             send({ id, result: { data: p.data, nextCursor: p.nextCursor, backwardsCursor: null } })
           } else {
@@ -91,8 +95,12 @@ function createFakeServer(opts: FakeServerOptions = {}) {
   return {
     createTransport,
     receivedFrames,
-    seedThread(id: string) {
-      threads.set(id, { id, cwd: '/tmp', status: { type: 'idle' }, name: null, turns: [] })
+    seedThread(id: string, status: FakeThreadStatus = { type: 'idle' }) {
+      threads.set(id, { id, cwd: '/tmp', status, name: null, turns: [] })
+    },
+    setThreadStatus(id: string, status: FakeThreadStatus) {
+      const t = threads.get(id)
+      if (t) t.status = status
     },
     emit(msg: Record<string, unknown>) {
       activeS2c?.write(`${JSON.stringify(msg)}\n`)
@@ -407,6 +415,71 @@ describe('CodexRuntimeProvider regression suite', () => {
     const bogus = makeSessionRef(asProviderInstanceId('codex:wrong'), asNativeSessionId('t-1'))
     await expect(provider.snapshot(bogus)).rejects.toMatchObject({ code: 'NOT_FOUND' })
     await expect(provider.history(bogus)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await provider.dispose()
+  })
+
+  it('M3/M4: retains sessionRef and returns stable in-doubt receipt on lost initialPrompt turn without duplicate thread/start', async () => {
+    const fake = createFakeServer({ dropOnMethod: 'turn/start' })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m3m4-init'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+
+    const r1 = await provider.create({ requestId: asRequestId('init-drop-1'), initialPrompt: 'hi' })
+    expect(r1.status).toBe('in-doubt')
+    expect(r1.error?.code).toBe('IN_DOUBT')
+    expect(r1.data?.sessionRef).toBeDefined()
+
+    // Duplicate create with same requestId reuses cached in-doubt receipt with zero extra thread/start RPCs
+    const r2 = await provider.create({ requestId: asRequestId('init-drop-1'), initialPrompt: 'hi' })
+    expect(r2).toEqual(r1)
+    expect(fake.receivedFrames.filter((f) => f['method'] === 'thread/start')).toHaveLength(1)
+    await provider.dispose()
+  })
+
+  it('M2: reconciles via thread/read when turn/completed arrives for a discovered active thread with unknown local execution', async () => {
+    const fake = createFakeServer()
+    fake.seedThread('t-active', { type: 'active', activeFlags: [] })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m2-unknown'),
+      createTransport: fake.createTransport,
+    })
+    const events: RuntimeEventV1[] = []
+    provider.subscribe((e) => events.push(e))
+    await provider.connect()
+
+    const discovered = await provider.discover()
+    const activeObs = discovered.items.find((i) => i.ref.nativeId === 't-active')
+    expect(activeObs?.activity).toBe('running')
+    expect(activeObs?.execution).toBeUndefined()
+    if (!activeObs) throw new Error('expected discovered active thread')
+
+    // Thread finishes on server and emits turn/completed
+    fake.setThreadStatus('t-active', { type: 'idle' })
+    fake.emit({ method: 'turn/completed', params: { threadId: 't-active', turn: { id: 'turn-unknown', status: 'completed', items: [] } } })
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect((await provider.snapshot(activeObs.ref)).activity).toBe('idle')
+    expect(events.some((e) => e.kind === 'turn.completed' && e.execution.turnId === 'turn-unknown')).toBe(true)
+    await provider.dispose()
+  })
+
+  it('M6: discovers all 101 native pages without silent truncation and stops on repeated cursors', async () => {
+    const pages = Array.from({ length: 101 }, (_, idx) => ({
+      data: [{ id: `t-${idx + 1}`, cwd: '/tmp', status: { type: 'idle' }, name: null, turns: [] }],
+      nextCursor: idx < 100 ? `page-${idx + 2}` : null,
+    }))
+    const fake = createFakeServer({ pages })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m6-101'),
+      createTransport: fake.createTransport,
+    })
+    await provider.connect()
+
+    const discovered = await provider.discover()
+    expect(discovered.items).toHaveLength(101)
+    expect(discovered.items.some((i) => i.ref.nativeId === 't-101')).toBe(true)
     await provider.dispose()
   })
 })

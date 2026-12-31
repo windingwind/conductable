@@ -7,7 +7,6 @@
  */
 import { randomUUID } from 'node:crypto'
 import {
-  asCursor,
   conductableError,
   nowIsoTimestamp,
   type CommandReceiptV1,
@@ -18,9 +17,7 @@ import {
   type RequestId,
 } from '@conductable/api-v1/common'
 import {
-  asNativeSessionId,
   asProviderInstanceId,
-  makeSessionRef,
   toSessionId,
   validateCreateSessionInput,
   validateRuntimeCommand,
@@ -54,7 +51,6 @@ import {
 } from '../domain/session-mapper.js'
 import {
   CodexAppServerClient,
-  CodexClientError,
   spawnCodexAppServer,
   type CodexTransport,
   type NotificationEnvelope,
@@ -62,13 +58,18 @@ import {
   type SpawnCodexOptions,
   type TraceFrame,
 } from '../infra/app-server-client.js'
-import type { ThreadListResponse } from '../infra/protocol/v2/ThreadListResponse.js'
-import type { TurnStatus } from '../infra/protocol/v2/TurnStatus.js'
 import { executeCodexCommand } from './codex-commands.js'
+import { executeCreateSession } from './codex-create.js'
+import {
+  mapTurnOutcome,
+  paginateDiscoveredSessions,
+  reconcileAllSnapshots,
+  reconcileUnknownActiveCompletion,
+  refreshAllNativeThreads,
+} from './codex-discovery.js'
 
 const PROVIDER_PACKAGE_VERSION = '0.0.0'
 const DEFAULT_PROVIDER_ID = asProviderInstanceId('codex:local')
-const MAX_DISCOVER_PAGES = 100
 const DEFAULT_CLIENT_INFO = {
   name: 'conductable-provider-codex',
   title: 'conductable codex provider',
@@ -94,13 +95,6 @@ export interface CodexProviderOptions {
   readonly now?: () => IsoTimestamp
   /** Optional wire frame trace hook. */
   readonly onTrace?: (frame: TraceFrame) => void
-}
-
-function mapTurnOutcome(status: TurnStatus): 'completed' | 'interrupted' | 'failed' | 'unknown' {
-  if (status === 'completed') return 'completed'
-  if (status === 'interrupted') return 'interrupted'
-  if (status === 'failed') return 'failed'
-  return 'unknown'
 }
 
 function isCanonicalRef(providerInstanceId: ProviderInstanceId, ref: SessionRef): boolean {
@@ -190,29 +184,23 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
 
     if (isReconnect) {
       this.emit({ kind: 'provider.resyncRequired', reason: 'app_server_reconnected' })
-      await this.reconcileSnapshots(client)
+      await reconcileAllSnapshots(
+        client,
+        this.providerInstanceId,
+        this.sessions,
+        (s) => this.observe(s, 'snapshot', 'authoritative'),
+        (partial) => this.emit(partial),
+      )
     }
   }
 
   /** Lists discoverable sessions across all native pages without waking cold threads. */
   async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
     await this.ensureConnected()
-    await this.refreshThreadList()
-
-    const items = Array.from(this.sessions.values())
-      .filter((s) => !query?.lifecycle || query.lifecycle.includes(s.lifecycle))
-      .filter((s) => !query?.ownership || query.ownership.includes(s.ownership))
-      .filter((s) => !query?.workspaceRoot || s.workspace?.rootPath === query.workspaceRoot)
-      .map((s) => this.observe(s, 'snapshot', 'authoritative'))
-
-    const offset = query?.cursor ? Number.parseInt(query.cursor, 10) : 0
-    const safeOffset = Number.isFinite(offset) && offset >= 0 ? offset : 0
-    const limit = query?.limit ?? items.length
-    const slice = items.slice(safeOffset, safeOffset + limit)
-    const nextOffset = safeOffset + slice.length
-    return nextOffset < items.length
-      ? { items: slice, nextCursor: asCursor(String(nextOffset)) }
-      : { items: slice }
+    await refreshAllNativeThreads(this.client, this.providerInstanceId, this.sessions)
+    return paginateDiscoveredSessions(this.sessions.values(), query, (s) =>
+      this.observe(s, 'snapshot', 'authoritative'),
+    )
   }
 
   /** Returns an authoritative observation of `ref`, or rejects with `ConductableErrorV1(NOT_FOUND)`. */
@@ -328,66 +316,20 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     if (!client) {
       return this.rejected(input.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
     }
-
-    let started
-    try {
-      started = await client.threadStart({ cwd: input.workspace?.rootPath ?? this.defaultCwd ?? null })
-    } catch (err) {
-      if (err instanceof CodexClientError && (err.code === 'CLOSED' || err.code === 'WRITE_FAILED')) {
-        const error = conductableError('IN_DOUBT', 'Transport closed before thread/start completed')
-        const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
-          requestId: input.requestId,
-          status: 'in-doubt',
-          error,
-        }
-        this.createReceipts.set(input.requestId, receipt)
-        this.emit({ kind: 'command.settled', requestId: input.requestId, outcome: 'in-doubt', error })
-        return receipt
-      }
-      throw err
-    }
-
-    const nativeId = asNativeSessionId(started.thread.id)
-    const ref = makeSessionRef(this.providerInstanceId, nativeId)
-    const state: TrackedSessionState = {
-      ref,
-      lifecycle: 'live',
-      ownership: 'managed',
-      activity: 'idle',
-      ...(input.workspace ? { workspace: input.workspace } : {}),
-      ...(input.title !== undefined ? { title: input.title } : {}),
-    }
-    this.sessions.set(nativeId, state)
-
-    if (input.initialPrompt !== undefined && input.initialPrompt.length > 0) {
-      const turn = await client.turnStart({
-        threadId: nativeId,
-        input: [{ type: 'text', text: input.initialPrompt, text_elements: [] }],
-      })
-      state.activity = 'running'
-      state.execution = {
+    return executeCreateSession(
+      {
         providerInstanceId: this.providerInstanceId,
-        nativeExecutionId: turn.turn.id,
-        turnId: turn.turn.id,
         generation: this.generation,
-      }
-    }
-
-    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
-      requestId: input.requestId,
-      status: 'accepted',
-      data: state.execution ? { sessionRef: ref, execution: state.execution } : { sessionRef: ref },
-    }
-    this.createReceipts.set(input.requestId, receipt)
-    this.emit({ kind: 'session.observed', sessionRef: ref, observation: this.observe(state, 'native-event', 'authoritative') })
-    this.emit({
-      kind: 'command.settled',
-      sessionRef: ref,
-      requestId: input.requestId,
-      outcome: 'completed',
-      ...(state.execution ? { execution: state.execution } : {}),
-    })
-    return receipt
+        defaultCwd: this.defaultCwd,
+        sessions: this.sessions,
+        createReceipts: this.createReceipts,
+        now: this.now,
+        observe: (s, src, conf) => this.observe(s, src, conf),
+        emit: (partial) => this.emit(partial),
+      },
+      client,
+      input,
+    )
   }
 
   private async runExecute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
@@ -422,28 +364,6 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     return receipt
   }
 
-  private async refreshThreadList(): Promise<void> {
-    const client = this.client
-    if (!client || client.isClosed) return
-    try {
-      let cursor: string | null = null
-      for (let page = 0; page < MAX_DISCOVER_PAGES; page += 1) {
-        const listed: ThreadListResponse = await client.request<ThreadListResponse>(
-          'thread/list',
-          cursor ? { cursor } : {},
-        )
-        for (const thread of listed.data) {
-          const existing = this.sessions.get(thread.id)
-          this.sessions.set(thread.id, trackedStateFromThread(this.providerInstanceId, thread, existing))
-        }
-        if (!listed.nextCursor || listed.nextCursor === cursor) break
-        cursor = listed.nextCursor
-      }
-    } catch {
-      // Fallback to locally tracked sessions if thread/list is unavailable on the transport.
-    }
-  }
-
   private wireClient(client: CodexAppServerClient): void {
     client.onNotification((ev) => this.handleNotification(ev))
     client.onServerRequest((ev) => this.handleServerRequest(ev))
@@ -470,14 +390,35 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     if (n.method !== 'turn/completed') return
 
     const session = this.sessions.get(n.params.threadId)
-    // Ignore stale or duplicate completions that do not match the currently active turn.
-    if (!session || session.activity !== 'running' || session.execution?.turnId !== n.params.turn.id) return
+    if (!session) return
 
-    const execution = session.execution
-    session.activity = 'idle'
-    delete session.execution
-    this.emit({ kind: 'turn.completed', sessionRef: session.ref, execution, outcome: mapTurnOutcome(n.params.turn.status) })
-    this.emit({ kind: 'session.observed', sessionRef: session.ref, observation: this.observe(session, 'native-event', 'authoritative') })
+    if (session.execution) {
+      // Preserve strict mismatch guard when a local active turn ID is known.
+      if (session.activity !== 'running' || session.execution.turnId !== n.params.turn.id) return
+      const execution = session.execution
+      session.activity = 'idle'
+      delete session.execution
+      this.emit({ kind: 'turn.completed', sessionRef: session.ref, execution, outcome: mapTurnOutcome(n.params.turn.status) })
+      this.emit({ kind: 'session.observed', sessionRef: session.ref, observation: this.observe(session, 'native-event', 'authoritative') })
+      return
+    }
+
+    // Active session with unknown local execution (e.g., discovered active or reconciled after reconnect):
+    // reconcile authoritatively via thread/read instead of leaving it stuck running.
+    if (session.activity === 'running') {
+      void reconcileUnknownActiveCompletion(
+        this.client,
+        this.generation,
+        () => this.generation,
+        this.providerInstanceId,
+        this.sessions,
+        session.ref.nativeId,
+        n.params.turn.id,
+        n.params.turn.status,
+        (s) => this.observe(s, 'snapshot', 'authoritative'),
+        (partial) => this.emit(partial),
+      )
+    }
   }
 
   private handleServerRequest(ev: ServerRequestEnvelope): void {
@@ -515,23 +456,6 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       }
     }
     this.emit({ kind: 'provider.connectivity', connectivity: 'disconnected', reason })
-  }
-
-  private async reconcileSnapshots(client: CodexAppServerClient): Promise<void> {
-    for (const session of this.sessions.values()) {
-      try {
-        const res = await client.threadRead({ threadId: session.ref.nativeId, includeTurns: false })
-        const reconciled = trackedStateFromThread(this.providerInstanceId, res.thread, session)
-        this.sessions.set(session.ref.nativeId, reconciled)
-        this.emit({
-          kind: 'session.observed',
-          sessionRef: reconciled.ref,
-          observation: this.observe(reconciled, 'snapshot', 'authoritative'),
-        })
-      } catch {
-        // Leave session state marked unknown/cold if thread/read fails during reconcile.
-      }
-    }
   }
 
   private async ensureConnected(): Promise<void> {
