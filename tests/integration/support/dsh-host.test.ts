@@ -363,4 +363,33 @@ describe('isolated DSH host support (deterministic)', () => {
       { id: 'pending-b', name: 'pkg-b', reason: 'pending (waiting for service: missingSvc)' },
     ])
   })
+
+  it('requires a new assistant entry after the recall user message in PROV-01 smoke recall verification', async () => {
+    const { hasFreshRecallReply } = (await import('../../smoke/dsh.mjs')) as {
+      hasFreshRecallReply: (
+        beforeCount: number,
+        afterItems: readonly { readonly role: string; readonly content: string }[],
+        codeword: string,
+      ) => boolean
+    }
+    const preRestartHistory = [
+      { role: 'user', content: 'Remember this exact codeword for later: CWDEADBEEF.' },
+      { role: 'assistant', content: 'Stored CWDEADBEEF.' },
+    ]
+    const beforeCount = preRestartHistory.length
+
+    // Earlier assistant message echoed the codeword, but recall turn produced NO new assistant reply -> MUST be false.
+    const afterNoNewReply = [
+      ...preRestartHistory,
+      { role: 'user', content: 'What codeword did I ask you to remember earlier?' },
+    ]
+    expect(hasFreshRecallReply(beforeCount, afterNoNewReply, 'CWDEADBEEF')).toBe(false)
+
+    // New assistant reply after the recall user message containing the codeword -> true.
+    const afterFreshReply = [
+      ...afterNoNewReply,
+      { role: 'assistant', content: 'CWDEADBEEF' },
+    ]
+    expect(hasFreshRecallReply(beforeCount, afterFreshReply, 'CWDEADBEEF')).toBe(true)
+  })
 })

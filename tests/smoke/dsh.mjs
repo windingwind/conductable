@@ -34,6 +34,21 @@ export const requirement = 'R01'
 /** Acceptance test ID covered by this smoke driver. */
 export const test = 'PROV-01'
 
+/**
+ * Verifies that `afterItems` contains a NEW assistant reply after both `beforeCount` and the new
+ * recall user message, containing `codeword`. An earlier echo followed by no new assistant reply
+ * returns `false`.
+ */
+export function hasFreshRecallReply(beforeCount, afterItems, codeword) {
+  const delta = afterItems.slice(beforeCount)
+  const recallUserIdx = delta.findIndex((e) => e.role === 'user')
+  if (recallUserIdx < 0) return false
+  const target = String(codeword).toUpperCase()
+  return delta
+    .slice(recallUserIdx + 1)
+    .some((e) => e.role === 'assistant' && String(e.content ?? '').toUpperCase().includes(target))
+}
+
 function resolveCli() {
   const app = process.env.DSH_APP ?? DEFAULT_DSH_APP
   const candidate = process.env.DSH_CLI ?? join(app, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
@@ -233,9 +248,10 @@ export function apply(ctx) {
         content: 'You MUST call the tool conductable_smoke_echo with {"code":"APPROVE-42"} right now, then reply DONE_42.',
       })
       let pendingReq = null
-      for (let i = 0; i < 200; i++) {
+      for (let i = 0; i < 450; i++) {
         const snap = await provider.snapshot(ref)
         if (snap.pendingRequests.length > 0) { pendingReq = snap.pendingRequests[0]; break }
+        if (events.some((e) => e.kind === 'command.settled' && e.requestId === 'real-send-appr')) break
         await new Promise((r) => setTimeout(r, 100))
       }
       if (!pendingReq) throw new Error('Real model did not trigger gated tool approval within timeout')
@@ -324,6 +340,10 @@ export function apply(ctx) {
       })
       const resumedSnap = await provider.snapshot(coldItem.ref)
 
+      // Capture history boundary BEFORE sending the recall prompt so an earlier echo can never pass.
+      const histBeforeRecall = await provider.history(coldItem.ref)
+      const beforeRecallCount = histBeforeRecall.items.length
+
       // Recall prompt does NOT supply any prefix, hint, or part of the unpredictable codeword.
       await provider.execute(coldItem.ref, {
         kind: 'send',
@@ -332,13 +352,22 @@ export function apply(ctx) {
       })
       const settledRecall = await waitForSettled(events, 'real-boot2-recall', 45_000)
       const histAfter = await provider.history(coldItem.ref)
-      const lastRecall = [...histAfter.items].reverse().find((e) => e.role === 'assistant')
-      const recalled = Boolean(lastRecall && lastRecall.content.toUpperCase().includes(codeword.toUpperCase()))
+      const newEntries = histAfter.items.slice(beforeRecallCount)
+      const recallUserIdx = newEntries.findIndex((e) => e.role === 'user')
+      const newAssistantAfterRecall =
+        recallUserIdx >= 0
+          ? newEntries.slice(recallUserIdx + 1).filter((e) => e.role === 'assistant')
+          : []
+      const recalled = newAssistantAfterRecall.some((e) =>
+        e.content.toUpperCase().includes(codeword.toUpperCase()),
+      )
 
       record(tracePath, 'prov-01/real-restart-resume-recall', {
         boot2Pid: process.pid,
         coldLifecycle: coldItem.lifecycle,
         coldHistoryCount: coldHist.items.length,
+        beforeRecallCount,
+        newAssistantCount: newAssistantAfterRecall.length,
         resumeStatus: resumeRes.status,
         resumedLifecycle: resumedSnap.lifecycle,
         nativeIdPreserved: resumedSnap.ref.nativeId === targetNativeId,
@@ -465,6 +494,7 @@ function evaluateTrace(boot1Events, boot2Events) {
       restart?.resumeStatus === 'accepted' &&
       restart?.resumedLifecycle === 'live' &&
       restart?.nativeIdPreserved === true &&
+      Number(restart?.newAssistantCount) >= 1 &&
       restart?.recallSettledOutcome === 'completed' &&
       restart?.recalledFreshCodeword === true,
   }

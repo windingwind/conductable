@@ -88,12 +88,15 @@ function readTurnEndKind(event: DshSessionEvent): string | undefined {
   return undefined
 }
 
+const COMPLETED_TURN_REASONS = new Set(['completed', 'max-tokens'])
+const FAILED_TURN_REASONS = new Set(['aborted', 'error', 'blocked', 'interrupted', 'forked'])
+
 /**
  * Derives the real command settlement outcome for `requestId` from durable DSH session events.
  *
  * Requires both a matching `user/message` (`data.id === requestId`) after `baselineSeq` and a
  * subsequent `turn/end` event with a recognized reason; returns `'in-doubt'` when correlation
- * is missing so `whenIdle()` alone can never falsely settle an unconfirmed send as completed.
+ * is missing or the terminal reason is unrecognized.
  */
 export function resolveTurnOutcome(
   events: readonly DshSessionEvent[],
@@ -112,10 +115,13 @@ export function resolveTurnOutcome(
   const turnEnd = after.slice(userIdx + 1).find((ev) => ev.type === 'turn/end')
   const kind = turnEnd ? readTurnEndKind(turnEnd) : undefined
   if (!kind) return { outcome: 'in-doubt' }
-  if (kind === 'completed' || kind === 'max-tokens') {
+  if (COMPLETED_TURN_REASONS.has(kind)) {
     return { outcome: 'completed', turnEndReason: kind }
   }
-  return { outcome: 'failed', turnEndReason: kind }
+  if (FAILED_TURN_REASONS.has(kind)) {
+    return { outcome: 'failed', turnEndReason: kind }
+  }
+  return { outcome: 'in-doubt' }
 }
 
 function extractTextContent(content: unknown): string {

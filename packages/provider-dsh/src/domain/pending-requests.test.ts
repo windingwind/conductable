@@ -182,6 +182,16 @@ describe('PendingRequestTracker', () => {
       resolveTurnOutcome(
         [
           { seq: 1, type: 'user/message', data: { id: 'req-1' } },
+          { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'future' } } },
+        ],
+        0,
+        'req-1',
+      ),
+    ).toEqual({ outcome: 'in-doubt' })
+    expect(
+      resolveTurnOutcome(
+        [
+          { seq: 1, type: 'user/message', data: { id: 'req-1' } },
           { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
         ],
         0,

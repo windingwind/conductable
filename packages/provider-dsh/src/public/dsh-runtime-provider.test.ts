@@ -72,6 +72,7 @@ function makeTestPort(overrides?: {
   onCreateAgent?: () => Promise<void>
   onFlush?: () => Promise<void>
   onResumeAgent?: () => Promise<void>
+  onResumeAfterPublish?: () => Promise<void>
   onResumeError?: () => Error | undefined
 }) {
   let nextId = 0
@@ -115,6 +116,7 @@ function makeTestPort(overrides?: {
         followupCount: 0,
       }
       live.set(sessionId, rec)
+      if (overrides?.onResumeAfterPublish) await overrides.onResumeAfterPublish()
       return makeHandle(rec)
     },
     getLiveAgent: (id) => {
@@ -519,37 +521,97 @@ describe('DshRuntimeProvider regressions', () => {
     expect(inDoubtEv?.outcome).toBe('in-doubt')
     expect(inDoubtEv?.error?.code).toBe('IN_DOUBT')
 
+    // 6. Unrecognized future terminal reason -> in-doubt (not failed)
+    rec.nextTurnEndReason = { kind: 'future' }
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('st-future'), content: 'future reason' })
+    await new Promise((r) => setTimeout(r, 10))
+    const futureEv = settledEvents.find((e) => e.requestId === 'st-future')
+    expect(futureEv?.outcome).toBe('in-doubt')
+    expect(futureEv?.error?.code).toBe('IN_DOUBT')
+
     await provider.dispose()
   })
 
-  it('preserves owned handle release when two concurrent resumes race on the same cold session', async () => {
-    const gates: Array<() => void> = []
-    const fake = makeTestPort({
-      onResumeAgent: () => new Promise<void>((resolve) => { gates.push(resolve) }),
-    })
-    fake.seedColdExternal('cold-race-1')
-    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: asProviderInstanceId('dsh:race') })
-    const ref = (await provider.discover()).items[0]?.ref
-    if (!ref) return
+  it('preserves owned handle release across both concurrent resume orderings while keeping agent live until detach/dispose', async () => {
+    // Ordering A: first resume finishes while second awaits shared per-nativeId acquisition.
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    const fakeA = makeTestPort({ onResumeAgent: () => firstGate })
+    fakeA.seedColdExternal('cold-race-a')
+    const pA = createDshRuntimeProvider(fakeA.port, { providerInstanceId: asProviderInstanceId('dsh:race-a') })
+    const refA = (await pA.discover()).items[0]?.ref
+    if (!refA) return
 
-    const p1 = provider.execute(ref, { kind: 'resume', requestId: asRequestId('race-r1'), adopt: true })
-    const p2 = provider.execute(ref, { kind: 'resume', requestId: asRequestId('race-r2'), adopt: true })
+    const a1 = pA.execute(refA, { kind: 'resume', requestId: asRequestId('race-a1'), adopt: true })
+    const a2 = pA.execute(refA, { kind: 'resume', requestId: asRequestId('race-a2'), adopt: true })
     await new Promise((r) => setTimeout(r, 10))
-    expect(gates).toHaveLength(2)
+    releaseFirst()
+    const [resA1, resA2] = await Promise.all([a1, a2])
+    expect(resA1.status).toBe('accepted')
+    expect(resA2.status).toBe('accepted')
+    const recA = fakeA.live.get('cold-race-a')
+    expect(recA?.disposedCount).toBe(0)
+    await pA.dispose()
+    expect(recA?.disposedCount).toBe(1)
 
-    // First resume acquires the owning handle; second sees "already registered" and hits racedLive.
-    gates[0]?.()
-    await p1
-    const acquiredRec = fake.live.get('cold-race-1')
-    expect(acquiredRec).toBeDefined()
+    // Ordering B (opposite): winning resume publishes live agent in host, pauses BEFORE returning handle
+    // while second resume arrives. Shared acquisition keeps the winning handle alive until detach/dispose.
+    let releaseAfterPublish!: () => void
+    const afterPublishGate = new Promise<void>((resolve) => { releaseAfterPublish = resolve })
+    const fakeB = makeTestPort({ onResumeAfterPublish: () => afterPublishGate })
+    fakeB.seedColdExternal('cold-race-b')
+    const pB = createDshRuntimeProvider(fakeB.port, { providerInstanceId: asProviderInstanceId('dsh:race-b') })
+    const refB = (await pB.discover()).items[0]?.ref
+    if (!refB) return
 
-    gates[1]?.()
-    const r2 = await p2
-    expect(r2.status).toBe('accepted')
+    const b1 = pB.execute(refB, { kind: 'resume', requestId: asRequestId('race-b1'), adopt: true })
+    await new Promise((r) => setTimeout(r, 10))
+    // Live agent is already published in host while b1 is still awaiting handle return.
+    expect(fakeB.live.has('cold-race-b')).toBe(true)
+    const b2 = pB.execute(refB, { kind: 'resume', requestId: asRequestId('race-b2'), adopt: true })
+    await new Promise((r) => setTimeout(r, 10))
+    releaseAfterPublish()
+    const [resB1, resB2] = await Promise.all([b1, b2])
+    expect(resB1.status).toBe('accepted')
+    expect(resB2.status).toBe('accepted')
+    const recB = fakeB.live.get('cold-race-b')
+    expect(recB).toBeDefined()
+    expect(recB?.disposedCount).toBe(0)
+    expect(fakeB.live.has('cold-race-b')).toBe(true)
 
-    // Disposing the provider must release the acquired handle exactly once (not overwritten by handle-less racedLive).
+    await pB.execute(refB, { kind: 'detach', requestId: asRequestId('race-b-detach') })
+    expect(recB?.disposedCount).toBe(1)
+    await pB.dispose()
+    expect(recB?.disposedCount).toBe(1)
+  })
+
+  it('releases acquired handle and reports in-doubt when flushSession fails for a restored reserved session', async () => {
+    const fake = makeTestPort({
+      onFlush: async () => { throw new RangeError('disk write error') },
+    })
+    const providerId = asProviderInstanceId('dsh:reserved-flush-fail')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: providerId })
+    const settledEvents: Extract<RuntimeEventV1, { kind: 'command.settled' }>[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'command.settled') settledEvents.push(ev)
+    })
+
+    await provider.restoreOwnership([
+      { nativeId: asNativeSessionId('reserved-fail-1'), ownership: 'managed', nativeState: 'reserved' },
+    ])
+    const ref = makeSessionRef(providerId, asNativeSessionId('reserved-fail-1'))
+    const receipt = await provider.execute(ref, {
+      kind: 'resume',
+      requestId: asRequestId('res-flush-fail-1'),
+    })
+
+    expect(receipt.status).toBe('in-doubt')
+    expect(receipt.error?.code).toBe('IN_DOUBT')
+    expect(fake.live.has('reserved-fail-1')).toBe(false)
+    const settled = settledEvents.find((e) => e.requestId === 'res-flush-fail-1')
+    expect(settled?.outcome).toBe('in-doubt')
+    expect(settled?.error?.code).toBe('IN_DOUBT')
     await provider.dispose()
-    expect(acquiredRec?.disposedCount).toBe(1)
   })
 
   it('reports nativeState on create, advertises session.createEmpty (not toolAttachment), and restores managed/adopted/reserved ownership', async () => {

@@ -106,6 +106,8 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   private readonly createCorrelation = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
   private readonly inFlightCreate = new Map<string, Promise<CommandReceiptV1<CreateSessionReceiptDataV1>>>()
   private readonly inFlightExec = new Map<string, Promise<CommandReceiptV1>>()
+  /** Shared per-nativeId resume acquisition so concurrent resumes never race or lose the owning handle. */
+  private readonly inFlightResume = new Map<string, Promise<CommandReceiptV1>>()
   /** Active `send` cancellation flags keyed by native session id (handles pre-`turn/end` aborts). */
   private readonly activeSendAbortFlags = new Map<string, Set<{ aborted: boolean }>>()
   private readonly hostSubscriptions: Disposer[] = []
@@ -439,21 +441,50 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       this.emitSettled(requestId, ref, 'completed')
       return makeAcceptedReceipt(requestId)
     }
+    const pendingResume = this.inFlightResume.get(ref.nativeId)
+    if (pendingResume) {
+      const shared = await pendingResume
+      if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider disposed during resume')
+      if (shared.status === 'accepted') {
+        this.emitSettled(requestId, ref, 'completed')
+        return makeAcceptedReceipt(requestId)
+      }
+      if (shared.status === 'in-doubt') {
+        this.emitSettled(requestId, ref, 'in-doubt', shared.error)
+      }
+      return { ...shared, requestId }
+    }
     const targetOwnership: 'managed' | 'adopted' = restored?.ownership ?? (adopt ? 'adopted' : 'managed')
+    const promise = this.performResume(ref, requestId, targetOwnership, restored)
+    this.inFlightResume.set(ref.nativeId, promise)
+    try {
+      return await promise
+    } finally {
+      this.inFlightResume.delete(ref.nativeId)
+    }
+  }
+
+  private async performResume(
+    ref: SessionRef,
+    requestId: RequestId,
+    targetOwnership: 'managed' | 'adopted',
+    restored: RestoredOwnershipRecord | undefined,
+  ): Promise<CommandReceiptV1> {
     const existingLive = this.port.getLiveAgent(ref.nativeId)
     if (existingLive) {
       return this.attachExistingLive(ref, existingLive, requestId, targetOwnership)
     }
     let handle: DshAgentHandle
+    let isReservedCreate = false
     try {
       const persisted = await this.port.statPersistedSession(ref.nativeId)
       if (!persisted && restored?.nativeState === 'reserved') {
+        isReservedCreate = true
         handle = await this.port.createAgent({
           sessionId: ref.nativeId,
           ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
           ...(this.defaultLlmModel ? { model: this.defaultLlmModel } : {}),
         })
-        await this.port.flushSession(handle.agent.session)
       } else {
         handle = await this.port.resumeAgent(ref.nativeId, {
           ...(this.defaultLlmProvider ? { provider: this.defaultLlmProvider } : {}),
@@ -461,16 +492,29 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
         })
       }
     } catch (err) {
-      const racedLive = this.port.getLiveAgent(ref.nativeId)
-      if (racedLive && !this.disposed) {
-        return this.attachExistingLive(ref, racedLive, requestId, targetOwnership)
-      }
       const msg = err instanceof Error ? err.message : ''
-      const code = msg.includes('already registered') ? 'CONFLICT' : 'UNAVAILABLE'
+      const isConflict = msg.includes('already registered')
+      if (isConflict) {
+        const racedLive = this.port.getLiveAgent(ref.nativeId)
+        if (racedLive && !this.disposed) {
+          return this.attachExistingLive(ref, racedLive, requestId, targetOwnership)
+        }
+      }
+      const code = isConflict ? 'CONFLICT' : 'UNAVAILABLE'
       return makeRejectedReceipt(requestId, code, 'Failed to resume native DSH session')
     }
     let registered = false
     try {
+      if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider disposed during resume')
+      if (isReservedCreate) {
+        try {
+          await this.port.flushSession(handle.agent.session)
+        } catch {
+          const err = conductableError('IN_DOUBT', 'Reserved DSH session persistence could not be confirmed')
+          this.emitSettled(requestId, ref, 'in-doubt', err)
+          return { requestId, status: 'in-doubt', error: err }
+        }
+      }
       if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider disposed during resume')
       if (this.owned.has(ref.nativeId)) {
         this.emitSettled(requestId, ref, 'completed')
