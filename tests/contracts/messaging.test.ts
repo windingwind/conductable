@@ -666,21 +666,23 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     const pluginRegistry = pluginProvided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
     const pluginOwner = unwrapOk(await pluginAccess.authenticate(OWNER_CRED)).messaging
     try {
-      // M6 (no lookupActiveBindings): wake sent before transport registers MUST defer (state remains accepted)
-      const earlyWake = unwrapOk(
+      // M6 (no lookupActiveBindings, running target): non-inbox wake sent while target is running
+      // BEFORE transport registers MUST defer (state remains accepted), then deliver ONCE with wake=false
+      targetRunning = true
+      const earlyRunningWake = unwrapOk(
         await pluginOwner.command('send', {
-          requestId: asRequestId('plug-m6-early-wake'),
+          requestId: asRequestId('plug-m6-early-running-wake'),
           to: 'owner',
           scopeId: 'personal',
           kind: 'direct',
-          content: [{ kind: 'text', text: 'early wake before transport' }],
+          content: [{ kind: 'text', text: 'early wake while target running' }],
           delivery: 'wake',
         }),
       )
       await new Promise(r => setTimeout(r, 40))
-      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyWake.deliveryId })).state).toBe('accepted')
+      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyRunningWake.deliveryId })).state).toBe('accepted')
 
-      // Register transport -> early wake is delivered with wake=true once retryDelayMs elapses
+      // Register transport -> earlyRunningWake is delivered ONCE with wake=false once retryDelayMs elapses
       const pluginDeliveries: OutboundDeliveryV1[] = []
       pluginRegistry.register('endpoint', {
         id: 'plug-ep',
@@ -690,15 +692,15 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         },
       })
       for (let i = 0; i < 30; i++) {
-        if (unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyWake.deliveryId })).state === 'delivered') break
+        if (unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyRunningWake.deliveryId })).state === 'delivered') break
         await new Promise(r => setTimeout(r, 10))
       }
-      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyWake.deliveryId })).state).toBe('delivered')
-      const earlyOutbound = pluginDeliveries.find(d => d.members.some(m => m.deliveryId === earlyWake.deliveryId))
-      expect(earlyOutbound?.wake).toBe(true)
+      expect(unwrapOk(await pluginOwner.query('delivery', { deliveryId: earlyRunningWake.deliveryId })).state).toBe('delivered')
+      const earlyRunningOutbounds = pluginDeliveries.filter(d => d.members.some(m => m.deliveryId === earlyRunningWake.deliveryId))
+      expect(earlyRunningOutbounds).toHaveLength(1)
+      expect(earlyRunningOutbounds[0]?.wake).toBe(false)
 
       // Codex Major 2: isTargetRunning=true -> queueWhenRunning downgrades wake to wake=false
-      targetRunning = true
       const runningWake = unwrapOk(
         await pluginOwner.command('send', {
           requestId: asRequestId('plug-running-wake'),

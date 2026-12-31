@@ -149,8 +149,9 @@ export class DeliveryWorker {
   ): Promise<ProcessOutcome> {
     const address = await this.resolveAddress(primary.delivery.recipientId)
     if (!address) {
-      // M6: an unresolved wake target (not an intentional local inbox delivery) defers until a transport registers.
-      if (shouldWake && primary.message.delivery !== 'inbox') {
+      // M6: unresolved non-inbox deliveries (wake/batch) defer until a transport registers,
+      // independently of shouldWake (e.g. even when targetRunning downgrades wake to false).
+      if (primary.message.delivery !== 'inbox') {
         const deferUntil = ts + this.retryDelayMs
         this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts)
         for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts)
