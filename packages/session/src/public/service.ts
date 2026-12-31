@@ -1,34 +1,34 @@
 /**
- * Public `SessionServiceV1` factory wiring registry, reducer, ledger, policy, and repository.
- * Enforces reload reconciliation gating (M4), subscriber exception isolation (m1), payload-ref
- * delivery authorization, and concise factory structure via `SessionRuntime` (m11).
+ * Session registry (`SessionRegistryV1`) and runtime managing providers, tool attachment resolver,
+ * `restoreOwnership` + paginated `discover()` reconciliation, event projection, and bound views.
  */
+import type { AccessPrincipalV1 } from '@conductable/api-v1/access'
 import {
+  conductableError,
   nowIsoTimestamp,
   type Cursor,
   type Disposer,
+  type IdentityNamespace,
   type IsoTimestamp,
 } from '@conductable/api-v1/common'
 import {
   SESSION_API_VERSION,
+  nativeStateOf,
   type CreateSessionReceiptDataV1,
+  type OwnedSessionV1,
   type PendingRequest,
   type ProviderInstanceId,
   type ProviderRegistrationV1,
   type RuntimeEventV1,
+  type SessionClientV1,
   type SessionEventFilterV1,
   type SessionEventListenerV1,
   type SessionId,
   type SessionObservation,
-  type SessionServiceV1,
+  type SessionRegistryV1,
+  type ToolAttachmentResolverV1,
 } from '@conductable/api-v1/session'
 import { CommandLedger } from '../domain/ledger.js'
-import {
-  OWNER_CALLER,
-  SessionPolicyController,
-  type AuthorityAdapter,
-  type CallerIdentity,
-} from '../domain/policy.js'
 import {
   applySnapshotReconcile,
   createProjectionState,
@@ -39,7 +39,7 @@ import {
 import { ProviderRegistry } from '../domain/registry.js'
 import { InMemorySessionRepository, type SessionRepository } from '../infra/repository.js'
 import type { CommandContext } from './commands.js'
-import { buildSessionFacade, type SessionFacadeDeps } from './facade.js'
+import { buildSessionClient, type SessionClientDeps } from './facade.js'
 import type { QueryContext } from './queries.js'
 
 /** Minimal structured logger contract injected from Cordis (`ctx.logger`). */
@@ -48,24 +48,20 @@ export interface SessionLogger {
   warn(message: string): void
 }
 
-/** Configuration options for `createSessionService`. */
-export interface SessionServiceOptions {
+/** Configuration options for `createSessionRegistry`. */
+export interface SessionRegistryOptions {
   /** Package-private repository; defaults to an in-memory repository until ADR-0005 SQLite is wired. */
   readonly repository?: SessionRepository
   /** Wall-clock timestamp provider; defaults to `nowIsoTimestamp`. */
   readonly clock?: () => IsoTimestamp
   /** Optional structured logger (e.g. `ctx.logger`). */
   readonly logger?: SessionLogger
-  /** Default caller identity for unscoped calls; defaults to `OWNER_CALLER`. */
-  readonly defaultCaller?: CallerIdentity
 }
 
-/** Extended handle returned by `createSessionService` for host lifecycle and authority wiring. */
-export interface SessionServiceHandle extends SessionServiceV1 {
-  /** Attaches an organization authority adapter; disposing it fails closed for non-owner callers. */
-  attachAuthorityAdapter(adapter: AuthorityAdapter): Disposer
-  /** Returns a `SessionServiceV1` view bound to an authenticated host caller identity. */
-  asCaller(caller: CallerIdentity): SessionServiceV1
+/** Extended handle returned by `createSessionRegistry` for host lifecycle and bound-view opening. */
+export interface SessionRegistryHandle extends SessionRegistryV1 {
+  /** Opens a `SessionClientV1` bound to `principal` (called only by `AccessServiceV1`). */
+  openView(principal: AccessPrincipalV1): SessionClientV1
   /** Reconciles session projections for `providerId` across all `discover()` pages. */
   reconcileProvider(providerId: ProviderInstanceId): Promise<void>
   /** Disposes active provider subscriptions and listeners without deleting persisted sessions or ledger. */
@@ -73,7 +69,7 @@ export interface SessionServiceHandle extends SessionServiceV1 {
 }
 
 interface EventSubscription {
-  readonly caller: CallerIdentity
+  readonly principal: AccessPrincipalV1
   readonly filter: SessionEventFilterV1
   readonly listener: SessionEventListenerV1
 }
@@ -116,14 +112,14 @@ class SessionRuntime {
   readonly repo: SessionRepository
   readonly clock: () => IsoTimestamp
   readonly logger?: SessionLogger
-  readonly policy = new SessionPolicyController()
   readonly ledger: CommandLedger
   readonly registry: ProviderRegistry
+  private toolAttachmentResolver: ToolAttachmentResolverV1 | undefined
   private readonly subscriptions = new Set<EventSubscription>()
   private readonly reconcileStatuses = new Map<ProviderInstanceId, ReconcileStatus>()
   private state: SessionProjectionState
 
-  constructor(options?: SessionServiceOptions) {
+  constructor(options?: SessionRegistryOptions) {
     this.repo = options?.repository ?? new InMemorySessionRepository()
     this.clock = options?.clock ?? nowIsoTimestamp
     if (options?.logger) this.logger = options.logger
@@ -133,6 +129,8 @@ class SessionRuntime {
   }
 
   getState = (): SessionProjectionState => this.state
+  getToolAttachmentResolver = (): ToolAttachmentResolverV1 | undefined => this.toolAttachmentResolver
+  warn = (message: string): void => { this.logger?.warn(message) }
 
   private persistState(next: SessionProjectionState): void {
     const prev = this.state
@@ -145,19 +143,27 @@ class SessionRuntime {
     }
   }
 
-  private broadcast(event: RuntimeEventV1, restrictToCaller?: string): void {
+  private broadcast(event: RuntimeEventV1, restrictToNamespace?: IdentityNamespace): void {
     const sessionId = resolveEventSessionId(event)
-    const readOp = sessionId !== undefined ? 'get' : 'list'
+    const action = sessionId !== undefined ? 'session.get' : 'session.list'
     for (const sub of Array.from(this.subscriptions)) {
-      if (restrictToCaller !== undefined && sub.caller.callerId !== restrictToCaller) continue
+      if (restrictToNamespace !== undefined && sub.principal.namespace !== restrictToNamespace) continue
       if (!matchesFilter(sub.filter, event)) continue
-      if (!this.policy.evaluate(sub.caller, readOp, sessionId).allowed) continue
-      try {
-        sub.listener(event)
-      } catch {
-        // m1: isolate throwing subscribers so later listeners and provider emit() are never disrupted.
-        this.logger?.warn(`conductable-session: event subscriber threw on '${event.kind}'`)
-      }
+      if (!sub.principal.check().ok) continue
+      void sub.principal
+        .authorize({ action, ...(sessionId ? { resourceRef: sessionId } : {}) })
+        .then(decision => {
+          if (!decision.ok || !this.subscriptions.has(sub) || !sub.principal.check().ok) return
+          try {
+            sub.listener(event)
+          } catch {
+            // m1: isolate throwing subscribers so later listeners and provider emit() are never disrupted.
+            this.logger?.warn(`conductable-session: event subscriber threw on '${event.kind}'`)
+          }
+        })
+        .catch(() => {
+          this.logger?.warn(`conductable-session: authorization failed during event broadcast on '${event.kind}'`)
+        })
     }
   }
 
@@ -192,10 +198,38 @@ class SessionRuntime {
     return record
   }
 
-  async reconcileProvider(providerId: ProviderInstanceId, existingScan?: ReconcileStatus): Promise<void> {
+  private collectOwnedSessions(providerId: ProviderInstanceId): OwnedSessionV1[] {
+    const owned: OwnedSessionV1[] = []
+    for (const obs of this.state.sessions.values()) {
+      if (obs.ref.providerInstanceId !== providerId || obs.ownership === 'observed') continue
+      owned.push({
+        nativeId: obs.ref.nativeId,
+        ownership: obs.ownership,
+        nativeState: obs.nativeState ?? 'created',
+      })
+    }
+    return owned
+  }
+
+  async reconcileProvider(
+    providerId: ProviderInstanceId,
+    existingScan?: ReconcileStatus,
+    restoreOwned = false,
+  ): Promise<void> {
     const entry = this.registry.get(providerId)
     if (!entry) return
     const scan = existingScan ?? this.createScanRecord(providerId, entry.epoch)
+
+    // Directive §4 / M15: restore persisted ownership BEFORE reconciling via discover().
+    if (restoreOwned && entry.implementation.restoreOwnership) {
+      const owned = this.collectOwnedSessions(providerId)
+      if (owned.length > 0) {
+        await entry.implementation.restoreOwnership(owned)
+        if (this.registry.get(providerId)?.epoch !== entry.epoch) return
+        if (this.reconcileStatuses.get(providerId) !== scan) return
+      }
+    }
+
     const allItems: SessionObservation[] = []
     let cursor: Cursor | undefined
     const seenCursors = new Set<string>()
@@ -218,9 +252,9 @@ class SessionRuntime {
     scan.status = 'ready'
   }
 
-  startReconcile(providerId: ProviderInstanceId, epoch: number): void {
+  startReconcile(providerId: ProviderInstanceId, epoch: number, restoreOwned = false): void {
     const record = this.createScanRecord(providerId, epoch)
-    record.promise = this.reconcileProvider(providerId, record).catch(() => {
+    record.promise = this.reconcileProvider(providerId, record, restoreOwned).catch(() => {
       // Documented fallback: failed reconciliation keeps writes unavailable until a later reconcile succeeds.
       if (this.reconcileStatuses.get(providerId) === record) record.status = 'failed'
       this.logger?.warn(`conductable-session: snapshot reconcile failed for provider '${providerId}'`)
@@ -279,10 +313,9 @@ class SessionRuntime {
         event.sessionRef?.id,
         event.outcome,
         event.error,
-        event.detail,
       )
       if (settled) {
-        this.broadcast({ ...event, requestId: settled.callerRequestId }, settled.caller)
+        this.broadcast({ ...event, requestId: settled.callerRequestId }, settled.namespace)
       }
     } else {
       this.broadcast(event)
@@ -292,43 +325,64 @@ class SessionRuntime {
 
   onSessionCreated = async (
     providerId: ProviderInstanceId,
-    ref: CreateSessionReceiptDataV1['sessionRef'],
+    data: CreateSessionReceiptDataV1,
   ): Promise<void> => {
-    if (this.state.sessions.has(ref.id)) return
     const entry = this.registry.get(providerId)
     if (!entry) return
+    const nativeState = nativeStateOf(data)
+    const existing = this.state.sessions.get(data.sessionRef.id)
+    if (existing) {
+      if (existing.nativeState !== nativeState) {
+        this.persistState(applySnapshotReconcile(this.state, providerId, [{ ...existing, nativeState }], entry.epoch))
+      }
+      return
+    }
     try {
-      const obs = await entry.implementation.snapshot(ref)
+      const obs = await entry.implementation.snapshot(data.sessionRef)
       if (this.registry.get(providerId)?.epoch !== entry.epoch) return
-      this.persistState(applySnapshotReconcile(this.state, providerId, [obs], entry.epoch))
+      this.persistState(
+        applySnapshotReconcile(this.state, providerId, [{ ...obs, nativeState: obs.nativeState ?? nativeState }], entry.epoch),
+      )
     } catch {
-      // Documented fallback: if immediate snapshot fails, rely on subsequent provider events/reconcile.
-      this.logger?.warn(`conductable-session: post-create snapshot failed for session '${ref.id}'`)
+      this.logger?.warn(`conductable-session: post-create snapshot failed for session '${data.sessionRef.id}'`)
     }
   }
 
-  registerProvider = (spec: ProviderRegistrationV1): Disposer => {
+  registerProvider(spec: ProviderRegistrationV1): Disposer {
     const dispose = this.registry.register(spec, this.onProviderEvent, id => {
       this.reconcileStatuses.delete(id)
-      this.ledger.markAcceptedInDoubt(id)
+      this.ledger.markUnsettledInDoubt(id)
     })
     const epoch = this.registry.getEpoch(spec.id)
-    if (epoch > 1) this.ledger.markAcceptedInDoubt(spec.id)
+    if (epoch > 1) this.ledger.markUnsettledInDoubt(spec.id)
     const expired = expireProviderPendingRequests(this.state, spec.id)
     if (expired.expiredRequests.length > 0) {
       this.persistState(expired.state)
       this.notifyExpiredRequests(expired.expiredRequests)
     }
-    this.startReconcile(spec.id, epoch)
+    this.startReconcile(spec.id, epoch, true)
     return dispose
   }
 
+  registerToolAttachmentResolver(resolver: ToolAttachmentResolverV1): Disposer {
+    if (this.toolAttachmentResolver !== undefined) {
+      throw conductableError('CONFLICT', 'A ToolAttachmentResolverV1 is already registered')
+    }
+    this.toolAttachmentResolver = resolver
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      if (this.toolAttachmentResolver === resolver) this.toolAttachmentResolver = undefined
+    }
+  }
+
   addSubscription = (
-    caller: CallerIdentity,
+    principal: AccessPrincipalV1,
     filter: SessionEventFilterV1,
     listener: SessionEventListenerV1,
   ): Disposer => {
-    const sub: EventSubscription = { caller, filter, listener }
+    const sub: EventSubscription = { principal, filter, listener }
     this.subscriptions.add(sub)
     let disposed = false
     return () => {
@@ -338,36 +392,49 @@ class SessionRuntime {
     }
   }
 
-  facadeDeps(): SessionFacadeDeps {
-    const queryCtx: QueryContext = { getState: this.getState, registry: this.registry, ledger: this.ledger, policy: this.policy }
+  clientDeps(): SessionClientDeps {
+    const queryCtx: QueryContext = { getState: this.getState, registry: this.registry, ledger: this.ledger }
     const commandCtx: CommandContext = {
       getState: this.getState,
       registry: this.registry,
       ledger: this.ledger,
-      policy: this.policy,
       clock: this.clock,
+      getToolAttachmentResolver: this.getToolAttachmentResolver,
       getProviderReadyPromise: this.getProviderReadyPromise,
       isProviderReconciled: this.isProviderReconciled,
       onSessionCreated: this.onSessionCreated,
+      warn: this.warn,
     }
-    return { queryCtx, commandCtx, registerProvider: this.registerProvider, addSubscription: this.addSubscription }
+    return { queryCtx, commandCtx, addSubscription: this.addSubscription }
   }
 
   dispose(): void {
     this.registry.disposeAll()
     this.reconcileStatuses.clear()
     this.subscriptions.clear()
+    this.toolAttachmentResolver = undefined
   }
 }
 
-/** Creates a `SessionServiceHandle` implementing `SessionServiceV1`. */
-export function createSessionService(options?: SessionServiceOptions): SessionServiceHandle {
+/** Creates a `SessionRegistryHandle` implementing `SessionRegistryV1` and bound-view opening. */
+export function createSessionRegistry(options?: SessionRegistryOptions): SessionRegistryHandle {
   const runtime = new SessionRuntime(options)
-  const deps = runtime.facadeDeps()
+  const deps = runtime.clientDeps()
+  function register(kind: 'provider', spec: ProviderRegistrationV1): Disposer
+  function register(kind: 'toolAttachmentResolver', resolver: ToolAttachmentResolverV1): Disposer
+  function register(
+    kind: 'provider' | 'toolAttachmentResolver',
+    target: ProviderRegistrationV1 | ToolAttachmentResolverV1,
+  ): Disposer {
+    if (kind === 'provider') return runtime.registerProvider(target as ProviderRegistrationV1)
+    if (kind === 'toolAttachmentResolver') return runtime.registerToolAttachmentResolver(target as ToolAttachmentResolverV1)
+    throw conductableError('UNSUPPORTED', 'Unsupported session registration kind')
+  }
+
   return {
-    ...buildSessionFacade(options?.defaultCaller ?? OWNER_CALLER, deps),
-    attachAuthorityAdapter: adapter => runtime.policy.attachAuthorityAdapter(adapter),
-    asCaller: caller => buildSessionFacade(caller, deps),
+    apiVersion: SESSION_API_VERSION,
+    register,
+    openView: principal => buildSessionClient(principal, deps),
     reconcileProvider: providerId => runtime.reconcileProvider(providerId),
     dispose: () => runtime.dispose(),
   }

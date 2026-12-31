@@ -1,19 +1,17 @@
 /**
- * Caller-scoped `SessionServiceV1` facade builder extracted from `createSessionService` (CODE_STYLE §3).
- * Enforces owner-only provider registration and binds caller identity to every query, command, and
- * event subscription without putting caller fields into untrusted request DTOs.
+ * Bound `SessionClientV1` view factory opened by `AccessServiceV1` for one `AccessPrincipalV1`
+ * (ADR-0007 §2). Automatically terminates all subscriptions when the principal is invalidated.
  */
-import { conductableError, type Disposer } from '@conductable/api-v1/common'
-import {
-  SESSION_API_VERSION,
-  type ProviderRegistrationV1,
-  type SessionCommandsV1,
-  type SessionEventFilterV1,
-  type SessionEventListenerV1,
-  type SessionQueriesV1,
-  type SessionServiceV1,
+import type { AccessPrincipalV1 } from '@conductable/api-v1/access'
+import { conductableError, fail, type Disposer, type ResultV1 } from '@conductable/api-v1/common'
+import type {
+  SessionClientCommandsV1,
+  SessionClientQueriesV1,
+  SessionClientV1,
+  SessionCommandReceiptV1,
+  SessionEventFilterV1,
+  SessionEventListenerV1,
 } from '@conductable/api-v1/session'
-import type { CallerIdentity } from '../domain/policy.js'
 import { handleCreateCommand, handleSessionCommand, type CommandContext } from './commands.js'
 import {
   handleCapabilitiesQuery,
@@ -24,56 +22,58 @@ import {
   type QueryContext,
 } from './queries.js'
 
-/** Internal dependencies passed from `createSessionService` to `buildSessionFacade`. */
-export interface SessionFacadeDeps {
+/** Internal dependencies passed from `SessionRuntime` to `buildSessionClient`. */
+export interface SessionClientDeps {
   /** Query handler context. */
   readonly queryCtx: QueryContext
   /** Command handler context. */
   readonly commandCtx: CommandContext
-  /** Registers a validated provider implementation on behalf of the host owner. */
-  readonly registerProvider: (spec: ProviderRegistrationV1) => Disposer
-  /** Registers an authorized event listener bound to `caller`. */
+  /** Registers an authorized event listener bound to `principal`. */
   readonly addSubscription: (
-    caller: CallerIdentity,
+    principal: AccessPrincipalV1,
     filter: SessionEventFilterV1,
     listener: SessionEventListenerV1,
   ) => Disposer
 }
 
-/** Constructs a `SessionServiceV1` view bound to `caller`. */
-export function buildSessionFacade(
-  caller: CallerIdentity,
-  deps: SessionFacadeDeps,
-): SessionServiceV1 {
-  return {
-    apiVersion: SESSION_API_VERSION,
+/** Constructs a `SessionClientV1` bound to `principal`. */
+export function buildSessionClient(
+  principal: AccessPrincipalV1,
+  deps: SessionClientDeps,
+): SessionClientV1 {
+  const activeSubs = new Set<Disposer>()
+  principal.onInvalidated(() => {
+    for (const dispose of Array.from(activeSubs)) dispose()
+    activeSubs.clear()
+  })
 
-    async query<K extends keyof SessionQueriesV1>(
+  return {
+    async query<K extends keyof SessionClientQueriesV1>(
       name: K,
-      input: SessionQueriesV1[K]['input'],
-    ): Promise<SessionQueriesV1[K]['output']> {
+      input: SessionClientQueriesV1[K]['input'],
+    ): Promise<ResultV1<SessionClientQueriesV1[K]['output']>> {
       switch (name) {
         case 'list':
-          return handleListQuery(deps.queryCtx, caller, input as SessionQueriesV1['list']['input']) as Promise<SessionQueriesV1[K]['output']>
+          return handleListQuery(deps.queryCtx, principal, input as SessionClientQueriesV1['list']['input']) as Promise<ResultV1<SessionClientQueriesV1[K]['output']>>
         case 'get':
-          return handleGetQuery(deps.queryCtx, caller, input as SessionQueriesV1['get']['input']) as Promise<SessionQueriesV1[K]['output']>
+          return handleGetQuery(deps.queryCtx, principal, input as SessionClientQueriesV1['get']['input']) as Promise<ResultV1<SessionClientQueriesV1[K]['output']>>
         case 'history':
-          return handleHistoryQuery(deps.queryCtx, caller, input as SessionQueriesV1['history']['input']) as Promise<SessionQueriesV1[K]['output']>
+          return handleHistoryQuery(deps.queryCtx, principal, input as SessionClientQueriesV1['history']['input']) as Promise<ResultV1<SessionClientQueriesV1[K]['output']>>
         case 'capabilities':
-          return handleCapabilitiesQuery(deps.queryCtx, caller, input as SessionQueriesV1['capabilities']['input']) as Promise<SessionQueriesV1[K]['output']>
+          return handleCapabilitiesQuery(deps.queryCtx, principal, input as SessionClientQueriesV1['capabilities']['input']) as Promise<ResultV1<SessionClientQueriesV1[K]['output']>>
         case 'commandStatus':
-          return handleCommandStatusQuery(deps.queryCtx, caller, input as SessionQueriesV1['commandStatus']['input']) as Promise<SessionQueriesV1[K]['output']>
+          return handleCommandStatusQuery(deps.queryCtx, principal, input as SessionClientQueriesV1['commandStatus']['input']) as Promise<ResultV1<SessionClientQueriesV1[K]['output']>>
         default:
-          throw conductableError('INVALID', 'Unknown SessionServiceV1 query')
+          return fail(conductableError('INVALID', 'Unknown SessionClientV1 query'))
       }
     },
 
-    async command<K extends keyof SessionCommandsV1>(
+    async command<K extends keyof SessionClientCommandsV1>(
       name: K,
-      input: SessionCommandsV1[K]['input'],
-    ): Promise<SessionCommandsV1[K]['output']> {
+      input: SessionClientCommandsV1[K]['input'],
+    ): Promise<ResultV1<SessionCommandReceiptV1>> {
       if (name === 'create') {
-        return handleCreateCommand(deps.commandCtx, caller, input as SessionCommandsV1['create']['input']) as Promise<SessionCommandsV1[K]['output']>
+        return handleCreateCommand(deps.commandCtx, principal, input as SessionClientCommandsV1['create']['input'])
       }
       if (
         name === 'resume' ||
@@ -83,23 +83,23 @@ export function buildSessionFacade(
         name === 'detach' ||
         name === 'resolveRequest'
       ) {
-        return handleSessionCommand(deps.commandCtx, caller, name, input as unknown as Record<string, unknown>) as Promise<SessionCommandsV1[K]['output']>
+        return handleSessionCommand(deps.commandCtx, principal, name, input as unknown as Record<string, unknown>)
       }
-      throw conductableError('INVALID', 'Unknown SessionServiceV1 command')
-    },
-
-    register(kind: 'provider', spec: ProviderRegistrationV1): Disposer {
-      if (!caller.isOwner) {
-        throw conductableError('FORBIDDEN', 'Only the host owner may register runtime providers')
-      }
-      if (kind !== 'provider') {
-        throw conductableError('UNSUPPORTED', 'Unsupported registration kind')
-      }
-      return deps.registerProvider(spec)
+      return fail(conductableError('INVALID', 'Unknown SessionClientV1 command'))
     },
 
     subscribe(filter: SessionEventFilterV1, listener: SessionEventListenerV1): Disposer {
-      return deps.addSubscription(caller, filter, listener)
+      if (!principal.check().ok) return () => {}
+      const innerDispose = deps.addSubscription(principal, filter, listener)
+      let disposed = false
+      const wrapped: Disposer = () => {
+        if (disposed) return
+        disposed = true
+        activeSubs.delete(wrapped)
+        innerDispose()
+      }
+      activeSubs.add(wrapped)
+      return wrapped
     },
   }
 }

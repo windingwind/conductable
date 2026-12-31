@@ -1,194 +1,94 @@
 /**
- * Unit tests for the caller-namespaced command ledger (pre-dispatch reservation, re-entrant dedup,
- * crash reservation recovery, reservation-matched settlement, and two-caller isolation).
+ * Unit tests for the namespace-isolated `CommandLedger` (ADR-0007 §7, M2/M3).
  */
 import { describe, expect, it } from 'vitest'
-import { asRequestId, conductableError, type CommandReceiptV1 } from '@conductable/api-v1/common'
+import {
+  asRequestId,
+  commandPayloadDigest,
+  conductableError,
+  type IdentityNamespace,
+} from '@conductable/api-v1/common'
 import { asProviderInstanceId, asSessionId } from '@conductable/api-v1/session'
 import { InMemorySessionRepository } from '../infra/repository.js'
-import { CommandLedger, computePayloadDigest, deriveDispatchRequestId } from './ledger.js'
+import { CommandLedger, deriveCorrelationId } from './ledger.js'
 
 const PROVIDER = asProviderInstanceId('fake:p1')
 const SESSION = asSessionId('sess_v1_test')
 const SESSION_B = asSessionId('sess_v1_other')
-const DIGEST_A = computePayloadDigest({ content: 'hello' })
-const DIGEST_B = computePayloadDigest({ content: 'different' })
-function noop(): void {}
+const NS_OWNER = 'ns_local_owner' as IdentityNamespace
+const NS_A = 'ns_p_agent_a' as IdentityNamespace
+const NS_B = 'ns_p_agent_b' as IdentityNamespace
 
-describe('CommandLedger', () => {
-  it('deduplicates on (caller, requestId, operation, payloadDigest) without re-executing', async () => {
+describe('CommandLedger (ADR-0007 §7)', () => {
+  it('isolates identical requestIds across different namespaces and detects same-namespace payload conflicts', async () => {
     const ledger = new CommandLedger(new InMemorySessionRepository())
-    let calls = 0
-    const execute = async (): Promise<CommandReceiptV1> => {
-      calls += 1
-      return { requestId: asRequestId('req-1'), status: 'accepted' }
-    }
+    const d1 = await commandPayloadDigest('create', { requestId: 'req-1', title: 'same' })
+    const d2 = await commandPayloadDigest('create', { requestId: 'req-1', title: 'other' })
 
-    const meta = {
-      requestId: asRequestId('req-1'),
-      caller: 'owner',
-      operation: 'send' as const,
-      providerInstanceId: PROVIDER,
-      dispatchEpoch: 1,
-      payloadDigest: DIGEST_A,
-      sessionId: SESSION,
-    }
-    const r1 = await ledger.run(meta, execute)
-    const r2 = await ledger.run(meta, execute)
+    const rA = ledger.reserve({ namespace: NS_A, requestId: asRequestId('req-1'), operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d1 })
+    const rB = ledger.reserve({ namespace: NS_B, requestId: asRequestId('req-1'), operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d1 })
+    expect(rA.correlationId).not.toBe(rB.correlationId)
+    rA.finishAccepted()
+    rB.finishAccepted()
 
-    expect(calls).toBe(1)
-    expect(r1).toEqual(r2)
-    expect(ledger.getStatus('owner', asRequestId('req-1'))?.state).toBe('accepted')
+    const replayA = await ledger.lookup({ namespace: NS_A, requestId: asRequestId('req-1'), payloadDigest: d1 })
+    expect(replayA?.ok && replayA.value.replayed).toBe(true)
+
+    const conflictA = await ledger.lookup({ namespace: NS_A, requestId: asRequestId('req-1'), payloadDigest: d2 })
+    expect(conflictA && !conflictA.ok && conflictA.error.code === 'CONFLICT').toBe(true)
   })
 
-  it('isolates identical requestIds across different caller namespaces', async () => {
-    const ledger = new CommandLedger(new InMemorySessionRepository())
-    const seenDispatchIds: string[] = []
-    const rA = await ledger.run(
-      { requestId: asRequestId('req-shared'), caller: 'agent-a', operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: DIGEST_A },
-      async dispatchId => {
-        seenDispatchIds.push(dispatchId)
-        return { requestId: dispatchId, status: 'accepted' }
-      },
-    )
-    const rB = await ledger.run(
-      { requestId: asRequestId('req-shared'), caller: 'agent-b', operation: 'create', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: DIGEST_A },
-      async dispatchId => {
-        seenDispatchIds.push(dispatchId)
-        return { requestId: dispatchId, status: 'accepted' }
-      },
-    )
-    expect(rA.status).toBe('accepted')
-    expect(rB.status).toBe('accepted')
-    expect(rA.requestId).toBe('req-shared')
-    expect(rB.requestId).toBe('req-shared')
-    expect(seenDispatchIds[0]).not.toBe(seenDispatchIds[1])
-  })
-
-  it('reserves before entering dispatch (handles synchronous re-entrancy, synchronous reload, and restart recovery)', async () => {
+  it('persists reserved before dispatch, handles concurrent lookup, and recovers unresolved entries as in-doubt', async () => {
     const repo = new InMemorySessionRepository()
     const ledger = new CommandLedger(repo)
-    let calls = 0
-    const meta = {
-      requestId: asRequestId('req-reentrant'),
-      caller: 'owner',
-      operation: 'send' as const,
-      providerInstanceId: PROVIDER,
-      dispatchEpoch: 1,
-      payloadDigest: DIGEST_A,
-      sessionId: SESSION,
-    }
-    let innerPromise: Promise<CommandReceiptV1> | undefined
-    const outer = ledger.run(meta, async dispatchId => {
-      calls += 1
-      // Repository already holds a reservation before provider code executes.
-      expect(repo.getLedger('owner', meta.requestId)?.reserved).toBe(true)
-      // Re-entrant synchronous call with identical key shares the in-flight promise.
-      innerPromise = ledger.run(meta, async () => {
-        calls += 1
-        return { requestId: dispatchId, status: 'accepted' }
-      })
-      // Synchronous reload during dispatch marks the in-flight entry as reloaded.
-      ledger.markAcceptedInDoubt(PROVIDER)
-      return { requestId: dispatchId, status: 'accepted' }
-    })
+    const d = await commandPayloadDigest('send', { requestId: 'req-2', content: 'hi' })
 
-    const rOuter = await outer
-    const rInner = await innerPromise
-    expect(calls).toBe(1)
-    expect(rOuter).toEqual(rInner)
-    expect(ledger.getStatus('owner', meta.requestId)?.state).toBe('in-doubt')
+    const handle = ledger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-2'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    expect(repo.getLedger(NS_OWNER, asRequestId('req-2'))?.record.state).toBe('reserved')
 
-    // Simulate crash leaving an unresolved reservation in repo -> recovered as IN_DOUBT on restart.
+    // Concurrent lookup awaits the shared promise and marks replayed: true.
+    const dupPromise = ledger.lookup({ namespace: NS_OWNER, requestId: asRequestId('req-2'), payloadDigest: d })
+    ledger.markUnsettledInDoubt(PROVIDER)
+    handle.finishAccepted()
+    const dup = await dupPromise
+    expect(dup?.ok && dup.value.replayed && dup.value.state === 'in-doubt').toBe(true)
+
+    // Crash leaving a reserved record in repo -> recovered as in-doubt on restart.
     const crashRepo = new InMemorySessionRepository()
     const crashLedger = new CommandLedger(crashRepo)
-    void crashLedger.run(meta, () => new Promise<CommandReceiptV1>(() => {}))
-    expect(crashRepo.getLedger('owner', meta.requestId)?.reserved).toBe(true)
-
+    crashLedger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-crash'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
     const recovered = new CommandLedger(crashRepo)
-    expect(recovered.getStatus('owner', meta.requestId)?.state).toBe('in-doubt')
-    expect(recovered.getRecord('owner', meta.requestId)?.reserved).toBe(false)
+    expect(recovered.getRecord(NS_OWNER, asRequestId('req-crash'))?.state).toBe('in-doubt')
   })
 
-  it('accepts early settlement only for matching (provider, epoch, session) reservations and ignores unknown IDs', async () => {
+  it('accepts settlement only for matching (provider, epoch, session) reservations and ignores unknown IDs', async () => {
     const ledger = new CommandLedger(new InMemorySessionRepository())
     const reqId = asRequestId('req-m3')
-    const futureDispatchId = deriveDispatchRequestId('owner', reqId)
+    const d = await commandPayloadDigest('send', { requestId: reqId, content: 'hi' })
+    const futureCorr = deriveCorrelationId(NS_OWNER, reqId)
 
-    // Pre-settling an unknown dispatch ID before any reservation must be ignored.
-    expect(ledger.settle(futureDispatchId, PROVIDER, 1, SESSION, 'completed')).toBeUndefined()
+    // Pre-command unknown ID is ignored.
+    expect(ledger.settle(futureCorr, PROVIDER, 1, SESSION, 'completed')).toBeUndefined()
 
-    await ledger.run(
-      { requestId: reqId, caller: 'owner', operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: DIGEST_A, sessionId: SESSION },
-      async dispatchId => {
-        // Different session on the same provider must not settle this command.
-        expect(ledger.settle(dispatchId, PROVIDER, 1, SESSION_B, 'completed')).toBeUndefined()
-        // Wrong epoch must not settle this command.
-        expect(ledger.settle(dispatchId, PROVIDER, 2, SESSION, 'completed')).toBeUndefined()
-        // Wrong provider must not settle this command.
-        expect(ledger.settle(dispatchId, asProviderInstanceId('fake:attacker'), 1, SESSION, 'completed')).toBeUndefined()
-        return { requestId: dispatchId, status: 'accepted' }
-      },
-    )
-    expect(ledger.getStatus('owner', reqId)?.state).toBe('accepted')
+    const handle = ledger.reserve({ namespace: NS_OWNER, requestId: reqId, operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    handle.markDispatched()
+
+    // Wrong session, wrong epoch, wrong provider are all ignored.
+    expect(ledger.settle(handle.correlationId, PROVIDER, 1, SESSION_B, 'completed')).toBeUndefined()
+    expect(ledger.settle(handle.correlationId, PROVIDER, 2, SESSION, 'completed')).toBeUndefined()
+    expect(ledger.settle(handle.correlationId, asProviderInstanceId('fake:attacker'), 1, SESSION, 'completed')).toBeUndefined()
+
+    handle.finishAccepted()
+    expect(ledger.getRecord(NS_OWNER, reqId)?.state).toBe('dispatched')
 
     // Matching (provider, epoch, session) settles cleanly.
-    expect(ledger.settle(futureDispatchId, PROVIDER, 1, SESSION, 'completed')?.status.state).toBe('completed')
-  })
+    const settled = ledger.settle(handle.correlationId, PROVIDER, 1, SESSION, 'completed')
+    expect(settled?.record.state).toBe('completed')
+    expect(settled?.callerRequestId).toBe(reqId)
 
-  it('rejects same-caller reuse with a different provider, operation, or payload with CONFLICT', async () => {
-    const ledger = new CommandLedger(new InMemorySessionRepository())
-    const meta = {
-      requestId: asRequestId('req-4'),
-      caller: 'owner',
-      operation: 'send' as const,
-      providerInstanceId: PROVIDER,
-      dispatchEpoch: 1,
-      payloadDigest: DIGEST_A,
-      sessionId: SESSION,
-    }
-    await ledger.run(meta, async id => ({ requestId: id, status: 'accepted' }))
-
-    const conflictProvider = await ledger.run(
-      { ...meta, providerInstanceId: asProviderInstanceId('fake:p2') },
-      async id => ({ requestId: id, status: 'accepted' }),
-    )
-    expect(conflictProvider.error?.code).toBe('CONFLICT')
-
-    const conflictPayload = await ledger.run(
-      { ...meta, payloadDigest: DIGEST_B },
-      async id => ({ requestId: id, status: 'rejected', error: conductableError('INVALID', 'unused') }),
-    )
-    expect(conflictPayload.error?.code).toBe('CONFLICT')
-  })
-
-  it('records IN_DOUBT on transport throw and never re-sends on retry', async () => {
-    const ledger = new CommandLedger(new InMemorySessionRepository())
-    let calls = 0
-    let release: () => void = noop
-    const gate = new Promise<void>(r => { release = r })
-    const meta = {
-      requestId: asRequestId('req-throw'),
-      caller: 'owner',
-      operation: 'send' as const,
-      providerInstanceId: PROVIDER,
-      dispatchEpoch: 1,
-      payloadDigest: DIGEST_A,
-      sessionId: SESSION,
-    }
-    const p1 = ledger.run(meta, async () => {
-      calls += 1
-      await gate
-      throw new TypeError('socket closed')
-    })
-    const p2 = ledger.run(meta, async () => {
-      calls += 1
-      return { requestId: meta.requestId, status: 'accepted' }
-    })
-    release()
-    const [r1, r2] = await Promise.all([p1, p2])
-    expect(calls).toBe(1)
-    expect(r1.status).toBe('in-doubt')
-    expect(r2).toEqual(r1)
+    // Failure error stored cleanly.
+    const failHandle = ledger.reserve({ namespace: NS_OWNER, requestId: asRequestId('req-fail'), operation: 'send', providerInstanceId: PROVIDER, dispatchEpoch: 1, payloadDigest: d, sessionId: SESSION })
+    failHandle.finishFailed(conductableError('FORBIDDEN', 'denied'))
+    expect(ledger.getRecord(NS_OWNER, asRequestId('req-fail'))?.state).toBe('failed')
   })
 })

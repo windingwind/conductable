@@ -1,33 +1,46 @@
 /**
- * Side-effecting command handlers for `SessionServiceV1.command` (spec pp.16-17, 20, 24-25; directive §4).
- * Execution order: (1) strict validation, (2) live caller authentication/history-read check,
- * (3) canonical-digest ledger lookup, (4) operation authorization & readiness wait,
- * (5) synchronous final auth/epoch/ownership/expiry check + dispatch with zero extra awaits.
+ * Side-effecting command handlers for `SessionClientV1.command` (ADR-0007 §7, ADR-0006 §2).
+ * Exact order: (1) authenticate (`principal.check`), (2) history lookup by `(namespace, requestId, digest)`,
+ * (3) authorize & check provider capabilities/readiness/ownership/expiry, (4) reserve atomically,
+ * (5) dispatch with unique correlation ID (+ tool attachment resolve/confirm/heldPrompt), (6) settle.
  */
+import type { AccessPrincipalV1 } from '@conductable/api-v1/access'
 import {
+  commandPayloadDigest,
   conductableError,
+  fail,
+  isConductableErrorV1,
   isNonEmptyString,
   isPlainRecord,
-  type CommandReceiptV1,
+  toConductableError,
+  type ConductableErrorV1,
   type IsoTimestamp,
-  type RequestId,
+  type PayloadDigest,
+  type ResultV1,
 } from '@conductable/api-v1/common'
 import {
+  nativeStateOf,
   validateCreateSessionInput,
   validateRuntimeCommand,
   type CreateSessionInputV1,
   type CreateSessionReceiptDataV1,
+  type ProviderDispatchOptionsV1,
   type ProviderInstanceId,
+  type ResolvedToolAttachmentV1,
   type RuntimeCommandKind,
   type RuntimeCommandV1,
-  type SessionCommandsV1,
+  type SessionClientCommandsV1,
+  type SessionCommandReceiptV1,
   type SessionId,
   type SessionObservation,
+  type SessionToolBindingV1,
+  type ToolAttachmentRef,
+  type ToolAttachmentResolverV1,
 } from '@conductable/api-v1/session'
-import { computePayloadDigest, type CommandLedger } from '../domain/ledger.js'
-import { checkOwnershipForCommand, type CallerIdentity, type SessionPolicyController } from '../domain/policy.js'
+import { deriveFollowupCorrelationId, type CommandLedger } from '../domain/ledger.js'
+import { checkOwnershipForCommand } from '../domain/policy.js'
 import type { SessionProjectionState } from '../domain/reducer.js'
-import type { ProviderRegistry } from '../domain/registry.js'
+import type { ActiveProviderEntry, ProviderRegistry } from '../domain/registry.js'
 
 /** Internal write context passed to command handlers. */
 export interface CommandContext {
@@ -37,132 +50,406 @@ export interface CommandContext {
   readonly registry: ProviderRegistry
   /** Durable command ledger. */
   readonly ledger: CommandLedger
-  /** Authorization policy controller. */
-  readonly policy: SessionPolicyController
   /** Injected wall-clock timestamp source for expiry checks. */
   readonly clock: () => IsoTimestamp
+  /** Returns the currently registered tool attachment resolver, if any. */
+  readonly getToolAttachmentResolver: () => ToolAttachmentResolverV1 | undefined
   /** Returns the in-flight reconciliation promise when `providerId` is pending, or `undefined` when ready. */
   readonly getProviderReadyPromise: (providerId: ProviderInstanceId) => Promise<void> | undefined
   /** Returns true only when `providerId` is active and its current-epoch reconciliation succeeded. */
   readonly isProviderReconciled: (providerId: ProviderInstanceId) => boolean
-  /** Reconciles a newly created session into the projection if not already observed. */
-  readonly onSessionCreated: (providerId: ProviderInstanceId, ref: CreateSessionReceiptDataV1['sessionRef']) => Promise<void>
+  /** Reconciles a newly created (or reserved) session into the projection. */
+  readonly onSessionCreated: (providerId: ProviderInstanceId, data: CreateSessionReceiptDataV1) => Promise<void>
+  /** Optional warning logger for non-fatal release failures. */
+  readonly warn: (message: string) => void
 }
 
-function rejectReceipt<TData = Readonly<Record<string, unknown>>>(
-  rawRequestId: unknown,
-  code: Parameters<typeof conductableError>[0],
-  message: string,
-): CommandReceiptV1<TData> {
-  const requestId = (isNonEmptyString(rawRequestId) ? rawRequestId : 'invalid') as RequestId
-  return { requestId, status: 'rejected', error: conductableError(code, message) }
+function providerSupports(entry: ActiveProviderEntry, cap: string): boolean {
+  if (entry.capabilities.includes(cap)) return true
+  return entry.implementation.describe().supportedCapabilities.includes(cap)
 }
 
 function checkResolveRequestBinding(
   obs: SessionObservation,
   cmd: Extract<RuntimeCommandV1, { kind: 'resolveRequest' }>,
   nowIso: IsoTimestamp,
-): CommandReceiptV1 | null {
+): ConductableErrorV1 | null {
   const pending = obs.pendingRequests.find(r => r.nativeRequestId === cmd.nativeRequestId && r.status === 'pending')
-  if (!pending) return rejectReceipt(cmd.requestId, 'EXPIRED', `Pending request is no longer active: ${cmd.nativeRequestId}`)
+  if (!pending) return conductableError('EXPIRED', `Pending request is no longer active: ${cmd.nativeRequestId}`)
   if (pending.expiresAt !== undefined && Date.parse(pending.expiresAt) <= Date.parse(nowIso)) {
-    return rejectReceipt(cmd.requestId, 'EXPIRED', 'Pending request has expired')
+    return conductableError('EXPIRED', 'Pending request has expired')
   }
-  if (pending.generation !== cmd.generation) return rejectReceipt(cmd.requestId, 'EXPIRED', 'Pending request generation mismatch')
-  if (pending.actionDigest !== cmd.actionDigest) return rejectReceipt(cmd.requestId, 'CONFLICT', 'Pending request actionDigest mismatch')
+  if (pending.generation !== cmd.generation) return conductableError('EXPIRED', 'Pending request generation mismatch')
+  if (pending.actionDigest !== cmd.actionDigest) return conductableError('CONFLICT', 'Pending request actionDigest mismatch')
   return null
 }
 
 function parseCreateInput(
-  input: SessionCommandsV1['create']['input'],
-):
-  | { readonly ok: true; readonly providerId: ProviderInstanceId; readonly value: CreateSessionInputV1 }
-  | { readonly ok: false; readonly receipt: CommandReceiptV1<CreateSessionReceiptDataV1> } {
-  if (!isPlainRecord(input)) return { ok: false, receipt: rejectReceipt(undefined, 'INVALID', 'create input must be a plain object') }
+  input: SessionClientCommandsV1['create']['input'],
+): ResultV1<{ readonly providerId: ProviderInstanceId; readonly value: CreateSessionInputV1 }> {
+  if (!isPlainRecord(input)) return fail(conductableError('INVALID', 'create input must be a plain object'))
   const providerId = input['providerInstanceId']
   if (!isNonEmptyString(providerId)) {
-    return { ok: false, receipt: rejectReceipt(input['requestId'], 'INVALID', 'create.providerInstanceId must be a non-empty string') }
+    return fail(conductableError('INVALID', 'create.providerInstanceId must be a non-empty string'))
   }
-  const createPayload = Object.create(null) as Record<string, unknown>
+  const payload = Object.create(null) as Record<string, unknown>
   for (const key of Object.keys(input)) {
-    if (key !== 'providerInstanceId') createPayload[key] = input[key]
+    if (key !== 'providerInstanceId') payload[key] = input[key]
   }
-  const validated = validateCreateSessionInput(createPayload)
-  if (!validated.ok) {
-    const reqId = (isNonEmptyString(input['requestId']) ? input['requestId'] : 'invalid') as RequestId
-    return { ok: false, receipt: { requestId: reqId, status: 'rejected', error: validated.error } }
-  }
-  return { ok: true, providerId: providerId as ProviderInstanceId, value: validated.value }
+  const validated = validateCreateSessionInput(payload)
+  if (!validated.ok) return validated
+  return { ok: true, value: { providerId: providerId as ProviderInstanceId, value: validated.value } }
 }
 
 function parseSessionCommand(
   kind: RuntimeCommandKind,
   input: Record<string, unknown>,
-): { readonly ok: true; readonly sessionId: SessionId; readonly cmd: RuntimeCommandV1 } | { readonly ok: false; readonly receipt: CommandReceiptV1 } {
-  if (!isPlainRecord(input)) return { ok: false, receipt: rejectReceipt(undefined, 'INVALID', `${kind} input must be a plain object`) }
-  if (Object.hasOwn(input, 'kind')) return { ok: false, receipt: rejectReceipt(input['requestId'], 'INVALID', `${kind} input must not include 'kind'`) }
+): ResultV1<{ readonly sessionId: SessionId; readonly cmd: RuntimeCommandV1; readonly toolAttachmentRef?: ToolAttachmentRef }> {
+  if (!isPlainRecord(input)) return fail(conductableError('INVALID', `${kind} input must be a plain object`))
+  if (Object.hasOwn(input, 'kind')) return fail(conductableError('INVALID', `${kind} input must not include 'kind'`))
   const rawSessionId = input['sessionId']
-  if (!isNonEmptyString(rawSessionId)) return { ok: false, receipt: rejectReceipt(input['requestId'], 'INVALID', `${kind}.sessionId must be a non-empty string`) }
+  if (!isNonEmptyString(rawSessionId)) return fail(conductableError('INVALID', `${kind}.sessionId must be a non-empty string`))
 
-  const cmdPayload = Object.create(null) as Record<string, unknown>
+  let toolAttachmentRef: ToolAttachmentRef | undefined
+  if (kind === 'resume' && Object.hasOwn(input, 'toolAttachmentRef') && input['toolAttachmentRef'] !== undefined) {
+    if (!isNonEmptyString(input['toolAttachmentRef'])) {
+      return fail(conductableError('INVALID', 'resume.toolAttachmentRef must be a non-empty string'))
+    }
+    toolAttachmentRef = input['toolAttachmentRef'] as ToolAttachmentRef
+  }
+
+  const payload = Object.create(null) as Record<string, unknown>
   for (const key of Object.keys(input)) {
-    if (key !== 'sessionId') cmdPayload[key] = input[key]
+    if (key !== 'sessionId' && !(kind === 'resume' && key === 'toolAttachmentRef')) payload[key] = input[key]
   }
-  cmdPayload['kind'] = kind
-  const validated = validateRuntimeCommand(cmdPayload)
-  if (!validated.ok) {
-    const reqId = (isNonEmptyString(input['requestId']) ? input['requestId'] : 'invalid') as RequestId
-    return { ok: false, receipt: { requestId: reqId, status: 'rejected', error: validated.error } }
+  payload['kind'] = kind
+  const validated = validateRuntimeCommand(payload)
+  if (!validated.ok) return validated
+  return {
+    ok: true,
+    value: {
+      sessionId: rawSessionId as SessionId,
+      cmd: validated.value,
+      ...(toolAttachmentRef !== undefined ? { toolAttachmentRef } : {}),
+    },
   }
-  return { ok: true, sessionId: rawSessionId as SessionId, cmd: validated.value }
 }
 
-function dispatchCreateSync(
+async function safeRelease(ctx: CommandContext, resolver: ToolAttachmentResolverV1, ref: ToolAttachmentRef): Promise<void> {
+  try {
+    await resolver.release(ref)
+  } catch {
+    ctx.warn('conductable-session: ToolAttachmentResolverV1.release failed after command error')
+  }
+}
+
+async function computeDigestSafe(op: string, input: { readonly requestId: string }): Promise<ResultV1<PayloadDigest>> {
+  try {
+    return { ok: true, value: await commandPayloadDigest(op, input) }
+  } catch (err) {
+    return fail(isConductableErrorV1(err) ? err : conductableError('INVALID', 'Command payload cannot be canonicalized'))
+  }
+}
+
+async function executeCreateDispatched(
   ctx: CommandContext,
-  caller: CallerIdentity,
-  pid: ProviderInstanceId,
+  principal: AccessPrincipalV1,
+  provider: ActiveProviderEntry,
   value: CreateSessionInputV1,
-  payloadDigest: string,
-): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
-  const finalAuth = ctx.policy.evaluate(caller, 'create')
-  if (!finalAuth.allowed) return Promise.resolve({ requestId: value.requestId, status: 'rejected', error: finalAuth.error })
+  payloadDigest: PayloadDigest,
+): Promise<ResultV1<SessionCommandReceiptV1>> {
+  const resolver = value.toolAttachmentRef ? ctx.getToolAttachmentResolver() : undefined
+  const reservation = ctx.ledger.reserve({
+    namespace: principal.namespace,
+    requestId: value.requestId,
+    operation: 'create',
+    providerInstanceId: provider.id,
+    dispatchEpoch: provider.epoch,
+    payloadDigest,
+  })
+
+  let resolvedAttachment: ResolvedToolAttachmentV1 | undefined
+  if (value.toolAttachmentRef && resolver) {
+    try {
+      resolvedAttachment = await resolver.resolve({
+        kind: 'attachmentRef',
+        attachmentRef: value.toolAttachmentRef,
+        requester: principal.namespace,
+      })
+    } catch (err) {
+      await safeRelease(ctx, resolver, value.toolAttachmentRef)
+      return reservation.finishFailed(toConductableError(err))
+    }
+    if (!resolvedAttachment) {
+      await safeRelease(ctx, resolver, value.toolAttachmentRef)
+      return reservation.finishFailed(conductableError('FORBIDDEN', 'Tool attachment ref could not be resolved'))
+    }
+  }
+
+  // Hold initialPrompt until after confirm() when attaching tools (ADR-0006 §2).
+  const heldPrompt = value.toolAttachmentRef ? value.initialPrompt : undefined
+  const providerInput: CreateSessionInputV1 = {
+    requestId: reservation.correlationId,
+    ...(value.workspace ? { workspace: value.workspace } : {}),
+    ...(value.title !== undefined ? { title: value.title } : {}),
+    ...(value.metadata ? { metadata: value.metadata } : {}),
+    ...(!value.toolAttachmentRef && value.initialPrompt !== undefined ? { initialPrompt: value.initialPrompt } : {}),
+  }
+  const dispatchOpts: ProviderDispatchOptionsV1 | undefined = resolvedAttachment
+    ? { toolAttachment: resolvedAttachment }
+    : undefined
+
+  reservation.markDispatched()
+  let spiReceipt
+  try {
+    spiReceipt = await provider.implementation.create(providerInput, dispatchOpts)
+  } catch (err) {
+    if (value.toolAttachmentRef && resolver) await safeRelease(ctx, resolver, value.toolAttachmentRef)
+    const mapped = toConductableError(err)
+    return isConductableErrorV1(err) && mapped.code !== 'IN_DOUBT'
+      ? reservation.finishFailed(mapped)
+      : reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider create threw before receipt; reconcile via snapshot'))
+  }
+
+  if (spiReceipt.status === 'rejected') {
+    if (value.toolAttachmentRef && resolver) await safeRelease(ctx, resolver, value.toolAttachmentRef)
+    return reservation.finishFailed(spiReceipt.error ?? conductableError('UNAVAILABLE', 'Provider rejected create'))
+  }
+  if (spiReceipt.status === 'in-doubt' || !spiReceipt.data?.sessionRef) {
+    if (value.toolAttachmentRef && resolver) await safeRelease(ctx, resolver, value.toolAttachmentRef)
+    return reservation.finishInDoubt(spiReceipt.error ?? conductableError('IN_DOUBT', 'Create outcome uncertain'))
+  }
+
+  const normalizedCreated: CreateSessionReceiptDataV1 = {
+    ...spiReceipt.data,
+    nativeState: nativeStateOf(spiReceipt.data),
+  }
+
+  let toolBinding: SessionToolBindingV1 | undefined
+  if (value.toolAttachmentRef && resolver) {
+    try {
+      toolBinding = await resolver.confirm(value.toolAttachmentRef, normalizedCreated.sessionRef, principal.namespace)
+    } catch (err) {
+      await safeRelease(ctx, resolver, value.toolAttachmentRef)
+      return reservation.finishFailed(toConductableError(err))
+    }
+  }
+
+  await ctx.onSessionCreated(provider.id, normalizedCreated)
+
+  if (heldPrompt !== undefined) {
+    try {
+      const sendRes = await provider.implementation.execute(
+        normalizedCreated.sessionRef,
+        { kind: 'send', requestId: deriveFollowupCorrelationId(reservation.correlationId, 'initialPrompt'), content: heldPrompt },
+        dispatchOpts,
+      )
+      if (sendRes.status !== 'accepted') {
+        return reservation.finishInDoubt(sendRes.error ?? conductableError('IN_DOUBT', 'Held initialPrompt dispatch did not accept'))
+      }
+    } catch (err) {
+      return reservation.finishInDoubt(toConductableError(err))
+    }
+  }
+
+  return reservation.finishAccepted({
+    sessionId: normalizedCreated.sessionRef.id,
+    created: normalizedCreated,
+    ...(toolBinding ? { toolBinding } : {}),
+  })
+}
+
+/** Handles `SessionClientV1.command('create', input)` in ADR-0007 §7 order. */
+export async function handleCreateCommand(
+  ctx: CommandContext,
+  principal: AccessPrincipalV1,
+  input: SessionClientCommandsV1['create']['input'],
+): Promise<ResultV1<SessionCommandReceiptV1>> {
+  const parsed = parseCreateInput(input)
+  if (!parsed.ok) return parsed
+  const { providerId: pid, value } = parsed.value
+
+  // 1. Authenticate
+  const valid = principal.check()
+  if (!valid.ok) return valid
+
+  // 2. History lookup by (namespace, requestId, digest)
+  const digestRes = await computeDigestSafe('create', input)
+  if (!digestRes.ok) return digestRes
+  const cached = await ctx.ledger.lookup({
+    namespace: principal.namespace,
+    requestId: value.requestId,
+    payloadDigest: digestRes.value,
+  })
+  if (cached !== undefined) return cached
+
+  // 3. Authorize & readiness wait
+  const preAuth = await principal.authorize({ action: 'session.create', resourceRef: pid })
+  if (!preAuth.ok) return preAuth
+  const waitPromise = ctx.getProviderReadyPromise(pid)
+  if (waitPromise) {
+    await waitPromise
+    const postAuth = await principal.authorize({ action: 'session.create', resourceRef: pid })
+    if (!postAuth.ok) return postAuth
+  }
+
+  // Synchronous final checks before reservation & dispatch (zero extra awaits).
+  const stillValid = principal.check()
+  if (!stillValid.ok) return stillValid
   const provider = ctx.registry.get(pid)
   if (!provider || !ctx.isProviderReconciled(pid)) {
-    return Promise.resolve(rejectReceipt(value.requestId, 'UNAVAILABLE', `Provider unavailable: ${pid}`))
+    return fail(conductableError('UNAVAILABLE', `Provider unavailable: ${pid}`))
   }
-  return ctx.ledger.run(
-    {
-      requestId: value.requestId,
-      caller: caller.callerId,
-      operation: 'create',
-      providerInstanceId: pid,
-      dispatchEpoch: provider.epoch,
-      payloadDigest,
-    },
-    dispatchRequestId => provider.implementation.create({ ...value, requestId: dispatchRequestId }),
-  )
+  // Prompt-less creates require session.createEmpty BEFORE any ledger reservation.
+  if (value.initialPrompt === undefined && !providerSupports(provider, 'session.createEmpty')) {
+    return fail(conductableError('UNSUPPORTED', `Provider '${pid}' does not support prompt-less create (session.createEmpty)`))
+  }
+  if (value.toolAttachmentRef !== undefined) {
+    if (!providerSupports(provider, 'session.toolAttachment')) {
+      return fail(conductableError('UNSUPPORTED', `Provider '${pid}' does not support session.toolAttachment`))
+    }
+    if (!ctx.getToolAttachmentResolver()) {
+      return fail(conductableError('UNAVAILABLE', 'ToolAttachmentResolverV1 is not registered'))
+    }
+  }
+
+  // 4-6. Reserve -> dispatch -> settle
+  return executeCreateDispatched(ctx, principal, provider, value, digestRes.value)
 }
 
-function dispatchSessionSync(
+async function executeSessionDispatched(
   ctx: CommandContext,
-  caller: CallerIdentity,
-  sessionId: SessionId,
+  principal: AccessPrincipalV1,
+  provider: ActiveProviderEntry,
+  obs: SessionObservation,
   cmd: RuntimeCommandV1,
-  payloadDigest: string,
-): Promise<CommandReceiptV1> {
-  const finalAuth = ctx.policy.evaluate(caller, cmd.kind, sessionId)
-  if (!finalAuth.allowed) return Promise.resolve({ requestId: cmd.requestId, status: 'rejected', error: finalAuth.error })
+  payloadDigest: PayloadDigest,
+  toolAttachmentRef: ToolAttachmentRef | undefined,
+): Promise<ResultV1<SessionCommandReceiptV1>> {
+  const resolver = ctx.getToolAttachmentResolver()
+  const reservation = ctx.ledger.reserve({
+    namespace: principal.namespace,
+    requestId: cmd.requestId,
+    operation: cmd.kind,
+    providerInstanceId: provider.id,
+    dispatchEpoch: provider.epoch,
+    payloadDigest,
+    sessionId: obs.ref.id,
+  })
 
+  let resolvedAttachment: ResolvedToolAttachmentV1 | undefined
+  if (toolAttachmentRef && resolver) {
+    try {
+      resolvedAttachment = await resolver.resolve({
+        kind: 'attachmentRef',
+        attachmentRef: toolAttachmentRef,
+        requester: principal.namespace,
+      })
+    } catch (err) {
+      await safeRelease(ctx, resolver, toolAttachmentRef)
+      return reservation.finishFailed(toConductableError(err))
+    }
+    if (!resolvedAttachment) {
+      await safeRelease(ctx, resolver, toolAttachmentRef)
+      return reservation.finishFailed(conductableError('FORBIDDEN', 'Tool attachment ref could not be resolved'))
+    }
+  } else if (resolver && providerSupports(provider, 'session.toolAttachment') && (cmd.kind === 'resume' || cmd.kind === 'send')) {
+    try {
+      resolvedAttachment = await resolver.resolve({ kind: 'sessionRef', sessionRef: obs.ref })
+    } catch (err) {
+      return reservation.finishFailed(toConductableError(err))
+    }
+  }
+
+  const dispatchOpts: ProviderDispatchOptionsV1 | undefined = resolvedAttachment
+    ? { toolAttachment: resolvedAttachment }
+    : undefined
+
+  reservation.markDispatched()
+  let spiReceipt
+  try {
+    spiReceipt = await provider.implementation.execute(obs.ref, { ...cmd, requestId: reservation.correlationId }, dispatchOpts)
+  } catch (err) {
+    if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
+    const mapped = toConductableError(err)
+    return isConductableErrorV1(err) && mapped.code !== 'IN_DOUBT'
+      ? reservation.finishFailed(mapped)
+      : reservation.finishInDoubt(conductableError('IN_DOUBT', `Uncertain outcome for '${cmd.kind}'; reconcile via snapshot`))
+  }
+
+  if (spiReceipt.status === 'rejected') {
+    if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
+    return reservation.finishFailed(spiReceipt.error ?? conductableError('UNAVAILABLE', `Provider rejected '${cmd.kind}'`))
+  }
+  if (spiReceipt.status === 'in-doubt') {
+    if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
+    return reservation.finishInDoubt(spiReceipt.error ?? conductableError('IN_DOUBT', `Uncertain outcome for '${cmd.kind}'`))
+  }
+
+  let toolBinding: SessionToolBindingV1 | undefined
+  if (toolAttachmentRef && resolver) {
+    try {
+      toolBinding = await resolver.confirm(toolAttachmentRef, obs.ref, principal.namespace)
+    } catch (err) {
+      await safeRelease(ctx, resolver, toolAttachmentRef)
+      return reservation.finishFailed(toConductableError(err))
+    }
+  }
+
+  return reservation.finishAccepted({ sessionId: obs.ref.id, ...(toolBinding ? { toolBinding } : {}) })
+}
+
+/** Handles session-targeted commands (`resume`, `send`, `steer`, `interrupt`, `detach`, `resolveRequest`) in ADR-0007 §7 order. */
+export async function handleSessionCommand(
+  ctx: CommandContext,
+  principal: AccessPrincipalV1,
+  kind: RuntimeCommandKind,
+  input: Record<string, unknown>,
+): Promise<ResultV1<SessionCommandReceiptV1>> {
+  const parsed = parseSessionCommand(kind, input)
+  if (!parsed.ok) return parsed
+  const { sessionId, cmd, toolAttachmentRef } = parsed.value
+
+  // 1. Authenticate
+  const valid = principal.check()
+  if (!valid.ok) return valid
+
+  // 2. History lookup by (namespace, requestId, digest)
+  const digestRes = await computeDigestSafe(cmd.kind, input as { readonly requestId: string })
+  if (!digestRes.ok) return digestRes
+  const cached = await ctx.ledger.lookup({
+    namespace: principal.namespace,
+    requestId: cmd.requestId,
+    payloadDigest: digestRes.value,
+  })
+  if (cached !== undefined) return cached
+
+  // 3. Authorize & readiness wait
+  const preAuth = await principal.authorize({ action: `session.${cmd.kind}`, resourceRef: sessionId })
+  if (!preAuth.ok) return preAuth
+  const initialObs = ctx.getState().sessions.get(sessionId)
+  if (!initialObs) return fail(conductableError('NOT_FOUND', `Session not found: ${sessionId}`))
+
+  const waitPromise = ctx.getProviderReadyPromise(initialObs.ref.providerInstanceId)
+  if (waitPromise) {
+    await waitPromise
+    const postAuth = await principal.authorize({ action: `session.${cmd.kind}`, resourceRef: sessionId })
+    if (!postAuth.ok) return postAuth
+  }
+
+  // Synchronous final checks before reservation & dispatch (zero extra awaits).
+  const stillValid = principal.check()
+  if (!stillValid.ok) return stillValid
   const currentState = ctx.getState()
   const obs = currentState.sessions.get(sessionId)
-  if (!obs) return Promise.resolve(rejectReceipt(cmd.requestId, 'NOT_FOUND', `Session not found: ${sessionId}`))
+  if (!obs) return fail(conductableError('NOT_FOUND', `Session not found: ${sessionId}`))
 
   const provider = ctx.registry.get(obs.ref.providerInstanceId)
   if (!provider || !ctx.isProviderReconciled(obs.ref.providerInstanceId)) {
-    return Promise.resolve(rejectReceipt(cmd.requestId, 'UNAVAILABLE', `Provider unavailable: ${obs.ref.providerInstanceId}`))
+    return fail(conductableError('UNAVAILABLE', `Provider unavailable: ${obs.ref.providerInstanceId}`))
   }
   if (currentState.confirmedEpochs.get(sessionId) !== provider.epoch) {
-    return Promise.resolve(rejectReceipt(cmd.requestId, 'UNAVAILABLE', `Session '${sessionId}' unconfirmed in current epoch`))
+    return fail(conductableError('UNAVAILABLE', `Session '${sessionId}' unconfirmed in current epoch`))
   }
 
   const ownershipErr = checkOwnershipForCommand(
@@ -170,95 +457,24 @@ function dispatchSessionSync(
     cmd.kind,
     cmd.kind === 'resume' && cmd.adopt !== undefined ? { adopt: cmd.adopt } : undefined,
   )
-  if (ownershipErr) return Promise.resolve({ requestId: cmd.requestId, status: 'rejected', error: ownershipErr })
+  if (ownershipErr) return fail(ownershipErr)
 
   if (cmd.kind === 'resolveRequest') {
     const bindingErr = checkResolveRequestBinding(obs, cmd, ctx.clock())
-    if (bindingErr) return Promise.resolve(bindingErr)
+    if (bindingErr) return fail(bindingErr)
+  }
+  if (toolAttachmentRef !== undefined) {
+    if (cmd.kind !== 'resume' || cmd.adopt !== true) {
+      return fail(conductableError('INVALID', 'toolAttachmentRef on resume requires adopt: true'))
+    }
+    if (!providerSupports(provider, 'session.toolAttachment')) {
+      return fail(conductableError('UNSUPPORTED', `Provider '${provider.id}' does not support session.toolAttachment`))
+    }
+    if (!ctx.getToolAttachmentResolver()) {
+      return fail(conductableError('UNAVAILABLE', 'ToolAttachmentResolverV1 is not registered'))
+    }
   }
 
-  return ctx.ledger.run(
-    {
-      requestId: cmd.requestId,
-      caller: caller.callerId,
-      operation: cmd.kind,
-      providerInstanceId: obs.ref.providerInstanceId,
-      dispatchEpoch: provider.epoch,
-      payloadDigest,
-      sessionId,
-    },
-    dispatchRequestId => provider.implementation.execute(obs.ref, { ...cmd, requestId: dispatchRequestId }),
-  )
-}
-
-/** Handles `SessionServiceV1.command('create', input)`. */
-export async function handleCreateCommand(
-  ctx: CommandContext,
-  caller: CallerIdentity,
-  input: SessionCommandsV1['create']['input'],
-): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
-  const parsed = parseCreateInput(input)
-  if (!parsed.ok) return parsed.receipt
-  const { providerId: pid, value } = parsed
-
-  // Directive §4 step 1: live caller validation before any ledger lookup or replay.
-  const preAuth = ctx.policy.evaluate(caller, 'create')
-  const historyAuth = preAuth.allowed ? preAuth : ctx.policy.evaluate(caller, 'commandStatus')
-  if (!historyAuth.allowed) return { requestId: value.requestId, status: 'rejected', error: historyAuth.error }
-
-  const payloadDigest = computePayloadDigest(value)
-  const cached = ctx.ledger.lookup<CreateSessionReceiptDataV1>({
-    requestId: value.requestId,
-    caller: caller.callerId,
-    operation: 'create',
-    providerInstanceId: pid,
-    payloadDigest,
-  })
-  if (cached !== undefined) return cached
-
-  if (!preAuth.allowed) return { requestId: value.requestId, status: 'rejected', error: preAuth.error }
-
-  const waitPromise = ctx.getProviderReadyPromise(pid)
-  if (waitPromise) await waitPromise
-
-  const receipt = await dispatchCreateSync(ctx, caller, pid, value, payloadDigest)
-  if (receipt.status === 'accepted' && receipt.data?.sessionRef) await ctx.onSessionCreated(pid, receipt.data.sessionRef)
-  return receipt
-}
-
-/** Handles session-targeted commands (`resume`, `send`, `steer`, `interrupt`, `detach`, `resolveRequest`). */
-export async function handleSessionCommand(
-  ctx: CommandContext,
-  caller: CallerIdentity,
-  kind: RuntimeCommandKind,
-  input: Record<string, unknown>,
-): Promise<CommandReceiptV1> {
-  const parsed = parseSessionCommand(kind, input)
-  if (!parsed.ok) return parsed.receipt
-  const { sessionId, cmd } = parsed
-
-  // Directive §4 step 1: live caller validation before any ledger lookup or replay.
-  const preAuth = ctx.policy.evaluate(caller, cmd.kind, sessionId)
-  const historyAuth = preAuth.allowed ? preAuth : ctx.policy.evaluate(caller, 'commandStatus', sessionId)
-  if (!historyAuth.allowed) return { requestId: cmd.requestId, status: 'rejected', error: historyAuth.error }
-
-  const payloadDigest = computePayloadDigest(cmd)
-  const cached = ctx.ledger.lookup({
-    requestId: cmd.requestId,
-    caller: caller.callerId,
-    operation: cmd.kind,
-    payloadDigest,
-    sessionId,
-  })
-  if (cached !== undefined) return cached
-
-  if (!preAuth.allowed) return { requestId: cmd.requestId, status: 'rejected', error: preAuth.error }
-
-  const initialObs = ctx.getState().sessions.get(sessionId)
-  if (!initialObs) return rejectReceipt(cmd.requestId, 'NOT_FOUND', `Session not found: ${sessionId}`)
-
-  const waitPromise = ctx.getProviderReadyPromise(initialObs.ref.providerInstanceId)
-  if (waitPromise) await waitPromise
-
-  return dispatchSessionSync(ctx, caller, sessionId, cmd, payloadDigest)
+  // 4-6. Reserve -> dispatch -> settle
+  return executeSessionDispatched(ctx, principal, provider, obs, cmd, digestRes.value, toolAttachmentRef)
 }

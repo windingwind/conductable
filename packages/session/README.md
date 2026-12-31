@@ -1,18 +1,24 @@
 # @conductable/session
 
-Runtime session registry, lifecycle projection, durable command ledger, and volatile native request
-tracking (Work package W1 · R01, R08).
+Runtime session registry, lifecycle projection, durable command ledger, volatile native request
+tracking, and internal `AccessServiceV1` host (Work package W1 · R01, R08; ADR-0006, ADR-0007).
 
 ## Public surface
-- **Cordis plugin**: exports `name = 'conductable-session'` and `apply(ctx)` providing
-  `conductableSessionV1` (`SessionServiceV1` from `@conductable/api-v1/session`).
-- **Factory**: `createSessionService(options)` for deterministic testing and standalone wiring
-  (supports `attachAuthorityAdapter`, `asCaller`, `reconcileProvider`, `dispose`).
+- **Cordis plugin**: exports `name = 'conductable-session'` and `apply(ctx)` providing:
+  - `conductableAccessV1` (`AccessServiceV1` from `@conductable/api-v1/access`), with a profile-local
+    random `owner.secret` file (mode `0600`).
+  - `conductableSessionV1` (`SessionRegistryV1` from `@conductable/api-v1/session`) and its
+    authenticated `session` bound view (`SessionClientV1`).
+- **Factories**: `createAccessService(options)` and `createSessionRegistry(options)` for
+  deterministic testing and standalone wiring.
 
 ## Configuration & policy
-- Standalone installs enforce an explicit **owner-only** policy (`OWNER_CALLER`).
-- When an organization `AuthorityAdapter` is attached, non-owner operations delegate to it; if the
-  adapter is detached/unloaded, non-owner operations fail closed (`FORBIDDEN`).
+- Standalone installs authenticate `localOwner` only; ingress credentials fail with `UNAVAILABLE`
+  until an `AuthorityAdapterV1` is registered.
+- Every command follows ADR-0007 §7 order: authenticate -> namespace-scoped ledger lookup ->
+  authorize -> atomic reservation -> dispatch with unique per-entry correlation ID -> settle.
+- Tool attachment follows ADR-0006 §2: `resolve -> provider.create (held initialPrompt) -> confirm -> send`,
+  with `release()` on failure.
 
 ## Limits (M2)
 - Persistence is isolated behind a package-private `SessionRepository` using an in-memory adapter;
