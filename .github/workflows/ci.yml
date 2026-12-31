@@ -28,7 +28,8 @@ jobs:
           name: conductable-packages
           path: artifacts/packages/ci/
 
-  # Gate suites (test:integration needs a real host/credentials and runs locally, see PR #10).
+  # Gate suites. test:integration is deterministic and runs here; test:host (pinned DSH CLI) and
+  # test:probes (real provider credentials) run locally with evidence in the PR body.
   # Only suites listed in tests/pending-gates.json may be empty; scripts/ci-gate.sh
   # downgrades their NOT_VERIFIED exit to a warning. Every other failure fails the job.
   # Release CI must treat NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
@@ -37,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [test:contract, test:security, test:e2e:fake, test:compat]
+        gate: [test:integration, test:contract, test:security, test:e2e:fake, test:compat]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -51,6 +52,29 @@ jobs:
   # Public API diff of packages/api-v1, base vs head (spec p.37): declarations + exports (see
   # scripts/api-report.mjs; runtime schemas not covered yet). Reported in the job summary and as an
   # artifact; "unchanged" is stated explicitly; diff errors fail the job.
+  # L2 host tests (owner decision D300a): real pinned DSH CLI on the self-hosted macOS runner of this
+  # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
+  # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
+  host:
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, dsh-host]
+    concurrency:
+      group: dsh-host
+      cancel-in-progress: false
+    env:
+      DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test:host
+
   api-diff:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

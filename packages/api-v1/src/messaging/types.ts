@@ -4,6 +4,9 @@
  * Defines direct authenticated messages, durable inbox/outbox delivery states,
  * endpoint provider transport SPI, and wakeup rate/loop controls (spec pp.26, 29).
  * Pure types and constants only — no implementation logic.
+ * Ids, enums, `ContentPartV1`, `EndpointAddressV1`, `DeliveryReceiptV1` and `WakeupPolicyV1` are current;
+ * the deprecated sender/reader-bearing and epoch-millisecond types are replaced by `records.ts`,
+ * `requests.ts` and `client.ts` (ADR-0007).
  */
 import type { Disposer } from '../common/index.js'
 import type { EndpointRef, ParticipantId, ScopeId } from '../organization/types.js'
@@ -43,20 +46,14 @@ export type ContentPartV1 =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'json'; readonly value: Readonly<Record<string, unknown>> }
 
-/** Host-bound authenticated sender identity derived at ingress (never from LLM payload). */
+/** @deprecated removed before the M2 Integration Candidate; use a bound client from `AccessServiceV1.authenticate` (ADR-0007 §2). */
 export interface AuthenticatedSenderV1 {
   readonly participantId: ParticipantId
   readonly endpointRef: EndpointRef
   readonly epoch: number
-  /**
-   * Optional host-bound delivery ID that triggered the current turn (M7 / ADR-0007 §8).
-   * When present, `send` and `reply` derive a hop count at least `trigger.hopCount + 1`
-   * so omitting `causationId` or replying to an older message cannot reset loop limits.
-   */
-  readonly triggeringDeliveryId?: DeliveryId
 }
 
-/** Durable message record (spec p.26). */
+/** @deprecated removed before the M2 Integration Candidate; use `MessageRecordV1`. */
 export interface MessageV1 {
   readonly id: MessageId
   readonly from: ParticipantId
@@ -75,7 +72,7 @@ export interface MessageV1 {
   readonly createdAt: number
 }
 
-/** Durable per-delivery tracking record distinguishing accepted, delivered, processed, and IN_DOUBT. */
+/** @deprecated removed before the M2 Integration Candidate; use `DeliveryV1`. */
 export interface DeliveryRecordV1 {
   readonly id: DeliveryId
   readonly messageId: MessageId
@@ -91,7 +88,7 @@ export interface DeliveryRecordV1 {
   readonly updatedAt: number
 }
 
-/** Request payload for `send`; omits `from` and `hopCount` (both derived strictly by host). */
+/** @deprecated removed before the M2 Integration Candidate; use `SendRequestV1`. */
 export interface SendMessageRequestV1 {
   readonly requestId: string
   readonly to: ParticipantId
@@ -103,9 +100,10 @@ export interface SendMessageRequestV1 {
   readonly content: readonly ContentPartV1[]
   readonly delivery: DeliveryMode
   readonly priority?: number
+  readonly hopCount?: number
 }
 
-/** Request payload for `reply`; inherits scope/correlation and increments hop count from target message. */
+/** @deprecated removed before the M2 Integration Candidate; use `ReplyRequestV1`. */
 export interface ReplyMessageRequestV1 {
   readonly requestId: string
   readonly replyTo: MessageId
@@ -114,13 +112,13 @@ export interface ReplyMessageRequestV1 {
   readonly priority?: number
 }
 
-/** Request payload for explicit `ack`, the sole transition from `delivered` to `processed` (spec p.26). */
+/** @deprecated removed before the M2 Integration Candidate; use `AckRequestV1`. */
 export interface AckMessageRequestV1 {
   readonly requestId: string
   readonly deliveryId: DeliveryId
 }
 
-/** Receipt returned by `send` and `reply` after durable transaction commit. */
+/** @deprecated removed before the M2 Integration Candidate; use `SendReceiptV1`. */
 export interface SendMessageReceiptV1 {
   readonly messageId: MessageId
   readonly deliveryId: DeliveryId
@@ -128,14 +126,14 @@ export interface SendMessageReceiptV1 {
   readonly deduplicated: boolean
 }
 
-/** Receipt returned by `ack`. */
+/** @deprecated removed before the M2 Integration Candidate; use `AckReceiptV1`. */
 export interface AckMessageReceiptV1 {
   readonly deliveryId: DeliveryId
   readonly state: DeliveryState
   readonly deduplicated: boolean
 }
 
-/** Query filter for `inbox`; requires host-bound authenticated `reader`. */
+/** @deprecated removed before the M2 Integration Candidate; use `InboxPageQueryV1`. */
 export interface InboxQueryV1 {
   readonly reader: AuthenticatedSenderV1
   readonly participantId: ParticipantId
@@ -144,13 +142,13 @@ export interface InboxQueryV1 {
   readonly limit?: number
 }
 
-/** Query filter for `deliveryStatus`; requires host-bound authenticated `reader`. */
+/** @deprecated removed before the M2 Integration Candidate; use `DeliveryQueryV1`. */
 export interface DeliveryStatusQueryV1 {
   readonly reader: AuthenticatedSenderV1
   readonly deliveryId: DeliveryId
 }
 
-/** Combined message + delivery item returned by `inbox`. */
+/** @deprecated removed before the M2 Integration Candidate; use `InboxEntryV1`. */
 export interface InboxItemV1 {
   readonly message: MessageV1
   readonly delivery: DeliveryRecordV1
@@ -164,27 +162,21 @@ export interface EndpointAddressV1 {
   readonly threadId?: string
 }
 
-/** Outbound payload handed to an `EndpointProviderV1` outside any DB transaction. */
+/** @deprecated removed before the M2 Integration Candidate; use `OutboundDeliveryV1`. */
 export interface OutboundMessageV1 {
   readonly deliveryId: DeliveryId
   readonly message: MessageV1
   readonly wake: boolean
   readonly batchMessages?: readonly MessageV1[]
-  readonly batchDeliveryIds?: readonly DeliveryId[]
 }
 
 /** Outcome returned by an `EndpointProviderV1.deliver` or `reconcile` call. */
 export type DeliveryReceiptV1 =
-  | {
-      readonly kind: 'delivered'
-      readonly externalReceiptId?: string
-      /** Optional per-member outcomes for transports that confirm batched deliveries individually. */
-      readonly memberReceipts?: Readonly<Record<DeliveryId, DeliveryReceiptV1>>
-    }
+  | { readonly kind: 'delivered'; readonly externalReceiptId?: string }
   | { readonly kind: 'in_doubt'; readonly reason: string }
   | { readonly kind: 'failed'; readonly retryable: boolean; readonly errorCode: string }
 
-/** Host-verified inbound event emitted by an `EndpointProviderV1` (spec p.29). */
+/** @deprecated removed before the M2 Integration Candidate; use a `channelIdentity` credential and the bound client's `messaging.command('send')`. */
 export interface VerifiedInboundV1 {
   readonly providerId: EndpointProviderId
   readonly address: EndpointAddressV1
@@ -194,11 +186,9 @@ export interface VerifiedInboundV1 {
   readonly replyToMessageId?: MessageId
 }
 
-/** Transport SPI implemented by channels and agent bridges (spec p.29). */
+/** @deprecated removed before the M2 Integration Candidate; use `EndpointTransportV1`. */
 export interface EndpointProviderV1 {
   readonly id: EndpointProviderId
-  /** True when `deliver` confirms `batchMessages` atomically (or returns `memberReceipts`). */
-  readonly supportsAtomicBatch?: boolean
   deliver(address: EndpointAddressV1, msg: OutboundMessageV1): Promise<DeliveryReceiptV1>
   reconcile?(deliveryId: DeliveryId, address: EndpointAddressV1): Promise<DeliveryReceiptV1>
   subscribe(handler: (event: VerifiedInboundV1) => void): Disposer
@@ -215,7 +205,7 @@ export interface WakeupPolicyV1 {
   readonly queueWhenRunning: boolean
 }
 
-/** Public v1 query/command/registration service contract for messaging (spec pp.17, 26, 29). */
+/** @deprecated removed before the M2 Integration Candidate; use `MessagingRegistryV1` (registrations) and `BoundClientV1.messaging` (operations). */
 export interface MessagingServiceV1 {
   query(name: 'inbox', params: InboxQueryV1): Promise<readonly InboxItemV1[]>
   query(name: 'deliveryStatus', params: DeliveryStatusQueryV1): Promise<DeliveryRecordV1 | undefined>

@@ -1,11 +1,10 @@
 /**
  * P0-A active-communication verification for `@conductable/provider-codex` (`codex-cli 0.180.0`).
  *
- * Includes:
- * 1. A deterministic trace-replay test (always runs in CI without credentials) validating the
- *    committed redacted trace fixture's redaction hygiene, approvals, and audit invariants.
- * 2. The live `codex-cli 0.180.0` probe (gated behind `CONDUCTABLE_REAL_CODEX=1` so unprovisioned
- *    CI runners keep real runs visibly skipped/unverified rather than failing on missing auth).
+ * Lives in the `probes` suite (real Codex login required, run locally with `pnpm test:probes`):
+ * 1. A trace-replay test validating the committed redacted fixture's redaction, approvals and audit.
+ *    It needs no credentials; L2 moves it back into the CI `integration` suite.
+ * 2. The live `codex-cli 0.180.0` probe.
  */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -17,10 +16,9 @@ import {
   type TraceFrame,
 } from '../../../packages/provider-codex/src/infra/app-server-client.js'
 import { P0AProbeBroker, type ConductableProbeMessage } from './p0-a-broker.js'
-import { projectTraceFrame } from './trace-redactor.js'
+import { projectTraceFrame } from '../../integration/codex/trace-redactor.js'
 
 const PINNED_CODEX_VERSION = 'codex-cli 0.180.0'
-const RUN_REAL_CODEX = process.env['CONDUCTABLE_REAL_CODEX'] === '1'
 const UPDATE_TRACE = process.env['UPDATE_CODEX_TRACE'] === '1'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -223,7 +221,7 @@ describe('P0-A: Codex App Server active communication via scoped MCP', () => {
     expect(forbiddens.length).toBeGreaterThanOrEqual(2)
   })
 
-  it.skipIf(!RUN_REAL_CODEX)(
+  it(
     'isolates per-thread MCP bindings on a single App Server: A sends -> B reads & replies -> revoked A rejected live and after restart',
     async () => {
       const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()

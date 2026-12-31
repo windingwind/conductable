@@ -1,6 +1,7 @@
 /**
- * Public SessionServiceV1 facade contract exposed under Cordis service key `conductableSessionV1` (spec pp.16-17).
- * Consumers use this facade exclusively and never import provider or session implementations.
+ * Session service under Cordis key `conductableSessionV1` (spec pp.16-17, ADR-0007 §2).
+ * The service object carries registrations only; session operations are reachable solely through a
+ * bound client (`AccessServiceV1.authenticate(...).session`), so no consumer gets a default owner view.
  */
 import type {
   CommandReceiptStatus,
@@ -8,9 +9,10 @@ import type {
   ConductableErrorV1,
   Disposer,
   IsoTimestamp,
-  Page,
+  PageV1,
   RequestId,
 } from '../common/index.js'
+import type { SessionEventFilterV1, SessionEventListenerV1 } from './client.js'
 import type {
   CreateSessionInputV1,
   CreateSessionReceiptDataV1,
@@ -20,18 +22,33 @@ import type {
   RequestDecisionV1,
   RuntimeCommandKind,
 } from './commands.js'
-import type { RuntimeEventKind, RuntimeEventV1 } from './events.js'
 import type { ExecutionRef, ProviderInstanceId, SessionId } from './ids.js'
 import type { CapabilitySet, SessionObservation } from './observation.js'
 import type { DiscoverQueryV1, ProviderRegistrationV1 } from './provider.js'
+import type { ToolAttachmentResolverV1 } from './tool-attachment.js'
 
-/** Query parameters for listing sessions across one or all registered providers. */
+/** Registrations accepted by the session service; each returns an idempotent disposer. */
+export interface SessionRegistryV1 {
+  /** Exact semantic version of the v1 session contract served by this instance. */
+  readonly apiVersion: string
+  /**
+   * Registers a runtime provider. The registration handle binds the provider's event source:
+   * session checks instance, generation, session and command ownership of every event (M3), then
+   * restores persisted ownership (`RuntimeProviderV1.restoreOwnership`) before reconciling (M4, M15).
+   * A duplicate active id throws a `CONFLICT` `ConductableErrorV1`; the disposer fences the generation.
+   */
+  register(kind: 'provider', spec: ProviderRegistrationV1): Disposer
+  /** Registers the single tool attachment resolver (ADR-0006 §3); a second active resolver throws `CONFLICT`. */
+  register(kind: 'toolAttachmentResolver', resolver: ToolAttachmentResolverV1): Disposer
+}
+
+/** @deprecated removed before the M2 Integration Candidate; use `SessionListQueryV1`. */
 export interface ListSessionsQueryV1 extends DiscoverQueryV1 {
   /** Optional provider instance filter. */
   readonly providerInstanceId?: ProviderInstanceId
 }
 
-/** Durable command ledger record returned by `SessionServiceV1.query('commandStatus', ...)`. */
+/** @deprecated removed before the M2 Integration Candidate; use `SessionCommandRecordV1`. */
 export interface CommandStatusV1 {
   /** Caller-supplied idempotency key. */
   readonly requestId: RequestId
@@ -55,14 +72,14 @@ export interface CommandStatusV1 {
   readonly detail?: Readonly<Record<string, unknown>>
 }
 
-/** Named read-only queries supported by `SessionServiceV1.query` (spec p.17). */
+/** @deprecated removed before the M2 Integration Candidate; use `SessionClientQueriesV1`. */
 export interface SessionQueriesV1 {
   /** Lists sessions across registered providers without waking cold agents. */
-  list: { readonly input: ListSessionsQueryV1; readonly output: Page<SessionObservation> }
+  list: { readonly input: ListSessionsQueryV1; readonly output: PageV1<SessionObservation> }
   /** Retrieves the latest projection for a single session by canonical `SessionId`. */
   get: { readonly input: { readonly sessionId: SessionId }; readonly output: SessionObservation }
   /** Reads paginated native transcript history when the provider supports `session.history`. */
-  history: { readonly input: { readonly sessionId: SessionId } & HistoryQueryV1; readonly output: Page<HistoryEntryV1> }
+  history: { readonly input: { readonly sessionId: SessionId } & HistoryQueryV1; readonly output: PageV1<HistoryEntryV1> }
   /** Queries three-axis capabilities for a session or provider instance. */
   capabilities: {
     readonly input: { readonly sessionId?: SessionId; readonly providerInstanceId?: ProviderInstanceId }
@@ -72,7 +89,7 @@ export interface SessionQueriesV1 {
   commandStatus: { readonly input: { readonly requestId: RequestId }; readonly output: CommandStatusV1 }
 }
 
-/** Named side-effecting commands supported by `SessionServiceV1.command` (spec p.17). */
+/** @deprecated removed before the M2 Integration Candidate; use `SessionClientCommandsV1`. */
 export interface SessionCommandsV1 {
   /** Creates a managed session on the target provider instance. */
   create: {
@@ -128,20 +145,7 @@ export interface SessionCommandsV1 {
   }
 }
 
-/** Subscription filter for `SessionServiceV1.subscribe`. */
-export interface SessionEventFilterV1 {
-  /** Optional provider instance filter. */
-  readonly providerInstanceId?: ProviderInstanceId
-  /** Optional canonical session ID filter. */
-  readonly sessionId?: SessionId
-  /** Optional subset of event kinds to receive. */
-  readonly kinds?: readonly RuntimeEventKind[]
-}
-
-/** Callback invoked for each matching `RuntimeEventV1`. */
-export type SessionEventListenerV1 = (event: RuntimeEventV1) => void
-
-/** Versioned v1 session service contract (spec p.16). */
+/** @deprecated removed before the M2 Integration Candidate; use `SessionRegistryV1` (registrations) and `BoundClientV1.session` (operations). */
 export interface SessionServiceV1 {
   /** Exact semantic version of the v1 session contract served by this instance. */
   readonly apiVersion: string
