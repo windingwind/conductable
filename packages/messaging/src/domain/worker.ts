@@ -126,7 +126,7 @@ export class DeliveryWorker {
 
     const batchPeers =
       claimed.message.delivery === 'batch'
-        ? this.repository.claimDueBatchForRecipient(claimed.delivery.recipientId, claimed.outboxId, ts, this.leaseMs)
+        ? this.repository.claimDueBatchForRecipient(claimed.delivery.recipientId, claimed.outboxId, policy.maxHops, ts, this.leaseMs)
         : []
     return this.dispatchClaimed(claimed, batchPeers, decision.kind === 'wake', ts)
   }
@@ -153,8 +153,12 @@ export class DeliveryWorker {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
-    // Persist endpoint + IN_DOUBT BEFORE external I/O so lost receipts/exceptions never blind-resend.
-    for (const item of allItems) this.repository.beginExternalAttempt(item.delivery.id, item.outboxId, epKey, ts)
+    // Conditionally transition pending -> IN_DOUBT on our exact claim BEFORE external I/O.
+    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts)) {
+      return { kind: 'idle' }
+    }
+    const activePeers = peers.filter(p => this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts))
+    const activeItems = [primary, ...activePeers]
 
     let receipt: DeliveryReceiptV1
     try {
@@ -162,7 +166,7 @@ export class DeliveryWorker {
         deliveryId: primary.delivery.id,
         message: primary.message,
         wake: shouldWake,
-        ...(peers.length > 0 ? { batchMessages: peers.map(p => p.message) } : {}),
+        ...(activePeers.length > 0 ? { batchMessages: activePeers.map(p => p.message) } : {}),
       }
       receipt = await provider.deliver(address, outbound)
     } catch {
@@ -170,7 +174,7 @@ export class DeliveryWorker {
       return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: 'transport-exception' }
     }
 
-    return this.settleReceipt(allItems, epKey, shouldWake, receipt)
+    return this.settleReceipt(activeItems, epKey, shouldWake, receipt)
   }
 
   private settleReceipt(

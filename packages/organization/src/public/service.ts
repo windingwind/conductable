@@ -156,7 +156,13 @@ function runResolveReportRecipients(state: ServiceState, params: ResolveReportRe
 
   const isAuthorizedRecipient = (id: ParticipantId): boolean => {
     if (!participantIds.has(id)) return false
-    const matching = activeGrants.filter(g => g.principalId === id && lineage.includes(g.scopeId) && (g.capability === '*' || g.capability === 'read'))
+    const matching = activeGrants.filter(
+      g =>
+        g.principalId === id
+        && lineage.includes(g.scopeId)
+        && (g.capability === '*' || g.capability === 'read')
+        && g.resourceRef === undefined,
+    )
     if (matching.some(g => g.effect === 'deny')) return false
     if (id === DEFAULT_OWNER_PARTICIPANT_ID || matching.some(g => g.effect === 'allow')) return true
     return relations.some(

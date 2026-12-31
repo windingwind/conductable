@@ -108,6 +108,8 @@ async function resolveDefaultAddress(state: MessagingState, participantId: strin
       const parsed = parseBindingEndpointRef(binding.endpointRef, state.providers)
       if (parsed) return parsed
     }
+    // With organization installed, never widen delivery beyond configured active bindings.
+    return undefined
   }
   if (state.providers.size === 1) {
     const onlyProviderId = state.providers.keys().next().value
@@ -160,13 +162,8 @@ async function handleDeliveryStatusQuery(state: MessagingState, params: Delivery
     }
     return delivery
   }
-  if (params.reader.participantId === msg.from || params.reader.participantId === delivery.recipientId) {
-    if (!(await org.query('verifyCallerBinding', params.reader))) {
-      throw new MessagingError('FORBIDDEN', 'invalid or stale reader binding')
-    }
-    return delivery
-  }
-  await authorizeActor(state, params.reader, 'read', msg.scopeId, delivery.recipientId)
+  const isParticipant = params.reader.participantId === msg.from || params.reader.participantId === delivery.recipientId
+  await authorizeActor(state, params.reader, 'read', msg.scopeId, isParticipant ? undefined : delivery.recipientId)
   return delivery
 }
 

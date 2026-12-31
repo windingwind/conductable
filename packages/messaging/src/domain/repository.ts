@@ -29,6 +29,7 @@ import { MessagingError } from './errors.js'
 /** Claimed outbox work item handed to the delivery worker. */
 export interface ClaimedOutboxItem {
   readonly outboxId: string
+  readonly claimedUntil: number
   readonly delivery: DeliveryRecordV1
   readonly message: MessageV1
 }
@@ -246,7 +247,7 @@ export class MessagingRepository {
       if (!delivery) return undefined
       const message = this.getMessage(delivery.messageId)
       if (!message) return undefined
-      return { outboxId: row.id, delivery, message }
+      return { outboxId: row.id, claimedUntil, delivery, message }
     })
   }
 
@@ -265,18 +266,38 @@ export class MessagingRepository {
       .run(deliveryId, endpointKey, ts)
   }
 
-  /** Persist uncertain IN_DOUBT state and target endpoint BEFORE invoking external transport I/O. */
-  beginExternalAttempt(deliveryId: DeliveryId, outboxId: string, endpointRef: string, ts: number): void {
-    withTransaction(this.db, () => {
+  /**
+   * Conditionally persist uncertain IN_DOUBT state and target endpoint BEFORE external I/O.
+   * Returns `false` (without mutating state) if the outbox row is no longer `pending` with
+   * the caller's exact `expectedClaimedUntil` lease, preventing stale-claim double sends.
+   */
+  beginExternalAttempt(
+    deliveryId: DeliveryId,
+    outboxId: string,
+    expectedClaimedUntil: number,
+    endpointRef: string,
+    ts: number,
+  ): boolean {
+    return withTransaction(this.db, () => {
+      const outboxRes = this.db
+        .prepare("UPDATE outbox SET status = 'in_doubt', claimed_until = NULL WHERE id = ? AND status = 'pending' AND claimed_until = ?")
+        .run(outboxId, expectedClaimedUntil)
+      if (Number(outboxRes.changes) === 0) return false
       this.db
         .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?")
         .run(endpointRef, ts, deliveryId)
-      this.db.prepare("UPDATE outbox SET status = 'in_doubt', claimed_until = NULL WHERE id = ?").run(outboxId)
+      return true
     })
   }
 
-  /** Claim additional due `batch` outbox items for the same recipient so they release together. */
-  claimDueBatchForRecipient(recipientId: string, excludeOutboxId: string, nowTs: number, leaseMs: number): ClaimedOutboxItem[] {
+  /** Claim additional due `batch` outbox items below `maxHops` for the same recipient. */
+  claimDueBatchForRecipient(
+    recipientId: string,
+    excludeOutboxId: string,
+    maxHops: number,
+    nowTs: number,
+    leaseMs: number,
+  ): ClaimedOutboxItem[] {
     return withTransaction(this.db, () => {
       const rows = this.db
         .prepare(
@@ -285,10 +306,11 @@ export class MessagingRepository {
            JOIN deliveries d ON d.id = o.delivery_id
            JOIN messages m ON m.id = d.message_id
            WHERE o.status = 'pending' AND o.id != ? AND d.recipient_id = ? AND m.delivery_mode = 'batch'
+             AND m.hop_count < ?
              AND o.next_attempt_at <= ? AND (o.claimed_until IS NULL OR o.claimed_until <= ?)
            ORDER BY o.priority DESC, o.next_attempt_at ASC, o.id ASC`,
         )
-        .all(excludeOutboxId, recipientId, nowTs, nowTs) as Array<{ outbox_id: string; delivery_id: string }>
+        .all(excludeOutboxId, recipientId, maxHops, nowTs, nowTs) as Array<{ outbox_id: string; delivery_id: string }>
       const claimed: ClaimedOutboxItem[] = []
       const claimedUntil = nowTs + leaseMs
       for (const row of rows) {
@@ -296,7 +318,7 @@ export class MessagingRepository {
         this.db.prepare('UPDATE deliveries SET attempts = attempts + 1, claimed_until = ?, updated_at = ? WHERE id = ?').run(claimedUntil, nowTs, row.delivery_id)
         const delivery = this.deliveryStatus(row.delivery_id)
         const message = delivery ? this.getMessage(delivery.messageId) : undefined
-        if (delivery && message) claimed.push({ outboxId: row.outbox_id, delivery, message })
+        if (delivery && message) claimed.push({ outboxId: row.outbox_id, claimedUntil, delivery, message })
       }
       return claimed
     })

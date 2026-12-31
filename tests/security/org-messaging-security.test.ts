@@ -169,8 +169,8 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
       })
       expect((await msg.worker.processOnce()).kind).toBe('dead_letter')
 
-      // 4. M3: Cross-scope inbox read denied when omitting scopeId or reading another participant
-      await msg.command('send', OWNER, {
+      // 4. M3: Cross-scope inbox AND deliveryStatus denied when explicit deny or missing read grant applies
+      const secretSent = await msg.command('send', OWNER, {
         requestId: 'secret-msg',
         to: 'p_worker',
         scopeId: 's_secret',
@@ -178,8 +178,20 @@ describe('AUTH-01..03 & spec p.30 security scenarios (organization + messaging)'
         content: [{ kind: 'text', text: 'top secret' }],
         delivery: 'inbox',
       })
-      // p_worker has no 'read' grant in s_secret -> filtered out of inbox
+      // p_worker has no 'read' grant in s_secret -> filtered out of inbox AND denied on deliveryStatus
       expect(await msg.query('inbox', { reader: workerSender, participantId: 'p_worker' })).toEqual([])
+      await expect(msg.query('deliveryStatus', { reader: workerSender, deliveryId: secretSent.deliveryId })).rejects.toMatchObject({ code: 'FORBIDDEN' })
+
+      // Explicit deny for read in s_secret overrides any allow grant on deliveryStatus too
+      await mountedOrg.command('commit', {
+        requestId: 'm3-explicit-deny',
+        caller: OWNER,
+        changes: [
+          { kind: 'grantCapability', principalId: 'p_worker', capability: 'read', scopeId: 's_secret', effect: 'allow' },
+          { kind: 'grantCapability', principalId: 'p_worker', capability: 'read', scopeId: 's_secret', effect: 'deny' },
+        ],
+      })
+      await expect(msg.query('deliveryStatus', { reader: workerSender, deliveryId: secretSent.deliveryId })).rejects.toMatchObject({ code: 'FORBIDDEN' })
 
       // 5. Authority adapter uninstalled -> fails closed to owner-only for BOTH sends AND inbox/status reads
       mountedOrg = undefined

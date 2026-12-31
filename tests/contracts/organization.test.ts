@@ -199,6 +199,23 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(missingRes.deadLetter).toBe(true)
       expect(missingRes.recipients).toEqual([])
 
+      // M4: participant with only resource-scoped read grant and no membership is NOT authorized for scope-wide report
+      await service.command('commit', {
+        requestId: 'org-02-res-only',
+        caller: OWNER,
+        changes: [
+          { kind: 'createParticipant', id: 'p_res_only', participantKind: 'agent', name: 'Resource Only' },
+          { kind: 'grantCapability', principalId: 'p_res_only', capability: 'read', scopeId: 's_sec', resourceRef: 'one' },
+        ],
+      })
+      const resOnlyReport = await service.query('resolveReportRecipients', {
+        scopeId: 's_sec',
+        subjectParticipantId: 'p_4',
+        taskExplicitRecipients: ['p_res_only'],
+      })
+      expect(resOnlyReport.deadLetter).toBe(true)
+      expect(resOnlyReport.recipients).toEqual([])
+
       const secRoute = await service.query('resolveReportRecipients', {
         scopeId: 's_eng',
         subjectParticipantId: 'p_4',

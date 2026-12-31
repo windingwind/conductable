@@ -24,6 +24,11 @@ import {
   createMessagingService,
   openMessagingDb,
 } from '../../packages/messaging/src/index.js'
+import {
+  OrganizationRepository,
+  createOrganizationService,
+  openOrganizationDb,
+} from '../../packages/organization/src/index.js'
 
 const OWNER_SENDER = { participantId: 'owner', endpointRef: 'local:owner', epoch: 1 }
 
@@ -175,7 +180,8 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect((await service.worker.processOnce()).kind).toBe('dead_letter')
       expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: rFail.deliveryId }))?.state).toBe('dead_letter')
 
-      // 3. Batch window anchored to first enqueue (t=20_000): defers at 20_000, releases together at 22_000
+      // 3. Batch window anchored to first enqueue (t=20_000): defers at 20_000, releases together at 22_000;
+      //    M2: peer at hopCount >= maxHops (4) is excluded from batchMessages and suppressed separately
       mode = 'ok'
       now = 20_000
       await service.command('send', OWNER_SENDER, {
@@ -196,13 +202,120 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       })
       expect((await service.worker.processOnce()).kind).toBe('deferred')
       now = 22_000
+      await service.command('send', OWNER_SENDER, {
+        requestId: 'req-b-loop',
+        to: 'agent-2',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'batch-loop' }],
+        delivery: 'batch',
+        hopCount: 4,
+      })
       const batchOut = await service.worker.processOnce()
       expect(batchOut).toMatchObject({ kind: 'delivered', wake: true })
       expect(deliveredLog.at(-1)?.batchMessages?.length).toBe(1)
+      expect((await service.worker.processOnce()).kind).toBe('dead_letter')
 
       disposeEp()
     } finally {
       db.close()
+    }
+  })
+
+  it('B2 & M1: stale worker claim skips I/O after lease expiry, and org-mode never falls back to unbound single provider', async () => {
+    let now = 1_000
+    const db = openMessagingDb(':memory:')
+    const orgDb = openOrganizationDb(':memory:')
+    let providerCalls = 0
+    let releaseFirstResolver: (() => void) | undefined
+    let firstResolverPaused = false
+
+    try {
+      // B2 regression: pause first processOnce in resolveAddress, advance past lease, let second deliver & throw, then release first
+      const repo = new MessagingRepository(db, () => now)
+      const service = createMessagingService({
+        repository: repo,
+        clock: () => now,
+        resolveAddress: async (id) => {
+          if (!firstResolverPaused) {
+            firstResolverPaused = true
+            await new Promise<void>((r) => { releaseFirstResolver = r })
+          }
+          return { providerId: 'fake-b2', accountId: id }
+        },
+      })
+      service.register('endpoint', {
+        id: 'fake-b2',
+        async deliver() {
+          providerCalls++
+          throw new Error('lost-receipt')
+        },
+        subscribe: () => () => {},
+      })
+
+      const sent = await service.command('send', OWNER_SENDER, {
+        requestId: 'b2-stale',
+        to: 'agent-stale',
+        scopeId: 'personal',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'once only' }],
+        delivery: 'wake',
+      })
+      const firstRun = service.worker.processOnce()
+      now += 11_000
+      const secondOut = await service.worker.processOnce()
+      expect(secondOut.kind).toBe('in_doubt')
+      expect(providerCalls).toBe(1)
+
+      releaseFirstResolver?.()
+      const firstOut = await firstRun
+      expect(firstOut.kind).toBe('idle')
+      expect(providerCalls).toBe(1)
+      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('IN_DOUBT')
+
+      // M1 regression: with organization installed and no matching binding, single registered provider is NOT called
+      const orgRepo = new OrganizationRepository(orgDb, () => now)
+      orgRepo.ensureDefaultPersonalOrg()
+      const org = createOrganizationService({ repository: orgRepo, clock: () => now })
+      await org.command('commit', {
+        requestId: 'm1-unbound',
+        caller: OWNER_SENDER,
+        changes: [{ kind: 'createParticipant', id: 'p_unbound', participantKind: 'agent', name: 'Unbound' }],
+      })
+
+      const msgDb2 = openMessagingDb(':memory:')
+      try {
+        let otherCalls = 0
+        const msg2 = createMessagingService({
+          repository: new MessagingRepository(msgDb2, () => now),
+          getOrganization: () => org,
+          clock: () => now,
+        })
+        msg2.register('endpoint', {
+          id: 'other',
+          async deliver() {
+            otherCalls++
+            return { kind: 'delivered' }
+          },
+          subscribe: () => () => {},
+        })
+        await msg2.command('send', OWNER_SENDER, {
+          requestId: 'm1-send',
+          to: 'p_unbound',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'inbox only' }],
+          delivery: 'wake',
+        })
+        const out = await msg2.worker.processOnce()
+        expect(out).toMatchObject({ kind: 'delivered', wake: false })
+        expect(otherCalls).toBe(0)
+      } finally {
+        msgDb2.close()
+      }
+    } finally {
+      db.close()
+      orgDb.close()
     }
   })
 
