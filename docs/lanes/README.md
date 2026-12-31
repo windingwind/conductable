@@ -13,8 +13,8 @@ Reviewer: Codex lane, brief in [`../review/codex-review-brief.md`](../review/cod
 
 Remote: `windingwind/conductable` (private). Worktrees live at `/Volumes/xyw/deepseek-harness/worktrees/<lane>` and branch from `main`.
 Wave 2 (assigned as wave-1 lanes free up): agent-tools (W3) → L5, spec [L5-agent-tools](L5-agent-tools.md);
-coordination + conductor (W4), channels + ui + custom client (W5), bundle/release/compat/install (W6)
-to be assigned.
+coordination + conductor (W4) → L3, spec [L3-coordination-conductor](L3-coordination-conductor.md);
+channels + ui + custom client (W5), bundle/release/compat/install (W6) to be assigned.
 
 ## Rules for every lane
 

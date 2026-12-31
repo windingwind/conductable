@@ -31,3 +31,6 @@
 | 2026-12-31 | coord | smoke dispatcher (#16) | merged | 9ba63da | APPROVE |
 | 2026-12-31 | coord | review wording rule (#17) | merged | 3e3bea6 | APPROVE |
 | 2026-12-31 | L5 | wave 2: agent-tools (ADR-0006 first) | assigned | — | — |
+| 2026-12-31 | L3 | M2 provider-claude (#14) | merged | fbc0235 | APPROVE |
+| 2026-12-31 | coord | wave-2 agent-tools spec (#19) | merged | 4478ab1 | APPROVE |
+| 2026-12-31 | L3 | wave 2: coordination + conductor | assigned | — | — |
