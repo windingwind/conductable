@@ -1,13 +1,13 @@
 # ADR-0006: Scoped Tool Attachment & Credential Isolation Contract
 
-Status: **Proposed** (Wave 2 Step 1 — awaiting coordinator acceptance before L1 lands `@conductable/api-v1/session` changes and L2/L3/L4 wire provider injection).
+Status: **Accepted** (approved in PR #20 with three coordinator amendments incorporated below).
 
 ## Context
 Requirement R03 (spec pp.13, 26; `docs/lanes/L5-agent-tools.md`) requires DSH, Codex, and Claude
 sessions to **actively** send, reply, ack, and query inbox/delivery status through host-authenticated
-tools without any Conductor or LLM relay, and without ever accepting sender identity from tool inputs
-or leaking binding credentials into persisted/observable DTOs, command ledgers, traces, prompts, or
-tool schemas.
+tools without any Conductor or LLM relay, and without ever accepting sender or reader identity from
+tool inputs or leaking binding credentials into persisted/observable DTOs, command ledgers, traces,
+prompts, or tool schemas.
 
 Measured per-provider paths from Wave 1 P0 probes:
 - **Codex (P0-A, `codex-cli 0.180.0`):** per-thread `config.mcp_servers.conductable` passed on
@@ -15,95 +15,106 @@ Measured per-provider paths from Wave 1 P0 probes:
   spawning a scoped stdio MCP bridge with `CONDUCTABLE_BROKER_URL` and `CONDUCTABLE_BINDING_TOKEN`
   (`tests/integration/codex/P0-A-IDENTITY-BINDING.md`, `tests/integration/codex/p0-a-mcp-bridge.mjs`).
 - **Claude Code (P0-B, Claude Agent SDK `0.3.358`):** per-query `options.mcpServers.conductable`
-  passed on `sdk.query()` for both initial turn and `resume` (`tests/integration/claude/p0-b-scenarios.mjs`).
+  passed on every `sdk.query()` turn (initial and `resume`, `tests/integration/claude/p0-b-scenarios.mjs`).
 - **DSH (P0-C, `dsh-v0.4.1-alpha.1`):** native host tool registration through DSH's documented tool
-  API where the host supplies the calling agent/session identity on `ToolExecution.agent` in-process
-  (no external MCP bridge or bearer token needed).
+  API where `@conductable/agent-tools` maps the host-supplied `ToolExecution.agent` directly to the
+  active organization `EndpointBinding` in-process. DSH requires no session tool attachment.
 
 Today `@conductable/api-v1/session` (`packages/api-v1/src/session/{commands,observation,provider,service}.ts`)
-has no mechanism to attach a scoped tool endpoint to `create`/`resume` or advertise provider support.
-Furthermore, package-boundary rules (`tests/architecture/boundaries.test.ts`) prohibit providers from
+has no mechanism to attach a scoped MCP endpoint to provider dispatches or advertise provider support.
+Package-boundary rules (`tests/architecture/boundaries.test.ts`) also prohibit providers from
 importing `@conductable/agent-tools` directly.
 
 ## Decision
 
 ### 1. Capability advertisement (`@conductable/api-v1/session`, L1-owned)
 Add `'session.toolAttachment'` to `SESSION_CAPABILITIES` in `packages/api-v1/src/session/observation.ts`.
-Providers advertise `'session.toolAttachment'` in `ProviderDescriptorV1.supportedCapabilities` and
-evaluate its three-axis state (`supported`, `available`, `authorized`) in `CapabilitySet`.
+External-process providers that inject an MCP tool endpoint (**Codex** and **Claude Code**) advertise
+`'session.toolAttachment'` in `ProviderDescriptorV1.supportedCapabilities` and evaluate its three-axis
+state (`supported`, `available`, `authorized`) in `CapabilitySet`.
+`@conductable/provider-dsh` neither consumes nor advertises `'session.toolAttachment'`.
 
-### 2. Secret-free attachment reference on `create` and `resume`
-Introduce an opaque, non-secret correlation handle:
+### 2. Attachment follows the session (`ToolAttachmentRef` + session-keyed resolution)
+Introduce an opaque, non-secret correlation handle used only on `create` (before a `SessionRef` exists):
 ```ts
 export type ToolAttachmentRef = Branded<string, 'ToolAttachmentRef'> // e.g. "att_<uuid>"
 ```
-Add optional `readonly toolAttachmentRef?: ToolAttachmentRef` to:
-- `CreateSessionInputV1` (`packages/api-v1/src/session/commands.ts`)
-- `RuntimeCommandV1` (`kind: 'resume'`) and `SessionCommandsV1['resume']['input']`
+Add optional `readonly toolAttachmentRef?: ToolAttachmentRef` to `CreateSessionInputV1`
+(`packages/api-v1/src/session/commands.ts`).
 
 Because `ToolAttachmentRef` is an opaque lookup ID — **not** a bearer token, env map, or URL — it is
 safe to pass through `SessionServiceV1`, persist in the command ledger, and appear in diagnostics or
 redacted traces. Possessing a `ToolAttachmentRef` outside the host process grants zero access.
 
+Once a session exists, **attachment follows the session, not individual callers**:
+- `SessionServiceV1` resolves and passes the `ResolvedToolAttachmentV1` on **every** provider
+  dispatch (`create`, `resume`, and `execute`) for an attached session. Callers of later `send`,
+  `resume`, UI, or conductor operations never need to re-pass an attachment ref.
+- Each provider decides when to inject it (e.g. Claude injects `options.mcpServers` on every
+  `sdk.query({ resume })` turn; Codex injects `config.mcp_servers` on `thread/start` and
+  `thread/resume`, including after an App Server restart).
+
 ### 3. Host-local secret resolution via `ToolAttachmentResolverV1`
 `@conductable/agent-tools` registers an in-process resolver on `SessionServiceV1` (returns `Disposer`):
 ```ts
-export type ResolvedToolAttachmentV1 =
-  | {
-      readonly kind: 'mcp-stdio'
-      readonly serverName: 'conductable'
-      readonly command: string
-      readonly args: readonly string[]
-      /** Process env for the child stdio bridge (contains loopback URL + ephemeral bearer token). */
-      readonly env: Readonly<Record<string, string>>
-    }
-  | {
-      readonly kind: 'native-host'
-      readonly bindingId: string
-    }
+export interface ResolvedToolAttachmentV1 {
+  readonly kind: 'mcp-stdio'
+  readonly serverName: 'conductable'
+  readonly command: string
+  readonly args: readonly string[]
+  /** Process env for the child stdio bridge (contains loopback URL + ephemeral bearer token). */
+  readonly env: Readonly<Record<string, string>>
+}
+
+export type ToolAttachmentLookupV1 =
+  | { readonly kind: 'attachmentRef'; readonly attachmentRef: ToolAttachmentRef }
+  | { readonly kind: 'sessionRef'; readonly sessionRef: SessionRef }
 
 export interface ToolAttachmentResolverV1 {
   /**
-   * Resolve an opaque `ToolAttachmentRef` into in-memory launch material immediately before
-   * provider spawn/resume. Implementations MUST NOT log, persist, or include the returned
+   * Resolve an attachment lookup into in-memory MCP launch material immediately before
+   * provider dispatch. Implementations MUST NOT log, persist, or include the returned
    * object in any DTO, command ledger, event, prompt, or trace.
    */
-  resolve(ref: ToolAttachmentRef): Promise<ResolvedToolAttachmentV1 | undefined>
+  resolve(lookup: ToolAttachmentLookupV1): Promise<ResolvedToolAttachmentV1 | undefined>
 }
 ```
 - `SessionServiceV1.register('toolAttachmentResolver', resolver: ToolAttachmentResolverV1): Disposer`
   registers the active resolver (single active resolver; duplicate throws `CONFLICT`).
-- When dispatching `create` or `resume` with `toolAttachmentRef`, `SessionServiceV1` invokes the
-  registered resolver in-memory and passes the `ResolvedToolAttachmentV1` to the provider via a
-  non-persisted, non-serializable execution option on `RuntimeProviderV1.create` / `execute`
-  (never copied into `CreateSessionInputV1`, `RuntimeCommandV1`, `CommandStatusV1`, or `RuntimeEventV1`).
-- If `toolAttachmentRef` is supplied on a provider that does not support `'session.toolAttachment'`,
-  or if no resolver is registered / the ref is unknown or revoked, the command fails closed with
-  `UNSUPPORTED` or `FORBIDDEN` before starting the session.
+- On `create` with `toolAttachmentRef`, `SessionServiceV1` resolves via `{ kind: 'attachmentRef',
+  attachmentRef }`. On `resume` and `execute`, `SessionServiceV1` resolves via `{ kind: 'sessionRef',
+  sessionRef }`.
+- `SessionServiceV1` passes the resolved `ResolvedToolAttachmentV1` to `RuntimeProviderV1.create` /
+  `execute` via a non-persisted, non-serializable execution option (never copied into
+  `CreateSessionInputV1`, `RuntimeCommandV1`, `CommandStatusV1`, or `RuntimeEventV1`).
+- Fail-closed rules: if `toolAttachmentRef` is supplied on a provider that does not support
+  `'session.toolAttachment'`, or if no resolver is registered / the lookup is unknown or revoked,
+  the command fails closed with `UNSUPPORTED` or `FORBIDDEN` before starting or dispatching.
 
-### 4. Per-provider injection mapping (L2 / L3 / L4)
-- **Codex (`@conductable/provider-codex`, L2):** consumes `kind: 'mcp-stdio'` and injects
-  `config.mcp_servers[serverName] = { command, args, env }` on `thread/start` and `thread/resume`.
-  Native approval round trips (`mcpServer/elicitation/request` for `serverName: "conductable"`) stay
-  bound to `(id, generation)` without expanding Codex sandbox/approval policies.
-- **Claude Code (`@conductable/provider-claude`, L3):** consumes `kind: 'mcp-stdio'` and injects
-  `options.mcpServers[serverName] = { type: 'stdio', command, args, env }` on `sdk.query()` for both
-  initial turns and `resume`.
-- **DSH (`@conductable/provider-dsh`, L4):** consumes `kind: 'native-host'`. `@conductable/agent-tools`
-  registers the 5 native tools (`conductable_send`, `conductable_reply`, `conductable_ack`,
-  `conductable_inbox`, `conductable_delivery_status`) via DSH's documented tool API and resolves the
-  caller strictly from `ToolExecution.agent` (host-supplied native session ID → active organization
-  `EndpointBinding`). Missing `ToolExecution.agent` or unbound session rejects with `FORBIDDEN`.
+### 4. Per-provider behavior (L2 / L3 / L4)
+- **Codex (`@conductable/provider-codex`, L2):** advertises `'session.toolAttachment'`, consumes
+  `ResolvedToolAttachmentV1` (`mcp-stdio`), and injects `config.mcp_servers[serverName] = { command,
+  args, env }` on `thread/start` and `thread/resume`. Native approval round trips
+  (`mcpServer/elicitation/request` for `serverName: "conductable"`) stay bound to `(id, generation)`
+  without expanding Codex sandbox/approval policies.
+- **Claude Code (`@conductable/provider-claude`, L3):** advertises `'session.toolAttachment'`,
+  consumes `ResolvedToolAttachmentV1` (`mcp-stdio`), and injects `options.mcpServers[serverName] =
+  { type: 'stdio', command, args, env }` on every `sdk.query()` turn (create and `resume`).
+- **DSH (`@conductable/provider-dsh`, L4):** requires no tool attachment and does not advertise
+  `'session.toolAttachment'`. `@conductable/agent-tools` registers the 5 native tools
+  (`conductable_send`, `conductable_reply`, `conductable_ack`, `conductable_inbox`,
+  `conductable_delivery_status`) directly with DSH's documented tool API and resolves the caller
+  strictly from `ToolExecution.agent` → active organization `EndpointBinding`. Missing
+  `ToolExecution.agent` or unbound session rejects with `FORBIDDEN`.
 
-### 5. Credential isolation, persistence, and ingress authentication
+### 5. Credential isolation, memory-only tokens, and ingress authentication
 1. **Token minting (one credential per binding):** For `mcp-stdio`, `@conductable/agent-tools`
    starts a loopback-only HTTP server (`127.0.0.1`, ephemeral port) and mints a distinct 256-bit
    random opaque bearer token per `{ participantId, sessionRef, bindingEpoch }` — strictly one
    credential per binding even when multiple threads share a single Codex App Server process.
-2. **Zero raw-token persistence:** Raw tokens live only in process memory and the spawned stdio bridge's
-   `env` (`CONDUCTABLE_BINDING_TOKEN`). Any durable metadata stored in `@conductable/agent-tools`'s
-   profile-scoped SQLite database (ADR-0005) stores only `SHA-256(token)` + `{ participantId,
-   endpointRef, bindingEpoch, active }` — never the raw token.
+2. **Memory-only tokens (no SQLite token table):** Tokens are ephemeral and reminted on restart
+   from the active organization binding, so token records stay strictly in host process memory
+   (no SQLite token/hash table in `@conductable/agent-tools`).
 3. **No credential leakage:** Raw tokens and `ResolvedToolAttachmentV1.env` never enter:
    - `api-v1` DTOs, `SessionObservation`, `RuntimeEventV1`, or `CommandStatusV1` ledgers;
    - system/user prompts or MCP tool schemas (schemas set `additionalProperties: false` and expose
@@ -111,7 +122,7 @@ export interface ToolAttachmentResolverV1 {
    - logs or redacted traces (trace redactors scrub `Authorization` headers and `CONDUCTABLE_BINDING_TOKEN`).
 4. **Ingress authentication (both sender and reader):** On every loopback `/rpc` request (and every
    DSH native tool invocation), `@conductable/agent-tools` extracts `Authorization: Bearer <token>`
-   (or `ToolExecution.agent`), verifies the token record is `active`, and verifies
+   (or `ToolExecution.agent`), verifies the in-memory token record is `active`, and verifies
    `{ participantId, endpointRef, epoch }` against `conductableOrganizationV1.query('verifyCallerBinding', ...)`
    (or owner-only when organization is absent). The resulting host-bound `AuthenticatedSenderV1` is
    supplied as **both** the command `sender` (`send`, `reply`, `ack`) **and** the query `reader`
@@ -120,38 +131,44 @@ export interface ToolAttachmentResolverV1 {
    must exercise actual `reply` calls linked by `replyTo` and record distinct `accepted`, `delivered`,
    and `processed` (only after explicit `ack`) delivery states in the redacted trace.
 
-### 6. Reattach on resume / restart, epoch rotation, and revocation
-- **Host restart / cold resume:** Loopback ports and raw tokens are ephemeral across restarts. On
-  `resume`, `@conductable/agent-tools` mints a fresh `ToolAttachmentRef` + fresh bearer token for the
-  session's current active `{ participantId, sessionRef, bindingEpoch }` and passes `toolAttachmentRef`
-  to `SessionServiceV1.command('resume', ...)`. Providers re-inject the fresh `mcp-stdio` config on
-  `thread/resume` (Codex) or `sdk.query({ resume })` (Claude); DSH re-maps `ToolExecution.agent` to the
-  persisted active binding.
+### 6. Reattach on restart, epoch rotation, and revocation
+- **Host restart / cold resume:** Loopback ports and in-memory tokens are ephemeral across restarts.
+  After restart, when `SessionServiceV1` dispatches `resume` or `execute` for a session, it calls
+  `resolver.resolve({ kind: 'sessionRef', sessionRef })`. `@conductable/agent-tools` looks up the
+  active organization binding for `sessionRef`, mints a fresh in-memory bearer token on the new
+  loopback port, and returns the fresh `ResolvedToolAttachmentV1` — no caller has to re-pass a ref.
 - **Binding epoch rotation (`endpointBound`):** `@conductable/agent-tools` subscribes to
   `conductableOrganizationV1.subscribe(...)`. When a participant's active binding is replaced
-  (`epoch: e -> e+1`), all tokens for `epoch <= e` are immediately marked `active = false`. Subsequent
+  (`epoch: e -> e+1`), all in-memory tokens for `epoch <= e` are immediately invalidated. Subsequent
   tool calls from the old session fail at ingress with `FORBIDDEN` (`stale_binding_epoch`), both live
   and after restart.
-- **Revocation (`revoked`):** Revoking a binding immediately marks its tokens `active = false` and
-  invalidates its `ToolAttachmentRef`. Any live or post-resume tool call using the revoked token is
+- **Revocation (`revoked`):** Revoking a binding immediately invalidates its in-memory tokens and
+  any pending `ToolAttachmentRef`. Any live or post-resume tool call using a revoked binding is
   rejected at ingress with `FORBIDDEN` (`binding_revoked`).
 
 ## Alternatives Considered
 1. **Pass raw `mcpServers` / `env` directly in `CreateSessionInputV1` and `RuntimeCommandV1`:**
    Rejected — `SessionServiceV1` persists command inputs in its ledger and exposes them in diagnostics,
    which would persist raw bearer tokens in violation of spec p.30 and `L5-agent-tools.md`.
-2. **Providers import `@conductable/agent-tools` directly:**
+2. **Pass `toolAttachmentRef` only from `create`/`resume` callers (caller-scoped):**
+   Rejected — Claude opens a fresh `sdk.query({ resume })` per turn and Codex needs `config.mcp_servers`
+   re-injected after App Server restarts; caller-scoped refs would drop tools on `send` or UI/conductor
+   resumes. Session-keyed resolution fixes both.
+3. **Providers import `@conductable/agent-tools` directly:**
    Rejected — violates `tests/architecture/boundaries.test.ts` (plugins may depend only on
    `@conductable/api-v1`).
-3. **Passive-receive fallback when tool attachment is unavailable:**
+4. **Passive-receive fallback when tool attachment is unavailable:**
    Rejected — explicitly forbidden by R03 (`requirements/R03.yaml`) and `AGENTS.md`.
 
 ## Consequences & Ownership
-- **L1 (`@conductable/api-v1/session`, `@conductable/session`):** after this ADR is accepted, lands
+- **L1 (`@conductable/api-v1/session`, `@conductable/session`):** after PR #15 merges, lands
   `'session.toolAttachment'`, `ToolAttachmentRef`, `ResolvedToolAttachmentV1`,
-  `ToolAttachmentResolverV1`, optional `toolAttachmentRef` on `create`/`resume`, and in-memory
-  resolution before provider dispatch.
-- **L2 / L3 / L4 (`provider-codex`, `provider-claude`, `provider-dsh`):** consume
-  `ResolvedToolAttachmentV1` in `create`/`resume` and advertise `'session.toolAttachment'`.
-- **L5 (`@conductable/agent-tools`):** implements credential minting/hashing/revocation, loopback
-  ingress + stdio MCP bridge, DSH native tool adapter, and `EndpointProviderV1` session bridge.
+  `ToolAttachmentLookupV1`, `ToolAttachmentResolverV1`, optional `toolAttachmentRef` on `create`,
+  and session-keyed in-memory resolution on every `create`/`resume`/`execute` dispatch.
+- **L2 / L3 (`provider-codex`, `provider-claude`):** advertise `'session.toolAttachment'` and inject
+  `ResolvedToolAttachmentV1` (`mcp-stdio`) on `thread/start`/`thread/resume` (Codex) and `sdk.query()`
+  turns (Claude).
+- **L4 (`provider-dsh`):** no attachment changes required.
+- **L5 (`@conductable/agent-tools`):** implements memory-only credential minting/revocation, loopback
+  ingress + stdio MCP bridge, DSH native tool adapter (`ToolExecution.agent`), and `EndpointProviderV1`
+  session bridge.
