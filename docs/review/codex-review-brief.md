@@ -27,7 +27,7 @@ Commit range: initial `main` commit(s) by the coordinator. Answer explicitly:
    fill, done criteria and forbidden actions? Are there file-ownership overlaps or ordering deadlocks
    (L1 contract M1 → L2–L4; L4 harness → L5 P0-D)? Is anything a Gemini lane would plausibly
    "complete" with a placeholder that the gates would not catch?
-5. **Hidden assumptions / landmines.** Anything not recorded in `docs/assumptions.md` (versions,
+5. **Hidden assumptions / landmines.** Anything not recorded in `docs/assumptions.md` / `docs/assumptions/<lane>.md` (versions,
    toolchain, naming, licensing, `private`, disabled channel rows, Node drift, isolated homes)?
 6. **Hygiene.** Toolchain pins vs upstream, lockfile, `.gitignore` (no secrets, no `lib/`,
    tsbuildinfo not shipped in tarballs), doc redundancy.
