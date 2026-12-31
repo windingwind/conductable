@@ -296,9 +296,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   /** Subscribes to sequenced runtime events; returns an idempotent `Disposer`. */
   subscribe(emit: (event: RuntimeEventV1) => void): Disposer {
     this.listeners.add(emit)
-    return () => {
-      this.listeners.delete(emit)
-    }
+    return () => { this.listeners.delete(emit) }
   }
 
   /** Disposes the owned Codex App Server process and clears active listeners. */
@@ -459,13 +457,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   private async ensureConnected(): Promise<void> {
-    if (!this.client || this.client.isClosed) {
-      try {
-        await this.connect()
-      } catch {
-        // Callers inspect connectivity / client state and surface UNAVAILABLE cleanly.
-      }
-    }
+    if (this.client && !this.client.isClosed) return
+    try { await this.connect() } catch { /* Callers surface UNAVAILABLE cleanly. */ }
   }
 
   private async requireConnectedClient(): Promise<CodexAppServerClient | null> {
