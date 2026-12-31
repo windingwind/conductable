@@ -1,13 +1,13 @@
 /**
- * Real P0-E(codex) lifecycle, crash-mid-approval, and restart probe against pinned `codex-cli 0.180.0`.
+ * P0-E(codex) lifecycle, crash-mid-approval, and restart recovery verification (`codex-cli 0.180.0`).
  *
- * Proves on a real Codex App Server child process:
- * - Native thread ID (`nativeId`) and transcript history survive App Server process loss & restart.
- * - Killing the App Server mid-approval expires the pending native request (0 unintended side effects).
- * - Reconnecting advances `generation` (1 -> 2), emits `provider.resyncRequired`, reconciles snapshots,
- *   and rejects any attempt to apply the stale generation-1 approval (`EXPIRED`).
+ * Includes:
+ * 1. A deterministic trace-replay test verifying the committed redacted P0-E fixture's redaction
+ *    hygiene, generation progression (1 -> 2), resync emission, and zero unintended side effects.
+ * 2. The live `codex-cli 0.180.0` probe (gated behind `CONDUCTABLE_REAL_CODEX=1`).
  */
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
@@ -23,13 +23,29 @@ import {
   type TraceFrame,
 } from '../../../packages/provider-codex/src/index.js'
 import { P0AProbeBroker } from './p0-a-broker.js'
-import { redactValue } from './trace-redactor.js'
+import { projectTraceFrame } from './trace-redactor.js'
+
+const PINNED_CODEX_VERSION = 'codex-cli 0.180.0'
+const RUN_REAL_CODEX = process.env['CONDUCTABLE_REAL_CODEX'] === '1'
+const UPDATE_TRACE = process.env['UPDATE_CODEX_TRACE'] === '1'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const MCP_BRIDGE_PATH = resolve(import.meta.dirname, 'p0-a-mcp-bridge.mjs')
 const WORK_DIR = resolve(REPO_ROOT, 'artifacts/tmp/p0-e-codex')
-const TRACE_DIR = resolve(REPO_ROOT, 'fixtures/traces/codex/0.180.0')
-const TRACE_OUT = resolve(TRACE_DIR, 'p0-e-lifecycle.jsonl')
+const LOG_DIR = resolve(WORK_DIR, 'logs')
+const TMP_TRACE_OUT = resolve(WORK_DIR, 'p0-e-lifecycle.jsonl')
+const FIXTURE_DIR = resolve(REPO_ROOT, 'fixtures/traces/codex/0.180.0')
+const FIXTURE_TRACE = resolve(FIXTURE_DIR, 'p0-e-lifecycle.jsonl')
+
+class LifecycleProbeError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'LifecycleProbeError'
+    this.code = code
+  }
+}
 
 function waitForEvent<K extends RuntimeEventV1['kind']>(
   provider: CodexRuntimeProvider,
@@ -40,7 +56,7 @@ function waitForEvent<K extends RuntimeEventV1['kind']>(
   return new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
       dispose()
-      rejectPromise(new Error(`Timed out waiting for event kind=${kind}`))
+      rejectPromise(new LifecycleProbeError('EVENT_TIMEOUT', `Timed out waiting for event kind=${kind}`))
     }, timeoutMs)
     const dispose = provider.subscribe((ev) => {
       if (ev.kind !== kind) return
@@ -54,12 +70,29 @@ function waitForEvent<K extends RuntimeEventV1['kind']>(
 }
 
 describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery', () => {
-  it(
+  it('replays committed redacted P0-E fixture and verifies redaction and lifecycle invariants', () => {
+    const raw = readFileSync(FIXTURE_TRACE, 'utf8')
+    expect(raw).not.toMatch(/\/Users\/|\/Volumes\/|fritz\.box|account\/rateLimits|cua_repl|node_repl/)
+
+    const lines = raw.trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>)
+    const meta = lines[0]?.['meta'] as Record<string, unknown> | undefined
+    expect(meta?.['codexVersion']).toBe(PINNED_CODEX_VERSION)
+    expect(meta?.['finalGeneration']).toBe(2)
+    expect(meta?.['sideEffectsCount']).toBe(0)
+
+    const eventKinds = (meta?.['eventKinds'] ?? []) as string[]
+    expect(eventKinds.some((e) => e.endsWith(':request.opened'))).toBe(true)
+    expect(eventKinds.some((e) => e.endsWith(':request.closed'))).toBe(true)
+    expect(eventKinds.some((e) => e.startsWith('2:') && e.endsWith(':provider.resyncRequired'))).toBe(true)
+  })
+
+  it.skipIf(!RUN_REAL_CODEX)(
     'expires pending native approval on App Server crash, advances generation on reconnect, preserves nativeId, and rejects stale approval',
     async () => {
-      mkdirSync(WORK_DIR, { recursive: true })
-      mkdirSync(TRACE_DIR, { recursive: true })
+      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()
+      expect(actualVersion).toBe(PINNED_CODEX_VERSION)
 
+      mkdirSync(LOG_DIR, { recursive: true })
       const broker = new P0AProbeBroker()
       const brokerUrl = await broker.start()
       const binding = broker.issueBinding('p0e-participant', 1)
@@ -67,10 +100,11 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
       const rawTraces: TraceFrame[] = []
       const allEvents: RuntimeEventV1[] = []
       let activeTransport: CodexTransport | null = null
+      let passed = false
 
-      // Pass scoped MCP via CLI -c overrides so threads created via RuntimeProviderV1.create()
-      // can trigger a real, harmless mcpServer/elicitation/request approval.
       const mcpArgs = [
+        '--log-dir',
+        LOG_DIR,
         '-c',
         `mcp_servers.conductable.command="${process.execPath}"`,
         '-c',
@@ -83,7 +117,7 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
 
       const provider = new CodexRuntimeProvider({
         providerInstanceId: asProviderInstanceId('codex:p0e-real'),
-        runtimeVersion: 'codex-cli 0.180.0',
+        runtimeVersion: actualVersion,
         defaultCwd: WORK_DIR,
         createTransport: () => {
           const t = spawnCodexAppServer({ cwd: WORK_DIR, args: mcpArgs })
@@ -98,18 +132,16 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
         await provider.connect()
         expect(provider.currentGeneration).toBe(1)
 
-        // 1. Create real managed session and record nativeId
         const createReceipt = await provider.create({
           requestId: asRequestId('p0e-create-1'),
           workspace: { rootPath: WORK_DIR },
-          title: 'P0-E Lifecycle Probe',
+          title: 'conductable p0-e lifecycle probe',
         })
         expect(createReceipt.status).toBe('accepted')
         const ref = createReceipt.data?.sessionRef
         expect(ref).toBeDefined()
-        if (!ref) throw new Error('Expected sessionRef from create()')
+        if (!ref) throw new LifecycleProbeError('MISSING_REF', 'Expected sessionRef from create()')
 
-        // 2. Run a normal turn to establish persisted history before crash
         const turn1Done = waitForEvent(provider, 'turn.completed', (e) => e.sessionRef.id === ref.id)
         const send1 = await provider.execute(ref, {
           kind: 'send',
@@ -117,10 +149,8 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
           content: 'Reply with exactly: P0E-READY. Do not call any tool.',
         })
         expect(send1.status).toBe('accepted')
-        const t1 = await turn1Done
-        expect(t1.outcome).toBe('completed')
+        expect((await turn1Done).outcome).toBe('completed')
 
-        // 3. Trigger a real pending MCP approval, then kill the App Server process mid-approval
         const approvalOpenedPromise = waitForEvent(
           provider,
           'request.opened',
@@ -134,25 +164,21 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
         })
         expect(send2.status).toBe('accepted')
 
-        const openedEv = await approvalOpenedPromise
-        const pendingBeforeCrash: PendingRequest = openedEv.request
+        const pendingBeforeCrash: PendingRequest = (await approvalOpenedPromise).request
         expect(pendingBeforeCrash.generation).toBe(1)
         expect(pendingBeforeCrash.status).toBe('pending')
 
-        // Simulate abrupt App Server process loss mid-approval
         const expiredPromise = waitForEvent(
           provider,
           'request.closed',
           (e) => e.nativeRequestId === pendingBeforeCrash.nativeRequestId && e.status === 'expired',
         )
-        if (!activeTransport) throw new Error('Expected active transport')
+        if (!activeTransport) throw new LifecycleProbeError('NO_TRANSPORT', 'Expected active transport')
         await (activeTransport as CodexTransport).close()
 
-        const expiredEv = await expiredPromise
-        expect(expiredEv.requestGeneration).toBe(1)
+        expect((await expiredPromise).requestGeneration).toBe(1)
         expect(broker.getInbox('p0e-target').length).toBe(0)
 
-        // 4. Reconnect (generation 2), verify resync + nativeId continuity + stale approval rejected
         await provider.connect()
         expect(provider.currentGeneration).toBe(2)
         expect(allEvents.some((e) => e.kind === 'provider.resyncRequired')).toBe(true)
@@ -173,36 +199,41 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
         expect(staleResolve.status).toBe('rejected')
         expect(staleResolve.error?.code).toBe('EXPIRED')
 
-        // 5. Resume the thread in generation 2 and verify persisted history survived restart
         const resumeReceipt = await provider.execute(ref, {
           kind: 'resume',
           requestId: asRequestId('p0e-resume-1'),
         })
         expect(resumeReceipt.status).toBe('accepted')
-
-        const hist = await provider.history(ref)
-        expect(hist.items.length).toBeGreaterThanOrEqual(1)
+        expect((await provider.history(ref)).items.length).toBeGreaterThanOrEqual(1)
         expect(broker.getInbox('p0e-target').length).toBe(0)
+        passed = true
       } finally {
         await provider.dispose()
         await broker.close()
         const redactionCtx = {
           secrets: [{ value: binding.token, label: 'P0E_BINDING_TOKEN' }],
         }
-        const summary = {
-          meta: {
-            scenario: 'p0-e-lifecycle',
-            codexVersion: 'codex-cli 0.180.0',
-            finalGeneration: provider.currentGeneration,
-            sideEffectsCount: broker.getInbox('p0e-target').length,
-            eventKinds: allEvents.map((e) => `${e.generation}:${e.sequence}:${e.kind}`),
-          },
-        }
+        const projected = rawTraces
+          .map((f) => projectTraceFrame(f, redactionCtx))
+          .filter((f): f is Record<string, unknown> => f !== null)
         const lines = [
-          JSON.stringify(summary),
-          ...rawTraces.map((f) => JSON.stringify(redactValue(f, redactionCtx))),
+          JSON.stringify({
+            meta: {
+              scenario: 'p0-e-lifecycle',
+              codexVersion: actualVersion,
+              finalGeneration: provider.currentGeneration,
+              sideEffectsCount: broker.getInbox('p0e-target').length,
+              eventKinds: allEvents.map((e) => `${e.generation}:${e.sequence}:${e.kind}`),
+            },
+          }),
+          ...projected.map((f) => JSON.stringify(f)),
         ]
-        writeFileSync(TRACE_OUT, `${lines.join('\n')}\n`, 'utf8')
+        const serialized = `${lines.join('\n')}\n`
+        writeFileSync(TMP_TRACE_OUT, serialized, 'utf8')
+        if (passed && UPDATE_TRACE) {
+          mkdirSync(FIXTURE_DIR, { recursive: true })
+          writeFileSync(FIXTURE_TRACE, serialized, 'utf8')
+        }
       }
     },
     180_000,

@@ -349,6 +349,20 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private handleNotification(ev: NotificationEnvelope): void {
     if (ev.generation !== this.generation) return
     const n = ev.notification
+    if (n.method === 'serverRequest/resolved') {
+      const nativeRequestId = String(n.params.requestId)
+      const tracked = this.pendingRequests.get(nativeRequestId)
+      if (!tracked) return
+      this.pendingRequests.delete(nativeRequestId)
+      this.emit({
+        kind: 'request.closed',
+        sessionRef: tracked.pending.sessionRef,
+        nativeRequestId,
+        status: 'resolved',
+        requestGeneration: tracked.pending.generation,
+      })
+      return
+    }
     if (n.method !== 'turn/completed') return
     const session = this.sessions.get(n.params.threadId)
     if (!session) return

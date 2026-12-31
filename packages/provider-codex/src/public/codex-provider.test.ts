@@ -75,6 +75,14 @@ function createRestartableFakeServer() {
     crashServer() {
       currentServerToClient?.end()
     },
+    resolveExternally(threadId: string, requestId: number) {
+      currentServerToClient?.write(
+        `${JSON.stringify({
+          method: 'serverRequest/resolved',
+          params: { threadId, requestId },
+        })}\n`,
+      )
+    },
   }
 }
 
@@ -134,6 +142,19 @@ describe('CodexRuntimeProvider restart and crash-mid-approval', () => {
     })
     expect(staleReceipt.status).toBe('rejected')
     expect(staleReceipt.error?.code).toBe('EXPIRED')
+
+    // Native serverRequest/resolved clears pending request and rejects subsequent resolveRequest
+    fake.emitApproval(ref.nativeId, 202)
+    await new Promise((r) => setImmediate(r))
+    const opened2 = events.find((e) => e.kind === 'request.opened' && e.request.nativeRequestId === '202')
+    expect(opened2?.kind).toBe('request.opened')
+    fake.resolveExternally(ref.nativeId, 202)
+    await new Promise((r) => setImmediate(r))
+    expect(
+      events.some(
+        (e) => e.kind === 'request.closed' && e.nativeRequestId === '202' && e.status === 'resolved',
+      ),
+    ).toBe(true)
 
     await provider.dispose()
   })
