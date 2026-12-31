@@ -3,7 +3,7 @@
  * Kept dependency-free so `@conductable/api-v1` preserves its zero-runtime-dependency boundary.
  */
 import { conductableError } from './errors.js'
-import { isNonEmptyString, type Cursor, type PageQueryV1 } from './primitives.js'
+import { isNonEmptyString, isWellFormedUnicode, type Cursor, type PageQueryV1 } from './primitives.js'
 import { fail, ok, type ResultV1 } from './result.js'
 
 /** Validation outcome returned by v1 request validators; the same shape as every `ResultV1`. */
@@ -72,7 +72,13 @@ export function validateJsonValue(
   label = 'value',
   ancestors: Set<object> = new Set(),
 ): ValidationResult<JsonValue> {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return ok(value)
+  if (value === null || typeof value === 'boolean') return ok(value)
+  if (typeof value === 'string') {
+    // Lone surrogates have no lossless UTF-8 form, so they would fail payload digesting after validation.
+    return isWellFormedUnicode(value)
+      ? ok(value)
+      : fail(conductableError('INVALID', `${label} must be well-formed Unicode`))
+  }
   if (typeof value === 'number') {
     return Number.isFinite(value)
       ? ok(value)
@@ -84,6 +90,7 @@ export function validateJsonValue(
     try {
       const out: JsonValue[] = []
       for (let i = 0; i < value.length; i++) {
+        if (!Object.hasOwn(value, i)) return fail(conductableError('INVALID', `${label}[${i}] must not be a hole`))
         const elem = validateJsonValue(value[i], `${label}[${i}]`, ancestors)
         if (!elem.ok) return elem
         out.push(elem.value)
@@ -115,6 +122,7 @@ export function validateJsonObject(
   try {
     const out = Object.create(null) as Record<string, JsonValue>
     for (const key of Object.keys(value)) {
+      if (!isWellFormedUnicode(key)) return fail(conductableError('INVALID', `${label} keys must be well-formed Unicode`))
       const member = validateJsonValue(value[key], `${label}.${key}`, ancestors)
       if (!member.ok) return member
       out[key] = member.value

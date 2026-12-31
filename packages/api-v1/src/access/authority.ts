@@ -14,7 +14,11 @@ import type { AccessSubjectV1, AuthorityRequestV1 } from './principal.js'
 export interface VerifiedEndpointV1 {
   /** Endpoint the credential belongs to. */
   readonly endpointRef: EndpointRef
-  /** Binding epoch the credential was minted for; required for `endpointBinding` credentials. */
+  /**
+   * Binding epoch the credential was minted for. Required for `endpointBinding` credentials: the access
+   * service answers `FORBIDDEN` when such a verification returns no epoch, so a stale token never
+   * falls back to the current binding.
+   */
   readonly epoch?: number
 }
 

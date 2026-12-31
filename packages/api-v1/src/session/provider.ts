@@ -3,10 +3,13 @@
  * Adapters own their transport and protocol; the session service never branches on provider protocols (spec pp.20, 24).
  * The session service is the only business command ledger (ADR-0007 §7): providers keep protocol
  * correlation, upstream idempotency keys and transient de-duplication only, never a business ledger.
+ * The `requestId` a provider receives is a correlation id unique per ledger entry, derived
+ * deterministically by the session service from identity namespace + caller requestId; it is never
+ * the raw caller key, so two identities reusing one requestId never collide at a provider.
  * SPI methods reject with a `ConductableErrorV1`; the session service maps rejections into results.
  */
 import type { CommandReceiptV1, Disposer, PageV1, PageQueryV1 } from '../common/index.js'
-import type { CreateSessionInputV1, CreateSessionReceiptDataV1, HistoryEntryV1, HistoryQueryV1, RuntimeCommandV1 } from './commands.js'
+import type { CreateSessionInputV1, CreateSessionOutcomeV1, HistoryEntryV1, HistoryQueryV1, RuntimeCommandV1 } from './commands.js'
 import type { RuntimeEventV1 } from './events.js'
 import type { NativeSessionId, ProviderInstanceId, SessionRef } from './ids.js'
 import type { CapabilitySet, SessionCapability, SessionLifecycle, SessionObservation, SessionOwnership } from './observation.js'
@@ -66,11 +69,12 @@ export interface RuntimeProviderV1 {
   /** Evaluates current supported/available/authorized capabilities globally or for `ref`. */
   capabilities(ref?: SessionRef): Promise<CapabilitySet>
   /**
-   * Creates a managed session and returns `accepted` only once a native id exists (or an explicit
-   * pending reservation does). With a tool attachment the session service omits `initialPrompt` and
-   * sends it after `ToolAttachmentResolverV1.confirm` (ADR-0006 §2).
+   * Creates a managed session and returns `accepted` only once a native id exists (native outcome) or a
+   * reservation is persisted (`PendingSessionCreateV1`, resolved later by `session.reservationResolved`).
+   * With a tool attachment the session service omits `initialPrompt` and sends it after
+   * `ToolAttachmentResolverV1.confirm` (ADR-0006 §2).
    */
-  create(input: CreateSessionInputV1, options?: ProviderDispatchOptionsV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>>
+  create(input: CreateSessionInputV1, options?: ProviderDispatchOptionsV1): Promise<CommandReceiptV1<CreateSessionOutcomeV1>>
   /** Executes a side-effecting command against `ref`; `cmd.requestId` is a correlation key, not a business ledger key. */
   execute(ref: SessionRef, cmd: RuntimeCommandV1, options?: ProviderDispatchOptionsV1): Promise<CommandReceiptV1>
   /**

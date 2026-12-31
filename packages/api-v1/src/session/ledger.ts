@@ -2,9 +2,11 @@
  * Session command ledger contract (ADR-0007 §7, directive §4). The session service is the only
  * authority for session business commands; providers keep only protocol correlation and transient
  * de-duplication. Records are scoped to the caller's identity namespace and never expose it.
+ * Providers receive a correlation id unique per ledger entry, derived deterministically from
+ * namespace + requestId, never the caller's raw requestId.
  */
 import type { ConductableErrorV1, IsoTimestamp, PayloadDigest, RequestId } from '../common/index.js'
-import type { CreateSessionReceiptDataV1, RuntimeCommandKind } from './commands.js'
+import type { CreateSessionOutcomeV1, RuntimeCommandKind } from './commands.js'
 import type { SessionId } from './ids.js'
 import type { SessionToolBindingV1 } from './tool-attachment.js'
 
@@ -33,8 +35,11 @@ export interface SessionCommandRecordV1 {
   readonly state: CommandLedgerState
   /** Target session, once known. */
   readonly sessionId?: SessionId
-  /** Create result, present once the provider returned the session. */
-  readonly created?: CreateSessionReceiptDataV1
+  /**
+   * Create outcome once the provider answered. A pending outcome is preserved (with its
+   * `reservationRef`) until `session.reservationResolved` replaces it with the native session.
+   */
+  readonly created?: CreateSessionOutcomeV1
   /** Logical tool binding confirmed for this command's session (non-secret; ADR-0006 §2). */
   readonly toolBinding?: SessionToolBindingV1
   /** Failure detail when `state` is `failed` or `in-doubt`. */

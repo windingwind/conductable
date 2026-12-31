@@ -32,6 +32,20 @@ describe('IsoTimestamp', () => {
     expect(() => toIsoTimestamp(Number.NaN)).toThrow(RangeError)
   })
 
+  it('applies the Gregorian leap rule to every four-digit year including 0000', () => {
+    expect(isIsoTimestamp('0000-02-29T00:00:00Z')).toBe(true)
+    expect(isIsoTimestamp('2000-02-29T00:00:00Z')).toBe(true)
+    expect(isIsoTimestamp('1900-02-29T00:00:00Z')).toBe(false)
+    expect(isIsoTimestamp('0100-02-29T00:00:00Z')).toBe(false)
+  })
+
+  it('toIsoTimestamp emits only four-digit years and rejects times outside 0000-9999', () => {
+    expect(toIsoTimestamp(Date.UTC(9999, 11, 31, 23, 59, 59, 999))).toBe('9999-12-31T23:59:59.999Z')
+    expect(isIsoTimestamp(toIsoTimestamp(-62167219200000))).toBe(true)
+    expect(() => toIsoTimestamp(Date.UTC(10000, 0, 1))).toThrow(RangeError)
+    expect(() => toIsoTimestamp(-62167219200001)).toThrow(RangeError)
+  })
+
   it('nowIsoTimestamp returns a valid timestamp', () => {
     expect(isIsoTimestamp(nowIsoTimestamp())).toBe(true)
   })

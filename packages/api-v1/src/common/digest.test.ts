@@ -1,7 +1,16 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { canonicalJson, isPayloadDigest, payloadDigest } from './digest.js'
+import { commandPayloadDigest } from './ledger.js'
 import type { JsonValue } from './validation.js'
+
+// Builds an array with holes (lint forbids sparse literals and `new Array(n)`).
+function sparse(length: number, values: Readonly<Record<number, unknown>> = {}): unknown[] {
+  const out: unknown[] = []
+  out.length = length
+  for (const [index, value] of Object.entries(values)) out[Number(index)] = value
+  return out
+}
 
 function nodeSha256(text: string): string {
   return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`
@@ -39,6 +48,19 @@ describe('canonicalJson', () => {
       expect(message).not.toBe('')
       expect(message).not.toContain(secret)
     }
+  })
+})
+
+describe('canonicalJson sparse arrays', () => {
+  it('rejects holes at any depth instead of emitting a shorter array', () => {
+    for (const value of [sparse(1), sparse(2), sparse(3, { 0: 1, 2: 3 }), { a: [sparse(2, { 1: 1 })] }]) {
+      expect(() => canonicalJson(value as JsonValue)).toThrow(/holes/)
+    }
+    expect(canonicalJson([null, null])).toBe('[null,null]')
+  })
+
+  it('rejects a nested sparse command payload through commandPayloadDigest', async () => {
+    await expect(commandPayloadDigest('send', { requestId: 'r1', attachments: sparse(2, { 1: { kind: 'text' } }) })).rejects.toThrow(RangeError)
   })
 })
 

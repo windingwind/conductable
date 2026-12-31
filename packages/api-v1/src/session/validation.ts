@@ -8,6 +8,7 @@ import {
   isNonEmptyString,
   ok,
   validateJsonObject,
+  validateJsonValue,
   validateStrictObject,
   type JsonObject,
   type RequestId,
@@ -128,5 +129,7 @@ export function validateCreateSessionInput(
     }
     out.toolAttachmentRef = toolAttachmentRef as ToolAttachmentRef
   }
-  return ok(out)
+  // Re-check the whole payload so every string is digestible before a ledger reservation (ADR-0007 §7).
+  const digestible = validateJsonValue(out, label)
+  return digestible.ok ? ok(out) : digestible
 }

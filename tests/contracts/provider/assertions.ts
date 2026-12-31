@@ -19,7 +19,8 @@ import {
   SESSION_OWNERSHIPS,
   makeSessionRef,
   type CapabilitySet,
-  type CreateSessionReceiptDataV1,
+  isPendingCreate,
+  type CreateSessionOutcomeV1,
   type SessionObservation,
   type SessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
@@ -80,10 +81,10 @@ export function assertValidCapabilities(caps: CapabilitySet, expectedProviderId:
 
 /** Extracts `sessionRef` from an accepted `create` receipt or throws an assertion failure. */
 export function requireCreatedRef(
-  receipt: CommandReceiptV1<CreateSessionReceiptDataV1>,
+  receipt: CommandReceiptV1<CreateSessionOutcomeV1>,
 ): SessionRef {
   expect(receipt.status).toBe('accepted')
-  const ref = receipt.data?.sessionRef
-  if (!ref) throw new TypeError('Expected accepted create receipt to include data.sessionRef')
-  return ref
+  const data = receipt.data
+  if (!data || isPendingCreate(data)) throw new TypeError('Expected accepted create receipt to include a native data.sessionRef')
+  return data.sessionRef
 }

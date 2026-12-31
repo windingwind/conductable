@@ -1,7 +1,8 @@
 /**
- * Messaging read models with ISO-8601 time (ADR-0007 §8, §10). `from`, `fromBindingEpoch`,
- * `causationId` and `hopCount` are stamped by the messaging service from the bound principal and
- * the delivery that started the sending turn; no request can set or lower them (M7).
+ * Messaging read models with ISO-8601 time (ADR-0007 §8, §10). `from` and `fromBindingEpoch` come from
+ * the bound principal. `causationId` and `hopCount` come from the hop context: the latest wake delivery
+ * to the principal's endpoint, held by messaging (see `nextHop`). This is the successor of the interim
+ * `triggeringDeliveryId` field; no request can set, reset or lower them (M7).
  */
 import type { ConductableErrorV1, Cursor, IsoTimestamp } from '../common/index.js'
 import type { EndpointRef, ParticipantId, ScopeId } from '../organization/types.js'
@@ -25,7 +26,7 @@ export interface MessageRecordV1 {
   readonly replyTo?: MessageId
   /** Conversation correlation id. */
   readonly correlationId: CorrelationId
-  /** Delivery that caused the sending turn; host-derived. */
+  /** Latest wake delivery to the sender's endpoint when it sent; host-derived from the hop context. */
   readonly causationId?: CausationId
   /** Semantic kind. */
   readonly kind: MessageKind
@@ -35,7 +36,7 @@ export interface MessageRecordV1 {
   readonly delivery: DeliveryMode
   /** Priority (higher first). */
   readonly priority: number
-  /** Automated causal-chain length; host-derived, never reset by a new send (ADR-0007 §8). */
+  /** Automated causal-chain length from the hop context; never reset by a new send or a reply to an older message (ADR-0007 §8). */
   readonly hopCount: number
   /** Acceptance time. */
   readonly createdAt: IsoTimestamp

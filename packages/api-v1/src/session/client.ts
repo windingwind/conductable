@@ -37,9 +37,15 @@ export interface SessionClientQueriesV1 {
 
 /** Named side-effecting commands of the bound session view; each is recorded in the session ledger. */
 export interface SessionClientCommandsV1 {
-  /** Creates a managed session; with `toolAttachmentRef`, the ADR-0006 resolve → create → confirm → prompt order applies. */
+  /**
+   * Creates a managed session; with `toolAttachmentRef`, the ADR-0006 resolve → create → confirm → prompt
+   * order applies and the resolver sees the bound principal's namespace as `requester`.
+   */
   create: { readonly input: { readonly providerInstanceId: ProviderInstanceId } & CreateSessionInputV1 }
-  /** Resumes a cold session or adopts an observed one; an adopting resume may attach tools via `toolAttachmentRef`. */
+  /**
+   * Resumes a cold session or adopts an observed one; an adopting resume may attach tools via
+   * `toolAttachmentRef`, checked against the bound principal's namespace exactly as on create.
+   */
   resume: {
     readonly input: {
       readonly sessionId: SessionId

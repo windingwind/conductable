@@ -5,11 +5,16 @@
  * providers as an execution option, never inside commands, ledgers, events or traces.
  * Only the `mcp-stdio` shape exists; DSH uses native host tools and needs no attachment.
  */
-import type { Brand } from '../common/index.js'
+import type { Brand, IdentityNamespace } from '../common/index.js'
 import type { BindingId, ParticipantId } from '../organization/types.js'
 import type { SessionRef } from './ids.js'
 
-/** Opaque, non-secret handle issued to a bound client with authority over the target participant (ADR-0006 §2). */
+/**
+ * Opaque, non-secret handle (ADR-0006 §2). agent-tools issues a ref only to a bound principal for which
+ * `authorize({ action: 'session.attachTools', targetParticipantId })` succeeded, and records that
+ * principal's namespace; the issuing API stays agent-tools-private. Knowing a ref grants nothing:
+ * every ref lookup and confirm carries the presenting `requester`, which must equal the issuee.
+ */
 export type ToolAttachmentRef = Brand<string, 'ToolAttachmentRef'>
 
 /** Opaque reference to a named logical toolset (e.g. the five conductable collaboration tools). */
@@ -68,7 +73,12 @@ export interface ResolvedToolAttachmentV1 {
 
 /** Lookup for `ToolAttachmentResolverV1.resolve`: by ref before a session exists, by session afterwards. */
 export type ToolAttachmentLookupV1 =
-  | { readonly kind: 'attachmentRef'; readonly attachmentRef: ToolAttachmentRef }
+  | {
+      readonly kind: 'attachmentRef'
+      readonly attachmentRef: ToolAttachmentRef
+      /** Namespace of the bound principal presenting the ref, filled by the session service, never the payload. */
+      readonly requester: IdentityNamespace
+    }
   | { readonly kind: 'sessionRef'; readonly sessionRef: SessionRef }
 
 /**
@@ -79,16 +89,18 @@ export interface ToolAttachmentResolverV1 {
   /**
    * Resolves launch material immediately before a provider dispatch. For `sessionRef`, `undefined`
    * means no conductable binding ever existed (an ordinary session); a revoked or ambiguous binding
-   * rejects with `FORBIDDEN`. For `attachmentRef`, an unknown, consumed or revoked ref rejects with `FORBIDDEN`.
+   * rejects with `FORBIDDEN`. For `attachmentRef`, an unknown, consumed or revoked ref, or a `requester`
+   * other than the namespace the ref was issued to, rejects with `FORBIDDEN`.
    */
   resolve(lookup: ToolAttachmentLookupV1): Promise<ResolvedToolAttachmentV1 | undefined>
   /**
    * Confirms the one-shot association of a pending ref with the session the provider returned,
    * after `create` (or adopting `resume`) succeeds and before any held initial prompt is dispatched.
+   * `requester` is the presenting principal's namespace; a mismatch with the issuee rejects with `FORBIDDEN`.
    * Creates the execution endpoint binding as the controlling ingress, activates the credential and
    * resolves to the binding; a second confirm rejects with `CONFLICT`. A failed confirm releases the ref.
    */
-  confirm(attachmentRef: ToolAttachmentRef, sessionRef: SessionRef): Promise<SessionToolBindingV1>
+  confirm(attachmentRef: ToolAttachmentRef, sessionRef: SessionRef, requester: IdentityNamespace): Promise<SessionToolBindingV1>
   /** Releases a pending ref after a failed create or confirm; idempotent. */
   release(attachmentRef: ToolAttachmentRef): Promise<void>
 }

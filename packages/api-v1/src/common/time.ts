@@ -11,8 +11,16 @@ export type IsoTimestamp = Brand<string, 'IsoTimestamp'>
 const ISO_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/
 
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const
+
+// Pure Gregorian rule: Date.UTC remaps years 0-99 to 1900-1999 and would misjudge year 0000.
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+}
+
 function daysInMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+  if (month === 2 && isLeapYear(year)) return 29
+  return MONTH_DAYS[month - 1] ?? 0
 }
 
 function inRange(value: string | undefined, min: number, max: number): boolean {
@@ -46,11 +54,16 @@ export function asIsoTimestamp(value: string): IsoTimestamp {
   return value
 }
 
-/** Formats epoch milliseconds as a UTC `IsoTimestamp`; throws `RangeError` for non-finite or out-of-range input. */
+// RFC 3339 has four-digit years; toISOString emits signed six-digit years outside 0000-9999.
+const YEAR_0000_MS = -62167219200000
+const YEAR_10000_MS = 253402300800000
+
+/** Formats epoch milliseconds as a UTC `IsoTimestamp`; throws `RangeError` outside years 0000-9999 or for non-finite input. */
 export function toIsoTimestamp(epochMs: number): IsoTimestamp {
-  const date = new Date(epochMs)
-  if (Number.isNaN(date.getTime())) throw new RangeError('epochMs must be a representable time value')
-  return date.toISOString() as IsoTimestamp
+  if (!Number.isFinite(epochMs) || epochMs < YEAR_0000_MS || epochMs >= YEAR_10000_MS) {
+    throw new RangeError('epochMs must fall within years 0000-9999')
+  }
+  return new Date(epochMs).toISOString() as IsoTimestamp
 }
 
 /** Returns the current wall-clock time formatted as an `IsoTimestamp`. */

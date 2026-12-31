@@ -7,7 +7,7 @@ import type { PageQueryV1, RequestId } from '../common/index.js'
 import type { ParticipantId, ScopeId } from '../organization/types.js'
 import type { ContentPartV1, CorrelationId, DeliveryId, DeliveryMode, DeliveryState, MessageId, MessageKind, TaskId } from './types.js'
 
-/** Input of `send`. */
+/** Input of `send`; causation and hop count come from the host's hop context (`nextHop`). */
 export interface SendRequestV1 {
   /** Idempotency key. */
   readonly requestId: RequestId
@@ -29,7 +29,11 @@ export interface SendRequestV1 {
   readonly priority?: number
 }
 
-/** Input of `reply`; scope, correlation and causation are inherited from the replied-to message. */
+/**
+ * Input of `reply`. `replyTo` supplies conversation linkage only (scope, correlation, `replyTo`);
+ * causation and hop progression always come from the host's hop context (`nextHop`), even when the
+ * reply targets an older message than the delivery that woke the current turn.
+ */
 export interface ReplyRequestV1 {
   /** Idempotency key. */
   readonly requestId: RequestId

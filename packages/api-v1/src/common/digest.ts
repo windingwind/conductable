@@ -34,11 +34,21 @@ function canonicalNumber(value: number): string {
   return JSON.stringify(value)
 }
 
+// Array.prototype.map skips holes; every index is visited so a sparse array is rejected, not shortened.
+function canonicalArray(value: readonly unknown[], ancestors: Set<object>): string {
+  const parts: string[] = []
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) throw new RangeError('canonical JSON arrays must not contain holes')
+    parts.push(canonicalize(value[i], ancestors))
+  }
+  return `[${parts.join(',')}]`
+}
+
 function canonicalComposite(value: object, ancestors: Set<object>): string {
   if (ancestors.has(value)) throw new RangeError('canonical JSON values must be acyclic')
   ancestors.add(value)
   try {
-    if (Array.isArray(value)) return `[${value.map(v => canonicalize(v, ancestors)).join(',')}]`
+    if (Array.isArray(value)) return canonicalArray(value, ancestors)
     if (!isPlainRecord(value)) throw new RangeError('canonical JSON objects must be plain objects')
     // Default sort compares UTF-16 code units, which is the order RFC 8785 §3.2.3 requires.
     const keys = Object.keys(value).toSorted()
@@ -59,7 +69,7 @@ function canonicalize(value: unknown, ancestors: Set<object>): string {
 /**
  * Serializes a JSON value in RFC 8785 canonical form.
  * Throws `RangeError` (without echoing content) for non-finite numbers, lone surrogates, cycles,
- * `undefined`, functions, bigints, symbols or non-plain objects.
+ * array holes, `undefined`, functions, bigints, symbols or non-plain objects.
  */
 export function canonicalJson(value: JsonValue): string {
   return canonicalize(value, new Set())
