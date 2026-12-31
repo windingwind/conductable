@@ -85,6 +85,22 @@ interface PendingClientRequest {
   readonly reject: (err: Error) => void
 }
 
+/** Stable internal error codes raised by `CodexAppServerClient` on invalid state or calls. */
+export type CodexClientErrorCode = 'CLOSED' | 'STALE_GENERATION' | 'NOT_PENDING' | 'WRITE_FAILED'
+
+/** Typed client-side error carrying safe operational context (never secrets or payloads). */
+export class CodexClientError extends Error {
+  /** Machine-readable client error classification. */
+  readonly code: CodexClientErrorCode
+
+  /** Creates a typed client error with a stable code and safe diagnostic message. */
+  constructor(code: CodexClientErrorCode, message: string) {
+    super(message)
+    this.name = 'CodexClientError'
+    this.code = code
+  }
+}
+
 /** Error raised when the Codex App Server returns a JSON-RPC error object. */
 export class CodexRpcError extends Error {
   /** Numeric JSON-RPC error code. */
@@ -200,7 +216,9 @@ export class CodexAppServerClient {
   /** Sends a JSON-RPC request and resolves with its `result` or rejects on RPC/close error. */
   request<T = unknown>(method: string, params?: unknown): Promise<T> {
     if (this.closed) {
-      return Promise.reject(new Error(`CodexAppServerClient is closed (method=${method})`))
+      return Promise.reject(
+        new CodexClientError('CLOSED', `CodexAppServerClient is closed (method=${method})`),
+      )
     }
     const id = this.nextId++
     const key = String(id)
@@ -219,7 +237,11 @@ export class CodexAppServerClient {
         this.writeFrame(frame)
       } catch (err) {
         this.pendingClient.delete(key)
-        reject(err instanceof Error ? err : new Error(String(err)))
+        reject(
+          err instanceof Error
+            ? err
+            : new CodexClientError('WRITE_FAILED', `Failed to write RPC frame (method=${method})`),
+        )
       }
     })
   }
@@ -227,7 +249,7 @@ export class CodexAppServerClient {
   /** Sends a fire-and-forget JSON-RPC notification; throws if the client is closed. */
   notify(method: string, params?: unknown): void {
     if (this.closed) {
-      throw new Error(`CodexAppServerClient is closed (notify=${method})`)
+      throw new CodexClientError('CLOSED', `CodexAppServerClient is closed (notify=${method})`)
     }
     const frame: Record<string, unknown> =
       params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params }
@@ -254,16 +276,20 @@ export class CodexAppServerClient {
 
   private consumePendingServerRequest(id: RequestId, generation: number): void {
     if (this.closed) {
-      throw new Error(`CodexAppServerClient is closed; cannot resolve server request ${String(id)}`)
+      throw new CodexClientError(
+        'CLOSED',
+        `CodexAppServerClient is closed; cannot resolve server request ${String(id)}`,
+      )
     }
     if (generation !== this.generation) {
-      throw new Error(
+      throw new CodexClientError(
+        'STALE_GENERATION',
         `Stale generation ${generation} for server request ${String(id)} (current=${this.generation})`,
       )
     }
     const key = String(id)
     if (!this.pendingServer.has(key)) {
-      throw new Error(`Server request ${String(id)} is not pending`)
+      throw new CodexClientError('NOT_PENDING', `Server request ${String(id)} is not pending`)
     }
     this.pendingServer.delete(key)
   }
@@ -357,7 +383,7 @@ export class CodexAppServerClient {
     const expiredServerRequestIds = Array.from(this.pendingServer.values())
     this.pendingServer.clear()
 
-    const err = new Error(`CodexAppServerClient closed (${reason})`)
+    const err = new CodexClientError('CLOSED', `CodexAppServerClient closed (${reason})`)
     for (const pending of this.pendingClient.values()) pending.reject(err)
     this.pendingClient.clear()
 

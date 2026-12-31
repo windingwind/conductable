@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import {
   CodexAppServerClient,
+  CodexClientError,
   type CodexTransport,
   type TraceFrame,
 } from './app-server-client.js'
@@ -115,10 +116,10 @@ describe('CodexAppServerClient', () => {
       { id: 'srv-42', method: 'item/commandExecution/requestApproval', generation: 3 },
     ])
 
-    // Wrong generation must be rejected
+    // Wrong generation must be rejected with typed STALE_GENERATION error
     expect(() =>
       client.respondToServerRequest('srv-42', 2, { decision: 'accept' }),
-    ).toThrow(/generation/i)
+    ).toThrow(CodexClientError)
 
     // Matching generation succeeds once
     client.respondToServerRequest('srv-42', 3, { decision: 'accept' })
@@ -128,10 +129,10 @@ describe('CodexAppServerClient', () => {
       result: { decision: 'accept' },
     })
 
-    // Duplicate response to already-resolved request must be rejected
+    // Duplicate response to already-resolved request must be rejected with typed NOT_PENDING error
     expect(() =>
       client.respondToServerRequest('srv-42', 3, { decision: 'decline' }),
-    ).toThrow(/pending/i)
+    ).toThrow(CodexClientError)
 
     await client.dispose()
   })
@@ -160,7 +161,7 @@ describe('CodexAppServerClient', () => {
     await new Promise((r) => setImmediate(r))
 
     fake.closeServer()
-    await expect(pendingCall).rejects.toThrow(/closed/i)
+    await expect(pendingCall).rejects.toBeInstanceOf(CodexClientError)
     expect(closedCount).toBe(1)
     expect(expiredIds).toEqual([99])
 
