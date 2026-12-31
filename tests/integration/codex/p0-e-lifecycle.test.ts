@@ -7,6 +7,7 @@
  * 2. The live `codex-cli 0.180.0` probe (gated behind `CONDUCTABLE_REAL_CODEX=1`).
  */
 import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -152,11 +153,12 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
         expect(ref).toBeDefined()
         if (!ref) throw new LifecycleProbeError('MISSING_REF', 'Expected sessionRef from create()')
 
+        const factCode = `FACT-${randomBytes(4).toString('hex')}`
         const turn1Done = waitForEvent(provider, 'turn.completed', (e) => e.sessionRef.id === ref.id)
         const send1 = await provider.execute(ref, {
           kind: 'send',
           requestId: asRequestId('p0e-send-1'),
-          content: 'Reply with exactly: P0E-READY. Do not call any tool.',
+          content: `Remember this session code: ${factCode}. Reply with exactly: P0E-READY. Do not call any tool.`,
         })
         expect(send1.status).toBe('accepted')
         expect((await turn1Done).outcome).toBe('completed')
@@ -218,7 +220,23 @@ describe('P0-E(codex): real lifecycle, crash-mid-approval, and restart recovery'
           requestId: asRequestId('p0e-resume-1'),
         })
         expect(resumeReceipt.status).toBe('accepted')
-        expect((await provider.history(ref)).items.length).toBeGreaterThanOrEqual(1)
+
+        // Verify non-trivial continuity: recall the fresh per-run fact without putting it in the prompt.
+        const recallDone = waitForEvent(provider, 'turn.completed', (e) => e.sessionRef.id === ref.id)
+        const recallSend = await provider.execute(ref, {
+          kind: 'send',
+          requestId: asRequestId('p0e-recall-1'),
+          content: 'What session code did I ask you to remember in our first turn? Reply with only that code.',
+        })
+        expect(recallSend.status).toBe('accepted')
+        expect((await recallDone).outcome).toBe('completed')
+
+        const hist = await provider.history(ref)
+        expect(hist.items.length).toBeGreaterThanOrEqual(2)
+        const recalledByAssistant = hist.items.some(
+          (entry) => entry.role === 'assistant' && entry.content.includes(factCode),
+        )
+        expect(recalledByAssistant).toBe(true)
         expect(broker.getInbox('p0e-target').length).toBe(0)
         passed = true
       } finally {

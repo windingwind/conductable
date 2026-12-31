@@ -115,8 +115,10 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private readonly onTrace: ((frame: TraceFrame) => void) | undefined
 
   private client: CodexAppServerClient | null = null
+  private initializingClient: CodexAppServerClient | null = null
   private connectPromise: Promise<void> | null = null
   private initialized = false
+  private disposeEpoch = 0
   private generation = 0
   private incarnationId = ''
   private sequence = 0
@@ -169,6 +171,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   private async runConnect(): Promise<void> {
+    const startDisposeEpoch = this.disposeEpoch
     const isReconnect = this.generation > 0
     const nextGen = (GENERATION_BY_PROVIDER.get(this.providerInstanceId) ?? 0) + 1
     GENERATION_BY_PROVIDER.set(this.providerInstanceId, nextGen)
@@ -182,6 +185,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       generation: this.generation,
       ...(this.onTrace ? { onTrace: this.onTrace } : {}),
     })
+    this.initializingClient = client
     this.wireClient(client)
 
     try {
@@ -191,7 +195,14 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       })
     } catch (err) {
       await client.dispose()
-      throw err
+      throw mapCodexErrorToV1(err, 'initialize')
+    } finally {
+      if (this.initializingClient === client) this.initializingClient = null
+    }
+
+    if (this.disposeEpoch !== startDisposeEpoch || client.isClosed) {
+      await client.dispose()
+      throw conductableError('UNAVAILABLE', 'Codex provider was disposed during initialization')
     }
 
     this.client = client
@@ -324,12 +335,17 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     return () => { this.listeners.delete(emit) }
   }
 
-  /** Disposes the owned Codex App Server process and clears active listeners. */
+  /** Disposes any live or initializing Codex App Server process and clears active listeners. */
   async dispose(): Promise<void> {
+    this.disposeEpoch += 1
+    this.initialized = false
     const active = this.client
+    const initializing = this.initializingClient
     this.client = null
+    this.initializingClient = null
     this.listeners.clear()
     if (active) await active.dispose()
+    if (initializing && initializing !== active) await initializing.dispose()
   }
 
   private async runCreate(
@@ -517,6 +533,12 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       confidence: 'authoritative' as const,
       ...partial,
     } as unknown as RuntimeEventV1
-    for (const listener of this.listeners) listener(event)
+    for (const listener of this.listeners) {
+      try {
+        listener(event)
+      } catch {
+        // Isolate failing public subscribers so connect and other subscribers remain unaffected.
+      }
+    }
   }
 }

@@ -15,6 +15,7 @@ interface FakeServerOptions {
   readonly dropOnMethod?: string
   readonly rejectMethod?: { readonly method: string; readonly code: number; readonly message: string }
   readonly holdThreadRead?: boolean
+  readonly holdInitialize?: boolean
   readonly pages?: ReadonlyArray<{ readonly data: unknown[]; readonly nextCursor: string | null }>
 }
 
@@ -25,6 +26,8 @@ function createFakeServer(opts: FakeServerOptions = {}) {
   const threads = new Map<string, { id: string; cwd: string; status: FakeThreadStatus; name: null; turns: unknown[] }>()
   const receivedFrames: Array<Record<string, unknown>> = []
   const heldThreadReads: Array<() => void> = []
+  const heldInitializes: Array<() => void> = []
+  let closeCount = 0
   let nextThread = 1
   let nextTurn = 1
 
@@ -59,7 +62,10 @@ function createFakeServer(opts: FakeServerOptions = {}) {
           return
         }
         if (method === 'initialize') {
-          send({ id, result: { userAgent: 'fake/0.180.0', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'macos' } })
+          const reply = () =>
+            send({ id, result: { userAgent: 'fake/0.180.0', codexHome: '/tmp', platformFamily: 'unix', platformOs: 'macos' } })
+          if (opts.holdInitialize) heldInitializes.push(reply)
+          else reply()
         } else if (method === 'thread/list') {
           if (opts.pages) {
             const cursor = params['cursor']
@@ -100,6 +106,7 @@ function createFakeServer(opts: FakeServerOptions = {}) {
       stdin: c2s,
       stdout: s2c,
       close() {
+        closeCount += 1
         c2s.end()
         s2c.end()
       },
@@ -109,6 +116,10 @@ function createFakeServer(opts: FakeServerOptions = {}) {
   return {
     createTransport,
     receivedFrames,
+    getCloseCount: () => closeCount,
+    releaseHeldInitializes() {
+      while (heldInitializes.length > 0) heldInitializes.shift()?.()
+    },
     seedThread(id: string, status: FakeThreadStatus = { type: 'idle' }) {
       threads.set(id, { id, cwd: '/tmp', status, name: null, turns: [] })
     },
@@ -613,5 +624,54 @@ describe('CodexRuntimeProvider regression suite', () => {
     expect(failedSend.error?.code).toBe('INVALID')
     expect(JSON.stringify(failedSend)).not.toContain(rawSecret)
     await errProvider.dispose()
+  })
+
+  it('M10 (public subscribe isolation): throwing subscriber does not reject connect or block other subscribers', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m10-pub-sub'),
+      createTransport: fake.createTransport,
+    })
+    const receivedKinds: string[] = []
+    provider.subscribe(() => { throw new Error('public subscriber boom') })
+    provider.subscribe((ev) => receivedKinds.push(ev.kind))
+
+    await expect(provider.connect()).resolves.toBeUndefined()
+    expect(receivedKinds).toContain('provider.connectivity')
+    await provider.dispose()
+  })
+
+  it('M11 (init error mapping & dispose during initialize): maps initialize RPC error safely and closes transport on mid-init dispose', async () => {
+    // 1. Initialize RPC error maps to ConductableErrorV1 without echoing raw message
+    const sentinel = 'SENTINEL_INIT_FAILURE_SECRET'
+    const badInit = createFakeServer({
+      rejectMethod: { method: 'initialize', code: -32602, message: sentinel },
+    })
+    const p1 = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m11-init-err'),
+      createTransport: badInit.createTransport,
+    })
+    let caught: unknown
+    try {
+      await p1.connect()
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toMatchObject({ code: 'INVALID' })
+    expect(JSON.stringify(caught)).not.toContain(sentinel)
+    expect(badInit.getCloseCount()).toBeGreaterThanOrEqual(1)
+
+    // 2. Dispose during pending initialize closes transport and prevents publishing live connection
+    const heldInit = createFakeServer({ holdInitialize: true })
+    const p2 = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:m11-mid-init-dispose'),
+      createTransport: heldInit.createTransport,
+    })
+    const connectPromise = p2.connect()
+    await new Promise((r) => setImmediate(r))
+    await p2.dispose()
+    heldInit.releaseHeldInitializes()
+    await expect(connectPromise).rejects.toMatchObject({ code: 'IN_DOUBT' })
+    expect(heldInit.getCloseCount()).toBeGreaterThanOrEqual(1)
   })
 })

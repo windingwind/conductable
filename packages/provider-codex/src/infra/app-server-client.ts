@@ -162,7 +162,7 @@ export class CodexAppServerClient {
   private readonly notificationListeners = new Set<(ev: NotificationEnvelope) => void>()
   private readonly serverRequestListeners = new Set<(ev: ServerRequestEnvelope) => void>()
   private readonly closeListeners = new Set<(info: CloseInfo) => void>()
-  private readonly writeQueue: string[] = []
+  private readonly writeQueue: Array<{ readonly payload: string; readonly requestId?: RequestId }> = []
   private writePaused = false
   private nextId = 1
   private sequence = 0
@@ -272,7 +272,7 @@ export class CodexAppServerClient {
 
       this.pendingClient.set(id, { method, resolve: (v) => resolve(v as T), reject, timer })
       try {
-        this.writeFrame(frame)
+        this.writeFrame(frame, id)
       } catch (err) {
         if (timer) clearTimeout(timer)
         this.pendingClient.delete(id)
@@ -330,11 +330,15 @@ export class CodexAppServerClient {
     this.pendingServer.delete(id)
   }
 
-  private writeFrame(frame: Record<string, unknown>): void {
+  private writeFrame(frame: Record<string, unknown>, requestId?: RequestId): void {
     if (this.onTrace) {
       safeInvoke(this.onTrace, { ts: new Date().toISOString(), dir: 'out', generation: this.generation, frame })
     }
-    this.writeQueue.push(`${JSON.stringify(frame)}\n`)
+    this.writeQueue.push(
+      requestId !== undefined
+        ? { payload: `${JSON.stringify(frame)}\n`, requestId }
+        : { payload: `${JSON.stringify(frame)}\n` },
+    )
     this.flushWrites()
   }
 
@@ -342,7 +346,9 @@ export class CodexAppServerClient {
     while (!this.closed && !this.writePaused && this.writeQueue.length > 0) {
       const next = this.writeQueue.shift()
       if (next === undefined) break
-      const canContinue = this.transport.stdin.write(next)
+      // Discard unsent request frames whose timeout already expired before reaching the wire.
+      if (next.requestId !== undefined && !this.pendingClient.has(next.requestId)) continue
+      const canContinue = this.transport.stdin.write(next.payload)
       if (!canContinue) this.writePaused = true
     }
   }

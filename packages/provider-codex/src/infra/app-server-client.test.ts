@@ -277,5 +277,29 @@ describe('CodexAppServerClient', () => {
     bp.clientToServer.emit('drain')
     expect(written).toHaveLength(2)
     await bpClient.dispose()
+
+    // 4. Expired unsent queued request must be discarded before drain writes it
+    const bpExp = createFakeTransport()
+    const writtenExp: string[] = []
+    let pauseFirst = true
+    const origWriteExp = bpExp.clientToServer.write.bind(bpExp.clientToServer)
+    bpExp.clientToServer.write = ((chunk: string | Uint8Array) => {
+      writtenExp.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      origWriteExp(chunk)
+      if (pauseFirst) {
+        pauseFirst = false
+        return false
+      }
+      return true
+    }) as typeof bpExp.clientToServer.write
+
+    const expClient = new CodexAppServerClient({ transport: bpExp.transport, generation: 1 })
+    expClient.notify('initialized')
+    await expect(expClient.request('turn/start', { threadId: 't1' }, 10)).rejects.toMatchObject({
+      code: 'TIMEOUT',
+    })
+    bpExp.clientToServer.emit('drain')
+    expect(writtenExp.some((w) => w.includes('turn/start'))).toBe(false)
+    await expClient.dispose()
   })
 })
