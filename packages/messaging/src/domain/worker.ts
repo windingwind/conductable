@@ -137,19 +137,26 @@ export class DeliveryWorker {
     shouldWake: boolean,
     ts: number,
   ): Promise<ProcessOutcome> {
-    const allItems = [primary, ...peers]
     const address = await this.resolveAddress(primary.delivery.recipientId)
     const provider = address ? this.getProvider(address.providerId) : undefined
     if (!address || !provider) {
-      for (const item of allItems) {
-        this.repository.markDelivered(item.delivery.id, item.outboxId, `inbox:${item.delivery.recipientId}`, undefined, ts)
+      if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
+        return { kind: 'idle' }
+      }
+      for (const peer of peers) {
+        this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)
       }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
     const epKey = encodeEndpointKey(address)
     if (this.repository.hasSentToEndpoint(primary.delivery.id, epKey)) {
-      for (const item of allItems) this.repository.markDelivered(item.delivery.id, item.outboxId, epKey, undefined, ts)
+      if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, undefined, ts)) {
+        return { kind: 'idle' }
+      }
+      for (const peer of peers) {
+        this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, epKey, undefined, ts)
+      }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 

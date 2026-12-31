@@ -30,6 +30,15 @@ import {
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
 
+class SimulatedTransportDropError extends Error {
+  readonly code = 'TRANSPORT_DROP' as const
+
+  constructor(reason: string) {
+    super(reason)
+    this.name = 'SimulatedTransportDropError'
+  }
+}
+
 const OWNER_SENDER = { participantId: 'owner', endpointRef: 'local:owner', epoch: 1 }
 
 describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
@@ -231,7 +240,9 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     let firstResolverPaused = false
 
     try {
-      // B2 regression: pause first processOnce in resolveAddress, advance past lease, let second deliver & throw, then release first
+      // B2 regression: pause first processOnce in resolveAddress (resolves to undefined -> inbox fallback),
+      // advance past lease, let second resolve endpoint -> deliver & throw -> IN_DOUBT, then release first:
+      // first stale inbox-fallback MUST return idle and MUST NOT overwrite IN_DOUBT or recorded endpointRef.
       const repo = new MessagingRepository(db, () => now)
       const service = createMessagingService({
         repository: repo,
@@ -240,6 +251,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
           if (!firstResolverPaused) {
             firstResolverPaused = true
             await new Promise<void>((r) => { releaseFirstResolver = r })
+            return undefined
           }
           return { providerId: 'fake-b2', accountId: id }
         },
@@ -248,7 +260,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         id: 'fake-b2',
         async deliver() {
           providerCalls++
-          throw new Error('lost-receipt')
+          throw new SimulatedTransportDropError('lost-receipt')
         },
         subscribe: () => () => {},
       })
@@ -271,7 +283,9 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       const firstOut = await firstRun
       expect(firstOut.kind).toBe('idle')
       expect(providerCalls).toBe(1)
-      expect((await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId }))?.state).toBe('IN_DOUBT')
+      const finalStatus = await service.query('deliveryStatus', { reader: OWNER_SENDER, deliveryId: sent.deliveryId })
+      expect(finalStatus?.state).toBe('IN_DOUBT')
+      expect(finalStatus?.endpointRef).toBe(JSON.stringify({ providerId: 'fake-b2', accountId: 'agent-stale' }))
 
       // M1 regression: with organization installed and no matching binding, single registered provider is NOT called
       const orgRepo = new OrganizationRepository(orgDb, () => now)

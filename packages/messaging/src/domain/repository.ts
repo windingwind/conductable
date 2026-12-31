@@ -324,6 +324,31 @@ export class MessagingRepository {
     })
   }
 
+  /**
+   * Conditionally mark a delivery `delivered` ONLY if the outbox row is still `pending`
+   * with the caller's exact `expectedClaimedUntil` lease (prevents stale inbox/dedupe
+   * settlements from overwriting a newer worker's `IN_DOUBT` or `delivered` row).
+   */
+  markDeliveredIfClaimed(
+    deliveryId: DeliveryId,
+    outboxId: string,
+    expectedClaimedUntil: number,
+    endpointRef: string,
+    externalReceiptId: string | undefined,
+    ts: number,
+  ): boolean {
+    return withTransaction(this.db, () => {
+      const outboxRes = this.db
+        .prepare("UPDATE outbox SET status = 'done', claimed_until = NULL WHERE id = ? AND status = 'pending' AND claimed_until = ?")
+        .run(outboxId, expectedClaimedUntil)
+      if (Number(outboxRes.changes) === 0) return false
+      this.db
+        .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
+        .run(endpointRef, externalReceiptId ?? null, ts, deliveryId)
+      return true
+    })
+  }
+
   /** Mark delivery as `delivered` and retire its outbox entry. */
   markDelivered(deliveryId: DeliveryId, outboxId: string, endpointRef: string, externalReceiptId: string | undefined, ts: number): void {
     withTransaction(this.db, () => {
