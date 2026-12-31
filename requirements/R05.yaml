@@ -1,16 +1,27 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
+# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
+# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
+# Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R05
 title: "Decisions, escalation and nested conductors"
-source: spec v0.4 pp.13, 28
-approval: pending-owner-confirmation
+source: spec v0.4 pp.13, 25, 28, 30, 36-37
+approval: owner-confirmed 2026-12-31
 must:
   - Ordinary native DSH sessions act as conductors; at least two conductor levels
   - Arbitrarily deep serial escalation keeping the original Decision ID
   - Multiple human decision makers routed by domain
   - Decision bound to native request id, action digest and session generation; revision CAS on respond
   - Approval applied only to the matching live native request; stale/expired requests rejected
+  - Conductor can be disabled; manual management and approval still work and message / task / decision records stay valid (p.28)
+  - Permissions computed only in the Decision service; an LLM cannot change grants (p.28)
 non_goals:
   - Complex quorum / co-signing
   - Resurrecting upstream requests that expired
+  - "Not allowed: approvals widening the sandbox or bypassing the harness's own approval (pp.28, 30)"
 acceptance_tests: [DEC-01, DEC-02, DEC-03, E04]
 status: NOT_VERIFIED
+status_evidence:
+  - "exists (provider-level only): Claude canUseTool approve/deny round trip (prov-03-smoke trace); Codex native elicitation requests in P0-A trace"
+  - "gap: audit m2 (approval digest semantics differ across providers) open"
+  - "missing: packages/coordination and packages/conductor are stubs (spec PR #21 open); no DEC-01..03 tests; E04 not run"

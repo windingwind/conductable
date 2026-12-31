@@ -14,7 +14,7 @@ Ship a stable, usable, architecturally mature first public release of conductabl
 - R04: Task, Assignment, Run, Attempt and Turn are distinct; exclusive/collaborative assignments, explicit task completion and independent reports.
 - R05: native ordinary DSH sessions as nested conductors; arbitrarily deep escalation, multiple human decision makers by domain, original Decision ID and native-request binding. Complex quorum is not required.
 - R06: independent Telegram and Discord adapters, DSH UI, two real human identities, a custom endpoint example, personal and organization modes.
-- R07: versioned public API v1, independent plugin packages and examples (provider/policy/client), frozen RC artifact compatibility tests, user patches/configuration retained, simple organization templates. No full production v2 required.
+- R07: versioned public API v1, independent plugin packages and examples (provider/policy/client), frozen RC artifact compatibility tests, user patches/configuration retained, personal / team organization templates. No full production v2 required.
 - R08: recovery, scoped authorization, audit, real smoke, E01–E07, migration/backup/rollback, install and upgrade gates.
 
 ## Architecture rules
