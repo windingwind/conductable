@@ -17,7 +17,7 @@ import {
   DshActivationError,
   getDshVersion,
   type IsolatedDshHost,
-} from '../support/index.js'
+} from '../../integration/support/index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const PROVIDER_DSH_DIR = join(REPO_ROOT, 'packages', 'provider-dsh')

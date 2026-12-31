@@ -1,6 +1,6 @@
 # P0-A Identity Binding Design (Codex App Server)
 
-Verified on **codex-cli 0.180.0** via `tests/integration/codex/p0-a-active-comms.test.ts`
+Verified on **codex-cli 0.180.0** via `tests/probes/codex/p0-a-active-comms.test.ts`
 (redacted trace: `fixtures/traces/codex/0.180.0/p0-a-active-comms.jsonl`).
 
 ## Verified scoped tool path (primary)

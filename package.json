@@ -16,6 +16,8 @@
     "test:unit": "node scripts/run-suite.mjs unit",
     "test:contract": "node scripts/run-suite.mjs contract",
     "test:integration": "node scripts/run-suite.mjs integration",
+    "test:host": "node scripts/run-suite.mjs host",
+    "test:probes": "node scripts/run-suite.mjs probes",
     "test:security": "node scripts/run-suite.mjs security",
     "test:e2e:fake": "node scripts/run-suite.mjs e2e",
     "test:compat": "node scripts/run-suite.mjs compat",

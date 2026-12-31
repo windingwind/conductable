@@ -12,7 +12,7 @@ isolated-host test harness every lane uses for integration tests.
 
 ## Owns
 `packages/provider-dsh/**`, `tests/contracts/provider-dsh.test.ts`, `tests/integration/support/**`,
-`tests/integration/dsh/**`, `fixtures/traces/dsh/**`, `docs/blockers/L4-*.md`.
+`tests/host/dsh/**`, `fixtures/traces/dsh/**`, `docs/blockers/L4-*.md`.
 
 ## Deliver first: `tests/integration/support/`
 Helpers to: resolve the pinned `dsh` CLI (env `DSH_CLI` override); create a temp `DSH_HOME`;
