@@ -127,6 +127,35 @@ export function createDeferredApprovalGate(expected) {
   }
 }
 
+/**
+ * Policy for the initial P0-B.3 `PreToolUse` hook: computes the trusted fixture digest
+ * independently and defers ONLY the exact fixture Write; denies unrelated tools and mismatches.
+ */
+export function createInitialDeferHookPolicy(spec) {
+  const resolvedTarget = resolve(spec.workspaceRoot, spec.targetPath)
+  const expectedDigest = canonicalActionDigest('Write', {
+    file_path: resolvedTarget,
+    content: spec.expectedContent,
+  })
+  return {
+    expectedDigest,
+    evaluate(toolName, input) {
+      if (toolName !== 'Write') return { decision: 'deny', reason: 'unrelated_tool' }
+      const rawPath = typeof input?.file_path === 'string' ? input.file_path : ''
+      const content = typeof input?.content === 'string' ? input.content : ''
+      const inside = isPathInsideWorkspace(spec.workspaceRoot, rawPath)
+      if (!inside || resolve(spec.workspaceRoot, rawPath) !== resolvedTarget) {
+        return { decision: 'deny', reason: 'path_mismatch' }
+      }
+      if (content !== spec.expectedContent) return { decision: 'deny', reason: 'content_mismatch' }
+      if (canonicalActionDigest(toolName, input) !== expectedDigest) {
+        return { decision: 'deny', reason: 'digest_mismatch' }
+      }
+      return { decision: 'defer', reason: 'matched_fixture_write' }
+    },
+  }
+}
+
 /** Throws `ProbeRuntimeError` if `checks` is empty or contains any non-true entry. */
 export function assertAllChecksPassed(label, checks) {
   const entries = Object.entries(checks ?? {})

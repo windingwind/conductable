@@ -9,6 +9,7 @@ import {
   assertAllChecksPassed,
   canonicalActionDigest,
   createDeferredApprovalGate,
+  createInitialDeferHookPolicy,
   createScopedApprovalPolicy,
   isPathInsideWorkspace,
   parseScenarioArg,
@@ -100,6 +101,39 @@ describe('P0-B deferred approval gate', () => {
     expect(gate.evaluateCanUseTool('sess-1', 'toolu-unrelated', 'Bash', { command: 'ls' }).reason).toBe(
       'unapproved_tool_call',
     )
+  })
+
+  it('computes the trusted fixture digest independently and denies unrelated path/content in both hooks and resume gate', () => {
+    const ws = '/tmp/conductable-p0b3-ws'
+    const initialPolicy = createInitialDeferHookPolicy({
+      workspaceRoot: ws,
+      targetPath: 'deferred.txt',
+      expectedContent: 'DEFERRED_OK',
+    })
+    const unrelatedWrite = { file_path: '/outside/unrelated.txt', content: 'wrong' }
+
+    expect(initialPolicy.evaluate('Write', unrelatedWrite)).toEqual({ decision: 'deny', reason: 'path_mismatch' })
+    expect(initialPolicy.evaluate('Write', { file_path: `${ws}/deferred.txt`, content: 'wrong' })).toEqual({
+      decision: 'deny',
+      reason: 'content_mismatch',
+    })
+    expect(initialPolicy.evaluate('Bash', { command: 'echo hi' })).toEqual({
+      decision: 'deny',
+      reason: 'unrelated_tool',
+    })
+    expect(initialPolicy.evaluate('Write', { file_path: `${ws}/deferred.txt`, content: 'DEFERRED_OK' })).toEqual({
+      decision: 'defer',
+      reason: 'matched_fixture_write',
+    })
+
+    const resumeGate = createDeferredApprovalGate({
+      sessionId: 'sess-1',
+      toolUseId: 'toolu-1',
+      toolName: 'Write',
+      actionDigest: initialPolicy.expectedDigest,
+    })
+    expect(resumeGate.evaluatePreToolUse('sess-1', 'toolu-1', 'Write', unrelatedWrite).allowed).toBe(false)
+    expect(resumeGate.evaluateCanUseTool('sess-1', 'toolu-1', 'Write', unrelatedWrite).allowed).toBe(false)
   })
 })
 

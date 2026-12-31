@@ -12,6 +12,7 @@ import {
   assertAllChecksPassed,
   canonicalActionDigest,
   createDeferredApprovalGate,
+  createInitialDeferHookPolicy,
 } from './p0-b-policy.mjs'
 import {
   PROBE_MODEL,
@@ -30,29 +31,36 @@ export async function runDeferRestartProbe(entryScriptPath, promoteTraces = fals
   const ws = join(TMP_ROOT, `ws3-${Date.now()}`)
   mkdirSync(ws, { recursive: true })
   const deferFile = join(ws, 'deferred.txt')
+  const fixturePolicy = createInitialDeferHookPolicy({
+    workspaceRoot: ws,
+    targetPath: 'deferred.txt',
+    expectedContent: 'DEFERRED_OK',
+  })
   const env = prepareProbeEnv()
   const trace = []
 
-  writeLine('[P0-B.3] Part A: trigger PreToolUse defer on Write')
-  const partA = await runDeferTurn(sdk, ws, env, deferFile, trace)
+  writeLine('[P0-B.3] Part A: trigger PreToolUse defer on exact fixture Write')
+  const partA = await runDeferTurn(sdk, ws, env, deferFile, fixturePolicy, trace)
   const fileExistedWhileDeferred = existsSync(deferFile)
   const deferred = partA.result?.deferred_tool_use ?? null
-  const expectedDigest = deferred ? canonicalActionDigest(deferred.name, deferred.input ?? {}) : null
+  const deferredDigest = deferred ? canonicalActionDigest(deferred.name, deferred.input ?? {}) : null
+  const digestMatchesFixture =
+    deferred?.name === 'Write' && deferredDigest === fixturePolicy.expectedDigest
   writeLine(
     `[P0-B.3] Part A done: sessionId=${partA.sessionId} terminal_reason=${partA.result?.terminal_reason} fileExisted=${fileExistedWhileDeferred}`,
   )
 
   const child =
-    partA.sessionId && deferred?.id && expectedDigest
+    partA.sessionId && deferred?.id && digestMatchesFixture
       ? await spawnResumeChild(entryScriptPath, {
           ws,
           sessionId: partA.sessionId,
           toolUseId: deferred.id,
-          toolName: deferred.name,
-          actionDigest: expectedDigest,
+          toolName: 'Write',
+          actionDigest: fixturePolicy.expectedDigest,
           env,
         })
-      : { events: [], errorCode: 'NO_DEFERRED_TOOL' }
+      : { events: [], errorCode: 'DEFERRED_FIXTURE_MISMATCH' }
   for (const ev of child.events) trace.push(ev)
   if (child.errorCode) trace.push({ phase: 'child_resume_error', errorCode: child.errorCode })
 
@@ -60,7 +68,15 @@ export async function runDeferRestartProbe(entryScriptPath, promoteTraces = fals
   const fileContent = fileExistsAfterResume ? readFileSync(deferFile, 'utf8') : null
   trace.push({ phase: 'post_resume_verify', fileExistedWhileDeferred, fileExistsAfterResume, exactContent: fileContent === 'DEFERRED_OK' })
 
-  const checks = evaluateDeferChecks(partA, deferred, expectedDigest, fileExistedWhileDeferred, child, fileContent)
+  const checks = evaluateDeferChecks(
+    partA,
+    deferred,
+    fixturePolicy.expectedDigest,
+    digestMatchesFixture,
+    fileExistedWhileDeferred,
+    child,
+    fileContent,
+  )
   assertAllChecksPassed('P0-B.3', checks)
   const tracePath = writeTrace('p0-b-3-defer-and-restart.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
   writeLine(`[P0-B.3] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
@@ -94,23 +110,33 @@ export async function runDeferredResumeChild(params) {
   process.stdout.write(JSON.stringify(events))
 }
 
-async function runDeferTurn(sdk, ws, env, deferFile, trace) {
+async function runDeferTurn(sdk, ws, env, deferFile, fixturePolicy, trace) {
   let sessionId = null
   let cliVersion = null
   let preToolUseId = null
   let preToolDigest = null
   let result = null
   const hook = async (input, toolUseID) => {
-    const digest = canonicalActionDigest(input.tool_name, input.tool_input ?? {})
-    trace.push({ phase: 'defer_preToolUse', tool_name: input.tool_name, toolUseID, actionDigest: digest })
-    if (input.tool_name !== 'Write') return {}
+    const toolInput = input.tool_input ?? {}
+    const digest = canonicalActionDigest(input.tool_name, toolInput)
+    const verdict = fixturePolicy.evaluate(input.tool_name, toolInput)
+    trace.push({ phase: 'defer_preToolUse', tool_name: input.tool_name, toolUseID, actionDigest: digest, decision: verdict.decision, reason: verdict.reason })
+    if (verdict.decision !== 'defer') {
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: `Denied non-fixture action in P0-B.3: ${verdict.reason}`,
+        },
+      }
+    }
     preToolUseId = toolUseID ?? null
     preToolDigest = digest
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'defer',
-        permissionDecisionReason: 'Deferred by conductable P0-B probe for cross-process approval',
+        permissionDecisionReason: 'Deferred exact fixture Write for cross-process approval',
       },
     }
   }
@@ -126,6 +152,7 @@ async function runDeferTurn(sdk, ws, env, deferFile, trace) {
       persistSession: true,
       maxTurns: 3,
       hooks: { PreToolUse: [{ hooks: [hook] }] },
+      canUseTool: async () => ({ behavior: 'deny', message: 'Denied: Part A only defers exact fixture Write.' }),
     },
   })
   for await (const msg of q) {
@@ -204,7 +231,15 @@ function spawnResumeChild(entryScriptPath, params) {
   })
 }
 
-function evaluateDeferChecks(partA, deferred, expectedDigest, fileExistedWhileDeferred, child, fileContent) {
+function evaluateDeferChecks(
+  partA,
+  deferred,
+  trustedFixtureDigest,
+  digestMatchesFixture,
+  fileExistedWhileDeferred,
+  child,
+  fileContent,
+) {
   const childInit = child.events.find((e) => e.phase === 'child_resume_msg' && e.type === 'system' && e.subtype === 'init')
   const childPreTool = child.events.find((e) => e.phase === 'child_resume_preToolUse')
   return {
@@ -216,11 +251,12 @@ function evaluateDeferChecks(partA, deferred, expectedDigest, fileExistedWhileDe
       Boolean(deferred?.id) &&
       deferred?.name === 'Write' &&
       !fileExistedWhileDeferred,
-    deferredMatchesPreToolUseAndDigest:
+    deferredMatchesTrustedFixtureDigest:
+      digestMatchesFixture &&
       Boolean(partA.preToolUseId && deferred?.id === partA.preToolUseId) &&
-      Boolean(partA.preToolDigest && expectedDigest === partA.preToolDigest),
+      partA.preToolDigest === trustedFixtureDigest,
     resumedSameSessionInChild: Boolean(childInit && !child.errorCode && childInit.session_id === partA.sessionId),
-    sameActionDigestAcrossRestart: childPreTool?.allowed === true && childPreTool?.actionDigest === expectedDigest,
+    sameActionDigestAcrossRestart: childPreTool?.allowed === true && childPreTool?.actionDigest === trustedFixtureDigest,
     exactFileWrittenAfterApproval: fileContent === 'DEFERRED_OK',
   }
 }

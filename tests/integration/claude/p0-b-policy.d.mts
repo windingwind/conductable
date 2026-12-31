@@ -62,5 +62,20 @@ export interface DeferredApprovalGate {
   ): DeferredGateCheck
 }
 
+export interface InitialDeferSpec {
+  readonly workspaceRoot: string
+  readonly targetPath: string
+  readonly expectedContent: string
+}
+
+export interface InitialDeferPolicy {
+  readonly expectedDigest: string
+  evaluate(
+    toolName: string,
+    input: Readonly<Record<string, unknown>>,
+  ): { readonly decision: 'defer' | 'deny'; readonly reason: string }
+}
+
+export declare function createInitialDeferHookPolicy(spec: InitialDeferSpec): InitialDeferPolicy
 export declare function createDeferredApprovalGate(expected: DeferredGateSpec): DeferredApprovalGate
 export declare function assertAllChecksPassed(label: string, checks: Readonly<Record<string, unknown>>): void
