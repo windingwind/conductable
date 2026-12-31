@@ -83,9 +83,12 @@ export interface MessagingRuntime {
 
 interface InboxSubscriber {
   readonly participantId: ParticipantId
+  readonly principal: AccessPrincipalV1
   readonly scopeId?: ScopeId
   readonly listener: (event: InboxEventV1) => void
   lastDeliveredSeq: number
+  disposed: boolean
+  queue: Promise<void>
 }
 
 interface RuntimeState {
@@ -289,18 +292,28 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     activeWakeupPolicy: DEFAULT_WAKEUP_POLICY,
   }
 
+  const enqueueForSubscriber = (sub: InboxSubscriber, recorded: RecordedInboxEvent): void => {
+    if (sub.disposed) return
+    if (sub.participantId !== recorded.participantId) return
+    if (sub.scopeId !== undefined && sub.scopeId !== recorded.scopeId) return
+    if (recorded.seq <= sub.lastDeliveredSeq) return
+    sub.lastDeliveredSeq = recorded.seq
+    sub.queue = sub.queue.then(async () => {
+      if (sub.disposed || !sub.principal.check().ok) return
+      const auth = await sub.principal.authorize({ action: 'messaging.read', scopeId: recorded.scopeId })
+      if (!auth.ok || sub.disposed) return
+      try {
+        sub.listener(recorded.event)
+      } catch {
+        // Isolate throwing subscriber (directive §4, §8).
+      }
+    })
+  }
+
   const notifyInboxEvents = (events: readonly RecordedInboxEvent[]): void => {
     for (const recorded of events) {
       for (const sub of Array.from(state.subscribers)) {
-        if (sub.participantId !== recorded.participantId) continue
-        if (sub.scopeId !== undefined && sub.scopeId !== recorded.scopeId) continue
-        if (recorded.seq <= sub.lastDeliveredSeq) continue
-        sub.lastDeliveredSeq = recorded.seq
-        try {
-          sub.listener(recorded.event)
-        } catch {
-          // Isolate throwing subscriber (directive §4, §8).
-        }
+        enqueueForSubscriber(sub, recorded)
       }
     }
   }
@@ -330,25 +343,22 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
           const afterSeq = parseSeqCursor(filter.after)
           const sub: InboxSubscriber = {
             participantId: actorId,
+            principal,
             ...(filter.scopeId !== undefined ? { scopeId: filter.scopeId } : {}),
             listener,
             lastDeliveredSeq: afterSeq,
+            disposed: false,
+            queue: Promise.resolve(),
           }
           if (filter.after !== undefined) {
             for (const recorded of state.repository.listInboxEventsAfter(actorId, afterSeq, filter.scopeId)) {
-              sub.lastDeliveredSeq = recorded.seq
-              try {
-                listener(recorded.event)
-              } catch {
-                // Isolate throwing subscriber.
-              }
+              enqueueForSubscriber(sub, recorded)
             }
           }
           state.subscribers.add(sub)
-          let disposed = false
           const stop = () => {
-            if (!disposed) {
-              disposed = true
+            if (!sub.disposed) {
+              sub.disposed = true
               state.subscribers.delete(sub)
               unsubInvalidation()
             }

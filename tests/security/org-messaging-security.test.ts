@@ -111,7 +111,7 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
       expect(bindCharlie.ok).toBe(false)
       if (!bindCharlie.ok) expect(bindCharlie.error.code).toBe('FORBIDDEN')
 
-      // M8: Alice manages p_bob in s_a -> authority explains allow for organization.bindEndpoint on p_bob in s_a
+      // M8: Alice manages p_bob in child scope s_a -> BOTH explainAuthority AND the bindEndpoint command succeed without owner grant
       expect(
         unwrapOk(
           await alice.query('explainAuthority', {
@@ -122,6 +122,14 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
           }),
         ).allowed,
       ).toBe(true)
+      const managedBind = unwrapOk(
+        await alice.command('bindEndpoint', {
+          requestId: asRequestId('m8-alice-bind-managed-bob'),
+          participantId: 'p_bob',
+          endpointRef: 'codex:bob-managed-by-alice',
+        }),
+      )
+      expect(managedBind.epoch).toBe(1)
 
       // One active binding per execution endpoint across participants -> CONFLICT
       const dupEp = await owner.command('bindEndpoint', {
@@ -230,8 +238,10 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
       const orgRepo = new OrganizationRepository(orgDb, () => 10_000)
       orgRepo.ensureDefaultPersonalOrg()
       const orgRuntime = createOrganizationRuntime({ repository: orgRepo, clock: () => 10_000 })
-      const msgRepo = new MessagingRepository(msgDb, () => 10_000)
+      let notifyEvents: ((events: readonly import('../../packages/messaging/src/index.js').RecordedInboxEvent[]) => void) | undefined
+      const msgRepo = new MessagingRepository(msgDb, () => 10_000, events => notifyEvents?.(events))
       const msgRuntime = createMessagingRuntime({ repository: msgRepo, clock: () => 10_000 })
+      notifyEvents = msgRuntime.notifyInboxEvents
 
       const access = createTestAccessService()
       const disposeAuthority = access.register('authority', orgRuntime.authority)
@@ -298,7 +308,11 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         unwrapOk(await workerClient.organization.query('explainAuthority', { action: 'approve', scopeId: DEFAULT_PERSONAL_SCOPE_ID })).allowed,
       ).toBe(false)
 
-      // 3. Cross-scope inbox & delivery denied when missing messaging.read grant in s_secret
+      // 3. Cross-scope inbox, delivery & subscribe denied when missing messaging.read grant in s_secret
+      const receivedEvents: string[] = []
+      const unsubWorker = workerClient.messaging.subscribe({}, ev => {
+        if (ev.kind === 'delivered') receivedEvents.push(ev.entry.message.scopeId)
+      })
       const secretSent = unwrapOk(
         await ownerClient.messaging.command('send', {
           requestId: asRequestId('secret-msg'),
@@ -309,6 +323,10 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
           delivery: 'inbox',
         }),
       )
+      await msgRuntime.worker.processOnce()
+      await new Promise(r => setImmediate(r))
+      expect(receivedEvents).toEqual([])
+      unsubWorker()
       expect(unwrapOk(await workerClient.messaging.query('inbox', {})).items).toEqual([])
       const secretStatus = await workerClient.messaging.query('delivery', { deliveryId: secretSent.deliveryId })
       expect(secretStatus.ok).toBe(false)

@@ -119,7 +119,7 @@ export function evaluateAuthority(input: AuthorityCheckInput): AuthorityCheckOut
   }
 
   // M8 / B1 / ADR-0007 §6: for bindEndpoint targeting another participant, a non-owner cannot target owner
-  // and needs self, a resource-matching grant (including '*'), management of target in scope, or policy allow.
+  // and needs self, a resource-matching grant (including '*'), management of target in any non-denied scope, or policy allow.
   if (BIND_ENDPOINT_ACTIONS.has(input.action) && actorId !== input.ownerParticipantId && targetId !== undefined && targetId !== actorId) {
     if (targetId === input.ownerParticipantId) {
       return { allowed: false, reason: 'cannot-bind-owner-participant', deniedByExplicitDeny: false }
@@ -131,7 +131,18 @@ export function evaluateAuthority(input: AuthorityCheckInput): AuthorityCheckOut
     if (policyAllow) {
       return { allowed: true, reason: policyAllow.reason, matchedPolicyId: policyAllow.id, deniedByExplicitDeny: false }
     }
-    if (managesTarget) {
+    const managedScopes = new Set(input.managesEdges.map(e => e.scopeId))
+    const managesInAllowedScope =
+      managesTarget
+      || Array.from(managedScopes).some(sId => {
+        if (!isManagerOf(input.managesEdges, sId, actorId, targetId)) return false
+        const sLineage = scopeLineage(input.scopes, sId)
+        const deniedInScope = input.grants.some(
+          g => g.effect === 'deny' && grantMatches(g, actorId, input.action, sLineage, input.resourceRef, input.now),
+        )
+        return !deniedInScope
+      })
+    if (managesInAllowedScope) {
       return { allowed: true, reason: 'managed-target-bind', deniedByExplicitDeny: false }
     }
     return { allowed: false, reason: 'target-participant-not-authorized', deniedByExplicitDeny: false }
