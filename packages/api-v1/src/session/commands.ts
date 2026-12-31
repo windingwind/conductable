@@ -1,0 +1,137 @@
+/**
+ * Runtime command discriminated union, create input, request decisions, and history DTOs (spec pp.16, 20).
+ * Every side-effecting command carries a caller-supplied `requestId` for ledger idempotency.
+ */
+import type { IsoTimestamp, JsonObject, PageQueryV1, RequestId } from '../common/index.js'
+import type { ExecutionRef, SessionRef, WorkspaceRef } from './ids.js'
+
+/** Structured attachment passed with a `send` command. */
+export interface MessageAttachmentV1 {
+  /** Attachment representation kind. */
+  readonly kind: 'file' | 'image' | 'text'
+  /** Optional filesystem path for file or image attachments. */
+  readonly path?: string
+  /** Optional MIME type. */
+  readonly mimeType?: string
+  /** Optional human-readable label. */
+  readonly label?: string
+  /** Optional inline text payload. */
+  readonly content?: string
+}
+
+/** Cursor-paged query for reading a session's native transcript history. */
+export type HistoryQueryV1 = PageQueryV1
+
+/** Normalized, JSON-serializable transcript entry returned by `history`. */
+export interface HistoryEntryV1 {
+  /** Stable entry identifier within the session history. */
+  readonly id: string
+  /** Speaker role (`unknown` for unrecognized future roles). */
+  readonly role: 'user' | 'assistant' | 'system' | 'tool' | 'unknown'
+  /** Textual content of the entry. */
+  readonly content: string
+  /** Optional creation timestamp. */
+  readonly createdAt?: IsoTimestamp
+  /** Optional turn identifier associating this entry with an execution turn. */
+  readonly turnId?: string
+  /** Optional JSON-serializable harness metadata. */
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/** Input payload for creating a new managed session on a provider. */
+export interface CreateSessionInputV1 {
+  /** Caller-supplied idempotency key. */
+  readonly requestId: RequestId
+  /** Optional workspace directory to bind to the new session. */
+  readonly workspace?: WorkspaceRef
+  /** Optional initial prompt to dispatch once the session is live. */
+  readonly initialPrompt?: string
+  /** Optional human-readable title. */
+  readonly title?: string
+  /** Optional JSON-serializable metadata. */
+  readonly metadata?: JsonObject
+}
+
+/** Acceptance payload returned in `create` command receipts once native identity is persisted. */
+export interface CreateSessionReceiptDataV1 {
+  /** Canonical reference to the newly created session. */
+  readonly sessionRef: SessionRef
+  /** Optional initial execution reference if a turn started immediately. */
+  readonly execution?: ExecutionRef
+}
+
+/** Structured human or policy decision applied to a pending native request. */
+export interface RequestDecisionV1 {
+  /** Decision action (`approve`, `deny`, or `answer`). */
+  readonly action: 'approve' | 'deny' | 'answer'
+  /** Free-text answer required when `action` is `'answer'`. */
+  readonly answer?: string
+  /** Optional rationale recorded in audit trails. */
+  readonly reason?: string
+  /** Optional durable business Decision ID correlated with this resolution (spec p.25). */
+  readonly decisionId?: string
+}
+
+/** Discriminated union of all commands executable against a `SessionRef` (spec p.20). */
+export type RuntimeCommandV1 =
+  | {
+      /** Resumes a cold session or explicitly adopts an observed session. */
+      readonly kind: 'resume'
+      /** Caller-supplied idempotency key. */
+      readonly requestId: RequestId
+      /** When true, explicitly requests adopting control of an observed session. */
+      readonly adopt?: boolean
+    }
+  | {
+      /** Sends a user or agent message to a live session. */
+      readonly kind: 'send'
+      /** Caller-supplied idempotency key. */
+      readonly requestId: RequestId
+      /** Message text content. */
+      readonly content: string
+      /** Optional attachments accompanying the message. */
+      readonly attachments?: readonly MessageAttachmentV1[]
+    }
+  | {
+      /** Steers an in-flight execution without waiting for turn completion. */
+      readonly kind: 'steer'
+      /** Caller-supplied idempotency key. */
+      readonly requestId: RequestId
+      /** Steering instruction content. */
+      readonly content: string
+    }
+  | {
+      /** Interrupts an active execution or turn. */
+      readonly kind: 'interrupt'
+      /** Caller-supplied idempotency key. */
+      readonly requestId: RequestId
+      /** Optional specific execution to interrupt. */
+      readonly execution?: ExecutionRef
+      /** Optional human-readable reason. */
+      readonly reason?: string
+    }
+  | {
+      /** Detaches from a managed or adopted session without deleting its history. */
+      readonly kind: 'detach'
+      /** Caller-supplied idempotency key. */
+      readonly requestId: RequestId
+      /** Optional human-readable reason. */
+      readonly reason?: string
+    }
+  | {
+      /** Resolves an active native pending request bound by digest and generation. */
+      readonly kind: 'resolveRequest'
+      /** Caller-supplied idempotency key. */
+      readonly requestId: RequestId
+      /** Harness-native request identifier to resolve. */
+      readonly nativeRequestId: string
+      /** Expected action digest; mismatch must be rejected (spec pp.24-25). */
+      readonly actionDigest: string
+      /** Expected provider generation; stale generation must be rejected. */
+      readonly generation: number
+      /** Decision payload to apply. */
+      readonly decision: RequestDecisionV1
+    }
+
+/** Discriminant literal union of all `RuntimeCommandV1` kinds. */
+export type RuntimeCommandKind = RuntimeCommandV1['kind']
