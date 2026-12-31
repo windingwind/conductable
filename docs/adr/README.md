@@ -13,4 +13,6 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0002](0002-dev-environments-and-isolation.md) | Development environments, pinning and isolation | Accepted |
 | [0003](0003-boundary-enforcement.md) | Machine-enforced package boundaries | Accepted |
 | [0004](0004-public-api-governance.md) | Public API v1 drafting and freeze procedure | Proposed |
-| [0005](0005-storage.md) | Durable storage backend | Proposed (blocked on P0-D) |
+| [0005](0005-storage.md) | Durable storage backend | Accepted |
+| [0006](0006-tool-attachment.md) | Scoped tool attachment and credential isolation | Accepted (#20) |
+| [0007](0007-host-bound-identity.md) | Host-bound identity and v1 contract alignment | Proposed (owner approval) |
