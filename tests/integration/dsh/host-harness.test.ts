@@ -89,15 +89,18 @@ describe('isolated DSH host support helpers (unit)', () => {
       '- id: hmr',
       "  name: '@deepseek-ai/dsh-hmr'",
       '  disabled: !!js "!ctx.get(\'profileContext\')"',
-      '# == @fleet/provider-dsh',
-      '- id: fleet-provider-dsh',
-      "  name: '@fleet/provider-dsh'",
+      '# == @conductable/provider-dsh',
+      '- id: conductable-provider-dsh',
+      "  name: '@conductable/provider-dsh'",
     ].join('\n')
     const entries = parseDumpConfigYaml(sample)
     expect(entries).toHaveLength(2)
     expect(entries[0]?.id).toBe('hmr')
     expect(entries[0]?.disabled).toEqual({ __jsExpr: "!ctx.get('profileContext')" })
-    expect(entries[1]).toMatchObject({ id: 'fleet-provider-dsh', name: '@fleet/provider-dsh' })
+    expect(entries[1]).toMatchObject({
+      id: 'conductable-provider-dsh',
+      name: '@conductable/provider-dsh',
+    })
   })
 
   it('parses optional plugin activation warnings from stderr', () => {
@@ -125,7 +128,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     }
   })
 
-  it('creates an isolated DSH_HOME under artifacts/tmp, adds @fleet/provider-dsh, dumps config, boots cleanly and shuts down', async () => {
+  it('creates an isolated DSH_HOME under artifacts/tmp, adds @conductable/provider-dsh, dumps config, boots cleanly and shuts down', async () => {
     const version = getDshVersion()
     expect(version).toMatch(/^0\.4\./)
 
@@ -138,7 +141,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     await host.pluginAdd(PROVIDER_DSH_DIR)
 
     const dump = await host.dumpConfig()
-    assertHasPlugin(dump, { id: 'fleet-provider-dsh', name: '@fleet/provider-dsh' })
+    assertHasPlugin(dump, { id: 'conductable-provider-dsh', name: '@conductable/provider-dsh' })
     assertNoPlugin(dump, { id: 'does-not-exist' })
 
     const booted = await host.boot()
