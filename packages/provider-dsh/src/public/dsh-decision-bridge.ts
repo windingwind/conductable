@@ -102,6 +102,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
   const highestRevisionByDecision = new Map<DecisionId, number>()
   const appliedByRevision = new Map<string, CachedApplyEntry>()
   const inFlightApplies = new Map<string, InFlightEntry<DshDecisionApplyOutcome>>()
+  let providerFenceEpoch = 0
   let disposed = false
 
   const requestDecisionForPending = (pending: PendingRequest): Promise<ResultV1<DecisionV1>> => {
@@ -155,10 +156,14 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
   const runApply = async (
     decision: DecisionV1,
     fingerprint: string,
+    capturedFenceEpoch: number,
   ): Promise<ResultV1<DshDecisionApplyOutcome>> => {
     if (disposed) return fail(conductableError('UNAVAILABLE', 'DSH decision bridge is disposed'))
     if (!options.resolveApproverApplyPort) {
       return ok({ kind: 'skipped', reason: 'Apply delegated to coordination approver-bound outbox' })
+    }
+    if (providerFenceEpoch !== capturedFenceEpoch) {
+      return ok({ kind: 'skipped', reason: 'Provider disconnected or resyncRequired before apply dispatch' })
     }
 
     const revKey = `${decision.id}::r${decision.revision}`
@@ -183,10 +188,18 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
         : ok({ kind: 'skipped', reason: check.reason })
     }
 
+    // Advance the validated revision watermark BEFORE awaiting the approver resolver so a
+    // concurrently arriving lower revision for the same Decision is fenced immediately.
+    const prevMax = highestRevisionByDecision.get(decision.id) ?? 0
+    highestRevisionByDecision.set(decision.id, Math.max(prevMax, decision.revision))
+
     const approverPortRes = await options.resolveApproverApplyPort(decision)
     if (!approverPortRes.ok) return approverPortRes
 
     if (disposed) return fail(conductableError('UNAVAILABLE', 'DSH decision bridge is disposed'))
+    if (providerFenceEpoch !== capturedFenceEpoch) {
+      return ok({ kind: 'skipped', reason: 'Provider disconnected or resyncRequired during approver resolution' })
+    }
     const postAwaitCheck = validateDecisionForApply(
       decision,
       options.providerInstanceId,
@@ -201,8 +214,6 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     }
 
     const key = nativeRequestKey(decision.target.id, decision.sessionGeneration, decision.nativeRequestId)
-    const prevMax = highestRevisionByDecision.get(decision.id) ?? 0
-    highestRevisionByDecision.set(decision.id, Math.max(prevMax, decision.revision))
     const res = await approverPortRes.value.resolveRequest({
       sessionRef: decision.target,
       requestId: deterministicDshApplyRequestId(decision.id, decision.revision),
@@ -250,9 +261,11 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
       return existing.promise
     }
 
+    // Capture providerFenceEpoch before scheduling so disconnect/resync during apply fences restored Decisions too.
+    const capturedFenceEpoch = providerFenceEpoch
     // Schedule runApply in a microtask so inFlightApplies is installed before synchronous reentry.
     const promise = Promise.resolve()
-      .then(() => runApply(snap, fingerprint))
+      .then(() => runApply(snap, fingerprint, capturedFenceEpoch))
       .finally(() => {
         if (inFlightApplies.get(revKey)?.promise === promise) inFlightApplies.delete(revKey)
       })
@@ -284,6 +297,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
       event.kind === 'provider.resyncRequired'
     ) {
       if (event.providerInstanceId !== options.providerInstanceId) return
+      providerFenceEpoch += 1
       for (const key of openNativeKeys) closedNativeKeys.add(key)
       openNativeKeys.clear()
     }

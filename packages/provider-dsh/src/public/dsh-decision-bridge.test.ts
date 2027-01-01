@@ -2,6 +2,7 @@
  * Unit and fake-port tests for the DSH ADR-0011 Decision bridge (R05 `DEC-03`) and RFC 8785
  * canonical action-digest parity with `@conductable/provider-codex`.
  */
+import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import {
   asRequestId,
@@ -186,13 +187,38 @@ function createFakePorts() {
 }
 
 describe('RFC 8785 canonical JSON and actionDigest', () => {
-  it('orders keys by UTF-16 code units, normalizes -0, omits undefined object properties, and preserves array order', () => {
+  it('orders keys strictly by UTF-16 code units (including integer keys like "10" before "2"), normalizes -0, omits undefined object properties, and binds tool arguments', () => {
     const a = { z: 1, a: -0, B: true, undef: undefined, nested: { b: [2, undefined, 1], a: 'hi' } }
     const b = { nested: { a: 'hi', b: [2, null, 1] }, B: true, a: 0, z: 1 }
     expect(canonicalJsonRfc8785(a)).toBe('{"B":true,"a":0,"nested":{"a":"hi","b":[2,null,1]},"z":1}')
     expect(canonicalJsonRfc8785(a)).toBe(canonicalJsonRfc8785(b))
-    expect(computeActionDigest('approval', a)).toBe(computeActionDigest('approval', b))
-    expect(computeActionDigest('approval', { a: 1 })).not.toBe(computeActionDigest('approval', { a: 2 }))
+
+    // Regression: ES integer-index key enumeration must NOT reorder "10" after "2",
+    // and own "__proto__" keys from JSON.parse must be preserved verbatim.
+    expect(canonicalJsonRfc8785({ arguments: { '10': 'ten', '2': 'two' } })).toBe(
+      '{"arguments":{"10":"ten","2":"two"}}',
+    )
+    expect(canonicalJsonRfc8785({ '2': 1, '10': 2 })).toBe('{"10":2,"2":1}')
+    expect(canonicalJsonRfc8785(JSON.parse('{"__proto__":1}') as unknown)).toBe('{"__proto__":1}')
+
+    // Independent SHA-256 check (not derived from computeActionDigest) proving tool arguments are hashed
+    const expectedCanonical =
+      '{"kind":"approval","payload":{"arguments":{"10":"ten","2":"two"},"callId":"c1","reason":"run","toolName":"bash"}}'
+    const independentSha = `sha256:${createHash('sha256').update(expectedCanonical).digest('hex')}`
+    const digestA = computeActionDigest('approval', {
+      toolName: 'bash',
+      callId: 'c1',
+      reason: 'run',
+      arguments: { '2': 'two', '10': 'ten' },
+    })
+    const digestB = computeActionDigest('approval', {
+      toolName: 'bash',
+      callId: 'c1',
+      reason: 'run',
+      arguments: { '2': 'two', '10': 'TEN-CHANGED' },
+    })
+    expect(digestA).toBe(independentSha)
+    expect(digestA).not.toBe(digestB)
   })
 })
 
@@ -440,5 +466,150 @@ describe('DSH decision bridge (ADR-0011 DEC-03)', () => {
     })
     expect(adaptedRes.ok).toBe(true)
     if (adaptedRes.ok) expect(adaptedRes.value.state).toBe('completed')
+  })
+
+  it('fences lower-revision approval against higher-revision denial across both resolver completion orders', async () => {
+    // Order A: rev 3 denial starts first and holds its resolver while rev 2 approval arrives
+    {
+      const fake = createFakePorts()
+      let releaseRev3!: () => void
+      const rev3Held = new Promise<void>((r) => { releaseRev3 = r })
+      const bridge = createDshDecisionBridge({
+        providerInstanceId: PROVIDER_ID,
+        scopeId: SCOPE_ID,
+        defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+        coordination: fake.coordination,
+        session: fake.session,
+        resolveApproverApplyPort: async (dec) => {
+          if (dec.revision === asRevision(3)) await rev3Held
+          return ok(fake.applyPort)
+        },
+        now: () => NOW,
+      })
+
+      const rev3Deny = makeDecision({
+        id: asDecisionId('dec-race-a'),
+        revision: asRevision(3),
+        status: 'denied',
+        decision: { action: 'deny', decisionId: asDecisionId('dec-race-a') },
+      })
+      const rev2Approve = makeDecision({
+        id: asDecisionId('dec-race-a'),
+        revision: asRevision(2),
+        status: 'approved',
+        decision: { action: 'approve', decisionId: asDecisionId('dec-race-a') },
+      })
+
+      const p3 = bridge.applyDecision(rev3Deny)
+      await Promise.resolve()
+      const r2 = await bridge.applyDecision(rev2Approve)
+      releaseRev3()
+      const r3 = await p3
+
+      expect(r2.ok).toBe(false)
+      if (!r2.ok) expect(r2.error.code).toBe('CONFLICT')
+      expect(r3.ok).toBe(true)
+      expect(fake.resolveCalls).toHaveLength(1)
+      expect(fake.resolveCalls[0]?.decision.action).toBe('deny')
+      bridge.dispose()
+    }
+
+    // Order B: rev 2 approval starts first and holds its resolver while rev 3 denial completes
+    {
+      const fake = createFakePorts()
+      let releaseRev2!: () => void
+      const rev2Held = new Promise<void>((r) => { releaseRev2 = r })
+      const bridge = createDshDecisionBridge({
+        providerInstanceId: PROVIDER_ID,
+        scopeId: SCOPE_ID,
+        defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+        coordination: fake.coordination,
+        session: fake.session,
+        resolveApproverApplyPort: async (dec) => {
+          if (dec.revision === asRevision(2)) await rev2Held
+          return ok(fake.applyPort)
+        },
+        now: () => NOW,
+      })
+
+      const rev2Approve = makeDecision({
+        id: asDecisionId('dec-race-b'),
+        revision: asRevision(2),
+        status: 'approved',
+        decision: { action: 'approve', decisionId: asDecisionId('dec-race-b') },
+      })
+      const rev3Deny = makeDecision({
+        id: asDecisionId('dec-race-b'),
+        revision: asRevision(3),
+        status: 'denied',
+        decision: { action: 'deny', decisionId: asDecisionId('dec-race-b') },
+      })
+
+      const p2 = bridge.applyDecision(rev2Approve)
+      await Promise.resolve()
+      const r3 = await bridge.applyDecision(rev3Deny)
+      releaseRev2()
+      const r2 = await p2
+
+      expect(r3.ok).toBe(true)
+      expect(r2.ok).toBe(false)
+      if (!r2.ok) expect(r2.error.code).toBe('CONFLICT')
+      expect(fake.resolveCalls).toHaveLength(1)
+      expect(fake.resolveCalls[0]?.decision.action).toBe('deny')
+      bridge.dispose()
+    }
+  })
+
+  it('fences restored Decisions without local request.opened when provider disconnects or requires resync mid-apply', async () => {
+    for (const kind of ['resync', 'disconnect'] as const) {
+      const fake = createFakePorts()
+      let releaseResolver!: () => void
+      const resolverHeld = new Promise<void>((r) => { releaseResolver = r })
+      const bridge = createDshDecisionBridge({
+        providerInstanceId: PROVIDER_ID,
+        scopeId: SCOPE_ID,
+        defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+        coordination: fake.coordination,
+        session: fake.session,
+        resolveApproverApplyPort: async () => {
+          await resolverHeld
+          return ok(fake.applyPort)
+        },
+        now: () => NOW,
+      })
+
+      // Fresh bridge with NO prior requestDecisionForPending / request.opened
+      const pendingApply = bridge.applyDecision(makeDecision({ id: asDecisionId(`dec-restored-${kind}`) }))
+      await Promise.resolve()
+      if (kind === 'resync') {
+        fake.emitSession({
+          kind: 'provider.resyncRequired',
+          generation: 2,
+          sequence: 1,
+          occurredAt: NOW,
+          source: 'native-event',
+          confidence: 'authoritative',
+          providerInstanceId: PROVIDER_ID,
+          reason: 'restarted',
+        })
+      } else {
+        fake.emitSession({
+          kind: 'provider.connectivity',
+          generation: 2,
+          sequence: 1,
+          occurredAt: NOW,
+          source: 'native-event',
+          confidence: 'authoritative',
+          providerInstanceId: PROVIDER_ID,
+          connectivity: 'disconnected',
+        })
+      }
+      releaseResolver()
+      const res = await pendingApply
+      expect(res.ok).toBe(true)
+      if (res.ok) expect(res.value.kind).toBe('skipped')
+      expect(fake.resolveCalls).toHaveLength(0)
+      bridge.dispose()
+    }
   })
 })

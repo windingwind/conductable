@@ -22,10 +22,10 @@ const PROVIDER_DSH_PLUGIN = resolve(ROOT, 'packages/provider-dsh/lib/index.js')
 const PROVIDER_DSH_URL = pathToFileURL(PROVIDER_DSH_PLUGIN).href
 
 const DEC03_DRIVER_CODE = `
+import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 import {
   adaptSessionClientToDecisionSessionPort,
-  computeActionDigest,
   createDshDecisionBridge,
   deriveStableExpiresAt,
 } from ${JSON.stringify(PROVIDER_DSH_URL)}
@@ -166,6 +166,37 @@ export function apply(ctx) {
       })
     }
 
+    const closedNativeIds = new Set()
+    const closedWaiters = []
+    const disposeClosedWatcher = sessionClient.subscribe(
+      { providerInstanceId: 'dsh:local', kinds: ['request.closed'] },
+      (ev) => {
+        if (ev.kind !== 'request.closed') return
+        closedNativeIds.add(ev.nativeRequestId)
+        for (let i = closedWaiters.length - 1; i >= 0; i -= 1) {
+          if (closedWaiters[i].nativeRequestId === ev.nativeRequestId) {
+            const w = closedWaiters.splice(i, 1)[0]
+            w.resolve(ev)
+          }
+        }
+      },
+    )
+    subCtx.effect(() => () => disposeClosedWatcher())
+
+    function waitForRequestClosed(nativeRequestId) {
+      if (closedNativeIds.has(nativeRequestId)) return Promise.resolve()
+      return new Promise((resolvePromise, rejectPromise) => {
+        const timer = setTimeout(() => rejectPromise(new Error('Timed out waiting for request.closed: ' + nativeRequestId)), 10_000)
+        closedWaiters.push({
+          nativeRequestId,
+          resolve: () => {
+            clearTimeout(timer)
+            resolvePromise()
+          },
+        })
+      })
+    }
+
     const sessionPort = adaptSessionClientToDecisionSessionPort(sessionClient, 'dsh:local')
     const bridge = createDshDecisionBridge({
       providerInstanceId: 'dsh:local',
@@ -194,7 +225,7 @@ export function apply(ctx) {
         if (!created.ok) throw new Error('create failed: ' + created.error.code)
         const sessionId = created.value.sessionId
 
-        // 1. Approved round trip with RFC 8785 digest covering tool arguments
+        // 1. Approved round trip with independently computed RFC 8785 digest covering tool arguments
         script.push(toolCallChunks('call-1', 'dec03_gated_action', { z: 2, a: 1 }))
         script.push(textChunks('approved-done'))
         const send1 = sessionClient.command('send', {
@@ -203,12 +234,9 @@ export function apply(ctx) {
           content: 'run gated 1',
         })
         const dec1 = await waitForDecision(0)
-        const expectedDigest1 = computeActionDigest('approval', {
-          toolName: 'dec03_gated_action',
-          callId: 'call-1',
-          arguments: { a: 1, z: 2 },
-          reason: 'Execute gated action',
-        })
+        const expectedCanonical1 =
+          '{"kind":"approval","payload":{"arguments":{"a":1,"z":2},"callId":"call-1","reason":"Execute gated action","toolName":"dec03_gated_action"}}'
+        const expectedDigest1 = 'sha256:' + createHash('sha256').update(expectedCanonical1).digest('hex')
         const apply1 = await bridge.applyDecision({
           ...dec1,
           revision: 2,
@@ -220,11 +248,37 @@ export function apply(ctx) {
         record(tracePath, 'roundtrip_approve', {
           nativeRequestId: dec1.nativeRequestId,
           generation: dec1.sessionGeneration,
+          actionDigest: dec1.actionDigest,
           digestMatchesRfc8785: dec1.actionDigest === expectedDigest1,
           applyOk: apply1.ok,
           applyKind: apply1.ok ? apply1.value.kind : apply1.error.code,
           toolOutcome: approvalOutcomes[0]?.outcome ?? null,
           sendState: send1Res.ok ? send1Res.value.state : send1Res.error.code,
+        })
+
+        // 1b. Same toolName/callId/reason with one changed argument must produce a distinct digest
+        script.push(toolCallChunks('call-1', 'dec03_gated_action', { z: 99, a: 1 }))
+        script.push(textChunks('arg-change-done'))
+        const send1b = sessionClient.command('send', {
+          sessionId,
+          requestId: 'dec03-send-1b',
+          content: 'run gated 1b',
+        })
+        const dec1b = await waitForDecision(1)
+        const expectedCanonical1b =
+          '{"kind":"approval","payload":{"arguments":{"a":1,"z":99},"callId":"call-1","reason":"Execute gated action","toolName":"dec03_gated_action"}}'
+        const expectedDigest1b = 'sha256:' + createHash('sha256').update(expectedCanonical1b).digest('hex')
+        await bridge.applyDecision({
+          ...dec1b,
+          revision: 2,
+          status: 'approved',
+          applyState: 'pending',
+          decision: { action: 'approve', decisionId: dec1b.id },
+        })
+        await send1b
+        record(tracePath, 'arg_mutation_changes_digest', {
+          digestMatchesIndependent: dec1b.actionDigest === expectedDigest1b,
+          distinctFromCall1: dec1b.actionDigest !== dec1.actionDigest,
         })
 
         // 2. Tampered digest (CONFLICT), stale generation (EXPIRED), then valid deny
@@ -235,7 +289,7 @@ export function apply(ctx) {
           requestId: 'dec03-send-2',
           content: 'run gated 2',
         })
-        const dec2 = await waitForDecision(1)
+        const dec2 = await waitForDecision(2)
         const badDigest = await bridge.applyDecision({
           ...dec2,
           revision: 2,
@@ -265,11 +319,11 @@ export function apply(ctx) {
           badGenCode: badGen.ok ? 'OK' : badGen.error.code,
           applyOk: apply2.ok,
           applyKind: apply2.ok ? apply2.value.kind : apply2.error.code,
-          toolOutcome: approvalOutcomes[1]?.outcome ?? null,
+          toolOutcome: approvalOutcomes[2]?.outcome ?? null,
           sendState: send2Res.ok ? send2Res.value.state : send2Res.error.code,
         })
 
-        // 3. Lost volatile callback (interrupt aborts signal -> request.closed -> fail-safe skip)
+        // 3. Lost volatile callback (interrupt aborts signal -> await request.closed -> fail-safe skip)
         script.push(toolCallChunks('call-3', 'dec03_gated_action', { z: 6, a: 5 }))
         script.push(textChunks('aborted-done'))
         const send3 = sessionClient.command('send', {
@@ -277,11 +331,11 @@ export function apply(ctx) {
           requestId: 'dec03-send-3',
           content: 'run gated 3',
         })
-        const dec3 = await waitForDecision(2)
+        const dec3 = await waitForDecision(3)
+        const closedPromise = waitForRequestClosed(dec3.nativeRequestId)
         await sessionClient.command('interrupt', { sessionId, requestId: 'dec03-int-3' })
         await send3
-        // Allow request.closed event delivery before apply attempt
-        await new Promise((r) => setTimeout(r, 100))
+        await closedPromise
         const applyLost = await bridge.applyDecision({
           ...dec3,
           revision: 2,
@@ -290,7 +344,7 @@ export function apply(ctx) {
           decision: { action: 'approve', decisionId: dec3.id },
         })
         record(tracePath, 'lost_volatile_callback', {
-          toolOutcome: approvalOutcomes[2]?.outcome ?? null,
+          toolOutcome: approvalOutcomes[3]?.outcome ?? null,
           applyOk: applyLost.ok,
           applyKind: applyLost.ok ? applyLost.value.kind : applyLost.error.code,
         })
@@ -368,6 +422,12 @@ describe('DEC-03 real DSH host decision bridge (scripted model)', () => {
     })
     expect(['completed', 'dispatched']).toContain(approve?.sendState)
     expect(String(approve?.nativeRequestId ?? '')).toMatch(/^dsh-appr-/)
+
+    const argMutation = events.find((e) => e.event === 'arg_mutation_changes_digest')
+    expect(argMutation).toMatchObject({
+      digestMatchesIndependent: true,
+      distinctFromCall1: true,
+    })
 
     const denyAndGuards = events.find((e) => e.event === 'roundtrip_deny_and_guards')
     expect(denyAndGuards).toMatchObject({
