@@ -2,7 +2,7 @@
  * Spawning, readiness detection, activation auditing, and graceful shutdown for a `dsh` process.
  *
  * Guards child ownership from spawn through handoff, compares startup logs per boot, checks both
- * `exitCode` and `signalCode`, and escalates shutdown `SIGTERM -> SIGINT -> SIGKILL`.
+ * `exitCode` and `signalCode`, and escalates shutdown `SIGTERM -> second SIGTERM (force exit) -> SIGKILL`.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { parseInactiveWarnings, type InactiveEntry } from './dsh-config.js'
@@ -14,8 +14,14 @@ import {
 } from './dsh-env.js'
 import { DshActivationError, type ActivationErrorSummary } from './errors.js'
 
-const DEFAULT_BOOT_TIMEOUT_MS = 20_000
+const DEFAULT_BOOT_TIMEOUT_MS = 30_000
+/**
+ * Default grace after the initial shutdown signal before escalating.
+ * Sized from the serial macOS measurement (~3.8s for one `dsh --profile web` to close
+ * FSEvents handles and exit 0) plus margin so genuine shutdown regressions still fail fast.
+ */
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000
+const SECOND_SIGNAL_TIMEOUT_MS = 5_000
 /** Grace window after readiness output for concurrent stderr activation warnings (A-L4-02). */
 const STDERR_FLUSH_GRACE_MS = 100
 
@@ -45,7 +51,9 @@ export interface BootOptions {
   readyPattern?: RegExp
   /** Stream inspected for `readyPattern`; defaults to `'stdout'`. */
   readyStream?: 'stdout' | 'stderr'
-  /** Timeout in milliseconds waiting for readiness or early exit; defaults to `20_000`. */
+  /** When `true`, ignores `readyPattern` and waits explicitly for process exit within `timeoutMs`. */
+  expectExit?: boolean
+  /** Timeout in milliseconds waiting for readiness or exit; defaults to `30_000`. */
   timeoutMs?: number
   /** When `true`, returns the handle on activation failure instead of throwing `DshActivationError`. */
   allowActivationFailure?: boolean
@@ -57,9 +65,12 @@ export interface BootOptions {
 export interface ShutdownOptions {
   /** Initial signal sent to trigger Cordis disposal; defaults to `'SIGTERM'`. */
   signal?: NodeJS.Signals
-  /** Milliseconds to wait after the initial signal before escalating; defaults to `8_000`. */
+  /** Milliseconds to wait after the initial signal before escalating; defaults to `15_000`. */
   timeoutMs?: number
 }
+
+/** Phase at which a booted child exited during `shutdown()`. */
+export type ShutdownPhase = 'already-exited' | 'first-signal' | 'second-signal' | 'sigkill'
 
 /** Exit metadata returned by `shutdown()`. */
 export interface ShutdownResult {
@@ -67,6 +78,10 @@ export interface ShutdownResult {
   readonly exitCode: number | null
   /** Terminating signal, or `null` when exited with a status code. */
   readonly signal: NodeJS.Signals | null
+  /** Wall-clock milliseconds spent waiting for exit during `shutdown()`. */
+  readonly elapsedMs: number
+  /** Escalation phase that terminated the child process. */
+  readonly phase: ShutdownPhase
 }
 
 /** Live handle to a spawned `dsh` process with activation status and clean shutdown. */
@@ -145,42 +160,51 @@ function parseReadyUrl(rawUrl: string | null): { baseUrl: string | null; token: 
 async function waitForChildExit(
   child: ChildProcess,
   timeoutMs: number,
-): Promise<ShutdownResult | null> {
+): Promise<{ readonly exitCode: number | null; readonly signal: NodeJS.Signals | null } | null> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return { exitCode: child.exitCode, signal: child.signalCode }
   }
-  return await new Promise<ShutdownResult | null>((resolvePromise) => {
-    const onExit = (exitCode: number | null, signal: NodeJS.Signals | null) => {
-      clearTimeout(timer)
-      resolvePromise({ exitCode, signal })
-    }
-    const timer = setTimeout(() => {
-      child.off('exit', onExit)
-      resolvePromise(null)
-    }, timeoutMs)
-    child.once('exit', onExit)
-  })
+  return await new Promise<{ readonly exitCode: number | null; readonly signal: NodeJS.Signals | null } | null>(
+    (resolvePromise) => {
+      const onExit = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+        clearTimeout(timer)
+        resolvePromise({ exitCode, signal })
+      }
+      const timer = setTimeout(() => {
+        child.off('exit', onExit)
+        resolvePromise(null)
+      }, timeoutMs)
+      child.once('exit', onExit)
+    },
+  )
 }
 
 async function shutdownChild(
   child: ChildProcess,
   options: ShutdownOptions = {},
 ): Promise<ShutdownResult> {
+  const startedAt = Date.now()
   if (child.exitCode !== null || child.signalCode !== null) {
-    return { exitCode: child.exitCode, signal: child.signalCode }
+    return { exitCode: child.exitCode, signal: child.signalCode, elapsedMs: 0, phase: 'already-exited' }
   }
   const initialSignal = options.signal ?? 'SIGTERM'
   child.kill(initialSignal)
   const first = await waitForChildExit(child, options.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS)
-  if (first) return first
+  if (first) return { ...first, elapsedMs: Date.now() - startedAt, phase: 'first-signal' }
 
-  child.kill(initialSignal === 'SIGTERM' ? 'SIGINT' : 'SIGTERM')
-  const second = await waitForChildExit(child, 3_000)
-  if (second) return second
+  // DSH treats a second SIGTERM/SIGINT as an immediate force-exit request with the same exit code.
+  child.kill(initialSignal)
+  const second = await waitForChildExit(child, SECOND_SIGNAL_TIMEOUT_MS)
+  if (second) return { ...second, elapsedMs: Date.now() - startedAt, phase: 'second-signal' }
 
   child.kill('SIGKILL')
   const final = await waitForChildExit(child, 2_000)
-  return final ?? { exitCode: child.exitCode, signal: child.signalCode }
+  return {
+    exitCode: final?.exitCode ?? child.exitCode,
+    signal: final?.signal ?? child.signalCode,
+    elapsedMs: Date.now() - startedAt,
+    phase: 'sigkill',
+  }
 }
 
 function waitForBootOutcome(
@@ -302,7 +326,9 @@ export async function bootDshProcess(params: BootParams): Promise<BootedDshProce
   const { cliPath, homeDir, profile, options, onShutdown, deps } = params
   const env = mergeIsolatedChildEnv(params.env, options.extraEnv)
   const priorLogs = new Set((deps?.listStartupLogs ?? listStartupLogNamesSync)(homeDir))
-  const readyPattern = options.readyPattern ?? (profile === 'web' ? /dsh web:\s+(https?:\/\/\S+)/ : null)
+  const readyPattern = options.expectExit
+    ? null
+    : (options.readyPattern ?? (profile === 'web' ? /dsh web:\s+(https?:\/\/\S+)/ : null))
   const timeoutMs = options.timeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
   const graceMs = deps?.stderrFlushGraceMs ?? STDERR_FLUSH_GRACE_MS
 
