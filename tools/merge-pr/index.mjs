@@ -155,6 +155,7 @@ export function hasUnresolvedNeed(pr) {
  */
 export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const succeeded = new Set()
+  const skipped = new Set()
   const failed = []
   const pending = []
   for (const check of checks ?? []) {
@@ -167,6 +168,7 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
       continue
     }
     if (outcome === 'SKIPPED') {
+      skipped.add(name)
       if (name === 'verify' || (!allowSkippedHost && name === 'host')) {
         failed.push(`${name}:SKIPPED`)
       }
@@ -180,7 +182,12 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   }
   const missing = []
   if (!succeeded.has('verify')) missing.push('verify')
-  if (!allowSkippedHost && !succeeded.has('host')) missing.push('host')
+  const hostPresent = succeeded.has('host') || skipped.has('host')
+  if (allowSkippedHost) {
+    if (!hostPresent) missing.push('host')
+  } else if (!succeeded.has('host')) {
+    missing.push('host')
+  }
   const failing = [...failed, ...pending]
   return {
     ok: failed.length === 0 && pending.length === 0 && missing.length === 0,

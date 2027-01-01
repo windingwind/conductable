@@ -4,11 +4,11 @@
  * Zero external dependencies.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { findHostSkippedReason } from './batch.mjs'
+import { createLiveBatchAdapter, findHostSkippedReason, runBatchMergeTrain } from './batch.mjs'
 import { runTrainDaemonCycle } from './daemon.mjs'
 import { evaluateChecks } from './index.mjs'
 import { dequeuePr, enqueuePr, listQueuedEntries, orderQueuedEntries, readPriorityConfig, readPriorityList } from './queue.mjs'
@@ -331,6 +331,140 @@ describe('tools/merge-pr train daemon & priority queue', () => {
       assert.deepEqual(comments, [{ number: 80, body: 'host skipped: DSH vendor pin missing' }])
       assert.equal(listQueuedEntries(tmp).length, 0)
     } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('live adapter getTrainRunStatus holds as NOT_VERIFIED on missing host job ID or unreadable annotations and paginates annotations (Major 1)', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-live-ann-'))
+    const binDir = join(tmp, 'bin')
+    const fakeRepo = join(tmp, 'repo')
+    const modeFile = join(tmp, 'mode.txt')
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(join(fakeRepo, '.git'), { recursive: true })
+
+    const stubGh = join(binDir, 'gh')
+    writeFileSync(
+      stubGh,
+      `#!/usr/bin/env node
+import { readFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim()
+if (args[0] === 'run' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify([{ databaseId: 9001, headSha: 'abc1234', status: 'completed', conclusion: 'success' }]))
+  process.exit(0)
+}
+if (args[0] === 'run' && args[1] === 'view') {
+  const hostJob = mode === 'missing-id'
+    ? { name: 'host', status: 'completed', conclusion: 'success' }
+    : { name: 'host', databaseId: 777, status: 'completed', conclusion: 'success' }
+  process.stdout.write(JSON.stringify({
+    status: 'completed',
+    conclusion: 'success',
+    jobs: [
+      { name: 'verify', databaseId: 776, status: 'completed', conclusion: 'success' },
+      hostJob,
+      { name: 'main-via-pr', databaseId: 778, status: 'completed', conclusion: 'skipped' },
+    ],
+  }))
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  if (!args.includes('--paginate') || !args.includes('--slurp')) {
+    process.stderr.write('expected --paginate --slurp\\n')
+    process.exit(2)
+  }
+  if (mode === 'api-error') {
+    process.stderr.write('HTTP 500\\n')
+    process.exit(1)
+  }
+  if (mode === 'page2-skipped') {
+    process.stdout.write(JSON.stringify([
+      [{ title: 'notice', message: 'page 1 ok' }],
+      [{ title: 'host skipped', message: 'DSH artifact unavailable on page 2' }],
+    ]))
+    process.exit(0)
+  }
+  process.stdout.write(JSON.stringify([[{ title: 'info', message: 'all real host tests ran' }], []]))
+  process.exit(0)
+}
+process.exit(1)
+`,
+    )
+    chmodSync(stubGh, 0o755)
+
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`
+    try {
+      const liveAdapter = createLiveBatchAdapter({
+        repo: 'windingwind/conductable',
+        baseBranch: 'integration/m2',
+        repoRoot: fakeRepo,
+        trainDir: tmp,
+      })
+
+      writeFileSync(modeFile, 'missing-id')
+      const rMissing = liveAdapter.getTrainRunStatus({ branchName: 'train/t1', combinedHead: 'abc1234' })
+      assert.equal(rMissing.state, 'not-verified')
+      assert.match(rMissing.detail, /databaseId missing/)
+
+      writeFileSync(modeFile, 'api-error')
+      const rErr = liveAdapter.getTrainRunStatus({ branchName: 'train/t1', combinedHead: 'abc1234' })
+      assert.equal(rErr.state, 'not-verified')
+      assert.match(rErr.detail, /failed to read host check-run annotations/)
+
+      writeFileSync(modeFile, 'page2-skipped')
+      const rPage2 = liveAdapter.getTrainRunStatus({ branchName: 'train/t1', combinedHead: 'abc1234' })
+      assert.equal(rPage2.state, 'host-skipped')
+      assert.equal(rPage2.hostSkippedReason, 'DSH artifact unavailable on page 2')
+
+      writeFileSync(modeFile, 'clean')
+      const rClean = liveAdapter.getTrainRunStatus({ branchName: 'train/t1', combinedHead: 'abc1234' })
+      assert.equal(rClean.state, 'passed')
+
+      // Verify runBatchMergeTrain holds batch without merging or evicting on not-verified
+      const pr90 = makeVerifyPr(90)
+      const mergedCalls = []
+      const evictedCalls = []
+      const holdRes = await runBatchMergeTrain({
+        prNumbers: [90],
+        allowHostSkip: true,
+        lockDir: join(tmp, 'lock'),
+        ciPollMs: 10,
+        sleep: async () => {},
+        log: () => {},
+        makeBatchId: () => 'nv1',
+        adapter: {
+          listOpenPrNumbers: () => [90],
+          fetch: () => {},
+          viewPr: () => pr90,
+          isAncestor: () => true,
+          getParents: () => [],
+          getRemergeDiff: () => '',
+          getBaseSha: () => 'base0',
+          getBaseTreeSha: () => 'tree0',
+          combineAndPush: ({ batchId, prs }) => ({
+            branchName: `train/${batchId}`,
+            combinedHead: 'abc1234',
+            treeSha: 'tree90',
+            prefixTrees: [{ number: 90, treeSha: 'tree90' }],
+            merged: prs,
+            conflicted: [],
+          }),
+          deleteRemoteBranch: () => {},
+          getTrainRunStatus: () => ({ state: 'not-verified', detail: 'annotations unreadable' }),
+          mergePr: (n) => mergedCalls.push(n),
+          notifyLane: (s, m) => evictedCalls.push({ s, m }),
+        },
+      })
+      assert.deepEqual(mergedCalls, [])
+      assert.deepEqual(evictedCalls, [])
+      assert.equal(holdRes.merged.length, 0)
+      assert.equal(holdRes.evicted.length, 0)
+      assert.equal(holdRes.skipped.length, 1)
+      assert.match(holdRes.skipped[0].reason, /NOT_VERIFIED/)
+    } finally {
+      process.env.PATH = prevPath
       rmSync(tmp, { recursive: true, force: true })
     }
   })

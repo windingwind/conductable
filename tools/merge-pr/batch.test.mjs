@@ -83,6 +83,15 @@ describe('tools/merge-pr batched merge train', () => {
     assert.equal(evaluateChecks(skippedVerify, { allowSkippedHost: true }).ok, false)
     assert.equal(evaluateChecks(skippedVerify, { allowSkippedHost: false }).ok, false)
 
+    // Missing host on PR rollup must NOT pass (host has not reported yet)
+    const missingHost = [{ name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' }]
+    const prMissingHost = evaluateChecks(missingHost, { allowSkippedHost: true })
+    assert.equal(prMissingHost.ok, false)
+    assert.deepEqual(prMissingHost.missing, ['host'])
+    const trainMissingHost = evaluateChecks(missingHost, { allowSkippedHost: false })
+    assert.equal(trainMissingHost.ok, false)
+    assert.deepEqual(trainMissingHost.missing, ['host'])
+
     // Full #81 train/** push job list: main-via-pr is SKIPPED; verify and host are SUCCESS -> PASS
     const fullTrainPush = [
       ...TRAIN_PUSH_REQUIRED_JOBS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
@@ -490,6 +499,49 @@ describe('tools/merge-pr batched merge train', () => {
       // Verify deleteRemoteBranch cleans up train/shared-hist and throws on nonexistent branch
       liveAdapter.deleteRemoteBranch(combined.branchName)
       assert.throws(() => liveAdapter.deleteRemoteBranch('train/does-not-exist'), /failed/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('applies stable priorityNumbers ordering to explicit --batch prNumbers as well as discovered PRs (Major 3)', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-explicit-prio-'))
+    const lockDir = join(tmp, 'merge-train.lock')
+    const prs = new Map([
+      [70, makePr(70)],
+      [71, makePr(71)],
+      [72, makePr(72)],
+    ])
+    const fetchOrder = []
+    const adapter = {
+      listOpenPrNumbers: () => [70, 71, 72],
+      fetch: (n) => fetchOrder.push(n),
+      viewPr: (n) => prs.get(n),
+      isAncestor: () => true,
+      getParents: () => [],
+      getRemergeDiff: () => '',
+      getBaseSha: () => 'base0000',
+      getBaseTreeSha: () => 'tree0000',
+      combineAndPush: () => {
+        throw new Error('should not combine in dryRun')
+      },
+      deleteRemoteBranch: () => {},
+      getTrainRunStatus: () => ({ state: 'passed', detail: 'ok' }),
+      mergePr: () => {},
+      notifyLane: () => {},
+    }
+    try {
+      const res = await runBatchMergeTrain({
+        prNumbers: [70, 72, 71],
+        priorityNumbers: [71],
+        dryRun: true,
+        lockDir,
+        log: () => {},
+        adapter,
+      })
+      assert.equal(res.ok, true)
+      assert.deepEqual(fetchOrder, [71, 70, 72])
+      assert.deepEqual(res.eligible, [71, 70, 72])
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

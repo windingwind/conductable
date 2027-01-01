@@ -332,23 +332,40 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
         if (conclusion !== 'SUCCESS') {
           return { state: 'failed', detail: `run concluded ${conclusion}` }
         }
-        // Check `host` check-run annotations for `host skipped` warning (NOT_VERIFIED per #81)
+        // Verify `host` check-run annotations across ALL pages for `host skipped` warning (NOT_VERIFIED per #81).
+        // Per ci.yml, `host` concluding SUCCESS alone does not prove host ran; missing job ID or unreadable
+        // annotations MUST hold the batch as `not-verified` rather than silently reporting `passed`.
         const hostJob = jobs.find((j) => String(j.name ?? '') === 'host')
         const hostJobId = Number(hostJob?.databaseId ?? 0)
-        if (Number.isInteger(hostJobId) && hostJobId > 0) {
-          try {
-            const annRaw = execFileSync('gh', ['api', `repos/${repo}/check-runs/${hostJobId}/annotations`], {
+        if (!Number.isInteger(hostJobId) || hostJobId <= 0) {
+          return {
+            state: 'not-verified',
+            detail: 'host job databaseId missing; cannot verify host check-run annotations (NOT_VERIFIED)',
+          }
+        }
+        let annotations = []
+        try {
+          const annRaw = execFileSync(
+            'gh',
+            ['api', '--paginate', '--slurp', `repos/${repo}/check-runs/${hostJobId}/annotations`],
+            {
               encoding: 'utf8',
               stdio: ['ignore', 'pipe', 'pipe'],
               timeout: EXEC_TIMEOUT_MS,
-            })
-            const reason = findHostSkippedReason(JSON.parse(annRaw))
-            if (reason) {
-              return { state: 'host-skipped', detail: `host skipped (NOT_VERIFIED): ${reason}`, hostSkippedReason: reason }
-            }
-          } catch {
-            // If annotations cannot be read, treat conservatively as normal success only if job succeeded
+            },
+          )
+          const parsed = JSON.parse(annRaw)
+          annotations = Array.isArray(parsed) ? parsed.flat(Infinity) : []
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return {
+            state: 'not-verified',
+            detail: `failed to read host check-run annotations (NOT_VERIFIED): ${msg}`,
           }
+        }
+        const reason = findHostSkippedReason(annotations)
+        if (reason) {
+          return { state: 'host-skipped', detail: `host skipped (NOT_VERIFIED): ${reason}`, hostSkippedReason: reason }
         }
         return { state: 'passed', detail: 'all jobs including host succeeded' }
       }
@@ -532,13 +549,11 @@ export async function runBatchMergeTrain(options = {}) {
   const runInsideLock = async () => {
     const rawNumbers =
       Array.isArray(prNumbers) && prNumbers.length > 0 ? [...prNumbers] : adapter.listOpenPrNumbers()
-    const requestedNumbers =
-      Array.isArray(prNumbers) && prNumbers.length > 0
-        ? rawNumbers
-        : [
-            ...priorityNumbers.filter((n) => rawNumbers.includes(n)),
-            ...rawNumbers.filter((n) => !priorityNumbers.includes(n)),
-          ]
+    const prioritySet = new Set(priorityNumbers)
+    const requestedNumbers = [
+      ...priorityNumbers.filter((n) => rawNumbers.includes(n)),
+      ...rawNumbers.filter((n) => !prioritySet.has(n)),
+    ]
 
     if (requestedNumbers.length === 0) {
       return { ok: true, merged: [], evicted: [], skipped: [], message: 'no open PRs eligible for batch merge train' }
@@ -622,7 +637,8 @@ export async function runBatchMergeTrain(options = {}) {
           if (
             runOutcome.state === 'passed' ||
             runOutcome.state === 'failed' ||
-            runOutcome.state === 'host-skipped'
+            runOutcome.state === 'host-skipped' ||
+            runOutcome.state === 'not-verified'
           ) {
             break
           }
@@ -642,6 +658,14 @@ export async function runBatchMergeTrain(options = {}) {
         } catch (err) {
           log(`[merge-train] warning: failed to delete ${combined.branchName}: ${err instanceof Error ? err.message : String(err)}`)
         }
+      }
+
+      if (runOutcome.state === 'not-verified') {
+        log(`[merge-train] NOT_VERIFIED on ${combined.branchName}: ${runOutcome.detail}; holding batch without merging`)
+        for (const pr of activeBatch) {
+          skippedAll.push({ number: pr.number, reason: `NOT_VERIFIED: ${runOutcome.detail}` })
+        }
+        return
       }
 
       if (runOutcome.state === 'host-skipped' && !allowHostSkip) {
