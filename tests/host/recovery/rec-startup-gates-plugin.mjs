@@ -1,16 +1,28 @@
 /**
- * Real-DSH-host Cordis plugin driving ADR-0012 (`spec p.32`) observable startup-gate scenarios:
- *   1. `ordered-with-barriers`: strict 6-stage order, held Stage 4 (0 drains, 0 automation),
- *      held Stage 5 coordination with messaging already drained (0 automation), then positive
- *      automation release (`automationCallbackCount === 1`).
- *   2. `held-stage-revocation`: grant valid in Stage 2, revoked while Stage 4 is held (same epoch)
- *      -> refused at point of use with 0 side effects.
- *   3. `degraded-provider`: partial-restart provider degradation on Stages 3 & 4 (`degraded`) with
- *      healthy Stages 5 & 6 advancing cleanly (`hasStrictStageOrdering === true`).
- *   4. `fail-closed`: independent Stage 1 failure and Stage 2 authority-load failure keeping
- *      downstream stages `pending` with 0 drains and 0 automation callbacks.
+ * Real-DSH-host Cordis plugin driving ADR-0012 (`spec p.32`) observable startup-gate
+ * component checks through the real `@conductable/session`, `@conductable/organization`,
+ * and `@conductable/messaging` plugins:
+ *   1. `ordered-with-barriers`: real `session` + `organization` + `messaging` with a held
+ *      provider `discover()` (Stage 4 barrier -> 0 drains, 0 automation), a held in-flight
+ *      first delivery (Stage 5 stays `running` until the initial pass settles), a held
+ *      coordination Stage 5 owner (0 automation after messaging drains), then positive
+ *      release (`automationCallbackCount === 1`, `hasStrictStageOrdering === true`).
+ *   2. `held-stage-revocation`: queues real `DeliveryWorker` wakes from two bound
+ *      participants (`p_revoked`, `p_permitted`) while Stage 4 is held, revokes `p_revoked`'s
+ *      grant without rotating its binding epoch, re-reads the active binding to prove
+ *      `epochAfter === epochBefore`, releases Stage 4, and asserts `p_permitted` delivers
+ *      once while `p_revoked` is dead-lettered with 0 transport calls.
+ *   3. `degraded-provider`: registers a real provider whose `discover()` throws on default
+ *      `session` + `organization` + `messaging`, asserting production Stage 4 reports
+ *      `degraded`, Stage 5 completes `ready`, and a wake still delivers.
+ *   4. `fail-closed`: (a) real Stage 1 failure via `PRAGMA user_version = 999` messaging DB
+ *      keeps Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` + `messaging` without
+ *      `organization`) keeps Stages 2–6 `pending` with 0 drains and 0 automation callbacks.
  */
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 
 export const name = 'conductable-rec-startup-gates-driver'
@@ -28,27 +40,81 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function runOrderedWithBarriers(ctx, mods) {
-  const { apiSession, sessionMod, msgMod } = mods
-  const gate = sessionMod.createRecoveryGate()
-  const coreOwner = gate.registerOwner('core', [
-    'migration-backup',
-    'identity-grants',
-    'provider-register-fence',
-    'native-snapshot-reconcile',
-  ])
-  const coordOwner = gate.registerOwner('coordination', ['outbox'])
-  const autoOwner = gate.registerOwner('conductor', ['automation'])
+async function waitForCondition(predicate, timeoutMs = 5_000, pollMs = 15) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await sleep(pollMs)
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
+}
 
+function makeStubProvider(providerId, handlers) {
+  return {
+    id: providerId,
+    apiRange: '^1.0.0',
+    namespace: 'rec-host-test',
+    capabilities: [],
+    implementation: {
+      describe: () => ({ id: providerId, name: providerId, version: '1.0.0', supportedCapabilities: [] }),
+      capabilities: () => [],
+      discover: handlers.discover,
+      async snapshot() {
+        throw new Error('unused')
+      },
+      async create() {
+        throw new Error('unused')
+      },
+      async execute() {
+        throw new Error('unused')
+      },
+      subscribe: () => () => {},
+    },
+  }
+}
+
+async function runOrderedWithBarriers(ctx, mods) {
+  const { apiSession, sessionMod, orgMod, msgMod } = mods
   let captured = null
+  let releaseDiscover = null
+  const discoverGate = new Promise((resolve) => {
+    releaseDiscover = resolve
+  })
+  let releaseDeliver = null
+  const deliverGate = new Promise((resolve) => {
+    releaseDeliver = resolve
+  })
+  let deliverEntered = false
+  let deliveredCount = 0
+  let automationCallbackCount = 0
+  let coordOwner = null
+  let autoOwner = null
+
   const fork = ctx.plugin({
     name: 'rec-gates-ordered-scope',
     apply(scopeCtx) {
-      scopeCtx.plugin(sessionMod, { dbPath: ':memory:', recoveryGate: gate })
-      scopeCtx.plugin(msgMod, {
-        dbPath: ':memory:',
-        pollIntervalMs: 10,
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin({
+        name: 'rec-gates-wire-owners',
+        inject: ['conductableSessionV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(wireCtx) {
+          const sessionReg = wireCtx.get('conductableSessionV1')
+          const reg = wireCtx.get('__conductableRecoveryGateReporterRegistry')
+          coordOwner = reg.registerOwner('rec-test-coordination', ['outbox'])
+          autoOwner = reg.registerOwner('rec-test-automation', ['automation'])
+          sessionReg.register(
+            'provider',
+            makeStubProvider(apiSession.asProviderInstanceId('rec-held-prov'), {
+              async discover() {
+                await discoverGate
+                return { items: [] }
+              },
+            }),
+          )
+        },
       })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
       scopeCtx.plugin({
         name: 'rec-gates-capture',
         inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
@@ -64,21 +130,14 @@ async function runOrderedWithBarriers(ctx, mods) {
   })
 
   try {
-    for (let i = 0; i < 40; i += 1) {
-      if (captured) break
-      await sleep(25)
-    }
-    if (!captured) {
-      throw new Error('Expected conductableAccessV1, conductableMessagingV1, and conductableRecoveryGateV1')
-    }
+    await waitForCondition(() => captured !== null)
     const { access, msgRegistry, observer } = captured
-
-    let deliveredCount = 0
-    let automationCallbackCount = 0
 
     msgRegistry.register('endpoint', {
       id: 'rec-gate-transport',
       async deliver(_addr, outbound) {
+        deliverEntered = true
+        await deliverGate
         deliveredCount += outbound.members.length
         return outbound.members.map((m) => ({
           deliveryId: m.deliveryId,
@@ -87,7 +146,7 @@ async function runOrderedWithBarriers(ctx, mods) {
       },
     })
 
-    // Stage 6 automation subscriber awaits Stage 5 (`outbox`) via public read-only observer.
+    // Stage 6 subscriber awaits aggregate Stage 5 (`outbox`) via public read-only observer.
     let automationError = null
     const automationPromise = observer
       .waitFor('outbox')
@@ -101,16 +160,11 @@ async function runOrderedWithBarriers(ctx, mods) {
         automationError = err
       })
 
-    // Advance Stages 1-3, then HOLD Stage 4 open.
-    coreOwner.start('migration-backup')
-    coreOwner.complete('migration-backup', 'ready')
-    coreOwner.start('identity-grants')
-    coreOwner.complete('identity-grants', 'ready')
-    coreOwner.start('provider-register-fence')
-    coreOwner.complete('provider-register-fence', 'ready')
-    coreOwner.start('native-snapshot-reconcile')
+    // Wait for Stage 3 to complete while Stage 4 (`discover()`) is held.
+    await observer.waitFor('provider-register-fence')
+    await waitForCondition(() => observer.snapshot().stages[3]?.status === 'running')
 
-    // Seed a durable wake message while Stage 4 is held.
+    // Queue a durable wake while Stage 4 is held.
     const ownerAuth = await access.authenticate({
       kind: 'localOwner',
       secret: access.getOwnerSecret(),
@@ -126,19 +180,28 @@ async function runOrderedWithBarriers(ctx, mods) {
     })
     if (!sendRes.ok) throw new Error(`Send failed: ${sendRes.error.code}`)
 
-    // Wait multiple 10ms poll intervals while Stage 4 is held: MUST have 0 drains and 0 automation.
-    await sleep(100)
+    // Hold Stage 4 across multiple poll intervals: MUST have 0 drains and 0 automation.
+    await sleep(60)
     const deliveredDuringStage4 = deliveredCount
     const automationDuringStage4 = automationCallbackCount
+    const stage4HeldStatus = observer.snapshot().stages[3]?.status
+    const stage5DuringStage4Status = observer.snapshot().stages[4]?.status
 
-    // Release Stage 4 -> messaging drains its initial pass and completes its Stage 5 handle,
-    // while coordination Stage 5 owner is still held open -> MUST have 0 automation!
-    coreOwner.complete('native-snapshot-reconcile', 'ready')
-    await sleep(100)
+    // Release Stage 4 -> messaging enters transport.deliver() and holds on deliverGate:
+    // Stage 5 (`outbox`) MUST remain 'running' (NOT 'ready') while the first delivery is in-flight!
+    releaseDiscover()
+    await waitForCondition(() => deliverEntered)
+    const stage5DuringInflightDeliver = observer.snapshot().stages[4]?.status
+
+    // Release the in-flight delivery -> messaging completes its Stage 5 pass while the
+    // coordination Stage 5 owner is still held open -> 0 automation!
+    releaseDeliver()
+    await waitForCondition(() => deliveredCount === 1)
     const deliveredAfterStage4 = deliveredCount
+    const stage5WhileCoordHeld = observer.snapshot().stages[4]?.status
     const automationWhileCoordHeld = automationCallbackCount
 
-    // Release coordination Stage 5 owner -> Stage 5 completes -> Stage 6 automation fires once.
+    // Release coordination Stage 5 owner -> aggregate Stage 5 completes -> Stage 6 fires once.
     coordOwner.start('outbox')
     coordOwner.complete('outbox', 'ready')
     await automationPromise
@@ -147,9 +210,13 @@ async function runOrderedWithBarriers(ctx, mods) {
     const snapshot = observer.snapshot()
     return {
       observerKeys: Object.keys(observer).toSorted(),
+      stage4HeldStatus,
+      stage5DuringStage4Status,
       deliveredDuringStage4,
       automationDuringStage4,
+      stage5DuringInflightDeliver,
       deliveredAfterStage4,
+      stage5WhileCoordHeld,
       automationWhileCoordHeld,
       automationCallbackCount,
       strictOrder: apiSession.hasStrictStageOrdering(snapshot),
@@ -161,188 +228,415 @@ async function runOrderedWithBarriers(ctx, mods) {
       })),
     }
   } finally {
+    releaseDiscover?.()
+    releaseDeliver?.()
     await fork.dispose()
-    gate.dispose()
   }
 }
 
-async function runHeldStageRevocation(mods) {
-  const { apiCommon, sessionMod, orgMod } = mods
-  const gate = sessionMod.createRecoveryGate()
-  const owner = gate.registerOwner('host', [
-    'migration-backup',
-    'identity-grants',
-    'provider-register-fence',
-    'native-snapshot-reconcile',
-  ])
+async function runHeldStageRevocation(ctx, mods) {
+  const { apiCommon, apiSession, sessionMod, orgMod, msgMod } = mods
+  let captured = null
+  let releaseDiscover = null
+  const discoverGate = new Promise((resolve) => {
+    releaseDiscover = resolve
+  })
 
-  const orgDb = orgMod.openOrganizationDb(':memory:')
-  try {
-    const orgRepo = new orgMod.OrganizationRepository(orgDb)
-    orgRepo.ensureDefaultPersonalOrg()
-    const orgRuntime = orgMod.createOrganizationRuntime({ repository: orgRepo })
-    const access = sessionMod.createAccessService({
-      ownerSecretStore: new sessionMod.InMemoryOwnerSecretStore('rec-revoke-owner-secret'),
-    })
-    const disposeAuth = access.register('authority', orgRuntime.authority)
-    const disposeOrgView = access.register('view', orgRuntime.viewProvider)
-    try {
-      const ownerAuth = await access.authenticate({
-        kind: 'localOwner',
-        secret: 'rec-revoke-owner-secret',
-      })
-      if (!ownerAuth.ok) throw new Error('owner auth failed')
-
-      owner.start('migration-backup')
-      owner.complete('migration-backup', 'ready')
-
-      // Stage 2: create participant + grant + binding (epoch 1).
-      owner.start('identity-grants')
-      const setup = await ownerAuth.value.organization.command('commit', {
-        requestId: apiCommon.asRequestId('rec-rev-setup'),
-        changes: [
-          { kind: 'createParticipant', id: 'p_worker', participantKind: 'agent', name: 'Worker' },
-          {
-            kind: 'grantCapability',
-            id: 'grant_rev_1',
-            principalId: 'p_worker',
-            capability: 'messaging.send',
-            scopeId: orgMod.DEFAULT_PERSONAL_SCOPE_ID,
-          },
-        ],
-      })
-      if (!setup.ok) throw new Error(`org setup failed: ${setup.error.code}`)
-      const bound = await ownerAuth.value.organization.command('bindEndpoint', {
-        requestId: apiCommon.asRequestId('rec-rev-bind'),
-        participantId: 'p_worker',
-        endpointRef: 'dsh:worker-1',
-        replaceActiveExecution: true,
-      })
-      if (!bound.ok) throw new Error(`bind failed: ${bound.error.code}`)
-      const epochBefore = bound.value.epoch
-      owner.complete('identity-grants', 'ready')
-
-      owner.start('provider-register-fence')
-      owner.complete('provider-register-fence', 'ready')
-
-      // Hold Stage 4 and revoke the grant WITHOUT rotating the binding epoch.
-      owner.start('native-snapshot-reconcile')
-      const revoked = await ownerAuth.value.organization.command('commit', {
-        requestId: apiCommon.asRequestId('rec-rev-revoke'),
-        changes: [{ kind: 'revokeGrant', grantId: 'grant_rev_1' }],
-      })
-      if (!revoked.ok) throw new Error(`revoke failed: ${revoked.error.code}`)
-      owner.complete('native-snapshot-reconcile', 'ready')
-
-      // Re-check authority immediately before recovered side effect (same epoch!).
-      const recheck = await orgRuntime.authority.authorize(
-        {
-          namespace: 'local',
-          subject: {
-            kind: 'participant',
-            participantId: 'p_worker',
-            endpointRef: 'dsh:worker-1',
-            epoch: epochBefore,
-          },
+  const fork = ctx.plugin({
+    name: 'rec-gates-revocation-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin({
+        name: 'rec-gates-rev-provider',
+        inject: ['conductableSessionV1'],
+        apply(wireCtx) {
+          wireCtx.get('conductableSessionV1').register(
+            'provider',
+            makeStubProvider(apiSession.asProviderInstanceId('rec-rev-prov'), {
+              async discover() {
+                await discoverGate
+                return { items: [] }
+              },
+            }),
+          )
         },
-        { action: 'messaging.send', scopeId: orgMod.DEFAULT_PERSONAL_SCOPE_ID },
-      )
-      let sideEffects = 0
-      if (recheck.ok) sideEffects += 1
+      })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin({
+        name: 'rec-gates-rev-capture',
+        inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          captured = {
+            access: inner.get('conductableAccessV1'),
+            msgRegistry: inner.get('conductableMessagingV1'),
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
 
-      return {
-        epochUnchanged: epochBefore === 1,
-        recheckOk: recheck.ok,
-        recheckCode: recheck.ok ? null : recheck.error.code,
-        sideEffects,
-      }
-    } finally {
-      disposeOrgView()
-      disposeAuth()
-      access.dispose()
+  try {
+    await waitForCondition(() => captured !== null)
+    const { access, msgRegistry, observer } = captured
+
+    const deliveredSenders = []
+    msgRegistry.register('wakeupPolicy', {
+      id: 'rec-rev-no-cooldown',
+      maxHops: 4,
+      cooldownMs: 0,
+      batchWindowMs: 0,
+      perParticipantBudget: 100,
+      budgetWindowMs: 60_000,
+      queueWhenRunning: false,
+    })
+    msgRegistry.register('endpoint', {
+      id: 'rec-rev-transport',
+      async deliver(_addr, outbound) {
+        for (const m of outbound.members) deliveredSenders.push(m.message.from)
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `rev-${m.deliveryId}` },
+        }))
+      },
+    })
+
+    // Wait until Stage 4 is running (held on discoverGate).
+    await observer.waitFor('provider-register-fence')
+    await waitForCondition(() => observer.snapshot().stages[3]?.status === 'running')
+
+    const ownerAuth = await access.authenticate({
+      kind: 'localOwner',
+      secret: access.getOwnerSecret(),
+    })
+    if (!ownerAuth.ok) throw new Error('owner auth failed')
+
+    // Create two participants with messaging.send grants and active bindings at epoch 1.
+    const setup = await ownerAuth.value.organization.command('commit', {
+      requestId: apiCommon.asRequestId('rec-rev-setup'),
+      changes: [
+        { kind: 'createParticipant', id: 'p_revoked', participantKind: 'agent', name: 'Revoked' },
+        { kind: 'createParticipant', id: 'p_permitted', participantKind: 'agent', name: 'Permitted' },
+        {
+          kind: 'grantCapability',
+          id: 'grant_rev_1',
+          principalId: 'p_revoked',
+          capability: 'messaging.send',
+          scopeId: orgMod.DEFAULT_PERSONAL_SCOPE_ID,
+        },
+        {
+          kind: 'grantCapability',
+          id: 'grant_perm_1',
+          principalId: 'p_permitted',
+          capability: 'messaging.send',
+          scopeId: orgMod.DEFAULT_PERSONAL_SCOPE_ID,
+        },
+      ],
+    })
+    if (!setup.ok) throw new Error(`org setup failed: ${setup.error.code}`)
+
+    const bRevoked = await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: apiCommon.asRequestId('rec-rev-bind-1'),
+      participantId: 'p_revoked',
+      endpointRef: 'dsh:revoked-1',
+      replaceActiveExecution: true,
+    })
+    const bPermitted = await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: apiCommon.asRequestId('rec-rev-bind-2'),
+      participantId: 'p_permitted',
+      endpointRef: 'dsh:permitted-1',
+      replaceActiveExecution: true,
+    })
+    if (!bRevoked.ok || !bPermitted.ok) throw new Error('bindEndpoint failed')
+    const epochBefore = bRevoked.value.epoch
+
+    access.register('ingress', {
+      id: 'rec-rev-ingress',
+      accepts: ['endpointBinding'],
+      async verify(cred) {
+        if (cred.kind !== 'endpointBinding') return undefined
+        if (cred.token === 'tok-revoked') return { endpointRef: 'dsh:revoked-1', epoch: bRevoked.value.epoch }
+        if (cred.token === 'tok-permitted') return { endpointRef: 'dsh:permitted-1', epoch: bPermitted.value.epoch }
+        return undefined
+      },
+    })
+
+    const revokedClient = await access.authenticate({
+      kind: 'endpointBinding',
+      ingressId: 'rec-rev-ingress',
+      token: 'tok-revoked',
+    })
+    const permittedClient = await access.authenticate({
+      kind: 'endpointBinding',
+      ingressId: 'rec-rev-ingress',
+      token: 'tok-permitted',
+    })
+    if (!revokedClient.ok || !permittedClient.ok) throw new Error('participant auth failed')
+
+    // Queue real DeliveryWorker wakes from BOTH participants while Stage 4 is held.
+    const sentRevoked = await revokedClient.value.messaging.command('send', {
+      requestId: apiCommon.asRequestId('rec-rev-wake-revoked'),
+      to: 'owner',
+      scopeId: orgMod.DEFAULT_PERSONAL_SCOPE_ID,
+      kind: 'direct',
+      delivery: 'wake',
+      content: [{ kind: 'text', text: 'must be blocked after held-stage grant revocation' }],
+    })
+    const sentPermitted = await permittedClient.value.messaging.command('send', {
+      requestId: apiCommon.asRequestId('rec-rev-wake-permitted'),
+      to: 'owner',
+      scopeId: orgMod.DEFAULT_PERSONAL_SCOPE_ID,
+      kind: 'direct',
+      delivery: 'wake',
+      content: [{ kind: 'text', text: 'positive control from permitted sender' }],
+    })
+    if (!sentRevoked.ok || !sentPermitted.ok) throw new Error('participant send failed')
+
+    // Revoke p_revoked's grant while Stage 4 is held WITHOUT rotating its binding epoch.
+    const revoked = await ownerAuth.value.organization.command('commit', {
+      requestId: apiCommon.asRequestId('rec-rev-revoke'),
+      changes: [{ kind: 'revokeGrant', grantId: 'grant_rev_1' }],
+    })
+    if (!revoked.ok) throw new Error(`revoke failed: ${revoked.error.code}`)
+
+    // Re-read p_revoked's active binding and verify the epoch is unchanged.
+    const bindingsAfter = await ownerAuth.value.organization.query('bindings', {
+      participantId: 'p_revoked',
+      status: 'active',
+    })
+    if (!bindingsAfter.ok || bindingsAfter.value.items.length !== 1) {
+      throw new Error('expected active binding for p_revoked after grant revoke')
+    }
+    const epochAfter = bindingsAfter.value.items[0].epoch
+
+    // Release Stage 4 -> real DeliveryWorker runs: p_permitted delivers once, p_revoked is dead_lettered with 0 calls.
+    releaseDiscover()
+    await observer.waitFor('outbox')
+    let revokedDelivery = null
+    let permittedDelivery = null
+    await waitForCondition(async () => {
+      const r1 = await ownerAuth.value.messaging.query('delivery', { deliveryId: sentRevoked.value.deliveryId })
+      const r2 = await ownerAuth.value.messaging.query('delivery', { deliveryId: sentPermitted.value.deliveryId })
+      if (r1.ok) revokedDelivery = r1.value
+      if (r2.ok) permittedDelivery = r2.value
+      return revokedDelivery?.state === 'dead_letter' && permittedDelivery?.state === 'delivered'
+    })
+
+    return {
+      epochBefore,
+      epochAfter,
+      epochUnchanged: epochAfter === epochBefore,
+      revokedDeliveryState: revokedDelivery?.state,
+      revokedErrorMessage: revokedDelivery?.lastError?.message ?? null,
+      permittedDeliveryState: permittedDelivery?.state,
+      revokedTransportCalls: deliveredSenders.filter((s) => s === 'p_revoked').length,
+      permittedTransportCalls: deliveredSenders.filter((s) => s === 'p_permitted').length,
     }
   } finally {
-    orgDb.close()
-    gate.dispose()
+    releaseDiscover?.()
+    await fork.dispose()
   }
 }
 
-async function runDegradedProvider(mods) {
-  const { apiSession, sessionMod } = mods
-  const gate = sessionMod.createRecoveryGate()
-  try {
-    const owner = gate.registerOwner('host', apiSession.RESTART_RECOVERY_STAGES)
-    owner.start('migration-backup')
-    owner.complete('migration-backup', 'ready')
-    owner.start('identity-grants')
-    owner.complete('identity-grants', 'ready')
-    owner.start('provider-register-fence')
-    owner.complete('provider-register-fence', 'degraded', {
-      unavailableProviders: ['codex'],
-      errorText: 'Bearer secret-value at /Users/alice/.codex',
-    })
-    owner.start('native-snapshot-reconcile')
-    owner.complete('native-snapshot-reconcile', 'degraded', { unavailableProviders: ['codex'] })
-    owner.start('outbox')
-    owner.complete('outbox', 'ready')
-    owner.start('automation')
-    owner.complete('automation', 'ready')
+async function runDegradedProvider(ctx, mods) {
+  const { apiSession, sessionMod, orgMod, msgMod } = mods
+  let captured = null
+  let deliveredCount = 0
 
-    const snapshot = gate.observer.snapshot()
+  const fork = ctx.plugin({
+    name: 'rec-gates-degraded-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin({
+        name: 'rec-gates-degraded-provider',
+        inject: ['conductableSessionV1'],
+        apply(wireCtx) {
+          wireCtx.get('conductableSessionV1').register(
+            'provider',
+            makeStubProvider(apiSession.asProviderInstanceId('rec-failing-prov'), {
+              async discover() {
+                throw new Error('simulated provider discovery failure for Bearer secret-value at /Users/alice/.codex')
+              },
+            }),
+          )
+        },
+      })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin({
+        name: 'rec-gates-degraded-capture',
+        inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          captured = {
+            access: inner.get('conductableAccessV1'),
+            msgRegistry: inner.get('conductableMessagingV1'),
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
+
+  try {
+    await waitForCondition(() => captured !== null)
+    const { access, msgRegistry, observer } = captured
+    msgRegistry.register('endpoint', {
+      id: 'rec-degraded-transport',
+      async deliver(_addr, outbound) {
+        deliveredCount += outbound.members.length
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `deg-${m.deliveryId}` },
+        }))
+      },
+    })
+
+    const stage5 = await observer.waitFor('outbox')
+    const ownerAuth = await access.authenticate({
+      kind: 'localOwner',
+      secret: access.getOwnerSecret(),
+    })
+    if (!ownerAuth.ok) throw new Error('owner auth failed')
+    const sent = await ownerAuth.value.messaging.command('send', {
+      requestId: 'rec-degraded-wake-1',
+      to: 'owner',
+      scopeId: 'personal',
+      kind: 'direct',
+      delivery: 'wake',
+      content: [{ kind: 'text', text: 'must deliver on healthy outbox when one provider degraded' }],
+    })
+    if (!sent.ok) throw new Error('send failed')
+    await waitForCondition(() => deliveredCount === 1)
+
+    const snapshot = observer.snapshot()
     const serialized = JSON.stringify(snapshot)
     return {
-      strictOrder: apiSession.hasStrictStageOrdering(snapshot),
-      providerFenceStatus: snapshot.stages[2]?.status,
       reconcileStatus: snapshot.stages[3]?.status,
-      outboxStatus: snapshot.stages[4]?.status,
-      automationStatus: snapshot.stages[5]?.status,
+      outboxStatus: stage5.status,
+      deliveredCount,
       redactedClean: !serialized.includes('secret-value') && !serialized.includes('/Users/alice'),
     }
   } finally {
-    gate.dispose()
+    await fork.dispose()
   }
 }
 
-async function runFailClosedCases(mods) {
-  const { apiSession, sessionMod } = mods
+async function runFailClosedCases(ctx, mods) {
+  const { apiSession, sessionMod, orgMod, msgMod } = mods
 
-  // Case A: Stage 1 failure keeps Stages 2-6 pending.
-  const g1 = sessionMod.createRecoveryGate()
-  const o1 = g1.registerOwner('host', apiSession.RESTART_RECOVERY_STAGES)
-  o1.start('migration-backup')
-  o1.complete('migration-backup', 'failed', { code: 'MIGRATION_FAILED' })
-  let stage2BlockedAfterStage1Fail = false
+  // Case A: Real Stage 1 failure (messaging SQLite with unsupported future PRAGMA user_version = 999)
+  // fails Stage 1 closed and keeps Stages 2–6 pending.
+  const badDir = mkdtempSync(join(tmpdir(), 'rec-host-bad-schema-'))
+  const badDbPath = join(badDir, 'bad-messaging.sqlite')
+  let stage1FailedStatus = null
+  let stage1DownstreamPending = false
+  let badSchemaThrew = false
   try {
-    o1.start('identity-grants')
-  } catch {
-    stage2BlockedAfterStage1Fail = true
-  }
-  const snap1 = g1.observer.snapshot()
-  g1.dispose()
+    const seed = new DatabaseSync(badDbPath)
+    seed.exec('PRAGMA user_version = 999;')
+    seed.close()
 
-  // Case B: Stage 1 succeeds, Stage 2 authority-load fails -> Stages 3-6 stay pending.
-  const g2 = sessionMod.createRecoveryGate()
-  const o2 = g2.registerOwner('host', apiSession.RESTART_RECOVERY_STAGES)
-  o2.start('migration-backup')
-  o2.complete('migration-backup', 'ready')
-  o2.start('identity-grants')
-  o2.complete('identity-grants', 'failed', { code: 'AUTHORITY_LOAD_FAILED' })
-  let stage3BlockedAfterStage2Fail = false
-  try {
-    o2.start('provider-register-fence')
-  } catch {
-    stage3BlockedAfterStage2Fail = true
+    const provided1 = new Map()
+    const disposers1 = []
+    const miniCtx1 = {
+      get: (k) => provided1.get(k),
+      provide: (k, v) => {
+        provided1.set(k, v)
+      },
+      effect: (fn) => {
+        disposers1.push(fn())
+      },
+      logger: { warn: () => {} },
+    }
+    try {
+      sessionMod.apply(miniCtx1, { dbPath: ':memory:' })
+      orgMod.apply(miniCtx1, { dbPath: ':memory:' })
+      try {
+        msgMod.apply(miniCtx1, { dbPath: badDbPath })
+      } catch {
+        badSchemaThrew = true
+      }
+      await sleep(40)
+      const observer1 = provided1.get(apiSession.RECOVERY_GATE_SERVICE_KEY)
+      const snap1 = observer1.snapshot()
+      stage1FailedStatus = snap1.stages[0]?.status
+      stage1DownstreamPending = snap1.stages.slice(1).every((s) => s.status === 'pending')
+    } finally {
+      for (const d of disposers1) await d()
+    }
+  } finally {
+    rmSync(badDir, { recursive: true, force: true })
   }
-  const snap2 = g2.observer.snapshot()
-  g2.dispose()
+
+  // Case B: Missing Stage 2 owner (`session` + `messaging` WITHOUT `organization`) keeps
+  // Stages 2–6 pending with 0 outbox drains and 0 automation callbacks.
+  let captured2 = null
+  let deliveredWithoutStage2 = 0
+  let automationWithoutStage2 = 0
+  const fork2 = ctx.plugin({
+    name: 'rec-gates-stage2-missing-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin({
+        name: 'rec-gates-stage2-missing-capture',
+        inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          captured2 = {
+            access: inner.get('conductableAccessV1'),
+            msgRegistry: inner.get('conductableMessagingV1'),
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
+  let stage2DownstreamPending = false
+  try {
+    await waitForCondition(() => captured2 !== null)
+    const { access, msgRegistry, observer } = captured2
+    msgRegistry.register('endpoint', {
+      id: 'rec-stage2-blocked-transport',
+      async deliver(_addr, outbound) {
+        deliveredWithoutStage2 += outbound.members.length
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `blocked-${m.deliveryId}` },
+        }))
+      },
+    })
+    void observer.waitFor('outbox').then(() => {
+      automationWithoutStage2 += 1
+    }).catch(() => {})
+
+    const ownerAuth = await access.authenticate({
+      kind: 'localOwner',
+      secret: access.getOwnerSecret(),
+    })
+    if (!ownerAuth.ok) throw new Error('owner auth failed')
+    await ownerAuth.value.messaging.command('send', {
+      requestId: 'rec-stage2-blocked-wake-1',
+      to: 'owner',
+      scopeId: 'personal',
+      kind: 'direct',
+      delivery: 'wake',
+      content: [{ kind: 'text', text: 'must stay undelivered without Stage 2 owner' }],
+    })
+    await sleep(60)
+    const snap2 = observer.snapshot()
+    stage2DownstreamPending = snap2.stages.slice(1).every((s) => s.status === 'pending')
+  } finally {
+    await fork2.dispose()
+  }
 
   return {
-    stage1FailedStrictOrder: apiSession.hasStrictStageOrdering(snap1),
-    stage2BlockedAfterStage1Fail,
-    stage1DownstreamPending: snap1.stages.slice(1).every((s) => s.status === 'pending'),
-    stage2FailedStrictOrder: apiSession.hasStrictStageOrdering(snap2),
-    stage3BlockedAfterStage2Fail,
-    stage2DownstreamPending: snap2.stages.slice(2).every((s) => s.status === 'pending'),
+    badSchemaThrew,
+    stage1FailedStatus,
+    stage1DownstreamPending,
+    stage2DownstreamPending,
+    deliveredWithoutStage2,
+    automationWithoutStage2,
   }
 }
 
@@ -365,9 +659,9 @@ export function apply(ctx) {
         msgMod: await import(pathToFileURL(msgPath).href),
       }
       const ordered = await runOrderedWithBarriers(ctx, mods)
-      const revocation = await runHeldStageRevocation(mods)
-      const degraded = await runDegradedProvider(mods)
-      const failClosed = await runFailClosedCases(mods)
+      const revocation = await runHeldStageRevocation(ctx, mods)
+      const degraded = await runDegradedProvider(ctx, mods)
+      const failClosed = await runFailClosedCases(ctx, mods)
       record(tracePath, 'rec-gates/summary', { ordered, revocation, degraded, failClosed })
       record(tracePath, 'probe/done', { ok: true })
     } catch (err) {
