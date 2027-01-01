@@ -3,7 +3,10 @@
  * CLI entrypoint for `tools/audit-matrix`.
  *
  * Usage:
- *   node tools/audit-matrix/cli.mjs [--matrix docs/delivery/M2-audit-response.md] [--fixtures <prs.json>] [--check]
+ *   node tools/audit-matrix/cli.mjs --matrix <matrix.md> [--fixtures <prs.json>] [--check]
+ *
+ * The matrix is the per-finding audit evidence table, an internal record kept outside the repository;
+ * pass its path with `--matrix` or `CONDUCTABLE_AUDIT_MATRIX`. There is no default path.
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -11,7 +14,7 @@ import { fetchPrsViaGh, syncAuditMatrix } from './index.mjs'
 
 /** @param {readonly string[]} argv */
 function parseArgs(argv) {
-  let matrixPath = 'docs/delivery/M2-audit-response.md'
+  let matrixPath = process.env['CONDUCTABLE_AUDIT_MATRIX']?.trim() || null
   let fixturesPath = null
   let checkOnly = false
 
@@ -28,6 +31,10 @@ function parseArgs(argv) {
     } else {
       throw new RangeError(`Unknown argument: ${arg}`)
     }
+  }
+
+  if (!matrixPath) {
+    throw new RangeError('Missing matrix path: pass --matrix <matrix.md> or set CONDUCTABLE_AUDIT_MATRIX')
   }
 
   return {
