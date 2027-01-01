@@ -147,4 +147,23 @@ describe('AccessServiceV1', () => {
       access.dispose()
     }
   })
+
+  it('propagates non-EEXIST filesystem errors from FileOwnerSecretStore instead of masking them', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-owner-secret-ro-'))
+    chmodSync(dir, 0o500)
+    try {
+      const store = new FileOwnerSecretStore(join(dir, 'owner.secret'))
+      let caught: NodeJS.ErrnoException | undefined
+      try {
+        store.getOrCreateSecret()
+      } catch (err) {
+        caught = err as NodeJS.ErrnoException
+      }
+      expect(caught).toBeDefined()
+      expect(caught?.code).toBe('EACCES')
+    } finally {
+      chmodSync(dir, 0o700)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

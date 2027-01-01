@@ -194,7 +194,8 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
 
       // Reopening with v1 migrations on a v2 DB fails with UNSUPPORTED (no raw SQLite text).
       try {
-        new SqliteSessionRepository({ dbPath, backupDir })
+        const reopened = new SqliteSessionRepository({ dbPath, backupDir })
+        reopened.close()
         expect.unreachable('should reject future schema version')
       } catch (err) {
         expect(isConductableErrorV1(err) && err.code === 'UNSUPPORTED').toBe(true)
@@ -516,7 +517,8 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
 
       // Major 5: Passing an existing directory as dbPath maps DatabaseSync open error cleanly (no raw ERR_SQLITE_ERROR).
       try {
-        new SqliteSessionRepository({ dbPath: dir })
+        const openedDir = new SqliteSessionRepository({ dbPath: dir })
+        openedDir.close()
         expect.unreachable('opening a directory must fail')
       } catch (err) {
         expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
@@ -543,7 +545,8 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
         { version: 3, up: () => { throw new Error('v3 boom') } },
       ]
       try {
-        new SqliteSessionRepository({ dbPath: migDbPath, migrations: failingMultiStep })
+        const failedMigRepo = new SqliteSessionRepository({ dbPath: migDbPath, migrations: failingMultiStep })
+        failedMigRepo.close()
         expect.unreachable('v3 migration must fail')
       } catch (err) {
         expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
