@@ -24,6 +24,7 @@ import {
   type SendRequestV1,
 } from '../../packages/api-v1/src/messaging/index.js'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import {
   MessagingRepository,
   apply as applyMessagingPlugin,
@@ -242,6 +243,18 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       const page1 = unwrapOk(await owner.query('inbox', { limit: 1 }))
       expect(page1.items).toHaveLength(1)
       expect(page1.nextCursor).toBeDefined()
+
+      writeProbeEvidence({
+        requirement: 'R03',
+        testId: 'MSG-01',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:contract',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'strict input validation, 0600 DBs, canonical JSON idempotency, explicit ack processed transition, cursor-paged inbox and replay subscriptions',
+        actual: { liveEvents: liveEvents.length, replayedEvents: replayedEvents.length, cursorPaged: true },
+        notes: 'Deterministic contract suite for @conductable/messaging (MSG-01).',
+      })
     } finally {
       db.close()
     }
@@ -513,6 +526,18 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       } finally {
         iso.db.close()
       }
+
+      writeProbeEvidence({
+        requirement: 'R03',
+        testId: 'MSG-02',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:contract',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'lost-receipt exceptions park IN_DOUBT, atomic per-member batch settlement, independent bounded reconciliation with failure isolation',
+        actual: { reconciledIsolatedCount: 1, inDoubtPreserved: true, batchSettledPerMember: true },
+        notes: 'Deterministic contract suite for @conductable/messaging (MSG-02).',
+      })
     } finally {
       db.close()
     }

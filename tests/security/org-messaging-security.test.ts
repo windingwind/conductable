@@ -12,6 +12,7 @@ import type { IngressId } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId, toIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
 import type { SendRequestV1 } from '../../packages/api-v1/src/messaging/index.js'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import {
   MessagingRepository,
   createMessagingRuntime,
@@ -226,6 +227,30 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
       const afterRevoke = await alice.query('explainAuthority', { action: 'delegate', scopeId: 's_a', targetParticipantId: 'p_bob' })
       expect(afterRevoke.ok).toBe(false)
       if (!afterRevoke.ok) expect(afterRevoke.error.code).toBe('FORBIDDEN')
+
+      writeProbeEvidence({
+        requirement: 'R08',
+        testId: 'AUTH-01',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:security',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'grant self-escalation blocked, cross-scope access denied, expired/revoked grants ineffective, revoked-endpoint hijack blocked, managed-target bindEndpoint allowed',
+        actual: { postRevokeCode: afterRevoke.ok ? 'OK' : afterRevoke.error.code },
+        notes: 'Deterministic security suite for @conductable/organization (AUTH-01).',
+      })
+
+      writeProbeEvidence({
+        requirement: 'R08',
+        testId: 'AUTH-02',
+        status: 'NOT_VERIFIED',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:security',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'scoped authorization enforced across real human channel ingresses (Telegram/Discord) and host-bound endpoints',
+        actual: { hostBoundIngressVerified: true, realChannelIngressVerified: false },
+        notes: 'Deterministic host-bound ingress and scope authorization pass, but real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
+      })
     } finally {
       orgDb.close()
     }
@@ -359,6 +384,18 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         }),
       )
       expect(ownerAllowed.state).toBe('accepted')
+
+      writeProbeEvidence({
+        requirement: 'R08',
+        testId: 'AUTH-03',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:security',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'forged from rejected, untrusted text cannot grant authority, cross-scope inbox/delivery reads denied, fail-closed when authority adapter absent',
+        actual: { forgedFromBlocked: true, untrustedTextIgnored: true, absentAuthorityFailClosed: true, localOwnerAllowed: true },
+        notes: 'Deterministic security suite for @conductable/organization + @conductable/messaging (AUTH-03).',
+      })
     } finally {
       msgDb.close()
       orgDb.close()

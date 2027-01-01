@@ -13,6 +13,7 @@ import type { IngressId } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId, isIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
 import type { OrganizationEditV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import {
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
@@ -143,6 +144,18 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       const auditPage = unwrapOk(await owner.query('audit', {}))
       expect(auditPage.items.length).toBeGreaterThanOrEqual(1)
       expect(isIsoTimestamp(auditPage.items[0]?.at)).toBe(true)
+
+      writeProbeEvidence({
+        requirement: 'R02',
+        testId: 'ORG-03',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:contract',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'default personal org, cursor paging, ISO timestamps, canonical JSON idempotency, 0600 DBs, typed v1 storage error mapping',
+        actual: { auditEntries: auditPage.items.length, defaultPersonalOrg: true, dbMode: '0600' },
+        notes: 'Deterministic contract suite for @conductable/organization (ORG-03).',
+      })
     } finally {
       db.close()
     }
@@ -234,6 +247,18 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(
         unwrapOk(await leadClient2.organization.query('explainAuthority', { action: 'messaging.send', scopeId: 's_proj' })).allowed,
       ).toBe(true)
+
+      writeProbeEvidence({
+        requirement: 'R02',
+        testId: 'ORG-01',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:contract',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'stable participant across session replacement, old epoch invalidated, subscriptions ended, new epoch authorized',
+        actual: { neverBoundCode: 'NOT_FOUND', replacedCode: 'FORBIDDEN', newEpochAuthorized: true },
+        notes: 'Deterministic contract suite for @conductable/organization (ORG-01).',
+      })
     } finally {
       db.close()
     }
@@ -326,6 +351,18 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         }),
       )
       expect(secRoute.recipients).toEqual([DEFAULT_OWNER_PARTICIPANT_ID])
+
+      writeProbeEvidence({
+        requirement: 'R02',
+        testId: 'ORG-02',
+        status: 'PASS',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:contract',
+        versions: { node: process.version, sqlite: 'node:sqlite' },
+        expected: 'N-level acyclic management (>=5 depth), cycle rejection, cross-group membership, report recipient filtering',
+        actual: { managementDepthTested: 5, cycleRejected: true, securityRouteRecipients: secRoute.recipients },
+        notes: 'Deterministic contract suite for @conductable/organization (ORG-02).',
+      })
     } finally {
       db.close()
     }
