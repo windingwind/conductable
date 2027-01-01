@@ -3,7 +3,7 @@
  * backup, verified restore (`PRAGMA integrity_check` + row counts), and rollback
  * on injected migration failure (directive §8).
  */
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -357,6 +357,42 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       } finally {
         upgraded.close()
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves existing file on stage-path collision and stages 0644 backups directly as 0600 (PR #75 Majors 1-2)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-stage-'))
+    const dbPath = join(dir, 'messaging.sqlite')
+    const sentinelStage = join(dir, 'existing-sentinel.tmp')
+    const restoreTarget = join(dir, 'restored.sqlite')
+    try {
+      const db = openMessagingDb(dbPath, 'WAL')
+      let backupPath: string
+      try {
+        backupPath = createVerifiedMessagingBackup(db, dbPath, 4).backupPath
+      } finally {
+        db.close()
+      }
+
+      // Major 1: EEXIST collision on stagePath must NOT delete the existing sentinel file
+      writeFileSync(sentinelStage, 'sentinel-bytes-must-survive')
+      expect(() =>
+        restoreMessagingBackup(backupPath, restoreTarget, { stagePath: sentinelStage }),
+      ).toThrow(/EEXIST/)
+      expect(readFileSync(sentinelStage, 'utf8')).toBe('sentinel-bytes-must-survive')
+
+      // Major 2: even if source backup is 0644, staged file is created directly as 0600 before rename
+      chmodSync(backupPath, 0o644)
+      let observedStageMode: number | undefined
+      restoreMessagingBackup(backupPath, restoreTarget, {
+        onStaged: (staged) => {
+          observedStageMode = statSync(staged).mode & 0o777
+        },
+      })
+      expect(observedStageMode).toBe(0o600)
+      expect(statSync(restoreTarget).mode & 0o777).toBe(0o600)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
