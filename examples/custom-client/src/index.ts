@@ -6,6 +6,8 @@
  * - Browser/Node-safe: zero Cordis, zero Node-only modules, zero host-internal imports.
  * - Connects exclusively through an authenticated, version-negotiated remote transport
  *   (loopback default; fails closed with `INCOMPATIBLE_API_VERSION` on range mismatch).
+ * - Identity-free command DTOs: rejects caller-supplied identity fields (`actorId`, `senderId`,
+ *   `principalId`, `participantId`, `userId`, `ownerId`) before transport dispatch.
  * - Never embeds or echoes raw tokens or host filesystem paths in errors.
  */
 import {
@@ -22,12 +24,34 @@ export const name = 'conductable-example-custom-client'
 /** Default versioned remote API range requested by `@conductable/example-custom-client`. */
 export const EXAMPLE_CLIENT_API_RANGE = '^1.0.0'
 
+/** Caller-identity keys forbidden in command payloads (identity is always bound by the host from auth). */
+const FORBIDDEN_IDENTITY_KEYS = new Set([
+  'actorId',
+  'senderId',
+  'principalId',
+  'participantId',
+  'userId',
+  'ownerId',
+])
+
 /** Remote handshake response returned by the authorized remote surface (`packages/ui`). */
 export interface RemoteHandshakeResponseV1 {
   readonly apiVersion: string
   readonly supportedRange: string
   readonly principalId: string
   readonly mode: 'personal' | 'organization'
+}
+
+/** Identity-free command payload accepted by `ExampleCustomClient.submitCommand`. */
+export interface RemoteCommandPayloadV1 {
+  /** Optional decision action (`approve`, `deny`, `answer`). */
+  readonly action?: 'approve' | 'deny' | 'answer'
+  /** Optional human-readable rationale. */
+  readonly reason?: string
+  /** Optional free-text content or answer. */
+  readonly content?: string
+  /** Optional correlation request ID. */
+  readonly requestId?: string
 }
 
 /** Minimal transport abstraction implemented by HTTP/WebSocket or in-memory test harnesses. */
@@ -41,7 +65,7 @@ export interface RemoteSurfaceTransportV1 {
   command<T = unknown>(
     path: string,
     authToken: string | null,
-    payload: Readonly<Record<string, unknown>>,
+    payload: RemoteCommandPayloadV1,
   ): Promise<ResultV1<T>>
 }
 
@@ -67,6 +91,15 @@ export interface IncompatibleApiVersionErrorV1 {
   }
 }
 
+/** Validates that a command payload carries no forbidden caller-identity fields. */
+function findForbiddenIdentityKey(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  for (const key of Object.keys(payload as Record<string, unknown>)) {
+    if (FORBIDDEN_IDENTITY_KEYS.has(key)) return key
+  }
+  return null
+}
+
 /**
  * Independent custom client illustrating version-negotiated, authenticated interaction with
  * conductable's remote surface (`EXT-02`, `E06`, `E07`).
@@ -83,10 +116,16 @@ export class ExampleCustomClient {
     this.#apiRange = config.apiRange ?? EXAMPLE_CLIENT_API_RANGE
   }
 
-  /** Performs authenticated handshake and verifies `server.apiVersion` satisfies `apiRange`. */
+  /**
+   * Performs authenticated handshake and verifies `server.apiVersion` satisfies `apiRange`.
+   * Clears any previously negotiated connection state before reconnecting so a failed
+   * renegotiation never leaves stale authorization active.
+   */
   async connect(): Promise<
     ResultV1<RemoteHandshakeResponseV1> | { readonly ok: false; readonly error: IncompatibleApiVersionErrorV1 }
   > {
+    this.#connected = null
+
     if (!this.#authToken || this.#authToken.trim().length === 0) {
       return fail(
         conductableError('FORBIDDEN', 'missing authentication token for remote surface handshake', {
@@ -133,13 +172,26 @@ export class ExampleCustomClient {
     return this.#transport.query<T>(path, this.#authToken, params)
   }
 
-  /** Submits an authenticated command or decision response (never supplies spoofed sender identity). */
+  /**
+   * Submits an identity-free authenticated command or decision response.
+   * Rejects any payload containing caller-identity fields (`actorId`, `senderId`, etc.)
+   * with `INVALID` before touching the transport.
+   */
   async submitCommand<T = unknown>(
     path: string,
-    payload: Readonly<Record<string, unknown>>,
+    payload: RemoteCommandPayloadV1,
   ): Promise<ResultV1<T>> {
     const guard = this.#requireConnected()
     if (guard) return fail(guard)
+    const forbiddenKey = findForbiddenIdentityKey(payload)
+    if (forbiddenKey) {
+      return fail(
+        conductableError(
+          'INVALID',
+          `command payload must not supply caller identity field "${forbiddenKey}"`,
+        ),
+      )
+    }
     return this.#transport.command<T>(path, this.#authToken, payload)
   }
 

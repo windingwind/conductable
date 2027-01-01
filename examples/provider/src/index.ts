@@ -168,6 +168,9 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
 
   async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     this.#sessionCounter += 1
+    while (this.#sessions.has(asNativeSessionId(`example-native-${this.#sessionCounter}`))) {
+      this.#sessionCounter += 1
+    }
     const nativeId = asNativeSessionId(`example-native-${this.#sessionCounter}`)
     const ref: SessionRef = {
       id: asSessionId(`${this.#id}:${nativeId}`),
