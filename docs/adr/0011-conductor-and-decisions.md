@@ -1,4 +1,4 @@
-# ADR-0008: Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`)
+# ADR-0011: Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`)
 
 Status: **Proposed**. Owner approval: required for `@conductable/api-v1` contract additions
 (`@conductable/api-v1/coordination` decision slice, `BoundClientV1.coordination` slot) and the open
@@ -19,7 +19,7 @@ distinct responsibilities for approvals and multi-level automation:
   (`spec p.28`).
 
 This ADR specifies the wave-2 design for Decisions (`DEC-01..03`), `@conductable/conductor`, and how
-both consume `@conductable/session` (`SessionClientV1`, `PendingRequestV1`, ADR-0006, ADR-0007).
+both consume `@conductable/session` (`SessionClientV1`, `PendingRequest`, ADR-0006, ADR-0007).
 No package implementation code is included here.
 
 ## Decision
@@ -73,14 +73,16 @@ No package implementation code is included here.
       fences old registrations (`spec p.16`).
 - **No breaking changes to `@conductable/api-v1/session`**: `SessionClientV1` already provides
   `create`/`resume` (with `toolAttachmentRef`), `send`, `get`, `history`, `capabilities`,
-  `resolveRequest` (bound to `nativeRequestId`, `actionDigest`, `generation`), and `subscribe` for
-  `request.opened` / `request.updated`.
+  `commandStatus`, `resolveRequest` (bound to `nativeRequestId`, `actionDigest`, `generation`), and
+  `subscribe` for `request.opened`, `request.updated`, and `request.closed`.
 
 ### 2. How `@conductable/conductor` and `@conductable/coordination` use `@conductable/session`
 
 - **Conductor session lifecycle (`@conductable/conductor` -> `SessionClientV1`)**:
-  - Each conductor level is an ordinary native DSH session created or adopted via
-    `client.session.command('create' | 'resume', { providerInstanceId: 'provider-dsh:local', toolAttachmentRef, ... })`
+  - Each conductor level is an ordinary native DSH session created via
+    `client.session.command('create', { providerInstanceId: 'provider-dsh:local', requestId, toolAttachmentRef, ... })`
+    or resumed/adopted via
+    `client.session.command('resume', { sessionId, requestId, adopt?, toolAttachmentRef? })`
     using ADR-0006 (`resolve -> create -> confirm -> held initialPrompt`) and bound to its
     `ParticipantId` via `client.organization`.
   - A conductor session can simultaneously act as a worker to its manager and a manager to its
@@ -94,22 +96,38 @@ No package implementation code is included here.
     with its own endpoint binding) to inspect `coordination.query('getDecision' | 'explainDecisionRoute')`
     and `session.query('get' | 'history')`, then issue `coordination.command('respondDecision' | 'escalateDecision')`.
 - **Native request intake and approval round trip (`@conductable/coordination` <-> `SessionClientV1`)**:
-  1. `@conductable/coordination` subscribes to `session.subscribe({ kinds: ['request.opened', 'request.updated'] }, ...)`.
+  1. `@conductable/coordination` subscribes to
+     `session.subscribe({ kinds: ['request.opened', 'request.updated', 'request.closed'] }, ...)`.
   2. On `request.opened`, it opens (or idempotently correlates) a durable `DecisionV1` keyed by
      `(target.id, nativeRequestId, sessionGeneration, actionDigest)`, runs deterministic
      `EscalationPolicyV1`, and notifies the active stage's approver (conductor or domain-routed
      human via `@conductable/messaging` -> Telegram/Discord/UI).
-  3. On `request.updated` (`resolved` / `expired` / `cancelled` from provider or session reload), it
-     transitions pending Decisions to `expired` / `cancelled` or reconciles `applyState`.
-  4. On `respondDecision`, `@conductable/coordination` atomically commits the decision
+  3. On `request.updated`, it refreshes metadata and `expiresAt` on the correlated pending Decision.
+  4. On `request.closed`, it matches `(sessionRef.id, nativeRequestId, requestGeneration)` and
+     reconciles all three terminal outcomes (`packages/api-v1/src/session/events.ts`):
+     - `status: 'resolved'`: reconciles `applyState` to `'applied'` if the decision was being applied
+       (or closes an externally resolved pending Decision without re-applying).
+     - `status: 'expired'`: transitions a pending Decision to `status: 'expired'`,
+       `applyState: 'not-applied'` (including direct expiry without any preceding `request.updated`).
+     - `status: 'in-doubt'`: marks `applyState: 'in-doubt'` with no blind resend until reconciled.
+  5. On `respondDecision`, `@conductable/coordination` atomically commits the decision
      (`status = 'approved' | 'denied'`, `applyState = 'pending'`, `revision + 1`) plus an outbox row
      in its own SQLite DB (`spec p.32`), then **outside the transaction** dispatches:
      `session.command('resolveRequest', { sessionId: target.id, requestId: deterministicApplyRequestId(decisionId, revision), nativeRequestId, actionDigest, generation: sessionGeneration, decision })`.
-  5. `@conductable/session` enforces its ADR-0007 §7 pipeline (live pending request, `expiresAt`,
-     `generation`, `actionDigest`, ownership, and `request.approval` / `request.question` capability).
-  6. `@conductable/coordination` updates `applyState`: `accepted` -> `'applied'`;
-     `EXPIRED` / `CONFLICT` / `NOT_FOUND` -> Decision `'expired'`, `applyState: 'not-applied'`
-     (never retried against a new request); `IN_DOUBT` -> `applyState: 'in-doubt'` (reconcile only).
+  6. `@conductable/session` enforces its ADR-0007 §7 pipeline (live pending request, `expiresAt`,
+     `generation`, `actionDigest`, ownership, and `request.approval` / `request.question` capability)
+     and returns a `ResultV1<SessionCommandReceiptV1>`.
+  7. `@conductable/coordination` maps the receipt by `SessionCommandReceiptV1.state` (never treating
+     `dispatched` as `applied`):
+     - `ok: true` with `state: 'reserved' | 'dispatched'`: keep `applyState: 'pending'`; confirm
+       completion via `session.query('commandStatus', { requestId: deterministicApplyRequestId(decisionId, revision) })`
+       under the **same principal** and/or the matching `request.closed` (`resolved`) event.
+     - `ok: true` with `state: 'completed'`: transition `applyState` to `'applied'`.
+     - `ok: true` with `state: 'failed'` or `ok: false` (`EXPIRED` / `CONFLICT` / `NOT_FOUND` /
+       `FORBIDDEN`): handle separately — do not retry against a new native request; mark Decision
+       `expired` / `applyState: 'not-applied'` when the native request is gone or mismatched.
+     - `ok: true` with `state: 'in-doubt'` or `ok: false` (`IN_DOUBT`): transition `applyState` to
+       `'in-doubt'` with no blind resend; resolve only via `reconcileDecision` + `commandStatus`.
 
 ### 3. Boundaries and package dependencies
 
@@ -150,8 +168,11 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
     `actionDigest` and the approver binding is still active. If the upstream request vanished (e.g.
     Codex App Server restart or lost volatile DSH/Claude callback, `spec p.25`), the Decision is
     marked `expired` / `not-applied` — **never** applied to a subsequent native request.
-  - Crash during `session.command('resolveRequest')`: session ledger marks the command `IN_DOUBT`;
-    coordination records `applyState: 'in-doubt'` with no blind resend until `reconcileDecision`.
+  - Crash during or after `session.command('resolveRequest')` dispatch (before `completed`
+    settlement): session ledger recovers the unresolved command as `in-doubt`; coordination keeps
+    `applyState: 'pending'` while `dispatched` and transitions to `applyState: 'in-doubt'` on
+    restart/reconciliation via `session.query('commandStatus', ...)` under the same principal, with
+    no blind resend until `reconcileDecision` confirms the outcome.
 - **Concurrent responses**: competing approvers race on `revision` CAS in a single SQLite
   `BEGIN IMMEDIATE` transaction; exactly one wins and the loser receives `CONFLICT`.
 - **Conductor disabled or crashed**: human approvers continue resolving pending Decisions directly
@@ -183,10 +204,10 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
 
 | Layer | Location / command | Coverage | Requirements / scenarios |
 | --- | --- | --- | --- |
-| Contract | `tests/contracts/coordination-decisions.test.ts`, `tests/contracts/conductor.test.ts` (`pnpm test:contract`) | Strict DTO validation, `revision` CAS conflict, `actionDigest`/`generation` mismatch (`CONFLICT`/`EXPIRED`), idempotent `(namespace, requestId)` replay, serial escalation preserving `DecisionId`, multi-human domain routing, conductor-disabled operation | `R05` (`DEC-01`, `DEC-02`, `DEC-03`) |
+| Contract | `tests/contracts/coordination-decisions.test.ts`, `tests/contracts/conductor.test.ts` (`pnpm test:contract`) | Strict DTO validation, `revision` CAS conflict, `actionDigest`/`generation` mismatch (`CONFLICT`/`EXPIRED`), idempotent `(namespace, requestId)` replay, `request.closed` (`resolved`/`expired`/`in-doubt`) without preceding `request.updated`, delayed settlement (`dispatched` -> `commandStatus` -> `completed`), serial escalation preserving `DecisionId`, multi-human domain routing, conductor-disabled operation | `R05` (`DEC-01`, `DEC-02`, `DEC-03`) |
 | Security | `tests/security/decision-authz.test.ts` (`pnpm test:security`) | Forged approver, text-as-approval rejection, revoked binding before apply, stale generation callback, duplicate approval replay, missing `AuthorityAdapterV1` fail-closed (`UNAVAILABLE`) | `R05`, `R08` (`AUTH-01..03`, `DEC-02`) |
 | Deterministic E2E | `tests/e2e/e04-decisions-conductor.test.ts` (`pnpm test:e2e:fake`) | ≥2-level nested DSH conductor sessions + 2 distinct humans routed by domain; low-level handling vs multi-hop escalation with stable `DecisionId`; concurrent CAS; expiry/revocation; conductor disabled | `R05` (`DEC-01`, `DEC-02`, `DEC-03`, `E04`) |
-| Real Host | `tests/host/conductor-decisions/` (`pnpm test:host`) | Isolated `DSH_HOME` with `provider-dsh` (scripted model), `session.sqlite`, `coordination.sqlite`: R08 startup order (automation last), `SIGKILL` before/after commit and mid-`resolveRequest` (`IN_DOUBT`/`expired`), real native DSH conductor session | `R05`, `R08` (`DEC-03`, `REC-01`, `REC-02`, `E05`) |
+| Real Host | `tests/host/conductor-decisions/` (`pnpm test:host`) | Isolated `DSH_HOME` with `provider-dsh` (scripted model), `session.sqlite`, `coordination.sqlite`: R08 startup order (automation last), `SIGKILL` before/after commit and after `resolveRequest` dispatch before settlement (`dispatched` -> `commandStatus` `in-doubt` / `expired`), real native DSH conductor session | `R05`, `R08` (`DEC-03`, `REC-01`, `REC-02`, `E05`) |
 | Real Smoke | `pnpm test:smoke:*` (release gate) | Real DSH, Codex, and Claude native approvals routed through nested conductors and two real humans over Telegram/Discord with redacted evidence manifests (`spec p.35`) | `R05`, `R06` (`DEC-03`, `E04`) |
 
 ### 7. Alternatives considered
