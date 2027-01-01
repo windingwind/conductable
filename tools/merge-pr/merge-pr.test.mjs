@@ -37,7 +37,7 @@ function makeStubAdapter(overrides = {}) {
     ],
     comments: [],
     checks: [
-      { name: 'checks', conclusion: 'SUCCESS' },
+      { name: 'verify', conclusion: 'SUCCESS' },
       { name: 'host', conclusion: 'SUCCESS' },
       { name: 'main-via-pr', conclusion: 'SKIPPED' },
     ],
@@ -142,7 +142,7 @@ describe('tools/merge-pr', () => {
                   },
                 ],
                 comments: [],
-                checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+                checks: [{ name: 'verify', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
               }
             }
             pollCount += 1
@@ -152,11 +152,11 @@ describe('tools/merge-pr', () => {
                 ? []
                 : pollCount === 2
                   ? [
-                      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
                       { name: 'host', status: 'QUEUED', conclusion: '' },
                     ]
                   : [
-                      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
                       { name: 'host', status: 'COMPLETED', conclusion: 'SUCCESS' },
                       { name: 'main-via-pr', status: 'COMPLETED', conclusion: 'SKIPPED' },
                     ]
@@ -224,7 +224,7 @@ describe('tools/merge-pr', () => {
       const failStub = makeStubAdapter({
         pr: {
           checks: [
-            { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
             { name: 'host', status: 'COMPLETED', conclusion: 'FAILURE' },
           ],
         },
@@ -250,7 +250,7 @@ describe('tools/merge-pr', () => {
       const timeoutStub = makeStubAdapter({
         pr: {
           checks: [
-            { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
             { name: 'host', status: 'QUEUED', conclusion: '' },
           ],
         },
@@ -276,7 +276,7 @@ describe('tools/merge-pr', () => {
       const behindRedStub = makeStubAdapter({
         pr: {
           checks: [
-            { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
             { name: 'host', status: 'COMPLETED', conclusion: 'FAILURE' },
           ],
         },
@@ -874,5 +874,37 @@ describe('tools/merge-pr', () => {
       },
     })
     assert.equal((await runMergePr({ prNumber: 57, dryRun: true, adapter: l4Contract.adapter })).ok, true)
+  })
+
+  it('honors authoritative line-2 Reviewer signature over URL hex tokens and rejects wrong signed SHA', async () => {
+    const signedWithUrl = makeStubAdapter({
+      pr: {
+        reviews: [],
+        comments: [
+          {
+            author: { login: 'windingwind' },
+            body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${HEAD_A.slice(0, 7)}\nSupersedes [existing approval](https://github.com/windingwind/conductable/pull/75#pullrequestreview-6583142797).`,
+            createdAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+      },
+    })
+    assert.equal((await runMergePr({ prNumber: 57, dryRun: true, adapter: signedWithUrl.adapter })).ok, true)
+
+    const signedWrongSha = makeStubAdapter({
+      pr: {
+        reviews: [],
+        comments: [
+          {
+            author: { login: 'windingwind' },
+            body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at 1234567\nMentions ${HEAD_A.slice(0, 7)} in body.`,
+            createdAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+      },
+    })
+    const rWrong = await runMergePr({ prNumber: 57, dryRun: true, adapter: signedWrongSha.adapter })
+    assert.equal(rWrong.ok, false)
+    assert.match(rWrong.message, /stale-verdict/)
   })
 })
