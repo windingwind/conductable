@@ -1,10 +1,10 @@
 # ADR-0007: Host-bound identity, scoped authority and v1 contract alignment
 
 Status: **Accepted** — owner decision D298 (2026-12-31) approves the host-bound identity direction as
-specified in section 3 of the owner directive `2026-12-31-M2-audit-response.md` (kept outside the
-repository at `/Volumes/xyw/deepseek-harness/owner-directives/`), with **no version changes**. One point awaits owner confirmation: behaviour with organization absent (§4 below).
-Trigger: independent audit 2026-12-31 (B1, B2, M8, M1–M4, M15, M18); triage in
-`docs/review/audit-2026-12-31-triage.md`.
+specified in section 3 of the owner's M2 audit-response directive (2026-12-31; internal record), with
+**no version changes**. One point awaits owner confirmation: behaviour with organization absent (§4 below).
+Trigger: independent audit 2026-12-31 (B1, B2, M8, M1–M4, M15, M18; audit and triage are internal
+records).
 
 ## Context
 Spec pp.17, 26, 30 and AGENTS.md require identity to be bound by the host at authenticated ingress.
