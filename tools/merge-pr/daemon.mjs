@@ -15,7 +15,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { createLiveBatchAdapter, runBatchMergeTrain } from './batch.mjs'
+import { createLiveBatchAdapter, isAllowHostSkipPermitted, runBatchMergeTrain } from './batch.mjs'
 import { AUTHORIZED_BASES, isAuthorizedBase, M2_BASE, W2_BASE } from './index.mjs'
 import {
   DEFAULT_TRAIN_DATA_DIR,
@@ -227,7 +227,7 @@ export async function runTrainDaemonCycle(options = {}) {
       baseBranch,
       adapter: baseAdapter,
       trainDir,
-      allowHostSkip: Boolean(options.allowHostSkip ?? allowHostSkip),
+      allowHostSkip: Boolean(options.allowHostSkip ?? allowHostSkip) && isAllowHostSkipPermitted(baseBranch),
       prNumbers,
       prOptionsByNumber,
       onMerged(pr) {

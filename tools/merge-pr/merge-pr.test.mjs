@@ -1237,4 +1237,106 @@ process.exit(0)
       assert.equal(evaluateChecks(pair, { allowSkippedHost: true }).ok, true)
     }
   })
+
+  it('single-PR path reads host skipped annotations (fails closed on skipped/missing-id/API error) and allow-host-skip never applies to main', async () => {
+    const { isAllowHostSkipPermitted, runBatchMergeTrain } = await import('./batch.mjs')
+    const { checkSinglePrHostAnnotations, extractCheckRunId } = await import('./index.mjs')
+
+    // allow-host-skip can NEVER apply to main
+    assert.equal(isAllowHostSkipPermitted('main'), false)
+    assert.equal(isAllowHostSkipPermitted('release/1.0'), false)
+    assert.equal(isAllowHostSkipPermitted('integration/m2'), true)
+    assert.equal(isAllowHostSkipPermitted('integration/w2'), true)
+
+    const mainBatchRes = await runBatchMergeTrain({
+      baseBranch: 'main',
+      allowHostSkip: true,
+      prNumbers: [57],
+      adapter: makeStubAdapter().adapter,
+    })
+    assert.equal(mainBatchRes.ok, false)
+    assert.match(mainBatchRes.message, /only targets integration\/m2, integration\/w2/)
+
+    // extractCheckRunId parses databaseId and /job/<id> URLs
+    assert.equal(extractCheckRunId({ databaseId: 4242 }), 4242)
+    assert.equal(
+      extractCheckRunId({ detailsUrl: 'https://github.com/windingwind/conductable/actions/runs/100/job/987654' }),
+      987654,
+    )
+    assert.equal(extractCheckRunId({ detailsUrl: 'https://github.com/windingwind/conductable/actions/runs/100' }), null)
+
+    // 1. Single-PR dry-run refuses when host=SUCCESS carries a "host skipped" warning annotation
+    const hostSkippedPr = makeStubAdapter({
+      pr: {
+        checks: [
+          { name: 'verify', conclusion: 'SUCCESS' },
+          {
+            name: 'host',
+            conclusion: 'SUCCESS',
+            detailsUrl: 'https://github.com/windingwind/conductable/actions/runs/100/job/555',
+          },
+        ],
+      },
+    })
+    hostSkippedPr.adapter.getCheckRunAnnotations = (id) => {
+      assert.equal(id, 555)
+      return { ok: true, annotations: [{ title: 'host skipped', message: 'DSH mirror unreachable' }] }
+    }
+    const rDrySkipped = await runMergePr({ prNumber: 57, dryRun: true, adapter: hostSkippedPr.adapter })
+    assert.equal(rDrySkipped.ok, false)
+    assert.match(rDrySkipped.message, /NOT_VERIFIED: host job was SKIPPED \(DSH mirror unreachable\)/)
+
+    // 2. Single-PR live run refuses before merge when host=SUCCESS carries "host skipped"
+    const lockDir = mkdtempSync(join(tmpdir(), 'merge-pr-host-skip-lock-'))
+    try {
+      const rLiveSkipped = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        adapter: hostSkippedPr.adapter,
+        sleep: async () => {},
+      })
+      assert.equal(rLiveSkipped.ok, false)
+      assert.equal(rLiveSkipped.action, 'refused')
+      assert.match(rLiveSkipped.message, /NOT_VERIFIED: host job was SKIPPED/)
+
+      // 3. Fails closed on missing host check-run ID and unreadable annotations
+      const missingIdRes = checkSinglePrHostAnnotations(
+        [
+          { name: 'verify', conclusion: 'SUCCESS' },
+          { name: 'host', conclusion: 'SUCCESS' },
+        ],
+        { getCheckRunAnnotations: () => ({ ok: true, annotations: [] }) },
+      )
+      assert.equal(missingIdRes.ok, false)
+      assert.match(missingIdRes.reason, /check-run ID missing/)
+
+      const apiErrRes = checkSinglePrHostAnnotations(
+        [
+          { name: 'verify', conclusion: 'SUCCESS' },
+          { name: 'host', conclusion: 'SUCCESS', databaseId: 777 },
+        ],
+        { getCheckRunAnnotations: () => ({ ok: false, error: 'HTTP 502' }) },
+      )
+      assert.equal(apiErrRes.ok, false)
+      assert.match(apiErrRes.reason, /unable to read host check-run annotations.*HTTP 502/)
+
+      // 4. Clean annotations allow single-PR dry-run and live merge
+      hostSkippedPr.adapter.getCheckRunAnnotations = () => ({
+        ok: true,
+        annotations: [{ title: 'info', message: 'real host suite passed' }],
+      })
+      const rClean = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        adapter: hostSkippedPr.adapter,
+        sleep: async () => {},
+      })
+      assert.equal(rClean.ok, true)
+      assert.equal(rClean.action, 'merged')
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true })
+    }
+  })
 })
