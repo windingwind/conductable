@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { asRequestId, type RequestId } from '../../../packages/api-v1/src/common/index.js'
 import type { PendingRequest, RuntimeEventV1, SessionRef } from '../../../packages/api-v1/src/session/index.js'
 import {
@@ -20,8 +20,13 @@ import {
   type ClaudeRuntimeProvider,
 } from '../../../packages/provider-claude/src/index.js'
 import {
+  applyIsolatedClaudeProcessEnv,
+  stripAmbientAnthropicEnv,
+} from '../../integration/claude/p0-b-support.mjs'
+import {
   CLAUDE_PROBE_MODEL,
   EvidenceValidationError,
+  createEphemeralClaudeConfigDir,
   resolveClaudeProbeAuth,
   writeClaudeMissingCredentialsEvidence,
   writeClaudeProbeEvidence,
@@ -38,9 +43,13 @@ function makeProbeWorkspace(label: string): string {
   return dir
 }
 
+function resolveRunConfigDir(workspace: string, configDir: string | null): string {
+  return configDir ?? createEphemeralClaudeConfigDir(workspace)
+}
+
 function makeProvider(workspace: string, configDir: string | null): ClaudeRuntimeProvider {
   return createClaudeProvider({
-    ...(configDir ? { configDir } : {}),
+    configDir: resolveRunConfigDir(workspace, configDir),
     defaultWorkspace: { rootPath: workspace },
     model: CLAUDE_PROBE_MODEL,
     settingSources: ['user', 'project'],
@@ -92,11 +101,17 @@ async function sendAndAwaitSettled(
 }
 
 function runRestartChild(payload: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  const childEnv = stripAmbientAnthropicEnv({ ...process.env })
+  if (typeof payload['configDir'] === 'string' && payload['configDir'].length > 0) {
+    childEnv['CLAUDE_CONFIG_DIR'] = payload['configDir']
+  } else {
+    delete childEnv['CLAUDE_CONFIG_DIR']
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       process.execPath,
       [RESTART_CHILD_PATH, JSON.stringify(payload)],
-      { cwd: REPO_ROOT, timeout: 90_000, maxBuffer: 2 * 1024 * 1024 },
+      { cwd: REPO_ROOT, env: childEnv, timeout: 90_000, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const line = stdout.trim().split('\n').at(-1) ?? ''
         try {
@@ -114,14 +129,37 @@ function recordMissingCredentials(probeName: string): void {
 }
 
 describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
-  it('treats a fresh empty CLAUDE_CONFIG_DIR and empty JSON .credentials.json without API key as unauthenticated (NOT_VERIFIED, never PASS)', () => {
+  it('returns NOT_VERIFIED and derives no CLAUDE_CONFIG_DIR when HOME is empty and no explicit env is set', () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'claude-empty-home-'))
+    const tmpEvidenceRoot = mkdtempSync(join(tmpdir(), 'claude-no-env-evidence-'))
+    try {
+      expect(resolveClaudeProbeAuth({ HOME: emptyHome })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+      expect(resolveClaudeProbeAuth({ HOME: '' })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+      const written = writeClaudeMissingCredentialsEvidence('no-env-guard', tmpEvidenceRoot)
+      const manifest = JSON.parse(readFileSync(written.manifestPath, 'utf8')) as { status?: string }
+      expect(manifest.status).toBe('NOT_VERIFIED')
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true })
+      rmSync(tmpEvidenceRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('treats a fresh empty CONDUCTABLE_TEST_CLAUDE_HOME and empty JSON .credentials.json as unauthenticated (NOT_VERIFIED, never PASS)', () => {
     const emptyDir = mkdtempSync(join(tmpdir(), 'claude-empty-config-'))
     try {
-      const auth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
+      const auth = resolveClaudeProbeAuth({ CONDUCTABLE_TEST_CLAUDE_HOME: emptyDir })
       expect(auth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
 
       writeFileSync(join(emptyDir, '.credentials.json'), '{}\n', 'utf8')
-      const emptyJsonAuth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
+      const emptyJsonAuth = resolveClaudeProbeAuth({ CONDUCTABLE_TEST_CLAUDE_HOME: emptyDir })
       expect(emptyJsonAuth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
 
       expect(() =>
@@ -169,6 +207,16 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
 })
 
 describe('PROV-03 L3 real Claude probes', () => {
+  let restoreAmbientEnv: (() => void) | null = null
+  beforeEach(() => {
+    const auth = resolveClaudeProbeAuth()
+    restoreAmbientEnv = auth.configDir ? applyIsolatedClaudeProcessEnv(auth.configDir) : null
+  })
+  afterEach(() => {
+    restoreAmbientEnv?.()
+    restoreAmbientEnv = null
+  })
+
   it('interrupt: real in-flight turn yields explicit SDK cancellation evidence', async (ctx) => {
     const auth = resolveClaudeProbeAuth()
     if (!auth.hasCredentials) {
@@ -442,7 +490,8 @@ describe('PROV-03 L3 real Claude probes', () => {
       return
     }
     const workspace = makeProbeWorkspace('reserved-restart')
-    const provider = makeProvider(workspace, auth.configDir)
+    const configDir = resolveRunConfigDir(workspace, auth.configDir)
+    const provider = makeProvider(workspace, configDir)
     try {
       const created = await provider.create({
         requestId: asRequestId('l3-resv-create'),
@@ -455,7 +504,7 @@ describe('PROV-03 L3 real Claude probes', () => {
 
       const childResult = await runRestartChild({
         mode: 'reserved-promote',
-        configDir: auth.configDir,
+        configDir,
         workspace,
         model: CLAUDE_PROBE_MODEL,
         nativeId: ref.nativeId,
@@ -486,7 +535,8 @@ describe('PROV-03 L3 real Claude probes', () => {
     }
     const secret = `CW-${randomBytes(3).toString('hex').toUpperCase()}`
     const workspace = makeProbeWorkspace('memory-restart')
-    const provider = makeProvider(workspace, auth.configDir)
+    const configDir = resolveRunConfigDir(workspace, auth.configDir)
+    const provider = makeProvider(workspace, configDir)
     try {
       const created = await provider.create({
         requestId: asRequestId('l3-mem-create'),
@@ -503,7 +553,7 @@ describe('PROV-03 L3 real Claude probes', () => {
 
       const childResult = await runRestartChild({
         mode: 'recall-after-restart',
-        configDir: auth.configDir,
+        configDir,
         workspace,
         model: CLAUDE_PROBE_MODEL,
         nativeId: ref.nativeId,

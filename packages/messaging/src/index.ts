@@ -16,6 +16,7 @@ import { DeliveryWorker, type SenderRevalidator, type TargetRunningProbe } from 
 import { openMessagingDb, resolveMessagingDbPath, type JournalMode } from './infra/sqlite.js'
 import {
   createMessagingRuntime,
+  parseBindingEndpointRef,
   type ActiveBindingsLookup,
   type MessagingRuntime,
   type MessagingRuntimeOptions,
@@ -80,6 +81,7 @@ export {
   createMessagingRuntime,
   decideWakeup,
   openMessagingDb,
+  parseBindingEndpointRef,
   resolveMessagingDbPath,
   type ActiveBindingsLookup,
   type MessagingRuntime,

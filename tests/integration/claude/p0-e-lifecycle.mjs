@@ -18,6 +18,7 @@ import {
   PROBE_MODEL,
   REPO_ROOT,
   TMP_ROOT,
+  applyIsolatedClaudeProcessEnv,
   loadPinnedSdk,
   prepareProbeEnv,
   writeLine,
@@ -165,39 +166,44 @@ async function runHostStopScenario(provider, ref, ws, trace) {
 async function main() {
   const promoteTraces = process.argv.includes('--promote-traces')
   const env = prepareProbeEnv()
-  const { sdk } = await loadPinnedSdk()
-  const ws = join(TMP_ROOT, `p0e-${Date.now()}`)
-  mkdirSync(ws, { recursive: true })
-  const trace = []
+  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  try {
+    const { sdk } = await loadPinnedSdk()
+    const ws = join(TMP_ROOT, `p0e-${Date.now()}`)
+    mkdirSync(ws, { recursive: true })
+    const trace = []
 
-  const provider = createClaudeProvider({
-    model: PROBE_MODEL,
-    settingSources: ['user'],
-    configDir: env.CLAUDE_CONFIG_DIR,
-    defaultWorkspace: { rootPath: ws },
-  })
+    const provider = createClaudeProvider({
+      model: PROBE_MODEL,
+      settingSources: ['user'],
+      configDir: env.CLAUDE_CONFIG_DIR,
+      defaultWorkspace: { rootPath: ws },
+    })
 
-  const e1 = await runDisconnectScenario(provider, sdk, ws, trace)
-  const e2 = await runMidApprovalLossScenario(provider, e1.ref, ws, trace)
-  const e3 = await runHostStopScenario(provider, e1.ref, ws, trace)
+    const e1 = await runDisconnectScenario(provider, sdk, ws, trace)
+    const e2 = await runMidApprovalLossScenario(provider, e1.ref, ws, trace)
+    const e3 = await runHostStopScenario(provider, e1.ref, ws, trace)
 
-  const checks = {
-    e1PinnedNativeIdPersisted: e1.record.persistedCount1 >= 2 && e1.record.persistedCount2 > e1.record.persistedCount1,
-    e1NoEventsAfterDispose: e1.record.eventsAfterDispose === 0,
-    e1HistoryRecalled: e1.record.recalledCodeword,
-    e2GenerationFenced: e2.generationAfter === e2.generationBefore + 1,
-    e2ExpiredAndResynced: e2.expiredEventEmitted && e2.resyncEventEmitted,
-    e2StaleApprovalRejected: e2.staleApprovalStatus === 'rejected' && e2.staleApprovalErrorCode === 'EXPIRED',
-    e2ZeroSideEffects: e2.sideEffectCount === 0,
-    e3ObservedUntouchedAndPostDisposeRejected:
-      e3.observedOwnership === 'observed' &&
-      e3.managedLifecycle === 'cold' &&
-      e3.postDisposeStatus === 'rejected' &&
-      e3.postDisposeErrorCode === 'UNAVAILABLE',
+    const checks = {
+      e1PinnedNativeIdPersisted: e1.record.persistedCount1 >= 2 && e1.record.persistedCount2 > e1.record.persistedCount1,
+      e1NoEventsAfterDispose: e1.record.eventsAfterDispose === 0,
+      e1HistoryRecalled: e1.record.recalledCodeword,
+      e2GenerationFenced: e2.generationAfter === e2.generationBefore + 1,
+      e2ExpiredAndResynced: e2.expiredEventEmitted && e2.resyncEventEmitted,
+      e2StaleApprovalRejected: e2.staleApprovalStatus === 'rejected' && e2.staleApprovalErrorCode === 'EXPIRED',
+      e2ZeroSideEffects: e2.sideEffectCount === 0,
+      e3ObservedUntouchedAndPostDisposeRejected:
+        e3.observedOwnership === 'observed' &&
+        e3.managedLifecycle === 'cold' &&
+        e3.postDisposeStatus === 'rejected' &&
+        e3.postDisposeErrorCode === 'UNAVAILABLE',
+    }
+    assertAllChecksPassed('P0-E(claude)', checks)
+    const tracePath = writeTrace('p0-e-lifecycle.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
+    writeLine(`\n=== P0-E(claude) SUMMARY ===\n${JSON.stringify({ checks, tracePath }, null, 2)}`)
+  } finally {
+    restoreEnv()
   }
-  assertAllChecksPassed('P0-E(claude)', checks)
-  const tracePath = writeTrace('p0-e-lifecycle.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
-  writeLine(`\n=== P0-E(claude) SUMMARY ===\n${JSON.stringify({ checks, tracePath }, null, 2)}`)
 }
 
 await main()

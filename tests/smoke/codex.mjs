@@ -8,13 +8,17 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
-import { relative, resolve } from 'node:path'
+import { relative, resolve, dirname, basename, sep } from 'node:path'
 import { asRequestId } from '../../packages/api-v1/lib/common/index.js'
 import { asProviderInstanceId } from '../../packages/api-v1/lib/session/index.js'
 import { CodexRuntimeProvider } from '../../packages/provider-codex/lib/index.js'
+import {
+  buildIsolatedCodexEnv,
+  isReadableDirectory,
+} from '../probes/codex/codex-env-isolation.mjs'
 
 /** Requirement ID covered by this smoke driver. */
 export const requirement = 'R01'
@@ -37,11 +41,39 @@ class SmokeTimeoutError extends Error {
   }
 }
 
-function resolveDedicatedTestCodexHome() {
-  const raw = process.env['CONDUCTABLE_TEST_CODEX_HOME']?.trim()
+function canonicalPath(p) {
+  let cur = resolve(p)
+  const suffix = []
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    suffix.unshift(basename(cur))
+    cur = parent
+  }
+  let base = cur
+  try {
+    base = realpathSync(cur)
+  } catch {
+    base = cur
+  }
+  return suffix.length > 0 ? resolve(base, ...suffix) : base
+}
+
+/** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME`, rejecting unset, ambient-only, or `~/.codex` paths. */
+export function resolveDedicatedTestCodexHome(env = process.env) {
+  const raw = env['CONDUCTABLE_TEST_CODEX_HOME']?.trim()
   if (!raw) return null
-  const resolvedHome = resolve(raw)
-  return resolvedHome === resolve(homedir(), '.codex') ? null : resolvedHome
+  const resolvedHome = canonicalPath(raw)
+  const ownerDefault = canonicalPath(resolve(homedir(), '.codex'))
+  if (resolvedHome === ownerDefault || resolvedHome.startsWith(`${ownerDefault}${sep}`)) {
+    return null
+  }
+  return resolvedHome
+}
+
+/** Builds a minimal allowlisted child environment pinned to `testCodexHome` via the shared isolation helper. */
+export function buildIsolatedSmokeCodexEnv(testCodexHome, sourceEnv = process.env) {
+  return buildIsolatedCodexEnv(testCodexHome, sourceEnv)
 }
 
 function detectCodexCli(env) {
@@ -174,25 +206,37 @@ async function exerciseApprovalRoundTrip(provider, ref, getAcceptedCalls) {
   return { approvalRoundTripAccepted: resolved.status === 'accepted', approvedToolCalls: getAcceptedCalls() }
 }
 
-function preflightChecks(expected) {
-  const testCodexHome = resolveDedicatedTestCodexHome()
+/** Evaluates isolated Codex home, CLI version pin, and login state; reports `NOT_VERIFIED` when undesignated. */
+export function preflightChecks(expected, sourceEnv = process.env) {
+  const testCodexHome = resolveDedicatedTestCodexHome(sourceEnv)
   if (!testCodexHome) {
     return {
       blocked: {
-        status: 'BLOCKED',
+        status: 'NOT_VERIFIED',
         expected,
         actual: { testCodexHomeConfigured: false },
         versions: { node: process.version },
-        notes: 'Set CONDUCTABLE_TEST_CODEX_HOME to a dedicated authenticated test Codex home (never ~/.codex)',
+        notes: 'Set CONDUCTABLE_TEST_CODEX_HOME to a dedicated authenticated test Codex home (never ~/.codex or ambient CODEX_HOME/OPENAI_API_KEY)',
       },
     }
   }
-  const childEnv = { ...process.env, CODEX_HOME: testCodexHome }
+  if (!isReadableDirectory(testCodexHome)) {
+    return {
+      blocked: {
+        status: 'NOT_VERIFIED',
+        expected,
+        actual: { testCodexHomeConfigured: true, testCodexHomeReadableDir: false },
+        versions: { node: process.version },
+        notes: 'CONDUCTABLE_TEST_CODEX_HOME is missing, not a directory, or unreadable',
+      },
+    }
+  }
+  const childEnv = buildIsolatedSmokeCodexEnv(testCodexHome, sourceEnv)
   const cli = detectCodexCli(childEnv)
   if (!cli.available || !/logged in/i.test(cli.login)) {
     return {
       blocked: {
-        status: 'BLOCKED',
+        status: 'NOT_VERIFIED',
         expected,
         actual: { codexVersion: cli.version, loginStatus: cli.login },
         versions: { codexCli: cli.version, node: process.version },
@@ -203,7 +247,7 @@ function preflightChecks(expected) {
   if (cli.version !== PINNED_CODEX_VERSION) {
     return {
       blocked: {
-        status: 'BLOCKED',
+        status: 'NOT_VERIFIED',
         expected,
         actual: { codexVersion: cli.version, pinnedVersion: PINNED_CODEX_VERSION },
         versions: { codexCli: cli.version, node: process.version },

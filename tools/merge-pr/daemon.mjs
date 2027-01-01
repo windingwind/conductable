@@ -254,6 +254,12 @@ export async function runTrainDaemonCycle(options = {}) {
         merged: result.merged,
         evicted: result.evicted,
         skipped: result.skipped,
+        ...(result.appliedReviewerOverrides?.length
+          ? { appliedReviewerOverrides: result.appliedReviewerOverrides }
+          : {}),
+        ...(result.reviewerOverrideWarnings?.length
+          ? { reviewerOverrideWarnings: result.reviewerOverrideWarnings }
+          : {}),
         message: result.message,
       })
     }

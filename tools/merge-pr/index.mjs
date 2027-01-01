@@ -19,6 +19,8 @@
  * Zero external dependencies; git/gh are injectable for deterministic unit testing.
  */
 import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { applyReviewerOverrides, DEFAULT_TRAIN_DATA_DIR, readReviewerOverrides } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
 
 export { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR }
@@ -66,7 +68,7 @@ const NEED_LINE_RE = /^\s*NEED:/m
 const EXEC_TIMEOUT_MS = 30_000
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
-const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLES = ['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
@@ -74,9 +76,9 @@ const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 /** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0014). */
 const LANE_OWNERSHIP = {
   1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
-  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/'],
-  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/'],
-  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'scripts/test-install.mjs', 'scripts/lib/install-gate.mjs', 'scripts/lib/install-gate.test.ts', 'scripts/pack-all.mjs', 'tests/install/'],
+  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'docs/upstream-matrix.md'],
+  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'docs/upstream-matrix.md'],
+  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'scripts/test-install.mjs', 'scripts/lib/install-gate.mjs', 'scripts/lib/install-gate.test.ts', 'scripts/pack-all.mjs', 'tests/install/'],
   5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
   7: ['packages/channel-telegram/', 'packages/channel-discord/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
@@ -521,8 +523,13 @@ function verdictCoversAcceptedHead(entry, acceptedHeads) {
  * @param {ReadonlySet<string>} acceptedHeads
  * @returns {{ ok: boolean, reason?: string, approvedReviewers: string[] }}
  */
-export function evaluateVerdicts(pr, acceptedHeads) {
-  const requiredReviewers = selectRequiredReviewers(pr.files)
+export function evaluateVerdicts(pr, acceptedHeads, opts = {}) {
+  const baseRequired = selectRequiredReviewers(pr.files)
+  const overrideRes =
+    opts.reviewerOverrides && Number.isInteger(pr.number)
+      ? applyReviewerOverrides(pr.number, baseRequired, opts.reviewerOverrides)
+      : { reviewers: baseRequired, applied: [], warnings: [] }
+  const requiredReviewers = overrideRes.reviewers
   const entries = [
     ...(pr.reviews ?? [])
       .filter((r) => classifyReviewVerdict(r) !== 'comment')
@@ -546,7 +553,10 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       })),
   ]
 
-  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated
+  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated.
+  // A reviewer explicitly substituted out by a coordinator override is NOT re-added for historical/stale
+  // verdicts, unless they have an unresolved REQUEST-CHANGES on an accepted (current) head.
+  const replacedReviewers = new Set(overrideRes.applied.map((o) => o.replace))
   const askedSet = new Set(requiredReviewers)
   const byReviewer = new Map()
   const unattributedCurrent = []
@@ -554,12 +564,25 @@ export function evaluateVerdicts(pr, acceptedHeads) {
   for (const entry of entries) {
     const attribution = attributeReviewer(entry, requiredReviewers)
     if (attribution) {
-      askedSet.add(attribution.reviewer)
       const list = byReviewer.get(attribution.reviewer) ?? []
       list.push({ ...entry, explicit: attribution.explicit })
       byReviewer.set(attribution.reviewer, list)
+      if (!replacedReviewers.has(attribution.reviewer)) {
+        askedSet.add(attribution.reviewer)
+      }
     } else if (verdictCoversAcceptedHead(entry, acceptedHeads)) {
       unattributedCurrent.push(entry)
+    }
+  }
+
+  for (const replaced of replacedReviewers) {
+    const currentList = (byReviewer.get(replaced) ?? [])
+      .filter((e) => verdictCoversAcceptedHead(e, acceptedHeads))
+      .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
+    const latestCurrent = currentList.at(-1)
+    if (latestCurrent && latestCurrent.verdict === 'request-changes') {
+      byReviewer.set(replaced, currentList)
+      askedSet.add(replaced)
     }
   }
 
@@ -609,7 +632,13 @@ export function evaluateVerdicts(pr, acceptedHeads) {
         return Boolean(latest?.explicit) && Date.parse(latest.submittedAt) > latestUnattributedReqChangesAt
       })
     if (!allExplicitlyCleared) {
-      return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
+      return {
+        ok: false,
+        reason: 'open unattributed REQUEST-CHANGES on current head',
+        approvedReviewers: [],
+        appliedOverrides: overrideRes.applied,
+        overrideWarnings: overrideRes.warnings,
+      }
     }
   }
 
@@ -618,6 +647,8 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       ok: false,
       reason: `unmet reviewer gates: ${missingOrBlocked.join(', ')}`,
       approvedReviewers,
+      appliedOverrides: overrideRes.applied,
+      overrideWarnings: overrideRes.warnings,
     }
   }
 
@@ -626,6 +657,8 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       ok: false,
       reason: 'no APPROVE verdict covering current head (or conflict-free sync-merge parent)',
       approvedReviewers,
+      appliedOverrides: overrideRes.applied,
+      overrideWarnings: overrideRes.warnings,
     }
   }
 
@@ -642,11 +675,18 @@ export function evaluateVerdicts(pr, acceptedHeads) {
         ok: false,
         reason: `gate change approval must explicitly name affected gate files (${gateFiles.join(', ')})`,
         approvedReviewers,
+        appliedOverrides: overrideRes.applied,
+        overrideWarnings: overrideRes.warnings,
       }
     }
   }
 
-  return { ok: true, approvedReviewers }
+  return {
+    ok: true,
+    approvedReviewers,
+    appliedOverrides: overrideRes.applied,
+    overrideWarnings: overrideRes.warnings,
+  }
 }
 
 /** Creates the real `git` + `gh` adapter backed by `execFileSync`. */
@@ -1033,6 +1073,13 @@ export async function runMergePr(options) {
     }
   }
 
+  const trainDir = options.trainDir ?? (process.env.CONDUCTABLE_MERGE_TRAIN_DIR || DEFAULT_TRAIN_DATA_DIR)
+  const overridesData = options.reviewerOverrides
+    ? { overrides: options.reviewerOverrides, warnings: [] }
+    : readReviewerOverrides(options.reviewerOverridesFile ?? join(trainDir, 'reviewer-overrides.txt'))
+  for (const w of overridesData.warnings) log(`[merge-pr] warning: ${w}`)
+  const reviewerOverrides = overridesData.overrides
+
   const adapter = options.adapter ?? createLiveAdapter({ repo, baseBranch })
   const baseRef = `origin/${baseBranch}`
 
@@ -1066,7 +1113,7 @@ export async function runMergePr(options) {
     }
 
     const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-    const verdictResult = evaluateVerdicts(pr, acceptedHeads)
+    const verdictResult = evaluateVerdicts(pr, acceptedHeads, { reviewerOverrides })
     if (!verdictResult.ok) {
       return {
         ok: false,
@@ -1104,7 +1151,7 @@ export async function runMergePr(options) {
     if (initialStaticFailure) return initialStaticFailure
 
     const initialAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-    const initialVerdicts = evaluateVerdicts(pr, initialAccepted)
+    const initialVerdicts = evaluateVerdicts(pr, initialAccepted, { reviewerOverrides })
     if (!initialVerdicts.ok) {
       return {
         ok: false,
@@ -1152,7 +1199,7 @@ export async function runMergePr(options) {
 
       // Verify the update-branch merge carried over verdicts (conflict-free); fail fast if not
       const postUpdateAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-      const postUpdateVerdicts = evaluateVerdicts(pr, postUpdateAccepted)
+      const postUpdateVerdicts = evaluateVerdicts(pr, postUpdateAccepted, { reviewerOverrides })
       if (!postUpdateVerdicts.ok) {
         return {
           ok: false,
@@ -1250,7 +1297,7 @@ export async function runMergePr(options) {
     }
 
     const finalAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-    const finalVerdicts = evaluateVerdicts(pr, finalAccepted)
+    const finalVerdicts = evaluateVerdicts(pr, finalAccepted, { reviewerOverrides })
     if (!finalVerdicts.ok) {
       return {
         ok: false,
