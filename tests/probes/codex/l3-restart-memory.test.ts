@@ -13,6 +13,7 @@ import { hasRecallInTurn } from '../../integration/codex/p0-e-recall.js'
 import {
   checkL3CodexPreflight,
   createIsolatedCodexProvider,
+  formatProbeCommand,
   L3ProbeError,
   PINNED_CODEX_VERSION,
   waitForEvent,
@@ -23,11 +24,12 @@ const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const WORK_DIR = resolve(REPO_ROOT, 'artifacts/tmp/l3-codex-restart-memory')
 const LOG_DIR = resolve(WORK_DIR, 'logs')
 const CASE_ID = 'l3-restart-memory'
-const COMMAND = 'CONDUCTABLE_TEST_CODEX_HOME=/Volumes/xyw/deepseek-harness/test-homes/codex pnpm test:probes tests/probes/codex/l3-restart-memory.test.ts'
+const PROBE_FILE = 'tests/probes/codex/l3-restart-memory.test.ts'
 
 describe('L3(codex): real App Server process restart and non-trivial memory recall', () => {
   it('restarts the real Codex App Server process and recalls an unpredictable fact in the post-restart turn', async (ctx) => {
     const preflight = checkL3CodexPreflight()
+    const command = formatProbeCommand(PROBE_FILE, preflight.testCodexHome)
     const expected = {
       codexVersion: PINNED_CODEX_VERSION,
       generationBeforeRestart: 1,
@@ -43,7 +45,7 @@ describe('L3(codex): real App Server process restart and non-trivial memory reca
       writeL3Evidence({
         caseId: CASE_ID,
         status: 'NOT_VERIFIED',
-        command: COMMAND,
+        command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
         expected,
@@ -140,7 +142,7 @@ describe('L3(codex): real App Server process restart and non-trivial memory reca
       writeL3Evidence({
         caseId: CASE_ID,
         status,
-        command: COMMAND,
+        command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
         expected,

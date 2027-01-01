@@ -11,6 +11,7 @@ import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
 import {
   checkL3CodexPreflight,
   createIsolatedCodexProvider,
+  formatProbeCommand,
   L3ProbeError,
   PINNED_CODEX_VERSION,
   waitForEvent,
@@ -21,11 +22,12 @@ const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const WORK_DIR = resolve(REPO_ROOT, 'artifacts/tmp/l3-codex-interrupt-resume')
 const LOG_DIR = resolve(WORK_DIR, 'logs')
 const CASE_ID = 'l3-interrupt-resume'
-const COMMAND = 'CONDUCTABLE_TEST_CODEX_HOME=/Volumes/xyw/deepseek-harness/test-homes/codex pnpm test:probes tests/probes/codex/l3-interrupt-resume.test.ts'
+const PROBE_FILE = 'tests/probes/codex/l3-interrupt-resume.test.ts'
 
 describe('L3(codex): real-model interrupt and detach/resume', () => {
   it('interrupts an in-flight turn with interrupted outcome and resumes a detached thread', async (ctx) => {
     const preflight = checkL3CodexPreflight()
+    const command = formatProbeCommand(PROBE_FILE, preflight.testCodexHome)
     const expected = {
       codexVersion: PINNED_CODEX_VERSION,
       createAccepted: true,
@@ -41,7 +43,7 @@ describe('L3(codex): real-model interrupt and detach/resume', () => {
       writeL3Evidence({
         caseId: CASE_ID,
         status: 'NOT_VERIFIED',
-        command: COMMAND,
+        command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
         expected,
@@ -126,7 +128,7 @@ describe('L3(codex): real-model interrupt and detach/resume', () => {
       writeL3Evidence({
         caseId: CASE_ID,
         status,
-        command: COMMAND,
+        command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
         expected,

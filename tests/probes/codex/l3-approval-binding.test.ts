@@ -18,8 +18,10 @@ import { P0AProbeBroker } from './p0-a-broker.js'
 import {
   checkL3CodexPreflight,
   createIsolatedCodexProvider,
+  formatProbeCommand,
   L3ProbeError,
   PINNED_CODEX_VERSION,
+  verifyNativeApprovalPayloadAndDigest,
   waitForEvent,
   writeL3Evidence,
 } from './l3-codex-harness.js'
@@ -29,14 +31,18 @@ const MCP_BRIDGE_PATH = resolve(import.meta.dirname, 'p0-a-mcp-bridge.mjs')
 const WORK_DIR = resolve(REPO_ROOT, 'artifacts/tmp/l3-codex-approval-binding')
 const LOG_DIR = resolve(WORK_DIR, 'logs')
 const CASE_ID = 'l3-approval-binding'
-const COMMAND = 'CONDUCTABLE_TEST_CODEX_HOME=/Volumes/xyw/deepseek-harness/test-homes/codex pnpm test:probes tests/probes/codex/l3-approval-binding.test.ts'
+const PROBE_FILE = 'tests/probes/codex/l3-approval-binding.test.ts'
 
 describe('L3(codex): real-model native approval round trip with parameter binding', () => {
-  it('rejects tampered actionDigest and stale generation before accepting exact native approval', async (ctx) => {
+  it('verifies native payload arguments and digest sensitivity, rejects mismatched digest/generation, then accepts exact bound approval', async (ctx) => {
     const preflight = checkL3CodexPreflight()
+    const command = formatProbeCommand(PROBE_FILE, preflight.testCodexHome)
     const expected = {
       codexVersion: PINNED_CODEX_VERSION,
-      tamperedDigestRejected: true,
+      nativePayloadCarriesArgs: true,
+      digestSensitiveToTo: true,
+      digestSensitiveToBody: true,
+      mutatedArgDigestRejected: true,
       wrongGenerationRejected: true,
       sideEffectsBeforeApproval: 0,
       exactApprovalAccepted: true,
@@ -47,7 +53,7 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
       writeL3Evidence({
         caseId: CASE_ID,
         status: 'NOT_VERIFIED',
-        command: COMMAND,
+        command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
         expected,
@@ -127,16 +133,31 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
       expect(send.status).toBe('accepted')
 
       const pending = (await approvalOpened).request
+      const bindingCheck = verifyNativeApprovalPayloadAndDigest(
+        rawTraces,
+        pending.nativeRequestId,
+        'l3-approval-target',
+        'L3-BOUND-APPROVAL',
+      )
+      actual['nativePayloadCarriesArgs'] = bindingCheck.ok
+      if (!bindingCheck.ok) {
+        actual['bindingLimitation'] = bindingCheck.reason
+        throw new L3ProbeError('MISSING_APPROVAL_ARGS', bindingCheck.reason)
+      }
+      actual['digestSensitiveToTo'] = bindingCheck.digestSensitiveToTo
+      actual['digestSensitiveToBody'] = bindingCheck.digestSensitiveToBody
+      expect(bindingCheck.digestSensitiveToTo).toBe(true)
+      expect(bindingCheck.digestSensitiveToBody).toBe(true)
 
       const badDigest = await provider.execute(ref, {
         kind: 'resolveRequest',
         requestId: asRequestId('l3-ab-bad-digest'),
         nativeRequestId: pending.nativeRequestId,
-        actionDigest: `${pending.actionDigest}-tampered`,
+        actionDigest: bindingCheck.mutatedToDigest,
         generation: pending.generation,
         decision: { action: 'approve', decisionId: 'dec-bad-digest' },
       })
-      actual['tamperedDigestRejected'] = badDigest.status === 'rejected' && badDigest.error?.code === 'CONFLICT'
+      actual['mutatedArgDigestRejected'] = badDigest.status === 'rejected' && badDigest.error?.code === 'CONFLICT'
       expect(badDigest.status).toBe('rejected')
       expect(badDigest.error?.code).toBe('CONFLICT')
 
@@ -178,7 +199,7 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
       writeL3Evidence({
         caseId: CASE_ID,
         status,
-        command: COMMAND,
+        command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
         expected,

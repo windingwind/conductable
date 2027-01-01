@@ -7,13 +7,17 @@
  * to `artifacts/evidence/PROV-02/<timestamp>/`, and spawns isolated Codex App Server processes.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { relative, resolve } from 'node:path'
 import {
   asProviderInstanceId,
   type RuntimeEventV1,
 } from '../../../packages/api-v1/src/session/index.js'
+import {
+  computeActionDigest,
+  encodeWireRequestId,
+} from '../../../packages/provider-codex/src/domain/pending-requests.js'
 import {
   CodexRuntimeProvider,
   spawnCodexAppServer,
@@ -95,20 +99,47 @@ function readCodexVersion(): string | null {
   }
 }
 
-/** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME`, rejecting unset or `~/.codex`. */
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+/** Builds an isolated child environment pinned to `testCodexHome` without ambient API keys. */
+export function buildIsolatedCodexEnv(testCodexHome: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: testCodexHome }
+  delete env['OPENAI_API_KEY']
+  delete env['CODEX_API_KEY']
+  return env
+}
+
+/** Formats a sanitized invocation command for evidence manifests without leaking host paths. */
+export function formatProbeCommand(probeFile: string, testCodexHome: string | null): string {
+  return testCodexHome
+    ? `CONDUCTABLE_TEST_CODEX_HOME=<TEST_CODEX_HOME> pnpm test:probes ${probeFile}`
+    : `pnpm test:probes ${probeFile}`
+}
+
+/** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME`, rejecting unset, `null`, or `~/.codex` (including symlinks). */
 export function resolveDedicatedCodexHome(
-  rawEnv: string | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
+  rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
 ): string | null {
-  const trimmed = rawEnv?.trim()
+  if (rawEnv === null || rawEnv === undefined) return null
+  const trimmed = rawEnv.trim()
   if (!trimmed) return null
   const resolved = resolve(trimmed)
-  if (resolved === resolve(homedir(), '.codex')) return null
+  const userCodexHome = resolve(homedir(), '.codex')
+  if (resolved === userCodexHome || safeRealpath(resolved) === safeRealpath(userCodexHome)) {
+    return null
+  }
   return resolved
 }
 
 /** Verifies dedicated `CONDUCTABLE_TEST_CODEX_HOME`, pinned Codex CLI version, and login state. */
 export function checkL3CodexPreflight(
-  rawEnv: string | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
+  rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
 ): L3PreflightResult {
   const versions: L3VersionInfo = {
     node: process.version,
@@ -148,7 +179,7 @@ export function checkL3CodexPreflight(
   }
 
   const login = spawnSync('codex', ['login', 'status'], {
-    env: { ...process.env, CODEX_HOME: testCodexHome },
+    env: buildIsolatedCodexEnv(testCodexHome),
     encoding: 'utf8',
   })
   const loginOutput = `${login.stdout ?? ''}${login.stderr ?? ''}`.trim()
@@ -163,6 +194,76 @@ export function checkL3CodexPreflight(
   }
 
   return { ready: true, testCodexHome, versions }
+}
+
+/** Result of inspecting a native MCP approval request for argument presence and digest sensitivity. */
+export type NativeApprovalBindingCheck =
+  | {
+      readonly ok: true
+      readonly digestSensitiveToTo: boolean
+      readonly digestSensitiveToBody: boolean
+      readonly mutatedToDigest: string
+    }
+  | {
+      readonly ok: false
+      readonly reason: string
+    }
+
+/**
+ * Verifies that the captured native `mcpServer/elicitation/request` frame carries the intended
+ * `to` and `body` tool arguments and that `computeActionDigest` changes when mutating either key
+ * argument alone under the same method and incarnation.
+ */
+export function verifyNativeApprovalPayloadAndDigest(
+  rawTraces: readonly TraceFrame[],
+  nativeRequestId: string,
+  expectedTo: string,
+  expectedBodyFragment: string,
+): NativeApprovalBindingCheck {
+  const match = rawTraces.find((entry) => {
+    if (entry.dir !== 'in' || !entry.frame || typeof entry.frame !== 'object') return false
+    const frame = entry.frame as Record<string, unknown>
+    if (frame['method'] !== 'mcpServer/elicitation/request') return false
+    const id = frame['id']
+    if (typeof id !== 'number' && typeof id !== 'string') return false
+    return encodeWireRequestId(id) === nativeRequestId
+  })
+  if (!match) return { ok: false, reason: `Native elicitation frame not found for ${nativeRequestId}` }
+
+  const frame = match.frame as Record<string, unknown>
+  const params = frame['params'] as Record<string, unknown> | undefined
+  const meta = params?.['_meta'] as Record<string, unknown> | undefined
+  const toolParams = meta?.['tool_params'] as Record<string, unknown> | undefined
+  if (!params || !meta || !toolParams) {
+    return { ok: false, reason: 'Native approval payload lacks _meta.tool_params arguments' }
+  }
+  if (toolParams['to'] !== expectedTo) {
+    return { ok: false, reason: `Native approval payload to=${String(toolParams['to'])} does not match ${expectedTo}` }
+  }
+  if (typeof toolParams['body'] !== 'string' || !toolParams['body'].includes(expectedBodyFragment)) {
+    return { ok: false, reason: `Native approval payload body does not contain ${expectedBodyFragment}` }
+  }
+
+  const incarnation = 'binding-sensitivity-check'
+  const method = 'mcpServer/elicitation/request'
+  const baseDigest = computeActionDigest(method, params, incarnation)
+  const mutatedToParams = {
+    ...params,
+    _meta: { ...meta, tool_params: { ...toolParams, to: `${expectedTo}-other` } },
+  }
+  const mutatedBodyParams = {
+    ...params,
+    _meta: { ...meta, tool_params: { ...toolParams, body: `${toolParams['body']}-other` } },
+  }
+  const mutatedToDigest = computeActionDigest(method, mutatedToParams, incarnation)
+  const mutatedBodyDigest = computeActionDigest(method, mutatedBodyParams, incarnation)
+
+  return {
+    ok: true,
+    digestSensitiveToTo: mutatedToDigest !== baseDigest,
+    digestSensitiveToBody: mutatedBodyDigest !== baseDigest,
+    mutatedToDigest,
+  }
 }
 
 /** Writes `manifest.json` and optional redacted `<caseId>.trace.jsonl` under `artifacts/evidence/PROV-02/<ts>/`. */
@@ -270,7 +371,7 @@ export function createIsolatedCodexProvider(options: {
       const transport = spawnCodexAppServer({
         cwd: options.workDir,
         args: ['--log-dir', options.logDir, ...(options.extraArgs ?? [])],
-        env: { ...process.env, CODEX_HOME: options.testCodexHome },
+        env: buildIsolatedCodexEnv(options.testCodexHome),
       })
       activeTransport = transport
       return transport
