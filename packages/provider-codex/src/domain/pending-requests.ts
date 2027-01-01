@@ -57,7 +57,14 @@ function toJsonValue(value: unknown): JsonValue {
   if (typeof value === 'object') {
     const out: { [key: string]: JsonValue } = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) out[k] = toJsonValue(v)
+      if (v !== undefined) {
+        Object.defineProperty(out, k, {
+          value: toJsonValue(v),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
     }
     return out
   }

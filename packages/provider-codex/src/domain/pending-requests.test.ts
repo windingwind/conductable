@@ -34,6 +34,13 @@ describe('pending-requests', () => {
       .update(canonicalJson({ incarnationId: 'inc-1', method: 'm', params }))
       .digest('hex')
     expect(computeActionDigest('m', params, 'inc-1')).toBe(`sha256:${expectedHash}`)
+
+    // Preserves own JSON keys named "__proto__" without mutating intermediate object prototypes.
+    const protoParams = JSON.parse('{"arguments":{"__proto__":{"value":true}}}') as Record<string, unknown>
+    const expectedProtoHash = createHash('sha256')
+      .update(canonicalJson({ incarnationId: 'inc-1', method: 'm', params: protoParams as never }))
+      .digest('hex')
+    expect(computeActionDigest('m', protoParams, 'inc-1')).toBe(`sha256:${expectedProtoHash}`)
   })
 
   it('losslessly distinguishes numeric and string wire RequestIds (B1)', () => {

@@ -164,19 +164,21 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
       nativeApprovalBound: {
         decisionOpened: true,
         nativeRequestIdBound: true,
-        actionDigestMatchesCanonicalJson: true,
+        actionDigestBoundAndFormatted: true,
         actionDigestSensitiveToArgs: true,
         generationBound: true,
       },
       staleConflict: {
         staleRevisionConflict: true,
         staleDigestConflict: true,
+        resolveRequestCallsOnConflict: 0,
         sideEffectsOnConflict: 0,
       },
       applyOnce: {
         escalatedPreservingDecisionId: true,
         inDoubtNotAutoApproved: true,
         replayIdempotent: true,
+        resolveRequestCalls: 1,
         approvedDeliveries: 1,
         turnOutcome: 'completed',
       },
@@ -186,6 +188,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
         decisionApplyStateAfterRestart: 'not-applied',
         staleRespondRejectedAfterRestart: true,
         bridgeNotReplayedAfterRestart: true,
+        bridgeResolveRequestCallsAfterRestart: 0,
         oldNativeApprovalReuseRejected: true,
         sideEffectsAfterRestart: 0,
       },
@@ -256,9 +259,17 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
       void decService.handleSessionEvent(ev)
     })
 
+    const resolveRequestCallsByNativeId = new Map<string, number>()
+    const resolveCallCount = (nativeRequestId: string): number =>
+      resolveRequestCallsByNativeId.get(nativeRequestId) ?? 0
+
     const probeSessionPort: CodexDecisionSessionPort = {
       subscribe: (listener) => provider.subscribe(listener),
       async resolveRequest(input) {
+        resolveRequestCallsByNativeId.set(
+          input.nativeRequestId,
+          (resolveRequestCallsByNativeId.get(input.nativeRequestId) ?? 0) + 1,
+        )
         let settledResolve!: (ev: Extract<RuntimeEventV1, { kind: 'command.settled' }>) => void
         const settledPromise = new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((r) => {
           settledResolve = r
@@ -394,7 +405,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
       const nativeApprovalBound = {
         decisionOpened: opened1.status === 'pending' && opened1.domain === 'conductable_send_message',
         nativeRequestIdBound: opened1.nativeRequestId === pending1.nativeRequestId,
-        actionDigestMatchesCanonicalJson:
+        actionDigestBoundAndFormatted:
           opened1.actionDigest === pending1.actionDigest && isPayloadDigest(opened1.actionDigest),
         actionDigestSensitiveToArgs:
           bindingCheck.ok && bindingCheck.mapperDigestSensitiveToTo && bindingCheck.mapperDigestSensitiveToBody,
@@ -434,6 +445,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
       const staleConflict = {
         staleRevisionConflict: !staleRevRes.ok && staleRevRes.error.code === 'CONFLICT',
         staleDigestConflict: !staleDigestRes.ok && staleDigestRes.error.code === 'CONFLICT',
+        resolveRequestCallsOnConflict: resolveCallCount(pending1.nativeRequestId),
         sideEffectsOnConflict,
       }
       actual['staleConflict'] = staleConflict
@@ -467,6 +479,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
         escalatedPreservingDecisionId: escalated1.id === opened1.id && escalated1.currentStage === 1,
         inDoubtNotAutoApproved: inDoubtSkip.ok && inDoubtSkip.value.kind === 'skipped',
         replayIdempotent: replay1.ok && replay1.value.kind === 'replayed',
+        resolveRequestCalls: resolveCallCount(pending1.nativeRequestId),
         approvedDeliveries: deliveries1.length,
         turnOutcome: completed1.outcome,
       }
@@ -551,6 +564,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
         applyState: 'pending',
         decision: { action: 'approve', decisionId: opened2.id },
       })
+      const bridgeResolveRequestCallsAfterRestart = resolveCallCount(pending2.nativeRequestId)
 
       // Direct reuse of the pre-restart (nativeRequestId, actionDigest, generation) must be rejected.
       const rawReuseReceipt = await provider.execute(ref2, {
@@ -574,6 +588,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
           (bridgeAfterRestart.ok && bridgeAfterRestart.value.kind === 'skipped') ||
           (!bridgeAfterRestart.ok &&
             (bridgeAfterRestart.error.code === 'EXPIRED' || bridgeAfterRestart.error.code === 'CONFLICT')),
+        bridgeResolveRequestCallsAfterRestart,
         oldNativeApprovalReuseRejected:
           rawReuseReceipt.status === 'rejected' &&
           (rawReuseReceipt.error?.code === 'EXPIRED' || rawReuseReceipt.error?.code === 'CONFLICT'),
