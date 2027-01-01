@@ -581,6 +581,13 @@ export class MessagingRepository {
     if (emitted.length > 0) this.onInboxEvents?.(emitted)
   }
 
+  /** Update the target endpoint key of an `IN_DOUBT` delivery before attempting a backup transport failover. */
+  updateInDoubtEndpoint(deliveryId: DeliveryId, endpointRef: string, ts: number): void {
+    this.db
+      .prepare("UPDATE deliveries SET endpoint_ref = ?, updated_at = ? WHERE id = ? AND state = 'IN_DOUBT'")
+      .run(endpointRef, ts, deliveryId)
+  }
+
   /** List all deliveries currently in `IN_DOUBT` state for independent per-member reconciliation. */
   listInDoubt(): DeliveryV1[] {
     const rows = this.db

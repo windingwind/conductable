@@ -16,7 +16,7 @@
  * - Bot token redaction in errors, receipts, DTOs, and SQLite.
  * - Cordis plugin registration, fail-closed missing profileContext, and clean disposal.
  */
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -48,6 +48,7 @@ import {
   apply as applyDiscordPlugin,
   buildDiscordEndpointRef,
   createDiscordChannelRuntime,
+  createDiscordHttpClient,
   parseDiscordEndpointRef,
   resolveDiscordDbPath,
   verifyDiscordSignature,
@@ -163,6 +164,14 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       kind: 'delivered',
       externalReceiptId: 'dc_msg_201',
     })
+    // Reconciling del_dc_1 for a different account must NOT return account A's delivered receipt (Major 5).
+    const otherAddress: EndpointAddressV1 = {
+      providerId: 'discord',
+      accountId: '980000000000000099',
+      conversationId: 'dm_other',
+    }
+    expect((await runtime.transport.reconcile!('del_dc_1', otherAddress)).kind).toBe('in_doubt')
+
     expect(await runtime.transport.reconcile!('del_dc_2', address)).toEqual({
       kind: 'in_doubt',
       reason: 'discord gateway timeout',
@@ -178,6 +187,7 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       kind: 'delivered',
       externalReceiptId: 'dc_msg_201',
     })
+    expect((await restarted.transport.reconcile!('del_dc_1', otherAddress)).kind).toBe('in_doubt')
     expect(await restarted.transport.reconcile!('del_dc_2', address)).toEqual({
       kind: 'in_doubt',
       reason: 'discord gateway timeout',
@@ -214,6 +224,31 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     runtime.dispose()
     const rawDb = readFileSync(dbPath)
     expect(rawDb.includes(Buffer.from(botToken))).toBe(false)
+
+    // HTTP 200 with a malformed/canary id is treated as in_doubt and never stored in SQLite or receipt.
+    const httpClient = createDiscordHttpClient({
+      botToken,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ id: botToken }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch,
+    })
+    const dbPath2 = join(dir, 'discord-http-canary.sqlite')
+    const rt2 = createDiscordChannelRuntime({
+      appId: '120000000000000001',
+      dbPath: dbPath2,
+      apiClient: httpClient,
+      botTokenForRedaction: botToken,
+    })
+    const httpReceipts = await rt2.transport.deliver(
+      { providerId: 'discord', accountId: '980000000000000002', conversationId: 'dm_77' },
+      { wake: false, members: [{ deliveryId: 'del_dc_http_bad_id', message: makeMessage('m_bad', 'hi') }] },
+    )
+    expect(httpReceipts[0]?.receipt.kind).toBe('in_doubt')
+    expect(JSON.stringify(httpReceipts)).not.toContain(botToken)
+    rt2.dispose()
+    expect(readFileSync(dbPath2).includes(Buffer.from(botToken))).toBe(false)
   })
 
   it('enforces single-use assertions, Ed25519 signature check, bot rejection, dedupe, plain-text containment, and component callbacks', async () => {
@@ -461,9 +496,11 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     expect(decisionCalls).toHaveLength(0)
 
     // 6. Valid Ed25519 signature over full interaction JSON with fresh timestamp dispatches decision callback.
+    //    Unsigned sequence=9999 on the webhook interaction MUST NOT advance the gateway cursor (Major 3).
     const okIntRes = await runtime.handleInboundEvent(
       {
         kind: 'interaction',
+        sequence: 9999,
         interactionId: 'int_99',
         channelId: 'ch_admin_guild',
         guildId: 'guild_admin',
@@ -521,6 +558,242 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     expect(restarted.getLastSequence()).toBe(104)
     unregisterRestarted()
     restarted.dispose()
+  })
+
+  it('coalesces concurrent duplicate events, retains cursor on transient failure across reopen, and redacts secrets in forwarded inbound DTOs', async () => {
+    const dir = makeTempDir('dc-contract-race-')
+    const dbPath = join(dir, 'discord.sqlite')
+    const botToken = `dc-canary-inbound-${randomBytes(8).toString('hex')}`
+    const access = createTestAccessService()
+    const sentTexts: string[] = []
+    const callbackPayloads: DiscordDecisionCallbackInput[] = []
+    let holdGate: Promise<void> | undefined
+    let failHeldRequestId: string | undefined
+    let failAuthUnavailable = false
+    let failForbiddenRequestId: string | undefined
+
+    access.register('authority', {
+      async resolveBinding(endpoint) {
+        if (failAuthUnavailable) {
+          return fail(conductableError('UNAVAILABLE', 'authority temporarily unavailable'))
+        }
+        if (endpoint.endpointRef === 'discord:120000000000000001:980000000000000002') {
+          return ok({ bindingId: 'b_dc_1', participantId: 'p_human_b', epoch: 1 })
+        }
+        return fail(conductableError('NOT_FOUND', 'no binding'))
+      },
+      isBindingActive: () => true,
+      ownerParticipant: () => 'p_owner',
+      authorize: async () => ok(undefined),
+      onBindingInvalidated: () => () => {},
+    })
+    access.register('view', {
+      kind: 'messaging',
+      open: () => ({
+        query: async () => fail(conductableError('UNAVAILABLE', 'not used')),
+        command: async (name, input) => {
+          if (name === 'send') {
+            const req = input as SendRequestV1
+            if (failHeldRequestId === req.requestId && holdGate) {
+              await holdGate
+              return fail(conductableError('UNAVAILABLE', 'transient outbox failure'))
+            }
+            if (failForbiddenRequestId === req.requestId) {
+              return fail(conductableError('FORBIDDEN', 'terminal policy denial'))
+            }
+            await new Promise(r => setTimeout(r, 15))
+            const first = req.content[0]
+            sentTexts.push(first?.kind === 'text' ? first.text : '')
+            return ok({
+              message: makeMessage('m_dc_c', first?.kind === 'text' ? first.text : ''),
+              delivery: {
+                id: 'd_dc_c',
+                messageId: 'm_dc_c',
+                recipientId: req.to,
+                state: 'accepted',
+                attempts: 0,
+                createdAt: '2027-01-01T00:00:00.000Z' as IsoTimestamp,
+                updatedAt: '2027-01-01T00:00:00.000Z' as IsoTimestamp,
+              },
+            } as never)
+          }
+          return fail(conductableError('UNAVAILABLE', 'not used'))
+        },
+        subscribe: () => () => {},
+      }),
+    })
+
+    const runtime = createDiscordChannelRuntime({
+      appId: '120000000000000001',
+      dbPath,
+      apiClient: new FakeDiscordApiClient(),
+      access,
+      botTokenForRedaction: botToken,
+      defaultTargetParticipantId: 'p_agent',
+      defaultScopeId: 'scope_team',
+      onDecisionCallback: async (_client, input) => {
+        await new Promise(r => setTimeout(r, 15))
+        callbackPayloads.push(input)
+        return ok(undefined)
+      },
+    })
+    const unreg = access.register('ingress', runtime.ingressVerifier)
+
+    // 1. Concurrent identical messages emit only one messaging.send and scrub embedded canary secrets.
+    const msgEvent: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 200,
+      messageId: 'dc_race_msg_1',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: `leak attempt ${botToken}`,
+    }
+    const [m1, m2] = await Promise.all([
+      runtime.handleInboundEvent(msgEvent),
+      runtime.handleInboundEvent(msgEvent),
+    ])
+    expect([m1.kind, m2.kind].toSorted()).toEqual(['dispatched', 'duplicate'])
+    expect(sentTexts).toHaveLength(1)
+    expect(sentTexts[0]).not.toContain(botToken)
+    expect(sentTexts[0]).toContain('[REDACTED]')
+
+    // 2. Concurrent identical component interactions emit only one decision callback and scrub reason.
+    const intEvent: DiscordInboundEvent = {
+      kind: 'interaction',
+      interactionId: 'dc_race_int_1',
+      user: { id: '980000000000000002', bot: false },
+      customId: JSON.stringify({
+        decisionId: 'dec_race',
+        revision: 1,
+        actionDigest: 'sha256:r',
+        action: 'deny',
+        reason: `secret ${botToken}`,
+      }),
+    }
+    const [c1, c2] = await Promise.all([
+      runtime.handleInboundEvent(intEvent),
+      runtime.handleInboundEvent(intEvent),
+    ])
+    expect([c1.kind, c2.kind].toSorted()).toEqual(['dispatched', 'duplicate'])
+    expect(callbackPayloads).toHaveLength(1)
+    expect(JSON.stringify(callbackPayloads[0])).not.toContain(botToken)
+    expect(runtime.getLastSequence()).toBe(200)
+
+    // 2b. Callbacks containing configured secrets in decisionId or actionDigest are rejected before handler invocation.
+    const badDecisionIdInt = await runtime.handleInboundEvent({
+      kind: 'interaction',
+      interactionId: 'dc_secret_dec_id',
+      user: { id: '980000000000000002', bot: false },
+      customId: JSON.stringify({
+        decisionId: botToken,
+        revision: 1,
+        actionDigest: 'sha256:ok',
+        action: 'approve',
+      }),
+    })
+    expect(badDecisionIdInt.kind).toBe('rejected')
+    const badDigestInt = await runtime.handleInboundEvent({
+      kind: 'interaction',
+      interactionId: 'dc_secret_digest',
+      user: { id: '980000000000000002', bot: false },
+      customId: JSON.stringify({
+        decisionId: 'dec_ok',
+        revision: 1,
+        actionDigest: botToken,
+        action: 'approve',
+      }),
+    })
+    expect(badDigestInt.kind).toBe('rejected')
+    expect(callbackPayloads).toHaveLength(1)
+
+    // 3. Concurrent in-flight race: hold sequence 201 until sequence 202 succeeds, then fail 201 with UNAVAILABLE.
+    //    Resume cursor must stay at 200 across reopen; retrying 201 advances cursor to 202 while 202 is deduplicated.
+    let releaseHeld!: () => void
+    holdGate = new Promise<void>(resolve => {
+      releaseHeld = resolve
+    })
+    failHeldRequestId = 'ch:dc:dc_transient_fail_1'
+
+    const failedEvent: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 201,
+      messageId: 'dc_transient_fail_1',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'held then fails transiently',
+    }
+    const laterEvent: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 202,
+      messageId: 'dc_later_ok_1',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'later message succeeds while 201 is still in flight',
+    }
+
+    const p201 = runtime.handleInboundEvent(failedEvent)
+    await new Promise(r => setTimeout(r, 10))
+    expect((await runtime.handleInboundEvent(laterEvent)).kind).toBe('dispatched')
+    expect(runtime.getLastSequence()).toBe(200)
+    releaseHeld()
+    const failRes = await p201
+    expect(failRes.kind).toBe('rejected')
+    expect(runtime.getLastSequence()).toBe(200)
+
+    failHeldRequestId = undefined
+    holdGate = undefined
+    const countBeforeReopen = sentTexts.length
+    unreg()
+    runtime.dispose()
+
+    const reopened = createDiscordChannelRuntime({
+      appId: '120000000000000001',
+      dbPath,
+      apiClient: new FakeDiscordApiClient(),
+      access,
+      botTokenForRedaction: botToken,
+      defaultTargetParticipantId: 'p_agent',
+      defaultScopeId: 'scope_team',
+    })
+    const unreg2 = access.register('ingress', reopened.ingressVerifier)
+    expect(reopened.getLastSequence()).toBe(200)
+    expect((await reopened.handleInboundEvent(failedEvent)).kind).toBe('dispatched')
+    expect(reopened.getLastSequence()).toBe(202)
+    expect((await reopened.handleInboundEvent(laterEvent)).kind).toBe('duplicate')
+    expect(sentTexts).toHaveLength(countBeforeReopen + 1)
+
+    // 4. Transient UNAVAILABLE during authentication on 203 blocks 204 from advancing cursor;
+    //    terminal FORBIDDEN on retry of 203 unblocks cursor to 204 (never wedged).
+    failAuthUnavailable = true
+    const authFail203: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 203,
+      messageId: 'dc_auth_fail_203',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'auth unavailable then forbidden',
+    }
+    expect((await reopened.handleInboundEvent(authFail203)).kind).toBe('rejected')
+    failAuthUnavailable = false
+    const ok204: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 204,
+      messageId: 'dc_ok_204',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'ok 204 behind 203',
+    }
+    expect((await reopened.handleInboundEvent(ok204)).kind).toBe('dispatched')
+    expect(reopened.getLastSequence()).toBe(202)
+
+    // Retry 203 hits terminal FORBIDDEN -> clears pending 203 and advances cursor to 204.
+    failForbiddenRequestId = 'ch:dc:dc_auth_fail_203'
+    expect((await reopened.handleInboundEvent(authFail203)).kind).toBe('rejected')
+    failForbiddenRequestId = undefined
+    expect(reopened.getLastSequence()).toBe(204)
+
+    unreg2()
+    reopened.dispose()
   })
 
   it('registers ingress and transport via Cordis plugin and fails closed when profileContext is missing', () => {

@@ -75,14 +75,15 @@ export class DiscordChannelStore {
     this.db.exec('PRAGMA synchronous = NORMAL;')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS outbound_correlations (
-        delivery_id TEXT PRIMARY KEY,
+        delivery_id TEXT NOT NULL,
         endpoint_ref TEXT NOT NULL,
         external_message_id TEXT,
         status TEXT NOT NULL,
         retryable INTEGER NOT NULL DEFAULT 0,
         error_code TEXT,
         reason TEXT,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (delivery_id, endpoint_ref)
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS inbound_dedupe (
@@ -96,17 +97,24 @@ export class DiscordChannelStore {
         value TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS unresolved_cursors (
+        cursor_key TEXT NOT NULL,
+        cursor_value INTEGER NOT NULL,
+        event_id TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL,
+        PRIMARY KEY (cursor_key, cursor_value)
+      ) STRICT;
     `)
   }
 
-  /** Record or update an outbound delivery correlation entry. */
+  /** Record or update an outbound delivery correlation entry keyed by `(deliveryId, endpointRef)`. */
   recordCorrelation(row: DiscordOutboundCorrelationRow): void {
     this.db
       .prepare(
         `INSERT INTO outbound_correlations (delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(delivery_id) DO UPDATE SET
-           endpoint_ref = excluded.endpoint_ref,
+         ON CONFLICT(delivery_id, endpoint_ref) DO UPDATE SET
            external_message_id = excluded.external_message_id,
            status = excluded.status,
            retryable = excluded.retryable,
@@ -126,14 +134,14 @@ export class DiscordChannelStore {
       )
   }
 
-  /** Look up a persisted outbound delivery correlation by `deliveryId`. */
-  getCorrelation(deliveryId: string): DiscordOutboundCorrelationRow | undefined {
+  /** Look up a persisted outbound delivery correlation by `(deliveryId, endpointRef)`. */
+  getCorrelation(deliveryId: string, endpointRef: string): DiscordOutboundCorrelationRow | undefined {
     const raw = this.db
       .prepare(
         `SELECT delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, updated_at
-         FROM outbound_correlations WHERE delivery_id = ?`,
+         FROM outbound_correlations WHERE delivery_id = ? AND endpoint_ref = ?`,
       )
-      .get(deliveryId) as Record<string, unknown> | undefined
+      .get(deliveryId, endpointRef) as Record<string, unknown> | undefined
     if (!raw) return undefined
     return {
       deliveryId: String(raw['delivery_id']),
@@ -171,6 +179,99 @@ export class DiscordChannelStore {
            )`,
         )
         .run(excess)
+    }
+  }
+
+  /**
+   * Record an in-flight / unresolved inbound event at `cursor` BEFORE awaiting dispatch so
+   * concurrent later successes (or host crashes mid-flight) cannot advance the resume cursor past
+   * this event until it settles.
+   */
+  recordInboundPending(
+    eventId: string,
+    recordedAt: number,
+    cursor?: { readonly key: string; readonly value: number },
+  ): void {
+    if (cursor === undefined) return
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO unresolved_cursors (cursor_key, cursor_value, event_id, recorded_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(cursor.key, cursor.value, eventId, recordedAt)
+  }
+
+  /**
+   * Clear a pending cursor entry for a permanently rejected (non-retryable) event and advance
+   * the safe resume cursor if later settled events were waiting behind it.
+   */
+  clearInboundPending(
+    processedAt: number,
+    cursor?: { readonly key: string; readonly value: number },
+  ): void {
+    if (cursor === undefined) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare('DELETE FROM unresolved_cursors WHERE cursor_key = ? AND cursor_value = ?')
+        .run(cursor.key, cursor.value)
+      const maxKey = `max_settled:${cursor.key}`
+      const maxSettled = Number(this.getCursor(maxKey) ?? '-1')
+      if (maxSettled >= 0) {
+        const minRow = this.db
+          .prepare('SELECT MIN(cursor_value) AS min_unres FROM unresolved_cursors WHERE cursor_key = ?')
+          .get(cursor.key) as { min_unres: number | null }
+        const safeTarget =
+          minRow.min_unres === null ? maxSettled : Math.min(maxSettled, minRow.min_unres - 1)
+        const prevSafe = Number(this.getCursor(cursor.key) ?? '-1')
+        if (safeTarget > prevSafe) {
+          this.setCursor(cursor.key, String(safeTarget), processedAt)
+        }
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  /**
+   * Atomically record a processed inbound event ID and (optionally) advance the safe monotonic
+   * resume cursor inside a single SQLite transaction, never advancing past any unresolved earlier
+   * cursor in `unresolved_cursors`. Called only after command dispatch succeeds.
+   */
+  recordInboundSuccess(
+    eventId: string,
+    requestId: string,
+    processedAt: number,
+    cursor?: { readonly key: string; readonly value: number },
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.recordInboundEvent(eventId, requestId, processedAt)
+      if (cursor !== undefined) {
+        this.db
+          .prepare('DELETE FROM unresolved_cursors WHERE cursor_key = ? AND cursor_value = ?')
+          .run(cursor.key, cursor.value)
+        const maxKey = `max_settled:${cursor.key}`
+        const prevMax = Number(this.getCursor(maxKey) ?? '-1')
+        const nextMax = Math.max(prevMax, cursor.value)
+        this.setCursor(maxKey, String(nextMax), processedAt)
+
+        const minRow = this.db
+          .prepare('SELECT MIN(cursor_value) AS min_unres FROM unresolved_cursors WHERE cursor_key = ?')
+          .get(cursor.key) as { min_unres: number | null }
+        const safeTarget =
+          minRow.min_unres === null ? nextMax : Math.min(nextMax, minRow.min_unres - 1)
+        const prevSafe = Number(this.getCursor(cursor.key) ?? '-1')
+        if (safeTarget > prevSafe) {
+          this.setCursor(cursor.key, String(safeTarget), processedAt)
+        }
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
     }
   }
 

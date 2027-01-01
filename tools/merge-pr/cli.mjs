@@ -3,17 +3,18 @@
  * CLI entrypoint for `tools/merge-pr` (owner decision D303 guarded merge train).
  *
  * Subcommands:
- *   node tools/merge-pr/cli.mjs enqueue <N> [--coordinator] [--confirm-needs-resolved] [--train-dir <path>]
- *   node tools/merge-pr/cli.mjs dequeue <N> [--train-dir <path>]
- *   node tools/merge-pr/cli.mjs queue [--train-dir <path>]
- *   node tools/merge-pr/cli.mjs daemon [--dry-run] [--train-dir <path>] [--ci-timeout-min 45]
- *   node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--dry-run] [--coordinator] [--ci-timeout-min 45]
- *   node tools/merge-pr/cli.mjs <N> [--dry-run] [--coordinator] [--confirm-needs-resolved] [--ci-timeout-min 45]
+ *   node tools/merge-pr/cli.mjs enqueue <N> [--base integration/m2|integration/w2] [--coordinator] [--confirm-needs-resolved] [--train-dir <path>]
+ *   node tools/merge-pr/cli.mjs dequeue <N> [--base integration/m2|integration/w2] [--train-dir <path>]
+ *   node tools/merge-pr/cli.mjs queue [--base integration/m2|integration/w2] [--train-dir <path>]
+ *   node tools/merge-pr/cli.mjs daemon [--base integration/m2|integration/w2] [--dry-run] [--train-dir <path>] [--ci-timeout-min 45]
+ *   node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--base integration/m2|integration/w2] [--dry-run] [--coordinator] [--ci-timeout-min 45]
+ *   node tools/merge-pr/cli.mjs <N> [--base integration/m2|integration/w2] [--dry-run] [--coordinator] [--confirm-needs-resolved] [--ci-timeout-min 45]
  */
-import { join, resolve } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { resolve } from 'node:path'
 import { runBatchMergeTrain } from './batch.mjs'
 import { runTrainDaemonCycle } from './daemon.mjs'
-import { DEFAULT_TRAIN_LOCK_DIR, runMergePr } from './index.mjs'
+import { AUTHORIZED_BASES, DEFAULT_TRAIN_LOCK_DIR, isAuthorizedBase, M2_BASE, runMergePr } from './index.mjs'
 import {
   DEFAULT_TRAIN_DATA_DIR,
   dequeuePr,
@@ -22,6 +23,7 @@ import {
   orderQueuedEntries,
   readPriorityConfig,
   readPriorityList,
+  resolvePriorityFileForBase,
 } from './queue.mjs'
 
 /** @param {readonly string[]} argv */
@@ -38,7 +40,7 @@ function parseArgs(argv) {
   let coordinator = false
   let confirmNeedsResolved = false
   let repo = 'windingwind/conductable'
-  let baseBranch = 'integration/m2'
+  let baseBranch = null
   let trainDir = process.env.CONDUCTABLE_MERGE_TRAIN_DIR || DEFAULT_TRAIN_DATA_DIR
   let lockDir = process.env.CONDUCTABLE_MERGE_TRAIN_LOCK || DEFAULT_TRAIN_LOCK_DIR
   let ciTimeoutMs = 45 * 60_000
@@ -89,10 +91,10 @@ function parseArgs(argv) {
 
   if ((command === 'single' || command === 'enqueue' || command === 'dequeue') && prNumbers.length !== 1) {
     throw new RangeError(
-      'Usage: node tools/merge-pr/cli.mjs <enqueue|dequeue> <PR-number> [--coordinator] [--train-dir <path>]\n' +
-        '       node tools/merge-pr/cli.mjs <queue|daemon> [--dry-run] [--train-dir <path>]\n' +
-        '       node tools/merge-pr/cli.mjs <PR-number> [--dry-run] [--coordinator]\n' +
-        '       node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--dry-run] [--coordinator]',
+      'Usage: node tools/merge-pr/cli.mjs <enqueue|dequeue> <PR-number> [--base integration/m2|integration/w2] [--coordinator] [--train-dir <path>]\n' +
+        '       node tools/merge-pr/cli.mjs <queue|daemon> [--base integration/m2|integration/w2] [--dry-run] [--train-dir <path>]\n' +
+        '       node tools/merge-pr/cli.mjs <PR-number> [--base integration/m2|integration/w2] [--dry-run] [--coordinator]\n' +
+        '       node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--base integration/m2|integration/w2] [--dry-run] [--coordinator]',
     )
   }
 
@@ -112,40 +114,71 @@ function parseArgs(argv) {
   }
 }
 
+/** @param {number} prNumber @param {string} repo */
+function detectPrBaseBranch(prNumber, repo) {
+  const out = execFileSync(
+    'gh',
+    ['pr', 'view', String(prNumber), '--repo', repo, '--json', 'baseRefName', '--jq', '.baseRefName'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 },
+  ).trim()
+  if (!out) throw new Error(`Unable to determine base branch for PR #${prNumber}`)
+  return out
+}
+
 try {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.command === 'enqueue') {
+    const resolvedBase = opts.baseBranch ?? detectPrBaseBranch(opts.prNumber, opts.repo)
+    if (!isAuthorizedBase(resolvedBase)) {
+      throw new RangeError(
+        `Refusing enqueue for PR #${opts.prNumber}: base branch "${resolvedBase}" is not allowlisted (allowed: ${AUTHORIZED_BASES.join(', ')})`,
+      )
+    }
     const entry = enqueuePr({
       prNumber: opts.prNumber,
+      baseBranch: resolvedBase,
       coordinator: opts.coordinator,
       confirmNeedsResolved: opts.confirmNeedsResolved,
       trainDir: opts.trainDir,
     })
-    process.stdout.write(`enqueued #${entry.prNumber}${entry.coordinator ? ' (--coordinator)' : ''} at ${entry.enqueuedAt}\n`)
+    process.stdout.write(
+      `enqueued #${entry.prNumber} (${entry.baseBranch})${entry.coordinator ? ' (--coordinator)' : ''} at ${entry.enqueuedAt}\n`,
+    )
     process.exit(0)
   }
   if (opts.command === 'dequeue') {
-    const removed = dequeuePr({ prNumber: opts.prNumber, trainDir: opts.trainDir })
+    const removed = dequeuePr({ prNumber: opts.prNumber, baseBranch: opts.baseBranch ?? undefined, trainDir: opts.trainDir })
     process.stdout.write(removed ? `dequeued #${opts.prNumber}\n` : `#${opts.prNumber} was not queued\n`)
     process.exit(0)
   }
   if (opts.command === 'queue') {
-    const entries = listQueuedEntries(opts.trainDir)
-    const priority = readPriorityList(join(opts.trainDir, 'priority.txt'))
-    const ordered = orderQueuedEntries(entries, priority)
-    process.stdout.write(`${JSON.stringify({ priority, ordered }, null, 2)}\n`)
+    const bases = opts.baseBranch ? [opts.baseBranch] : AUTHORIZED_BASES
+    const queues = {}
+    for (const base of bases) {
+      const entries = listQueuedEntries(opts.trainDir, base)
+      const priority = readPriorityList(resolvePriorityFileForBase(opts.trainDir, base))
+      queues[base] = { priority, ordered: orderQueuedEntries(entries, priority) }
+    }
+    process.stdout.write(`${JSON.stringify(queues, null, 2)}\n`)
     process.exit(0)
   }
   if (opts.command === 'daemon') {
-    const result = await runTrainDaemonCycle(opts)
+    const daemonOpts = opts.baseBranch ? { ...opts, baseBranch: opts.baseBranch } : { ...opts, baseBranch: undefined }
+    const result = await runTrainDaemonCycle(daemonOpts)
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     process.exit(0)
   }
-  const priorityCfg = readPriorityConfig(join(opts.trainDir, 'priority.txt'))
+  const effectiveBase = opts.baseBranch ?? M2_BASE
+  const priorityCfg = readPriorityConfig(resolvePriorityFileForBase(opts.trainDir, effectiveBase))
   const result =
     opts.command === 'batch'
-      ? await runBatchMergeTrain({ ...opts, allowHostSkip: priorityCfg.allowHostSkip, priorityNumbers: priorityCfg.priorityNumbers })
-      : await runMergePr(opts)
+      ? await runBatchMergeTrain({
+          ...opts,
+          baseBranch: effectiveBase,
+          allowHostSkip: priorityCfg.allowHostSkip,
+          priorityNumbers: priorityCfg.priorityNumbers,
+        })
+      : await runMergePr({ ...opts, baseBranch: effectiveBase })
   if (result.ok) {
     process.stdout.write(`${result.message}\n`)
     process.exit(0)

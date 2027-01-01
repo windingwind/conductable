@@ -243,6 +243,7 @@ export function createDiscordChannelRuntime(
   const ingressVerifier = assertions.createVerifier(ingressId)
   const secretsToRedact = options.botTokenForRedaction ? [options.botTokenForRedaction] : []
   const scrub = (text: string) => redactDiscordSecrets(text, secretsToRedact)
+  const inFlight = new Map<string, Promise<void>>()
 
   const transport: EndpointTransportV1 = {
     id: 'discord',
@@ -252,7 +253,7 @@ export function createDiscordChannelRuntime(
       const receipts: MemberReceiptV1[] = []
 
       for (const member of outbound.members) {
-        const existing = store.getCorrelation(member.deliveryId)
+        const existing = store.getCorrelation(member.deliveryId, endpointRef)
         if (existing?.status === 'delivered') {
           receipts.push({
             deliveryId: member.deliveryId,
@@ -271,20 +272,40 @@ export function createDiscordChannelRuntime(
 
         const now = clock()
         if (sendRes.kind === 'ok') {
-          store.recordCorrelation({
-            deliveryId: member.deliveryId,
-            endpointRef,
-            externalMessageId: sendRes.messageId,
-            status: 'delivered',
-            retryable: false,
-            errorCode: null,
-            reason: null,
-            updatedAt: now,
-          })
-          receipts.push({
-            deliveryId: member.deliveryId,
-            receipt: { kind: 'delivered', externalReceiptId: sendRes.messageId },
-          })
+          const validId =
+            sendRes.messageId.length > 0 && scrub(sendRes.messageId) === sendRes.messageId
+          if (!validId) {
+            const safeReason = 'discord sendMessage returned malformed or unsafe message id'
+            store.recordCorrelation({
+              deliveryId: member.deliveryId,
+              endpointRef,
+              externalMessageId: null,
+              status: 'in_doubt',
+              retryable: false,
+              errorCode: null,
+              reason: safeReason,
+              updatedAt: now,
+            })
+            receipts.push({
+              deliveryId: member.deliveryId,
+              receipt: { kind: 'in_doubt', reason: safeReason },
+            })
+          } else {
+            store.recordCorrelation({
+              deliveryId: member.deliveryId,
+              endpointRef,
+              externalMessageId: sendRes.messageId,
+              status: 'delivered',
+              retryable: false,
+              errorCode: null,
+              reason: null,
+              updatedAt: now,
+            })
+            receipts.push({
+              deliveryId: member.deliveryId,
+              receipt: { kind: 'delivered', externalReceiptId: sendRes.messageId },
+            })
+          }
         } else if (sendRes.kind === 'timeout' || sendRes.status >= 500) {
           const safeReason = scrub(sendRes.message)
           store.recordCorrelation({
@@ -325,10 +346,11 @@ export function createDiscordChannelRuntime(
       return receipts
     },
 
-    async reconcile(deliveryId: DeliveryId, _address: EndpointAddressV1): Promise<DeliveryReceiptV1> {
-      const existing = store.getCorrelation(deliveryId)
+    async reconcile(deliveryId: DeliveryId, address: EndpointAddressV1): Promise<DeliveryReceiptV1> {
+      const endpointRef = `discord:${options.appId}:${address.accountId}`
+      const existing = store.getCorrelation(deliveryId, endpointRef)
       if (!existing) {
-        return { kind: 'in_doubt', reason: 'no persisted discord correlation for deliveryId' }
+        return { kind: 'in_doubt', reason: 'no persisted discord correlation for deliveryId and endpoint' }
       }
       if (existing.status === 'delivered') {
         return {
@@ -430,136 +452,177 @@ export function createDiscordChannelRuntime(
       event.kind === 'interaction'
         ? `ch:dc:int:${effectiveInteractionId!}`
         : `ch:dc:${event.messageId}`
+    // Webhook interactions never advance the gateway sequence cursor; only gateway messages do.
+    const cursor =
+      event.kind === 'message' && event.sequence !== undefined
+        ? { key: 'last_sequence', value: event.sequence }
+        : undefined
 
+    // Serialize concurrent calls for the same eventId so only one command can be emitted.
+    while (inFlight.has(eventId)) {
+      await inFlight.get(eventId)
+    }
     if (store.hasInboundEvent(eventId)) {
       return { kind: 'duplicate', eventId }
     }
 
-    if (!effectiveSender || effectiveSender.bot) {
-      return {
-        kind: 'rejected',
-        code: 'FORBIDDEN',
-        externalNotice: GENERIC_AUTH_REFUSAL,
-        message: 'missing or bot-authored Discord sender rejected',
-      }
-    }
-
-    let endpointRef: EndpointRef
-    try {
-      endpointRef = buildDiscordEndpointRef(options.appId, effectiveSender.id)
-    } catch (err) {
-      return {
-        kind: 'rejected',
-        code: 'INVALID',
-        externalNotice: GENERIC_AUTH_REFUSAL,
-        message: scrub(err instanceof Error ? err.message : 'invalid Discord user identity'),
-      }
-    }
-
-    if (!options.access) {
-      return {
-        kind: 'rejected',
-        code: 'UNAVAILABLE',
-        externalNotice: 'Service temporarily unavailable.',
-        message: 'AccessServiceV1 is not available',
-      }
-    }
-
-    const assertion = assertions.mint(endpointRef)
-    const authRes = await options.access.authenticate({
-      kind: 'channelIdentity',
-      ingressId,
-      assertion,
+    let releaseInFlight!: () => void
+    const flightPromise = new Promise<void>(resolve => {
+      releaseInFlight = resolve
     })
-    if (!authRes.ok) {
-      const externalNotice =
-        authRes.error.code === 'NOT_FOUND' || authRes.error.code === 'FORBIDDEN'
-          ? GENERIC_AUTH_REFUSAL
-          : 'Service temporarily unavailable.'
-      return {
-        kind: 'rejected',
-        code: authRes.error.code,
-        externalNotice,
-        message: scrub(authRes.error.message),
-      }
-    }
+    inFlight.set(eventId, flightPromise)
 
-    const client = authRes.value
-    const now = clock()
-    if (event.sequence !== undefined) {
-      const prevSeq = Number(store.getCursor('last_sequence') ?? '-1')
-      if (event.sequence > prevSeq) {
-        store.setCursor('last_sequence', String(event.sequence), now)
+    try {
+      if (!effectiveSender || effectiveSender.bot) {
+        return {
+          kind: 'rejected',
+          code: 'FORBIDDEN',
+          externalNotice: GENERIC_AUTH_REFUSAL,
+          message: 'missing or bot-authored Discord sender rejected',
+        }
       }
-    }
 
-    if (event.kind === 'interaction') {
-      const parsed = parseDecisionCustomId(requestId, effectiveCustomId!)
-      if (!parsed) {
+      let endpointRef: EndpointRef
+      try {
+        endpointRef = buildDiscordEndpointRef(options.appId, effectiveSender.id)
+      } catch (err) {
         return {
           kind: 'rejected',
           code: 'INVALID',
-          externalNotice: 'Invalid action payload.',
-          message: 'malformed Discord component interaction payload',
+          externalNotice: GENERIC_AUTH_REFUSAL,
+          message: scrub(err instanceof Error ? err.message : 'invalid Discord user identity'),
         }
       }
-      if (!options.onDecisionCallback) {
+
+      const now = clock()
+      // Record pending cursor BEFORE any async auth/dispatch so concurrent later successes
+      // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
+      store.recordInboundPending(eventId, now, cursor)
+
+      if (!options.access) {
         return {
           kind: 'rejected',
           code: 'UNAVAILABLE',
-          externalNotice: 'Decision service is currently unavailable.',
-          message: 'coordination decision handler is not configured',
+          externalNotice: 'Service temporarily unavailable.',
+          message: 'AccessServiceV1 is not available',
         }
       }
-      const cbRes = await options.onDecisionCallback(client, parsed)
-      if (!cbRes.ok) {
+
+      const assertion = assertions.mint(endpointRef)
+      const authRes = await options.access.authenticate({
+        kind: 'channelIdentity',
+        ingressId,
+        assertion,
+      })
+      if (!authRes.ok) {
+        if (authRes.error.code !== 'UNAVAILABLE' && authRes.error.code !== 'IN_DOUBT') {
+          store.clearInboundPending(now, cursor)
+        }
+        const externalNotice =
+          authRes.error.code === 'NOT_FOUND' || authRes.error.code === 'FORBIDDEN'
+            ? GENERIC_AUTH_REFUSAL
+            : 'Service temporarily unavailable.'
         return {
           kind: 'rejected',
-          code: cbRes.error.code,
-          externalNotice: cbRes.error.code === 'FORBIDDEN' ? GENERIC_AUTH_REFUSAL : 'Action could not be completed.',
-          message: scrub(cbRes.error.message),
+          code: authRes.error.code,
+          externalNotice,
+          message: scrub(authRes.error.message),
         }
       }
-      store.recordInboundEvent(eventId, requestId, now)
+
+      const client = authRes.value
+
+      if (event.kind === 'interaction') {
+        const parsed = parseDecisionCustomId(requestId, effectiveCustomId!)
+        if (!parsed) {
+          return {
+            kind: 'rejected',
+            code: 'INVALID',
+            externalNotice: 'Invalid action payload.',
+            message: 'malformed Discord component interaction payload',
+          }
+        }
+        if (!options.onDecisionCallback) {
+          return {
+            kind: 'rejected',
+            code: 'UNAVAILABLE',
+            externalNotice: 'Decision service is currently unavailable.',
+            message: 'coordination decision handler is not configured',
+          }
+        }
+        if (
+          scrub(parsed.decisionId) !== parsed.decisionId ||
+          scrub(parsed.actionDigest) !== parsed.actionDigest
+        ) {
+          return {
+            kind: 'rejected',
+            code: 'INVALID',
+            externalNotice: 'Invalid action payload.',
+            message: 'callback identifier or digest contains a configured secret value',
+          }
+        }
+        const safeCallback: DiscordDecisionCallbackInput = {
+          ...parsed,
+          ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
+          ...(parsed.reason !== undefined ? { reason: scrub(parsed.reason) } : {}),
+        }
+        const cbRes = await options.onDecisionCallback(client, safeCallback)
+        if (!cbRes.ok) {
+          return {
+            kind: 'rejected',
+            code: cbRes.error.code,
+            externalNotice: cbRes.error.code === 'FORBIDDEN' ? GENERIC_AUTH_REFUSAL : 'Action could not be completed.',
+            message: scrub(cbRes.error.message),
+          }
+        }
+        store.recordInboundSuccess(eventId, requestId, now)
+        return { kind: 'dispatched', requestId }
+      }
+
+      if (event.content.length === 0) {
+        store.clearInboundPending(now, cursor)
+        return {
+          kind: 'rejected',
+          code: 'INVALID',
+          externalNotice: 'Empty message ignored.',
+          message: 'Discord message has no text content',
+        }
+      }
+      if (!options.defaultTargetParticipantId || !options.defaultScopeId) {
+        return {
+          kind: 'rejected',
+          code: 'UNAVAILABLE',
+          externalNotice: 'Channel target is not configured.',
+          message: 'defaultTargetParticipantId and defaultScopeId are required to dispatch inbound messages',
+        }
+      }
+
+      const sendRes = await client.messaging.command('send', {
+        requestId: asRequestId(requestId),
+        to: options.defaultTargetParticipantId,
+        scopeId: options.defaultScopeId,
+        kind: 'direct',
+        content: [{ kind: 'text', text: scrub(event.content) }],
+        delivery: 'wake',
+      })
+      if (!sendRes.ok) {
+        if (sendRes.error.code !== 'UNAVAILABLE' && sendRes.error.code !== 'IN_DOUBT') {
+          store.clearInboundPending(now, cursor)
+        }
+        return {
+          kind: 'rejected',
+          code: sendRes.error.code,
+          externalNotice: sendRes.error.code === 'FORBIDDEN' ? GENERIC_AUTH_REFUSAL : 'Message could not be delivered.',
+          message: scrub(sendRes.error.message),
+        }
+      }
+
+      store.recordInboundSuccess(eventId, requestId, now, cursor)
       return { kind: 'dispatched', requestId }
+    } finally {
+      inFlight.delete(eventId)
+      releaseInFlight()
     }
-
-    if (event.content.length === 0) {
-      return {
-        kind: 'rejected',
-        code: 'INVALID',
-        externalNotice: 'Empty message ignored.',
-        message: 'Discord message has no text content',
-      }
-    }
-    if (!options.defaultTargetParticipantId || !options.defaultScopeId) {
-      return {
-        kind: 'rejected',
-        code: 'UNAVAILABLE',
-        externalNotice: 'Channel target is not configured.',
-        message: 'defaultTargetParticipantId and defaultScopeId are required to dispatch inbound messages',
-      }
-    }
-
-    const sendRes = await client.messaging.command('send', {
-      requestId: asRequestId(requestId),
-      to: options.defaultTargetParticipantId,
-      scopeId: options.defaultScopeId,
-      kind: 'direct',
-      content: [{ kind: 'text', text: event.content }],
-      delivery: 'wake',
-    })
-    if (!sendRes.ok) {
-      return {
-        kind: 'rejected',
-        code: sendRes.error.code,
-        externalNotice: sendRes.error.code === 'FORBIDDEN' ? GENERIC_AUTH_REFUSAL : 'Message could not be delivered.',
-        message: scrub(sendRes.error.message),
-      }
-    }
-
-    store.recordInboundEvent(eventId, requestId, now)
-    return { kind: 'dispatched', requestId }
   }
 
   return {

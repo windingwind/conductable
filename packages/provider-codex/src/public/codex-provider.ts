@@ -448,6 +448,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         providerInstanceId: this.providerInstanceId,
         generation: this.generation,
         pendingRequests: this.pendingRequests,
+        getSession: (nativeId) => this.sessions.get(nativeId),
         onApprovalDispatched: (res) => {
           this.unconfirmedApprovals.set(res.tracked.pending.nativeRequestId, res)
         },

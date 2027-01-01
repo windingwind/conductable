@@ -1,0 +1,411 @@
+/**
+ * Behaviour tests for ADR-0014 (`INSTALL-01`) packaged-Desktop isolation, app signature/version
+ * verification, Desktop launch spec, and profile snapshot/rollback survival helpers.
+ * All host binary invocations are injected so these tests run deterministically without launching Electron.
+ */
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  InstallGateError,
+  PINNED_DSH_TEAM_ID,
+  PINNED_DSH_VERSION,
+  assertIsolatedDesktopPaths,
+  assertPathContainedIn,
+  buildDesktopLaunchSpec,
+  captureDirFreshness,
+  formatFailureDiagnostic,
+  hasFreshActivity,
+  parseDevToolsReadyLine,
+  readIsolatedFile,
+  restoreProfileSnapshot,
+  sanitizeDiagnostic,
+  seedUserProfileData,
+  snapshotProfileState,
+  verifyEffectiveIsolation,
+  verifyInstalledPluginIds,
+  verifyPackagedDesktopApp,
+  verifyUserProfileData,
+  writeIsolatedFile,
+} from './install-gate.mjs'
+import { DatabaseSync } from 'node:sqlite'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('assertIsolatedDesktopPaths and verifyEffectiveIsolation', () => {
+  it('accepts distinct dshHome and userDataDir strictly inside workDir', () => {
+    const workDir = makeTempDir('install-gate-ok-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataDir = join(workDir, 'user-data')
+    mkdirSync(dshHome, { recursive: true })
+    mkdirSync(userDataDir, { recursive: true })
+
+    expect(() => assertIsolatedDesktopPaths({ workDir, dshHome, userDataDir })).not.toThrow()
+    expect(() => verifyEffectiveIsolation({
+      workDir,
+      dshHome,
+      userDataDir,
+      env: { DSH_HOME: dshHome },
+    })).not.toThrow()
+  })
+
+  it('rejects dshHome or userDataDir outside workDir or overlapping each other', () => {
+    const workDir = makeTempDir('install-gate-scope-')
+    const outside = makeTempDir('install-gate-outside-')
+    const dshHome = join(workDir, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+
+    expect(() => assertIsolatedDesktopPaths({ workDir, dshHome, userDataDir: outside }))
+      .toThrow(/must be inside workDir/i)
+    expect(() => assertIsolatedDesktopPaths({ workDir, dshHome, userDataDir: join(dshHome, 'ud') }))
+      .toThrow(/distinct/i)
+  })
+
+  it('rejects symlinks pointing into forbidden owner home or Electron userData directories', () => {
+    const fakeHome = makeTempDir('install-gate-home-')
+    const forbiddenUserData = join(fakeHome, 'Library', 'Application Support', 'DeepSeek Harness')
+    mkdirSync(forbiddenUserData, { recursive: true })
+    const workDir = makeTempDir('install-gate-work-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataLink = join(workDir, 'user-data')
+    mkdirSync(dshHome, { recursive: true })
+    symlinkSync(forbiddenUserData, userDataLink)
+
+    expect(() => assertIsolatedDesktopPaths(
+      { workDir, dshHome, userDataDir: userDataLink },
+      { homeDir: fakeHome },
+    )).toThrow(/refusing owner|forbidden/i)
+  })
+
+  it('fails closed in verifyEffectiveIsolation when env.DSH_HOME mismatches or dirs do not exist', () => {
+    const workDir = makeTempDir('install-gate-closed-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataDir = join(workDir, 'user-data')
+
+    expect(() => verifyEffectiveIsolation({
+      workDir,
+      dshHome,
+      userDataDir,
+      env: { DSH_HOME: dshHome },
+    })).toThrow(/does not exist/i)
+
+    mkdirSync(dshHome, { recursive: true })
+    mkdirSync(userDataDir, { recursive: true })
+    expect(() => verifyEffectiveIsolation({
+      workDir,
+      dshHome,
+      userDataDir,
+      env: { DSH_HOME: '/wrong/path' },
+    })).toThrow(/DSH_HOME mismatch/i)
+  })
+
+  it('rejects symlinked nested profile directory escaping workDir before writes or restores', () => {
+    const fakeHome = makeTempDir('install-gate-nested-home-')
+    const fakeOwnerDsh = join(fakeHome, '.dsh')
+    mkdirSync(fakeOwnerDsh, { recursive: true })
+    const workDir = makeTempDir('install-gate-nested-work-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataDir = join(workDir, 'user-data')
+    mkdirSync(join(dshHome, 'profiles'), { recursive: true })
+    mkdirSync(userDataDir, { recursive: true })
+    const escapedProfile = join(dshHome, 'profiles', 'desktop')
+    symlinkSync(fakeOwnerDsh, escapedProfile)
+
+    expect(() => assertPathContainedIn(escapedProfile, workDir, 'profileDir', { homeDir: fakeHome }))
+      .toThrow(/refusing owner|forbidden/i)
+    expect(() => seedUserProfileData({ profileDir: escapedProfile, workDir, markerKey: 'k', markerValue: 'v' }, { homeDir: fakeHome }))
+      .toThrow(/refusing owner|forbidden/i)
+  })
+})
+
+describe('fresh per-boot activity, plugin-ID verification, WAL rollback, and sanitization', () => {
+  it('detects stale prepopulated directory with no fresh per-boot writes', () => {
+    const dir = makeTempDir('install-gate-fresh-')
+    writeFileSync(join(dir, 'old-cache.bin'), 'stale', 'utf8')
+    const before = captureDirFreshness(dir)
+    expect(hasFreshActivity(dir, before)).toBe(false)
+
+    writeFileSync(join(dir, 'new-state.bin'), 'fresh', 'utf8')
+    expect(hasFreshActivity(dir, before)).toBe(true)
+  })
+
+  it('verifies installed plugin IDs from bundle and independent package patch manifests', () => {
+    const profileDir = makeTempDir('install-gate-plugins-')
+    const bundleDir = join(profileDir, 'node_modules', '@conductable', 'bundle')
+    const sessDir = join(profileDir, 'node_modules', '@conductable', 'session')
+    const exDir = join(profileDir, 'node_modules', '@conductable', 'example-provider')
+    mkdirSync(bundleDir, { recursive: true })
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(exDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      dependencies: { '@conductable/bundle': '0.0.0', '@conductable/example-provider': '0.0.0' },
+    }))
+    writeFileSync(join(bundleDir, 'cordis.patch.yml'), '- id: conductable-session\n  use: "@conductable/session"\n')
+    writeFileSync(join(sessDir, 'package.json'), JSON.stringify({ name: '@conductable/session', version: '0.0.0' }))
+    writeFileSync(join(exDir, 'cordis.patch.yml'), '- id: conductable-example-provider\n')
+
+    expect(verifyInstalledPluginIds(profileDir, ['conductable-session', 'conductable-example-provider'])).toEqual({
+      ok: true,
+      missing: [],
+    })
+    expect(verifyInstalledPluginIds(profileDir, ['conductable-session', 'conductable-missing'])).toEqual({
+      ok: false,
+      missing: ['conductable-missing'],
+    })
+  })
+
+  it('removes post-upgrade WAL sidecars on snapshot restore so reopened DB returns base value', () => {
+    const workDir = makeTempDir('install-gate-wal-')
+    const profileDir = join(workDir, 'profile')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(join(profileDir, 'data'), { recursive: true })
+    const dbPath = join(profileDir, 'data', 'conductable-install-seed.sqlite')
+
+    const db1 = new DatabaseSync(dbPath)
+    try {
+      db1.exec('PRAGMA journal_mode=WAL; CREATE TABLE install_seed (key TEXT PRIMARY KEY, value TEXT NOT NULL);')
+      db1.prepare('INSERT INTO install_seed (key, value) VALUES (?, ?)').run('k', 'base-val')
+    } finally {
+      db1.close()
+    }
+    writeFileSync(join(profileDir, 'conductable.user.json'), JSON.stringify({ markerKey: 'k', markerValue: 'base-val' }))
+    snapshotProfileState({ profileDir, snapshotDir, workDir })
+
+    // Simulate upgraded write with retained WAL sidecar (as after an interrupted shutdown)
+    const db2 = new DatabaseSync(dbPath)
+    try {
+      db2.exec('PRAGMA wal_autocheckpoint=0;')
+      db2.prepare('INSERT OR REPLACE INTO install_seed (key, value) VALUES (?, ?)').run('k', 'upgraded-val')
+      // Copy WAL bytes aside before close so we can leave an uncheckpointed WAL after close
+      const walPath = `${dbPath}-wal`
+      const walBytes = readFileSync(walPath)
+      db2.close()
+      writeFileSync(walPath, walBytes)
+    } catch {
+      db2.close()
+    }
+
+    restoreProfileSnapshot({ profileDir, snapshotDir, workDir })
+    expect(verifyUserProfileData({ profileDir, markerKey: 'k', markerValue: 'base-val' })).toEqual({
+      ok: true,
+      sqliteValue: 'base-val',
+      configPreserved: true,
+    })
+  })
+
+  it('redacts absolute paths (including spaces) and case-insensitive Bearer/Basic Authorization headers', () => {
+    const raw = 'Failed at /tmp/install canary dir/Missing.app with Authorization: bearer syntheticTokenOnly12345 and Authorization: Basic dXNlcjpwYXNz'
+    const clean = sanitizeDiagnostic(raw)
+    expect(clean).not.toContain('/tmp/install canary dir')
+    expect(clean).not.toContain('syntheticTokenOnly12345')
+    expect(clean).not.toContain('dXNlcjpwYXNz')
+
+    const rawErr = Object.assign(
+      new Error('Authorization: bearer syntheticTokenOnly12345 at /tmp/private space/file'),
+      { name: 'Authorization: bearer 123456789012345' },
+    )
+    const formatted = formatFailureDiagnostic(rawErr, 'verify-desktop-app')
+    expect(formatted).toBe('verify-desktop-app:UNEXPECTED_ERROR')
+    const serialized = JSON.stringify({ error: formatted, notes: `INSTALL-01 failed at ${formatted}` })
+    expect(serialized).not.toContain('syntheticTokenOnly12345')
+    expect(serialized).not.toContain('123456789012345')
+    expect(serialized).not.toContain('private space')
+
+    const structured = formatFailureDiagnostic(new InstallGateError('dsh-cli', 'DSH_CLI_FAILED', 'subcommand=plugin exit=1'))
+    expect(structured).toBe('dsh-cli:DSH_CLI_FAILED (subcommand=plugin exit=1)')
+  })
+
+  it('rejects symlinked leaf cordis.patch.yml and symlinked snapshot destination without mutating outside bytes', () => {
+    const outsideDir = makeTempDir('install-gate-leaf-outside-')
+    const outsideFile = join(outsideDir, 'owner-patch.yml')
+    writeFileSync(outsideFile, 'ORIGINAL_OWNER_BYTES', 'utf8')
+
+    const workDir = makeTempDir('install-gate-leaf-work-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(profileDir, { recursive: true })
+    const leafLink = join(profileDir, 'cordis.patch.yml')
+    symlinkSync(outsideFile, leafLink)
+
+    expect(() => writeIsolatedFile(leafLink, '# overwritten\n', workDir, 'cordis.patch.yml')).toThrow(/must be inside workDir/i)
+    expect(() => readIsolatedFile(leafLink, workDir, 'cordis.patch.yml')).toThrow(/must be inside workDir/i)
+    expect(readFileSync(outsideFile, 'utf8')).toBe('ORIGINAL_OWNER_BYTES')
+
+    // Now test symlinked snapshot destination leaving outside bytes intact
+    rmSync(leafLink)
+    writeFileSync(leafLink, '# safe local patch\n', 'utf8')
+    mkdirSync(join(snapshotDir, 'files'), { recursive: true })
+    symlinkSync(outsideFile, join(snapshotDir, 'files', 'cordis.patch.yml'))
+    expect(() => snapshotProfileState({ profileDir, snapshotDir, workDir })).toThrow(/must be inside workDir/i)
+    expect(readFileSync(outsideFile, 'utf8')).toBe('ORIGINAL_OWNER_BYTES')
+  })
+
+  it('rejects symlinked snapshot-manifest.json and symlinked restore source without mutating outside or profile bytes', () => {
+    const outsideDir = makeTempDir('install-gate-snap-outside-')
+    const outsideManifest = join(outsideDir, 'outside-manifest.json')
+    writeFileSync(outsideManifest, 'OUTSIDE_MANIFEST_ORIGINAL', 'utf8')
+    writeFileSync(join(outsideDir, 'cordis.patch.yml'), '# TAMPERED_OUTSIDE\n', 'utf8')
+
+    const workDir = makeTempDir('install-gate-snap-work-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const badSnapDir = join(workDir, 'bad-snap')
+    mkdirSync(profileDir, { recursive: true })
+    mkdirSync(badSnapDir, { recursive: true })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# ORIGINAL_PROFILE\n', 'utf8')
+
+    // 1. Symlinked snapshot-manifest.json must fail before overwriting outside bytes
+    symlinkSync(outsideManifest, join(badSnapDir, 'snapshot-manifest.json'))
+    expect(() => snapshotProfileState({ profileDir, snapshotDir: badSnapDir, workDir })).toThrow(/must be inside workDir/i)
+    expect(readFileSync(outsideManifest, 'utf8')).toBe('OUTSIDE_MANIFEST_ORIGINAL')
+
+    // 2. Clean snapshot, then replace snapshotDir/files with symlink to outside dir: restore must reject before mutating profile
+    const goodSnapDir = join(workDir, 'good-snap')
+    snapshotProfileState({ profileDir, snapshotDir: goodSnapDir, workDir })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# PROFILE_BEFORE_RESTORE\n', 'utf8')
+    rmSync(join(goodSnapDir, 'files'), { recursive: true, force: true })
+    symlinkSync(outsideDir, join(goodSnapDir, 'files'))
+    expect(() => restoreProfileSnapshot({ profileDir, snapshotDir: goodSnapDir, workDir })).toThrow(/must be inside workDir/i)
+    expect(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')).toBe('# PROFILE_BEFORE_RESTORE\n')
+  })
+
+  it('treats a stale preexisting profile lock with userData-only writes as no fresh DSH_HOME activity', () => {
+    const workDir = makeTempDir('install-gate-stale-lock-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataDir = join(workDir, 'user-data')
+    const lockPath = join(dshHome, 'profiles', 'desktop', 'lock')
+    mkdirSync(join(dshHome, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(userDataDir, { recursive: true })
+    writeFileSync(lockPath, 'stale-lock', 'utf8')
+
+    const beforeDsh = captureDirFreshness(dshHome)
+    const beforeUserData = captureDirFreshness(userDataDir)
+
+    // Stub writes only to userDataDir, leaving stale lock untouched
+    writeFileSync(join(userDataDir, 'cache.bin'), 'fresh-cache', 'utf8')
+    expect(hasFreshActivity(userDataDir, beforeUserData)).toBe(true)
+    expect(hasFreshActivity(dshHome, beforeDsh)).toBe(false)
+  })
+})
+
+describe('verifyPackagedDesktopApp', () => {
+  function fakeExec(overrides: Partial<Record<string, string | Error>> = {}) {
+    return (cmd: string, args: string[]) => {
+      const key = `${cmd} ${args[0] ?? ''} ${args[1] ?? ''}`.trim()
+      for (const [pattern, response] of Object.entries(overrides)) {
+        if (key.includes(pattern) || args.join(' ').includes(pattern)) {
+          if (response instanceof Error) throw response
+          return response ?? ''
+        }
+      }
+      if (cmd === 'plutil' && args.includes('CFBundleExecutable')) return 'DeepSeek Harness\n'
+      if (cmd === 'plutil' && args.includes('CFBundleShortVersionString')) return `${PINNED_DSH_VERSION}\n`
+      if (cmd === 'codesign' && args.includes('--verify')) return ''
+      if (cmd === 'codesign' && args.includes('-dv')) return `TeamIdentifier=${PINNED_DSH_TEAM_ID}\n`
+      if (cmd === 'spctl') return ''
+      return ''
+    }
+  }
+
+  it('returns verified executable, CLI, version, and teamId for a valid macOS .app', () => {
+    const info = verifyPackagedDesktopApp('/fake/DeepSeek Harness.app', {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExec(),
+    })
+    expect(info).toEqual({
+      appPath: '/fake/DeepSeek Harness.app',
+      executable: '/fake/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+      dshCli: '/fake/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+      version: PINNED_DSH_VERSION,
+      teamId: PINNED_DSH_TEAM_ID,
+    })
+  })
+
+  it('fails on version mismatch, wrong TeamIdentifier, or Gatekeeper rejection', () => {
+    expect(() => verifyPackagedDesktopApp('/fake/DeepSeek Harness.app', {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExec({ CFBundleShortVersionString: '0.5.0\n' }),
+    })).toThrow(/version mismatch/i)
+
+    expect(() => verifyPackagedDesktopApp('/fake/DeepSeek Harness.app', {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExec({ '-dv': 'TeamIdentifier=WRONGTEAM1\n' }),
+    })).toThrow(/TeamIdentifier/i)
+
+    expect(() => verifyPackagedDesktopApp('/fake/DeepSeek Harness.app', {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExec({ spctl: new Error('rejected') }),
+    })).toThrow(/Gatekeeper|spctl/i)
+  })
+})
+
+describe('buildDesktopLaunchSpec and parseDevToolsReadyLine', () => {
+  it('builds an isolated launch spec with --user-data-dir and DSH_HOME', () => {
+    const spec = buildDesktopLaunchSpec({
+      executable: '/fake/DeepSeek Harness',
+      userDataDir: '/tmp/run/user-data',
+      dshHome: '/tmp/run/dsh-home',
+      env: { PATH: '/usr/bin' },
+    })
+    expect(spec.command).toBe('/fake/DeepSeek Harness')
+    expect(spec.args).toContain('--remote-debugging-port=0')
+    expect(spec.args).toContain('--user-data-dir=/tmp/run/user-data')
+    expect(spec.env['DSH_HOME']).toBe('/tmp/run/dsh-home')
+    expect(spec.env['DSH_TELEMETRY_DISABLED']).toBe('1')
+  })
+
+  it('extracts DevTools WebSocket URL from Electron stderr lines', () => {
+    expect(parseDevToolsReadyLine('DevTools listening on ws://127.0.0.1:54321/devtools/browser/abc-123'))
+      .toBe('ws://127.0.0.1:54321/devtools/browser/abc-123')
+    expect(parseDevToolsReadyLine('some other log line')).toBeNull()
+  })
+})
+
+describe('profile user-data seeding, snapshot, and rollback', () => {
+  it('preserves seeded SQLite + user config across upgrade and restores pre-upgrade state on rollback', () => {
+    const workDir = makeTempDir('install-gate-snap-')
+    const profileDir = join(workDir, 'profile')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# user patch\nplugins: {}\n', 'utf8')
+
+    seedUserProfileData({ profileDir, markerKey: 'install-seed', markerValue: 'base-v1-value' })
+    expect(verifyUserProfileData({ profileDir, markerKey: 'install-seed', markerValue: 'base-v1-value' })).toEqual({
+      ok: true,
+      sqliteValue: 'base-v1-value',
+      configPreserved: true,
+    })
+
+    const snap = snapshotProfileState({ profileDir, snapshotDir })
+    expect(snap.files.length).toBeGreaterThanOrEqual(2)
+
+    // Simulate an upgrade mutating the SQLite store and user config
+    seedUserProfileData({ profileDir, markerKey: 'install-seed', markerValue: 'upgraded-v2-value' })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# mutated\n', 'utf8')
+
+    restoreProfileSnapshot({ profileDir, snapshotDir })
+    expect(verifyUserProfileData({ profileDir, markerKey: 'install-seed', markerValue: 'base-v1-value' })).toEqual({
+      ok: true,
+      sqliteValue: 'base-v1-value',
+      configPreserved: true,
+    })
+    expect(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')).toBe('# user patch\nplugins: {}\n')
+  })
+})

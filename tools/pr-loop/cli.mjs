@@ -19,7 +19,7 @@ import {
 function parseArgs(argv) {
   let dryRun = false
   let repo = 'windingwind/conductable'
-  let baseBranch = 'integration/m2'
+  let baseBranch = null
   let stateFile = DEFAULT_STATE_FILE
   let logFile = DEFAULT_LOG_FILE
   let offFile = DEFAULT_OFF_FILE
@@ -59,7 +59,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { dryRun, repo, baseBranch, stateFile, logFile, offFile, cooldownMs }
+  return { dryRun, repo, ...(baseBranch ? { baseBranch } : {}), stateFile, logFile, offFile, cooldownMs }
 }
 
 try {

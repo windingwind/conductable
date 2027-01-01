@@ -89,10 +89,11 @@ export function createDiscordHttpClient(options: DiscordHttpClientOptions): Disc
           }
         }
         const json = (await response.json()) as { id?: string }
-        if (!json.id) {
-          return { kind: 'error', status: 502, message: 'discord sendMessage returned malformed body' }
+        const msgIdStr = typeof json.id === 'string' ? json.id : ''
+        if (!/^[1-9][0-9]{15,21}$/.test(msgIdStr)) {
+          return { kind: 'error', status: 502, message: 'discord sendMessage returned malformed message id' }
         }
-        return { kind: 'ok', messageId: String(json.id) }
+        return { kind: 'ok', messageId: msgIdStr }
       } catch (err) {
         const msg = redactDiscordSecrets(err instanceof Error ? err.message : 'network error', secrets)
         return { kind: 'timeout', message: msg }

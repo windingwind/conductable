@@ -129,10 +129,16 @@ try {
 
   const result = runIcBuild(opts)
   if (!result.ok) {
+    if (result.mainSha || result.integrationSha) {
+      process.stderr.write(`origin/${opts.mainBranch}: ${result.mainSha ?? 'unresolved'}\n`)
+      process.stderr.write(`origin/${opts.integrationBranch}: ${result.integrationSha ?? 'unresolved'}\n`)
+    }
     process.stderr.write(`${result.message}\n`)
     process.exit(1)
   }
 
+  process.stdout.write(`origin/${opts.mainBranch}: ${result.mainSha}\n`)
+  process.stdout.write(`origin/${opts.integrationBranch}: ${result.integrationSha}\n\n`)
   process.stdout.write(`${result.message}\n\n`)
   process.stdout.write('=== Diffstat (main..integration/m2) ===\n')
   process.stdout.write(`${result.diffstat}\n\n`)
