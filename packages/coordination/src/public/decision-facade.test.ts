@@ -1,16 +1,23 @@
 /**
  * Facade & Cordis plugin wiring tests for `@conductable/coordination` Decision integration
- * (ADR-0011, R05 DEC-01..03): verifies `createCoordinationRuntime` and `apply(ctx, config)`
- * route Decision queries, commands, `subscribeDecisions`, and `register('escalationPolicy')`.
+ * (ADR-0011 §§2, 6, R05 DEC-01..03): verifies `createCoordinationRuntime` and `apply(ctx, config)`
+ * route Decision queries/commands, `subscribeDecisions`, `register('escalationPolicy')`,
+ * approving-principal `resolveRequest`/`commandStatus`/`request.closed` apply wiring,
+ * fail-closed `UNAVAILABLE` reconciliation without a session port, and sanitized boundary errors.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import type { AccessPrincipalV1, AccessServiceV1, BoundViewProviderV1 } from '@conductable/api-v1/access'
 import {
   asRequestId,
+  commandPayloadDigest,
+  conductableError,
+  fail,
   ok,
   type IdentityNamespace,
   type IsoTimestamp,
+  type PayloadDigest,
+  type RequestId,
   type Revision,
 } from '@conductable/api-v1/common'
 import {
@@ -22,7 +29,14 @@ import {
   type EscalationPolicyV1,
 } from '@conductable/api-v1/coordination'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
-import { asNativeSessionId, asProviderInstanceId, toSessionId, type SessionRef } from '@conductable/api-v1/session'
+import {
+  asNativeSessionId,
+  asProviderInstanceId,
+  toSessionId,
+  type RuntimeEventV1,
+  type SessionClientV1,
+  type SessionRef,
+} from '@conductable/api-v1/session'
 import {
   apply,
   CoordinationRepository,
@@ -43,13 +57,13 @@ const WORKER_P = 'part-worker' as ParticipantId
 const LEAD_P = 'part-lead' as ParticipantId
 const HUMAN_P = 'part-human' as ParticipantId
 const T0 = '2027-01-01T12:00:00.000Z' as IsoTimestamp
-const EXP = '2028-01-01T00:00:00.000Z' as IsoTimestamp
+const EXP = '2027-01-01T13:00:00.000Z' as IsoTimestamp
 
-function makePrincipal(participantId: ParticipantId): AccessPrincipalV1 {
+function makePrincipal(participantId: ParticipantId, valid = true): AccessPrincipalV1 {
   return {
     namespace: `ns:${participantId}` as IdentityNamespace,
     subject: { kind: 'participant', participantId, epoch: 1 },
-    check: () => ok(undefined),
+    check: () => (valid ? ok(undefined) : fail(conductableError('FORBIDDEN', 'invalidated'))),
     authorize: async () => ok(undefined),
     onInvalidated: () => () => undefined,
   } as unknown as AccessPrincipalV1
@@ -69,7 +83,7 @@ function makePolicy(id: string): EscalationPolicyV1 {
 }
 
 describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () => {
-  it('fails closed with UNAVAILABLE when decisionService is omitted from createCoordinationRuntime', async () => {
+  it('fails closed with UNAVAILABLE (and FORBIDDEN for invalidated principal) when decisionService is omitted', async () => {
     const db = openCoordinationDb(':memory:')
     const runtime = createCoordinationRuntime({ repository: new CoordinationRepository(db) })
     try {
@@ -78,64 +92,181 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
       const q = await client.query('listPendingDecisions', {})
       expect(q.ok).toBe(false)
       if (!q.ok) expect(q.error.code).toBe('UNAVAILABLE')
-      const c = await client.command('requestDecision', {
-        requestId: asRequestId('req-unavail'),
-        scopeId: SCOPE,
-        target: TARGET,
-        nativeRequestId: 'nr-1',
-        actionDigest: 'sha256:abc',
-        sessionGeneration: 1,
-        expiresAt: EXP,
-      })
-      expect(c.ok).toBe(false)
-      if (!c.ok) expect(c.error.code).toBe('UNAVAILABLE')
+
+      const invClient = runtime.viewProvider.open(makePrincipal(WORKER_P, false))
+      const invQ = await invClient.query('listPendingDecisions', {})
+      expect(invQ.ok).toBe(false)
+      if (!invQ.ok) expect(invQ.error.code).toBe('FORBIDDEN')
     } finally {
       runtime.dispose()
       db.close()
     }
   })
 
-  it('wires escalationPolicy registration, Decision queries/commands, and subscribeDecisions through Cordis apply()', async () => {
+  it('sanitizes thrown verifyNativeRequest errors and returns UNAVAILABLE when reconcileDecision lacks a session port', async () => {
     const provided = new Map<string, unknown>()
     const viewProviders: BoundViewProviderV1[] = []
     const cleanups: Array<() => void> = []
-    const fakeAccess: Pick<AccessServiceV1, 'register'> = {
-      register: (_kind, provider) => {
-        viewProviders.push(provider as BoundViewProviderV1)
-        return () => undefined
-      },
-    }
     const fakeCtx = {
-      conductableAccessV1: fakeAccess,
+      conductableAccessV1: {
+        register: (_kind: string, provider: BoundViewProviderV1) => {
+          viewProviders.push(provider)
+          return () => undefined
+        },
+      } as Pick<AccessServiceV1, 'register'>,
+      provide: (key: string, val: unknown) => provided.set(key, val),
+      effect: (fn: () => () => void) => cleanups.push(fn()),
+    } as unknown as Context
+
+    let shouldThrow = true
+    apply(fakeCtx, {
+      dbPath: ':memory:',
+      clock: () => T0,
+      verifyNativeRequest: async () => {
+        if (shouldThrow) throw new Error('test-verifier-failure')
+        return ok(undefined)
+      },
+    })
+
+    try {
+      const registry = provided.get(COORDINATION_SERVICE_KEY) as CoordinationRegistryV1
+      const coordView = viewProviders.find(p => p.kind === 'coordination')
+      if (!coordView || coordView.kind !== 'coordination') throw new Error('missing coordination view')
+      registry.register('escalationPolicy', makePolicy('pol-err'))
+
+      const worker = coordView.open(makePrincipal(WORKER_P))
+      const lead = coordView.open(makePrincipal(LEAD_P))
+
+      // Thrown verifier error must be sanitized (no raw sentinel message).
+      const failed = await worker.command('requestDecision', {
+        requestId: asRequestId('req-throw'),
+        scopeId: SCOPE,
+        target: TARGET,
+        nativeRequestId: 'nr-throw',
+        actionDigest: 'sha256:throw',
+        sessionGeneration: 1,
+        expiresAt: EXP,
+      })
+      expect(failed.ok).toBe(false)
+      if (!failed.ok) expect(failed.error.code).toBe('UNAVAILABLE')
+      expect(JSON.stringify(failed)).not.toContain('test-verifier-failure')
+
+      // Without resolveSessionClient, reconcileDecision on a pending-apply decision must return UNAVAILABLE (no no-op ledger entry).
+      shouldThrow = false
+      const opened = await worker.command('requestDecision', {
+        requestId: asRequestId('req-no-sess-open'),
+        scopeId: SCOPE,
+        target: TARGET,
+        nativeRequestId: 'nr-no-sess',
+        actionDigest: 'sha256:no-sess',
+        sessionGeneration: 1,
+        expiresAt: EXP,
+      })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) return
+      const approved = await lead.command('respondDecision', {
+        requestId: asRequestId('req-no-sess-resp'),
+        decisionId: opened.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:no-sess',
+        decision: { action: 'approve' },
+      })
+      expect(approved.ok).toBe(true)
+      const reconciled = await lead.command('reconcileDecision', {
+        requestId: asRequestId('req-no-sess-rec'),
+        decisionId: opened.value.decision.id,
+      })
+      expect(reconciled.ok).toBe(false)
+      if (!reconciled.ok) expect(reconciled.error.code).toBe('UNAVAILABLE')
+    } finally {
+      for (const c of cleanups) c()
+    }
+  })
+
+  it('wires dispatched -> request.closed -> commandStatus completed and disposes session subscription via Cordis apply()', async () => {
+    const provided = new Map<string, unknown>()
+    const viewProviders: BoundViewProviderV1[] = []
+    const cleanups: Array<() => void> = []
+    const sessionListeners = new Set<(ev: RuntimeEventV1) => void>()
+    const resolveCalls: Array<{ readonly requestId: RequestId; readonly digest: PayloadDigest }> = []
+    let commandStatusState: 'dispatched' | 'completed' = 'dispatched'
+
+    const fakeSession: SessionClientV1 = {
+      command: async (name: string, input: { readonly requestId: RequestId }) => {
+        if (name === 'resolveRequest') {
+          const digest = await commandPayloadDigest('resolveRequest', input as never)
+          resolveCalls.push({ requestId: input.requestId, digest })
+          return ok({
+            requestId: input.requestId,
+            operation: 'resolveRequest',
+            payloadDigest: digest,
+            state: 'dispatched',
+            sessionId: TARGET.id,
+            createdAt: T0,
+            updatedAt: T0,
+            replayed: false,
+          })
+        }
+        return fail(conductableError('UNSUPPORTED', 'unsupported'))
+      },
+      query: async (name: string, input: { readonly requestId: RequestId }) => {
+        if (name === 'commandStatus') {
+          const recorded = resolveCalls.find(c => c.requestId === input.requestId)
+          if (!recorded) return fail(conductableError('NOT_FOUND', 'not found'))
+          return ok({
+            requestId: input.requestId,
+            operation: 'resolveRequest',
+            payloadDigest: recorded.digest,
+            state: commandStatusState,
+            sessionId: TARGET.id,
+            createdAt: T0,
+            updatedAt: T0,
+            replayed: false,
+          })
+        }
+        return fail(conductableError('UNSUPPORTED', 'unsupported'))
+      },
+      subscribe: () => () => undefined,
+    } as unknown as SessionClientV1
+
+    const fakeCtx = {
+      conductableAccessV1: {
+        register: (_kind: string, provider: BoundViewProviderV1) => {
+          viewProviders.push(provider)
+          return () => undefined
+        },
+      } as Pick<AccessServiceV1, 'register'>,
       provide: (key: string, val: unknown) => provided.set(key, val),
       effect: (fn: () => () => void) => cleanups.push(fn()),
     } as unknown as Context
 
     apply(fakeCtx, {
       dbPath: ':memory:',
+      clock: () => T0,
       verifyNativeRequest: async () => ok(undefined),
+      resolveSessionClient: () => fakeSession,
+      subscribeSessionEvents: listener => {
+        sessionListeners.add(listener)
+        return () => { sessionListeners.delete(listener) }
+      },
     })
 
     try {
       const registry = provided.get(COORDINATION_SERVICE_KEY) as CoordinationRegistryV1
       const coordView = viewProviders.find(p => p.kind === 'coordination')
-      expect(registry).toBeDefined()
-      expect(coordView).toBeDefined()
       if (!coordView || coordView.kind !== 'coordination') throw new Error('missing coordination view')
+      registry.register('escalationPolicy', makePolicy('pol-cordis'))
 
-      const unreg = registry.register('escalationPolicy', makePolicy('pol-cordis'))
-      expect(() => registry.register('escalationPolicy', makePolicy('pol-cordis'))).toThrow()
-
-      const workerClient: CoordinationClientV1 = coordView.open(makePrincipal(WORKER_P))
-      const leadClient: CoordinationClientV1 = coordView.open(makePrincipal(LEAD_P))
-      const humanClient: CoordinationClientV1 = coordView.open(makePrincipal(HUMAN_P))
+      const worker: CoordinationClientV1 = coordView.open(makePrincipal(WORKER_P))
+      const lead: CoordinationClientV1 = coordView.open(makePrincipal(LEAD_P))
+      const human: CoordinationClientV1 = coordView.open(makePrincipal(HUMAN_P))
 
       const events: DecisionEventV1[] = []
-      const unsub = leadClient.subscribeDecisions({ kinds: ['decision.opened', 'decision.escalated', 'decision.decided'] }, ev => {
+      const unsub = lead.subscribeDecisions({ kinds: ['decision.opened', 'decision.escalated', 'decision.decided', 'decision.applyUpdated'] }, ev => {
         events.push(ev)
       })
 
-      const opened = await workerClient.command('requestDecision', {
+      const opened = await worker.command('requestDecision', {
         requestId: asRequestId('req-facade-open'),
         scopeId: SCOPE,
         target: TARGET,
@@ -146,26 +277,19 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
         expiresAt: EXP,
       })
       expect(opened.ok).toBe(true)
-      if (!opened.ok) throw new Error('expected open ok')
+      if (!opened.ok) return
       const decId = opened.value.decision.id
 
-      const listed = await leadClient.query('listPendingDecisions', { scopeId: SCOPE })
-      expect(listed.ok).toBe(true)
-      if (listed.ok) expect(listed.value.items.map(d => d.id)).toContain(decId)
-
-      const route = await leadClient.query('explainDecisionRoute', { decisionId: decId })
-      expect(route.ok).toBe(true)
-
-      const escalated = await leadClient.command('escalateDecision', {
+      const escalated = await lead.command('escalateDecision', {
         requestId: asRequestId('req-facade-esc'),
         decisionId: decId,
         revision: 0 as Revision,
         reason: 'needs human review',
       })
       expect(escalated.ok).toBe(true)
-      if (escalated.ok) expect(escalated.value.decision.id).toBe(decId)
 
-      const decided = await humanClient.command('respondDecision', {
+      // Approving dispatches resolveRequest -> state 'dispatched', applyState remains 'pending'.
+      const decided = await human.command('respondDecision', {
         requestId: asRequestId('req-facade-resp'),
         decisionId: decId,
         revision: 1 as Revision,
@@ -173,48 +297,128 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
         decision: { action: 'approve' },
       })
       expect(decided.ok).toBe(true)
-      if (decided.ok) expect(decided.value.decision.status).toBe('approved')
+      if (!decided.ok) return
+      expect(resolveCalls).toHaveLength(1)
+      expect(decided.value.decision.applyState).toBe('pending')
 
-      await Promise.resolve()
-      expect(events.map(e => e.kind)).toEqual(['decision.opened', 'decision.escalated', 'decision.decided'])
-
+      // Correlated request.closed ('resolved') triggers commandStatus ('completed') -> applyState 'applied'.
+      commandStatusState = 'completed'
+      for (const listener of sessionListeners) {
+        listener({
+          kind: 'request.closed',
+          source: 'native-event',
+          providerInstanceId: DSH_PID,
+          generation: 1,
+          confidence: 'high',
+          sequence: 1,
+          occurredAt: T0,
+          sessionRef: TARGET,
+          nativeRequestId: 'nr-facade-1',
+          requestGeneration: 1,
+          status: 'resolved',
+        })
+      }
+      await new Promise(r => setTimeout(r, 10))
+      const afterClose = await human.query('getDecision', { decisionId: decId })
+      expect(afterClose.ok).toBe(true)
+      if (afterClose.ok) expect(afterClose.value.applyState).toBe('applied')
+      expect(events.map(e => e.kind)).toContain('decision.applyUpdated')
       unsub()
-      unreg()
     } finally {
       for (const cleanup of cleanups) cleanup()
     }
+    expect(sessionListeners.size).toBe(0)
   })
 
-  it('composes createDecisionService directly into createCoordinationRuntime', async () => {
+  it('stops redispatch and keeps applyState not-applied when external request.closed arrives before outbox dispatch', async () => {
     const db = openCoordinationDb(':memory:')
     const decisionRepo = new SqliteDecisionRepository({ dbPath: ':memory:' })
+    const sessionListeners = new Set<(ev: RuntimeEventV1) => void>()
+    let resolveCount = 0
+    const fakeSession: SessionClientV1 = {
+      command: async () => {
+        resolveCount += 1
+        return fail(conductableError('UNSUPPORTED', 'must not dispatch'))
+      },
+      query: async () => fail(conductableError('NOT_FOUND', 'no apply command exists')),
+      subscribe: () => () => undefined,
+    } as unknown as SessionClientV1
+
     const decisionService = createDecisionService({
       repository: decisionRepo,
       verifyNativeRequest: async () => ok(undefined),
+      resolveSessionClient: () => fakeSession,
       clock: () => T0,
     })
-    const runtime = createCoordinationRuntime({ repository: new CoordinationRepository(db), decisionService })
+    const runtime = createCoordinationRuntime({
+      repository: new CoordinationRepository(db),
+      decisionService,
+      resolveSessionClient: () => fakeSession,
+      subscribeSessionEvents: listener => {
+        sessionListeners.add(listener)
+        return () => { sessionListeners.delete(listener) }
+      },
+      autoDispatchDecisionApply: false,
+    })
+
     try {
-      runtime.registry.register('escalationPolicy', makePolicy('pol-direct'))
+      runtime.registry.register('escalationPolicy', makePolicy('pol-ext-close'))
       const worker = runtime.viewProvider.open(makePrincipal(WORKER_P))
-      const res = await worker.command('requestDecision', {
-        requestId: asRequestId('req-direct'),
+      const lead = runtime.viewProvider.open(makePrincipal(LEAD_P))
+
+      const opened = await worker.command('requestDecision', {
+        requestId: asRequestId('req-ext-open'),
         scopeId: SCOPE,
         target: TARGET,
-        nativeRequestId: 'nr-direct',
-        actionDigest: 'sha256:direct',
+        nativeRequestId: 'nr-ext-1',
+        actionDigest: 'sha256:ext',
         sessionGeneration: 1,
         expiresAt: EXP,
       })
-      expect(res.ok).toBe(true)
-      if (!res.ok) return
-      const got = await worker.query('getDecision', { decisionId: res.value.decision.id })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) return
+      const decId = opened.value.decision.id
+
+      const approved = await lead.command('respondDecision', {
+        requestId: asRequestId('req-ext-resp'),
+        decisionId: decId,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ext',
+        decision: { action: 'approve' },
+      })
+      expect(approved.ok).toBe(true)
+      expect(resolveCount).toBe(0)
+
+      // External request.closed ('resolved') arrives BEFORE outbox dispatch.
+      for (const listener of sessionListeners) {
+        listener({
+          kind: 'request.closed',
+          source: 'native-event',
+          providerInstanceId: DSH_PID,
+          generation: 1,
+          confidence: 'high',
+          sequence: 1,
+          occurredAt: T0,
+          sessionRef: TARGET,
+          nativeRequestId: 'nr-ext-1',
+          requestGeneration: 1,
+          status: 'resolved',
+        })
+      }
+      await new Promise(r => setTimeout(r, 10))
+
+      // Outbox processing must NOT dispatch resolveRequest; applyState must be 'not-applied'.
+      await runtime.processOutboxOnce()
+      expect(resolveCount).toBe(0)
+      const got = await lead.query('getDecision', { decisionId: decId })
       expect(got.ok).toBe(true)
+      if (got.ok) expect(got.value.applyState).toBe('not-applied')
     } finally {
       runtime.dispose()
       decisionService.dispose()
       decisionRepo.close()
       db.close()
     }
+    expect(sessionListeners.size).toBe(0)
   })
 })

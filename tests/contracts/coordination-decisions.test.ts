@@ -4,10 +4,10 @@
  * `SqliteDecisionRepository`) with real `@conductable/conductor` (`createConductorRuntime`):
  * - >=2 nested DSH conductor levels + 2 distinct humans routed by domain
  * - Serial escalation preserving the original `DecisionId`
- * - Concurrent `revision` CAS conflict and `actionDigest` mismatch rejection
+ * - Sequential `revision` CAS conflict and `actionDigest` mismatch rejection
  * - Conductor-disabled operation leaving manual human approvals functional
  * - Post-rotation stale-decision fencing: a wake delivered to a rotated primary binding cannot
- *   complete a stale decision against the production `DecisionService` (`CONFLICT`, zero apply).
+ *   complete a stale decision against the production `DecisionService` (`FORBIDDEN`, zero apply).
  */
 import { describe, expect, it } from 'vitest'
 import type { AccessPrincipalV1, BoundClientV1 } from '../../packages/api-v1/src/access/index.js'
@@ -61,14 +61,31 @@ const HUMAN_FIN_P = 'part-human-fin' as ParticipantId
 const T0 = '2027-01-01T12:00:00.000Z' as IsoTimestamp
 const EXP = '2027-01-01T13:00:00.000Z' as IsoTimestamp
 
-function makePrincipal(participantId: ParticipantId, nsSuffix = '1'): AccessPrincipalV1 {
-  return {
+function makePrincipal(participantId: ParticipantId, nsSuffix = '1'): {
+  readonly principal: AccessPrincipalV1
+  readonly invalidate: () => void
+} {
+  let valid = true
+  const invListeners = new Set<() => void>()
+  const principal = {
     namespace: `ns:${participantId}:${nsSuffix}` as IdentityNamespace,
     subject: { kind: 'participant', participantId, epoch: Number(nsSuffix) },
-    check: () => ok(undefined),
+    check: () => (valid ? ok(undefined) : fail(conductableError('FORBIDDEN', 'invalidated'))),
     authorize: async () => ok(undefined),
-    onInvalidated: () => () => undefined,
+    onInvalidated: (fn: () => void) => {
+      invListeners.add(fn)
+      return () => { invListeners.delete(fn) }
+    },
   } as unknown as AccessPrincipalV1
+  return {
+    principal,
+    invalidate: () => {
+      if (!valid) return
+      valid = false
+      for (const fn of invListeners) fn()
+      invListeners.clear()
+    },
+  }
 }
 
 function makeBindingRecord(participantId: ParticipantId, endpointRef: EndpointRef, epoch: number): BindingRecordV1 {
@@ -211,11 +228,11 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
     let seq = 0
     const nextSeq = () => ++seq
 
-    const workerCoord = coord.viewProvider.open(makePrincipal(WORKER_P))
-    const leadCoord = coord.viewProvider.open(makePrincipal(LEAD_P))
-    const dirCoord = coord.viewProvider.open(makePrincipal(DIR_P))
-    const secHumanCoord = coord.viewProvider.open(makePrincipal(HUMAN_SEC_P))
-    const finHumanCoord = coord.viewProvider.open(makePrincipal(HUMAN_FIN_P))
+    const workerCoord = coord.viewProvider.open(makePrincipal(WORKER_P).principal)
+    const leadCoord = coord.viewProvider.open(makePrincipal(LEAD_P).principal)
+    const dirCoord = coord.viewProvider.open(makePrincipal(DIR_P).principal)
+    const secHumanCoord = coord.viewProvider.open(makePrincipal(HUMAN_SEC_P).principal)
+    const finHumanCoord = coord.viewProvider.open(makePrincipal(HUMAN_FIN_P).principal)
 
     const conductor = createConductorRuntime({
       bindings: [
@@ -361,8 +378,9 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
     let seq = 0
     const nextSeq = () => ++seq
 
-    const workerCoord = coord.viewProvider.open(makePrincipal(WORKER_P))
-    const leadCoordOld = coord.viewProvider.open(makePrincipal(LEAD_P, '1'))
+    const workerCoord = coord.viewProvider.open(makePrincipal(WORKER_P).principal)
+    const leadOld = makePrincipal(LEAD_P, '1')
+    const leadCoordOld = coord.viewProvider.open(leadOld.principal)
     const conductor = createConductorRuntime({
       bindings: [
         {
@@ -392,23 +410,36 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
       await conductor.whenIdle()
       expect(outbox).toHaveLength(1)
 
-      // Rotate LEAD_P to a new primary endpoint AFTER enqueue AND escalate the decision to stage 1 (rev 1).
-      activeBindings.set(LEAD_P, [makeBindingRecord(LEAD_P, 'provider-dsh:local:OTHER' as EndpointRef, 2)])
+      // Escalate while the original binding (epoch 1) is still valid and active.
       const escalated = await leadCoordOld.command('escalateDecision', {
         requestId: asRequestId('req-rot-esc'),
         decisionId: decId,
         revision: 0 as Revision,
-        reason: 'moved to director before rotated wake ran',
+        reason: 'moved to director while original binding was active',
       })
       expect(escalated.ok).toBe(true)
 
-      // Parse actual delivered wake payload and submit respondDecision from a distinct rotated-epoch principal.
-      const deliveredPart = outbox[0]?.content[0]
+      // Rotate LEAD_P to OTHER (epoch 2) and invalidate the old epoch-1 binding before delivery.
+      const epOther = 'provider-dsh:local:OTHER' as EndpointRef
+      activeBindings.set(LEAD_P, [makeBindingRecord(LEAD_P, epOther, 2)])
+      leadOld.invalidate()
+
+      // Deliver the queued wake through LEAD_P's current active primary binding (OTHER, epoch 2).
+      const queuedWake = outbox.shift()
+      if (!queuedWake) throw new Error('expected queued wake')
+      const currentPrimary = (activeBindings.get(queuedWake.to) ?? [])
+        .filter(b => b.status === 'active' && b.primary)
+        .toSorted((a, b) => b.epoch - a.epoch)[0]
+      if (!currentPrimary) throw new Error('expected active primary binding')
+      expect(currentPrimary.endpointRef).toBe(epOther)
+      expect(currentPrimary.epoch).toBe(2)
+
+      const deliveredPart = queuedWake.content[0]
       if (!deliveredPart || deliveredPart.kind !== 'text') throw new Error('expected text wake payload')
       const parsed = parseDeliveredWake(deliveredPart.text)
       expect(parsed).toEqual({ decisionId: decId, revision: 0, stage: 0, actionDigest: 'sha256:rot-digest' })
 
-      const rotatedLeadCoord = coord.viewProvider.open(makePrincipal(LEAD_P, '2'))
+      const rotatedLeadCoord = coord.viewProvider.open(makePrincipal(LEAD_P, String(currentPrimary.epoch)).principal)
       const staleAttempt = await rotatedLeadCoord.command('respondDecision', {
         decisionId: asDecisionId(parsed.decisionId),
         revision: parsed.revision as Revision,

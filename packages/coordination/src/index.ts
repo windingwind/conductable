@@ -6,10 +6,12 @@
  * terminal-task authority fence on `conductableOrganizationV1` via `register('policy', ...)`.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { ACCESS_SERVICE_KEY, type AccessServiceV1 } from '@conductable/api-v1/access'
+import { ACCESS_SERVICE_KEY, type AccessPrincipalV1, type AccessServiceV1 } from '@conductable/api-v1/access'
+import type { Disposer, IsoTimestamp } from '@conductable/api-v1/common'
 import { COORDINATION_SERVICE_KEY, type CoordinationRegistryV1 } from '@conductable/api-v1/coordination'
 import { ORGANIZATION_SERVICE_KEY, type OrganizationRegistryV1 } from '@conductable/api-v1/organization'
 import type { ParticipantId } from '@conductable/api-v1/organization'
+import type { RuntimeEventV1, SessionClientV1 } from '@conductable/api-v1/session'
 import {
   CoordinationRepository,
   type CoordinationOutboxRow,
@@ -57,6 +59,10 @@ export interface CoordinationPluginConfig {
   readonly revokeTaskGrant?: RevokeTaskGrantFn
   readonly deliverTaskReport?: DeliverTaskReportFn
   readonly verifyNativeRequest?: NativeRequestVerifier
+  readonly resolveSessionClient?: (principal: AccessPrincipalV1) => SessionClientV1 | undefined
+  readonly subscribeSessionEvents?: (listener: (event: RuntimeEventV1) => void) => Disposer
+  readonly autoDispatchDecisionApply?: boolean
+  readonly clock?: () => IsoTimestamp
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -84,6 +90,8 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
     const decisionService = createDecisionService({
       repository: decisionRepo,
       ...(config?.verifyNativeRequest ? { verifyNativeRequest: config.verifyNativeRequest } : {}),
+      ...(config?.resolveSessionClient ? { resolveSessionClient: config.resolveSessionClient } : {}),
+      ...(config?.clock ? { clock: config.clock } : {}),
     })
 
     let publishEvents: ((events: Parameters<CoordinationRuntime['publishEvents']>[0]) => void) | undefined
@@ -95,6 +103,11 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       ...(config?.issueTaskGrant ? { issueTaskGrant: config.issueTaskGrant } : {}),
       ...(config?.revokeTaskGrant ? { revokeTaskGrant: config.revokeTaskGrant } : {}),
       ...(config?.deliverTaskReport ? { deliverTaskReport: config.deliverTaskReport } : {}),
+      ...(config?.resolveSessionClient ? { resolveSessionClient: config.resolveSessionClient } : {}),
+      ...(config?.subscribeSessionEvents ? { subscribeSessionEvents: config.subscribeSessionEvents } : {}),
+      ...(config?.autoDispatchDecisionApply !== undefined
+        ? { autoDispatchDecisionApply: config.autoDispatchDecisionApply }
+        : {}),
     })
     publishEvents = runtime.publishEvents
 

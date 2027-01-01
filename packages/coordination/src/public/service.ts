@@ -7,6 +7,7 @@ import type { AccessPrincipalV1, BoundViewProviderV1 } from '@conductable/api-v1
 import {
   conductableError,
   fail,
+  isConductableErrorV1,
   ok,
   payloadDigest,
   type Disposer,
@@ -25,8 +26,10 @@ import {
   type CoordinationRegistryMapV1,
   type CoordinationRegistryV1,
   type CoordinationSubscriptionV1,
+  type DecisionCommandReceiptV1,
   type DecisionEventFilterV1,
   type DecisionEventListenerV1,
+  type DecisionId,
   type EscalationPolicyV1,
   type ReportId,
   type ReportingPolicyId,
@@ -34,6 +37,8 @@ import {
   type TaskId,
 } from '@conductable/api-v1/coordination'
 import type { AuthorityPolicyV1, GrantId, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type { RuntimeEventV1, SessionClientV1 } from '@conductable/api-v1/session'
+import type { BoundApplyContext } from '../domain/decision-apply.js'
 import type {
   DecisionCommandName,
   DecisionQueryName,
@@ -95,6 +100,12 @@ export interface CoordinationRuntimeOptions {
   readonly getProviderGeneration?: (providerInstanceId: string) => number
   /** Optional ADR-0011 Decision service composed into `BoundClientV1.coordination` and `register('escalationPolicy')`. */
   readonly decisionService?: DecisionServiceHandle
+  /** Optional session view resolver for approving-principal Decision apply dispatch & reconciliation. */
+  readonly resolveSessionClient?: (principal: AccessPrincipalV1) => SessionClientV1 | undefined
+  /** Optional subscription hook forwarding `request.closed` session events to `decisionService.handleSessionEvent`. */
+  readonly subscribeSessionEvents?: (listener: (event: RuntimeEventV1) => void) => Disposer
+  /** When `false`, defers Decision `dispatchApply` to `processOutboxOnce()` instead of dispatching on `respondDecision`. */
+  readonly autoDispatchDecisionApply?: boolean
 }
 
 /** Running coordination service bundle returned by `createCoordinationRuntime`. */
@@ -141,7 +152,12 @@ const DECISION_COMMAND_NAMES = new Set<string>([
 
 function toBoundaryFailure(err: unknown): ResultV1<never> {
   if (err instanceof CoordinationError) return fail(err.toV1())
+  if (isConductableErrorV1(err)) return fail(err)
   return fail(conductableError('UNAVAILABLE', 'internal coordination error'))
+}
+
+function decisionRequestKey(sessionId: string, nativeRequestId: string, generation: number): string {
+  return `${sessionId}:${nativeRequestId}:${generation}`
 }
 
 function resolveActorId(principal: AccessPrincipalV1, standaloneOwnerId: ParticipantId): ParticipantId {
@@ -157,7 +173,43 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
   const subscribers = new Set<ActiveSubscriber>()
   const inFlightCommands = new Map<string, InFlightCommand>()
   const claimedOutboxIds = new Set<string>()
+  const approverByDecision = new Map<
+    DecisionId,
+    { readonly ctx: BoundApplyContext; readonly reqKey: string; readonly unwatch: Disposer }
+  >()
+  const approverByRequest = new Map<string, BoundApplyContext>()
   const terminalFencePolicy = createTerminalTaskFencePolicy((taskId) => repository.isTaskTerminal(taskId))
+
+  const removeApproverContext = (decisionId: DecisionId): void => {
+    const entry = approverByDecision.get(decisionId)
+    if (!entry) return
+    approverByDecision.delete(decisionId)
+    if (approverByRequest.get(entry.reqKey) === entry.ctx) {
+      approverByRequest.delete(entry.reqKey)
+    }
+    entry.unwatch()
+  }
+
+  const recordApproverContext = (
+    decisionId: DecisionId,
+    reqKey: string,
+    ctx: BoundApplyContext,
+  ): void => {
+    removeApproverContext(decisionId)
+    const unwatch = ctx.principal.onInvalidated(() => removeApproverContext(decisionId))
+    approverByDecision.set(decisionId, { ctx, reqKey, unwatch })
+    approverByRequest.set(reqKey, ctx)
+  }
+
+  const unsubSessionEvents: Disposer | undefined =
+    options.decisionService && options.subscribeSessionEvents
+      ? options.subscribeSessionEvents((event) => {
+          if (event.kind !== 'request.closed' || !options.decisionService) return
+          const reqKey = decisionRequestKey(event.sessionRef.id, event.nativeRequestId, event.requestGeneration)
+          const approver = approverByRequest.get(reqKey)
+          void options.decisionService.handleSessionEvent(event, approver).catch(() => undefined)
+        })
+      : undefined
 
   const enqueueAuthorizedDelivery = (sub: ActiveSubscriber, events: readonly CoordinationEventV1[]): void => {
     sub.queue = sub.queue
@@ -233,16 +285,20 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       name: K,
       input: CoordinationQueriesV1[K]['input'],
     ): Promise<ResultV1<CoordinationQueriesV1[K]['output']>> => {
+      const valid = principal.check()
+      if (!valid.ok) return valid
       if (DECISION_QUERY_NAMES.has(String(name))) {
         if (!decisionView) {
           return fail(conductableError('UNAVAILABLE', 'decision service is not configured'))
         }
-        return (await decisionView.query(name as DecisionQueryName, input as never)) as ResultV1<
-          CoordinationQueriesV1[K]['output']
-        >
+        try {
+          return (await decisionView.query(name as DecisionQueryName, input as never)) as ResultV1<
+            CoordinationQueriesV1[K]['output']
+          >
+        } catch (err) {
+          return toBoundaryFailure(err)
+        }
       }
-      const valid = principal.check()
-      if (!valid.ok) return valid
       const snapped = snapshotQueryInput(name, input)
       if (!snapped.ok) return snapped
       try {
@@ -258,15 +314,47 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       name: K,
       input: CoordinationCommandsV1[K]['input'],
     ): Promise<ResultV1<CoordinationCommandsV1[K]['output']>> => {
+      const valid = principal.check()
+      if (!valid.ok) return valid
       if (DECISION_COMMAND_NAMES.has(String(name))) {
         if (!decisionView) {
           return fail(conductableError('UNAVAILABLE', 'decision service is not configured'))
         }
-        return (await decisionView.command(name as DecisionCommandName, input as never)) as ResultV1<
-          CoordinationCommandsV1[K]['output']
-        >
+        try {
+          const res = await decisionView.command(name as DecisionCommandName, input as never)
+          if (
+            name === 'respondDecision' &&
+            res.ok &&
+            options.decisionService &&
+            options.resolveSessionClient
+          ) {
+            const receipt = res.value as DecisionCommandReceiptV1
+            const dec = receipt.decision
+            if (dec.applyState === 'pending' && (dec.status === 'approved' || dec.status === 'denied')) {
+              const session = options.resolveSessionClient(principal)
+              if (session) {
+                const ctx: BoundApplyContext = { principal, session }
+                const reqKey = decisionRequestKey(dec.target.id, dec.nativeRequestId, dec.sessionGeneration)
+                recordApproverContext(dec.id, reqKey, ctx)
+                if (options.autoDispatchDecisionApply !== false && !receipt.replayed) {
+                  const applied = await options.decisionService.dispatchApply(dec.id, ctx)
+                  if (applied.ok) {
+                    if (applied.value.applyState === 'applied' || applied.value.applyState === 'not-applied') {
+                      removeApproverContext(dec.id)
+                    }
+                    return ok({ ...receipt, decision: applied.value }) as ResultV1<
+                      CoordinationCommandsV1[K]['output']
+                    >
+                  }
+                }
+              }
+            }
+          }
+          return res as ResultV1<CoordinationCommandsV1[K]['output']>
+        } catch (err) {
+          return toBoundaryFailure(err)
+        }
       }
-      const valid = principal.check()
       if (!valid.ok) return valid
       const snapped = snapshotCommandInput(name, input)
       if (!snapped.ok) return snapped
@@ -351,14 +439,31 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
     const next = pending.find(
       (row) => !claimedOutboxIds.has(row.id) && hasOutboxHandler(row.kind, options),
     )
-    if (!next) return 'idle'
-    claimedOutboxIds.add(next.id)
-    try {
-      await drainOutboxRow(next, repository, options)
-      return 'processed'
-    } finally {
-      claimedOutboxIds.delete(next.id)
+    if (next) {
+      claimedOutboxIds.add(next.id)
+      try {
+        await drainOutboxRow(next, repository, options)
+        return 'processed'
+      } finally {
+        claimedOutboxIds.delete(next.id)
+      }
     }
+    if (options.decisionService) {
+      for (const [decisionId, entry] of Array.from(approverByDecision.entries())) {
+        if (claimedOutboxIds.has(decisionId)) continue
+        claimedOutboxIds.add(decisionId)
+        try {
+          const applied = await options.decisionService.dispatchApply(decisionId, entry.ctx)
+          if (applied.ok && (applied.value.applyState === 'applied' || applied.value.applyState === 'not-applied')) {
+            removeApproverContext(decisionId)
+          }
+          return 'processed'
+        } finally {
+          claimedOutboxIds.delete(decisionId)
+        }
+      }
+    }
+    return 'idle'
   }
 
   return {
@@ -369,6 +474,9 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
     processOutboxOnce,
     reconcileAfterRestart: (opts) => repository.reconcileAfterRestart(opts),
     dispose: () => {
+      unsubSessionEvents?.()
+      for (const id of Array.from(approverByDecision.keys())) removeApproverContext(id)
+      approverByRequest.clear()
       for (const sub of subscribers) sub.disposed = true
       subscribers.clear()
       reportingPolicies.clear()
