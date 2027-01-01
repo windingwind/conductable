@@ -1,0 +1,20 @@
+{
+  "requirement": "R01",
+  "test": "PROV-01",
+  "status": "PASS",
+  "mode": "real",
+  "conductableCommit": "7c66d6dd2262e3f96f4c356263930d6fc8a8e02b",
+  "versions": {
+    "dsh": "0.4.1-alpha.1",
+    "node": "v24.21.0"
+  },
+  "actual": {
+    "llmModel": "probe-1"
+  },
+  "environment": {
+    "os": "darwin",
+    "arch": "arm64",
+    "node": "v24.21.0"
+  },
+  "recordedAt": "2026-12-31T21:00:00.000Z"
+}

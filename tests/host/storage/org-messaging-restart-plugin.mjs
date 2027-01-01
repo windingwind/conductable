@@ -136,18 +136,40 @@ export function apply(ctx) {
   const phase = process.env.ORG_MSG_PHASE ?? 'seed'
   if (!traceFile) process.exit(2)
 
-  const access = ctx.get('conductableAccessV1')
-  const run = phase === 'seed' ? runSeedPhase(access, traceFile) : runVerifyPhase(access, traceFile)
-  run.then(
-    () => process.exit(0),
-    (err) => {
-      emit(traceFile, {
-        phase,
-        status: 'FAIL',
-        errorName: err instanceof Error ? err.name : 'UnknownError',
-        errorMessage: err instanceof Error ? err.message : String(err),
-      })
-      process.exit(1)
-    },
-  )
+  // Keep the Node event loop ref'd while the async phase runs under headless (no server handles).
+  const keepAlive = setInterval(() => {}, 1_000)
+  const finish = (code) => {
+    clearInterval(keepAlive)
+    process.exit(code)
+  }
+
+  try {
+    const access = ctx.get('conductableAccessV1')
+    if (!access) {
+      emit(traceFile, { phase, status: 'FAIL', errorName: 'MissingServiceError' })
+      finish(1)
+      return
+    }
+    const run = phase === 'seed' ? runSeedPhase(access, traceFile) : runVerifyPhase(access, traceFile)
+    run.then(
+      () => finish(0),
+      (err) => {
+        emit(traceFile, {
+          phase,
+          status: 'FAIL',
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+          errorMessage: err instanceof Error ? err.message : String(err),
+        })
+        finish(1)
+      },
+    )
+  } catch (err) {
+    emit(traceFile, {
+      phase,
+      status: 'FAIL',
+      errorName: err instanceof Error ? err.name : 'UnknownError',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    })
+    finish(1)
+  }
 }
