@@ -1,6 +1,6 @@
 # ADR-0014: Packaged DSH Desktop Install, Upgrade, and Rollback Gate (INSTALL-01)
 
-Status: Proposed. Owner approval: required (release-gate criteria, Desktop launch contract, and R1 upgrade matrix).
+Status: Partially accepted (`D316, 2027-01-01`). Q1 (platforms), Q4 (upgrade matrix & rollback), and second DSH host pin (`0.4.1-alpha.2`) are decided; Q2 (R1 distribution channel) remains open until release time.
 
 ## Context
 
@@ -21,8 +21,10 @@ Extend `scripts/test-install.mjs` (wave 2) so `INSTALL-01` proves the full packa
 
 - **Artifact integrity**: Consume frozen packed tarballs from `pnpm pack:all` (or `--packages-dir <frozen-rc-dir>`) verified against `SHA256SUMS` and `manifest.json` (spec p.37). Serve them over a disposable loopback registry (`@conductable:registry`) so inter-package dependencies resolve strictly from packed tarballs.
 - **Clean install**: On a fresh isolated `DSH_HOME` and disposable `--user-data-dir`, install `@conductable/bundle` plus an independent third-party/example plugin (`@conductable/example-provider`) into the Desktop profile via the official DSH plugin install flow (`dsh plugin add` / Desktop plugin manager). Verify `--dump-config` lists all expected plugin IDs, boot the **packaged Desktop `.app`**, and verify clean activation (HTTP/runtime health ready, zero `startup-*.log` crash logs, zero unresolved Cordis service-pending warnings for installed plugins).
-- **Upgrade**: Snapshot pre-upgrade profile state (SQLite DBs + profile config + installed plugin manifest), then upgrade `@conductable/bundle` (and separately test upgrading conductable while holding a frozen third-party RC plugin unmodified, spec p.15, spec p.36). Relaunch packaged Desktop with the same lifecycle `DSH_HOME` and `--user-data-dir` and verify the new versions activate cleanly with all seeded data intact.
-- **Rollback**: Restore the pre-upgrade plugin versions (`base`) and pre-upgrade database/config snapshot (spec p.32, spec p.37). Relaunch packaged Desktop and verify clean boot, schema compatibility, and data continuity with no half-migrated state.
+- **Upgrade (both directions, `D316, 2027-01-01`)**:
+  - *Conductable upgrade on the same DSH host*: Snapshot pre-upgrade profile state (SQLite DBs + profile config + installed plugin manifest), then upgrade `@conductable/bundle` (and hold a frozen third-party RC plugin unmodified, spec p.15, spec p.36). Relaunch packaged Desktop with the same lifecycle `DSH_HOME` and `--user-data-dir` and verify the new versions activate cleanly with all seeded data intact.
+  - *Cross-host DSH upgrade with the same conductable install*: Snapshot pre-upgrade profile state, then launch the newer verified packaged DSH Desktop (`0.4.1-alpha.2`, verified by SHA-256, `codesign --verify --deep --strict`, `TeamIdentifier=NAN929V4UM`, and Gatekeeper `spctl`) against the same isolated `DSH_HOME` and `--user-data-dir` with the existing conductable plugins unchanged. Verify clean activation, fresh per-boot activity, bundled Cordis peer compatibility, and survival of all seeded data and user patches.
+- **Rollback (`D316, 2027-01-01`)**: Backup-and-restore of the pre-upgrade DB/config snapshot (no SQLite down-migrations required, spec p.32, spec p.37). Restore the pre-upgrade plugin versions (`base`) and/or revert to the pre-upgrade DSH Desktop (`0.4.1-alpha.1`), restore the pre-upgrade database/config snapshot (clearing stale `-wal`/`-shm` sidecars after verifying source SHA-256 digests), relaunch packaged Desktop, and verify clean boot, schema compatibility, and data continuity with no half-migrated state.
 - **Independent uninstall/reinstall**: Remove `@conductable/example-provider`, verify it disappears from `--dump-config` while `@conductable/bundle` and all session/org/message data remain intact (spec p.20, spec p.31), then reinstall it and verify re-activation.
 
 ### 2. Version negotiation with the host (`engines.dsh` and `api-v1` range)
@@ -61,7 +63,17 @@ Post-rollback assertions:
   - Refuse any resolved path inside `~/.dsh`, `~/.codex`, `~/.claude`, or the OS default Electron `userData` directory (e.g. `~/Library/Application Support/DeepSeek Harness`).
   - Verify the effective Desktop `userData` and `DSH_HOME` paths before any destructive step (upgrade, rollback, uninstall) and **fail closed** (`FAIL`, aborting before mutation) if isolation cannot be confirmed.
 - **Packaged Desktop launch on headless CI**: Launch `"$DSH_APP/Contents/MacOS/DeepSeek Harness"` directly (avoiding `open -a` LaunchServices session reuse) with isolated `DSH_HOME`, `--user-data-dir`, and `--profile desktop` (or the documented Desktop profile flag) under a bounded startup timeout. Verify the Desktop runtime's local readiness signal, Electron main-process liveness, and absence of `startup-*.log` errors; shut down via `SIGTERM` with bounded `SIGKILL` fallback.
-- **Scheduling & locking**: Locally run via `pnpm test:install` under `scripts/with-host-lock.mjs`. In CI, run on `macos-latest` for `integration/**`, `train/**`, release candidates, and PRs touching packaging/install paths (`scripts/pack-all.mjs`, `scripts/test-install.mjs`, `packages/bundle/`, `package.json`).
+- **Scheduling & locking**: Locally run via `pnpm test:install` under `scripts/with-host-lock.mjs`. In CI, run on `macos-latest` only (`D316, 2027-01-01`) for `integration/**`, `train/**`, release candidates, and PRs touching packaging/install paths (`scripts/pack-all.mjs`, `scripts/test-install.mjs`, `packages/bundle/`, `package.json`).
+
+### 4b. Windows and Linux supervised manual acceptance checklist (`D316, 2027-01-01`)
+
+Automated `INSTALL-01` CI runs on `macos-latest` only. Before R1 sign-off on Windows and Linux, run a supervised manual acceptance pass on an unmodified official packaged DSH Desktop installer for each target OS (do not automate in CI) and record evidence alongside the release checklist (spec p.37):
+
+1. **Clean isolated profile**: Provision a fresh OS user or disposable `DSH_HOME` + `--user-data-dir` (never the operator's ordinary Desktop profile). Verify the official installer checksum and vendor signature (Authenticode on Windows; vendor checksum/GPG signature on Linux).
+2. **Packaged tarball install**: Serve the frozen `pnpm pack:all` tarballs (verified against `SHA256SUMS`) from a local loopback registry (`@conductable:registry`) and install `@conductable/bundle` + `@conductable/example-provider` into the `desktop` profile. Launch packaged Desktop and confirm all plugins activate with zero `startup-*.log` errors.
+3. **Seed, upgrade, and rollback**: Seed session/org/messaging state and a custom `cordis.patch.yml` marker; snapshot the profile DB and config; upgrade `@conductable/bundle` (same host) and upgrade DSH Desktop (base → newer official build) against the same profile; verify data and user patch survive; restore the pre-upgrade snapshot and base versions and verify clean relaunch and data continuity.
+4. **Uninstall/reinstall & negative check**: Remove and reinstall `@conductable/example-provider` without disturbing `@conductable/bundle` or user data; confirm an incompatible `engines.dsh` plugin is refused without corrupting the profile.
+5. **Evidence record**: Record OS/arch, exact DSH Desktop version/hash, conductable commit + tarball SHA-256s, observed status (`PASS` / `FAIL` / `NOT_VERIFIED`), and redacted logs/screenshots. Any unexecuted platform stays `NOT_VERIFIED`.
 
 ### 5. Failure handling and evidence
 
@@ -86,11 +98,11 @@ Post-rollback assertions:
 
 ## Open questions for the owner
 
-1. **Official R1 Desktop artifact & platforms**: What is the exact RC/first-stable DSH Desktop version and official download URL (replacing the preview mirror), and are Windows/Linux packaged installers in R1 CI scope or supervised manual acceptance?
-2. **R1 distribution channel**: Will users install conductable from the official DSH plugin marketplace, public npm, or signed release tarballs — and should `INSTALL-01` validate a staging marketplace/registry in addition to packed tarballs?
-3. **Packaged Desktop headless CI contract**: Does packaged DSH Desktop officially support `DSH_HOME` + `--user-data-dir` + `--profile` + a non-interactive/headless readiness probe on `macos-latest` without triggering macOS TCC/GUI prompts, or is an upstream DSH flag/hook required?
-4. **Upgrade matrix & rollback semantics**: Which exact upgrade directions are mandatory for R1 (older conductable RC → final on same DSH, same conductable across DSH versions, or both), and is backup-and-restore sufficient for rollback (vs explicit SQLite down-migrations)?
+1. **Official R1 Desktop artifact & platforms** — *Partially answered (`D316, 2027-01-01`)*: `INSTALL-01` automation is **macOS CI only**; Windows and Linux are **supervised manual acceptance** (checklist in §4b above, not automated). The second preview build (`0.4.1-alpha.2`, `dmg2`) is pinned in `docs/upstream-matrix.md` via the same mirror with independent SHA-256, Developer ID `TeamIdentifier=NAN929V4UM`, and Gatekeeper verification (never committed, cached, or re-hosted). Final R1 stable DSH Desktop version/URL still awaits upstream release confirmation.
+2. **R1 distribution channel** — **STILL OPEN (`D316, 2027-01-01`)**: Deferred to release time (official DSH plugin marketplace vs public npm vs signed release tarballs). Until decided, `INSTALL-01` validates **packed tarballs over the disposable loopback registry only** and must never publish anything to any external registry.
+3. **Packaged Desktop headless CI contract** — *Empirically verified on macOS `0.4.1-alpha.1` / `0.4.1-alpha.2`*: Direct launch with isolated `DSH_HOME`, `--user-data-dir`, and `--remote-debugging-port=0` boots without triggering macOS TCC/GUI prompts; keep watching upstream releases for an official headless readiness flag.
+4. **Upgrade matrix & rollback semantics** — *Answered (`D316, 2027-01-01`)*: **BOTH** upgrade directions are mandatory for R1 (older conductable RC → final on the same DSH host, AND same conductable across DSH `0.4.1-alpha.1` → `0.4.1-alpha.2`). **Rollback** is satisfied by **backup-and-restore of the pre-upgrade DB/config snapshot** (no SQLite down-migrations required).
 
 ## Evidence / revisit trigger
 
-Revisit when the owner answers Open Questions 1–4, when the first DSH RC Desktop DMG is pinned in `docs/upstream-matrix.md`, or before implementing wave-2 `scripts/test-install.mjs` changes.
+Revisit when Q2 (R1 distribution channel) is decided at release time, or when the first official DSH RC/stable Desktop DMG replaces the `0.4.1-alpha.1` / `0.4.1-alpha.2` preview pins in `docs/upstream-matrix.md`.
