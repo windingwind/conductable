@@ -25,6 +25,9 @@ import { DatabaseSync } from 'node:sqlite'
 /** Pinned DSH Desktop/CLI version (docs/upstream-matrix.md). */
 export const PINNED_DSH_VERSION = '0.4.1-alpha.1'
 
+/** Pinned DSH Desktop/CLI cross-host upgrade target version (D316, docs/upstream-matrix.md). */
+export const PINNED_DSH_UPGRADE_VERSION = '0.4.1-alpha.2'
+
 /** Pinned Apple Developer ID TeamIdentifier for official DeepSeek Harness Desktop builds. */
 export const PINNED_DSH_TEAM_ID = 'NAN929V4UM'
 
@@ -207,8 +210,9 @@ export function verifyPackagedDesktopApp(appPath, options = {}, deps = {}) {
   const expectedVersion = options.expectedVersion ?? PINNED_DSH_VERSION
   const expectedTeamId = options.expectedTeamId ?? PINNED_DSH_TEAM_ID
 
-  const plistPath = join(appPath, 'Contents', 'Info.plist')
-  if (!fileExists(appPath) || !fileExists(plistPath)) {
+  const resolvedAppPath = resolve(appPath)
+  const plistPath = join(resolvedAppPath, 'Contents', 'Info.plist')
+  if (!fileExists(resolvedAppPath) || !fileExists(plistPath)) {
     throw new Error(`Packaged Desktop .app or Info.plist not found`)
   }
   const version = run('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plistPath]).trim()
@@ -216,24 +220,162 @@ export function verifyPackagedDesktopApp(appPath, options = {}, deps = {}) {
     throw new Error(`Packaged Desktop version mismatch: expected ${expectedVersion}, got ${version}`)
   }
   const bundleExec = run('plutil', ['-extract', 'CFBundleExecutable', 'raw', plistPath]).trim()
-  const executable = join(appPath, 'Contents', 'MacOS', bundleExec)
-  const dshCli = join(appPath, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
+  const executable = join(resolvedAppPath, 'Contents', 'MacOS', bundleExec)
+  const dshCli = join(resolvedAppPath, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
   if (!fileExists(executable)) throw new Error('Packaged Desktop executable missing')
   if (!fileExists(dshCli)) throw new Error('Packaged DSH CLI missing')
 
-  run('codesign', ['--verify', '--deep', '--strict', appPath])
-  const signInfo = run('codesign', ['-dv', appPath])
+  run('codesign', ['--verify', '--deep', '--strict', resolvedAppPath])
+  const signInfo = run('codesign', ['-dv', resolvedAppPath])
   const teamMatch = /^TeamIdentifier=(.+)$/m.exec(signInfo)
   const teamId = teamMatch?.[1]?.trim() ?? ''
   if (teamId !== expectedTeamId) {
     throw new Error(`Packaged Desktop TeamIdentifier mismatch: expected ${expectedTeamId}, got "${teamId}"`)
   }
   try {
-    run('spctl', ['--assess', '--type', 'execute', appPath])
+    run('spctl', ['--assess', '--type', 'execute', resolvedAppPath])
   } catch (err) {
     throw new Error(`Gatekeeper (spctl) rejected packaged Desktop: ${err instanceof Error ? err.message : String(err)}`)
   }
-  return { appPath, executable, dshCli, version, teamId }
+  return { appPath: resolvedAppPath, executable, dshCli, version, teamId }
+}
+
+/**
+ * Resolves and verifies the second packaged DSH Desktop `.app` (`dmg2`, D316) for cross-host
+ * upgrade (`0.4.1-alpha.1` -> `0.4.1-alpha.2`) and rollback.
+ *
+ * Returns `{ available: false, reason: 'missing-upgrade-app' }` when `upgradeAppPath` is unset or
+ * absent on disk so the caller keeps aggregate `INSTALL-01` as `NOT_VERIFIED`. Throws if
+ * `upgradeAppPath` points to the same `.app` as `baseAppPath` or fails version/codesign/spctl checks.
+ * @param {string} baseAppPath
+ * @param {string | undefined} upgradeAppPath
+ * @param {{ expectedVersion?: string, expectedTeamId?: string }} [options]
+ * @param {{
+ *   platform?: string,
+ *   fileExists?: (path: string) => boolean,
+ *   execFileSync?: (cmd: string, args: string[]) => string,
+ * }} [deps]
+ */
+export function resolveCrossHostUpgradeApp(baseAppPath, upgradeAppPath, options = {}, deps = {}) {
+  const fileExists = deps.fileExists ?? existsSync
+  const trimmed = typeof upgradeAppPath === 'string' ? upgradeAppPath.trim() : ''
+  if (!trimmed || !fileExists(trimmed)) {
+    return { available: false, reason: 'missing-upgrade-app' }
+  }
+  const realBase = resolveTarget(baseAppPath)
+  const realUpgrade = resolveTarget(trimmed)
+  if (realBase === realUpgrade) {
+    throw new InstallGateError('cross-host-upgrade', 'CROSS_HOST_SAME_APP', 'upgrade app must be distinct from base app')
+  }
+  const app = verifyPackagedDesktopApp(
+    trimmed,
+    {
+      expectedVersion: options.expectedVersion ?? PINNED_DSH_UPGRADE_VERSION,
+      expectedTeamId: options.expectedTeamId ?? PINNED_DSH_TEAM_ID,
+    },
+    deps,
+  )
+  return { available: true, app }
+}
+
+/**
+ * Writes a disposable Cordis activation probe module inside `workDir` and a home-level
+ * `$DSH_HOME/cordis.patch.yml` overlay so a packaged Desktop boot reports live `dsh:local`
+ * activation and bundled `@deepseek-ai/cordis` version for a unique per-boot `nonce`,
+ * without modifying the profile's `package.json` or `cordis.patch.yml`.
+ * @param {{ workDir: string, dshHome: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function writeCrossHostActivationProbeOverlay({ workDir, dshHome }, deps = {}) {
+  const probeModulePath = join(workDir, 'cross-host-activation-probe.mjs')
+  const homePatchPath = join(dshHome, 'cordis.patch.yml')
+  const probeSource = [
+    'import { writeFileSync } from "node:fs";',
+    'import { createRequire } from "node:module";',
+    'import { join } from "node:path";',
+    'export const name = "conductable-cross-host-activation-probe";',
+    'export const inject = ["conductableSessionV1", "agents", "sessions", "sessionPersistence"];',
+    'function resolveHostCordisVersion() {',
+    '  const candidates = [];',
+    '  if (typeof process.resourcesPath === "string" && process.resourcesPath) {',
+    '    candidates.push(join(process.resourcesPath, "app.asar", "package.json"));',
+    '  }',
+    '  if (typeof process.argv[1] === "string" && process.argv[1]) {',
+    '    candidates.push(process.argv[1]);',
+    '  }',
+    '  for (const base of candidates) {',
+    '    try {',
+    '      const req = createRequire(base);',
+    '      const pkg = req("@deepseek-ai/cordis/package.json");',
+    '      if (typeof pkg?.version === "string") return pkg.version;',
+    '    } catch { /* try next resolution base */ }',
+    '  }',
+    '  return null;',
+    '}',
+    'export function apply(ctx) {',
+    '  const session = ctx.conductableSessionV1;',
+    '  const outPath = process.env.CONDUCTABLE_CROSS_HOST_PROBE_OUT;',
+    '  const nonce = process.env.CONDUCTABLE_CROSS_HOST_PROBE_NONCE ?? "";',
+    '  if (!outPath || !nonce) return;',
+    '  return (async () => {',
+    '    const view = session.openView({',
+    '      namespace: "install-cross-host-probe",',
+    '      principalId: "owner:local",',
+    '      check: () => ({ ok: true, value: undefined }),',
+    '      authorize: async () => ({ ok: true, value: undefined }),',
+    '      onInvalidated: () => () => {},',
+    '    });',
+    '    let dshProviderActive = false;',
+    '    const deadline = Date.now() + 5_000;',
+    '    while (Date.now() < deadline) {',
+    '      const dshCaps = await view.query("capabilities", { providerInstanceId: "dsh:local" });',
+    '      if (dshCaps.ok === true) { dshProviderActive = true; break; }',
+    '      await new Promise((r) => setTimeout(r, 50));',
+    '    }',
+    '    const report = {',
+    '      nonce,',
+    '      activatedInHost: true,',
+    '      dshProviderActive,',
+    '      cordisVersion: resolveHostCordisVersion(),',
+    '    };',
+    '    writeFileSync(outPath, `${JSON.stringify(report)}\\n`, "utf8");',
+    '  })();',
+    '}',
+    '',
+  ].join('\n')
+  writeIsolatedFile(probeModulePath, probeSource, workDir, 'cross-host-activation-probe.mjs', deps)
+  const patchYaml = `- insert:\n    - id: conductable-cross-host-activation-probe\n      name: ${JSON.stringify(probeModulePath)}\n`
+  writeIsolatedFile(homePatchPath, patchYaml, workDir, 'dsh-home/cordis.patch.yml', deps)
+  return { probeModulePath, homePatchPath }
+}
+
+/**
+ * Reads and validates a fresh per-boot activation report produced by the cross-host probe overlay.
+ * Rejects missing files, stale nonces, inactive `dsh:local` providers, and missing Cordis versions.
+ * @param {{ reportPath: string, expectedNonce: string, workDir: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function readCrossHostActivationProbeReport({ reportPath, expectedNonce, workDir }, deps = {}) {
+  assertPathContainedIn(reportPath, workDir, 'cross-host-probe-report', deps)
+  if (!existsSync(reportPath)) {
+    return { ok: false, reason: 'missing-report', activatedInHost: false, dshProviderActive: false, cordisVersion: null }
+  }
+  const raw = JSON.parse(readIsolatedFile(reportPath, workDir, 'cross-host-probe-report', deps))
+  if (typeof raw?.nonce !== 'string' || raw.nonce !== expectedNonce) {
+    return { ok: false, reason: 'stale-nonce', activatedInHost: false, dshProviderActive: false, cordisVersion: null }
+  }
+  const activatedInHost = raw?.activatedInHost === true
+  const dshProviderActive = raw?.dshProviderActive === true
+  const cordisVersion = typeof raw?.cordisVersion === 'string' && raw.cordisVersion.trim() !== ''
+    ? raw.cordisVersion.trim()
+    : null
+  if (!activatedInHost || !dshProviderActive) {
+    return { ok: false, reason: 'provider-inactive', activatedInHost, dshProviderActive, cordisVersion }
+  }
+  if (!cordisVersion) {
+    return { ok: false, reason: 'missing-cordis-version', activatedInHost, dshProviderActive, cordisVersion: null }
+  }
+  return { ok: true, reason: 'ok', activatedInHost, dshProviderActive, cordisVersion }
 }
 
 /**
@@ -327,7 +469,7 @@ function sha256File(filePath) {
 
 function collectDurableFiles(profileDir) {
   const files = []
-  for (const name of ['cordis.patch.yml', SEED_CONFIG_REL]) {
+  for (const name of ['package.json', 'cordis.patch.yml', SEED_CONFIG_REL]) {
     const full = join(profileDir, name)
     if (existsSync(full)) files.push(name)
   }
