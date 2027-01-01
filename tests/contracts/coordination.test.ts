@@ -1354,4 +1354,117 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('regression: writer contention before or during grant issuance never strands or reuses a revoked grant', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-coord-lock-'))
+    const dbPath = join(dir, 'coordination.sqlite')
+    const issuedByKey = new Map<string, GrantId>()
+    const revokedGrants = new Set<GrantId>()
+    let issuedSeq = 0
+    const principal: AccessPrincipalV1 = {
+      subject: {
+        kind: 'participant',
+        participantId: 'lead-lock' as ParticipantId,
+        endpointRef: 'ep:lead-lock' as never,
+        bindingId: 'bind:lead-lock' as never,
+        epoch: 1,
+        ingressId: 'test-ingress' as never,
+      },
+      namespace: 'ns:lead-lock' as IdentityNamespace,
+      check: () => ok(undefined),
+      authorize: async () => ok(undefined),
+      onInvalidated: () => () => {},
+    }
+
+    const db1 = openCoordinationDb(dbPath)
+    const db2 = openCoordinationDb(dbPath)
+    db1.exec('PRAGMA busy_timeout = 10;')
+    const repo = new CoordinationRepository(db1)
+    let lockInsideIssuer = false
+    const rt = createCoordinationRuntime({
+      repository: repo,
+      issueTaskGrant: async ({ idempotencyKey }) => {
+        if (lockInsideIssuer) {
+          db2.exec('BEGIN IMMEDIATE;')
+        }
+        const prev = issuedByKey.get(idempotencyKey)
+        if (prev) return prev
+        issuedSeq += 1
+        const id = `grant_lock_${issuedSeq}` as GrantId
+        issuedByKey.set(idempotencyKey, id)
+        return id
+      },
+      revokeTaskGrant: async ({ grantId }) => {
+        revokedGrants.add(grantId)
+      },
+    })
+
+    try {
+      const client = rt.viewProvider.open(principal)
+      const created = await client.command('createTask', {
+        requestId: asRequestId('lock-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Writer contention delegation',
+        goal: 'Reserve before grant issuance',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const taskId = created.value.data.id
+      const futureExp = new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp
+
+      // Case 1: writer contention BEFORE issuance -> reservation fails, issuer is NOT called.
+      db2.exec('BEGIN IMMEDIATE;')
+      const resBefore = await client.command('delegate', {
+        requestId: asRequestId('lock-before'),
+        taskId,
+        participantId: 'ext-lock' as ParticipantId,
+        grantExpiresAt: futureExp,
+        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+      })
+      db2.exec('ROLLBACK;')
+      expect(!resBefore.ok && resBefore.error.code).toBe('UNAVAILABLE')
+      expect(issuedSeq).toBe(0)
+
+      // Case 2: writer contention INSIDE issueTaskGrant -> reservation is already durable,
+      // both commit and recordFailedCommand time out, revokeTaskGrant revokes grant_lock_1,
+      // and retrying the identical requestId after rollback is blocked (IN_DOUBT).
+      lockInsideIssuer = true
+      const insideInput = {
+        requestId: asRequestId('lock-inside'),
+        taskId,
+        participantId: 'ext-lock' as ParticipantId,
+        grantExpiresAt: futureExp,
+        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+      }
+      const resInside = await client.command('delegate', insideInput)
+      lockInsideIssuer = false
+      db2.exec('ROLLBACK;')
+      expect(!resInside.ok && resInside.error.code).toBe('UNAVAILABLE')
+      expect(issuedSeq).toBe(1)
+      expect(revokedGrants.has('grant_lock_1' as GrantId)).toBe(true)
+
+      // Retrying the identical requestId MUST NOT commit an assignment with revoked grant_lock_1.
+      const replaySame = await client.command('delegate', insideInput)
+      expect(!replaySame.ok && replaySame.error.code).toBe('IN_DOUBT')
+      expect(repo.listAssignments({ taskId }).items).toHaveLength(0)
+
+      // Retrying with a fresh requestId succeeds with a new active grant (grant_lock_2).
+      const fresh = await client.command('delegate', {
+        ...insideInput,
+        requestId: asRequestId('lock-fresh'),
+      })
+      expect(fresh.ok).toBe(true)
+      if (fresh.ok) {
+        expect(fresh.value.data.grantId).toBe('grant_lock_2')
+        expect(revokedGrants.has(fresh.value.data.grantId!)).toBe(false)
+      }
+    } finally {
+      rt.dispose()
+      db2.close()
+      db1.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

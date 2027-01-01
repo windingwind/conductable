@@ -4,9 +4,16 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { nowIsoTimestamp, toIsoTimestamp, type ConductableErrorV1 } from '@conductable/api-v1/common'
-import type { AttemptId, LeaseId, ReportId, RunId, TaskId } from '@conductable/api-v1/coordination'
+import type {
+  AttemptId,
+  CoordinationCommandReceiptV1,
+  LeaseId,
+  ReportId,
+  RunId,
+  TaskId,
+} from '@conductable/api-v1/coordination'
 import type { GrantId } from '@conductable/api-v1/organization'
-import { withTransaction } from '../infra/sqlite.js'
+import { CoordinationError, withTransaction } from '../infra/sqlite.js'
 import { toLeaseRecord, type LeaseRow } from './repository-records.js'
 import type { LedgerContext } from './repository.js'
 
@@ -116,9 +123,73 @@ export function completeOutboxRow(db: DatabaseSync, outboxId: string, reportId?:
 }
 
 /**
- * Atomically records a failed command outcome in `coordination_command_ledger` (so replays cannot
- * reuse a compensated external grant) and optionally enqueues a durable `grant.revoke` outbox row,
- * returning the enqueued outbox row ID when created.
+ * Looks up an existing command receipt in `coordination_command_ledger`, throwing `CONFLICT` on
+ * digest mismatch or `CoordinationError` on a recorded failure/reservation (unless `allowReserved`).
+ */
+export function lookupLedgerEntry<T>(
+  db: DatabaseSync,
+  ledger: LedgerContext,
+  opts?: { readonly allowReserved?: boolean },
+): CoordinationCommandReceiptV1<T> | undefined {
+  const row = db
+    .prepare('SELECT payload_digest, receipt_json FROM coordination_command_ledger WHERE namespace = ? AND request_id = ?')
+    .get(ledger.namespace, ledger.requestId) as { payload_digest: string; receipt_json: string } | undefined
+  if (!row) return undefined
+  if (row.payload_digest !== ledger.payloadDigest) {
+    throw new CoordinationError('CONFLICT', 'requestId already used with a different payload')
+  }
+  const stored = JSON.parse(row.receipt_json) as
+    | CoordinationCommandReceiptV1<T>
+    | {
+        readonly failed: true
+        readonly reserved?: true
+        readonly code: ConductableErrorV1['code']
+        readonly message: string
+      }
+  if ('failed' in stored && stored.failed) {
+    if (opts?.allowReserved && stored.reserved) return undefined
+    throw new CoordinationError(stored.code, stored.message)
+  }
+  return { ...(stored as CoordinationCommandReceiptV1<T>), replayed: true }
+}
+
+/**
+ * Durably reserves `(namespace, requestId, payloadDigest)` in `coordination_command_ledger` BEFORE
+ * calling an external grant issuer. If the command was already committed, returns the cached
+ * receipt; if already reserved/failed or mismatched, throws `CoordinationError`.
+ */
+export function reserveLedgerCommand<T>(
+  db: DatabaseSync,
+  ledger: LedgerContext,
+): CoordinationCommandReceiptV1<T> | undefined {
+  const now = nowIsoTimestamp()
+  return withTransaction(db, () => {
+    const existing = lookupLedgerEntry<T>(db, ledger)
+    if (existing) return existing
+    db.prepare(
+      `INSERT INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      ledger.namespace,
+      ledger.requestId,
+      ledger.commandName,
+      ledger.payloadDigest,
+      JSON.stringify({
+        failed: true,
+        reserved: true,
+        code: 'IN_DOUBT',
+        message: 'delegate command reserved before external grant issuance; retry with a new requestId',
+      }),
+      now,
+    )
+    return undefined
+  })
+}
+
+/**
+ * Atomically records a failed command outcome in `coordination_command_ledger` (upgrading any
+ * matching reservation so replays cannot reuse a compensated external grant) and optionally
+ * enqueues a durable `grant.revoke` outbox row, returning the enqueued outbox row ID when created.
  */
 export function recordFailedLedgerEntry(
   db: DatabaseSync,
@@ -130,8 +201,10 @@ export function recordFailedLedgerEntry(
   const now = nowIsoTimestamp()
   return withTransaction(db, () => {
     db.prepare(
-      `INSERT OR IGNORE INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(namespace, request_id) DO UPDATE SET receipt_json = excluded.receipt_json
+       WHERE payload_digest = excluded.payload_digest`,
     ).run(
       ledger.namespace,
       ledger.requestId,

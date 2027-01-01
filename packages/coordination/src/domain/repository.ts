@@ -90,8 +90,10 @@ import {
 
 import {
   completeOutboxRow,
+  lookupLedgerEntry,
   queryPendingOutbox,
   recordFailedLedgerEntry,
+  reserveLedgerCommand,
   runReconcileAfterRestart,
   type CoordinationOutboxRow,
   type RestartReconcileOptions,
@@ -264,19 +266,16 @@ export class CoordinationRepository {
   }
 
   /** Looks up an existing command receipt in the caller's namespace, throwing `CONFLICT` on digest mismatch. */
-  lookupLedger<T>(ledger: LedgerContext): CoordinationCommandReceiptV1<T> | undefined {
-    const row = this.db
-      .prepare('SELECT payload_digest, receipt_json FROM coordination_command_ledger WHERE namespace = ? AND request_id = ?')
-      .get(ledger.namespace, ledger.requestId) as { payload_digest: string; receipt_json: string } | undefined
-    if (!row) return undefined
-    if (row.payload_digest !== ledger.payloadDigest) {
-      throw new CoordinationError('CONFLICT', 'requestId already used with a different payload')
-    }
-    const stored = JSON.parse(row.receipt_json) as
-      | CoordinationCommandReceiptV1<T>
-      | { readonly failed: true; readonly code: ConductableErrorV1['code']; readonly message: string }
-    if ('failed' in stored && stored.failed) throw new CoordinationError(stored.code, stored.message)
-    return { ...(stored as CoordinationCommandReceiptV1<T>), replayed: true }
+  lookupLedger<T>(
+    ledger: LedgerContext,
+    opts?: { readonly allowReserved?: boolean },
+  ): CoordinationCommandReceiptV1<T> | undefined {
+    return lookupLedgerEntry<T>(this.db, ledger, opts)
+  }
+
+  /** Durably reserves a command in the ledger before external side effects (e.g., grant issuance). */
+  reserveCommand<T>(ledger: LedgerContext): CoordinationCommandReceiptV1<T> | undefined {
+    return reserveLedgerCommand<T>(this.db, ledger)
   }
 
   /** Atomically creates a task, records ledger receipt, and emits `task.created`. */
@@ -285,8 +284,17 @@ export class CoordinationRepository {
   }
 
   /** Atomically delegates a task to a participant, storing optional cross-team `grantId`. */
-  delegate(ledger: LedgerContext, input: DelegateTaskInputV1, grantId?: GrantId): CoordinationCommandReceiptV1<AssignmentRecordV1> {
-    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) => mutateDelegate(this.taskHost, input, grantId, now, emit))
+  delegate(
+    ledger: LedgerContext,
+    input: DelegateTaskInputV1,
+    grantId?: GrantId,
+    opts?: { readonly allowReserved?: boolean },
+  ): CoordinationCommandReceiptV1<AssignmentRecordV1> {
+    return this.commitCommand<AssignmentRecordV1>(
+      ledger,
+      (now, emit) => mutateDelegate(this.taskHost, input, grantId, now, emit),
+      opts,
+    )
   }
 
   /** Atomically claims an exclusive task (CAS via unique partial index) or accepts a collaborative assignment. */
@@ -383,10 +391,11 @@ export class CoordinationRepository {
   private commitCommand<T>(
     ledger: LedgerContext,
     mutate: (now: IsoTimestamp, emit: (payload: CoordinationEventPayload) => void) => T,
+    opts?: { readonly allowReserved?: boolean },
   ): CoordinationCommandReceiptV1<T> {
     const published: CoordinationEventV1[] = []
     const receipt = withTransaction(this.db, () => {
-      const existing = this.lookupLedger<T>(ledger)
+      const existing = this.lookupLedger<T>(ledger, opts)
       if (existing) return existing
       const now = nowIsoTimestamp()
       const data = mutate(now, (payload) => {
@@ -406,7 +415,9 @@ export class CoordinationRepository {
       this.db
         .prepare(
           `INSERT INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(namespace, request_id) DO UPDATE SET receipt_json = excluded.receipt_json
+           WHERE payload_digest = excluded.payload_digest`,
         )
         .run(ledger.namespace, ledger.requestId, ledger.commandName, ledger.payloadDigest, JSON.stringify(created), now)
       return created

@@ -305,6 +305,7 @@ async function handleDelegate(
   if (existing) return ok(existing)
 
   let grantId: GrantId | undefined
+  let reserved = false
   if (cmd.grantExpiresAt) {
     if (cmd.participantId === actorId) {
       return fail(conductableError('FORBIDDEN', 'cannot delegate a task grant to self'))
@@ -344,6 +345,11 @@ async function handleDelegate(
           ),
         )
       }
+      // Durably reserve the ledger entry BEFORE calling issueTaskGrant so writer contention
+      // prevents issuance and a failed post-issuance write can never reopen replay for this key.
+      const reservedReplay = repository.reserveCommand(ledger)
+      if (reservedReplay) return ok(reservedReplay)
+      reserved = true
       grantId = await options.issueTaskGrant({
         delegator: principal,
         idempotencyKey: `${ledger.namespace}:${ledger.requestId}`,
@@ -357,7 +363,7 @@ async function handleDelegate(
     }
   }
   try {
-    return ok(repository.delegate(ledger, cmd, grantId))
+    return ok(repository.delegate(ledger, cmd, grantId, { allowReserved: reserved }))
   } catch (err) {
     // Persist the failed ledger outcome AND pending grant.revoke outbox row BEFORE awaiting
     // external revocation so a crash/restart while revocation is in-flight still prevents replay
