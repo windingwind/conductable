@@ -27,6 +27,7 @@ import {
   type HistoryQueryV1,
   type ObservationSource,
   type OwnedSessionV1,
+  type PendingRequest,
   type ProviderDescriptorV1,
   type ProviderDispatchOptionsV1,
   type ResolvedToolAttachmentV1,
@@ -39,6 +40,12 @@ import {
   type WorkspaceRef,
 } from '@conductable/api-v1/session'
 import { PendingRequestGate } from '../domain/pending-requests.js'
+import {
+  reconcileRequestKey,
+  runRestartReconcile,
+  type ClaudeRestartReconcileInput,
+  type ClaudeRestartReconcileReport,
+} from '../domain/restart-reconcile.js'
 import {
   applyRestoredOwnership,
   ClaudeSessionStore,
@@ -68,6 +75,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   private readonly config: ResolvedClaudeProviderConfig
   private readonly store = new ClaudeSessionStore()
   private readonly gate = new PendingRequestGate()
+  private readonly pendingReconcileRequests = new Map<string, PendingRequest>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
   private generation = 1
   private sequence = 0
@@ -333,6 +341,65 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     this.emit({ kind: 'provider.resyncRequired', reason })
   }
 
+  /** Executes spec p.32 restart reconcile: fence -> transcript snapshot -> pending canUseTool reconcile. */
+  async reconcileAfterRestart(input?: ClaudeRestartReconcileInput): Promise<ClaudeRestartReconcileReport> {
+    if (this.disposed) throw conductableError('UNAVAILABLE', 'Provider has been disposed.')
+    return runRestartReconcile(
+      {
+        fenceForRestart: (reason) => {
+          for (const req of this.gate.listPending()) this.pendingReconcileRequests.set(reconcileRequestKey(req), req)
+          this.gate.expireLive()
+          this.stopOwnedHandles()
+          this.generation += 1
+          const fencedGeneration = this.generation
+          this.sequence = 0
+          this.emit({ kind: 'provider.resyncRequired', reason })
+          return fencedGeneration
+        },
+        isCurrentGeneration: (gen) => !this.disposed && this.generation === gen,
+        discoverRecords: async (fencedGen, workspaceRoot) => {
+          if (this.transport.discoverPersisted) {
+            let persisted: readonly PersistedClaudeSession[]
+            try {
+              persisted = await this.transport.discoverPersisted(workspaceRoot)
+            } catch (err) {
+              throw toConductableError(err)
+            }
+            if (this.disposed || this.generation !== fencedGen) return []
+            for (const item of persisted) {
+              const existing = this.store.get(item.nativeId)
+              if (!existing) {
+                this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title, {
+                  pending: item.pending === true,
+                })
+              } else if (item.pending === false && !existing.hasInitializedSdk) {
+                existing.hasInitializedSdk = true
+              }
+            }
+          }
+          return this.store.values().filter((r) => !workspaceRoot || r.workspace.rootPath === workspaceRoot)
+        },
+        readNativeTranscript: async (record) => {
+          try {
+            return { readable: true, entries: await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath) }
+          } catch {
+            return { readable: false, entries: [] }
+          }
+        },
+        emitSnapshotObservation: (record) => this.emitObserved(record, 'snapshot'),
+        getPendingInvalidatedRequests: () => [...this.pendingReconcileRequests.values()],
+        markReconciled: (req) => {
+          this.pendingReconcileRequests.delete(reconcileRequestKey(req))
+        },
+        findLivePending: (nativeRequestId) =>
+          this.gate.listPending().find((req) => req.nativeRequestId === nativeRequestId),
+        emitRequestClosed: (sessionRef, nativeRequestId, requestGeneration, status) =>
+          this.emit({ kind: 'request.closed', sessionRef, nativeRequestId, requestGeneration, status }),
+      },
+      input,
+    )
+  }
+
   /** Disposes the provider: stops only `managed` handles (never `observed`) and expires live requests. */
   dispose(): void {
     if (this.disposed) return
@@ -341,6 +408,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     this.reload('provider disposed')
     this.emit({ kind: 'provider.connectivity', connectivity: 'disconnected', reason: 'provider disposed' })
     this.listeners.clear()
+    this.pendingReconcileRequests.clear()
     this.store.clearCorrelations()
   }
 
