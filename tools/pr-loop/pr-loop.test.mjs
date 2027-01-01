@@ -10,7 +10,6 @@ import {
   CONTINUE_MESSAGE,
   DEFAULT_COOLDOWN_MS,
   collectAcceptedHeads,
-  resolveCoordinatorSession,
   resolveCiHeld,
   evaluatePrLoop,
   mapBranchToLaneSession,
@@ -1496,6 +1495,8 @@ describe('tools/pr-loop', () => {
   })
 })
 
+const decisionKeys = (r) => r.decisions.map((d) => d.key)
+
 describe('tools/pr-loop CI-held mode and stall alarm', () => {
   const head = 'c0ffee0000000000000000000000000000000000'
   const coord = 'coord-session'
@@ -1519,7 +1520,7 @@ describe('tools/pr-loop CI-held mode and stall alarm', () => {
     commit: { oid: head },
     submittedAt: '2027-01-01T00:35:00Z',
   }
-  const keys = (r) => r.decisions.map((d) => d.key)
+  const keys = decisionKeys
 
   it('reads CONDUCTABLE_PRLOOP_CI_HELD strictly as "1"', () => {
     assert.equal(resolveCiHeld({ CONDUCTABLE_PRLOOP_CI_HELD: '1' }), true)
@@ -1565,6 +1566,96 @@ describe('tools/pr-loop CI-held mode and stall alarm', () => {
     )
     assert.equal(keys(moved).some((k) => k.startsWith('stall-base:')), false)
     assert.equal(moved.nextBaseAdvancedAtByBranch['integration/m2'].at, at)
+  })
+
+  it('measures 20-min merge stall from later of approval, carried sync commit, and final check completion, and ignores CONFLICTING/UNKNOWN PRs (Majors 1 & 2)', () => {
+    const base = { headSha: 'b'.repeat(40), status: 'completed', conclusion: 'SUCCESS' }
+    const baseState = {
+      lastSentAt: {},
+      baseAdvancedAtByBranch: { 'integration/m2': { sha: base.headSha, at: Date.parse('2027-01-01T00:00:00Z') } },
+    }
+
+    // 1. Approved at 00:10Z, verify completed at 00:59Z -> at 01:00Z only 1 green minute: NO stall-merge
+    const slowCiPr = pr({
+      lastCommitAt: '2027-01-01T00:05:00Z',
+      reviews: [{ ...approved, submittedAt: '2027-01-01T00:10:00Z' }],
+      checks: [
+        { name: 'verify', conclusion: 'SUCCESS', completedAt: '2027-01-01T00:59:00Z' },
+        { name: 'host', conclusion: 'SKIPPED', completedAt: '2027-01-01T00:59:00Z' },
+      ],
+    })
+    const at1m = evaluatePrLoop(
+      { prs: [slowCiPr], sessions: [], coordinatorSession: coord, basePushCi: base },
+      baseState,
+      Date.parse('2027-01-01T01:00:00Z'),
+    )
+    assert.equal(keys(at1m).includes('stall-merge:pr#90:c0ffee0'), false)
+
+    // Just below 20 min (01:18:59Z) -> NO alarm; at 20 min (01:19:00Z) -> alarm fires!
+    const at19m59s = evaluatePrLoop(
+      { prs: [slowCiPr], sessions: [], coordinatorSession: coord, basePushCi: base },
+      { ...baseState, mergeReadySinceByPr: at1m.nextMergeReadySinceByPr },
+      Date.parse('2027-01-01T01:18:59Z'),
+    )
+    assert.equal(keys(at19m59s).includes('stall-merge:pr#90:c0ffee0'), false)
+
+    const at20m = evaluatePrLoop(
+      { prs: [slowCiPr], sessions: [], coordinatorSession: coord, basePushCi: base },
+      { ...baseState, mergeReadySinceByPr: at19m59s.nextMergeReadySinceByPr },
+      Date.parse('2027-01-01T01:19:00Z'),
+    )
+    assert.equal(keys(at20m).includes('stall-merge:pr#90:c0ffee0'), true)
+
+    // 2. Carried-over approval at 00:10Z on parent commit, conflict-free sync commit at 00:50Z ->
+    //    at 01:09:59Z (19m59s after sync commit) NO alarm; at 01:10:00Z (20m) alarm fires!
+    const parentSha = '1111111000000000000000000000000000000000'
+    const carriedPr = pr({
+      lastCommitAt: '2027-01-01T00:50:00Z',
+      acceptedHeads: [head, parentSha],
+      reviews: [{ ...approved, commit: { oid: parentSha }, submittedAt: '2027-01-01T00:10:00Z' }],
+      checks: [
+        { name: 'verify', conclusion: 'SUCCESS', completedAt: '2027-01-01T00:50:00Z' },
+        { name: 'host', conclusion: 'SKIPPED', completedAt: '2027-01-01T00:50:00Z' },
+      ],
+    })
+    assert.equal(
+      keys(
+        evaluatePrLoop(
+          { prs: [carriedPr], sessions: [], coordinatorSession: coord, basePushCi: base },
+          baseState,
+          Date.parse('2027-01-01T01:09:59Z'),
+        ),
+      ).includes('stall-merge:pr#90:c0ffee0'),
+      false,
+    )
+    assert.equal(
+      keys(
+        evaluatePrLoop(
+          { prs: [carriedPr], sessions: [], coordinatorSession: coord, basePushCi: base },
+          baseState,
+          Date.parse('2027-01-01T01:10:00Z'),
+        ),
+      ).includes('stall-merge:pr#90:c0ffee0'),
+      true,
+    )
+
+    // 3. CONFLICTING or UNKNOWN mergeable PR must NOT set anyMergeReady or trigger stall-base / stall-merge
+    for (const badMergeable of ['CONFLICTING', 'UNKNOWN']) {
+      const blockedPr = pr({
+        mergeable: badMergeable,
+        reviews: [{ ...approved, submittedAt: '2027-01-01T00:10:00Z' }],
+        checks: [
+          { name: 'verify', conclusion: 'SUCCESS', completedAt: '2027-01-01T00:15:00Z' },
+          { name: 'host', conclusion: 'SKIPPED', completedAt: '2027-01-01T00:15:00Z' },
+        ],
+      })
+      const rBlocked = evaluatePrLoop(
+        { prs: [blockedPr], sessions: [], coordinatorSession: coord, basePushCi: base },
+        baseState,
+        Date.parse('2027-01-01T01:00:00Z'),
+      )
+      assert.equal(keys(rBlocked).some((k) => k.startsWith('stall-merge:') || k.startsWith('stall-base:')), false, badMergeable)
+    }
   })
 })
 

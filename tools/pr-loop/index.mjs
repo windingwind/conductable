@@ -424,6 +424,8 @@ export function evaluatePrLoop(
   const alertedBaseFailKeys = { ...state.alertedBaseFailKeys }
   const lastSeenBaseShaByBranch = { ...state.lastSeenBaseShaByBranch }
   const baseAdvancedAtByBranch = { ...state.baseAdvancedAtByBranch }
+  const prevMergeReadySinceByPr = state.mergeReadySinceByPr ?? {}
+  const nextMergeReadySinceByPr = {}
   const coordinatorSession = snapshot.coordinatorSession ?? null
   const ciHeld = snapshot.ciHeld === true
   let anyMergeReady = false
@@ -616,17 +618,41 @@ export function evaluatePrLoop(
       })
     }
 
-    // Stall alarm: green + approved on the current head but still open after STALL_PR_MS (needs CI,
-    // so it is inactive while CI is held).
-    if (!ciHeld && allReviewersApprovedCurrentHead && latestFindingsAt === 0 && areChecksGreen(pr.checks)) {
+    // Stall alarm: green + approved + MERGEABLE on the current head but still open after STALL_PR_MS
+    // (needs CI, so it is inactive while CI is held). Measures from the later of approval, last commit
+    // (for carried approvals), and final check completion (or persisted first-ready observation), and
+    // resets whenever eligibility is lost.
+    const isMergeReady =
+      !ciHeld &&
+      allReviewersApprovedCurrentHead &&
+      latestFindingsAt === 0 &&
+      areChecksGreen(pr.checks) &&
+      pr.mergeable === 'MERGEABLE'
+
+    if (isMergeReady) {
       anyMergeReady = true
+      const readyKey = `${pr.number}:${pr.headRefOid}`
       const approvedAt = Math.max(...[...latestApprovedByReviewer.values()].map((v) => Date.parse(v.submittedAt)))
-      if (coordinatorSession && Number.isFinite(approvedAt) && nowMs - approvedAt >= STALL_PR_MS) {
+      const lastCommitAtMs = Date.parse(pr.lastCommitAt ?? '')
+      const checkCompletedTimes = (pr.checks ?? [])
+        .map((c) => Date.parse(String(c.completedAt ?? '')))
+        .filter(Number.isFinite)
+      const checksCompletedAt = checkCompletedTimes.length > 0 ? Math.max(...checkCompletedTimes) : Number.NaN
+      const candidates = [approvedAt, lastCommitAtMs, checksCompletedAt].filter(Number.isFinite)
+      const computedReadyAt = candidates.length > 0 ? Math.max(...candidates) : nowMs
+      const persistedSince = prevMergeReadySinceByPr[readyKey]
+      const readySince =
+        typeof persistedSince === 'number' && Number.isFinite(persistedSince)
+          ? Math.max(persistedSince, computedReadyAt)
+          : computedReadyAt
+      nextMergeReadySinceByPr[readyKey] = readySince
+
+      if (coordinatorSession && Number.isFinite(readySince) && nowMs - readySince >= STALL_PR_MS) {
         rawActions.push({
           action: 'ping-coordinator',
           key: `stall-merge:pr#${pr.number}:${shortHead}`,
           target: coordinatorSession,
-          message: `Stall: PR #${pr.number} head ${shortHead} is green and approved but unmerged for ${Math.floor((nowMs - approvedAt) / 60000)} min.`,
+          message: `Stall: PR #${pr.number} head ${shortHead} is green and approved but unmerged for ${Math.floor((nowMs - readySince) / 60000)} min.`,
           reason: `PR #${pr.number} green+approved unmerged >= ${STALL_PR_MS / 60000} min`,
         })
       }
@@ -720,6 +746,7 @@ export function evaluatePrLoop(
     nextBaseCiHoldByBranch: baseCiHoldByBranch,
     nextLastSeenBaseShaByBranch: lastSeenBaseShaByBranch,
     nextBaseAdvancedAtByBranch: baseAdvancedAtByBranch,
+    nextMergeReadySinceByPr,
   }
 }
 
@@ -952,7 +979,14 @@ export function sleepSync(ms) {
 /** @param {string} stateFile @returns {{ lastSentAt: Record<string, number>, baseCiHoldByBranch: Record<string, string>, alertedBaseFailKeys: Record<string, number> }} */
 export function loadState(stateFile) {
   if (!existsSync(stateFile)) {
-    return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {}, lastSeenBaseShaByBranch: {} }
+    return {
+      lastSentAt: {},
+      baseCiHoldByBranch: {},
+      alertedBaseFailKeys: {},
+      lastSeenBaseShaByBranch: {},
+      baseAdvancedAtByBranch: {},
+      mergeReadySinceByPr: {},
+    }
   }
   try {
     const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
@@ -971,12 +1005,27 @@ export function loadState(stateFile) {
           parsed.lastSeenBaseShaByBranch && typeof parsed.lastSeenBaseShaByBranch === 'object'
             ? { ...parsed.lastSeenBaseShaByBranch }
             : {},
+        baseAdvancedAtByBranch:
+          parsed.baseAdvancedAtByBranch && typeof parsed.baseAdvancedAtByBranch === 'object'
+            ? { ...parsed.baseAdvancedAtByBranch }
+            : {},
+        mergeReadySinceByPr:
+          parsed.mergeReadySinceByPr && typeof parsed.mergeReadySinceByPr === 'object'
+            ? { ...parsed.mergeReadySinceByPr }
+            : {},
       }
     }
   } catch {
     // Corrupted state resets cleanly rather than crashing the launchd loop.
   }
-  return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {}, lastSeenBaseShaByBranch: {} }
+  return {
+    lastSentAt: {},
+    baseCiHoldByBranch: {},
+    alertedBaseFailKeys: {},
+    lastSeenBaseShaByBranch: {},
+    baseAdvancedAtByBranch: {},
+    mergeReadySinceByPr: {},
+  }
 }
 
 /** @param {string} stateFile @param {{ lastSentAt: Record<string, number> }} state */
@@ -1045,16 +1094,17 @@ export function runPrLoop(options = {}) {
     options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
   const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
   const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi(), coordinatorSession, ciHeld }
-  const { decisions, nextBaseCiHoldByBranch, nextLastSeenBaseShaByBranch, nextBaseAdvancedAtByBranch } = evaluatePrLoop(
-    snapshot,
-    state,
-    nowMs,
-    cooldownMs,
-    baseBranch,
-  )
+  const {
+    decisions,
+    nextBaseCiHoldByBranch,
+    nextLastSeenBaseShaByBranch,
+    nextBaseAdvancedAtByBranch,
+    nextMergeReadySinceByPr,
+  } = evaluatePrLoop(snapshot, state, nowMs, cooldownMs, baseBranch)
   state.baseCiHoldByBranch = nextBaseCiHoldByBranch
   state.lastSeenBaseShaByBranch = nextLastSeenBaseShaByBranch
   state.baseAdvancedAtByBranch = nextBaseAdvancedAtByBranch
+  state.mergeReadySinceByPr = nextMergeReadySinceByPr
   const records = []
 
   for (const decision of decisions) {
