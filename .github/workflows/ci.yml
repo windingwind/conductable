@@ -176,32 +176,44 @@ jobs:
         name: install pinned, signature-checked DSH (skip if unreachable, fail on mismatch)
         run: |
           fail() {
+            trap - ERR
             echo "::error title=host DSH integrity::$1"
             echo "host: FAILED ($1)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
           skip() {
+            trap - ERR
             echo "::warning title=host skipped::$1"
             echo "host: SKIPPED ($1)" >> "$GITHUB_STEP_SUMMARY"
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
           }
-          [ -n "$DSH_DMG_URL" ] && [ -n "$DSH_DMG_SHA256" ] || skip "DSH ${DSH_VERSION} download URL or SHA-256 not pinned (owner to supply)"
+          [ -n "$DSH_VERSION" ] && [ -n "$DSH_DMG_URL" ] && [ -n "$DSH_DMG_SHA256" ] && [ -n "$DSH_TEAM_ID" ] \
+            || skip "DSH version, download URL, SHA-256 or team id not pinned"
+          [[ "$DSH_DMG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "pinned SHA-256 is not 64 lowercase hex digits"
+          mnt="$RUNNER_TEMP/dsh-mnt"; app_dir="$RUNNER_TEMP/dsh-app"; mounted=false
+          # Any unexpected command failure after this point is reported (never a silent -e abort), and a
+          # mounted image is always detached.
+          trap 'rc=$?; [ "$mounted" = true ] && hdiutil detach "$mnt" >/dev/null 2>&1 || true; exit $rc' EXIT
+          trap 'fail "provisioning command failed (line $LINENO)"' ERR
           dmg="$RUNNER_TEMP/dsh.dmg"
-          curl -sSfL --retry 2 --connect-timeout 20 --max-time 900 -o "$dmg" "$DSH_DMG_URL" \
+          # Total download budget stays well below the job timeout: at most 3 attempts x 280 s + delays,
+          # capped at 900 s overall by --retry-max-time.
+          curl -sSfL --retry 2 --retry-delay 5 --retry-max-time 900 --connect-timeout 20 --max-time 280 \
+            -o "$dmg" "$DSH_DMG_URL" \
             || skip "vendor download failed: $DSH_DMG_URL"
-          [ "${#DSH_DMG_SHA256}" = 64 ] || fail "pinned SHA-256 is malformed"
           actual="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
           [ "$actual" = "$DSH_DMG_SHA256" ] || fail "SHA-256 mismatch for DSH ${DSH_VERSION}: got $actual"
           # A DMG fetched with curl carries no com.apple.quarantine attribute, so Gatekeeper does not
           # block the CLI inside the copied bundle.
-          mnt="$RUNNER_TEMP/dsh-mnt"; app_dir="$RUNNER_TEMP/dsh-app"
           mkdir -p "$mnt" "$app_dir"
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || fail "hdiutil attach failed"
+          mounted=true
           app="$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)"
-          [ -n "$app" ] || { hdiutil detach "$mnt" >/dev/null; fail "no .app bundle in the DMG"; }
-          ditto "$app" "$app_dir/DeepSeek Harness.app"
-          hdiutil detach "$mnt" >/dev/null
+          [ -n "$app" ] || fail "no .app bundle in the DMG"
+          ditto "$app" "$app_dir/DeepSeek Harness.app" || fail "copying the app out of the DMG failed"
+          hdiutil detach "$mnt" >/dev/null || fail "hdiutil detach failed"
+          mounted=false
           app="$app_dir/DeepSeek Harness.app"
           # Signature: a valid deep Developer ID signature from the expected team, accepted by Gatekeeper.
           codesign --verify --deep --strict "$app" || fail "codesign verification failed"
@@ -210,7 +222,7 @@ jobs:
           spctl --assess --type execute "$app" || fail "Gatekeeper (spctl) rejected the app"
           rm -f "$dmg"
           cli="$app_dir/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-          [ -x "$cli" ] || fail "dsh CLI missing in the bundle at $cli"
+          [ -f "$cli" ] && [ -x "$cli" ] || fail "dsh CLI missing or not an executable file at $cli"
           {
             echo "DSH_APP=$app_dir/DeepSeek Harness.app"
             echo "DSH_CLI=$cli"
