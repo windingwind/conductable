@@ -96,6 +96,7 @@ import {
   reserveLedgerCommand,
   runReconcileAfterRestart,
   type CoordinationOutboxRow,
+  type FailedLedgerRecordResult,
   type RestartReconcileOptions,
   type RestartReconcileSummary,
 } from './reconcile-outbox.js'
@@ -284,17 +285,8 @@ export class CoordinationRepository {
   }
 
   /** Atomically delegates a task to a participant, storing optional cross-team `grantId`. */
-  delegate(
-    ledger: LedgerContext,
-    input: DelegateTaskInputV1,
-    grantId?: GrantId,
-    opts?: { readonly allowReserved?: boolean },
-  ): CoordinationCommandReceiptV1<AssignmentRecordV1> {
-    return this.commitCommand<AssignmentRecordV1>(
-      ledger,
-      (now, emit) => mutateDelegate(this.taskHost, input, grantId, now, emit),
-      opts,
-    )
+  delegate(ledger: LedgerContext, input: DelegateTaskInputV1, grantId?: GrantId, opts?: { readonly allowReserved?: boolean }): CoordinationCommandReceiptV1<AssignmentRecordV1> {
+    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) => mutateDelegate(this.taskHost, input, grantId, now, emit), opts)
   }
 
   /** Atomically claims an exclusive task (CAS via unique partial index) or accepts a collaborative assignment. */
@@ -378,13 +370,13 @@ export class CoordinationRepository {
     completeOutboxRow(this.db, outboxId, reportId)
   }
 
-  /** Atomically records a failed command outcome and optional durable `grant.revoke` cleanup row. */
+  /** Atomically records a failed command outcome (never overwriting a committed success) and optional `grant.revoke` row. */
   recordFailedCommand(
     ledger: LedgerContext,
     code: ConductableErrorV1['code'],
     message: string,
     grantRevoke?: { readonly taskId: TaskId; readonly grantId: GrantId },
-  ): string | undefined {
+  ): FailedLedgerRecordResult {
     return recordFailedLedgerEntry(this.db, ledger, code, message, grantRevoke)
   }
 
@@ -422,7 +414,14 @@ export class CoordinationRepository {
         .run(ledger.namespace, ledger.requestId, ledger.commandName, ledger.payloadDigest, JSON.stringify(created), now)
       return created
     })
-    if (published.length > 0) this.onEvents?.(published)
+    if (published.length > 0 && this.onEvents) {
+      try {
+        this.onEvents(published)
+      } catch {
+        // Post-commit event publication errors must never roll back or trigger compensation
+        // for an already-committed ledger transaction.
+      }
+    }
     return receipt
   }
 

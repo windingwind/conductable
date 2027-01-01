@@ -186,10 +186,18 @@ export function reserveLedgerCommand<T>(
   })
 }
 
+/** Result of `recordFailedLedgerEntry`. */
+export interface FailedLedgerRecordResult {
+  /** `true` when the command had already committed successfully (no failure recorded or revoke queued). */
+  readonly alreadyCommitted: boolean
+  /** Pending `grant.revoke` outbox row ID when enqueued. */
+  readonly outboxId?: string
+}
+
 /**
- * Atomically records a failed command outcome in `coordination_command_ledger` (upgrading any
- * matching reservation so replays cannot reuse a compensated external grant) and optionally
- * enqueues a durable `grant.revoke` outbox row, returning the enqueued outbox row ID when created.
+ * Atomically records a failed command outcome in `coordination_command_ledger` (only when absent
+ * or upgrading a matching reservation — NEVER overwriting a committed success) and optionally
+ * enqueues a durable `grant.revoke` outbox row.
  */
 export function recordFailedLedgerEntry(
   db: DatabaseSync,
@@ -197,23 +205,40 @@ export function recordFailedLedgerEntry(
   code: ConductableErrorV1['code'],
   message: string,
   grantRevoke?: { readonly taskId: TaskId; readonly grantId: GrantId },
-): string | undefined {
+): FailedLedgerRecordResult {
   const now = nowIsoTimestamp()
   return withTransaction(db, () => {
-    db.prepare(
-      `INSERT INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(namespace, request_id) DO UPDATE SET receipt_json = excluded.receipt_json
-       WHERE payload_digest = excluded.payload_digest`,
-    ).run(
-      ledger.namespace,
-      ledger.requestId,
-      ledger.commandName,
-      ledger.payloadDigest,
-      JSON.stringify({ failed: true, code, message }),
-      now,
-    )
-    if (!grantRevoke) return undefined
+    const existing = db
+      .prepare('SELECT payload_digest, receipt_json FROM coordination_command_ledger WHERE namespace = ? AND request_id = ?')
+      .get(ledger.namespace, ledger.requestId) as { payload_digest: string; receipt_json: string } | undefined
+    if (existing) {
+      if (existing.payload_digest !== ledger.payloadDigest) {
+        return { alreadyCommitted: true }
+      }
+      const parsed = JSON.parse(existing.receipt_json) as { readonly failed?: boolean; readonly reserved?: boolean }
+      if (!parsed.failed) {
+        // Command already committed successfully; never overwrite receipt or schedule grant revocation.
+        return { alreadyCommitted: true }
+      }
+      if (parsed.reserved) {
+        db.prepare(
+          'UPDATE coordination_command_ledger SET receipt_json = ? WHERE namespace = ? AND request_id = ? AND payload_digest = ?',
+        ).run(JSON.stringify({ failed: true, code, message }), ledger.namespace, ledger.requestId, ledger.payloadDigest)
+      }
+    } else {
+      db.prepare(
+        `INSERT INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        ledger.namespace,
+        ledger.requestId,
+        ledger.commandName,
+        ledger.payloadDigest,
+        JSON.stringify({ failed: true, code, message }),
+        now,
+      )
+    }
+    if (!grantRevoke) return { alreadyCommitted: false }
     const outboxId = `out_${randomUUID()}`
     db.prepare(
       `INSERT INTO coordination_outbox (id, kind, task_id, payload_json, status, attempts, created_at, updated_at)
@@ -225,6 +250,6 @@ export function recordFailedLedgerEntry(
       now,
       now,
     )
-    return outboxId
+    return { alreadyCommitted: false, outboxId }
   })
 }

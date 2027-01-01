@@ -375,12 +375,15 @@ async function handleDelegate(
           ? err.message
           : 'delegate commit failed; issued grant compensated (retry with a new requestId)'
       let outboxId: string | undefined
+      let alreadyCommitted = false
       try {
-        outboxId = repository.recordFailedCommand(ledger, code, message, { taskId: task.id, grantId })
+        const recorded = repository.recordFailedCommand(ledger, code, message, { taskId: task.id, grantId })
+        alreadyCommitted = recorded.alreadyCommitted
+        outboxId = recorded.outboxId
       } catch {
         // If SQLite itself is unavailable, still attempt immediate revocation below.
       }
-      if (options.revokeTaskGrant) {
+      if (!alreadyCommitted && options.revokeTaskGrant) {
         try {
           await options.revokeTaskGrant({ grantId, taskId: task.id })
           if (outboxId) {

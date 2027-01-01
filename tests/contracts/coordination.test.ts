@@ -1467,4 +1467,76 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('regression: throwing onEvents publisher after commit does not overwrite receipt or revoke committed grant', async () => {
+    const db = openCoordinationDb(':memory:')
+    let revokeCalls = 0
+    let eventBatchCount = 0
+    const repository = new CoordinationRepository(db, () => {
+      eventBatchCount += 1
+      // Allow task.created (batch 1), throw on assignment.delegated (batch 2).
+      if (eventBatchCount >= 2) throw new Error('downstream event publisher failure')
+    })
+    const rt = createCoordinationRuntime({
+      repository,
+      issueTaskGrant: async () => 'grant_pub_1' as GrantId,
+      revokeTaskGrant: async () => {
+        revokeCalls += 1
+      },
+    })
+    try {
+      const principal: AccessPrincipalV1 = {
+        subject: {
+          kind: 'participant',
+          participantId: 'lead-pub' as ParticipantId,
+          endpointRef: 'ep:lead-pub' as never,
+          bindingId: 'bind:lead-pub' as never,
+          epoch: 1,
+          ingressId: 'test-ingress' as never,
+        },
+        namespace: 'ns:lead-pub' as IdentityNamespace,
+        check: () => ok(undefined),
+        authorize: async () => ok(undefined),
+        onInvalidated: () => () => {},
+      }
+      const client = rt.viewProvider.open(principal)
+      const created = await client.command('createTask', {
+        requestId: asRequestId('pub-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Post-commit publisher isolation',
+        goal: 'Committed grant must never be revoked on event publish throw',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+
+      const delInput = {
+        requestId: asRequestId('pub-del-1'),
+        taskId: created.value.data.id,
+        participantId: 'ext-pub' as ParticipantId,
+        grantExpiresAt: new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp,
+        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+      }
+      const delegated = await client.command('delegate', delInput)
+      expect(delegated.ok).toBe(true)
+      if (!delegated.ok) return
+      expect(delegated.value.data.grantId).toBe('grant_pub_1')
+      expect(revokeCalls).toBe(0)
+      expect(repository.listPendingOutbox()).toHaveLength(0)
+
+      // Replay returns the original committed assignment, never a stored failure.
+      const replay = await client.command('delegate', delInput)
+      expect(replay.ok).toBe(true)
+      if (replay.ok) {
+        expect(replay.value.replayed).toBe(true)
+        expect(replay.value.data.id).toBe(delegated.value.data.id)
+        expect(replay.value.data.grantId).toBe('grant_pub_1')
+      }
+      expect(revokeCalls).toBe(0)
+    } finally {
+      rt.dispose()
+      db.close()
+    }
+  })
 })
