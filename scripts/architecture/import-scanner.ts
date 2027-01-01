@@ -14,6 +14,7 @@
 import { extname } from 'node:path'
 import ts from 'typescript'
 
+/** Syntactic form by which a source file references another module. */
 export type ModuleRefForm =
   | 'import'
   | 'export'
@@ -25,12 +26,14 @@ export type ModuleRefForm =
   | 'createRequire'
   | 'import.meta.resolve'
 
+/** Module reference whose target specifier resolves statically to a string literal. */
 export interface StaticModuleRef {
   readonly kind: 'static'
   readonly form: ModuleRefForm
   readonly specifier: string
 }
 
+/** Module reference whose target specifier is computed or non-literal (fails closed). */
 export interface DynamicModuleRef {
   readonly kind: 'dynamic'
   readonly form: Exclude<ModuleRefForm, 'import' | 'export' | 'import=' | 'import-type'>
@@ -38,6 +41,7 @@ export interface DynamicModuleRef {
   readonly raw: string
 }
 
+/** Union of static and dynamic module references extracted from a source file. */
 export type ModuleRef = StaticModuleRef | DynamicModuleRef
 
 type EvalResult =

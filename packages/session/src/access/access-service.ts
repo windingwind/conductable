@@ -48,6 +48,8 @@ export interface AccessServiceOptions {
 export interface AccessServiceHandle extends AccessServiceV1 {
   /** Returns the current local owner secret (creating it on first call). Never log this value. */
   getOwnerSecret(): string
+  /** Revalidates an `AccessSubjectV1` against the currently registered `AuthorityAdapterV1`. */
+  authorizeSubject(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>>
   /** Invalidates all active principals and clears all registrations. */
   dispose(): void
 }
@@ -301,6 +303,19 @@ class AccessRuntime {
     }
   }
 
+  async authorizeSubject(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>> {
+    if (this.disposed) return fail(conductableError('UNAVAILABLE', 'Access service is disposed'))
+    if (subject.kind === 'localOwner') return ok(undefined)
+    if (!this.authority) {
+      return fail(conductableError('UNAVAILABLE', 'Authority adapter is not registered'))
+    }
+    try {
+      return await this.authority.authorize(subject, request)
+    } catch (err) {
+      return fail(toConductableError(err))
+    }
+  }
+
   dispose(): void {
     this.disposed = true
     this.disposeAuthoritySub?.()
@@ -333,6 +348,7 @@ export function createAccessService(options?: AccessServiceOptions): AccessServi
     authenticate: credential => runtime.authenticate(credential),
     register,
     getOwnerSecret: () => runtime.getOwnerSecret(),
+    authorizeSubject: (subject, request) => runtime.authorizeSubject(subject, request),
     dispose: () => runtime.dispose(),
   }
 }

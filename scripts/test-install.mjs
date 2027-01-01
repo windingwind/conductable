@@ -33,6 +33,16 @@ import {
   writeIsolatedFile,
 } from './lib/install-gate.mjs'
 
+import {
+  NEG_APIRANGE_PKG_NAME,
+  NEG_HOST_PKG_NAME,
+  checkPackageHostEngine,
+  createIncompatibleApiRangeTarball,
+  createIncompatibleHostTarball,
+  probeIncompatibleHostInstall,
+  readHostApiRangeProbeReport,
+} from './lib/install-neg-fixtures.mjs'
+
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const DEFAULT_DSH_APP = '/Applications/DeepSeek Harness.app'
@@ -146,6 +156,17 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
     })
   }
 
+  const negDir = join(scratchDir, 'negative-fixtures')
+  mkdirSync(negDir, { recursive: true })
+  const negHost = createIncompatibleHostTarball(join(negDir, 'conductable-install-neg-host-0.0.0.tgz'), scratchDir)
+  const negApiRange = createIncompatibleApiRangeTarball(join(negDir, 'conductable-install-neg-apirange-0.0.0.tgz'), scratchDir)
+  registerVersion(negHost.pkgJson, negHost.tarballPath, negHost.filename)
+  registerVersion(negApiRange.pkgJson, negApiRange.tarballPath, negApiRange.filename)
+  const generatedNegativeFixtures = [
+    { name: negHost.pkgJson.name, version: negHost.pkgJson.version, file: negHost.filename, sha256: negHost.sha256, generated: true },
+    { name: negApiRange.pkgJson.name, version: negApiRange.pkgJson.version, file: negApiRange.filename, sha256: negApiRange.sha256, generated: true },
+  ]
+
   const server = createServer((req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0]
     if (urlPath.startsWith('/tarballs/')) {
@@ -182,6 +203,8 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
   return {
     url: `http://127.0.0.1:${port}`,
     generatedUpgradeArtifacts,
+    generatedNegativeFixtures,
+    negHostPkg: negHost.pkgJson,
     close: () => new Promise((resolvePromise) => server.close(resolvePromise)),
   }
 }
@@ -226,7 +249,7 @@ async function waitForFile(filePath, timeoutMs, child) {
   throw new Error('Timed out waiting for packaged Desktop to initialize desktop profile')
 }
 
-async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, profileDir, env, waitForProfileInit }) {
+async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, profileDir, env, waitForProfileInit, waitForProbeFile }) {
   const startedAt = Date.now()
   verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
   const logsDir = join(dshHome, 'logs')
@@ -264,6 +287,9 @@ async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir,
     })
     if (waitForProfileInit) {
       await waitForFile(join(profileDir, 'package.json'), 30_000, child)
+    }
+    if (waitForProbeFile) {
+      await waitForFile(waitForProbeFile, 30_000, child)
     }
     const activityDeadline = Date.now() + 20_000
     let freshUserData = false
@@ -472,11 +498,105 @@ async function main() {
     if (!afterReinstallData.ok) throw new InstallGateError(currentStage, 'USER_DATA_DISTURBED', 'after-reinstall')
     trace.push({ step: 'uninstall-reinstall', exampleReinstalled: true, userDataIntactAfterRemove: afterRemoveData.ok, userDataIntactAfterReinstall: afterReinstallData.ok, durationMs: Date.now() - tUninstall })
 
-    // Aggregate INSTALL-01 stays NOT_VERIFIED until remaining ADR-0014 slices land
+    // 5. ADR-0014 §2 two-axis negative version negotiation on the real Desktop profile:
+    //    (a) Host axis: preflight engines.dsh check + real `dsh plugin add` probe (separating add cause from cleanup)
+    //    (b) Runtime apiRange axis: install @conductable/install-neg-apirange and boot real Desktop so
+    //        its Cordis apply(ctx) hits the running profile's conductableSessionV1 registry and resolves Cordis version
+    currentStage = 'negative-version-negotiation'
+    const tNeg = Date.now()
+    verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
+
+    const negHostPreflight = checkPackageHostEngine(registry.negHostPkg, desktopApp.version)
+    if (negHostPreflight.ok || negHostPreflight.error.code !== 'UNSUPPORTED' || negHostPreflight.error.component !== 'dsh') {
+      throw new InstallGateError(currentStage, 'HOST_PREFLIGHT_NOT_REFUSED', `ok=${negHostPreflight.ok}`)
+    }
+    const hostInstallProbe = await probeIncompatibleHostInstall({
+      addNegHost: async () => {
+        try {
+          const { stdout, stderr } = await execFileAsync(
+            desktopApp.dshCli,
+            ['plugin', '--profile', PROFILE, 'add', `${NEG_HOST_PKG_NAME}@${BASE_VERSION}`],
+            { env, timeout: 120_000, maxBuffer: 10 * 1024 * 1024, encoding: 'utf8' },
+          )
+          return { ok: true, output: `${stdout}\n${stderr}` }
+        } catch (err) {
+          const out = `${typeof err?.stdout === 'string' ? err.stdout : ''}\n${typeof err?.stderr === 'string' ? err.stderr : ''}`
+          return { ok: false, output: out }
+        }
+      },
+      removeNegHost: async () => {
+        await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', NEG_HOST_PKG_NAME])
+      },
+      expected: {
+        pkgName: NEG_HOST_PKG_NAME,
+        pkgVersion: BASE_VERSION,
+        requiredRange: '>=0.5.0',
+        dshVersion: desktopApp.version,
+      },
+    })
+    if (!hostInstallProbe.cleanupOk) {
+      throw new InstallGateError(currentStage, 'NEG_HOST_CLEANUP_FAILED', hostInstallProbe.reason)
+    }
+
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `${NEG_APIRANGE_PKG_NAME}@${BASE_VERSION}`])
+    const installedNegVer = readInstalledVersion(dshHome, PROFILE, NEG_APIRANGE_PKG_NAME)
+    if (installedNegVer !== BASE_VERSION) {
+      throw new InstallGateError(currentStage, 'NEG_APIRANGE_NOT_INSTALLED', `version=${installedNegVer}`)
+    }
+    const probeReportPath = join(workDir, 'neg-apirange-probe.json')
+    const bootNeg = await bootDesktopAndVerify({
+      executable: desktopApp.executable,
+      workDir,
+      dshHome,
+      userDataDir,
+      profileDir,
+      env: { ...env, CONDUCTABLE_NEG_APIRANGE_OUT: probeReportPath },
+      waitForProbeFile: probeReportPath,
+    })
+    const apiRefusal = readHostApiRangeProbeReport(probeReportPath, workDir)
+    if (!apiRefusal.ok) {
+      throw new InstallGateError(currentStage, 'APIRANGE_NOT_REFUSED_IN_HOST', `code=${apiRefusal.errorCode} dsh=${apiRefusal.dshProviderActive}`)
+    }
+    const installedCordisVersion = apiRefusal.cordisVersion ?? readInstalledVersion(dshHome, PROFILE, '@deepseek-ai/cordis')
+    let bundledCordisPeerCompatible = null
+    if (installedCordisVersion !== null) {
+      const examplePkgJson = JSON.parse(readFileSync(join(profileDir, 'node_modules', '@conductable', 'example-provider', 'package.json'), 'utf8'))
+      const cordisCheck = checkPackageHostEngine(examplePkgJson, desktopApp.version, installedCordisVersion)
+      bundledCordisPeerCompatible = cordisCheck.ok
+      if (!cordisCheck.ok) {
+        throw new InstallGateError(currentStage, 'BUNDLED_CORDIS_MISMATCH', cordisCheck.error.component)
+      }
+    }
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', NEG_APIRANGE_PKG_NAME])
+    const postNegPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+    if (!postNegPlugins.ok) {
+      throw new InstallGateError(currentStage, 'PROFILE_DISTURBED_AFTER_NEG', postNegPlugins.missing.join(','))
+    }
+    trace.push({
+      step: 'negative-version-negotiation',
+      installedCordisVersion,
+      bundledCordisPeerCompatible,
+      preflightHostEngineRefused: negHostPreflight.error.code,
+      hostEngineInstallRefusedByHost: hostInstallProbe.refusedByHost,
+      hostEngineInstallProbeReason: hostInstallProbe.reason,
+      apiRangeFixtureInstalled: true,
+      runtimeApiRangeActivatedInDesktop: apiRefusal.activatedInHost,
+      runtimeApiRangeRefused: apiRefusal.errorCode,
+      healthyProviderStillRegistered: apiRefusal.healthyProviderRegistered,
+      dshProviderActiveInRunningDesktop: apiRefusal.dshProviderActive,
+      bootDurationMs: bootNeg.durationMs,
+      durationMs: Date.now() - tNeg,
+    })
+
+    // Aggregate INSTALL-01 stays NOT_VERIFIED until remaining ADR-0014 items are verified
     const remainingChecks = [
-      'runtime activation readiness and effective Cordis plugin configuration beyond observed file activity and cordis.patch.yml declarations (ADR-0014 §1)',
+      ...(!hostInstallProbe.refusedByHost
+        ? [`host-enforced engines.dsh refusal during dsh plugin add (reason=${hostInstallProbe.reason}; only local preflight comparator refused it, ADR-0014 §2)`]
+        : []),
+      ...(bundledCordisPeerCompatible !== true
+        ? ['bundled @deepseek-ai/cordis peer-range check (live host Cordis version was not resolvable, ADR-0014 §2)']
+        : []),
       'actual user config key override preservation and real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)',
-      'negative engines.dsh and installable runtime ProviderRegistrationV1.apiRange refusal fixtures (ADR-0014 §2, Slice 2)',
     ]
     const { dir } = writeEvidence({
       requirement: 'R08',
@@ -484,7 +604,7 @@ async function main() {
       status: 'NOT_VERIFIED',
       mode: 'real',
       command,
-      versions: { dshDesktop: desktopApp.version, dshCli: dshVersion, teamId: desktopApp.teamId, pnpm: pnpmVersion, node: process.version },
+      versions: { dshDesktop: desktopApp.version, dshCli: dshVersion, cordis: installedCordisVersion, teamId: desktopApp.teamId, pnpm: pnpmVersion, node: process.version },
       expected: {
         desktopAppVerified: true,
         packVerified: true,
@@ -495,20 +615,26 @@ async function main() {
         userDataSurvivedUpgrade: true,
         userDataRestoredOnRollback: true,
         exampleUninstallReinstall: true,
+        runtimeApiRangeRefusedInDesktop: 'UNSUPPORTED',
       },
       actual: {
         slice1ChecksPassed: true,
-        slice1Scope: 'packaged .app signature/version, dual-path isolation, fresh per-boot file activity, declared plugin IDs, seed SQLite + patch comment snapshot/rollback, frozen example upgrade',
+        runtimeApiRangeRefusalInDesktopPassed: apiRefusal.ok,
+        hostEngineInstallRefusedByHost: hostInstallProbe.refusedByHost,
+        hostEngineInstallProbeReason: hostInstallProbe.reason,
+        bundledCordisPeerCompatible,
+        preflightHostEngineRefused: negHostPreflight.error.code,
         remainingChecks,
         isolationRoots: { dshHome: '<isolated-run>/dsh-home', userDataDir: '<isolated-run>/user-data', profile: PROFILE },
         artifacts: verifiedArtifacts,
         generatedUpgradeArtifacts: registry.generatedUpgradeArtifacts,
+        generatedNegativeFixtures: registry.generatedNegativeFixtures,
         steps: trace,
       },
       trace,
-      notes: `ADR-0014 Slice 1 checks (observed file activity and declared manifests) passed on real packaged DSH Desktop; aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
+      notes: `ADR-0014 Slice 1 + real packaged-Desktop runtime apiRange refusal (UNSUPPORTED on live conductableSessionV1 with dsh:local active) passed; aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
     })
-    console.log(`[test:install] NOT_VERIFIED (Slice 1 checks passed). Evidence: ${dir}`)
+    console.log(`[test:install] NOT_VERIFIED (Desktop runtime apiRange refusal passed; hostEngineInstallRefusedByHost=${hostInstallProbe.refusedByHost}, reason=${hostInstallProbe.reason}). Evidence: ${dir}`)
     process.exitCode = 3
   } catch (err) {
     const safeDiagnostic = formatFailureDiagnostic(err, currentStage)
