@@ -3,6 +3,7 @@
  * coordination registry under `COORDINATION_SERVICE_KEY` (R04; spec pp.14, 27; ADR-0007; ADR-0010).
  */
 import type { Cursor, Disposer, PageV1, ResultV1 } from '../common/index.js'
+import './decisions.js'
 import type { ParticipantId, ScopeId } from '../organization/types.js'
 import type {
   AssignmentRecordV1,
