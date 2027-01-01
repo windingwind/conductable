@@ -20,6 +20,7 @@ import {
   CoordinationRepository,
   createCoordinationRuntime,
   createDecisionService,
+  deterministicApplyRequestId,
   openCoordinationDb,
   SqliteDecisionRepository,
 } from '../../../packages/coordination/lib/index.js'
@@ -51,6 +52,34 @@ function unwrapOk(res, label) {
     throw new Error(`${label} failed: ${res?.error?.code ?? 'UNKNOWN'} ${res?.error?.message ?? ''}`)
   }
   return res.value
+}
+
+function parseAndAssertWake(inboxItems, expected) {
+  for (const item of inboxItems) {
+    const part = item?.message?.content?.[0]
+    if (!part || part.kind !== 'text' || typeof part.text !== 'string') continue
+    const field = (key) => {
+      const m = new RegExp(`(?:^|\\s)${key}=([^\\s]+)`).exec(part.text)
+      return m?.[1]
+    }
+    const parsed = {
+      to: item.message.to,
+      decisionId: field('decisionId'),
+      revision: Number(field('revision')),
+      stage: Number(field('stage')),
+      actionDigest: field('actionDigest'),
+    }
+    if (
+      parsed.to === expected.to &&
+      parsed.decisionId === expected.decisionId &&
+      parsed.revision === expected.revision &&
+      parsed.stage === expected.stage &&
+      parsed.actionDigest === expected.actionDigest
+    ) {
+      return parsed
+    }
+  }
+  throw new Error(`no matching wake in inbox for ${JSON.stringify(expected)}; saw ${JSON.stringify(inboxItems)}`)
 }
 
 function makePrincipal(participantId, epoch = 1) {
@@ -262,26 +291,38 @@ async function runSeedAndHold(access, decisionDbPath, taskDbPath, tracePath) {
   ).decision
   await conductor.whenIdle()
   const leadInbox1 = unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox').items
-  if (leadInbox1.length < 1) throw new Error('expected durable wake message in p_lead inbox')
+  const leadWake = parseAndAssertWake(leadInbox1, {
+    to: 'p_lead',
+    decisionId: d1.id,
+    stage: 0,
+    revision: 0,
+    actionDigest: 'sha256:host-1',
+  })
 
   unwrapOk(
     await leadCoord.command('escalateDecision', {
       requestId: 'host-dec-1-esc-1',
-      decisionId: d1.id,
-      revision: 0,
+      decisionId: leadWake.decisionId,
+      revision: leadWake.revision,
       reason: 'escalate to director',
     }),
     'escalate d1 -> director',
   )
   await conductor.whenIdle()
   const dirInbox1 = unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox').items
-  if (dirInbox1.length < 1) throw new Error('expected durable wake message in p_director inbox')
+  const dirWake = parseAndAssertWake(dirInbox1, {
+    to: 'p_director',
+    decisionId: d1.id,
+    stage: 1,
+    revision: 1,
+    actionDigest: 'sha256:host-1',
+  })
 
   unwrapOk(
     await dirCoord.command('escalateDecision', {
       requestId: 'host-dec-1-esc-2',
-      decisionId: d1.id,
-      revision: 1,
+      decisionId: dirWake.decisionId,
+      revision: dirWake.revision,
       reason: 'escalate to security human',
     }),
     'escalate d1 -> human',
@@ -311,6 +352,15 @@ async function runSeedAndHold(access, decisionDbPath, taskDbPath, tracePath) {
     }),
     'approve d2',
   )
+  const preKillCorr = decRepo.getApplyCorrelation(d2.id)
+  if (
+    !preKillCorr ||
+    preKillCorr.applyRequestId !== deterministicApplyRequestId(d2.id, 1) ||
+    preKillCorr.approverNamespace !== 'ns:p_lead:1' ||
+    preKillCorr.dispatchable !== true
+  ) {
+    throw new Error(`expected dispatchable d2 outbox correlation before SIGKILL, got ${JSON.stringify(preKillCorr)}`)
+  }
 
   emit(tracePath, 'driver/ready-for-sigkill', { d1Id: d1.id, d2Id: d2.id, leadWakes: leadInbox1.length, dirWakes: dirInbox1.length })
   // Hold process alive until parent sends SIGKILL; keep cleanup references in closure.
@@ -326,11 +376,23 @@ async function runRecoverAndVerify(decisionDbPath, taskDbPath, tracePath, d1Id, 
 
   const taskDb = openCoordinationDb(taskDbPath)
   const decRepo = new SqliteDecisionRepository({ dbPath: decisionDbPath })
-  let blindResendCount = 0
-  const fakeSession = {
-    command: async () => {
-      blindResendCount += 1
-      return fail(conductableError('UNSUPPORTED', 'must not blindly resend after SIGKILL'))
+  const resolveSpyCalls = []
+  const spySession = {
+    command: async (cName, input) => {
+      if (cName === 'resolveRequest') {
+        resolveSpyCalls.push({ requestId: input.requestId, nativeRequestId: input.nativeRequestId })
+        return ok({
+          requestId: input.requestId,
+          operation: 'resolveRequest',
+          payloadDigest: 'sha256:spy',
+          state: 'completed',
+          sessionId: input.sessionId,
+          createdAt: T0,
+          updatedAt: T0,
+          replayed: false,
+        })
+      }
+      return fail(conductableError('UNSUPPORTED', `unsupported ${cName}`))
     },
     query: async () => fail(conductableError('NOT_FOUND', 'no apply command')),
     subscribe: () => () => undefined,
@@ -338,19 +400,21 @@ async function runRecoverAndVerify(decisionDbPath, taskDbPath, tracePath, d1Id, 
   const decService = createDecisionService({
     repository: decRepo,
     verifyNativeRequest: async () => ok(undefined),
-    resolveSessionClient: () => fakeSession,
+    resolveSessionClient: () => spySession,
     clock: () => T0,
   })
   const runtime = createCoordinationRuntime({
     repository: new CoordinationRepository(taskDb),
     decisionService: decService,
-    resolveSessionClient: () => fakeSession,
+    resolveSessionClient: () => spySession,
     autoDispatchDecisionApply: false,
   })
 
   try {
-    const leadCoord = runtime.viewProvider.open(makePrincipal('p_lead'))
-    const humanSecCoord = runtime.viewProvider.open(makePrincipal('p_human_sec'))
+    const leadPrincipal = makePrincipal('p_lead')
+    const humanSecPrincipal = makePrincipal('p_human_sec')
+    const leadCoord = runtime.viewProvider.open(leadPrincipal)
+    const humanSecCoord = runtime.viewProvider.open(humanSecPrincipal)
 
     // 1. Decision 1 survived SIGKILL at stage 2, rev 2; original escalate requestId replays idempotently.
     const got1 = unwrapOk(await humanSecCoord.query('getDecision', { decisionId: d1Id }), 'get d1 after restart')
@@ -381,12 +445,23 @@ async function runRecoverAndVerify(decisionDbPath, taskDbPath, tracePath, d1Id, 
     ).decision
     if (approved1.status !== 'approved') throw new Error(`expected d1 approved, got ${approved1.status}`)
 
-    // 3. Decision 2 survived SIGKILL with applyState 'pending'; volatile native request expiry marks it
-    //    expired/not-applied with zero blind resend.
+    // 3. Decision 2 AND its apply outbox correlation survived SIGKILL intact.
     const got2 = unwrapOk(await leadCoord.query('getDecision', { decisionId: d2Id }), 'get d2 after restart')
     if (got2.status !== 'approved' || got2.applyState !== 'pending') {
       throw new Error(`unexpected d2 state after restart: ${JSON.stringify(got2)}`)
     }
+    const corrBefore = decRepo.getApplyCorrelation(d2Id)
+    const expectedApplyReqId = deterministicApplyRequestId(d2Id, 1)
+    if (
+      !corrBefore ||
+      corrBefore.applyRequestId !== expectedApplyReqId ||
+      corrBefore.approverNamespace !== 'ns:p_lead:1' ||
+      corrBefore.dispatchable !== true
+    ) {
+      throw new Error(`unexpected d2 outbox correlation after SIGKILL: ${JSON.stringify(corrBefore)}`)
+    }
+
+    // 4. Volatile native request expiry fences the outbox row; subsequent dispatchApply sends 0 commands.
     await decService.handleSessionEvent({
       kind: 'request.closed',
       source: 'native-event',
@@ -400,17 +475,41 @@ async function runRecoverAndVerify(decisionDbPath, taskDbPath, tracePath, d1Id, 
       requestGeneration: 1,
       status: 'expired',
     })
-    const got2After = unwrapOk(await leadCoord.query('getDecision', { decisionId: d2Id }), 'get d2 after expire')
-    if (got2After.status !== 'expired' || got2After.applyState !== 'not-applied') {
-      throw new Error(`expected d2 expired/not-applied, got ${JSON.stringify(got2After)}`)
+    const corrAfter = decRepo.getApplyCorrelation(d2Id)
+    if (!corrAfter || corrAfter.dispatchable !== false) {
+      throw new Error(`expected d2 outbox correlation fenced (dispatchable=false), got ${JSON.stringify(corrAfter)}`)
     }
-    if (blindResendCount !== 0) throw new Error(`expected 0 blind resends, got ${blindResendCount}`)
+    const postExpireDispatch = unwrapOk(
+      await decService.dispatchApply(d2Id, { principal: leadPrincipal, session: spySession }),
+      'dispatchApply on expired d2',
+    )
+    if (postExpireDispatch.status !== 'expired' || postExpireDispatch.applyState !== 'not-applied') {
+      throw new Error(`expected d2 expired/not-applied after dispatchApply, got ${JSON.stringify(postExpireDispatch)}`)
+    }
+    const blindResendCount = resolveSpyCalls.length
+    if (blindResendCount !== 0) {
+      throw new Error(`expected 0 blind resends for expired d2, got ${JSON.stringify(resolveSpyCalls)}`)
+    }
+
+    // 5. Positive control: dispatchApply on live pending-apply d1 DOES invoke spySession.command('resolveRequest').
+    const liveDispatch = unwrapOk(
+      await decService.dispatchApply(d1Id, { principal: humanSecPrincipal, session: spySession }),
+      'positive control dispatchApply on d1',
+    )
+    if (
+      liveDispatch.applyState !== 'applied' ||
+      resolveSpyCalls.length !== 1 ||
+      resolveSpyCalls[0]?.nativeRequestId !== 'nr-host-1'
+    ) {
+      throw new Error(`positive control spy failed: ${JSON.stringify({ liveDispatch, resolveSpyCalls })}`)
+    }
 
     emit(tracePath, 'driver/verify-ok', {
       d1Status: approved1.status,
-      d2Status: got2After.status,
-      d2ApplyState: got2After.applyState,
+      d2Status: postExpireDispatch.status,
+      d2ApplyState: postExpireDispatch.applyState,
       blindResendCount,
+      positiveControlCount: resolveSpyCalls.length,
     })
   } finally {
     runtime.dispose()

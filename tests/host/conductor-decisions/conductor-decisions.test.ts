@@ -105,6 +105,7 @@ describe('Real-DSH-host conductor & Decisions SIGKILL restart recovery (R05 DEC-
         expect(verified?.['d2Status']).toBe('expired')
         expect(verified?.['d2ApplyState']).toBe('not-applied')
         expect(verified?.['blindResendCount']).toBe(0)
+        expect(verified?.['positiveControlCount']).toBe(1)
       } finally {
         await proc2.shutdown({ timeoutMs: 10_000 })
       }
