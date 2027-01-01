@@ -12,11 +12,15 @@
  * 4. D300d standalone fail-closed: without organization authority, every agent tool returns `UNAVAILABLE`.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY, type AccessPrincipalV1 } from '../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
+  conductableError,
   ok,
   toIsoTimestamp,
   type IdentityNamespace,
@@ -33,16 +37,21 @@ import {
   makeSessionRef,
   type NativeSessionId,
   type ProviderInstanceId,
+  type RuntimeProviderV1,
   type SessionClientV1,
+  type SessionObservation,
   type SessionRef,
   type ToolAttachmentResolverV1,
 } from '../../packages/api-v1/src/session/index.js'
+import { createSessionRegistry } from '../../packages/session/src/index.js'
 import { describe, expect, it } from 'vitest'
 import {
   AGENT_TOOLS_DSH_INGRESS_ID,
   AGENT_TOOLS_MCP_INGRESS_ID,
   apply as applyAgentToolsPlugin,
+  createAgentEndpointTransport,
   createAgentToolsRuntime,
+  createSqliteWakeCorrelationStore,
   inject as agentToolsInject,
   name as agentToolsName,
   type AgentToolsRuntime,
@@ -886,6 +895,210 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       await agentTools?.close()
       msgDb.close()
       orgDb.close()
+    }
+  })
+
+  it('persists batch wake correlation across transport reload and allocates fresh attempt IDs after busy CONFLICT in Session CommandLedger', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'agent-tools-wake-corr-'))
+    const corrDbPath = join(tmpDir, 'wake-correlations.sqlite')
+    const nowIso = toIsoTimestamp(Date.now())
+    const makeMsg = (id: string, text: string) => ({
+      id,
+      from: 'owner',
+      fromBindingEpoch: 0,
+      to: 'p_agent',
+      scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+      correlationId: `corr_${id}`,
+      kind: 'direct' as const,
+      content: [{ kind: 'text' as const, text }],
+      delivery: 'batch' as const,
+      priority: 0,
+      hopCount: 0,
+      createdAt: nowIso,
+    })
+
+    try {
+      // --- Major 1 + Minor: uncertain two-member batch reconciles both members after fresh transport reload, then clears store ---
+      const commandStates = new Map<string, 'in-doubt' | 'completed'>()
+      let sendCount = 0
+      let capturedWakeReqId = ''
+      const fakeSessionClient = {
+        async command(_name: string, req: { requestId: string }) {
+          sendCount += 1
+          capturedWakeReqId = req.requestId
+          const state = commandStates.get(req.requestId) ?? 'in-doubt'
+          commandStates.set(req.requestId, state)
+          return ok({
+            command: 'send' as const,
+            requestId: asRequestId(req.requestId),
+            state,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        },
+        async query(_name: string, req: { requestId: string }) {
+          const state = commandStates.get(req.requestId)
+          if (!state) return { ok: false as const, error: conductableError('NOT_FOUND', 'unknown command') }
+          return ok({
+            command: 'send' as const,
+            requestId: asRequestId(req.requestId),
+            state,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        },
+      } as unknown as SessionClientV1
+
+      const addr = { providerId: 'codex', accountId: 'local', conversationId: 'reload-sess-1' }
+      const store1 = createSqliteWakeCorrelationStore(corrDbPath)
+      try {
+        const transport1 = createAgentEndpointTransport({
+          id: 'codex',
+          getSessionClient: () => fakeSessionClient,
+          correlationStore: store1,
+        })
+        const receipts = await transport1.deliver(addr, {
+          wake: true,
+          members: [
+            { deliveryId: 'del_batch_a', message: makeMsg('m_a', 'peer A') },
+            { deliveryId: 'del_batch_b', message: makeMsg('m_b', 'peer B') },
+          ],
+        })
+        expect(sendCount).toBe(1)
+        expect(receipts.map(r => r.receipt.kind)).toEqual(['in_doubt', 'in_doubt'])
+        expect(store1.size()).toBe(2)
+      } finally {
+        store1.close()
+      }
+
+      // Simulate plugin reload: brand-new SQLite store + brand-new transport against the same session client
+      commandStates.set(capturedWakeReqId, 'completed')
+      const store2 = createSqliteWakeCorrelationStore(corrDbPath)
+      try {
+        const transport2 = createAgentEndpointTransport({
+          id: 'codex',
+          getSessionClient: () => fakeSessionClient,
+          correlationStore: store2,
+        })
+        const recA = await transport2.reconcile?.('del_batch_a', addr)
+        const recB = await transport2.reconcile?.('del_batch_b', addr)
+        expect(recA).toEqual({ kind: 'delivered', externalReceiptId: capturedWakeReqId })
+        expect(recB).toEqual({ kind: 'delivered', externalReceiptId: capturedWakeReqId })
+        expect(sendCount).toBe(1)
+        expect(store2.size()).toBe(0)
+
+        // Minor: normal successful wake does not retain entries in the correlation store
+        commandStates.set('wake_del_clean', 'completed')
+        const cleanReceipts = await transport2.deliver(addr, {
+          wake: true,
+          members: [{ deliveryId: 'del_clean', message: makeMsg('m_clean', 'hello') }],
+        })
+        expect(cleanReceipts[0]?.receipt.kind).toBe('delivered')
+        expect(store2.size()).toBe(0)
+      } finally {
+        store2.close()
+      }
+
+      // --- Major 2: busy CONFLICT through real SessionRegistry + CommandLedger retries with a new persisted attempt ID ---
+      const sessionRegistry = createSessionRegistry()
+      const claudeProviderId = 'claude:local' as ProviderInstanceId
+      const claudeNativeId = 'claude-busy-1' as NativeSessionId
+      const claudeRef = makeSessionRef(claudeProviderId, claudeNativeId)
+      let providerBusy = true
+      let providerSendCalls = 0
+      const obs: SessionObservation = {
+        ref: claudeRef,
+        lifecycle: 'live',
+        ownership: 'managed',
+        activity: 'idle',
+        connectivity: 'connected',
+        nativeState: 'created',
+        pendingRequests: [],
+        source: 'native-event',
+        confidence: 'authoritative',
+        generation: 1,
+        observedAt: nowIso,
+      }
+      const fakeClaudeProvider: RuntimeProviderV1 = {
+        describe: () => ({
+          id: claudeProviderId,
+          harness: 'claude',
+          displayName: 'Fake Claude',
+          version: '0.0.0',
+          supportedCapabilities: ['session.create', 'session.send'],
+        }),
+        discover: async () => ({ items: [obs] }),
+        snapshot: async () => obs,
+        capabilities: async () => ({
+          providerInstanceId: claudeProviderId,
+          capabilities: {
+            'session.create': { supported: true, available: true, authorized: true },
+            'session.send': { supported: true, available: true, authorized: true },
+          },
+          observedAt: nowIso,
+        }),
+        create: async () => ({
+          requestId: asRequestId('prov-create'),
+          status: 'accepted',
+          data: { sessionRef: claudeRef, nativeState: 'created' },
+        }),
+        execute: async (_ref, cmd) => {
+          providerSendCalls += 1
+          if (providerBusy) {
+            throw conductableError('CONFLICT', 'claude session busy with active turn')
+          }
+          return { requestId: cmd.requestId, status: 'accepted' }
+        },
+        history: async () => ({ items: [], cursor: '0' }),
+        subscribe: () => () => {},
+      }
+      const disposeProvider = sessionRegistry.register('provider', {
+        id: claudeProviderId,
+        apiRange: '^1.0.0',
+        capabilities: ['session.create', 'session.send'],
+        implementation: fakeClaudeProvider,
+      })
+      const ledgerStore = createSqliteWakeCorrelationStore(join(tmpDir, 'ledger-retry.sqlite'))
+      try {
+        const ownerClient = sessionRegistry.openView(makeOwnerPrincipal('owner:local' as IdentityNamespace))
+        const created = await ownerClient.command('create', {
+          providerInstanceId: claudeProviderId,
+          requestId: asRequestId('create-claude-busy'),
+          initialPrompt: 'init',
+        })
+        expect(created.ok).toBe(true)
+
+        const claudeTransport = createAgentEndpointTransport({
+          id: 'claude',
+          getSessionClient: () => ownerClient,
+          correlationStore: ledgerStore,
+        })
+        const claudeAddr = { providerId: 'claude', accountId: 'local', conversationId: claudeNativeId }
+
+        // Attempt 1: provider is busy -> CommandLedger records failed/CONFLICT -> transport returns retryable CONFLICT
+        const firstAttempt = await claudeTransport.deliver(claudeAddr, {
+          wake: true,
+          members: [{ deliveryId: 'del_busy_1', message: makeMsg('m_busy', 'wake while busy') }],
+        })
+        expect(providerSendCalls).toBe(1)
+        expect(firstAttempt[0]?.receipt).toEqual({ kind: 'failed', retryable: true, errorCode: 'CONFLICT' })
+
+        // Provider becomes available -> Attempt 2 uses fresh persisted requestId (not replaying failed wake_del_busy_1)
+        providerBusy = false
+        const secondAttempt = await claudeTransport.deliver(claudeAddr, {
+          wake: true,
+          members: [{ deliveryId: 'del_busy_1', message: makeMsg('m_busy', 'wake while busy') }],
+        })
+        expect(providerSendCalls).toBe(2)
+        expect(secondAttempt[0]?.receipt).toEqual({ kind: 'delivered', externalReceiptId: 'wake_del_busy_1_a2' })
+        expect(ledgerStore.size()).toBe(0)
+      } finally {
+        ledgerStore.close()
+        disposeProvider()
+        sessionRegistry.dispose()
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

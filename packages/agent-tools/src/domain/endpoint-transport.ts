@@ -4,8 +4,10 @@
  *
  * Preserves full provider instance + native ID across colon-delimited endpoint refs
  * (e.g. `codex:local:sess-1`), combines a batch into a single wake so the bridge never
- * makes a session busy against its own batch peers, maps `CONFLICT` as retryable, and
- * implements `reconcile()` via `SessionClientV1.query('commandStatus', ...)`.
+ * makes a session busy against its own batch peers, persists shared wake attempt
+ * correlations before dispatch for reload-safe reconciliation, advances the attempt ID
+ * after conclusive retryable rejections (`CONFLICT`/`UNAVAILABLE`), and clears resolved
+ * entries so memory/storage stay bounded to unresolved work.
  */
 import { asRequestId, type RequestId, type ResultV1 } from '@conductable/api-v1/common'
 import type {
@@ -27,6 +29,10 @@ import {
   type SessionCommandReceiptV1,
   type SessionRef,
 } from '@conductable/api-v1/session'
+import {
+  createInMemoryWakeCorrelationStore,
+  type WakeCorrelationStore,
+} from '../infra/wake-correlation-store.js'
 
 /** Provider of the host-bound `SessionClientV1` used to wake agent sessions. */
 export type SessionClientProvider = () => SessionClientV1 | undefined | Promise<SessionClientV1 | undefined>
@@ -37,6 +43,8 @@ export interface AgentEndpointTransportOptions {
   readonly getSessionClient: SessionClientProvider
   /** Optional canonical `EndpointRef -> SessionRef` lookup populated by the attachment resolver. */
   readonly lookupSessionRef?: (endpointRef: EndpointRef) => SessionRef | undefined
+  /** Optional durable wake correlation store shared across reloads. */
+  readonly correlationStore?: WakeCorrelationStore
 }
 
 /** Reconstruct the full colon-delimited `EndpointRef` from a parsed `EndpointAddressV1`. */
@@ -99,9 +107,51 @@ function mapSessionReceiptToDeliveryReceipt(res: ResultV1<SessionCommandReceiptV
   return { kind: 'failed', retryable, errorCode: code }
 }
 
+function allocateWakeAttempt(
+  store: WakeCorrelationStore,
+  primaryDeliveryId: DeliveryId,
+  memberIds: readonly DeliveryId[],
+): { readonly requestId: RequestId; readonly attempt: number } {
+  let maxPriorAttempt = 0
+  for (const deliveryId of memberIds) {
+    const existing = store.get(deliveryId)
+    if (!existing) continue
+    if (existing.status === 'in_doubt') {
+      return { requestId: existing.requestId, attempt: existing.attempt }
+    }
+    if (existing.attempt > maxPriorAttempt) maxPriorAttempt = existing.attempt
+  }
+  const attempt = maxPriorAttempt + 1
+  const requestId =
+    attempt === 1
+      ? asRequestId(`wake_${primaryDeliveryId}`)
+      : asRequestId(`wake_${primaryDeliveryId}_a${attempt}`)
+  return { requestId, attempt }
+}
+
+function updateCorrelationAfterDeliver(
+  store: WakeCorrelationStore,
+  memberIds: readonly DeliveryId[],
+  requestId: RequestId,
+  attempt: number,
+  receipt: DeliveryReceiptV1,
+): void {
+  if (receipt.kind === 'delivered') {
+    store.clear(memberIds)
+    return
+  }
+  if (receipt.kind === 'failed') {
+    if (receipt.retryable) {
+      store.markRetryableFailed(memberIds, requestId, attempt)
+    } else {
+      store.clear(memberIds)
+    }
+  }
+}
+
 /** Create an `EndpointTransportV1` that wakes agent sessions via `SessionClientV1` and reconciles via `commandStatus`. */
 export function createAgentEndpointTransport(options: AgentEndpointTransportOptions): EndpointTransportV1 {
-  const wakeRequestIdByDelivery = new Map<DeliveryId, RequestId>()
+  const store = options.correlationStore ?? createInMemoryWakeCorrelationStore()
 
   return {
     id: options.id,
@@ -124,11 +174,12 @@ export function createAgentEndpointTransport(options: AgentEndpointTransportOpti
 
       const primary = outbound.members[0]
       if (!primary) return []
+      const memberIds = outbound.members.map(member => member.deliveryId)
       const sessionRef = resolveSessionRefFromAddress(address, options.lookupSessionRef)
-      const wakeRequestId = asRequestId(`wake_${primary.deliveryId}`)
-      for (const member of outbound.members) {
-        wakeRequestIdByDelivery.set(member.deliveryId, wakeRequestId)
-      }
+      const { requestId: wakeRequestId, attempt } = allocateWakeAttempt(store, primary.deliveryId, memberIds)
+
+      // Persist shared wake correlation BEFORE external dispatch so plugin reloads can reconcile every batch member.
+      store.recordDispatch(memberIds, wakeRequestId, attempt)
 
       let receipt: DeliveryReceiptV1
       try {
@@ -142,6 +193,7 @@ export function createAgentEndpointTransport(options: AgentEndpointTransportOpti
         receipt = { kind: 'in_doubt', reason: 'session-dispatch-exception' }
       }
 
+      updateCorrelationAfterDeliver(store, memberIds, wakeRequestId, attempt, receipt)
       return outbound.members.map(member => ({ deliveryId: member.deliveryId, receipt }))
     },
 
@@ -150,16 +202,19 @@ export function createAgentEndpointTransport(options: AgentEndpointTransportOpti
       if (!sessionClient) {
         return { kind: 'in_doubt', reason: 'session-client-unavailable' }
       }
-      const requestId = wakeRequestIdByDelivery.get(deliveryId) ?? asRequestId(`wake_${deliveryId}`)
+      const stored = store.get(deliveryId)
+      const requestId = stored?.requestId ?? asRequestId(`wake_${deliveryId}`)
       try {
         const res = await sessionClient.query('commandStatus', { requestId })
         if (!res.ok) {
           return { kind: 'in_doubt', reason: res.error.code }
         }
         if (res.value.state === 'dispatched' || res.value.state === 'completed') {
+          store.clear([deliveryId])
           return { kind: 'delivered', externalReceiptId: res.value.requestId }
         }
         if (res.value.state === 'failed') {
+          store.clear([deliveryId])
           return { kind: 'failed', retryable: false, errorCode: res.value.error?.code ?? 'SESSION_COMMAND_FAILED' }
         }
         return { kind: 'in_doubt', reason: res.value.error?.message ?? 'session-command-in-doubt' }

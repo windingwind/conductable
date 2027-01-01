@@ -41,6 +41,14 @@ import {
 } from './domain/tool-schemas.js'
 import { startLoopbackBroker, type LoopbackBroker } from './infra/loopback-broker.js'
 import {
+  createInMemoryWakeCorrelationStore,
+  createSqliteWakeCorrelationStore,
+  resolveWakeCorrelationDbPath,
+  type WakeCorrelationRecord,
+  type WakeCorrelationStatus,
+  type WakeCorrelationStore,
+} from './infra/wake-correlation-store.js'
+import {
   AGENT_TOOLS_DSH_INGRESS_ID,
   AGENT_TOOLS_MCP_INGRESS_ID,
   createAgentToolsRuntime,
@@ -72,6 +80,8 @@ export interface AgentToolsPluginConfig {
   readonly bindExecutionEndpoint?: BindExecutionEndpointFn
   readonly getSessionClient?: SessionClientProvider
   readonly agentTransportIds?: readonly EndpointProviderId[]
+  readonly correlationStore?: WakeCorrelationStore
+  readonly correlationDbPath?: string
 }
 
 export {
@@ -84,8 +94,11 @@ export {
   createAgentEndpointTransport,
   createAgentToolsRuntime,
   createAttachmentController,
+  createInMemoryWakeCorrelationStore,
+  createSqliteWakeCorrelationStore,
   endpointRefForSession,
   executeAgentTool,
+  resolveWakeCorrelationDbPath,
   startLoopbackBroker,
   type AgentEndpointTransportOptions,
   type AgentToolDescriptor,
@@ -99,6 +112,9 @@ export {
   type DshToolRegistrationSpec,
   type LoopbackBroker,
   type SessionClientProvider,
+  type WakeCorrelationRecord,
+  type WakeCorrelationStatus,
+  type WakeCorrelationStore,
 }
 
 function whenService<T>(
@@ -189,6 +205,16 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
     )
     if (config?.getSessionClient) {
       const getSessionClient = config.getSessionClient
+      const dbPath = config.correlationStore
+        ? undefined
+        : resolveWakeCorrelationDbPath(ctx, config.correlationDbPath)
+      const ownedStore = config.correlationStore
+        ? undefined
+        : dbPath
+          ? createSqliteWakeCorrelationStore(dbPath)
+          : createInMemoryWakeCorrelationStore()
+      const correlationStore = config.correlationStore ?? ownedStore
+      if (ownedStore) disposers.push(() => ownedStore.close())
       whenService<MessagingRegistryV1>(
         ctx,
         MESSAGING_SERVICE_KEY,
@@ -201,6 +227,7 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
                 id,
                 getSessionClient,
                 lookupSessionRef: rt.attachments.lookupSessionRef,
+                ...(correlationStore ? { correlationStore } : {}),
               }),
             ),
           )
