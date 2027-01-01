@@ -3,8 +3,8 @@
  * declaration portability, and deep-import rejection.
  *
  * Every sub-criterion runs strictly against a freshly packed `@conductable/api-v1` tarball
- * extracted into clean isolated consumer directories under `artifacts/tmp/` (no workspace
- * symlinks and no TypeScript `paths` remapping):
+ * extracted into clean isolated consumer directories outside the workspace tree (`os.tmpdir()`,
+ * so neither `tsc`, `vite`, nor Node can walk up into the repo's `node_modules/`):
  *
  * 1. `COMP-02.browser-bundle`: every public entry point bundles for a browser target via Vite
  *    with zero externals, zero `node:` / Node built-in imports, zero Node-only globals in emitted
@@ -20,7 +20,8 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { isBuiltin } from 'node:module'
-import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, relative, resolve } from 'node:path'
 import ts from 'typescript'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { extractTarballToNodeModules, sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
@@ -52,6 +53,8 @@ const FORBIDDEN_NODE_GLOBALS = new Set([
   'setImmediate',
   'clearImmediate',
 ])
+
+const GLOBAL_OBJECT_NAMES = new Set(['globalThis', 'self', 'window'])
 
 const DEEP_IMPORT_TARGETS = [
   '@conductable/api-v1/lib/common/errors.js',
@@ -128,6 +131,21 @@ function scanBundleForNodeLeaks(filePath: string): { builtins: string[]; globals
       ts.isStringLiteral(node.arguments[0])
     ) {
       recordSpecifier(node.arguments[0].text)
+    } else if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      GLOBAL_OBJECT_NAMES.has(node.expression.text) &&
+      FORBIDDEN_NODE_GLOBALS.has(node.name.text)
+    ) {
+      globals.add(node.name.text)
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      GLOBAL_OBJECT_NAMES.has(node.expression.text) &&
+      (ts.isStringLiteral(node.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(node.argumentExpression)) &&
+      FORBIDDEN_NODE_GLOBALS.has(node.argumentExpression.text)
+    ) {
+      globals.add(node.argumentExpression.text)
     } else if (ts.isIdentifier(node) && FORBIDDEN_NODE_GLOBALS.has(node.text)) {
       if (!isPropertyNameOrDeclarationName(node)) {
         globals.add(node.text)
@@ -144,8 +162,13 @@ function scanBundleForNodeLeaks(filePath: string): { builtins: string[]; globals
 }
 
 function createCleanTarballConsumer(prefix: string, tarballPath: string, createdDirs: string[]): string {
-  mkdirSync(TMP_BASE, { recursive: true })
-  const dir = mkdtempSync(join(TMP_BASE, prefix))
+  // Isolate strictly outside the repository tree so module resolution cannot walk up into the
+  // workspace's node_modules/ and silently satisfy undeclared dependencies.
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const relFromRoot = relative(ROOT, dir)
+  if (!relFromRoot.startsWith('..')) {
+    throw new Error(`Consumer temp dir must live outside workspace root (${ROOT}), got ${dir}`)
+  }
   createdDirs.push(dir)
   writeFileSync(
     join(dir, 'package.json'),
@@ -366,16 +389,31 @@ describe('COMP-02: packed-tarball api-v1 browser safety, declaration portability
       for (const g of scan.globals) foundGlobals.add(g)
     }
 
-    // Negative control: prove the AST scanner detects Node built-ins and globals if introduced.
+    // Negative control: prove the AST scanner detects Node built-ins, direct globals, and
+    // lazy globalThis property/element accesses if introduced.
     const syntheticLeakPath = join(consumerDir, 'synthetic-leak.js')
     writeFileSync(
       syntheticLeakPath,
-      `import { createHash } from 'node:crypto'\nimport fs from 'fs'\nexport const leak = () => [createHash, fs, Buffer.from('x'), process.env.HOME]\n`,
+      [
+        `import { createHash } from 'node:crypto'`,
+        `import fs from 'fs'`,
+        `export const leak = () => [createHash, fs, Buffer.from('x'), process.env.HOME]`,
+      ].join('\n') + '\n',
       'utf8',
     )
     const leakScan = scanBundleForNodeLeaks(syntheticLeakPath)
     expect(leakScan.builtins).toEqual(['fs', 'node:crypto'])
     expect(leakScan.globals).toEqual(['Buffer', 'process'])
+
+    const lazyGlobalThisLeakPath = join(consumerDir, 'synthetic-globalthis-leak.js')
+    writeFileSync(
+      lazyGlobalThisLeakPath,
+      `export function probeNodeOnly() { return [globalThis.Buffer.from('x'), globalThis['process'].env, globalThis[\`setImmediate\`]] }\n`,
+      'utf8',
+    )
+    const lazyLeakScan = scanBundleForNodeLeaks(lazyGlobalThisLeakPath)
+    expect(lazyLeakScan.builtins).toEqual([])
+    expect(lazyLeakScan.globals).toEqual(['Buffer', 'process', 'setImmediate'])
 
     browserNodeBuiltinsFound = [...foundBuiltins].toSorted()
     browserNodeGlobalsFound = [...foundGlobals].toSorted()
@@ -474,7 +512,7 @@ out.write(JSON.stringify(result))
     passedCases += 1
   }, 30_000)
 
-  it('COMP-02.dts-portability (negative control): rejects Node-only Buffer in .d.ts when skipLibCheck=false and types=[]', () => {
+  it('COMP-02.dts-portability (negative controls): rejects Node-only Buffer and undeclared workspace dependencies in .d.ts', () => {
     const negDir = createCleanTarballConsumer('compat-comp02-dts-neg-', tarballPath, createdDirs)
     writeStrictTsConfig(negDir, 'node16')
     mkdirSync(join(negDir, 'src'), { recursive: true })
@@ -491,6 +529,29 @@ out.write(JSON.stringify(result))
     })
     expect(negRes.status).not.toBe(0)
     expect(`${negRes.stdout}\n${negRes.stderr}`).toMatch(/TS2580|TS2591|Cannot find name 'Buffer'/)
+
+    // Prove workspace-only devDependencies (e.g. `yaml` from root package.json) cannot leak
+    // into packed declarations and silently resolve via parent node_modules/.
+    for (const resolution of ['bundler', 'node16'] as const) {
+      const wsLeakDir = createCleanTarballConsumer(`compat-comp02-dts-wsleak-${resolution}-`, tarballPath, createdDirs)
+      writeStrictTsConfig(wsLeakDir, resolution)
+      writeAllEntriesConsumerTs(wsLeakDir)
+      const packedIndexDts = join(wsLeakDir, 'node_modules/@conductable/api-v1/lib/index.d.ts')
+      const originalDts = readFileSync(packedIndexDts, 'utf8')
+      writeFileSync(
+        packedIndexDts,
+        `${originalDts}\nexport type ProbeWorkspaceOnly = import('yaml').Document\n`,
+        'utf8',
+      )
+
+      const wsLeakRes = spawnSync(TSC_BIN, ['-p', join(wsLeakDir, 'tsconfig.json'), '--noEmit'], {
+        cwd: wsLeakDir,
+        encoding: 'utf8',
+      })
+      expect(wsLeakRes.status, `Expected tsc (${resolution}) to reject undeclared workspace dependency 'yaml'`).not.toBe(0)
+      expect(`${wsLeakRes.stdout}\n${wsLeakRes.stderr}`).toMatch(/TS2307|Cannot find module 'yaml'/)
+    }
+
     dtsNegativeBufferRejected = true
     passedCases += 1
   }, 30_000)
