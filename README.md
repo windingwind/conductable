@@ -4,9 +4,9 @@ DSH-native agent organization infrastructure: a set of independently installable
 (DSH) plugins that let humans and DSH / Codex / Claude Code sessions act as stable participants with
 management, reporting, tasks, direct messaging and authorization as separate, composable concerns.
 
-> Internal. Status: **W0 bootstrap** — workspace, boundaries, gates and evidence plumbing exist;
-> no R1 capability is implemented. Normative spec: [`docs/spec/`](docs/spec/) (v0.4) and
-> [`AGENTS.md`](AGENTS.md). Requirements: [`requirements/`](requirements/).
+> Status: **W0 bootstrap** — workspace, boundaries, gates and evidence plumbing exist;
+> no R1 capability is implemented. Normative spec: the internal spec v0.4 (not published;
+> `spec p.N` references point to it), summarized in [`AGENTS.md`](AGENTS.md). Requirements: [`requirements/`](requirements/).
 
 ## Layout
 
@@ -16,7 +16,7 @@ examples/    third-party provider / policy / custom-client examples (api-v1 only
 tests/       architecture | contracts | integration | e2e | security | compat
 fixtures/    redacted traces (per provider/version), org, db, legacy-plugins (frozen RC tarballs)
 requirements/ R01–R08 acceptance contracts (pending owner confirmation; scope locked — do not edit to make tests pass)
-docs/        architecture, adr/, api/, ops/, lanes/ (work-package specs), upstream-matrix, assumptions
+docs/        architecture, adr/, api/, ops/, upstream-matrix, assumptions
 artifacts/   p0/ observations (tracked); evidence/, packages/, tmp/ are generated (ignored)
 scripts/     gate runners, packing, evidence writer
 ```

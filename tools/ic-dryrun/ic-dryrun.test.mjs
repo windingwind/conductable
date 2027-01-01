@@ -84,7 +84,7 @@ describe('ownership mapping', () => {
     assert.equal(ownerForFile('tools/ic-dryrun/index.mjs'), 'L6')
     assert.equal(ownerForFile('tests/e2e/authz-flow.test.ts'), 'L7')
     assert.equal(ownerForFile('tests/e2e/runtime-recovery.test.ts'), 'L8')
-    assert.equal(ownerForFile('docs/delivery/M2-audit-response.md'), 'L10')
+    assert.equal(ownerForFile('docs/delivery/evidence-index.md'), 'L10')
     assert.equal(ownerForFile('tests/suites.json'), 'coordinator')
     assert.equal(ownerForFile('.github/workflows/ci.yml'), 'coordinator')
 
