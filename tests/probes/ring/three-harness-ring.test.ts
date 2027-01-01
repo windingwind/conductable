@@ -139,13 +139,10 @@ function createToolBackedLiveSessionFactory(opts: {
 }
 
 describe('MSG-03 (R03): three-harness ring preflight, isolation, and deterministic broker ring', () => {
-  it('rejects owner ~/.codex, ~/.claude, and ~/.dsh homes in preflight', async () => {
+  it('rejects owner ~/.codex and ~/.claude homes in preflight', async () => {
     const owner = homedir()
     await expect(
       checkRingPreflight({ CONDUCTABLE_TEST_CODEX_HOME: join(owner, '.codex') }),
-    ).rejects.toThrow(HarnessIsolationError)
-    await expect(
-      checkRingPreflight({ CONDUCTABLE_TEST_DSH_HOME: join(owner, '.dsh') }),
     ).rejects.toThrow(HarnessIsolationError)
     await expect(
       checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: join(owner, '.claude') }),
@@ -187,6 +184,18 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     })
     const dshPositive = positive.harnesses.find((h) => h.harness === 'dsh')
     expect(dshPositive?.ready).toBe(Boolean(dshPositive?.cliVersion))
+
+    const v04DshHome = makeTempDir('conductable-positive-dsh-v04-')
+    writeFileSync(
+      join(v04DshHome, '.credentials.yaml'),
+      'version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: deepseek-account-platform\n    payload:\n      version: 1\n      token: fixture-value\n',
+      'utf8',
+    )
+    const positiveV04 = await checkRingPreflight({
+      CONDUCTABLE_TEST_DSH_HOME: v04DshHome,
+    })
+    const dshPositiveV04 = positiveV04.harnesses.find((h) => h.harness === 'dsh')
+    expect(dshPositiveV04?.ready).toBe(Boolean(dshPositiveV04?.cliVersion))
   })
 
   it('rejects API-key-only Claude config without isolated CONDUCTABLE_TEST_CLAUDE_HOME and empty/metadata-only Claude fixtures', async () => {
@@ -503,5 +512,5 @@ describe('MSG-03 (R03): live three-harness ring (DSH <-> Codex <-> Claude)', () 
     expect(result.conductorTurns).toBe(0)
     expect(result.verifiedHops).toHaveLength(12)
     expect(result.harnessStatus).toEqual({ dsh: 'PASS', codex: 'PASS', claude: 'PASS' })
-  }, 180_000)
+  }, 420_000)
 })

@@ -74,21 +74,81 @@ export interface LiveMsg03Result {
 }
 
 const DEFAULT_CLAUDE_MODEL = 'claude-haiku-4-5-20251001'
+const ALLOWED_RING_TOOLS = new Set([
+  'conductable_send',
+  'conductable_reply',
+  'conductable_inbox',
+  'conductable_ack',
+])
 const REQUIRED_STATES: readonly ('accepted' | 'delivered' | 'processed')[] = [
   'accepted',
   'delivered',
   'processed',
 ]
 
+function isAllowedRingToolName(rawName: string): boolean {
+  const trimmed = rawName.trim()
+  if (ALLOWED_RING_TOOLS.has(trimmed)) return true
+  for (const base of ALLOWED_RING_TOOLS) {
+    if (trimmed.endsWith(`__${base}`) || trimmed.endsWith(`:${base}`) || trimmed.endsWith(`/${base}`)) {
+      return true
+    }
+  }
+  return false
+}
+
+function installConductableToolApprover(
+  provider: {
+    subscribe(cb: (ev: RuntimeEventV1) => void): () => void
+    execute(
+      ref: SessionRef,
+      command: {
+        readonly kind: 'resolveRequest'
+        readonly requestId: ReturnType<typeof asRequestId>
+        readonly nativeRequestId: string
+        readonly actionDigest: string
+        readonly generation: number
+        readonly decision: { readonly action: 'approve' | 'deny'; readonly reason: string }
+      },
+    ): Promise<unknown>
+  },
+  harness: 'codex' | 'claude',
+): () => void {
+  let seq = 0
+  return provider.subscribe((ev) => {
+    if (ev.kind !== 'request.opened') return
+    const req = ev.request
+    const toolName = String(req.detail?.['toolName'] ?? '')
+    const allowed = isAllowedRingToolName(toolName)
+    seq += 1
+    const reqId = asRequestId(`ring-${harness}-resolve-${seq}`)
+    void provider
+      .execute(req.sessionRef, {
+        kind: 'resolveRequest',
+        requestId: reqId,
+        nativeRequestId: req.nativeRequestId,
+        actionDigest: req.actionDigest,
+        generation: req.generation,
+        decision: allowed
+          ? { action: 'approve', reason: `Approved conductable ring tool ${toolName}` }
+          : { action: 'deny', reason: `Denied non-ring tool ${toolName || 'unknown'}` },
+      })
+      .catch(() => {
+        // Provider may have already disposed or settled this request.
+      })
+  })
+}
+
 function waitForSettledEvent(
   subscribe: (cb: (ev: RuntimeEventV1) => void) => () => void,
   match: (ev: RuntimeEventV1) => boolean,
+  label: string,
   timeoutMs = 120_000,
 ): Promise<RuntimeEventV1> {
   return new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
       dispose()
-      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for live harness turn`))
+      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for live harness turn (${label})`))
     }, timeoutMs)
     const dispose = subscribe((ev) => {
       if (!match(ev)) return
@@ -149,6 +209,8 @@ export async function createRealClaudeLiveSession(params: {
     throw new Error(`Claude live create failed: ${created.error?.code ?? 'UNKNOWN'}`)
   }
 
+  const disposeApprover = installConductableToolApprover(provider, 'claude')
+
   return {
     harness: 'claude',
     nativeId: ref.nativeId,
@@ -158,6 +220,7 @@ export async function createRealClaudeLiveSession(params: {
       const settled = waitForSettledEvent(
         (cb) => provider.subscribe(cb),
         (ev) => ev.kind === 'command.settled' && ev.requestId === reqId,
+        `claude:${requestId}`,
       )
       const receipt = await provider.execute(
         ref,
@@ -170,6 +233,7 @@ export async function createRealClaudeLiveSession(params: {
       await settled
     },
     async dispose(): Promise<void> {
+      disposeApprover()
       provider.dispose()
       rmSync(workspace, { recursive: true, force: true })
     },
@@ -218,6 +282,8 @@ export async function createRealCodexLiveSession(params: {
     )
   }
 
+  const disposeApprover = installConductableToolApprover(provider, 'codex')
+
   return {
     harness: 'codex',
     nativeId: ref.nativeId,
@@ -227,6 +293,7 @@ export async function createRealCodexLiveSession(params: {
       const done = waitForSettledEvent(
         (cb) => provider.subscribe(cb),
         (ev) => ev.kind === 'turn.completed' && ev.sessionRef.id === ref.id,
+        `codex:${requestId}`,
       )
       const receipt = await provider.execute(
         ref,
@@ -239,6 +306,7 @@ export async function createRealCodexLiveSession(params: {
       await done
     },
     async dispose(): Promise<void> {
+      disposeApprover()
       await provider.dispose()
       rmSync(workspace, { recursive: true, force: true })
     },

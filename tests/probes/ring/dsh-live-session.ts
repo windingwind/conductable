@@ -26,6 +26,7 @@ import {
   type BootedDshProcess,
   type IsolatedDshHost,
 } from '../../integration/support/index.js'
+import { assertNotOwnerHarnessHome } from '../support/index.js'
 import type { RingEnvironment } from './ring-orchestrator.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -245,8 +246,9 @@ export function apply(ctx) {
     }
   }
 
-  ctx.on('ready', () => { void start() })
+  const startTimer = setTimeout(() => { void start() }, 250)
   ctx.effect(() => () => {
+    clearTimeout(startTimer)
     for (const d of disposers) d()
     if (server) server.close()
   })
@@ -319,6 +321,8 @@ export async function createRealDshLiveSession(params: {
   let proc: BootedDshProcess | null = null
   try {
     host = await createIsolatedDshHost({ prefix: 'ring-dsh-live-' })
+    // Guarantee the booted DSH_HOME is never ~/.dsh (read-only credential copy only).
+    assertNotOwnerHarnessHome(host.homeDir, 'dsh')
     const destCreds = join(host.homeDir, '.credentials.yaml')
     copyFileSync(join(params.homeDir, '.credentials.yaml'), destCreds)
     chmodSync(destCreds, 0o600)
