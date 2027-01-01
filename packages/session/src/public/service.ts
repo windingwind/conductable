@@ -417,6 +417,7 @@ class SessionRuntime {
     this.reconcileStatuses.clear()
     this.subscriptions.clear()
     this.toolAttachmentResolver = undefined
+    this.repo.close?.()
   }
 }
 

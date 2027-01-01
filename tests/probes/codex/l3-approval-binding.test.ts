@@ -53,6 +53,7 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
       writeL3Evidence({
         caseId: CASE_ID,
         status: 'NOT_VERIFIED',
+        credentialsPresent: false,
         command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,
@@ -199,6 +200,7 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
       writeL3Evidence({
         caseId: CASE_ID,
         status,
+        credentialsPresent: preflight.ready,
         command,
         versions: preflight.versions,
         testCodexHome: preflight.testCodexHome,

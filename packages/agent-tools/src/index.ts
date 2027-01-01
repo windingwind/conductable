@@ -41,6 +41,14 @@ import {
 } from './domain/tool-schemas.js'
 import { startLoopbackBroker, type LoopbackBroker } from './infra/loopback-broker.js'
 import {
+  createInMemoryWakeCorrelationStore,
+  createSqliteWakeCorrelationStore,
+  resolveWakeCorrelationDbPath,
+  type WakeCorrelationRecord,
+  type WakeCorrelationStatus,
+  type WakeCorrelationStore,
+} from './infra/wake-correlation-store.js'
+import {
   AGENT_TOOLS_DSH_INGRESS_ID,
   AGENT_TOOLS_MCP_INGRESS_ID,
   createAgentToolsRuntime,
@@ -54,13 +62,14 @@ import {
 /** Cordis plugin name. */
 export const name = 'conductable-agent-tools'
 
-/** Optional access, session, messaging, and DSH host tools injections. */
-export const inject = {
-  [ACCESS_SERVICE_KEY]: { required: false },
-  [SESSION_SERVICE_KEY]: { required: false },
-  [MESSAGING_SERVICE_KEY]: { required: false },
-  tools: { required: false },
-} as const
+/**
+ * No mandatory top-level Cordis injections: `@deepseek-ai/cordis` 4.3.1-alpha.1 treats
+ * every top-level `inject` key as required, so optional services (`conductableAccessV1`,
+ * `conductableSessionV1`, `conductableMessagingV1`, and DSH `tools`) are attached via
+ * `ctx.inject([key], ...)` inside `apply()` so activation never blocks when `tools` or
+ * messaging is absent (L8 Cordis activation fix).
+ */
+export const inject = [] as const
 
 /** Default agent transport provider ids registered when messaging + session client are configured. */
 export const DEFAULT_AGENT_TRANSPORT_IDS: readonly EndpointProviderId[] = ['dsh', 'codex', 'claude']
@@ -71,6 +80,8 @@ export interface AgentToolsPluginConfig {
   readonly bindExecutionEndpoint?: BindExecutionEndpointFn
   readonly getSessionClient?: SessionClientProvider
   readonly agentTransportIds?: readonly EndpointProviderId[]
+  readonly correlationStore?: WakeCorrelationStore
+  readonly correlationDbPath?: string
 }
 
 export {
@@ -83,8 +94,11 @@ export {
   createAgentEndpointTransport,
   createAgentToolsRuntime,
   createAttachmentController,
+  createInMemoryWakeCorrelationStore,
+  createSqliteWakeCorrelationStore,
   endpointRefForSession,
   executeAgentTool,
+  resolveWakeCorrelationDbPath,
   startLoopbackBroker,
   type AgentEndpointTransportOptions,
   type AgentToolDescriptor,
@@ -98,6 +112,32 @@ export {
   type DshToolRegistrationSpec,
   type LoopbackBroker,
   type SessionClientProvider,
+  type WakeCorrelationRecord,
+  type WakeCorrelationStatus,
+  type WakeCorrelationStore,
+}
+
+function whenService<T>(
+  ctx: Context,
+  key: string,
+  onReady: (service: T, childCtx: Context) => () => void,
+  disposers: Array<() => void>,
+): void {
+  const injectable = ctx as unknown as {
+    inject?: (deps: readonly string[], callback: (child: Context) => void) => { dispose?: () => void } | undefined
+  }
+  if (typeof injectable.inject === 'function') {
+    const fork = injectable.inject([key], childCtx => {
+      const svc = childCtx.get(key) as T | undefined
+      if (!svc) return
+      const dispose = onReady(svc, childCtx)
+      childCtx.effect(() => dispose)
+    })
+    if (fork?.dispose) disposers.push(() => fork.dispose?.())
+    return
+  }
+  const svc = ctx.get(key) as T | undefined
+  if (svc) disposers.push(onReady(svc, ctx))
 }
 
 /** Activate `@conductable/agent-tools`, register ingresses, resolver, host tools, and agent transports. */
@@ -118,23 +158,34 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
       return
     }
     runtimeRef = rt
-    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
-    if (access) {
-      disposers.push(access.register('ingress', rt.mcpIngress))
-      disposers.push(access.register('ingress', rt.dshIngress))
-    }
-    const session = ctx.get(SESSION_SERVICE_KEY) as SessionRegistryV1 | undefined
-    if (session) {
-      disposers.push(session.register('toolAttachmentResolver', rt.attachments.resolver))
-    }
+    whenService<AccessServiceV1>(
+      ctx,
+      ACCESS_SERVICE_KEY,
+      access => {
+        const d1 = access.register('ingress', rt.mcpIngress)
+        const d2 = access.register('ingress', rt.dshIngress)
+        return () => {
+          d1()
+          d2()
+        }
+      },
+      disposers,
+    )
+    whenService<SessionRegistryV1>(
+      ctx,
+      SESSION_SERVICE_KEY,
+      session => session.register('toolAttachmentResolver', rt.attachments.resolver),
+      disposers,
+    )
     const authority = config?.getAuthority?.()
     if (authority) {
       disposers.push(authority.onBindingInvalidated(bindingId => rt.store.invalidateBinding(bindingId)))
     }
-    const hostTools = ctx.get('tools') as DshHostToolsRegistry | undefined
-    if (hostTools) {
-      for (const descriptor of rt.toolDescriptors) {
-        disposers.push(
+    whenService<DshHostToolsRegistry>(
+      ctx,
+      'tools',
+      hostTools => {
+        const toolDisposers = rt.toolDescriptors.map(descriptor =>
           hostTools.register({
             name: descriptor.name,
             description: descriptor.description,
@@ -146,19 +197,46 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
             execute: (args, exec) => rt.invokeDshNativeTool(exec, descriptor.name, args),
           }),
         )
-      }
-    }
-    const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
-    if (messaging && config?.getSessionClient) {
-      const transportIds = config.agentTransportIds ?? DEFAULT_AGENT_TRANSPORT_IDS
-      for (const id of transportIds) {
-        disposers.push(
-          messaging.register(
-            'endpoint',
-            createAgentEndpointTransport({ id, getSessionClient: config.getSessionClient }),
-          ),
-        )
-      }
+        return () => {
+          for (const d of toolDisposers) d()
+        }
+      },
+      disposers,
+    )
+    if (config?.getSessionClient) {
+      const getSessionClient = config.getSessionClient
+      const dbPath = config.correlationStore
+        ? undefined
+        : resolveWakeCorrelationDbPath(ctx, config.correlationDbPath)
+      const ownedStore = config.correlationStore
+        ? undefined
+        : dbPath
+          ? createSqliteWakeCorrelationStore(dbPath)
+          : createInMemoryWakeCorrelationStore()
+      const correlationStore = config.correlationStore ?? ownedStore
+      if (ownedStore) disposers.push(() => ownedStore.close())
+      whenService<MessagingRegistryV1>(
+        ctx,
+        MESSAGING_SERVICE_KEY,
+        messaging => {
+          const transportIds = config.agentTransportIds ?? DEFAULT_AGENT_TRANSPORT_IDS
+          const transportDisposers = transportIds.map(id =>
+            messaging.register(
+              'endpoint',
+              createAgentEndpointTransport({
+                id,
+                getSessionClient,
+                lookupSessionRef: rt.attachments.lookupSessionRef,
+                ...(correlationStore ? { correlationStore } : {}),
+              }),
+            ),
+          )
+          return () => {
+            for (const d of transportDisposers) d()
+          }
+        },
+        disposers,
+      )
     }
   })
 
