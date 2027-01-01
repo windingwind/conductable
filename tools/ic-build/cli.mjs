@@ -9,7 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
-import { generateM2Evidence, runIcBuild } from './index.mjs'
+import { collectAcceptedCandidateShas, createLiveIcAdapter, generateM2Evidence, runIcBuild } from './index.mjs'
 
 /** @param {readonly string[]} argv */
 function parseArgs(argv) {
@@ -107,7 +107,14 @@ try {
     } catch {
       // Fallback to unknown if git ref is unavailable
     }
-    const res = generateM2Evidence({ repoRoot, candidateSha, candidateBranch: opts.integrationBranch })
+    const gitAdapter = createLiveIcAdapter({ repo: opts.repo, repoRoot })
+    const acceptedCandidateShas = collectAcceptedCandidateShas(gitAdapter, candidateSha)
+    const res = generateM2Evidence({
+      repoRoot,
+      candidateSha,
+      acceptedCandidateShas,
+      candidateBranch: opts.integrationBranch,
+    })
     const target = opts.dryRun
       ? (opts.output ?? join(dryRunOutDir, 'M2-evidence.md'))
       : (opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md'))

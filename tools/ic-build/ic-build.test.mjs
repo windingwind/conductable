@@ -43,7 +43,11 @@ function seedMiniRepo(root) {
 
   writeFileSync(
     join(root, 'requirements/R01.yaml'),
-    `id: R01\ntitle: "Three real, independent runtime providers"\nacceptance_tests: [PROV-01, PROV-02]\n`,
+    `id: R01\ntitle: "Three real, independent runtime providers"\nacceptance_tests: [PROV-01, PROV-02, PROV-03]\n`,
+  )
+  writeFileSync(
+    join(root, 'requirements/R02.yaml'),
+    `id: R02\ntitle: "Organization"\nacceptance_tests: [ORG-01, ORG-02]\n`,
   )
   writeFileSync(
     join(root, 'requirements/R03.yaml'),
@@ -227,6 +231,32 @@ process.exit(1)
         }),
       )
 
+      // 3b. PROV-03 BLOCKED and ORG-01 NOT_APPLICABLE -> both render strictly as M2: NOT_VERIFIED retaining original outcome (Major 2)
+      mkdirSync(join(evDir, 'PROV-03/2027-01-01T00-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'PROV-03/2027-01-01T00-00-00Z/manifest.json'),
+        JSON.stringify({
+          test: 'PROV-03',
+          status: 'BLOCKED',
+          mode: 'real',
+          conductableCommit: '37d6cfe',
+          versions: { node: '24.22.3' },
+          reason: 'Claude API key missing',
+        }),
+      )
+      mkdirSync(join(evDir, 'ORG-01/2027-01-01T00-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'ORG-01/2027-01-01T00-00-00Z/manifest.json'),
+        JSON.stringify({
+          test: 'ORG-01',
+          status: 'NOT_APPLICABLE',
+          mode: 'deterministic',
+          conductableCommit: '37d6cfe',
+          versions: { node: '24.22.3' },
+          reason: 'optional capability skipped',
+        }),
+      )
+
       // 4. REC-01 scripted PASS at matching candidate 37d6cfe with custom command -> M2: PASS
       mkdirSync(join(evDir, 'REC-01/2027-01-01T00-00-00Z'), { recursive: true })
       writeFileSync(
@@ -247,12 +277,16 @@ process.exit(1)
 
       const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: '37d6cfe0000000000000' })
       assert.equal(res.counts.PASS, 1)
-      assert.equal(res.counts.FAIL, 1)
-      assert.equal(res.counts.NOT_VERIFIED, 2)
+      assert.equal(res.counts.NOT_VERIFIED, 6)
       assert.equal(res.counts.OUT_OF_M2_SCOPE, 1)
 
-      // Stale PROV-01 downgraded to M2: NOT_VERIFIED with actual command and provenance note
-      assert.match(res.markdown, /\| `PROV-01` \| `pnpm test:smoke:dsh --real` \| .* \| `M2: NOT_VERIFIED` \| evidence commit deadbee does not match candidate 37d6cfe/)
+      // Stale PROV-01 downgraded to M2: NOT_VERIFIED without moving candidate SHA in note
+      assert.match(res.markdown, /\| `PROV-01` \| `pnpm test:smoke:dsh --real` \| .* \| `M2: NOT_VERIFIED` \| evidence commit deadbee does not match candidate \(mode=real\) \|/)
+      // FAIL, BLOCKED, NOT_APPLICABLE all render strictly as M2: NOT_VERIFIED with original status retained in notes
+      assert.match(res.markdown, /\| `PROV-02` \| .* \| `M2: NOT_VERIFIED` \| manifest status=FAIL:/)
+      assert.match(res.markdown, /\| `PROV-03` \| .* \| `M2: NOT_VERIFIED` \| manifest status=BLOCKED: Claude API key missing \|/)
+      assert.match(res.markdown, /\| `ORG-01` \| .* \| `M2: NOT_VERIFIED` \| manifest status=NOT_APPLICABLE: optional capability skipped \|/)
+      assert.doesNotMatch(res.markdown, /`M2: (FAIL|BLOCKED|NOT_APPLICABLE)`/)
       // Deterministic MSG-03 downgraded to M2: NOT_VERIFIED
       assert.match(res.markdown, /\| `MSG-03` \| `pnpm test:probes` \| .* \| `M2: NOT_VERIFIED` \| manifest mode "deterministic" at 37d6cfe does not satisfy real-harness requirement/)
       // Matching REC-01 awarded M2: PASS with manifest command
@@ -364,7 +398,8 @@ process.exit(1)
       assert.equal(refusedStale.ok, false)
       assert.match(refusedStale.message, /M2-evidence\.md is stale/)
 
-      // 4. End-to-end evidence-only publication with a valid REC-01 PASS at tested parentSha (Major 1):
+      // 4. End-to-end evidence-only publication with BOTH a matching REC-01 PASS at testedParentSha
+      //    AND a stale PROV-01 PASS at deadbee (Major 1: stale row must not drift across publication commit!):
       const testedParentSha = runGit(['rev-parse', 'origin/integration/m2'], workDir)
       const evDir = join(workDir, 'artifacts/evidence')
       mkdirSync(join(evDir, 'REC-01/2027-01-01T00-00-00Z'), { recursive: true })
@@ -375,6 +410,17 @@ process.exit(1)
           status: 'PASS',
           mode: 'scripted',
           conductableCommit: testedParentSha,
+          versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
+        }),
+      )
+      mkdirSync(join(evDir, 'PROV-01/2027-01-01T00-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'PROV-01/2027-01-01T00-00-00Z/manifest.json'),
+        JSON.stringify({
+          test: 'PROV-01',
+          status: 'PASS',
+          mode: 'real',
+          conductableCommit: 'deadbee',
           versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
         }),
       )

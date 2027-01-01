@@ -3,8 +3,8 @@
 Generated deterministically by `node tools/ic-build/cli.mjs` for `integration/m2`.
 
 - Evidence index: [evidence-index.md](evidence-index.md)
-- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `M2: FAIL` | `M2: BLOCKED` | `Out of M2 scope (wave 2)`
-- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `M2: NOT_VERIFIED` with their reason.
+- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `Out of M2 scope (wave 2)`
+- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, stale commit, non-real mode, or missing manifest) is rendered as `M2: NOT_VERIFIED` with the original status and reason in Notes.
 
 ## R01: Three real, independent runtime providers
 

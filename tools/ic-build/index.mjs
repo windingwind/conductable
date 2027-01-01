@@ -543,13 +543,13 @@ function commitsMatchAnyCandidate(manifestCommit, acceptedCandidateShas) {
 }
 
 /**
- * Counts status cells (`M2: PASS`, `M2: NOT_VERIFIED`, `M2: FAIL`, `M2: BLOCKED`,
- * `Out of M2 scope (wave 2)`) in a rendered `M2-evidence.md` document.
+ * Counts the three row states (`M2: PASS`, `M2: NOT_VERIFIED`, `Out of M2 scope (wave 2)`)
+ * in a rendered `M2-evidence.md` document.
  * @param {string} markdown
- * @returns {Record<string, number>}
+ * @returns {{ PASS: number, NOT_VERIFIED: number, OUT_OF_M2_SCOPE: number }}
  */
 export function countEvidenceStatusesInMarkdown(markdown) {
-  const counts = { PASS: 0, NOT_VERIFIED: 0, FAIL: 0, BLOCKED: 0, NOT_APPLICABLE: 0, OUT_OF_M2_SCOPE: 0 }
+  const counts = { PASS: 0, NOT_VERIFIED: 0, OUT_OF_M2_SCOPE: 0 }
   for (const rawLine of String(markdown ?? '').split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line.startsWith('|')) continue
@@ -558,14 +558,40 @@ export function countEvidenceStatusesInMarkdown(markdown) {
     const statusCell = (cells[4] ?? '').replace(/^`|`$/g, '').trim()
     if (statusCell === 'Out of M2 scope (wave 2)') {
       counts.OUT_OF_M2_SCOPE += 1
-    } else if (statusCell.startsWith('M2: ')) {
-      const key = statusCell.slice(4).trim()
-      if (Object.hasOwn(counts, key)) counts[key] += 1
-    } else if (Object.hasOwn(counts, statusCell)) {
-      counts[statusCell] += 1
+    } else if (statusCell === 'M2: PASS') {
+      counts.PASS += 1
+    } else if (statusCell === 'M2: NOT_VERIFIED') {
+      counts.NOT_VERIFIED += 1
     }
   }
   return counts
+}
+
+/**
+ * Resolves the candidate SHA plus any single-parent evidence-only publication ancestors
+ * (commits whose diff vs their parent touches ONLY `docs/delivery/M2-evidence.md` / `evidence-index.md`).
+ * Used identically by `--evidence-only` and `runIcBuild`.
+ * @param {{ getParents?: (sha: string) => string[], listChangedFiles?: (fromSha: string, toSha: string) => string[] | null }} adapter
+ * @param {string} candidateSha
+ * @returns {string[]}
+ */
+export function collectAcceptedCandidateShas(adapter, candidateSha) {
+  const accepted = [candidateSha]
+  if (!candidateSha || candidateSha === 'unknown') return accepted
+  const EVIDENCE_ONLY_FILES = new Set(['docs/delivery/M2-evidence.md', 'docs/delivery/evidence-index.md'])
+  if (typeof adapter?.getParents === 'function' && typeof adapter?.listChangedFiles === 'function') {
+    let cursor = candidateSha
+    for (let depth = 0; depth < 3; depth += 1) {
+      const parents = adapter.getParents(cursor)
+      if (parents.length !== 1 || !parents[0]) break
+      const parentSha = parents[0]
+      const changed = adapter.listChangedFiles(parentSha, cursor)
+      if (!changed || changed.length === 0 || !changed.every((f) => EVIDENCE_ONLY_FILES.has(f))) break
+      accepted.push(parentSha)
+      cursor = parentSha
+    }
+  }
+  return accepted
 }
 
 /**
@@ -608,9 +634,8 @@ export function generateM2Evidence({
       ? [...acceptedShasOverride]
       : [candidateSha]
 
-  const counts = { PASS: 0, NOT_VERIFIED: 0, FAIL: 0, BLOCKED: 0, NOT_APPLICABLE: 0, OUT_OF_M2_SCOPE: 0 }
+  const counts = { PASS: 0, NOT_VERIFIED: 0, OUT_OF_M2_SCOPE: 0 }
   let rowCount = 0
-  const shortCandidate = candidateSha.slice(0, 7)
 
   const lines = [
     '# M2 Integration Candidate — Acceptance Evidence',
@@ -618,8 +643,8 @@ export function generateM2Evidence({
     `Generated deterministically by \`node tools/ic-build/cli.mjs\` for \`${escapeCell(candidateBranch)}\`.`,
     '',
     '- Evidence index: [evidence-index.md](evidence-index.md)',
-    '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `M2: FAIL` | `M2: BLOCKED` | `Out of M2 scope (wave 2)`',
-    '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `M2: NOT_VERIFIED` with their reason.',
+    '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `Out of M2 scope (wave 2)`',
+    '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, stale commit, non-real mode, or missing manifest) is rendered as `M2: NOT_VERIFIED` with the original status and reason in Notes.',
     '',
   ]
 
@@ -651,32 +676,39 @@ export function generateM2Evidence({
       const commandCell = details?.command || meta.command
       const artifactCell = evidence ? `\`${escapeCell(evidence.path)}\`` : '—'
 
-      let status = evidence?.status ?? 'NOT_VERIFIED'
+      let rowStatus = 'M2: NOT_VERIFIED'
       let note = ''
 
-      if (evidence && status === 'PASS') {
+      if (evidence && evidence.status === 'PASS') {
         const manifestCommit = details?.commit || evidence.commit
         const manifestMode = details?.mode || 'unknown'
         if (!commitsMatchAnyCandidate(manifestCommit, acceptedShas)) {
-          status = 'NOT_VERIFIED'
-          note = `evidence commit ${manifestCommit.slice(0, 7) || 'unknown'} does not match candidate ${shortCandidate} (mode=${manifestMode})`
+          note = `evidence commit ${manifestCommit.slice(0, 7) || 'unknown'} does not match candidate (mode=${manifestMode})`
         } else if (meta.requiredMode === 'real' && !REAL_MODES.has(manifestMode)) {
-          status = 'NOT_VERIFIED'
           note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} does not satisfy real-harness requirement`
         } else {
+          rowStatus = 'M2: PASS'
           note = `run \`${escapeCell(evidence.latestRun)}\` (${escapeCell(manifestCommit.slice(0, 7))}, mode=${escapeCell(manifestMode)})`
         }
       } else if (evidence) {
-        note = details?.reason ?? meta.defaultReason
+        const reasonText = details?.reason ?? meta.defaultReason
+        note =
+          evidence.status === 'NOT_VERIFIED'
+            ? reasonText
+            : `manifest status=${evidence.status}: ${reasonText}`
       } else {
         note = meta.defaultReason
       }
 
-      counts[status] = (counts[status] ?? 0) + 1
+      if (rowStatus === 'M2: PASS') {
+        counts.PASS += 1
+      } else {
+        counts.NOT_VERIFIED += 1
+      }
       rowCount += 1
 
       lines.push(
-        `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(commandCell)}\` | ${artifactCell} | \`M2: ${escapeCell(status)}\` | ${escapeCell(note)} |`,
+        `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(commandCell)}\` | ${artifactCell} | \`${escapeCell(rowStatus)}\` | ${escapeCell(note)} |`,
       )
     }
     lines.push('')
@@ -794,7 +826,7 @@ export function renderIcPrBody(data) {
   }
   lines.push('- Evidence index: [`docs/delivery/evidence-index.md`](docs/delivery/evidence-index.md)')
   lines.push(
-    `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`M2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`M2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`M2: FAIL=${data.evidenceCounts.FAIL ?? 0}\`, \`M2: BLOCKED=${data.evidenceCounts.BLOCKED ?? 0}\`, \`Out of M2 scope (wave 2)=${data.evidenceCounts.OUT_OF_M2_SCOPE ?? 0}\``,
+    `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`M2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`M2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`Out of M2 scope (wave 2)=${data.evidenceCounts.OUT_OF_M2_SCOPE ?? 0}\``,
   )
   lines.push('')
 
@@ -1131,20 +1163,7 @@ export function runIcBuild(options = {}) {
     integrationSha,
   )
 
-  const acceptedCandidateShas = [integrationSha]
-  const EVIDENCE_ONLY_FILES = new Set(['docs/delivery/M2-evidence.md', 'docs/delivery/evidence-index.md'])
-  if (typeof adapter.getParents === 'function' && typeof adapter.listChangedFiles === 'function') {
-    let cursor = integrationSha
-    for (let depth = 0; depth < 3; depth += 1) {
-      const parents = adapter.getParents(cursor)
-      if (parents.length !== 1 || !parents[0]) break
-      const parentSha = parents[0]
-      const changed = adapter.listChangedFiles(parentSha, cursor)
-      if (!changed || changed.length === 0 || !changed.every((f) => EVIDENCE_ONLY_FILES.has(f))) break
-      acceptedCandidateShas.push(parentSha)
-      cursor = parentSha
-    }
-  }
+  const acceptedCandidateShas = collectAcceptedCandidateShas(adapter, integrationSha)
 
   const generatedEvidence = generateM2Evidence({
     repoRoot,
