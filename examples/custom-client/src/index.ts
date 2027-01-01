@@ -24,15 +24,8 @@ export const name = 'conductable-example-custom-client'
 /** Default versioned remote API range requested by `@conductable/example-custom-client`. */
 export const EXAMPLE_CLIENT_API_RANGE = '^1.0.0'
 
-/** Caller-identity keys forbidden in command payloads (identity is always bound by the host from auth). */
-const FORBIDDEN_IDENTITY_KEYS = new Set([
-  'actorId',
-  'senderId',
-  'principalId',
-  'participantId',
-  'userId',
-  'ownerId',
-])
+/** Strictly allowlisted keys for `RemoteCommandPayloadV1`; any extra key (e.g. `actorId`, `sender`, `caller`, `from`) is rejected with `INVALID`. */
+const ALLOWED_COMMAND_KEYS = new Set(['action', 'reason', 'content', 'requestId'])
 
 /** Remote handshake response returned by the authorized remote surface (`packages/ui`). */
 export interface RemoteHandshakeResponseV1 {
@@ -91,11 +84,18 @@ export interface IncompatibleApiVersionErrorV1 {
   }
 }
 
-/** Validates that a command payload carries no forbidden caller-identity fields. */
-function findForbiddenIdentityKey(payload: unknown): string | null {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+/** Validates that a command payload is a plain object containing only allowlisted `RemoteCommandPayloadV1` keys. */
+function validateCommandPayload(payload: unknown): ConductableErrorV1 | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return conductableError('INVALID', 'command payload must be a plain object')
+  }
   for (const key of Object.keys(payload as Record<string, unknown>)) {
-    if (FORBIDDEN_IDENTITY_KEYS.has(key)) return key
+    if (!ALLOWED_COMMAND_KEYS.has(key)) {
+      return conductableError(
+        'INVALID',
+        `unexpected command payload field "${key}" (only ${[...ALLOWED_COMMAND_KEYS].join(', ')} are allowed)`,
+      )
+    }
   }
   return null
 }
@@ -183,15 +183,8 @@ export class ExampleCustomClient {
   ): Promise<ResultV1<T>> {
     const guard = this.#requireConnected()
     if (guard) return fail(guard)
-    const forbiddenKey = findForbiddenIdentityKey(payload)
-    if (forbiddenKey) {
-      return fail(
-        conductableError(
-          'INVALID',
-          `command payload must not supply caller identity field "${forbiddenKey}"`,
-        ),
-      )
-    }
+    const payloadError = validateCommandPayload(payload)
+    if (payloadError) return fail(payloadError)
     return this.#transport.command<T>(path, this.#authToken, payload)
   }
 

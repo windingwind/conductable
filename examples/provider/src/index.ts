@@ -366,10 +366,10 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
       }
       offset = Number(query.cursor)
     }
-    const limit = query.limit ?? items.length
-    if (!Number.isInteger(limit) || limit < 0) {
-      throw conductableError('INVALID', `invalid pagination limit: ${String(query.limit)}`)
+    if (query.limit !== undefined && (!Number.isSafeInteger(query.limit) || query.limit < 1)) {
+      throw conductableError('INVALID', `invalid pagination limit: ${String(query.limit)} (must be a positive integer)`)
     }
+    const limit = query.limit ?? items.length
     const page = items.slice(offset, offset + limit)
     const nextOffset = offset + page.length
     return nextOffset < items.length

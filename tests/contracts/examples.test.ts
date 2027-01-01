@@ -11,6 +11,7 @@ import {
   ok,
   satisfiesApiRange,
   type ConductableErrorV1,
+  type Cursor,
   type Disposer,
 } from '../../packages/api-v1/src/common/index.js'
 import {
@@ -142,6 +143,9 @@ function createStatefulRemoteFixture(initialApiVersion = '1.0.0', tokenToPrincip
       const match = /^\/decisions\/([^/]+)\/resolve$/.exec(path)
       if (!match || !match[1]) {
         return fail(conductableError('NOT_FOUND', `unknown command path: ${path}`))
+      }
+      if (payload.action !== 'approve' && payload.action !== 'deny') {
+        return fail(conductableError('INVALID', `unsupported or missing decision action: ${String(payload.action)}`))
       }
       const record: DecisionRecord = {
         decisionId: match[1],
@@ -304,6 +308,10 @@ describe('EXT-01 / COMP-03: @conductable/example-provider', () => {
     expect(d2.nextCursor).toBeUndefined()
     expect(d2.items[0]!.ref.nativeId).not.toBe(d1.items[0]!.ref.nativeId)
 
+    // Explicit limit: 0 violates PageQueryV1 positive-integer contract on both discover and history (Major 2)
+    await expect(providerA.discover({ limit: 0 })).rejects.toMatchObject({ code: 'INVALID' })
+    await expect(providerA.history(newRefA, { limit: 0, cursor: '0' as Cursor })).rejects.toMatchObject({ code: 'INVALID' })
+
     // Cursor pagination on history (2 entries, limit 1 -> walks cleanly with no repeats)
     const h1 = await providerA.history(newRefA, { limit: 1 })
     expect(h1.items).toHaveLength(1)
@@ -414,13 +422,18 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
     expect(connected.ok).toBe(true)
     if (connected.ok) expect(connected.value.principalId).toBe('human:alice')
 
-    // Rejects spoofed caller-identity field at runtime without calling transport or changing state
-    const spoofed = await client.submitCommand(
-      '/decisions/dec-1/resolve',
-      { action: 'approve', actorId: 'human:bob' } as unknown as RemoteCommandPayloadV1,
-    )
-    expect(spoofed.ok).toBe(false)
-    if (!spoofed.ok) expect(spoofed.error.code).toBe('INVALID')
+    // Rejects unexpected/spoofed caller-identity fields (actorId, sender) before transport with zero state mutation (Major 1)
+    for (const extraPayload of [
+      { action: 'approve', actorId: 'human:bob' },
+      { action: 'approve', sender: 'human:bob' },
+    ]) {
+      const spoofed = await client.submitCommand(
+        '/decisions/dec-1/resolve',
+        extraPayload as unknown as RemoteCommandPayloadV1,
+      )
+      expect(spoofed.ok).toBe(false)
+      if (!spoofed.ok) expect(spoofed.error.code).toBe('INVALID')
+    }
     expect(fixture.getCounts().commandCalls).toBe(0)
     expect(fixture.getCounts().decisionCount).toBe(0)
 
@@ -430,12 +443,16 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
       reason: 'verified',
     })
     expect(cmd.ok).toBe(true)
-    if (cmd.ok) expect(cmd.value.decidedBy).toBe('human:alice')
+    if (cmd.ok) {
+      expect(cmd.value.status).toBe('approved')
+      expect(cmd.value.decidedBy).toBe('human:alice')
+    }
 
     const queried = await client.queryState<{ items: DecisionRecord[] }>('/decisions')
     expect(queried.ok).toBe(true)
     if (queried.ok) {
       expect(queried.value.items).toHaveLength(1)
+      expect(queried.value.items[0]?.status).toBe('approved')
       expect(queried.value.items[0]?.decidedBy).toBe('human:alice')
     }
   })
