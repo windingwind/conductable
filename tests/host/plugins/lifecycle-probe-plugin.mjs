@@ -68,14 +68,14 @@ async function waitUntil(predicate, timeoutMs, label) {
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-async function openOwnerSessionClient(ctx) {
+async function openOwnerClient(ctx) {
   const access = ctx.get('conductableAccessV1')
   const auth = await access.authenticate({
     kind: 'localOwner',
     secret: access.getOwnerSecret(),
   })
   if (!auth.ok) throw new Error(`localOwner authenticate failed: ${auth.error.code}`)
-  return auth.value.session
+  return auth.value
 }
 
 async function waitForSettled(sessionClient, requestId, timeoutMs = 10_000) {
@@ -97,15 +97,18 @@ async function runOrderCheck(ctx, tracePath, replies) {
     'conductableMessagingV1',
   ]
   const resolvedServices = serviceKeys.filter((k) => ctx.get(k) !== undefined).toSorted()
-  const sessionClient = await openOwnerSessionClient(ctx)
+  const owner = await openOwnerClient(ctx)
+  const sessionClient = owner.session
 
   const caps = await waitUntil(async () => {
     const res = await sessionClient.query('capabilities', { providerInstanceId: 'dsh:local' })
     return res.ok ? res.value : null
   }, 15_000, 'dsh:local provider registration')
 
-  const org = ctx.get('conductableOrganizationV1')
-  const orgParticipants = await org.query('participants', {})
+  const orgParticipants = await owner.organization.query('participants', {})
+  if (!orgParticipants.ok) {
+    throw new Error(`organization participants query failed: ${orgParticipants.error.code}`)
+  }
 
   // Exercise a scripted turn through the registered provider using the clearly labelled scripted model.
   replies.push('scripted-order-turn-ok')
@@ -128,7 +131,7 @@ async function runOrderCheck(ctx, tracePath, replies) {
     scriptedModel: `${SCRIPTED_PROVIDER}/${SCRIPTED_MODEL}`,
     resolvedServices,
     dshLocalCapabilities: caps,
-    orgParticipantCount: Array.isArray(orgParticipants) ? orgParticipants.length : 0,
+    orgParticipantCount: Array.isArray(orgParticipants.value?.items) ? orgParticipants.value.items.length : 0,
     createdSessionId: sessionId,
     sendOutcome: settled.state,
   })
@@ -147,18 +150,30 @@ function makeReloadablePlugin(packedProviderDsh, providerId, state) {
       })
       const session = subCtx.get('conductableSessionV1')
       const messaging = subCtx.get('conductableMessagingV1')
-      subCtx.effect(() =>
-        session.register('toolAttachmentResolver', {
-          resolve: () => ({ ok: true, value: { kind: 'none' } }),
-        }),
-      )
+      const generationIndex = state.generationIndex
+      let forkDisposed = false
+      const resolver = {
+        resolve: () => {
+          if (forkDisposed) {
+            return { ok: false, error: { code: 'UNAVAILABLE', message: 'fork disposed' } }
+          }
+          const handle = {
+            generation: generationIndex,
+            isUsable: () => !forkDisposed,
+          }
+          state.attachmentsByGeneration[generationIndex].push(handle)
+          return { ok: true, value: { kind: 'none', handle } }
+        },
+      }
+      state.resolversByGeneration[generationIndex] = resolver
+      subCtx.effect(() => () => { forkDisposed = true })
+      subCtx.effect(() => session.register('toolAttachmentResolver', resolver))
       subCtx.effect(() =>
         messaging.register('endpoint', {
           id: 'reload-gate-ep',
           deliver: async () => ({ status: 'delivered' }),
         }),
       )
-      const generationIndex = state.generationIndex
       subCtx.effect(() =>
         state.sessionClient.subscribe({ providerInstanceId: providerId }, (ev) => {
           state.eventsByGeneration[generationIndex].push(ev)
@@ -168,14 +183,26 @@ function makeReloadablePlugin(packedProviderDsh, providerId, state) {
   }
 }
 
-function tryRegisterExpectConflict(fn) {
+function assertDuplicateConflict(fn, label) {
+  let dispose
   try {
-    const dispose = fn()
-    dispose()
-    return false
+    dispose = fn()
   } catch (err) {
-    return err?.code === 'CONFLICT'
+    if (err?.code === 'CONFLICT') return true
+    throw err
   }
+  try {
+    dispose()
+  } catch {
+    // Cleanup best-effort before failing on missing CONFLICT.
+  }
+  throw new Error(`${label}: expected CONFLICT but registration succeeded`)
+}
+
+function assertRegistrationSlotReleased(fn) {
+  const dispose = fn()
+  dispose()
+  return true
 }
 
 async function runReloadCheck(ctx, tracePath, replies) {
@@ -186,13 +213,16 @@ async function runReloadCheck(ctx, tracePath, replies) {
 
   const session = ctx.get('conductableSessionV1')
   const messaging = ctx.get('conductableMessagingV1')
-  const sessionClient = await openOwnerSessionClient(ctx)
+  const owner = await openOwnerClient(ctx)
+  const sessionClient = owner.session
   const providerId = 'dsh:reload-gate'
 
   const state = {
     sessionClient,
     generationIndex: 0,
     eventsByGeneration: [[], []],
+    resolversByGeneration: [null, null],
+    attachmentsByGeneration: [[], []],
   }
 
   // Mount fork 1 of the packed plugin + toolAttachmentResolver + messaging endpoint + session subscription.
@@ -202,12 +232,17 @@ async function runReloadCheck(ctx, tracePath, replies) {
     return res.ok
   }, 15_000, 'fork1 provider registration')
 
-  const toolBoundBeforeUnload = tryRegisterExpectConflict(() =>
-    session.register('toolAttachmentResolver', { resolve: () => ({ ok: true, value: { kind: 'none' } }) }),
+  const toolBoundBeforeUnload = assertDuplicateConflict(
+    () => session.register('toolAttachmentResolver', { resolve: () => ({ ok: true, value: { kind: 'none' } }) }),
+    'toolAttachmentResolver before unload',
   )
-  const endpointBoundBeforeUnload = tryRegisterExpectConflict(() =>
-    messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
+  const endpointBoundBeforeUnload = assertDuplicateConflict(
+    () => messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
+    'messaging endpoint before unload',
   )
+  const fork1AttachmentRes = state.resolversByGeneration[0].resolve()
+  const fork1AttachmentUsableBeforeUnload =
+    fork1AttachmentRes.ok && fork1AttachmentRes.value.handle.isUsable()
 
   replies.push('scripted-before-unload')
   const created = await sessionClient.command('create', {
@@ -232,10 +267,12 @@ async function runReloadCheck(ctx, tracePath, replies) {
   // Runtime unload via Cordis fork.dispose().
   await fork1.dispose()
   const capsAfterUnload = await sessionClient.query('capabilities', { providerInstanceId: providerId })
-  const toolReleasedAfterUnload = !tryRegisterExpectConflict(() =>
+  const toolResolverReleasedAfterUnload = assertRegistrationSlotReleased(() =>
     session.register('toolAttachmentResolver', { resolve: () => ({ ok: true, value: { kind: 'none' } }) }),
   )
-  const endpointReleasedAfterUnload = !tryRegisterExpectConflict(() =>
+  const fork1AttachmentUnusableAfterUnload =
+    !fork1AttachmentRes.value.handle.isUsable() && !state.resolversByGeneration[0].resolve().ok
+  const endpointReleasedAfterUnload = assertRegistrationSlotReleased(() =>
     messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
   )
   const fork1EventCountAtUnload = state.eventsByGeneration[0].length
@@ -264,20 +301,24 @@ async function runReloadCheck(ctx, tracePath, replies) {
     execute: async () => ({}),
     subscribe: () => () => {},
   }
-  const duplicateProviderRejected = tryRegisterExpectConflict(() =>
-    session.register('provider', {
-      id: providerId,
-      apiRange: '^1.0.0',
-      capabilities: ['session.create'],
-      namespace: 'duplicate-probe',
-      implementation: stubProviderImpl,
-    }),
+  const duplicateProviderRejected = assertDuplicateConflict(
+    () =>
+      session.register('provider', {
+        id: providerId,
+        apiRange: '^1.0.0',
+        capabilities: ['session.create'],
+        namespace: 'duplicate-probe',
+        implementation: stubProviderImpl,
+      }),
+    'duplicate provider after reload',
   )
-  const toolReboundAfterReload = tryRegisterExpectConflict(() =>
-    session.register('toolAttachmentResolver', { resolve: () => ({ ok: true, value: { kind: 'none' } }) }),
+  const toolReboundAfterReload = assertDuplicateConflict(
+    () => session.register('toolAttachmentResolver', { resolve: () => ({ ok: true, value: { kind: 'none' } }) }),
+    'toolAttachmentResolver after reload',
   )
-  const endpointReboundAfterReload = tryRegisterExpectConflict(() =>
-    messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
+  const endpointReboundAfterReload = assertDuplicateConflict(
+    () => messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
+    'messaging endpoint after reload',
   )
 
   // Resume restored managed session and execute a post-reload scripted turn.
@@ -306,14 +347,18 @@ async function runReloadCheck(ctx, tracePath, replies) {
   record(tracePath, 'probe/reload-summary', {
     mode: 'scripted',
     scriptedModel: `${SCRIPTED_PROVIDER}/${SCRIPTED_MODEL}`,
+    agentToolsAttachmentCleanup: 'NOT_VERIFIED',
+    agentToolsAttachmentNote: '@conductable/agent-tools is W0 scaffold and DSH advertises session.toolAttachment=false',
     sessionId,
     nativeId,
     beforeOwnership: beforeObs.value.ownership,
     send1Outcome: settled1.state,
     toolBoundBeforeUnload,
+    fork1AttachmentUsableBeforeUnload,
     endpointBoundBeforeUnload,
     providerUnavailableAfterUnload: !capsAfterUnload.ok && capsAfterUnload.error.code === 'UNAVAILABLE',
-    toolReleasedAfterUnload,
+    toolResolverReleasedAfterUnload,
+    fork1AttachmentUnusableAfterUnload,
     endpointReleasedAfterUnload,
     restoredOwnership: restoredObs.ownership,
     restoredNativeId: restoredObs.ref.nativeId,

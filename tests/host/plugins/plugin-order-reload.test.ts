@@ -171,7 +171,7 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
     expect(Number(reverse.summary?.orgParticipantCount)).toBeGreaterThanOrEqual(1)
   }, 180_000)
 
-  it('unloads and reloads a packed plugin at runtime via Cordis fork dispose/re-plugin, releasing subscriptions, bindings and tool attachments and restoring ownership without duplicates', async () => {
+  it('unloads and reloads a packed plugin at runtime via Cordis fork dispose/re-plugin, releasing subscriptions, bindings and tool-resolver registration and restoring ownership without duplicates', async () => {
     const host = await createIsolatedDshHost({
       prefix: 'plugin-reload-gate',
       extraEnv: { NPM_CONFIG_USERCONFIG: registry.npmrcPath },
@@ -201,14 +201,17 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
       expect(summary).toBeDefined()
 
       expect(summary?.mode).toBe('scripted')
+      expect(summary?.agentToolsAttachmentCleanup).toBe('NOT_VERIFIED')
       expect(summary?.beforeOwnership).toBe('managed')
       expect(summary?.send1Outcome).toBe('completed')
       expect(summary?.toolBoundBeforeUnload).toBe(true)
+      expect(summary?.fork1AttachmentUsableBeforeUnload).toBe(true)
       expect(summary?.endpointBoundBeforeUnload).toBe(true)
 
-      // Unload assertions: provider, tool attachment resolver, and messaging binding all released.
+      // Unload assertions: provider, toolAttachmentResolver slot + fork-scoped handle, and messaging binding released.
       expect(summary?.providerUnavailableAfterUnload).toBe(true)
-      expect(summary?.toolReleasedAfterUnload).toBe(true)
+      expect(summary?.toolResolverReleasedAfterUnload).toBe(true)
+      expect(summary?.fork1AttachmentUnusableAfterUnload).toBe(true)
       expect(summary?.endpointReleasedAfterUnload).toBe(true)
 
       // Reload assertions: ownership restored, bindings rebound, zero duplicate registrations or deliveries.
