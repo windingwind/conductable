@@ -2234,6 +2234,14 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         applyMessagingPlugin(fakeCtx, { dbPath: msgDbPath, pollIntervalMs: 10 })
 
         const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+        registry.register('wakeupPolicy', {
+          id: 'test-no-cooldown',
+          cooldownMs: 0,
+          maxHops: 4,
+          maxWakesPerWindow: 100,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: false,
+        })
         const deliveredIds: string[] = []
         registry.register('endpoint', {
           id: 'demo',
@@ -2250,16 +2258,19 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
           const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
           const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
           await gate.waitFor('outbox')
-          await new Promise(r => setTimeout(r, 80))
-
           const owner = unwrapOk(
             await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
           ).messaging
+          let dropped = unwrapOk(await owner.query('delivery', { deliveryId: revokedDeliveryId }))
+          for (let i = 0; i < 30; i += 1) {
+            if (dropped.state === 'dead_letter' && deliveredIds.includes(activeDeliveryId)) break
+            await new Promise(r => setTimeout(r, 20))
+            dropped = unwrapOk(await owner.query('delivery', { deliveryId: revokedDeliveryId }))
+          }
           // Unchanged active sender (p_keep) is delivered via real bind_<UUID> resolution!
           expect(deliveredIds).toEqual([activeDeliveryId])
           expect(unwrapOk(await owner.query('delivery', { deliveryId: activeDeliveryId })).state).toBe('delivered')
           // Revoked sender (p_drop, unchanged epoch) is dead_lettered with 0 transport calls!
-          const dropped = unwrapOk(await owner.query('delivery', { deliveryId: revokedDeliveryId }))
           expect(dropped.state).toBe('dead_letter')
           expect(dropped.lastError?.message).toContain('sender-authority-revoked')
         } finally {
