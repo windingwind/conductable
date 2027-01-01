@@ -46,7 +46,7 @@ function makeStubAdapter(overrides = {}) {
     comments: [],
     checks: [
       { name: 'verify', conclusion: 'SUCCESS' },
-      { name: 'host', conclusion: 'SUCCESS' },
+      { name: 'host', conclusion: 'SUCCESS', databaseId: 1001 },
       { name: 'main-via-pr', conclusion: 'SKIPPED' },
     ],
   }
@@ -66,6 +66,9 @@ function makeStubAdapter(overrides = {}) {
     getRemergeDiff(sha) {
       calls.push(['getRemergeDiff', sha])
       return ''
+    },
+    getCheckRunAnnotations() {
+      return { ok: true, annotations: [] }
     },
     viewPr() {
       return { ...basePr, ...overrides.pr }
@@ -165,7 +168,7 @@ describe('tools/merge-pr', () => {
                     ]
                   : [
                       { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
-                      { name: 'host', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      { name: 'host', status: 'COMPLETED', conclusion: 'SUCCESS', databaseId: 1002 },
                       { name: 'main-via-pr', status: 'COMPLETED', conclusion: 'SKIPPED' },
                     ]
             return {
@@ -1320,6 +1323,79 @@ process.exit(0)
       )
       assert.equal(apiErrRes.ok, false)
       assert.match(apiErrRes.reason, /unable to read host check-run annotations.*HTTP 502/)
+
+      // 3b. Missing lookup method fails closed on host=SUCCESS, but intentional host=SKIPPED is allowed
+      const missingMethodRes = checkSinglePrHostAnnotations(
+        [
+          { name: 'verify', conclusion: 'SUCCESS' },
+          { name: 'host', conclusion: 'SUCCESS', databaseId: 777 },
+        ],
+        {},
+      )
+      assert.equal(missingMethodRes.ok, false)
+      assert.match(missingMethodRes.reason, /host annotation lookup unavailable/)
+
+      const skippedHostNoMethod = checkSinglePrHostAnnotations(
+        [
+          { name: 'verify', conclusion: 'SUCCESS' },
+          { name: 'host', conclusion: 'SKIPPED' },
+        ],
+        {},
+      )
+      assert.equal(skippedHostNoMethod.ok, true)
+
+      // 3c. Live adapter getCheckRunAnnotations rejects null and non-page objects, accepts [[]] and catches page-2 skip
+      const ghTmp = mkdtempSync(join(tmpdir(), 'merge-pr-gh-ann-'))
+      const binDir = join(ghTmp, 'bin')
+      const modeFile = join(ghTmp, 'mode.txt')
+      mkdirSync(binDir, { recursive: true })
+      const stubGh = join(binDir, 'gh')
+      writeFileSync(
+        stubGh,
+        `#!/usr/bin/env node
+import { readFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+if (args[0] !== 'api' || !args.includes('--paginate') || !args.includes('--slurp')) process.exit(2)
+const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim()
+if (mode === 'null') process.stdout.write('null')
+else if (mode === 'non-page') process.stdout.write(JSON.stringify([{ message: 'unavailable' }]))
+else if (mode === 'empty-page') process.stdout.write('[[]]')
+else if (mode === 'page2-skip') process.stdout.write(JSON.stringify([[{ title: 'info', message: 'p1' }], [{ title: 'host skipped', message: 'mirror unreachable' }]]))
+else process.exit(1)
+`,
+      )
+      chmodSync(stubGh, 0o755)
+      const prevPath = process.env.PATH
+      process.env.PATH = `${binDir}:${prevPath ?? ''}`
+      try {
+        const liveAdapter = createLiveAdapter({ repo: 'windingwind/conductable', baseBranch: 'integration/m2' })
+        const hostOkChecks = [
+          { name: 'verify', conclusion: 'SUCCESS' },
+          { name: 'host', conclusion: 'SUCCESS', databaseId: 888 },
+        ]
+
+        writeFileSync(modeFile, 'null')
+        const rNull = checkSinglePrHostAnnotations(hostOkChecks, liveAdapter)
+        assert.equal(rNull.ok, false)
+        assert.match(rNull.reason, /NOT_VERIFIED.*malformed paginated annotations/)
+
+        writeFileSync(modeFile, 'non-page')
+        const rNonPage = checkSinglePrHostAnnotations(hostOkChecks, liveAdapter)
+        assert.equal(rNonPage.ok, false)
+        assert.match(rNonPage.reason, /NOT_VERIFIED.*malformed paginated annotations/)
+
+        writeFileSync(modeFile, 'empty-page')
+        const rEmpty = checkSinglePrHostAnnotations(hostOkChecks, liveAdapter)
+        assert.equal(rEmpty.ok, true)
+
+        writeFileSync(modeFile, 'page2-skip')
+        const rPage2 = checkSinglePrHostAnnotations(hostOkChecks, liveAdapter)
+        assert.equal(rPage2.ok, false)
+        assert.match(rPage2.reason, /NOT_VERIFIED: host job was SKIPPED \(mirror unreachable\)/)
+      } finally {
+        process.env.PATH = prevPath
+        rmSync(ghTmp, { recursive: true, force: true })
+      }
 
       // 4. Clean annotations allow single-PR dry-run and live merge
       hostSkippedPr.adapter.getCheckRunAnnotations = () => ({

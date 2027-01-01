@@ -366,21 +366,52 @@ export function extractCheckRunId(check) {
 }
 
 /**
+ * Validates and flattens a `gh api --paginate --slurp` check-run annotations payload.
+ * Requires a non-empty array of page arrays containing plain objects (including `[[]]` for an empty page).
+ * @param {unknown} parsed
+ * @returns {{ ok: true, annotations: Record<string, unknown>[] } | { ok: false, error: string }}
+ */
+export function parsePaginatedAnnotations(parsed) {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return { ok: false, error: 'malformed paginated annotations response (expected array of pages)' }
+  }
+  const annotations = []
+  for (const page of parsed) {
+    if (!Array.isArray(page)) {
+      return { ok: false, error: 'malformed paginated annotations response (non-array page element)' }
+    }
+    for (const item of page) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, error: 'malformed paginated annotations response (non-object annotation item)' }
+      }
+      annotations.push(/** @type {Record<string, unknown>} */ (item))
+    }
+  }
+  return { ok: true, annotations }
+}
+
+/**
  * Verifies that a `host=SUCCESS` check run on a single PR does not carry a `host skipped`
- * warning annotation (#81). Fails closed when the adapter supports annotation lookup and
- * the check-run ID is missing or annotations cannot be read.
+ * warning annotation (#81). Fails closed when `host=SUCCESS` and the adapter lacks
+ * `getCheckRunAnnotations`, the check-run ID is missing, or annotations are unreadable/malformed.
+ * Intentional path-filtered `host=SKIPPED` is unaffected (returns `{ ok: true }`).
  * @param {readonly any[]} checks
  * @param {{ getCheckRunAnnotations?: (checkRunId: number) => { ok: boolean, annotations?: any[], error?: string } }} adapter
  * @returns {{ ok: boolean, reason?: string }}
  */
 export function checkSinglePrHostAnnotations(checks, adapter) {
-  if (typeof adapter?.getCheckRunAnnotations !== 'function') return { ok: true }
   const hostCheck = latestChecksByName(checks).find(
     (c) => String(c.name || c.context || '') === 'host',
   )
   if (!hostCheck) return { ok: true }
   const outcome = String(hostCheck.conclusion ?? hostCheck.status ?? '').trim().toUpperCase()
   if (outcome !== 'SUCCESS') return { ok: true }
+  if (typeof adapter?.getCheckRunAnnotations !== 'function') {
+    return {
+      ok: false,
+      reason: 'NOT_VERIFIED: host annotation lookup unavailable (cannot verify host skipped annotations)',
+    }
+  }
   const checkRunId = extractCheckRunId(hostCheck)
   if (!checkRunId) {
     return {
@@ -389,13 +420,13 @@ export function checkSinglePrHostAnnotations(checks, adapter) {
     }
   }
   const annRes = adapter.getCheckRunAnnotations(checkRunId)
-  if (!annRes?.ok) {
+  if (!annRes?.ok || !Array.isArray(annRes.annotations)) {
     return {
       ok: false,
-      reason: `NOT_VERIFIED: unable to read host check-run annotations (${annRes?.error ?? 'API error'})`,
+      reason: `NOT_VERIFIED: unable to read host check-run annotations (${annRes?.error ?? 'malformed response'})`,
     }
   }
-  const skippedReason = findHostSkippedReason(annRes.annotations ?? [])
+  const skippedReason = findHostSkippedReason(annRes.annotations)
   if (skippedReason) {
     return {
       ok: false,
@@ -885,7 +916,7 @@ export function createLiveAdapter({ repo, baseBranch, cwd }) {
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
         )
         const parsed = JSON.parse(raw)
-        return { ok: true, annotations: Array.isArray(parsed) ? parsed.flat(Infinity) : [] }
+        return parsePaginatedAnnotations(parsed)
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
