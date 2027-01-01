@@ -34,6 +34,7 @@ import {
   createResolvedToolAttachment,
   type CapabilityProfileRef,
   type RequestDecisionV1,
+  type RuntimeEventV1,
   type ToolsetRef,
 } from '../../../packages/api-v1/src/session/index.js'
 import {
@@ -261,6 +262,30 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
     const probeSessionPort: CodexDecisionSessionPort = {
       subscribe: (listener) => provider.subscribe(listener),
       async resolveRequest(input) {
+        let settledResolve!: (ev: Extract<RuntimeEventV1, { kind: 'command.settled' }>) => void
+        const settledPromise = new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((r) => {
+          settledResolve = r
+        })
+        const unsub = provider.subscribe((ev) => {
+          if (ev.kind === 'command.settled' && ev.requestId === input.requestId) {
+            unsub()
+            settledResolve(ev)
+          } else if (ev.kind === 'provider.connectivity' && ev.connectivity === 'disconnected') {
+            unsub()
+            settledResolve({
+              kind: 'command.settled',
+              providerInstanceId: ev.providerInstanceId,
+              sessionRef: input.sessionRef,
+              requestId: input.requestId,
+              outcome: 'in-doubt',
+              generation: ev.generation,
+              sequence: ev.sequence,
+              occurredAt: ev.occurredAt,
+              source: ev.source,
+              confidence: ev.confidence,
+            })
+          }
+        })
         const receipt = await provider.execute(input.sessionRef, {
           kind: 'resolveRequest',
           requestId: input.requestId,
@@ -270,10 +295,19 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
           decision: input.decision,
         })
         if (receipt.status === 'rejected') {
+          unsub()
           return fail(receipt.error ?? conductableError('CONFLICT', 'Provider rejected resolveRequest'))
         }
+        if (receipt.status === 'in-doubt') {
+          unsub()
+          return ok({ state: 'in-doubt', receipt })
+        }
+        const settled = await settledPromise
+        if (settled.outcome === 'failed') {
+          return fail(settled.error ?? conductableError('CONFLICT', 'Apply settled as failed'))
+        }
         return ok({
-          state: receipt.status === 'in-doubt' ? 'in-doubt' : 'completed',
+          state: settled.outcome === 'completed' ? 'completed' : 'in-doubt',
           receipt,
         })
       },
@@ -394,7 +428,7 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
         redactionCtx: { secrets: [{ value: binding.token, label: 'BINDING_TOKEN' }] },
         notes:
           status === 'PASS'
-            ? 'Real Codex L3 ADR-0011 decision flow (open -> escalate -> respond -> revision-fenced apply) verified.'
+            ? 'Real Codex App Server + real model upstream with in-memory escalation/respond coordination harness (open -> escalate -> respond -> correlated command.settled apply).'
             : 'Real Codex L3 ADR-0011 decision probe failed; inspect redacted trace.',
       })
     }

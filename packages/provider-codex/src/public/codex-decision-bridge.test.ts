@@ -49,7 +49,7 @@ import {
 } from './codex-decision-bridge.js'
 import { CodexRuntimeProvider } from './codex-provider.js'
 
-/** Test-only adapter wrapping a local `CodexRuntimeProvider` with an explicit approver-revocation check. */
+/** Test-only adapter wrapping a local `CodexRuntimeProvider` and awaiting correlated `command.settled`. */
 function makeTestProviderPort(
   provider: RuntimeProviderV1,
   isApproverActive: () => boolean = () => true,
@@ -58,6 +58,30 @@ function makeTestProviderPort(
     subscribe: (listener) => provider.subscribe(listener),
     async resolveRequest(input) {
       if (!isApproverActive()) return fail(conductableError('FORBIDDEN', 'Approver binding revoked'))
+      let settledResolve!: (ev: Extract<RuntimeEventV1, { kind: 'command.settled' }>) => void
+      const settledPromise = new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((r) => {
+        settledResolve = r
+      })
+      const unsub = provider.subscribe((ev) => {
+        if (ev.kind === 'command.settled' && ev.requestId === input.requestId) {
+          unsub()
+          settledResolve(ev)
+        } else if (ev.kind === 'provider.connectivity' && ev.connectivity === 'disconnected') {
+          unsub()
+          settledResolve({
+            kind: 'command.settled',
+            providerInstanceId: ev.providerInstanceId,
+            sessionRef: input.sessionRef,
+            requestId: input.requestId,
+            outcome: 'in-doubt',
+            generation: ev.generation,
+            sequence: ev.sequence,
+            occurredAt: ev.occurredAt,
+            source: ev.source,
+            confidence: ev.confidence,
+          })
+        }
+      })
       const receipt = await provider.execute(input.sessionRef, {
         kind: 'resolveRequest',
         requestId: input.requestId,
@@ -67,10 +91,19 @@ function makeTestProviderPort(
         decision: input.decision,
       })
       if (receipt.status === 'rejected') {
+        unsub()
         return fail(receipt.error ?? conductableError('CONFLICT', 'Provider rejected resolveRequest'))
       }
+      if (receipt.status === 'in-doubt') {
+        unsub()
+        return ok({ state: 'in-doubt', receipt })
+      }
+      const settled = await settledPromise
+      if (settled.outcome === 'failed') {
+        return fail(settled.error ?? conductableError('CONFLICT', 'Apply settled as failed'))
+      }
       return ok({
-        state: receipt.status === 'in-doubt' ? 'in-doubt' : 'completed',
+        state: settled.outcome === 'completed' ? 'completed' : 'in-doubt',
         receipt,
       })
     },
@@ -84,7 +117,7 @@ const BASE_TIME = toIsoTimestamp(Date.parse('2027-01-01T12:00:00.000Z'))
 const FUTURE_EXPIRY = toIsoTimestamp(Date.parse('2027-01-01T12:05:00.000Z'))
 const PAST_EXPIRY = toIsoTimestamp(Date.parse('2027-01-01T11:59:00.000Z'))
 
-function createFakeCodexServer() {
+function createFakeCodexServer(opts: { readonly holdApprovalResolution?: boolean } = {}) {
   let activeS2c: PassThrough | null = null
   const serverResponses: Array<Record<string, unknown>> = []
   let nextThread = 1
@@ -109,20 +142,24 @@ function createFakeCodexServer() {
 
         if ('id' in msg && !('method' in msg) && ('result' in msg || 'error' in msg)) {
           serverResponses.push(msg)
+          if (opts.holdApprovalResolution) continue
           const reqId = msg['id']
           const result = (msg['result'] ?? {}) as Record<string, unknown>
           const accepted = result['action'] === 'accept'
-          send({ method: 'serverRequest/resolved', params: { threadId: 't-1', requestId: reqId } })
-          send({
-            method: 'turn/completed',
-            params: {
-              threadId: 't-1',
-              turn: {
-                id: `turn-${nextTurn - 1}`,
-                status: 'completed',
-                items: [{ type: 'agentMessage', id: 'm-1', text: accepted ? 'APPROVED' : 'DECLINED' }],
+          const turnId = `turn-${nextTurn - 1}`
+          setImmediate(() => {
+            send({ method: 'serverRequest/resolved', params: { threadId: 't-1', requestId: reqId } })
+            send({
+              method: 'turn/completed',
+              params: {
+                threadId: 't-1',
+                turn: {
+                  id: turnId,
+                  status: 'completed',
+                  items: [{ type: 'agentMessage', id: 'm-1', text: accepted ? 'APPROVED' : 'DECLINED' }],
+                },
               },
-            },
+            })
           })
           continue
         }
@@ -930,5 +967,199 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     revBridge.dispose()
     inDoubtErrBridge.dispose()
     mutBridge.dispose()
+  })
+
+  it('tracks direct intake across resync/dispose, deduplicates synchronous apply reentry, rejects concurrent intake digest mismatch, propagates ok(state=failed), and settles held confirmation + disconnect as in-doubt', async () => {
+    const providerId = asProviderInstanceId('codex:dec-review3')
+    const sessionRef = makeSessionRef(providerId, asNativeSessionId('t-r3-1'))
+    const listeners = new Set<(ev: RuntimeEventV1) => void>()
+    const coord = createFakeCoordination()
+    let applyCalls = 0
+    const recordingPort: CodexApproverApplyPort = {
+      async resolveRequest() {
+        applyCalls += 1
+        return ok({ state: 'completed' })
+      },
+    }
+
+    // 1. Direct requestDecisionForPending tracked across provider.resyncRequired and refused after dispose.
+    const directBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: {
+        subscribe(l) {
+          listeners.add(l)
+          return () => listeners.delete(l)
+        },
+      },
+      resolveApproverApplyPort: () => ok(recordingPort),
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => BASE_TIME,
+    })
+    const pending1 = {
+      nativeRequestId: '201',
+      sessionRef,
+      kind: 'approval' as const,
+      status: 'pending' as const,
+      actionDigest: 'sha256:digest-a',
+      summary: 'Approve tool',
+      generation: 1,
+      createdAt: BASE_TIME,
+    }
+    const openedRes = await directBridge.requestDecisionForPending(pending1)
+    expect(openedRes.ok).toBe(true)
+    if (!openedRes.ok) throw new Error('expected opened decision')
+    for (const l of listeners) {
+      l({
+        kind: 'provider.resyncRequired',
+        providerInstanceId: providerId,
+        reason: 'app_server_reconnected',
+        generation: 2,
+        sequence: 1,
+        occurredAt: BASE_TIME,
+        source: 'native-event',
+        confidence: 'authoritative',
+      })
+    }
+    const afterResync = await directBridge.applyDecision({
+      ...openedRes.value,
+      revision: asRevision(2),
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: openedRes.value.id },
+    })
+    expect(afterResync.ok && afterResync.value.kind).toBe('skipped')
+    expect(applyCalls).toBe(0)
+
+    // Concurrent intake with different actionDigest for same (session, gen, nativeId) returns CONFLICT.
+    const [inA, inB] = await Promise.all([
+      directBridge.requestDecisionForPending({ ...pending1, nativeRequestId: '202', actionDigest: 'sha256:A' }),
+      directBridge.requestDecisionForPending({ ...pending1, nativeRequestId: '202', actionDigest: 'sha256:B' }),
+    ])
+    expect(inA.ok).toBe(true)
+    expect(inB.ok).toBe(false)
+    if (!inB.ok) expect(inB.error.code).toBe('CONFLICT')
+
+    // Disposal blocks further intake.
+    directBridge.dispose()
+    const afterDispose = await directBridge.requestDecisionForPending({ ...pending1, nativeRequestId: '203' })
+    expect(afterDispose.ok).toBe(false)
+    if (!afterDispose.ok) expect(afterDispose.error.code).toBe('UNAVAILABLE')
+
+    // 2. Synchronous reentry inside resolveApproverApplyPort dispatches exactly once.
+    let reentryCalls = 0
+    let reentryBridge!: ReturnType<typeof createCodexDecisionBridge>
+    const reentryPromises: Array<Promise<ResultV1<{ readonly kind: string }>>> = []
+    const decReentry: DecisionV1 = {
+      ...openedRes.value,
+      id: asDecisionId('dec-reentry'),
+      nativeRequestId: '301',
+      revision: asRevision(2),
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: asDecisionId('dec-reentry') },
+    }
+    reentryBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: { subscribe: () => () => {} },
+      resolveApproverApplyPort: () => {
+        if (reentryPromises.length === 0) reentryPromises.push(reentryBridge.applyDecision(decReentry))
+        return ok({
+          async resolveRequest() {
+            reentryCalls += 1
+            return ok({ state: 'completed' })
+          },
+        })
+      },
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => BASE_TIME,
+    })
+    const rOuter = await reentryBridge.applyDecision(decReentry)
+    expect(reentryPromises).toHaveLength(1)
+    const rInner = await reentryPromises[0]
+    expect(rOuter.ok && rOuter.value.kind).toBe('applied')
+    expect(rInner?.ok && rInner.value.kind).toBe('applied')
+    expect(reentryCalls).toBe(1)
+    reentryBridge.dispose()
+
+    // 3. Custom port returning ok({ state: 'failed' }) propagates failure without caching.
+    let failedPortCalls = 0
+    const failedPortBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: { subscribe: () => () => {} },
+      resolveApproverApplyPort: () =>
+        ok({
+          async resolveRequest(input) {
+            failedPortCalls += 1
+            return ok({
+              state: 'failed',
+              receipt: {
+                requestId: input.requestId,
+                status: 'rejected',
+                error: conductableError('EXPIRED', 'native expired'),
+              },
+            })
+          },
+        }),
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => BASE_TIME,
+    })
+    const dFail: DecisionV1 = {
+      ...decReentry,
+      id: asDecisionId('dec-ok-failed'),
+      decision: { action: 'approve', decisionId: asDecisionId('dec-ok-failed') },
+    }
+    const f1 = await failedPortBridge.applyDecision(dFail)
+    const f2 = await failedPortBridge.applyDecision(dFail)
+    expect(f1.ok).toBe(false)
+    if (!f1.ok) expect(f1.error.code).toBe('EXPIRED')
+    expect(f2.ok).toBe(false)
+    expect(failedPortCalls).toBe(2)
+    failedPortBridge.dispose()
+
+    // 4. Held native confirmation + App Server disconnect settles as in-doubt (never premature applied).
+    const holdServer = createFakeCodexServer({ holdApprovalResolution: true })
+    const holdProviderId = asProviderInstanceId('codex:dec-hold-disconnect')
+    const holdProvider = new CodexRuntimeProvider({
+      providerInstanceId: holdProviderId,
+      createTransport: holdServer.createTransport,
+    })
+    const holdPort = makeTestProviderPort(holdProvider)
+    const holdCoord = createFakeCoordination()
+    const holdBridge = createCodexDecisionBridge({
+      providerInstanceId: holdProviderId,
+      coordination: holdCoord.port,
+      session: holdPort,
+      resolveApproverApplyPort: () => ok(holdPort),
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: () => FUTURE_EXPIRY,
+      now: () => BASE_TIME,
+    })
+    await holdProvider.connect()
+    const holdRef = (await holdProvider.create({ requestId: asRequestId('hd-c-1') })).data?.sessionRef
+    if (!holdRef) throw new Error('expected holdRef')
+    await holdProvider.execute(holdRef, { kind: 'send', requestId: asRequestId('hd-s-1'), content: 'run tool' })
+    const holdOpened = await waitFor(() => Array.from(holdCoord.decisions.values())[0])
+    const holdApplyPromise = holdBridge.applyDecision({
+      ...holdOpened,
+      revision: asRevision(2),
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: holdOpened.id },
+    })
+    await waitFor(() => (holdServer.serverResponses.length >= 1 ? true : undefined))
+    // Disconnect before serverRequest/resolved or turn/completed arrives.
+    holdServer.crash()
+    const holdRes = await holdApplyPromise
+    expect(holdRes.ok).toBe(true)
+    if (holdRes.ok) expect(holdRes.value.kind).toBe('in-doubt')
+
+    holdBridge.dispose()
+    await holdProvider.dispose()
   })
 })
