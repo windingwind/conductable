@@ -341,6 +341,50 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
     expect((await provider.discover()).items).toHaveLength(0)
   })
 
+  it('fences pass A at generation 2 when a synchronous resyncRequired listener starts pass B at generation 3', async () => {
+    const transport: ClaudeRuntimeTransport = {
+      startTurn: () => {
+        throw new Error('unused')
+      },
+      discoverPersisted: async () => [{ nativeId: 'sess-reentrant', cwd: '/tmp/ws' }],
+      listHistory: async () => [{ id: 'm1', role: 'user', content: 'hi' }],
+    }
+
+    const provider = new ClaudeRuntimeProvider(transport)
+    const ref = provider.seedObservedSession('sess-reentrant', { rootPath: '/tmp/ws' })
+    const prior = makePending(ref, 'req-reentrant', 1, 'toolu-reentrant')
+    const timeline: string[] = []
+    const passBBox: { promise: ReturnType<ClaudeRuntimeProvider['reconcileAfterRestart']> | null } = { promise: null }
+
+    provider.subscribe((ev) => {
+      if (ev.kind === 'provider.resyncRequired') {
+        timeline.push(`resync@${ev.generation}`)
+        if (ev.generation === 2 && !passBBox.promise) {
+          passBBox.promise = provider.reconcileAfterRestart({
+            reason: 'reentrant pass B',
+            priorPendingRequests: [prior],
+          })
+        }
+      }
+      if (ev.kind === 'session.observed' && ev.source === 'snapshot') timeline.push(`snapshot@${ev.generation}`)
+      if (ev.kind === 'request.closed') timeline.push(`closed@${ev.generation}:${ev.nativeRequestId}`)
+    })
+
+    const reportA = await provider.reconcileAfterRestart({
+      reason: 'outer pass A',
+      priorPendingRequests: [prior],
+    })
+    if (!passBBox.promise) throw new Error('expected reentrant pass B to start')
+    const reportB = await passBBox.promise
+
+    expect(reportA.fencedGeneration).toBe(2)
+    expect(reportA.pendingRequests).toHaveLength(0)
+    expect(reportB.fencedGeneration).toBe(3)
+    expect(reportB.pendingRequests).toHaveLength(1)
+    expect(reportB.pendingRequests[0]).toMatchObject({ nativeRequestId: 'req-reentrant', resolution: 'in-doubt' })
+    expect(timeline).toEqual(['resync@2', 'resync@3', 'snapshot@3', 'closed@3:req-reentrant'])
+  })
+
   it('continues a pending request only with matching nativeRequestId, generation, and digest, and rejects after dispose', async () => {
     const transport: ClaudeRuntimeTransport = {
       startTurn: () => {

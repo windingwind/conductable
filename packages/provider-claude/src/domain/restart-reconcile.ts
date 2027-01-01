@@ -194,6 +194,15 @@ export async function runRestartReconcile(
 ): Promise<ClaudeRestartReconcileReport> {
   // Phase 1: fence generation, close owned handles, park invalidated live callbacks at provider level.
   const fencedGeneration = host.fenceForRestart(input?.reason ?? 'host restart reconcile')
+  if (!host.isCurrentGeneration(fencedGeneration)) {
+    return {
+      fencedGeneration,
+      phases: [...CLAUDE_RECONCILE_PHASES],
+      transcripts: [],
+      pendingRequests: [],
+      reconciledAt: nowIsoTimestamp(),
+    }
+  }
 
   // Phase 2: discover persisted sessions (generation-checked before store mutation) and snapshot transcripts.
   const records = await host.discoverRecords(fencedGeneration, input?.workspaceRoot)

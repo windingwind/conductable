@@ -351,9 +351,10 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
           this.gate.expireLive()
           this.stopOwnedHandles()
           this.generation += 1
+          const fencedGeneration = this.generation
           this.sequence = 0
           this.emit({ kind: 'provider.resyncRequired', reason })
-          return this.generation
+          return fencedGeneration
         },
         isCurrentGeneration: (gen) => !this.disposed && this.generation === gen,
         discoverRecords: async (fencedGen, workspaceRoot) => {
