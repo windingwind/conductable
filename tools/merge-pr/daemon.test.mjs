@@ -837,50 +837,73 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
       assert.equal(badReverse.status, 'error')
       assert.match(badReverse.reason, /only allows integration\/m2 -> integration\/w2/)
 
-      // 2. When forward-sync conflicts in daemon cycle, W2 batch is held (NO combine/merge), queue preserved, res.ok=false
+      // 2. When forward-sync fails (conflict, error, or no-target) in daemon cycle,
+      // W2 batch is held (NO combine/merge), queue preserved, res.ok=false (Codex4 Major 1 & Round-2 Major)
       enqueuePr({ prNumber: 201, baseBranch: W2_BASE, trainDir: tmp })
       enqueuePr({ prNumber: 202, baseBranch: W2_BASE, trainDir: tmp })
-      const w2Events = []
-      const res = await runTrainDaemonCycle({
-        trainDir: tmp,
+      for (const failStatus of ['conflict', 'error', 'no-target']) {
+        const w2Events = []
+        const res = await runTrainDaemonCycle({
+          trainDir: tmp,
+          lockDir,
+          offFile,
+          logFile,
+          coordinatorSession: 'coord-session',
+          ciPollMs: 10,
+          sleep: async () => {},
+          log: () => {},
+          adapterForBase: (base) => ({
+            listOpenPrNumbers: () => [],
+            fetch: () => {},
+            viewPr: (n) => makeVerifyPr(n, { baseRefName: base }),
+            isAncestor: () => true,
+            getParents: () => [],
+            getRemergeDiff: () => '',
+            getBaseSha: () => 'sha0',
+            getBaseTreeSha: () => 'tree0',
+            combineAndPush: () => {
+              w2Events.push(`combine:${base}`)
+              throw new Error(`W2 combine must not run on forward-sync ${failStatus}`)
+            },
+            mergePr: (n) => w2Events.push(`merge:${base}:${n}`),
+            notifyLane: () => {},
+            forwardSyncBranch: () => ({
+              status: failStatus,
+              fromSha: 'aaaa111',
+              toSha: 'bbbb222',
+              conflictFiles: failStatus === 'conflict' ? ['shared.txt'] : [],
+              reason: `simulated ${failStatus}`,
+            }),
+          }),
+        })
+        assert.equal(res.ok, false, `expected ok=false for forward-sync ${failStatus}`)
+        assert.equal(res.byBase[W2_BASE].held, true, `expected W2 held for forward-sync ${failStatus}`)
+        assert.deepEqual(w2Events, [], `expected no W2 combine/merge for forward-sync ${failStatus}`)
+        assert.deepEqual(
+          listQueuedEntries(tmp, W2_BASE).map((e) => e.prNumber),
+          [201, 202],
+        )
+      }
+
+      // 3. Even with EMPTY queues, a conflicted/errored forward sync reports ok=false (Codex3/4 Minor)
+      const emptyTrainDir = join(tmp, 'empty-train')
+      mkdirSync(emptyTrainDir, { recursive: true })
+      const emptyConflictRes = await runTrainDaemonCycle({
+        trainDir: emptyTrainDir,
         lockDir,
-        offFile,
-        logFile,
+        offFile: join(emptyTrainDir, 'OFF'),
+        logFile: join(emptyTrainDir, 'train-daemon.log'),
         coordinatorSession: 'coord-session',
         ciPollMs: 10,
         sleep: async () => {},
         log: () => {},
-        adapterForBase: (base) => ({
-          listOpenPrNumbers: () => [],
-          fetch: () => {},
-          viewPr: (n) => makeVerifyPr(n, { baseRefName: base }),
-          isAncestor: () => true,
-          getParents: () => [],
-          getRemergeDiff: () => '',
-          getBaseSha: () => 'sha0',
-          getBaseTreeSha: () => 'tree0',
-          combineAndPush: () => {
-            w2Events.push(`combine:${base}`)
-            throw new Error('W2 combine must not run on conflicted forward-sync')
-          },
-          mergePr: (n) => w2Events.push(`merge:${base}:${n}`),
+        adapterForBase: () => ({
           notifyLane: () => {},
-          forwardSyncBranch: () => ({
-            status: 'conflict',
-            fromSha: 'aaaa111',
-            toSha: 'bbbb222',
-            conflictFiles: ['shared.txt'],
-            reason: 'conflict on shared.txt',
-          }),
+          forwardSyncBranch: () => ({ status: 'error', reason: 'git fetch origin integration/w2 failed' }),
         }),
       })
-      assert.equal(res.ok, false)
-      assert.equal(res.byBase[W2_BASE].held, true)
-      assert.deepEqual(w2Events, [])
-      assert.deepEqual(
-        listQueuedEntries(tmp, W2_BASE).map((e) => e.prNumber),
-        [201, 202],
-      )
+      assert.equal(emptyConflictRes.ok, false)
+      assert.equal(emptyConflictRes.byBase[W2_BASE].held, true)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

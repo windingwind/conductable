@@ -33,7 +33,7 @@ bash tools/merge-pr/uninstall.sh
 ```
 - **Per-base queues & priorities:** Queues live under `~/.local/share/conductable/merge-train/queue/<baseSlug>/pr-<N>.json` (preserving legacy flat `queue/pr-<N>.json` for `integration/m2`). `enqueue <N>` auto-detects `baseRefName` when `--base` is omitted and refuses non-allowlisted bases (including `main`).
 - **Execution order:** Each daemon cycle batches `integration/m2` first, then forward-syncs `integration/m2` -> `integration/w2` with a `--no-ff` merge commit, then batches `integration/w2`.
-- **Conflict hold:** If forward sync conflicts or errors, no auto-resolve is performed, the coordinator is alarmed via `CONDUCTABLE_COORDINATOR_SESSION`, and `integration/w2` batching is held with its queue preserved until resolved.
+- **Conflict hold:** If forward sync conflicts, no auto-resolve is performed and the coordinator is alarmed via `CONDUCTABLE_COORDINATOR_SESSION`; on any forward-sync conflict or error, `integration/w2` batching is held with its queue preserved until resolved.
 
 ## Tested-Tip Equivalence Guarantee
 

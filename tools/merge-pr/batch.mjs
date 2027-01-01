@@ -191,7 +191,7 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
       }
       const fetchTo = git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${toBranch}:refs/remotes/origin/${toBranch}`])
       if (fetchTo.status !== 0) {
-        return { status: 'no-target', reason: `${toBranch} not found on origin: ${fetchTo.stderr.trim()}` }
+        return { status: 'error', reason: `git fetch origin ${toBranch} failed: ${fetchTo.stderr.trim()}` }
       }
       const fromSha = git(['rev-parse', `refs/remotes/origin/${fromBranch}`]).stdout.trim()
       const toSha = git(['rev-parse', `refs/remotes/origin/${toBranch}`]).stdout.trim()

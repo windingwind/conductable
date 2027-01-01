@@ -290,9 +290,10 @@ export async function runTrainDaemonCycle(options = {}) {
     }
   }
 
-  // 3. Batch integration/w2 next — UNLESS forward-sync conflicted or errored (hold W2, preserve queue)
+  // 3. Batch integration/w2 next — UNLESS forward-sync did not succeed (hold W2, preserve queue)
+  const FORWARD_SYNC_OK_STATUSES = new Set(['up-to-date', 'synced', 'dry-run-sync', 'skipped'])
   if (orderedBases.includes(W2_BASE)) {
-    if (forwardSync && (forwardSync.status === 'conflict' || forwardSync.status === 'error')) {
+    if (forwardSync && !FORWARD_SYNC_OK_STATUSES.has(forwardSync.status)) {
       const heldQueued = listQueuedEntries(trainDir, W2_BASE).map((e) => e.prNumber)
       byBase[W2_BASE] = {
         ok: false,
@@ -310,7 +311,7 @@ export async function runTrainDaemonCycle(options = {}) {
     }
   }
 
-  if (allQueued.length === 0) {
+  if (allQueued.length === 0 && anyBatchOk) {
     if (!dryRun) {
       appendLog(logFile, { timestamp, dryRun: false, action: 'noop', status: 'idle', queuedCount: 0, forwardSync })
     }
