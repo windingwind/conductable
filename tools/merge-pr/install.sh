@@ -17,6 +17,12 @@ AGENT_DECK_DIR="$(dirname "$(command -v agent-deck)")"
 NODE_DIR="$(dirname "${NODE_BIN}")"
 LAUNCH_PATH="${AGENT_DECK_DIR}:${GH_DIR}:${GIT_DIR}:${NODE_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
+# Forward-sync conflict alarms need the coordinator's agent-deck session id or title; none is hard-coded.
+CONDUCTABLE_COORDINATOR_SESSION="${CONDUCTABLE_COORDINATOR_SESSION:-}"
+if [[ -z "${CONDUCTABLE_COORDINATOR_SESSION}" ]]; then
+  echo "warning: CONDUCTABLE_COORDINATOR_SESSION is unset; forward-sync conflict alarms will not ping the coordinator" >&2
+fi
+
 mkdir -p "${BIN_DIR}" "${DATA_DIR}/queue" "${PLIST_DIR}"
 for f in index.mjs train-lock.mjs batch.mjs queue.mjs daemon.mjs cli.mjs; do
   cp "${SCRIPT_DIR}/${f}" "${BIN_DIR}/${f}"
@@ -46,6 +52,8 @@ cat > "${PLIST_PATH}" <<EOF
     <string>${LAUNCH_PATH}</string>
     <key>HOME</key>
     <string>${HOME}</string>
+    <key>CONDUCTABLE_COORDINATOR_SESSION</key>
+    <string>${CONDUCTABLE_COORDINATOR_SESSION}</string>
   </dict>
   <key>StandardOutPath</key>
   <string>${DATA_DIR}/launchd.out.log</string>
