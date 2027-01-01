@@ -12,7 +12,9 @@ import {
   type TemplateId,
   type TemplateSummaryV1,
 } from '@conductable/api-v1/organization'
-import { DEFAULT_OWNER_PARTICIPANT_ID, DEFAULT_PERSONAL_SCOPE_ID } from '../repository.js'
+
+const PERSONAL_SCOPE_ID = 'personal'
+const OWNER_PARTICIPANT_ID = 'owner'
 
 /** Built-in `personal-default` template (revision 1): single-owner personal mode with a default assistant. */
 export const PERSONAL_DEFAULT_TEMPLATE_V1: OrganizationTemplateV1 = Object.freeze<OrganizationTemplateV1>({
@@ -21,14 +23,14 @@ export const PERSONAL_DEFAULT_TEMPLATE_V1: OrganizationTemplateV1 = Object.freez
   name: 'Personal default',
   description: 'Single-owner personal organization with a scoped assistant reporting to the owner.',
   scopes: [
-    { scopeId: DEFAULT_PERSONAL_SCOPE_ID, name: 'Personal' },
+    { scopeId: PERSONAL_SCOPE_ID, name: 'Personal' },
   ],
   roles: [
     {
       roleKey: 'owner',
       participantKind: 'human',
       displayName: 'Owner',
-      defaultParticipantId: DEFAULT_OWNER_PARTICIPANT_ID,
+      defaultParticipantId: OWNER_PARTICIPANT_ID,
     },
     {
       roleKey: 'assistant',
@@ -39,18 +41,18 @@ export const PERSONAL_DEFAULT_TEMPLATE_V1: OrganizationTemplateV1 = Object.freez
     },
   ],
   memberships: [
-    { roleKey: 'assistant', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+    { roleKey: 'assistant', scopeId: PERSONAL_SCOPE_ID },
   ],
   managementEdges: [
-    { memberRoleKey: 'assistant', managerRoleKey: 'owner', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+    { memberRoleKey: 'assistant', managerRoleKey: 'owner', scopeId: PERSONAL_SCOPE_ID },
   ],
   reportRoutes: [
-    { fromRoleKey: 'assistant', toRoleKey: 'owner', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+    { fromRoleKey: 'assistant', toRoleKey: 'owner', scopeId: PERSONAL_SCOPE_ID },
   ],
   grants: [
-    { roleKey: 'assistant', capability: 'messaging.send', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' },
-    { roleKey: 'assistant', capability: 'messaging.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' },
-    { roleKey: 'assistant', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' },
+    { roleKey: 'assistant', capability: 'messaging.send', scopeId: PERSONAL_SCOPE_ID, effect: 'allow' },
+    { roleKey: 'assistant', capability: 'messaging.read', scopeId: PERSONAL_SCOPE_ID, effect: 'allow' },
+    { roleKey: 'assistant', capability: 'session.read', scopeId: PERSONAL_SCOPE_ID, effect: 'allow' },
   ],
 })
 
@@ -61,8 +63,8 @@ export const TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_V1: OrganizationTemplateV1 = Obje
   name: 'Two-level conductor team',
   description: 'Owner-governed team with top and sub-level DSH conductors, two workers, independent report routes, and scoped grants.',
   scopes: [
-    { scopeId: DEFAULT_PERSONAL_SCOPE_ID, name: 'Personal' },
-    { scopeId: 'team', name: 'Team', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+    { scopeId: PERSONAL_SCOPE_ID, name: 'Personal' },
+    { scopeId: 'team', name: 'Team', parentUnitId: PERSONAL_SCOPE_ID },
     { scopeId: 'delivery', name: 'Delivery', parentUnitId: 'team' },
   ],
   roles: [
@@ -70,7 +72,7 @@ export const TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_V1: OrganizationTemplateV1 = Obje
       roleKey: 'owner',
       participantKind: 'human',
       displayName: 'Owner',
-      defaultParticipantId: DEFAULT_OWNER_PARTICIPANT_ID,
+      defaultParticipantId: OWNER_PARTICIPANT_ID,
     },
     {
       roleKey: 'top_conductor',

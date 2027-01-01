@@ -25,8 +25,9 @@ import {
 } from '@conductable/api-v1/organization'
 import { OrganizationError } from '../errors.js'
 import { wouldCreateManagementCycle, wouldCreateScopeCycle, type ManagesEdge } from '../graph.js'
-import { DEFAULT_OWNER_PARTICIPANT_ID } from '../repository.js'
 import { getBuiltinTemplate } from './builtins.js'
+
+const OWNER_PARTICIPANT_ID = 'owner'
 
 /** Read-only snapshot of current organization state passed to `previewOrganizationTemplate`. */
 export interface TemplatePreviewSnapshot {
@@ -171,8 +172,8 @@ export function previewOrganizationTemplate(
   for (const role of template.roles) {
     const explicitBinding = participantBindings[role.roleKey]
     if (role.roleKey === 'owner') {
-      const targetId = explicitBinding ?? DEFAULT_OWNER_PARTICIPANT_ID
-      if (targetId !== DEFAULT_OWNER_PARTICIPANT_ID || !snapshot.participants.has(DEFAULT_OWNER_PARTICIPANT_ID)) {
+      const targetId = explicitBinding ?? OWNER_PARTICIPANT_ID
+      if (targetId !== OWNER_PARTICIPANT_ID || !snapshot.participants.has(OWNER_PARTICIPANT_ID)) {
         const conflict: TemplateConflictV1 = {
           code: 'unresolved-participant',
           path: `roles.${role.roleKey}`,
@@ -182,8 +183,8 @@ export function previewOrganizationTemplate(
         diff.push({ action: 'conflict', summary: conflict.message, conflict })
         continue
       }
-      resolvedParticipants[role.roleKey] = DEFAULT_OWNER_PARTICIPANT_ID
-      diff.push({ action: 'unchanged', summary: `role 'owner' bound to local owner '${DEFAULT_OWNER_PARTICIPANT_ID}'` })
+      resolvedParticipants[role.roleKey] = OWNER_PARTICIPANT_ID
+      diff.push({ action: 'unchanged', summary: `role 'owner' bound to local owner '${OWNER_PARTICIPANT_ID}'` })
     } else if (explicitBinding !== undefined) {
       const existing = snapshot.participants.get(explicitBinding)
       // Collapse nonexistent or unreadable participants into one generic diagnostic (no cross-scope existence/kind oracle).
