@@ -1,0 +1,18 @@
+{
+  "fixtureId": "api-v1-rc0",
+  "packageName": "@conductable/api-v1",
+  "packageVersion": "0.0.0",
+  "apiMajor": 1,
+  "consumerDir": "fixtures/legacy-plugins/rc-consumer",
+  "apiReportSha256": "966038ca2116f3bca617aa09103d74eef3382d2db7c83360f9e059ceadec2f61",
+  "expectedExports": [
+    ".",
+    "./access",
+    "./common",
+    "./coordination",
+    "./messaging",
+    "./organization",
+    "./package.json",
+    "./session"
+  ]
+}
