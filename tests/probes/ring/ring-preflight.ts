@@ -9,6 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { parse as parseYaml } from 'yaml'
 import {
   resolveIsolatedHarnessHome,
   writeMissingCredentialsEvidence,
@@ -79,7 +80,24 @@ export interface LiveRingEvaluation {
   readonly evidence: WrittenProbeEvidence
 }
 
-const YAML_CREDENTIAL_ENTRY_RE = /^\s*[A-Za-z0-9_.-]+\s*:\s*\S+/m
+const RECOGNIZED_CREDENTIAL_KEY_RE =
+  /^(?:access_?token|refresh_?token|oauth_?token|api_?key|session_?(?:key|token)|token|secret|cookie|key)$/i
+
+function hasRecognizedNonEmptyCredential(value: unknown, depth = 0): boolean {
+  if (depth > 6 || !value || typeof value !== 'object') return false
+  if (Array.isArray(value)) {
+    return value.some((item) => hasRecognizedNonEmptyCredential(item, depth + 1))
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (RECOGNIZED_CREDENTIAL_KEY_RE.test(key) && typeof entry === 'string' && entry.trim().length > 0) {
+      return true
+    }
+    if (entry && typeof entry === 'object' && hasRecognizedNonEmptyCredential(entry, depth + 1)) {
+      return true
+    }
+  }
+  return false
+}
 
 function runVersion(bin: string, args: readonly string[], env?: NodeJS.ProcessEnv): string | null {
   try {
@@ -99,14 +117,10 @@ function hasUsableDshCredentials(homeDir: string): boolean {
   const credsPath = join(homeDir, '.credentials.yaml')
   if (!existsSync(credsPath)) return false
   try {
-    const content = readFileSync(credsPath, 'utf8')
-    const nonComments = content
-      .split(/\r?\n/)
-      .filter((line) => !line.trim().startsWith('#'))
-      .join('\n')
-    return YAML_CREDENTIAL_ENTRY_RE.test(nonComments)
+    const parsed = parseYaml(readFileSync(credsPath, 'utf8')) as unknown
+    return hasRecognizedNonEmptyCredential(parsed)
   } catch {
-    // Unreadable credential file is treated as unusable.
+    // Unreadable or malformed YAML credential file is treated as unusable.
     return false
   }
 }
@@ -117,9 +131,7 @@ function hasUsableClaudeHomeAuth(homeDir: string): boolean {
     if (!existsSync(candidate)) continue
     try {
       const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
-        return true
-      }
+      if (hasRecognizedNonEmptyCredential(parsed)) return true
     } catch {
       // Malformed JSON is not usable auth.
     }

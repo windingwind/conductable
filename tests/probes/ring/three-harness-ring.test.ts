@@ -55,31 +55,51 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     ).rejects.toThrow(HarnessIsolationError)
   })
 
-  it('rejects a zero-byte DSH .credentials.yaml fixture as NOT_VERIFIED', async () => {
-    const dshHome = makeTempDir('conductable-empty-dsh-')
-    writeFileSync(join(dshHome, '.credentials.yaml'), '', 'utf8')
-    const report = await checkRingPreflight({
-      CONDUCTABLE_TEST_DSH_HOME: dshHome,
-      CONDUCTABLE_TEST_ANTHROPIC_API_KEY: 'sk-ant-placeholder-for-preflight-check',
-    })
-    const dsh = report.harnesses.find((h) => h.harness === 'dsh')
-    expect(dsh?.ready).toBe(false)
-    expect(dsh?.reason).toContain('.credentials.yaml')
-    expect(report.ready).toBe(false)
+  it('rejects a zero-byte or structurally empty DSH .credentials.yaml fixture as NOT_VERIFIED', async () => {
+    const root = makeTempDir('conductable-empty-dsh-ev-')
+    for (const content of ['', 'deepseek-account: ""\n']) {
+      const dshHome = makeTempDir('conductable-empty-dsh-')
+      writeFileSync(join(dshHome, '.credentials.yaml'), content, 'utf8')
+      const report = await checkRingPreflight({
+        CONDUCTABLE_TEST_DSH_HOME: dshHome,
+        CONDUCTABLE_TEST_ANTHROPIC_API_KEY: 'sk-ant-placeholder-for-preflight-check',
+      })
+      const dsh = report.harnesses.find((h) => h.harness === 'dsh')
+      expect(dsh?.ready).toBe(false)
+      expect(dsh?.reason).toContain('.credentials.yaml')
+      expect(report.ready).toBe(false)
+
+      const outcome = evaluateLiveRingPreconditions(report, { rootDir: root })
+      expect(outcome.status).toBe('NOT_VERIFIED')
+      expect(outcome.evidence.manifest.status).toBe('NOT_VERIFIED')
+      expect(outcome.evidence.manifest.credentialsPresent).toBe(false)
+    }
   })
 
-  it('rejects an empty Claude home directory as NOT_VERIFIED', async () => {
+  it('rejects an empty Claude home or empty {"claudeAiOauth":{}} credentials file as NOT_VERIFIED', async () => {
+    const root = makeTempDir('conductable-empty-claude-ev-')
     const dshHome = makeTempDir('conductable-valid-dsh-')
-    const claudeHome = makeTempDir('conductable-empty-claude-')
-    writeFileSync(join(dshHome, '.credentials.yaml'), 'deepseek-account: configured\n', 'utf8')
-    const report = await checkRingPreflight({
-      CONDUCTABLE_TEST_DSH_HOME: dshHome,
-      CONDUCTABLE_TEST_CLAUDE_HOME: claudeHome,
-    })
-    const claude = report.harnesses.find((h) => h.harness === 'claude')
-    expect(claude?.ready).toBe(false)
-    expect(claude?.reason).toContain('no usable auth credentials')
-    expect(report.ready).toBe(false)
+    writeFileSync(join(dshHome, '.credentials.yaml'), 'deepseek-account:\n  accessToken: tok-valid-fixture\n', 'utf8')
+
+    for (const credsJson of [null, '{"claudeAiOauth":{}}\n']) {
+      const claudeHome = makeTempDir('conductable-empty-claude-')
+      if (credsJson !== null) {
+        writeFileSync(join(claudeHome, '.credentials.json'), credsJson, 'utf8')
+      }
+      const report = await checkRingPreflight({
+        CONDUCTABLE_TEST_DSH_HOME: dshHome,
+        CONDUCTABLE_TEST_CLAUDE_HOME: claudeHome,
+      })
+      const claude = report.harnesses.find((h) => h.harness === 'claude')
+      expect(claude?.ready).toBe(false)
+      expect(claude?.reason).toContain('no usable auth credentials')
+      expect(report.ready).toBe(false)
+
+      const outcome = evaluateLiveRingPreconditions(report, { rootDir: root })
+      expect(outcome.status).toBe('NOT_VERIFIED')
+      expect(outcome.evidence.manifest.status).toBe('NOT_VERIFIED')
+      expect(outcome.evidence.manifest.credentialsPresent).toBe(false)
+    }
   })
 
   it('records BLOCKED (not throw/PASS) when all preconditions are ready before live wiring', () => {
