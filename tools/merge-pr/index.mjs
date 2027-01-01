@@ -63,11 +63,11 @@ const LANE_OWNERSHIP = {
   3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/'],
   4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
   5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
-  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/'],
+  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
   7: ['tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
   8: ['tests/e2e/', 'tests/host/e2e/'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
-  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
+  10: ['docs/delivery/', 'docs/adr/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
 }
 
 /**
@@ -143,13 +143,103 @@ export function hasUnresolvedNeed(pr) {
 }
 
 /**
+ * Parses a check-run timestamp, returning NaN for empty or zero-value sentinel timestamps.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseCheckTimestamp(value) {
+  const s = String(value ?? '').trim()
+  if (!s || s.startsWith('0001-01-01')) return Number.NaN
+  return Date.parse(s)
+}
+
+/** @param {{ conclusion?: string | null, status?: string | null }} check @returns {boolean} */
+function isBlockingCheck(check) {
+  const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
+  const status = String(check.status ?? '').trim().toUpperCase()
+  const outcome = conclusion || status || 'PENDING'
+  return outcome !== 'SUCCESS' && outcome !== 'SKIPPED'
+}
+
+/**
+ * Compares two check runs with the same name to decide whether `next` supersedes `prev`.
+ * - When both have valid timestamps: higher `startedAt` wins; on tied `startedAt`, higher valid
+ *   `completedAt` wins (and an in-progress run without `completedAt` beats a completed one); on
+ *   exact tie, a blocking (pending/failed) run is retained over `SUCCESS`/`SKIPPED`.
+ * - When recency cannot be established (either entry lacks timestamps, e.g. a `QUEUED` run with
+ *   zero timestamps): retain blocking checks rather than letting array order discard them.
+ * @param {{ check: any, rankMs: number, completedMs: number, blocking: boolean, idx: number }} prev
+ * @param {{ check: any, rankMs: number, completedMs: number, blocking: boolean, idx: number }} next
+ * @returns {boolean}
+ */
+function checkSupersedes(prev, next) {
+  if (Number.isFinite(next.rankMs) && Number.isFinite(prev.rankMs)) {
+    if (next.rankMs !== prev.rankMs) return next.rankMs > prev.rankMs
+    if (Number.isFinite(next.completedMs) && Number.isFinite(prev.completedMs)) {
+      if (next.completedMs !== prev.completedMs) return next.completedMs > prev.completedMs
+    } else if (!Number.isFinite(next.completedMs) && Number.isFinite(prev.completedMs)) {
+      // Tied start time: an unfinished/in-progress run is not beaten by an already-completed one.
+      return true
+    } else if (Number.isFinite(next.completedMs) && !Number.isFinite(prev.completedMs)) {
+      return false
+    }
+    if (next.blocking !== prev.blocking) return next.blocking
+    return next.idx > prev.idx
+  }
+  // Recency cannot be established: always retain blocking (pending/failed) runs over non-blocking ones.
+  if (next.blocking !== prev.blocking) return next.blocking
+  return next.idx > prev.idx
+}
+
+/**
+ * Deduplicates `statusCheckRollup` entries by check name in an order-independent way:
+ * - Tracks untimestamped blocking checks (e.g. `QUEUED` with zero timestamps) independently
+ *   of timestamped runs so no combination of older/newer timestamped runs can erase them.
+ * - For timestamped runs of the same name, keeps the latest by `(startedAt, completedAt)`
+ *   (unfinished beats completed on tied `startedAt`; blocking beats non-blocking on exact tie).
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
+ */
+function latestChecksByName(checks) {
+  const byName = new Map()
+  const list = checks ?? []
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const check = list[idx]
+    const name = String(check.name || check.context || 'unknown')
+    const startedMs = parseCheckTimestamp(check.startedAt)
+    const completedMs = parseCheckTimestamp(check.completedAt)
+    const rankMs = Number.isFinite(startedMs) ? startedMs : completedMs
+    const blocking = isBlockingCheck(check)
+    const candidate = { check, rankMs, completedMs, blocking, idx }
+
+    let bucket = byName.get(name)
+    if (!bucket) {
+      bucket = { untimestampedBlocker: null, latest: null }
+      byName.set(name, bucket)
+    }
+    if (!Number.isFinite(rankMs) && blocking) {
+      if (!bucket.untimestampedBlocker) bucket.untimestampedBlocker = candidate
+      continue
+    }
+    if (!bucket.latest || checkSupersedes(bucket.latest, candidate)) {
+      bucket.latest = candidate
+    }
+  }
+  const result = []
+  for (const bucket of byName.values()) {
+    if (bucket.untimestampedBlocker) result.push(bucket.untimestampedBlocker.check)
+    if (bucket.latest) result.push(bucket.latest.check)
+  }
+  return result
+}
+
+/**
  * Evaluates PR or train-push check runs for the consolidated `#81` workflow:
  * - Every check run on the head must be `SUCCESS` or `SKIPPED` (no failed or pending checks).
  * - PR level (`allowSkippedHost: true`, default): requires `verify=SUCCESS`; `host` may be
  *   `SUCCESS` or `SKIPPED` (a red or pending `host` still fails/waits).
  * - `train/**` push runs (`allowSkippedHost: false`): requires `verify=SUCCESS` AND `host=SUCCESS`.
  *
- * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
  * @param {{ allowSkippedHost?: boolean }} [opts]
  * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
@@ -158,7 +248,7 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const skipped = new Set()
   const failed = []
   const pending = []
-  for (const check of checks ?? []) {
+  for (const check of latestChecksByName(checks)) {
     const name = String(check.name || check.context || 'unknown')
     const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
     const status = String(check.status ?? '').trim().toUpperCase()
