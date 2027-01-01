@@ -8,7 +8,14 @@ import type { Cursor, Disposer, PageV1, ResultV1 } from '../common/index.js'
 import type { ScopeId } from '../organization/types.js'
 import type { DeliveryV1, InboxEntryV1, InboxEventV1, MessageRecordV1 } from './records.js'
 import type { AckReceiptV1, AckRequestV1, DeliveryQueryV1, InboxPageQueryV1, ReplyRequestV1, SendReceiptV1, SendRequestV1 } from './requests.js'
-import type { DeliveryId, DeliveryReceiptV1, EndpointAddressV1, EndpointProviderId, WakeupPolicyV1 } from './types.js'
+import type {
+  DeliveryId,
+  DeliveryReceiptV1,
+  EndpointAddressV1,
+  EndpointProviderId,
+  EndpointRoutingPolicyV1,
+  WakeupPolicyV1,
+} from './types.js'
 
 /** Named read-only queries of the bound messaging view. */
 export interface MessagingQueriesV1 {
@@ -92,4 +99,6 @@ export interface MessagingRegistryV1 {
   register(kind: 'endpoint', transport: EndpointTransportV1): Disposer
   /** Registers a wakeup policy; a duplicate id throws `CONFLICT`. */
   register(kind: 'wakeupPolicy', policy: WakeupPolicyV1): Disposer
+  /** Registers an endpoint routing policy for multi-endpoint primary/backup failover (ADR-0009); a duplicate id throws `CONFLICT`. */
+  register(kind: 'endpointPolicy', policy: EndpointRoutingPolicyV1): Disposer
 }

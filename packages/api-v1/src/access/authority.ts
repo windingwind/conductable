@@ -45,8 +45,9 @@ export interface ResolvedBindingV1 {
 /** Authorization port implemented by organization and registered via `AccessServiceV1.register('authority', ...)`. */
 export interface AuthorityAdapterV1 {
   /**
-   * Resolves the single active binding of `endpoint`. Unbound, ambiguous (more than one active binding)
-   * or epoch-mismatched endpoints resolve to `FORBIDDEN` (ADR-0007 §6: lookups fail closed).
+   * Resolves the single active binding of `endpoint`. Returns `NOT_FOUND` only when `endpoint` has
+   * never been bound; revoked, replaced, ambiguous (more than one active binding), or epoch-mismatched
+   * endpoints resolve to `FORBIDDEN` (ADR-0006 §3, ADR-0007 §6: lookups fail closed).
    */
   resolveBinding(endpoint: VerifiedEndpointV1): Promise<ResultV1<ResolvedBindingV1>>
   /** Returns true while `bindingId` is active at `epoch`. */
