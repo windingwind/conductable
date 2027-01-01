@@ -47,7 +47,7 @@ export class InstallGateError extends Error {
 /**
  * Formats an error into a safe, allowlisted diagnostic string for evidence manifests.
  * Known `InstallGateError` values emit only their fixed stage, code, and safe summary;
- * unknown errors emit only stage + generic error name without raw message or stderr.
+ * unknown errors emit only stage + constant `UNEXPECTED_ERROR` without copying `err.name` or `err.message`.
  * @param {unknown} err
  * @param {string} [fallbackStage]
  */
@@ -55,8 +55,7 @@ export function formatFailureDiagnostic(err, fallbackStage = 'unknown') {
   if (err instanceof InstallGateError) {
     return `${err.stage}:${err.code} (${sanitizeDiagnostic(err.summary)})`
   }
-  const name = err instanceof Error && err.name ? err.name : 'Error'
-  return `${fallbackStage}:UNEXPECTED_${name.toUpperCase()}`
+  return `${fallbackStage}:UNEXPECTED_ERROR`
 }
 
 /**
@@ -457,7 +456,7 @@ export function restoreProfileSnapshot({ profileDir, snapshotDir, workDir }, dep
     return { entry, src, dst }
   })
 
-  // Phase 2: apply validated restores atomically per file
+  // Phase 2: apply the validated restores and verify each destination
   for (const { entry, src, dst } of planned) {
     if (/\.(?:sqlite|db)$/i.test(dst)) {
       rmSync(`${dst}-wal`, { force: true })

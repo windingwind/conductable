@@ -214,11 +214,16 @@ describe('fresh per-boot activity, plugin-ID verification, WAL rollback, and san
     expect(clean).not.toContain('syntheticTokenOnly12345')
     expect(clean).not.toContain('dXNlcjpwYXNz')
 
-    const rawErr = new Error('Authorization: bearer syntheticTokenOnly12345 at /tmp/private space/file')
+    const rawErr = Object.assign(
+      new Error('Authorization: bearer syntheticTokenOnly12345 at /tmp/private space/file'),
+      { name: 'Authorization: bearer 123456789012345' },
+    )
     const formatted = formatFailureDiagnostic(rawErr, 'verify-desktop-app')
     expect(formatted).toBe('verify-desktop-app:UNEXPECTED_ERROR')
-    expect(formatted).not.toContain('syntheticTokenOnly12345')
-    expect(formatted).not.toContain('private space')
+    const serialized = JSON.stringify({ error: formatted, notes: `INSTALL-01 failed at ${formatted}` })
+    expect(serialized).not.toContain('syntheticTokenOnly12345')
+    expect(serialized).not.toContain('123456789012345')
+    expect(serialized).not.toContain('private space')
 
     const structured = formatFailureDiagnostic(new InstallGateError('dsh-cli', 'DSH_CLI_FAILED', 'subcommand=plugin exit=1'))
     expect(structured).toBe('dsh-cli:DSH_CLI_FAILED (subcommand=plugin exit=1)')
