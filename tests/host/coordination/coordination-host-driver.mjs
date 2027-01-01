@@ -30,6 +30,24 @@ function unwrapOk(res, label) {
   return res.value
 }
 
+async function assertLiveExtTaskReadGrant(ownerClient, taskId, label) {
+  const grants = unwrapOk(
+    await ownerClient.organization.query('grants', { principalId: 'p_ext', scopeId: 's_coord' }),
+    `${label} query grants`,
+  ).items
+  const expectedResource = taskResourceRef(taskId)
+  const live = grants.find(
+    (g) =>
+      g.capability === COORDINATION_ACTIONS.taskRead &&
+      g.resourceRef === expectedResource &&
+      typeof g.expiresAt === 'string' &&
+      Date.parse(g.expiresAt) > Date.now(),
+  )
+  if (!live) {
+    throw new Error(`${label}: expected active unexpired taskRead grant for p_ext on ${expectedResource}`)
+  }
+}
+
 function registerTestIngress(access, bindings) {
   return access.register('ingress', {
     id: TEST_INGRESS_ID,
@@ -180,6 +198,11 @@ async function runSeedPhase(access, coordination, traceFile) {
       }),
       'create t2',
     ).data
+    // Negative control: before grant issuance, external participant cannot see t2.
+    const extBeforeGrant = await ext.coordination.query('getTask', { taskId: t2.id })
+    if (extBeforeGrant.ok || extBeforeGrant.error.code !== 'NOT_FOUND') {
+      throw new Error(`Expected NOT_FOUND before grant, got ${JSON.stringify(extBeforeGrant)}`)
+    }
     unwrapOk(
       await ownerClient.organization.command('commit', {
         requestId: 'host-t2-grant-ext',
@@ -206,6 +229,8 @@ async function runSeedPhase(access, coordination, traceFile) {
       }),
       'complete t2',
     )
+    // Prove the org grant is still live and unexpired while terminalFencePolicy denies the read.
+    await assertLiveExtTaskReadGrant(ownerClient, t2.id, 'seed post-complete')
     const extAfterComplete = await ext.coordination.query('getTask', { taskId: t2.id })
     if (extAfterComplete.ok || extAfterComplete.error.code !== 'NOT_FOUND') {
       throw new Error(`Expected NOT_FOUND after terminal fence, got ${JSON.stringify(extAfterComplete)}`)
@@ -302,7 +327,8 @@ async function runVerifyPhase(access, traceFile) {
       throw new Error(`Expected replayed t1 receipt after restart, got ${JSON.stringify(replay)}`)
     }
 
-    // Terminal fence policy still denies ext on t2 after restart.
+    // Terminal fence policy still denies ext on t2 after restart even while the org grant remains live.
+    await assertLiveExtTaskReadGrant(ownerClient, t2.id, 'verify post-restart')
     const extAfterRestart = await ext.coordination.query('getTask', { taskId: t2.id })
     if (extAfterRestart.ok || extAfterRestart.error.code !== 'NOT_FOUND') {
       throw new Error(`Expected NOT_FOUND for ext on t2 after restart, got ${JSON.stringify(extAfterRestart)}`)

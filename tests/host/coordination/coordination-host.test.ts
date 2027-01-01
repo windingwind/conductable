@@ -112,9 +112,21 @@ describe('Real-host integration and restart durability (@conductable/coordinatio
       const records = readFileSync(traceFile, 'utf8')
         .trim()
         .split('\n')
-        .map((line) => JSON.parse(line) as { phase: string; status: string })
-      expect(records.find((r) => r.phase === 'seed')?.status).toBe('PASS')
-      expect(records.find((r) => r.phase === 'verify')?.status).toBe('PASS')
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              phase: string
+              status: string
+              t3LeaseId?: string
+              persistedLeaseId?: string
+            },
+        )
+      const seedRecord = records.find((r) => r.phase === 'seed')
+      const verifyRecord = records.find((r) => r.phase === 'verify')
+      expect(seedRecord?.status).toBe('PASS')
+      expect(verifyRecord?.status).toBe('PASS')
+      expect(typeof seedRecord?.t3LeaseId === 'string' && seedRecord.t3LeaseId.length > 0).toBe(true)
+      expect(verifyRecord?.persistedLeaseId).toBe(seedRecord?.t3LeaseId)
 
       expect(existsSync(join(dshHome, 'data', 'profiles', 'coord-host-test', 'conductable-coordination', 'coordination.sqlite'))).toBe(true)
     } finally {
