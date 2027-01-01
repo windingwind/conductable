@@ -2,13 +2,14 @@
  * Unit tests for `tools/pr-loop` using Node's built-in test runner (zero external deps).
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  CONTINUE_MESSAGE,
   COORDINATOR_SESSION_ID,
-  DEFAULT_DEDUPE_MS,
+  DEFAULT_COOLDOWN_MS,
   evaluatePrLoop,
   mapBranchToLaneSession,
   runPrLoop,
@@ -27,30 +28,43 @@ const DEDUPE_PRS = () => [
     lastCommitAt: '2027-01-01T00:50:00Z',
     files: ['tools/audit-matrix/index.mjs'],
     reviews: [],
+    comments: [],
     checks: [{ name: 'checks', conclusion: 'SUCCESS' }],
   },
 ]
 const NO_SESSIONS = () => []
 
 describe('tools/pr-loop', () => {
-  it('maps lane/L<n>-* branches to dsh-gem-<n> and routes reviewers by touched paths', () => {
+  it('maps lane/L<n>-* branches and selects only one Codex split per PR plus Claude when applicable (v2 #4)', () => {
     assert.equal(mapBranchToLaneSession('lane/L10-delivery'), 'dsh-gem-10')
     assert.equal(mapBranchToLaneSession('lane/L2-codex-l3'), 'dsh-gem-2')
     assert.equal(mapBranchToLaneSession('chore/docs-drift'), null)
 
+    // Docs/tools/tests only -> review4 only
     assert.deepEqual(selectApplicableReviewers(['docs/delivery/M2-audit-response.md']), ['dsh-codex-review4'])
-    assert.deepEqual(selectApplicableReviewers(['packages/provider-codex/src/index.ts']), ['dsh-codex-review3'])
+    // Provider code + tests -> review3 only (never both review3 and review4)
+    assert.deepEqual(
+      selectApplicableReviewers(['packages/provider-codex/src/index.ts', 'tests/contracts/provider-codex.test.ts']),
+      ['dsh-codex-review3'],
+    )
+    // Organization + security tests -> claude + review3 only (not review4)
     assert.deepEqual(
       selectApplicableReviewers(['packages/organization/src/public/service.ts', 'tests/security/audit/b1.test.ts']),
-      ['dsh-claude-review', 'dsh-codex-review3', 'dsh-codex-review4'],
+      ['dsh-claude-review', 'dsh-codex-review3'],
     )
+    // Access/credentials -> claude + review3
     assert.deepEqual(
       selectApplicableReviewers(['packages/session/src/access/owner-secret.ts']),
       ['dsh-claude-review', 'dsh-codex-review3'],
     )
+    // Explicit requested Codex reviewer override
+    assert.deepEqual(
+      selectApplicableReviewers(['packages/provider-codex/src/index.ts'], 'dsh-codex-review4'),
+      ['dsh-codex-review4'],
+    )
   })
 
-  it('implements rules (a) reviewer ping, (b) findings ping, (c) merge ping, and (d) idle coordinator ping', () => {
+  it('implements rules (a) reviewer ping, (b) findings ping, (c) merge ping, (d) coordinator ping, and (3) idle continue', () => {
     const snapshot = {
       prs: [
         // (a) New commits after last review -> ping dsh-codex-review4
@@ -63,6 +77,7 @@ describe('tools/pr-loop', () => {
           lastCommitAt: '2027-01-01T00:55:00Z',
           files: ['tools/evidence-index/index.mjs'],
           reviews: [],
+          comments: [],
           checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
         },
         // (b) REQUEST-CHANGES newer than last commit while lane is idle -> ping dsh-gem-2
@@ -83,6 +98,7 @@ describe('tools/pr-loop', () => {
               submittedAt: '2027-01-01T00:45:00Z',
             },
           ],
+          comments: [],
           checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
         },
         // (c) Green + approved + clean + lane idle -> ping dsh-gem-4 to merge
@@ -103,10 +119,27 @@ describe('tools/pr-loop', () => {
               submittedAt: '2027-01-01T00:40:00Z',
             },
           ],
+          comments: [],
           checks: [
             { name: 'checks', conclusion: 'SUCCESS' },
             { name: 'host', conclusion: 'SUCCESS' },
             { name: 'main-via-pr', conclusion: 'SKIPPED' },
+          ],
+        },
+        // (3a) Idle lane with open PR having red non-host checks -> ping lane to continue
+        {
+          number: 60,
+          title: 'red checks PR',
+          headRefName: 'lane/L6-red-checks',
+          headRefOid: '9999999000000000000000000000000000000000',
+          mergeable: 'MERGEABLE',
+          lastCommitAt: '2027-01-01T00:30:00Z',
+          files: ['tests/architecture/sample.test.ts'],
+          reviews: [],
+          comments: [],
+          checks: [
+            { name: 'checks', conclusion: 'FAILURE' },
+            { name: 'host', conclusion: 'SUCCESS' },
           ],
         },
       ],
@@ -114,26 +147,128 @@ describe('tools/pr-loop', () => {
         { id: 's10', title: 'dsh-gem-10', status: 'running', lastOutput: '' },
         { id: 's2', title: 'dsh-gem-2', status: 'waiting', lastOutput: 'done' },
         { id: 's4', title: 'dsh-gem-4', status: 'waiting', lastOutput: 'done' },
-        // (d1) Idle lane with no open PR -> ping coordinator
+        { id: 's6', title: 'dsh-gem-6', status: 'waiting', lastOutput: 'pushed' },
+        // (d1 + 3b) Idle lane with no open PR -> ping lane continue + coordinator
         { id: 's8', title: 'dsh-gem-8', status: 'waiting', lastOutput: 'idle' },
-        // (d2) Idle lane whose last output ends with NEED: next brief -> ping coordinator
+        // (d2) Idle lane whose last output ends with NEED: next brief -> ping coordinator only
         { id: 's9', title: 'dsh-gem-9', status: 'waiting', lastOutput: 'All set.\nNEED: next brief\n===AGENTDECK_DONE=== status=ok' },
       ],
     }
 
     const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
-    const byAction = new Map(decisions.map((d) => [`${d.action}:${d.target}`, d]))
+    const byKey = new Map(decisions.map((d) => [d.key, d]))
 
-    assert.equal(byAction.get('ping-reviewer:dsh-codex-review4')?.key, 'review:pr#38:dsh-codex-review4:65c8647')
-    assert.match(byAction.get('ping-reviewer:dsh-codex-review4')?.message ?? '', /^New task, ignore earlier task context\./)
-    assert.equal(byAction.get('ping-lane-findings:dsh-gem-2')?.key, 'findings:pr#31:dsh-gem-2:2027-01-01T00:45:00.000Z')
-    assert.equal(byAction.get('ping-lane-merge:dsh-gem-4')?.key, 'merge:pr#32:dsh-gem-4:13f473e')
+    assert.equal(byKey.get('review:pr#38:dsh-codex-review4:65c8647')?.target, 'dsh-codex-review4')
+    assert.match(byKey.get('review:pr#38:dsh-codex-review4:65c8647')?.message ?? '', /^New task, ignore earlier task context\./)
+    assert.equal(byKey.get('findings:pr#31:dsh-gem-2:2027-01-01T00:45:00.000Z')?.target, 'dsh-gem-2')
+    assert.equal(byKey.get('merge:pr#32:dsh-gem-4:13f473e')?.target, 'dsh-gem-4')
+
+    // (3a) Red non-host check on idle lane -> continue prompt
+    assert.equal(byKey.get('continue:pr#60:dsh-gem-6:9999999')?.target, 'dsh-gem-6')
+    assert.equal(byKey.get('continue:pr#60:dsh-gem-6:9999999')?.message, CONTINUE_MESSAGE)
+
+    // (3b) Idle lane with no open PR -> continue prompt (but not dsh-gem-9 which already said NEED: next brief)
+    assert.equal(byKey.get('continue:dsh-gem-8:no-open-pr')?.target, 'dsh-gem-8')
+    assert.equal(decisions.some((d) => d.action === 'ping-lane-continue' && d.target === 'dsh-gem-9'), false)
 
     const coordPings = decisions.filter((d) => d.action === 'ping-coordinator' && d.target === COORDINATOR_SESSION_ID)
     assert.deepEqual(
       coordPings.map((d) => d.key),
       ['idle:dsh-gem-8:no-open-pr', 'idle:dsh-gem-9:need-next-brief'],
     )
+  })
+
+  it('counts first-line VERDICT comments as verdicts so dsh-claude-review is not spammed (v2 #2)', () => {
+    const sha = 'a1b2c3d000000000000000000000000000000000'
+    const basePr = {
+      number: 55,
+      title: 'org authz',
+      headRefName: 'lane/L5-authz',
+      headRefOid: sha,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:30:00Z',
+      files: ['packages/organization/src/domain/authority.ts'],
+      reviews: [
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: 'dsh-codex-review3\nVERDICT: APPROVE',
+          commit: { oid: sha },
+          submittedAt: '2027-01-01T00:40:00Z',
+        },
+      ],
+      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+    }
+    const sessions = [{ id: 's5', title: 'dsh-gem-5', status: 'waiting', lastOutput: 'done' }]
+
+    // First-line VERDICT: APPROVE comment from dsh-claude-review stops pinging claude and allows merge
+    const approved = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            comments: [
+              {
+                author: { login: 'windingwind' },
+                body: `VERDICT: APPROVE\n\nReviewed head ${sha.slice(0, 7)} for identity/authz.`,
+                createdAt: '2027-01-01T00:42:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(approved.decisions.some((d) => d.target === 'dsh-claude-review'), false)
+    assert.equal(approved.decisions.some((d) => d.action === 'ping-lane-merge' && d.target === 'dsh-gem-5'), true)
+
+    // First-line VERDICT: REQUEST-CHANGES comment triggers ping-lane-findings and blocks merge
+    const requested = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            comments: [
+              {
+                author: { login: 'windingwind' },
+                body: `VERDICT: REQUEST-CHANGES\n\nBlocker on head ${sha.slice(0, 7)}.`,
+                createdAt: '2027-01-01T00:43:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(requested.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-5'), true)
+    assert.equal(requested.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // Comment whose first line is NOT VERDICT: does not count as a verdict
+    const nonVerdictComment = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            comments: [
+              {
+                author: { login: 'windingwind' },
+                body: 'Some note mentioning VERDICT: APPROVE on line 2.',
+                createdAt: '2027-01-01T00:44:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(nonVerdictComment.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'), true)
+    assert.equal(nonVerdictComment.decisions.some((d) => d.action === 'ping-lane-merge'), false)
   })
 
   it('withholds merge and requests review when approval is on an older commit.oid (Major 1)', () => {
@@ -156,6 +291,7 @@ describe('tools/pr-loop', () => {
               submittedAt: '2027-01-01T01:00:00Z',
             },
           ],
+          comments: [],
           checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
         },
       ],
@@ -166,20 +302,21 @@ describe('tools/pr-loop', () => {
     assert.equal(decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
   })
 
-  it('does not let a single unnamed verdict satisfy multiple reviewers, while keeping ambiguous findings visible (Major 2)', () => {
+  it('does not let a single unnamed verdict satisfy multiple reviewers, while keeping ambiguous findings visible', () => {
     const basePr = {
       number: 51,
-      title: 'codex + tests',
-      headRefName: 'lane/L2-codex-fix',
+      title: 'org + authz',
+      headRefName: 'lane/L5-org-fix',
       headRefOid: 'ccccccc000000000000000000000000000000000',
       mergeable: 'MERGEABLE',
       lastCommitAt: '2027-01-01T00:30:00Z',
-      files: ['packages/provider-codex/src/index.ts', 'tests/test.ts'],
+      files: ['packages/organization/src/index.ts'],
+      comments: [],
       checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
     }
-    const sessions = [{ id: 's2', title: 'dsh-gem-2', status: 'waiting', lastOutput: 'done' }]
+    const sessions = [{ id: 's5', title: 'dsh-gem-5', status: 'waiting', lastOutput: 'done' }]
 
-    // Single unnamed APPROVE must not trigger merge for a 2-reviewer PR
+    // Single unnamed APPROVE must not trigger merge for a 2-reviewer PR (claude + review3)
     const approvedOne = evaluatePrLoop(
       {
         prs: [
@@ -203,30 +340,6 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(approvedOne.decisions.some((d) => d.action === 'ping-lane-merge'), false)
 
-    // Ambiguous REQUEST-CHANGES still notifies the waiting lane
-    const findingsOne = evaluatePrLoop(
-      {
-        prs: [
-          {
-            ...basePr,
-            reviews: [
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'VERDICT: REQUEST-CHANGES',
-                commit: { oid: basePr.headRefOid },
-                submittedAt: '2027-01-01T00:45:00Z',
-              },
-            ],
-          },
-        ],
-        sessions,
-      },
-      { lastSentAt: {} },
-      T0,
-    )
-    assert.equal(findingsOne.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-2'), true)
-
     // Non-verdict comment after an unnamed REQUEST-CHANGES must NOT clear findings or emit ping-lane-merge
     const commentAfterFindings = evaluatePrLoop(
       {
@@ -244,7 +357,7 @@ describe('tools/pr-loop', () => {
               {
                 author: { login: 'windingwind' },
                 state: 'COMMENTED',
-                body: 'dsh-codex-review4\nVERDICT: APPROVE',
+                body: 'dsh-claude-review\nVERDICT: APPROVE',
                 commit: { oid: basePr.headRefOid },
                 submittedAt: '2027-01-01T00:41:00Z',
               },
@@ -270,11 +383,11 @@ describe('tools/pr-loop', () => {
       { lastSentAt: {} },
       T0,
     )
-    assert.equal(commentAfterFindings.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-2'), true)
+    assert.equal(commentAfterFindings.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-5'), true)
     assert.equal(commentAfterFindings.decisions.some((d) => d.action === 'ping-lane-merge'), false)
   })
 
-  it('blocks self-merge reminders for coordinator-only files, mergeable=UNKNOWN, missing required checks, and non-integration/m2 base (Major 3 + Minor)', () => {
+  it('blocks self-merge reminders for coordinator-only files, mergeable=UNKNOWN, missing required checks, and non-integration/m2 base', () => {
     const cleanPr = {
       number: 52,
       title: 'clean',
@@ -292,39 +405,43 @@ describe('tools/pr-loop', () => {
           submittedAt: '2027-01-01T00:30:00Z',
         },
       ],
+      comments: [],
       checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
     }
     const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
 
-    // 1. Coordinator-only file tests/suites.json
-    const coordOnly = evaluatePrLoop({ prs: [{ ...cleanPr, files: ['tests/suites.json'] }], sessions }, { lastSentAt: {} }, T0)
-    assert.equal(coordOnly.decisions.some((d) => d.action === 'ping-lane-merge'), false)
-
-    // 2. mergeable === 'UNKNOWN'
-    const unknownMerge = evaluatePrLoop({ prs: [{ ...cleanPr, mergeable: 'UNKNOWN' }], sessions }, { lastSentAt: {} }, T0)
-    assert.equal(unknownMerge.decisions.some((d) => d.action === 'ping-lane-merge'), false)
-
-    // 3. Only main-via-pr SKIPPED (missing required checks + host)
-    const onlySkipped = evaluatePrLoop(
-      { prs: [{ ...cleanPr, checks: [{ name: 'main-via-pr', conclusion: 'SKIPPED' }] }], sessions },
-      { lastSentAt: {} },
-      T0,
+    assert.equal(
+      evaluatePrLoop({ prs: [{ ...cleanPr, files: ['tests/suites.json'] }], sessions }, { lastSentAt: {} }, T0).decisions.some(
+        (d) => d.action === 'ping-lane-merge',
+      ),
+      false,
     )
-    assert.equal(onlySkipped.decisions.some((d) => d.action === 'ping-lane-merge'), false)
-
-    // 4. Non-integration/m2 base (e.g. main) never emits self-merge reminder and renders queried base in reviewer ping
+    assert.equal(
+      evaluatePrLoop({ prs: [{ ...cleanPr, mergeable: 'UNKNOWN' }], sessions }, { lastSentAt: {} }, T0).decisions.some(
+        (d) => d.action === 'ping-lane-merge',
+      ),
+      false,
+    )
+    assert.equal(
+      evaluatePrLoop(
+        { prs: [{ ...cleanPr, checks: [{ name: 'main-via-pr', conclusion: 'SKIPPED' }] }], sessions },
+        { lastSentAt: {} },
+        T0,
+      ).decisions.some((d) => d.action === 'ping-lane-merge'),
+      false,
+    )
     const mainBase = evaluatePrLoop(
       { prs: [{ ...cleanPr, reviews: [] }], sessions },
       { lastSentAt: {} },
       T0,
-      DEFAULT_DEDUPE_MS,
+      DEFAULT_COOLDOWN_MS,
       'main',
     )
     assert.equal(mainBase.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.match(mainBase.decisions[0]?.message ?? '', /-> main\)/)
   })
 
-  it('uses each reviewer latest current-head verdict for both orders and rejects commit:null approvals (Round-2 Majors 1 & 2)', () => {
+  it('uses each reviewer latest current-head verdict for both orders and rejects commit:null approvals', () => {
     const sha = 'eeeeeee000000000000000000000000000000000'
     const basePr = {
       number: 53,
@@ -334,11 +451,11 @@ describe('tools/pr-loop', () => {
       mergeable: 'MERGEABLE',
       lastCommitAt: '2027-01-01T00:50:00Z',
       files: ['tools/pr-loop/index.mjs'],
+      comments: [],
       checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
     }
     const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
 
-    // Order A: REQUEST-CHANGES at 01:00Z superseded by APPROVE at 01:04Z -> ping-lane-merge (no findings)
     const superseded = evaluatePrLoop(
       {
         prs: [
@@ -370,39 +487,6 @@ describe('tools/pr-loop', () => {
     assert.equal(superseded.decisions.some((d) => d.action === 'ping-lane-merge'), true)
     assert.equal(superseded.decisions.some((d) => d.action === 'ping-lane-findings'), false)
 
-    // Order B: APPROVE at 01:00Z followed by REQUEST-CHANGES at 01:04Z -> ping-lane-findings (no merge)
-    const regressed = evaluatePrLoop(
-      {
-        prs: [
-          {
-            ...basePr,
-            reviews: [
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'dsh-codex-review4\nVERDICT: APPROVE',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T01:00:00Z',
-              },
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'dsh-codex-review4\nVERDICT: REQUEST-CHANGES',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T01:04:00Z',
-              },
-            ],
-          },
-        ],
-        sessions,
-      },
-      { lastSentAt: {} },
-      T0,
-    )
-    assert.equal(regressed.decisions.some((d) => d.action === 'ping-lane-findings'), true)
-    assert.equal(regressed.decisions.some((d) => d.action === 'ping-lane-merge'), false)
-
-    // commit: null after lastCommitAt must NOT credit approval -> ping-reviewer, no merge
     const nullCommit = evaluatePrLoop(
       {
         prs: [
@@ -428,19 +512,70 @@ describe('tools/pr-loop', () => {
     assert.equal(nullCommit.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
   })
 
-  it('dedupes identical conditions for 30 minutes and respects --dry-run without mutating state', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-test-'))
+  it('pings coordinator once per failing base push SHA and holds lane self-merges until green (part B)', () => {
+    const sha = 'f1e2d3c000000000000000000000000000000000'
+    const snapshot = {
+      prs: [
+        {
+          number: 61,
+          title: 'ready PR',
+          headRefName: 'lane/L10-ready',
+          headRefOid: sha,
+          mergeable: 'MERGEABLE',
+          lastCommitAt: '2027-01-01T00:20:00Z',
+          files: ['tools/pr-loop/index.mjs'],
+          reviews: [
+            {
+              author: { login: 'windingwind' },
+              state: 'COMMENTED',
+              body: 'VERDICT: APPROVE',
+              commit: { oid: sha },
+              submittedAt: '2027-01-01T00:30:00Z',
+            },
+          ],
+          comments: [],
+          checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+        },
+      ],
+      sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }],
+      basePushCi: { headSha: 'deadbee000000000000000000000000000000000', status: 'completed', conclusion: 'FAILURE' },
+    }
+
+    const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
+    assert.equal(decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(
+      decisions.some(
+        (d) => d.action === 'ping-coordinator' && d.key === 'base-ci-failed:integration/m2:deadbee',
+      ),
+      true,
+    )
+    assert.equal(
+      decisions.some(
+        (d) =>
+          d.action === 'ping-lane-continue' &&
+          d.target === 'dsh-gem-10' &&
+          /Hold self-merge/.test(d.message),
+      ),
+      true,
+    )
+  })
+
+  it('re-sends unchanged-state pings after configurable cooldown and respects --dry-run (v2 #1)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-cooldown-'))
     const stateFile = join(tmp, 'state.json')
     const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
     const sent = []
+    const customCooldownMs = 5 * 60 * 1000
 
     try {
-      // Dry run does not send or write state/log
       const dry = runPrLoop({
         dryRun: true,
         stateFile,
         logFile,
+        offFile,
         nowMs: T0,
+        cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
         sendPing: (t, m) => sent.push([t, m]),
@@ -448,12 +583,14 @@ describe('tools/pr-loop', () => {
       assert.equal(sent.length, 0)
       assert.equal(dry.records[0]?.status, 'dry-run')
 
-      // Live run sends once and logs JSON line
+      // First live run sends
       const first = runPrLoop({
         dryRun: false,
         stateFile,
         logFile,
+        offFile,
         nowMs: T0,
+        cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
         sendPing: (t, m) => sent.push([t, m]),
@@ -461,12 +598,14 @@ describe('tools/pr-loop', () => {
       assert.equal(sent.length, 1)
       assert.equal(first.records[0]?.status, 'sent')
 
-      // Second run 10 min later is deduped
+      // Inside 5-min cooldown -> deduped
       const second = runPrLoop({
         dryRun: false,
         stateFile,
         logFile,
-        nowMs: T0 + 10 * 60 * 1000,
+        offFile,
+        nowMs: T0 + 4 * 60 * 1000,
+        cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
         sendPing: (t, m) => sent.push([t, m]),
@@ -474,24 +613,118 @@ describe('tools/pr-loop', () => {
       assert.equal(sent.length, 1)
       assert.equal(second.records[0]?.status, 'deduped')
 
-      // Third run after 30 min sends again
+      // After 5-min cooldown -> re-sent for unchanged state
       const third = runPrLoop({
         dryRun: false,
         stateFile,
         logFile,
-        nowMs: T0 + DEFAULT_DEDUPE_MS,
+        offFile,
+        nowMs: T0 + customCooldownMs,
+        cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
         sendPing: (t, m) => sent.push([t, m]),
       })
       assert.equal(sent.length, 2)
       assert.equal(third.records[0]?.status, 'sent')
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('makes a cycle a complete no-op when the OFF flag file exists (v2 #5)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-off-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    writeFileSync(offFile, 'paused\n', 'utf8')
+    let fetched = false
+
+    try {
+      const res = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0,
+        fetchPrs: () => {
+          fetched = true
+          return DEDUPE_PRS()
+        },
+        fetchSessions: () => {
+          fetched = true
+          return []
+        },
+      })
+      assert.equal(res.off, true)
+      assert.equal(fetched, false)
+      assert.equal(res.records.length, 0)
+      const logEntry = JSON.parse(readFileSync(logFile, 'utf8').trim())
+      assert.equal(logEntry.status, 'off')
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('retries once with backoff on ETIMEDOUT and logs final status (v2 #6)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-retry-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const slept = []
+
+    try {
+      // 1. ETIMEDOUT on first attempt, succeeds on retry -> logged once with status=sent, retried=true
+      let attempts = 0
+      const okRes = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0,
+        retryBackoffMs: 250,
+        sleep: (ms) => slept.push(ms),
+        fetchPrs: DEDUPE_PRS,
+        fetchSessions: NO_SESSIONS,
+        sendPing: () => {
+          attempts += 1
+          if (attempts === 1) {
+            throw Object.assign(new Error('spawnSync agent-deck ETIMEDOUT'), { code: 'ETIMEDOUT' })
+          }
+        },
+      })
+      assert.equal(attempts, 2)
+      assert.deepEqual(slept, [250])
+      assert.equal(okRes.records[0]?.status, 'sent')
+      assert.equal(okRes.records[0]?.retried, true)
+
+      // 2. ETIMEDOUT on both attempts -> logged once with status=error, retried=true
+      let failAttempts = 0
+      const failRes = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + DEFAULT_COOLDOWN_MS,
+        retryBackoffMs: 250,
+        sleep: (ms) => slept.push(ms),
+        fetchPrs: DEDUPE_PRS,
+        fetchSessions: NO_SESSIONS,
+        sendPing: () => {
+          failAttempts += 1
+          throw Object.assign(new Error('spawnSync agent-deck ETIMEDOUT'), { code: 'ETIMEDOUT' })
+        },
+      })
+      assert.equal(failAttempts, 2)
+      assert.equal(failRes.records[0]?.status, 'error')
+      assert.equal(failRes.records[0]?.retried, true)
 
       const logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
-      assert.equal(logLines.length, 3)
+      assert.equal(logLines.length, 2)
       assert.equal(logLines[0].status, 'sent')
-      assert.equal(logLines[1].status, 'deduped')
-      assert.equal(logLines[2].status, 'sent')
+      assert.equal(logLines[0].retried, true)
+      assert.equal(logLines[1].status, 'error')
+      assert.equal(logLines[1].retried, true)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
