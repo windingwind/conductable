@@ -1,0 +1,17 @@
+{
+  "requirement": "R01",
+  "test": "PROV-01",
+  "status": "FAIL",
+  "mode": "real",
+  "conductableCommit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "versions": {
+    "dsh": "0.4.1-alpha.1",
+    "node": "v24.21.0"
+  },
+  "environment": {
+    "os": "darwin",
+    "arch": "arm64",
+    "node": "v24.21.0"
+  },
+  "recordedAt": "2026-12-31T20:00:00.000Z"
+}
