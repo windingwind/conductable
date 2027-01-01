@@ -18,4 +18,6 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0007](0007-host-bound-identity.md) | Host-bound identity, scoped authority and v1 contract alignment | Accepted (owner D298) |
 | [0008](0008-e2e-scenario-drivers-and-evidence.md) | Wave-2 E01/E02/E05 scenario drivers and evidence-index integration | Proposed |
 | [0009](0009-ui-and-extension-examples.md) | Wave-2 DSH UI, authorized remote surface, and extension examples | Proposed (owner approval required) |
+| [0011](0011-conductor-and-decisions.md) | Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`) | Proposed |
 | [0012](0012-restart-recovery-order.md) | Real-host restart recovery order and observable startup gates (REC-01) | Proposed |
+| [0014](0014-install-upgrade-packaged-desktop.md) | Packaged DSH Desktop install, upgrade, and rollback gate (INSTALL-01) | Proposed (owner approval required) |
