@@ -14,13 +14,13 @@ Source: owner directive D303 (2027-01-01, lane self-merge and pr-loop; kept with
    - Fix a Minor when it is cheap; otherwise record it in the PR body.
 4. **Merge it yourself** only when ALL of these hold:
    - Every required CI check is green on the current head, including `host`. A red `host` check is a failure to investigate, never one to retry until it passes.
-   - The latest verdict of every reviewer you asked is APPROVE or has no open Blocker/Major. That verdict must be on the current head, or the only delta since is a merge of integration/m2.
+   - The latest verdict of every reviewer you asked is APPROVE or has no open Blocker/Major. That verdict must be on the current head. The one exception is when the only delta since the verdict is a conflict-free merge of integration/m2: `git show --remerge-diff <merge-commit>` prints nothing. A merge in which you resolved conflicts needs a re-review of that delta.
    - No NEED: to the coordinator about this PR is unresolved.
    - The PR changes only files on your lane's ownership list.
    - Merge with `gh pr merge <N> --squash --match-head-commit <head>`.
    - Never force-push. Never push to integration/m2 or main directly.
 5. **Coordinator-only changes.** The coordinator merges these, so write NEED: instead of merging:
-   - the gate files tests/pending-gates.json and tests/suites.json, anything under .github/, and the architecture boundary gate scripts and tests (D300b: needs a Codex APPROVE that names the gate change);
+   - the gate files tests/pending-gates.json and tests/suites.json, anything under .github/, and the architecture boundary gate scripts and tests (D300b: needs a Codex APPROVE that names the gate change, plus the post-merge audit by dsh-audit at the Integration Candidate);
    - packages/api-v1 (the contract).
 6. **Main is unchanged.** The coordinator builds the M2 Integration Candidate, the joint gates and the independent review (dsh-audit) come next, and then one squash PR goes to main.
 7. **After a merge:**
