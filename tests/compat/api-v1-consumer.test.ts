@@ -91,19 +91,29 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
   let comp01Meta: Record<string, unknown> = {}
 
   afterAll(() => {
-    const status = comp01Passed === 2 ? 'PASS' : 'FAIL'
+    // Current-build packed-tarball round trip is development evidence; true frozen-RC compatibility
+    // without recompiling against a previously frozen RC baseline remains NOT_VERIFIED until R1 freeze.
+    const roundTripPassed = comp01Passed === 3
+    const status = roundTripPassed ? 'NOT_VERIFIED' : 'FAIL'
     emitCompatEvidence({
       requirement: 'R07',
       test: 'COMP-01',
       status,
       command: 'corepack pnpm test:compat',
       expected: {
-        frozenRcTarballVerifiedBySha256: true,
-        preCompiledConsumerRunsWithoutRecompile: true,
+        frozenBaselineRequired: true,
+        devRoundTripTarballVerifiedBySha256: true,
+        mismatchedVersionRejected: true,
         deepInternalImportsRejected: true,
       },
-      actual: { passedCases: comp01Passed, expectedCases: 2, ...comp01Meta },
-      notes: 'Frozen-RC @conductable/api-v1 tarball generated via scripts/compat/build-rc-fixture.mjs and pinned by reportSha256 + tarball SHA-256 (see fixtures/legacy-plugins/README.md).',
+      actual: {
+        frozenBaselinePresent: false,
+        devRoundTripStatus: roundTripPassed ? 'PASS' : 'FAIL',
+        passedCases: comp01Passed,
+        expectedCases: 3,
+        ...comp01Meta,
+      },
+      notes: 'Development round-trip against freshly packed @conductable/api-v1@0.0.0 passed (SHA-256 + version/name checks + deep-import rejection). Frozen-RC status stays NOT_VERIFIED until an independently frozen RC baseline tarball and pre-compiled consumer exist.',
     })
   })
 
@@ -177,6 +187,21 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
     )
     expect(nodeRes.status).not.toBe(0)
     expect(nodeRes.stderr).toContain('ERR_PACKAGE_PATH_NOT_EXPORTED')
+    comp01Passed += 1
+  })
+
+  it('rejects a package version mismatch against the pinned RC fixture descriptor', () => {
+    mkdirSync(TMP_BASE, { recursive: true })
+    const outDir = mkdtempSync(join(TMP_BASE, 'compat-version-mismatch-'))
+    createdDirs.push(outDir)
+
+    expect(() =>
+      buildFrozenRcFixture({
+        repoRoot: ROOT,
+        outDir,
+        specOverride: { packageVersion: '0.0.1' },
+      }),
+    ).toThrow(/Frozen RC package version mismatch: expected 0\.0\.1, got 0\.0\.0/)
     comp01Passed += 1
   })
 })

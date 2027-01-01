@@ -46,17 +46,29 @@ export function loadRcFixtureSpec(repoRoot) {
 }
 
 /**
- * Packs `packages/api-v1`, verifies the API surface digest against the pinned RC descriptor,
- * writes `SHA256SUMS` + `fixture-manifest.json`, and compiles the external RC consumer against
- * the extracted packed tarball.
+ * Packs `packages/api-v1`, verifies `name`, `version`, `exports`, and the declaration report digest
+ * against the pinned RC descriptor, writes `SHA256SUMS` + `fixture-manifest.json`, and compiles
+ * the external RC consumer against the extracted packed tarball.
  *
- * @param {{ repoRoot: string, outDir: string }} opts
+ * @param {{ repoRoot: string, outDir: string, specOverride?: Record<string, unknown> }} opts
  */
 export function buildFrozenRcFixture(opts) {
   const repoRoot = resolve(opts.repoRoot)
   const outDir = resolve(opts.outDir)
   const apiPkgDir = join(repoRoot, 'packages/api-v1')
-  const spec = loadRcFixtureSpec(repoRoot)
+  const spec = opts.specOverride ? { ...loadRcFixtureSpec(repoRoot), ...opts.specOverride } : loadRcFixtureSpec(repoRoot)
+
+  const pkgJson = JSON.parse(readFileSync(join(apiPkgDir, 'package.json'), 'utf8'))
+  if (pkgJson.name !== spec.packageName) {
+    throw new Error(
+      `Frozen RC package name mismatch: expected ${spec.packageName}, got ${pkgJson.name}`,
+    )
+  }
+  if (pkgJson.version !== spec.packageVersion) {
+    throw new Error(
+      `Frozen RC package version mismatch: expected ${spec.packageVersion}, got ${pkgJson.version}`,
+    )
+  }
 
   const apiReport = buildApiReport(apiPkgDir)
   const actualReportSha256 = sha256Hex(apiReport)
@@ -67,7 +79,6 @@ export function buildFrozenRcFixture(opts) {
     )
   }
 
-  const pkgJson = JSON.parse(readFileSync(join(apiPkgDir, 'package.json'), 'utf8'))
   const actualExports = Object.keys(pkgJson.exports ?? {}).toSorted()
   if (JSON.stringify(actualExports) !== JSON.stringify([...spec.expectedExports].toSorted())) {
     throw new Error(
@@ -100,7 +111,13 @@ export function buildFrozenRcFixture(opts) {
 
   const consumerDir = join(outDir, 'consumer')
   cpSync(join(repoRoot, spec.consumerDir), consumerDir, { recursive: true })
-  extractTarballToNodeModules(tarballPath, consumerDir, spec.packageName)
+  const extractedDir = extractTarballToNodeModules(tarballPath, consumerDir, spec.packageName)
+  const extractedPkg = JSON.parse(readFileSync(join(extractedDir, 'package.json'), 'utf8'))
+  if (extractedPkg.name !== spec.packageName || extractedPkg.version !== spec.packageVersion) {
+    throw new Error(
+      `Extracted tarball manifest mismatch: expected ${spec.packageName}@${spec.packageVersion}, got ${extractedPkg.name}@${extractedPkg.version}`,
+    )
+  }
 
   const tscBin = join(repoRoot, 'node_modules/.bin/tsc')
   const tscRes = spawnSync(tscBin, ['-p', join(consumerDir, 'tsconfig.json')], { encoding: 'utf8' })
@@ -152,7 +169,14 @@ export function runPreCompiledConsumerAgainstTarball(opts) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const outDir = resolve(process.argv[2] ?? 'artifacts/tmp/frozen-rc-fixture')
   const built = buildFrozenRcFixture({ repoRoot: resolve('.'), outDir })
+  runPreCompiledConsumerAgainstTarball({
+    consumerDir: built.consumerDir,
+    compiledEntry: built.compiledEntry,
+    tarballPath: built.tarballPath,
+    expectedSha256: built.sha256,
+    packageName: built.packageName,
+  })
   process.stdout.write(
-    `Built frozen-RC fixture ${built.fixtureId}: ${built.tarball} (${built.bytes} bytes, sha256=${built.sha256.slice(0, 12)}...) -> ${outDir}\n`,
+    `Built and verified RC fixture ${built.fixtureId}: ${built.tarball} (${built.bytes} bytes, sha256=${built.sha256.slice(0, 12)}...) -> ${outDir}\n`,
   )
 }
