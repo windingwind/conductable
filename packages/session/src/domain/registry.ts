@@ -138,11 +138,12 @@ export class ProviderRegistry {
       if (disposed) return
       disposed = true
       const current = this.active.get(spec.id)
-      if (current && current.entry.epoch === epoch) {
+      const wasActive = current !== undefined && current.entry.epoch === epoch
+      if (wasActive) {
         this.active.delete(spec.id)
       }
       disposeSub()
-      onDispose?.(spec.id, epoch)
+      if (wasActive) onDispose?.(spec.id, epoch)
     }
   }
 

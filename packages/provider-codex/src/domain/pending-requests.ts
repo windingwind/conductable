@@ -24,6 +24,10 @@ export interface TrackedServerRequest {
   readonly wireId: RequestId
   /** Codex App Server request method name. */
   readonly method: ServerRequest['method']
+  /** Optional native turn identifier associated with this request (for restart evidence matching). */
+  readonly turnId?: string
+  /** Optional native item identifier associated with this request (for restart evidence matching). */
+  readonly itemId?: string
   /** Question IDs for `item/tool/requestUserInput` requests, if applicable. */
   readonly questionIds?: readonly string[]
   /** Normalized v1 pending request exposed in observations and events. */
@@ -114,6 +118,10 @@ export function mapServerRequestToPending(
       ? request.params.questions.map((q) => q.id)
       : undefined
 
+  const params = request.params as Record<string, unknown>
+  const turnId = typeof params['turnId'] === 'string' && params['turnId'].length > 0 ? params['turnId'] : undefined
+  const itemId = typeof params['itemId'] === 'string' && params['itemId'].length > 0 ? params['itemId'] : undefined
+
   const pending: PendingRequest = {
     nativeRequestId: encodeWireRequestId(request.id),
     sessionRef,
@@ -128,6 +136,8 @@ export function mapServerRequestToPending(
   return {
     wireId: request.id,
     method: request.method,
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(itemId !== undefined ? { itemId } : {}),
     ...(questionIds !== undefined ? { questionIds } : {}),
     pending,
   }
