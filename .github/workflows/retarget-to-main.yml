@@ -8,8 +8,11 @@ on:
   pull_request:
     types: [edited]
 
+# The called ci.yml's main-via-pr job declares pull-requests: read; GitHub validates nested job
+# permissions against the caller before execution, so the caller grants it (still read-only).
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   ci:
