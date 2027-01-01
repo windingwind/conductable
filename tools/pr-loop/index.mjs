@@ -108,20 +108,15 @@ function reviewMatchesReviewer(review, reviewer, applicableReviewers) {
 }
 
 /**
- * Returns true if a review applies to the PR's current head commit.
- * When `review.commit.oid` is present, it MUST equal `headRefOid` regardless of timestamp.
- * @param {{ commit?: { oid?: string } | null, submittedAt: string }} review
+ * Returns true if a review applies to the PR's exact current head commit.
+ * Requires a non-empty `review.commit.oid === headRefOid` (no timestamp fallback when commit is null).
+ * @param {{ commit?: { oid?: string } | null }} review
  * @param {string} headRefOid
- * @param {number} lastCommitMs
  * @returns {boolean}
  */
-function reviewCoversCurrentHead(review, headRefOid, lastCommitMs) {
+function reviewCoversCurrentHead(review, headRefOid) {
   const reviewOid = typeof review.commit?.oid === 'string' ? review.commit.oid.trim() : ''
-  if (reviewOid.length > 0 && headRefOid.length > 0) {
-    return reviewOid === headRefOid
-  }
-  const submittedMs = Date.parse(review.submittedAt)
-  return Number.isFinite(submittedMs) && (!Number.isFinite(lastCommitMs) || submittedMs >= lastCommitMs)
+  return reviewOid.length > 0 && headRefOid.length > 0 && reviewOid === headRefOid
 }
 
 /**
@@ -204,29 +199,22 @@ export function evaluatePrLoop(
 
   for (const pr of snapshot.prs) {
     const shortHead = pr.headRefOid.slice(0, 7)
-    const lastCommitMs = Date.parse(pr.lastCommitAt)
     const laneTitle = mapBranchToLaneSession(pr.headRefName)
     if (laneTitle) lanesWithOpenPr.add(laneTitle)
     const laneSession = laneTitle ? sessionByTitle.get(laneTitle) : undefined
     const laneIdle = laneSession?.status === 'waiting'
     const reviewers = selectApplicableReviewers(pr.files)
 
-    // (a) Commits newer than latest review of an applicable reviewer -> ping reviewer
+    // (a) Current head awaiting review from any applicable reviewer -> ping reviewer
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
-
-    // Keep unattributed/ambiguous REQUEST-CHANGES findings visible for rule (b)
-    for (const review of pr.reviews) {
-      if (classifyReviewVerdict(review) !== 'request-changes') continue
-      if (!reviewCoversCurrentHead(review, pr.headRefOid, lastCommitMs)) continue
-      const ms = Date.parse(review.submittedAt)
-      if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
-    }
+    const attributedReviews = new Set()
 
     for (const reviewer of reviewers) {
       const matching = pr.reviews
-        .filter((r) => reviewMatchesReviewer(r, reviewer, reviewers) && reviewCoversCurrentHead(r, pr.headRefOid, lastCommitMs))
+        .filter((r) => reviewMatchesReviewer(r, reviewer, reviewers) && reviewCoversCurrentHead(r, pr.headRefOid))
         .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
+      for (const r of matching) attributedReviews.add(r)
       const latest = matching.at(-1)
 
       if (!latest) {
@@ -241,10 +229,25 @@ export function evaluatePrLoop(
         })
       } else {
         const verdict = classifyReviewVerdict(latest)
-        if (verdict !== 'approve') {
+        if (verdict === 'request-changes') {
+          allReviewersApprovedCurrentHead = false
+          const ms = Date.parse(latest.submittedAt)
+          if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
+        } else if (verdict !== 'approve') {
           allReviewersApprovedCurrentHead = false
         }
       }
+    }
+
+    // Retain unresolved unattributed/ambiguous REQUEST-CHANGES on the current head
+    const unattributed = pr.reviews
+      .filter((r) => !attributedReviews.has(r) && reviewCoversCurrentHead(r, pr.headRefOid))
+      .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
+    const latestUnattributed = unattributed.at(-1)
+    if (latestUnattributed && classifyReviewVerdict(latestUnattributed) === 'request-changes') {
+      allReviewersApprovedCurrentHead = false
+      const ms = Date.parse(latestUnattributed.submittedAt)
+      if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
     }
 
     // (b) Findings newer than last commit while lane session is idle -> ping lane

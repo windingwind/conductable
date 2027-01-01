@@ -79,6 +79,7 @@ describe('tools/pr-loop', () => {
               author: { login: 'windingwind' },
               state: 'COMMENTED',
               body: 'VERDICT: REQUEST-CHANGES\nMajor 1...',
+              commit: { oid: '1e904c2000000000000000000000000000000000' },
               submittedAt: '2027-01-01T00:45:00Z',
             },
           ],
@@ -98,6 +99,7 @@ describe('tools/pr-loop', () => {
               author: { login: 'windingwind' },
               state: 'COMMENTED',
               body: 'VERDICT: APPROVE',
+              commit: { oid: '13f473e000000000000000000000000000000000' },
               submittedAt: '2027-01-01T00:40:00Z',
             },
           ],
@@ -274,6 +276,110 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(mainBase.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.match(mainBase.decisions[0]?.message ?? '', /-> main\)/)
+  })
+
+  it('uses each reviewer latest current-head verdict for both orders and rejects commit:null approvals (Round-2 Majors 1 & 2)', () => {
+    const sha = 'eeeeeee000000000000000000000000000000000'
+    const basePr = {
+      number: 53,
+      title: 'tools fix',
+      headRefName: 'lane/L10-tools',
+      headRefOid: sha,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:50:00Z',
+      files: ['tools/pr-loop/index.mjs'],
+      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+    }
+    const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
+
+    // Order A: REQUEST-CHANGES at 01:00Z superseded by APPROVE at 01:04Z -> ping-lane-merge (no findings)
+    const superseded = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: REQUEST-CHANGES',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T01:00:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T01:04:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(superseded.decisions.some((d) => d.action === 'ping-lane-merge'), true)
+    assert.equal(superseded.decisions.some((d) => d.action === 'ping-lane-findings'), false)
+
+    // Order B: APPROVE at 01:00Z followed by REQUEST-CHANGES at 01:04Z -> ping-lane-findings (no merge)
+    const regressed = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T01:00:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: REQUEST-CHANGES',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T01:04:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(regressed.decisions.some((d) => d.action === 'ping-lane-findings'), true)
+    assert.equal(regressed.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // commit: null after lastCommitAt must NOT credit approval -> ping-reviewer, no merge
+    const nullCommit = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: APPROVE',
+                commit: null,
+                submittedAt: '2027-01-01T01:00:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(nullCommit.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(nullCommit.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
   })
 
   it('dedupes identical conditions for 30 minutes and respects --dry-run without mutating state', () => {
