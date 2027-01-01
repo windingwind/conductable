@@ -79,8 +79,8 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
     const ok = verifyNativeApprovalPayloadAndDigest(validTraces, '0', 'l3-approval-target', 'L3-BOUND-APPROVAL')
     expect(ok.ok).toBe(true)
     if (ok.ok) {
-      expect(ok.digestSensitiveToTo).toBe(true)
-      expect(ok.digestSensitiveToBody).toBe(true)
+      expect(ok.mapperDigestSensitiveToTo).toBe(true)
+      expect(ok.mapperDigestSensitiveToBody).toBe(true)
     }
 
     const missingArgsTraces = [

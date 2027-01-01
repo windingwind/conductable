@@ -40,9 +40,9 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
     const expected = {
       codexVersion: PINNED_CODEX_VERSION,
       nativePayloadCarriesArgs: true,
-      digestSensitiveToTo: true,
-      digestSensitiveToBody: true,
-      mutatedArgDigestRejected: true,
+      mapperDigestSensitiveToTo: true,
+      mapperDigestSensitiveToBody: true,
+      digestMismatchRejected: true,
       wrongGenerationRejected: true,
       sideEffectsBeforeApproval: 0,
       exactApprovalAccepted: true,
@@ -144,20 +144,20 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
         actual['bindingLimitation'] = bindingCheck.reason
         throw new L3ProbeError('MISSING_APPROVAL_ARGS', bindingCheck.reason)
       }
-      actual['digestSensitiveToTo'] = bindingCheck.digestSensitiveToTo
-      actual['digestSensitiveToBody'] = bindingCheck.digestSensitiveToBody
-      expect(bindingCheck.digestSensitiveToTo).toBe(true)
-      expect(bindingCheck.digestSensitiveToBody).toBe(true)
+      actual['mapperDigestSensitiveToTo'] = bindingCheck.mapperDigestSensitiveToTo
+      actual['mapperDigestSensitiveToBody'] = bindingCheck.mapperDigestSensitiveToBody
+      expect(bindingCheck.mapperDigestSensitiveToTo).toBe(true)
+      expect(bindingCheck.mapperDigestSensitiveToBody).toBe(true)
 
       const badDigest = await provider.execute(ref, {
         kind: 'resolveRequest',
         requestId: asRequestId('l3-ab-bad-digest'),
         nativeRequestId: pending.nativeRequestId,
-        actionDigest: bindingCheck.mutatedToDigest,
+        actionDigest: `${pending.actionDigest}-mismatch`,
         generation: pending.generation,
         decision: { action: 'approve', decisionId: 'dec-bad-digest' },
       })
-      actual['mutatedArgDigestRejected'] = badDigest.status === 'rejected' && badDigest.error?.code === 'CONFLICT'
+      actual['digestMismatchRejected'] = badDigest.status === 'rejected' && badDigest.error?.code === 'CONFLICT'
       expect(badDigest.status).toBe('rejected')
       expect(badDigest.error?.code).toBe('CONFLICT')
 

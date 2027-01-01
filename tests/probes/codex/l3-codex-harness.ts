@@ -10,14 +10,16 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { relative, resolve } from 'node:path'
+import { nowIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
 import {
   asProviderInstanceId,
   type RuntimeEventV1,
 } from '../../../packages/api-v1/src/session/index.js'
 import {
-  computeActionDigest,
   encodeWireRequestId,
+  mapServerRequestToPending,
 } from '../../../packages/provider-codex/src/domain/pending-requests.js'
+import type { ServerRequest } from '../../../packages/provider-codex/src/infra/protocol/ServerRequest.js'
 import {
   CodexRuntimeProvider,
   spawnCodexAppServer,
@@ -196,13 +198,12 @@ export function checkL3CodexPreflight(
   return { ready: true, testCodexHome, versions }
 }
 
-/** Result of inspecting a native MCP approval request for argument presence and digest sensitivity. */
+/** Result of inspecting a native MCP approval request for argument presence and mapper digest sensitivity. */
 export type NativeApprovalBindingCheck =
   | {
       readonly ok: true
-      readonly digestSensitiveToTo: boolean
-      readonly digestSensitiveToBody: boolean
-      readonly mutatedToDigest: string
+      readonly mapperDigestSensitiveToTo: boolean
+      readonly mapperDigestSensitiveToBody: boolean
     }
   | {
       readonly ok: false
@@ -211,8 +212,9 @@ export type NativeApprovalBindingCheck =
 
 /**
  * Verifies that the captured native `mcpServer/elicitation/request` frame carries the intended
- * `to` and `body` tool arguments and that `computeActionDigest` changes when mutating either key
- * argument alone under the same method and incarnation.
+ * `to` and `body` tool arguments, and runs the original plus single-field variants through
+ * `mapServerRequestToPending` under one fixed incarnation to prove the provider mapper retains
+ * and hashes both arguments.
  */
 export function verifyNativeApprovalPayloadAndDigest(
   rawTraces: readonly TraceFrame[],
@@ -244,25 +246,33 @@ export function verifyNativeApprovalPayloadAndDigest(
     return { ok: false, reason: `Native approval payload body does not contain ${expectedBodyFragment}` }
   }
 
-  const incarnation = 'binding-sensitivity-check'
-  const method = 'mcpServer/elicitation/request'
-  const baseDigest = computeActionDigest(method, params, incarnation)
-  const mutatedToParams = {
-    ...params,
-    _meta: { ...meta, tool_params: { ...toolParams, to: `${expectedTo}-other` } },
-  }
-  const mutatedBodyParams = {
-    ...params,
-    _meta: { ...meta, tool_params: { ...toolParams, body: `${toolParams['body']}-other` } },
-  }
-  const mutatedToDigest = computeActionDigest(method, mutatedToParams, incarnation)
-  const mutatedBodyDigest = computeActionDigest(method, mutatedBodyParams, incarnation)
+  const providerId = asProviderInstanceId('codex:l3-binding-check')
+  const fixedIncarnation = 'fixed-binding-sensitivity-incarnation'
+  const ts = nowIsoTimestamp()
+  const baseReq = frame as unknown as ServerRequest
+  const mutatedToReq = {
+    ...frame,
+    params: {
+      ...params,
+      _meta: { ...meta, tool_params: { ...toolParams, to: `${expectedTo}-other` } },
+    },
+  } as unknown as ServerRequest
+  const mutatedBodyReq = {
+    ...frame,
+    params: {
+      ...params,
+      _meta: { ...meta, tool_params: { ...toolParams, body: `${toolParams['body']}-other` } },
+    },
+  } as unknown as ServerRequest
+
+  const baseDigest = mapServerRequestToPending(providerId, 1, baseReq, ts, fixedIncarnation).pending.actionDigest
+  const mutatedToDigest = mapServerRequestToPending(providerId, 1, mutatedToReq, ts, fixedIncarnation).pending.actionDigest
+  const mutatedBodyDigest = mapServerRequestToPending(providerId, 1, mutatedBodyReq, ts, fixedIncarnation).pending.actionDigest
 
   return {
     ok: true,
-    digestSensitiveToTo: mutatedToDigest !== baseDigest,
-    digestSensitiveToBody: mutatedBodyDigest !== baseDigest,
-    mutatedToDigest,
+    mapperDigestSensitiveToTo: mutatedToDigest !== baseDigest,
+    mapperDigestSensitiveToBody: mutatedBodyDigest !== baseDigest,
   }
 }
 
