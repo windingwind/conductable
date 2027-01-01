@@ -22,7 +22,9 @@ import {
   formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  readCrossHostActivationProbeReport,
   readIsolatedFile,
+  resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
   seedUserProfileData,
   snapshotProfileState,
@@ -30,8 +32,19 @@ import {
   verifyInstalledPluginIds,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
+  writeCrossHostActivationProbeOverlay,
   writeIsolatedFile,
 } from './lib/install-gate.mjs'
+
+import {
+  NEG_APIRANGE_PKG_NAME,
+  NEG_HOST_PKG_NAME,
+  checkPackageHostEngine,
+  createIncompatibleApiRangeTarball,
+  createIncompatibleHostTarball,
+  probeIncompatibleHostInstall,
+  readHostApiRangeProbeReport,
+} from './lib/install-neg-fixtures.mjs'
 
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -42,6 +55,7 @@ const UPGRADE_VERSION = '0.0.1'
 const SEED_KEY = 'install-01-seed'
 const SEED_BASE_VALUE = 'base-v0.0.0-user-state'
 const SEED_MUTATED_VALUE = 'mutated-post-upgrade-state'
+const SEED_CROSS_HOST_MUTATED_VALUE = 'mutated-post-cross-host-upgrade-state'
 const USER_PATCH_MARKER = '# conductable-install-01-user-override'
 const BUNDLE_PLUGIN_IDS = [
   'conductable-session',
@@ -146,6 +160,17 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
     })
   }
 
+  const negDir = join(scratchDir, 'negative-fixtures')
+  mkdirSync(negDir, { recursive: true })
+  const negHost = createIncompatibleHostTarball(join(negDir, 'conductable-install-neg-host-0.0.0.tgz'), scratchDir)
+  const negApiRange = createIncompatibleApiRangeTarball(join(negDir, 'conductable-install-neg-apirange-0.0.0.tgz'), scratchDir)
+  registerVersion(negHost.pkgJson, negHost.tarballPath, negHost.filename)
+  registerVersion(negApiRange.pkgJson, negApiRange.tarballPath, negApiRange.filename)
+  const generatedNegativeFixtures = [
+    { name: negHost.pkgJson.name, version: negHost.pkgJson.version, file: negHost.filename, sha256: negHost.sha256, generated: true },
+    { name: negApiRange.pkgJson.name, version: negApiRange.pkgJson.version, file: negApiRange.filename, sha256: negApiRange.sha256, generated: true },
+  ]
+
   const server = createServer((req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0]
     if (urlPath.startsWith('/tarballs/')) {
@@ -182,6 +207,8 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
   return {
     url: `http://127.0.0.1:${port}`,
     generatedUpgradeArtifacts,
+    generatedNegativeFixtures,
+    negHostPkg: negHost.pkgJson,
     close: () => new Promise((resolvePromise) => server.close(resolvePromise)),
   }
 }
@@ -226,7 +253,7 @@ async function waitForFile(filePath, timeoutMs, child) {
   throw new Error('Timed out waiting for packaged Desktop to initialize desktop profile')
 }
 
-async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, profileDir, env, waitForProfileInit }) {
+async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, profileDir, env, waitForProfileInit, waitForProbeFile }) {
   const startedAt = Date.now()
   verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
   const logsDir = join(dshHome, 'logs')
@@ -264,6 +291,9 @@ async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir,
     })
     if (waitForProfileInit) {
       await waitForFile(join(profileDir, 'package.json'), 30_000, child)
+    }
+    if (waitForProbeFile) {
+      await waitForFile(waitForProbeFile, 30_000, child)
     }
     const activityDeadline = Date.now() + 20_000
     let freshUserData = false
@@ -324,6 +354,7 @@ function hasUserPatchMarker(profileDir, workDir, marker) {
 
 async function main() {
   const appPath = process.env.DSH_APP ?? DEFAULT_DSH_APP
+  const upgradeAppPath = process.env.DSH_APP_UPGRADE ?? ''
   const command = 'corepack pnpm@11.28.5 test:install'
   if (!existsSync(appPath)) {
     const { dir } = writeEvidence({
@@ -472,11 +503,283 @@ async function main() {
     if (!afterReinstallData.ok) throw new InstallGateError(currentStage, 'USER_DATA_DISTURBED', 'after-reinstall')
     trace.push({ step: 'uninstall-reinstall', exampleReinstalled: true, userDataIntactAfterRemove: afterRemoveData.ok, userDataIntactAfterReinstall: afterReinstallData.ok, durationMs: Date.now() - tUninstall })
 
-    // Aggregate INSTALL-01 stays NOT_VERIFIED until remaining ADR-0014 slices land
+    // 5. ADR-0014 §2 two-axis negative version negotiation on the real Desktop profile:
+    //    (a) Host axis: preflight engines.dsh check + real `dsh plugin add` probe (separating add cause from cleanup)
+    //    (b) Runtime apiRange axis: install @conductable/install-neg-apirange and boot real Desktop so
+    //        its Cordis apply(ctx) hits the running profile's conductableSessionV1 registry and resolves Cordis version
+    currentStage = 'negative-version-negotiation'
+    const tNeg = Date.now()
+    verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
+
+    const negHostPreflight = checkPackageHostEngine(registry.negHostPkg, desktopApp.version)
+    if (negHostPreflight.ok || negHostPreflight.error.code !== 'UNSUPPORTED' || negHostPreflight.error.component !== 'dsh') {
+      throw new InstallGateError(currentStage, 'HOST_PREFLIGHT_NOT_REFUSED', `ok=${negHostPreflight.ok}`)
+    }
+    const hostInstallProbe = await probeIncompatibleHostInstall({
+      addNegHost: async () => {
+        try {
+          const { stdout, stderr } = await execFileAsync(
+            desktopApp.dshCli,
+            ['plugin', '--profile', PROFILE, 'add', `${NEG_HOST_PKG_NAME}@${BASE_VERSION}`],
+            { env, timeout: 120_000, maxBuffer: 10 * 1024 * 1024, encoding: 'utf8' },
+          )
+          return { ok: true, output: `${stdout}\n${stderr}` }
+        } catch (err) {
+          const out = `${typeof err?.stdout === 'string' ? err.stdout : ''}\n${typeof err?.stderr === 'string' ? err.stderr : ''}`
+          return { ok: false, output: out }
+        }
+      },
+      removeNegHost: async () => {
+        await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', NEG_HOST_PKG_NAME])
+      },
+      expected: {
+        pkgName: NEG_HOST_PKG_NAME,
+        pkgVersion: BASE_VERSION,
+        requiredRange: '>=0.5.0',
+        dshVersion: desktopApp.version,
+      },
+    })
+    if (!hostInstallProbe.cleanupOk) {
+      throw new InstallGateError(currentStage, 'NEG_HOST_CLEANUP_FAILED', hostInstallProbe.reason)
+    }
+
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `${NEG_APIRANGE_PKG_NAME}@${BASE_VERSION}`])
+    const installedNegVer = readInstalledVersion(dshHome, PROFILE, NEG_APIRANGE_PKG_NAME)
+    if (installedNegVer !== BASE_VERSION) {
+      throw new InstallGateError(currentStage, 'NEG_APIRANGE_NOT_INSTALLED', `version=${installedNegVer}`)
+    }
+    const probeReportPath = join(workDir, 'neg-apirange-probe.json')
+    const bootNeg = await bootDesktopAndVerify({
+      executable: desktopApp.executable,
+      workDir,
+      dshHome,
+      userDataDir,
+      profileDir,
+      env: { ...env, CONDUCTABLE_NEG_APIRANGE_OUT: probeReportPath },
+      waitForProbeFile: probeReportPath,
+    })
+    const apiRefusal = readHostApiRangeProbeReport(probeReportPath, workDir)
+    if (!apiRefusal.ok) {
+      throw new InstallGateError(currentStage, 'APIRANGE_NOT_REFUSED_IN_HOST', `code=${apiRefusal.errorCode} dsh=${apiRefusal.dshProviderActive}`)
+    }
+    const installedCordisVersion = apiRefusal.cordisVersion ?? readInstalledVersion(dshHome, PROFILE, '@deepseek-ai/cordis')
+    let bundledCordisPeerCompatible = null
+    if (installedCordisVersion !== null) {
+      const examplePkgJson = JSON.parse(readFileSync(join(profileDir, 'node_modules', '@conductable', 'example-provider', 'package.json'), 'utf8'))
+      const cordisCheck = checkPackageHostEngine(examplePkgJson, desktopApp.version, installedCordisVersion)
+      bundledCordisPeerCompatible = cordisCheck.ok
+      if (!cordisCheck.ok) {
+        throw new InstallGateError(currentStage, 'BUNDLED_CORDIS_MISMATCH', cordisCheck.error.component)
+      }
+    }
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', NEG_APIRANGE_PKG_NAME])
+    const postNegPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+    if (!postNegPlugins.ok) {
+      throw new InstallGateError(currentStage, 'PROFILE_DISTURBED_AFTER_NEG', postNegPlugins.missing.join(','))
+    }
+    trace.push({
+      step: 'negative-version-negotiation',
+      installedCordisVersion,
+      bundledCordisPeerCompatible,
+      preflightHostEngineRefused: negHostPreflight.error.code,
+      hostEngineInstallRefusedByHost: hostInstallProbe.refusedByHost,
+      hostEngineInstallProbeReason: hostInstallProbe.reason,
+      apiRangeFixtureInstalled: true,
+      runtimeApiRangeActivatedInDesktop: apiRefusal.activatedInHost,
+      runtimeApiRangeRefused: apiRefusal.errorCode,
+      healthyProviderStillRegistered: apiRefusal.healthyProviderRegistered,
+      dshProviderActiveInRunningDesktop: apiRefusal.dshProviderActive,
+      bootDurationMs: bootNeg.durationMs,
+      durationMs: Date.now() - tNeg,
+    })
+
+    // 6. Cross-host DSH Desktop upgrade (0.4.1-alpha.1 -> 0.4.1-alpha.2) and rollback (D316, ADR-0014 §1)
+    currentStage = 'cross-host-upgrade'
+    const tCross = Date.now()
+    let crossHostVerified = false
+    let crossHostRollbackVerified = false
+    let upgradeDesktopVersion = null
+    let upgradeDshCliVersion = null
+    let upgradeCordisVersion = null
+    let upgradeCordisPeerCompatible = null
+    let rollbackCordisVersion = null
+    const crossHostApp = resolveCrossHostUpgradeApp(appPath, upgradeAppPath)
+    if (crossHostApp.available) {
+      const upgApp = crossHostApp.app
+      upgradeDesktopVersion = upgApp.version
+      upgradeDshCliVersion = (await runDsh(upgApp.dshCli, env, ['--version'])).stdout.trim()
+      if (upgradeDshCliVersion !== upgApp.version) {
+        throw new InstallGateError(currentStage, 'UPGRADE_CLI_VERSION_MISMATCH', `cli=${upgradeDshCliVersion} app=${upgApp.version}`)
+      }
+      verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
+      const profilePkgPath = join(profileDir, 'package.json')
+      const preCrossProfilePkg = JSON.parse(readIsolatedFile(profilePkgPath, workDir, 'profile/package.json'))
+      const preCrossBundleDep = preCrossProfilePkg.dependencies?.['@conductable/bundle'] ?? null
+      const preCrossExDep = preCrossProfilePkg.dependencies?.['@conductable/example-provider'] ?? null
+      const crossHostSnapshotDir = join(workDir, 'pre-cross-host-snapshot')
+      const crossSnap = snapshotProfileState({ profileDir, snapshotDir: crossHostSnapshotDir, workDir })
+
+      const overlay = writeCrossHostActivationProbeOverlay({ workDir, dshHome })
+      try {
+        // Boot 0.4.1-alpha.2 against the same isolated DSH_HOME + --user-data-dir with existing plugins unchanged
+        const upgradeProbePath = join(workDir, 'cross-host-upgrade-probe.json')
+        const upgradeNonce = `cross-upg-${stamp}-${Date.now()}`
+        const bootCrossUpg = await bootDesktopAndVerify({
+          executable: upgApp.executable,
+          workDir,
+          dshHome,
+          userDataDir,
+          profileDir,
+          env: {
+            ...env,
+            CONDUCTABLE_CROSS_HOST_PROBE_OUT: upgradeProbePath,
+            CONDUCTABLE_CROSS_HOST_PROBE_NONCE: upgradeNonce,
+          },
+          waitForProbeFile: upgradeProbePath,
+        })
+        const upgradeActivation = readCrossHostActivationProbeReport({
+          reportPath: upgradeProbePath,
+          expectedNonce: upgradeNonce,
+          workDir,
+        })
+        if (!upgradeActivation.ok) {
+          throw new InstallGateError(currentStage, 'CROSS_HOST_ACTIVATION_FAILED', `reason=${upgradeActivation.reason}`)
+        }
+        upgradeCordisVersion = upgradeActivation.cordisVersion
+
+        const crossPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+        if (!crossPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', crossPlugins.missing.join(','))
+        const postCrossProfilePkg = JSON.parse(readIsolatedFile(profilePkgPath, workDir, 'profile/package.json'))
+        const crossBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
+        const crossExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
+        if (
+          crossBundleVer !== BASE_VERSION ||
+          crossExVer !== BASE_VERSION ||
+          postCrossProfilePkg.dependencies?.['@conductable/bundle'] !== preCrossBundleDep ||
+          postCrossProfilePkg.dependencies?.['@conductable/example-provider'] !== preCrossExDep
+        ) {
+          throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${crossBundleVer} example=${crossExVer}`)
+        }
+        const crossData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+        const crossPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
+        if (!crossData.ok || !crossPatchPreserved) {
+          throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${crossData.ok} patch=${crossPatchPreserved}`)
+        }
+        for (const pkgName of ['@conductable/bundle', '@conductable/provider-dsh', '@conductable/example-provider']) {
+          const pkgJson = JSON.parse(readFileSync(join(profileDir, 'node_modules', ...pkgName.split('/'), 'package.json'), 'utf8'))
+          const compatCheck = checkPackageHostEngine(pkgJson, upgApp.version, upgradeCordisVersion)
+          if (!compatCheck.ok) {
+            upgradeCordisPeerCompatible = false
+            throw new InstallGateError(currentStage, 'CROSS_HOST_COMPAT_MISMATCH', `${pkgName}:${compatCheck.error.component}`)
+          }
+        }
+        upgradeCordisPeerCompatible = true
+        crossHostVerified = true
+
+        // Cross-host rollback: mutate SQLite, cordis.patch.yml, AND profile/package.json, restore snapshot, and reboot 0.4.1-alpha.1
+        currentStage = 'cross-host-rollback'
+        const tCrossRb = Date.now()
+        verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
+        seedUserProfileData({ profileDir, workDir, markerKey: SEED_KEY, markerValue: SEED_CROSS_HOST_MUTATED_VALUE })
+        writeIsolatedFile(join(profileDir, 'cordis.patch.yml'), '# mutated-post-cross-host-upgrade\n', workDir, 'cordis.patch.yml')
+        const mutatedPkg = {
+          ...postCrossProfilePkg,
+          dependencies: { ...postCrossProfilePkg.dependencies, '@conductable/bundle': UPGRADE_VERSION },
+        }
+        writeIsolatedFile(profilePkgPath, `${JSON.stringify(mutatedPkg, null, 2)}\n`, workDir, 'profile/package.json')
+        restoreProfileSnapshot({ profileDir, snapshotDir: crossHostSnapshotDir, workDir })
+
+        const rollbackProbePath = join(workDir, 'cross-host-rollback-probe.json')
+        const rollbackNonce = `cross-rb-${stamp}-${Date.now()}`
+        const bootCrossRb = await bootDesktopAndVerify({
+          executable: desktopApp.executable,
+          workDir,
+          dshHome,
+          userDataDir,
+          profileDir,
+          env: {
+            ...env,
+            CONDUCTABLE_CROSS_HOST_PROBE_OUT: rollbackProbePath,
+            CONDUCTABLE_CROSS_HOST_PROBE_NONCE: rollbackNonce,
+          },
+          waitForProbeFile: rollbackProbePath,
+        })
+        const rollbackActivation = readCrossHostActivationProbeReport({
+          reportPath: rollbackProbePath,
+          expectedNonce: rollbackNonce,
+          workDir,
+        })
+        if (!rollbackActivation.ok) {
+          throw new InstallGateError(currentStage, 'CROSS_HOST_ROLLBACK_ACTIVATION_FAILED', `reason=${rollbackActivation.reason}`)
+        }
+        rollbackCordisVersion = rollbackActivation.cordisVersion
+
+        const crossRbPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+        if (!crossRbPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', crossRbPlugins.missing.join(','))
+        const restoredProfilePkg = JSON.parse(readIsolatedFile(profilePkgPath, workDir, 'profile/package.json'))
+        const rbCrossBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
+        const rbCrossExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
+        const profileManifestRestored =
+          restoredProfilePkg.dependencies?.['@conductable/bundle'] === preCrossBundleDep &&
+          restoredProfilePkg.dependencies?.['@conductable/example-provider'] === preCrossExDep &&
+          rbCrossBundleVer === BASE_VERSION &&
+          rbCrossExVer === BASE_VERSION
+        if (!profileManifestRestored) {
+          throw new InstallGateError(currentStage, 'ROLLBACK_MANIFEST_MISMATCH', `bundle=${rbCrossBundleVer} example=${rbCrossExVer}`)
+        }
+        const crossRbData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+        const crossRbPatchRestored = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
+        if (!crossRbData.ok || !crossRbPatchRestored) {
+          throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${crossRbData.ok} patch=${crossRbPatchRestored}`)
+        }
+        crossHostRollbackVerified = true
+        trace.push({
+          step: 'cross-host-upgrade-and-rollback',
+          verified: true,
+          fromHostVersion: desktopApp.version,
+          toHostVersion: upgApp.version,
+          toHostTeamId: upgApp.teamId,
+          toHostCordisVersion: upgradeCordisVersion,
+          toHostCordisPeerCompatible: upgradeCordisPeerCompatible,
+          toHostDshProviderActive: upgradeActivation.dshProviderActive,
+          rollbackHostCordisVersion: rollbackCordisVersion,
+          rollbackDshProviderActive: rollbackActivation.dshProviderActive,
+          snapshottedFiles: crossSnap.files.length,
+          upgradeBootDurationMs: bootCrossUpg.durationMs,
+          userDataSurvivedCrossHostUpgrade: crossData.ok,
+          userPatchPreservedCrossHostUpgrade: crossPatchPreserved,
+          rollbackBootDurationMs: bootCrossRb.durationMs,
+          profileManifestRestoredCrossHostRollback: profileManifestRestored,
+          userDataRestoredCrossHostRollback: crossRbData.ok,
+          userPatchRestoredCrossHostRollback: crossRbPatchRestored,
+          rollbackDurationMs: Date.now() - tCrossRb,
+          durationMs: Date.now() - tCross,
+        })
+      } finally {
+        rmSync(overlay.homePatchPath, { force: true })
+        rmSync(overlay.probeModulePath, { force: true })
+      }
+    } else {
+      trace.push({
+        step: 'cross-host-upgrade-and-rollback',
+        verified: false,
+        reason: crossHostApp.reason,
+        durationMs: Date.now() - tCross,
+      })
+    }
+
+    // Aggregate INSTALL-01 stays NOT_VERIFIED until remaining ADR-0014 items are verified
     const remainingChecks = [
-      'runtime activation readiness and effective Cordis plugin configuration beyond observed file activity and cordis.patch.yml declarations (ADR-0014 §1)',
+      ...(!hostInstallProbe.refusedByHost
+        ? [`host-enforced engines.dsh refusal during dsh plugin add (reason=${hostInstallProbe.reason}; only local preflight comparator refused it, ADR-0014 §2)`]
+        : []),
+      ...(bundledCordisPeerCompatible !== true
+        ? ['bundled @deepseek-ai/cordis peer-range check (live host Cordis version was not resolvable, ADR-0014 §2)']
+        : []),
+      ...(!crossHostVerified || !crossHostRollbackVerified
+        ? ['cross-host DSH Desktop upgrade (0.4.1-alpha.1 -> 0.4.1-alpha.2) and rollback (set DSH_APP_UPGRADE to verified 0.4.1-alpha.2 .app, D316 / ADR-0014 §1)']
+        : []),
       'actual user config key override preservation and real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)',
-      'negative engines.dsh and installable runtime ProviderRegistrationV1.apiRange refusal fixtures (ADR-0014 §2, Slice 2)',
     ]
     const { dir } = writeEvidence({
       requirement: 'R08',
@@ -484,7 +787,16 @@ async function main() {
       status: 'NOT_VERIFIED',
       mode: 'real',
       command,
-      versions: { dshDesktop: desktopApp.version, dshCli: dshVersion, teamId: desktopApp.teamId, pnpm: pnpmVersion, node: process.version },
+      versions: {
+        dshDesktop: desktopApp.version,
+        dshCli: dshVersion,
+        ...(upgradeDesktopVersion ? { dshDesktopUpgrade: upgradeDesktopVersion, dshCliUpgrade: upgradeDshCliVersion } : {}),
+        cordis: installedCordisVersion,
+        ...(upgradeCordisVersion ? { cordisUpgrade: upgradeCordisVersion } : {}),
+        teamId: desktopApp.teamId,
+        pnpm: pnpmVersion,
+        node: process.version,
+      },
       expected: {
         desktopAppVerified: true,
         packVerified: true,
@@ -495,20 +807,30 @@ async function main() {
         userDataSurvivedUpgrade: true,
         userDataRestoredOnRollback: true,
         exampleUninstallReinstall: true,
+        runtimeApiRangeRefusedInDesktop: 'UNSUPPORTED',
+        crossHostUpgradeVerified: true,
+        crossHostRollbackVerified: true,
       },
       actual: {
         slice1ChecksPassed: true,
-        slice1Scope: 'packaged .app signature/version, dual-path isolation, fresh per-boot file activity, declared plugin IDs, seed SQLite + patch comment snapshot/rollback, frozen example upgrade',
+        runtimeApiRangeRefusalInDesktopPassed: apiRefusal.ok,
+        hostEngineInstallRefusedByHost: hostInstallProbe.refusedByHost,
+        hostEngineInstallProbeReason: hostInstallProbe.reason,
+        bundledCordisPeerCompatible,
+        preflightHostEngineRefused: negHostPreflight.error.code,
+        crossHostUpgradeVerified: crossHostVerified,
+        crossHostRollbackVerified: crossHostRollbackVerified,
         remainingChecks,
         isolationRoots: { dshHome: '<isolated-run>/dsh-home', userDataDir: '<isolated-run>/user-data', profile: PROFILE },
         artifacts: verifiedArtifacts,
         generatedUpgradeArtifacts: registry.generatedUpgradeArtifacts,
+        generatedNegativeFixtures: registry.generatedNegativeFixtures,
         steps: trace,
       },
       trace,
-      notes: `ADR-0014 Slice 1 checks (observed file activity and declared manifests) passed on real packaged DSH Desktop; aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
+      notes: `ADR-0014 Slice 1 + Desktop runtime apiRange refusal + cross-host upgrade/rollback (crossHostVerified=${crossHostVerified}, rollback=${crossHostRollbackVerified}); aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
     })
-    console.log(`[test:install] NOT_VERIFIED (Slice 1 checks passed). Evidence: ${dir}`)
+    console.log(`[test:install] NOT_VERIFIED (crossHostUpgrade=${crossHostVerified}, crossHostRollback=${crossHostRollbackVerified}, hostEngineInstallRefusedByHost=${hostInstallProbe.refusedByHost}). Evidence: ${dir}`)
     process.exitCode = 3
   } catch (err) {
     const safeDiagnostic = formatFailureDiagnostic(err, currentStage)

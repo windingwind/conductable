@@ -56,16 +56,16 @@ const installedCordis = readJson<PackageManifest>(join(ROOT, 'node_modules/@deep
 const dotNodeVersion = readFileSync(join(ROOT, '.node-version'), 'utf8').trim()
 const installables = loadInstallablePackages()
 
-let comp03Passed = 0
-const COMP03_EXPECTED = 15
+let hostMatrixPassed = 0
+const HOST_MATRIX_EXPECTED = 15
 let dshCliChecked = false
 let detectedDshCliVersion: string | null = null
 
 afterAll(() => {
-  const status = comp03Passed === COMP03_EXPECTED ? 'PASS' : 'FAIL'
+  const status = hostMatrixPassed === HOST_MATRIX_EXPECTED ? 'PASS' : 'FAIL'
   emitCompatEvidence({
     requirement: 'R07',
-    test: 'COMP-03',
+    test: 'COMP-HOST',
     status,
     command: 'corepack pnpm test:compat',
     expected: {
@@ -75,10 +75,10 @@ afterAll(() => {
       pinnedCordisVersion: matrix.cordisVersion,
       pinnedPnpmVersion: matrix.pnpmVersion,
       unsupportedCasesRefused: 12,
-      totalCases: COMP03_EXPECTED,
+      totalCases: HOST_MATRIX_EXPECTED,
     },
     actual: {
-      passedCases: comp03Passed,
+      passedCases: hostMatrixPassed,
       dshCliChecked,
       detectedDshCliVersion,
       detectedCordisVersion: installedCordis.version ?? null,
@@ -90,7 +90,7 @@ afterAll(() => {
       ? (dshCliChecked
         ? 'Host support matrix alignment (including installed DSH CLI --version) and structured UNSUPPORTED validator checks passed.'
         : 'Host support matrix alignment and structured UNSUPPORTED validator checks passed; local DSH CLI binary not present on this runner (dshCliChecked=false).')
-      : `Host support matrix compatibility check failed (${comp03Passed}/${COMP03_EXPECTED} cases passed; dshCliChecked=${String(dshCliChecked)}).`,
+      : `Host support matrix compatibility check failed (${hostMatrixPassed}/${HOST_MATRIX_EXPECTED} cases passed; dshCliChecked=${String(dshCliChecked)}).`,
   })
 })
 
@@ -109,7 +109,7 @@ describe('R08 host support matrix alignment', () => {
     expect(satisfiesHostRange(process.versions.node, nodeRange!)).toBe(true)
     expect(SUPPORTED_TEST_PLATFORMS).toContain(process.platform)
     expect(matrix.desktopPlatform).toContain('macOS')
-    comp03Passed += 1
+    hostMatrixPassed += 1
   })
 
   it('aligns every installable package engines.dsh and @deepseek-ai/cordis peer/dev pins with docs', () => {
@@ -124,7 +124,7 @@ describe('R08 host support matrix alignment', () => {
         expect(satisfiesHostRange(installedCordis.version!, pkg.json.peerDependencies['@deepseek-ai/cordis'])).toBe(true)
       }
     }
-    comp03Passed += 1
+    hostMatrixPassed += 1
   })
 
   it('accepts the pinned host matrix and matches local DSH CLI when installed', () => {
@@ -152,7 +152,7 @@ describe('R08 host support matrix alignment', () => {
       expect(detectedDshCliVersion, `dsh --version output: ${cliOut}`).toBe(matrix.dshCliVersion)
       expect(satisfiesHostRange(detectedDshCliVersion!, matrix.dshRange)).toBe(true)
     }
-    comp03Passed += 1
+    hostMatrixPassed += 1
   })
 })
 
@@ -199,7 +199,7 @@ describe('R08 host-compat validator: unsupported version refusal (structured err
         expect(res.error.code).toBe('UNSUPPORTED')
         expect(res.error.detail?.['component']).toBe(tc.expectedComponent)
       }
-      comp03Passed += 1
+      hostMatrixPassed += 1
     })
   }
 })

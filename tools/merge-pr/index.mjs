@@ -73,16 +73,16 @@ const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
-/** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0014). */
+/** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0015). */
 const LANE_OWNERSHIP = {
   1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
-  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'docs/upstream-matrix.md'],
-  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'docs/upstream-matrix.md'],
-  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'scripts/test-install.mjs', 'scripts/lib/install-gate.mjs', 'scripts/lib/install-gate.test.ts', 'scripts/pack-all.mjs', 'tests/install/'],
-  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
+  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'tests/host/recovery/rec-02', 'docs/upstream-matrix.md'],
+  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'tests/e2e/scenarios/e03', 'docs/upstream-matrix.md'],
+  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'docs/adr/0014-', 'scripts/test-install.mjs', 'scripts/lib/install-', 'scripts/pack-all.mjs', 'tests/install/'],
+  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/', 'docs/adr/0015-'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
-  7: ['packages/channel-telegram/', 'packages/channel-discord/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
-  8: ['tests/e2e/', 'tests/host/e2e/', 'tests/scenarios/'],
+  7: ['packages/channel-telegram/', 'packages/channel-discord/', 'packages/channel-feishu/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/', 'docs/adr/0013-'],
+  8: ['tests/e2e/', 'tests/host/e2e/', 'tests/scenarios/', 'tests/compat/comp01', 'scripts/compat/', 'fixtures/legacy-plugins/comp01'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
   10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/', 'packages/ui/', 'examples/provider/', 'examples/policy/', 'examples/custom-client/', 'tests/contracts/ui', 'tests/contracts/examples', 'tests/host/ui/'],
 }
@@ -136,8 +136,10 @@ function findUnnamedGateFiles(body, gateFiles) {
  * Refuses unrecognized branch formats and unknown lane numbers (owner decision D303).
  * Any known lane (L1–L10) may edit its own `docs/assumptions/L<n>.md`, edit `docs/adr/README.md`,
  * and add a brand-new `docs/adr/NNNN-*.md` file (when `fileExistsOnBase(file) === false` and,
- * if `fileChangeTypes` is provided, its change type is `A`/`ADDED`); editing, renaming, or
- * deleting an existing ADR stays out of scope (fails closed if `fileExistsOnBase` is absent).
+ * if `fileChangeTypes` is provided, its change type is `A`/`ADDED`). Editing an existing ADR is
+ * permitted ONLY when the ADR prefix is explicitly owned by that lane in `LANE_OWNERSHIP` and its
+ * change type is `M`/`MODIFIED`; deleting, renaming, or editing another lane's existing ADR stays
+ * out of scope (fails closed if `fileExistsOnBase` is absent).
  * @param {string} branchName
  * @param {readonly string[]} files
  * @param {{
@@ -160,13 +162,19 @@ export function checkLaneOwnership(branchName, files, { fileExistsOnBase, fileCh
   }
   const outOfScope = files.filter((file) => {
     if (file === laneAssumptions || file === ADR_INDEX_PATH) return false
+    const isOwned = allowed.some((prefix) => file === prefix || file.startsWith(prefix))
     if (NEW_ADR_PATH_RE.test(file)) {
-      if (typeof fileExistsOnBase !== 'function' || fileExistsOnBase(file) !== false) return true
+      if (typeof fileExistsOnBase !== 'function') return true
       const changeType = getChangeType(file)
-      if (changeType !== null && changeType !== 'A' && changeType !== 'ADDED') return true
-      return false
+      if (fileExistsOnBase(file) === false) {
+        if (changeType !== null && changeType !== 'A' && changeType !== 'ADDED') return true
+        return false
+      }
+      // Existing ADR: only in-place modification (M/MODIFIED) of a lane-owned ADR is permitted;
+      // deletions (D/DELETED), renames, or edits to other lanes' ADRs stay out of scope.
+      return !(isOwned && (changeType === 'M' || changeType === 'MODIFIED'))
     }
-    return !allowed.some((prefix) => file === prefix || file.startsWith(prefix))
+    return !isOwned
   })
   return { ok: outOfScope.length === 0, outOfScope }
 }

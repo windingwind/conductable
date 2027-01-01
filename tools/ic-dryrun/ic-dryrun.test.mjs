@@ -18,7 +18,6 @@ import {
   parseVitestFileStats,
   renderDryRunReport,
   runIcDryRun,
-  sessionForLane,
 } from './index.mjs'
 
 const gitIn = (cwd, ...args) =>
@@ -56,15 +55,11 @@ describe('orderPrsForIntegration', () => {
 })
 
 describe('ownership mapping', () => {
-  it('extracts owning lane from branch prefix and maps to agent-deck session', () => {
+  it('extracts owning lane from branch prefix', () => {
     assert.equal(laneFromBranch('lane/L1-api-session'), 'L1')
     assert.equal(laneFromBranch('origin/lane/L5-org-messaging'), 'L5')
     assert.equal(laneFromBranch('lane/L10-delivery'), 'L10')
     assert.equal(laneFromBranch('chore/ci-suite-split'), 'coordinator')
-
-    assert.equal(sessionForLane('L2'), 'dsh-gem-2')
-    assert.equal(sessionForLane('L10'), 'dsh-gem-10')
-    assert.equal(sessionForLane('coordinator'), null)
   })
 
   it('maps workspace file paths to owning lanes and falls back to touching PR branch', () => {
@@ -582,6 +577,17 @@ describe('directive §10 joint gate evaluation (--gates)', () => {
       assert.match(md, /## Directive §10 Joint Gate Table/)
     } finally {
       rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed when parseVitestFileStats encounters a corrupt JSON report', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ic-dryrun-corrupt-'))
+    try {
+      const badReport = join(dir, 'vitest-bad.json')
+      writeFileSync(badReport, '{not valid json')
+      assert.throws(() => parseVitestFileStats(badReport, dir, 'test:e2e:fake'), /Failed to parse Vitest JSON report/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

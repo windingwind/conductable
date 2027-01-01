@@ -5,11 +5,12 @@
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   InstallGateError,
   PINNED_DSH_TEAM_ID,
+  PINNED_DSH_UPGRADE_VERSION,
   PINNED_DSH_VERSION,
   assertIsolatedDesktopPaths,
   assertPathContainedIn,
@@ -18,7 +19,9 @@ import {
   formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  readCrossHostActivationProbeReport,
   readIsolatedFile,
+  resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
   sanitizeDiagnostic,
   seedUserProfileData,
@@ -27,8 +30,10 @@ import {
   verifyInstalledPluginIds,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
+  writeCrossHostActivationProbeOverlay,
   writeIsolatedFile,
 } from './install-gate.mjs'
+import { checkPackageHostEngine } from './install-neg-fixtures.mjs'
 import { DatabaseSync } from 'node:sqlite'
 
 const tempDirs: string[] = []
@@ -356,6 +361,107 @@ describe('verifyPackagedDesktopApp', () => {
   })
 })
 
+describe('resolveCrossHostUpgradeApp (D316 alpha.1 -> alpha.2)', () => {
+  function fakeExecUpgrade(overrides: Partial<Record<string, string | Error>> = {}) {
+    return (cmd: string, args: string[]) => {
+      const key = `${cmd} ${args[0] ?? ''} ${args[1] ?? ''}`.trim()
+      for (const [pattern, response] of Object.entries(overrides)) {
+        if (key.includes(pattern) || args.join(' ').includes(pattern)) {
+          if (response instanceof Error) throw response
+          return response ?? ''
+        }
+      }
+      if (cmd === 'plutil' && args.includes('CFBundleExecutable')) return 'DeepSeek Harness\n'
+      if (cmd === 'plutil' && args.includes('CFBundleShortVersionString')) return `${PINNED_DSH_UPGRADE_VERSION}\n`
+      if (cmd === 'codesign' && args.includes('--verify')) return ''
+      if (cmd === 'codesign' && args.includes('-dv')) return `TeamIdentifier=${PINNED_DSH_TEAM_ID}\n`
+      if (cmd === 'spctl') return ''
+      return ''
+    }
+  }
+
+  it('returns available:false when upgradeAppPath is unset or missing on disk', () => {
+    expect(resolveCrossHostUpgradeApp('/fake/alpha1/DeepSeek Harness.app', '', {}, {
+      platform: 'darwin',
+      fileExists: () => false,
+    })).toEqual({ available: false, reason: 'missing-upgrade-app' })
+
+    expect(resolveCrossHostUpgradeApp('/fake/alpha1/DeepSeek Harness.app', '/fake/missing/DeepSeek Harness.app', {}, {
+      platform: 'darwin',
+      fileExists: () => false,
+    })).toEqual({ available: false, reason: 'missing-upgrade-app' })
+  })
+
+  it('verifies a distinct 0.4.1-alpha.2 .app bundle with TeamIdentifier and Gatekeeper checks (normalizing relative paths)', () => {
+    const relUpgrade = 'relative-upgrade/DeepSeek Harness.app'
+    const absUpgrade = resolve(relUpgrade)
+    const res = resolveCrossHostUpgradeApp(
+      '/fake/alpha1/DeepSeek Harness.app',
+      relUpgrade,
+      {},
+      {
+        platform: 'darwin',
+        fileExists: () => true,
+        execFileSync: fakeExecUpgrade(),
+      },
+    )
+    expect(res).toEqual({
+      available: true,
+      app: {
+        appPath: absUpgrade,
+        executable: join(absUpgrade, 'Contents', 'MacOS', 'DeepSeek Harness'),
+        dshCli: join(absUpgrade, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh'),
+        version: '0.4.1-alpha.2',
+        teamId: PINNED_DSH_TEAM_ID,
+      },
+    })
+  })
+
+  it('rejects upgradeAppPath pointing to the same .app as baseAppPath (including via symlink)', () => {
+    const dir = makeTempDir('install-gate-same-app-')
+    const baseApp = join(dir, 'DeepSeek Harness.app')
+    const linkApp = join(dir, 'DeepSeek Harness Link.app')
+    mkdirSync(baseApp, { recursive: true })
+    symlinkSync(baseApp, linkApp)
+
+    expect(() => resolveCrossHostUpgradeApp(baseApp, baseApp, {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExecUpgrade(),
+    })).toThrow(/distinct/i)
+
+    expect(() => resolveCrossHostUpgradeApp(baseApp, linkApp, {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExecUpgrade(),
+    })).toThrow(/distinct/i)
+  })
+
+  it('fails closed when upgradeAppPath has wrong version or wrong TeamIdentifier', () => {
+    expect(() => resolveCrossHostUpgradeApp(
+      '/fake/alpha1/DeepSeek Harness.app',
+      '/fake/alpha2/DeepSeek Harness.app',
+      {},
+      {
+        platform: 'darwin',
+        fileExists: () => true,
+        execFileSync: fakeExecUpgrade({ CFBundleShortVersionString: `${PINNED_DSH_VERSION}\n` }),
+      },
+    )).toThrow(/version mismatch/i)
+
+    expect(() => resolveCrossHostUpgradeApp(
+      '/fake/alpha1/DeepSeek Harness.app',
+      '/fake/alpha2/DeepSeek Harness.app',
+      {},
+      {
+        platform: 'darwin',
+        fileExists: () => true,
+        execFileSync: fakeExecUpgrade({ '-dv': 'TeamIdentifier=BADTEAM123\n' }),
+      },
+    )).toThrow(/TeamIdentifier/i)
+  })
+})
+
 describe('buildDesktopLaunchSpec and parseDevToolsReadyLine', () => {
   it('builds an isolated launch spec with --user-data-dir and DSH_HOME', () => {
     const spec = buildDesktopLaunchSpec({
@@ -407,5 +513,126 @@ describe('profile user-data seeding, snapshot, and rollback', () => {
       configPreserved: true,
     })
     expect(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')).toBe('# user patch\nplugins: {}\n')
+  })
+
+  it('snapshots and restores profile package.json so a mutated bundle dependency version reverts on rollback', () => {
+    const workDir = makeTempDir('install-gate-pkg-snap-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-desktop',
+      dependencies: { '@conductable/bundle': '0.0.0', '@conductable/example-provider': '0.0.0' },
+    }, null, 2))
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# user patch\n', 'utf8')
+
+    const snap = snapshotProfileState({ profileDir, snapshotDir, workDir })
+    expect(snap.files.some((f) => f.path === 'package.json')).toBe(true)
+
+    // Mutate profile package.json dependency from 0.0.0 to 0.0.1 while leaving installed plugin files intact
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-desktop',
+      dependencies: { '@conductable/bundle': '0.0.1', '@conductable/example-provider': '0.0.0' },
+    }, null, 2))
+
+    restoreProfileSnapshot({ profileDir, snapshotDir, workDir })
+    const restored = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    expect(restored.dependencies['@conductable/bundle']).toBe('0.0.0')
+    expect(restored.dependencies['@conductable/example-provider']).toBe('0.0.0')
+  })
+})
+
+describe('cross-host Cordis peer control and fresh per-boot activation probe', () => {
+  it('refuses an exact alpha.1 Cordis peer on alpha.2 (4.3.1-alpha.3) while accepting ~4.3.1-alpha.1', () => {
+    const exactAlpha1PeerPkg = {
+      name: '@conductable/strict-alpha1-control',
+      engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
+      peerDependencies: { '@deepseek-ai/cordis': '4.3.1-alpha.1' },
+    }
+    const tildePeerPkg = {
+      name: '@conductable/example-provider',
+      engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
+      peerDependencies: { '@deepseek-ai/cordis': '~4.3.1-alpha.1' },
+    }
+
+    expect(checkPackageHostEngine(exactAlpha1PeerPkg, PINNED_DSH_VERSION, '4.3.1-alpha.1')).toEqual({ ok: true })
+    const refused = checkPackageHostEngine(exactAlpha1PeerPkg, PINNED_DSH_UPGRADE_VERSION, '4.3.1-alpha.3')
+    expect(refused.ok).toBe(false)
+    expect(refused.error?.code).toBe('UNSUPPORTED')
+    expect(refused.error?.component).toBe('@deepseek-ai/cordis')
+    expect(checkPackageHostEngine(tildePeerPkg, PINNED_DSH_UPGRADE_VERSION, '4.3.1-alpha.3')).toEqual({ ok: true })
+  })
+
+  it('rejects missing, stale-nonce, provider-inactive, and missing-Cordis reports even when plugin files are intact', () => {
+    const workDir = makeTempDir('install-gate-probe-')
+    const dshHome = join(workDir, 'dsh-home')
+    const profileDir = join(dshHome, 'profiles', 'desktop')
+    const bundleDir = join(profileDir, 'node_modules', '@conductable', 'bundle')
+    mkdirSync(bundleDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ dependencies: { '@conductable/bundle': '0.0.0' } }))
+    writeFileSync(join(bundleDir, 'cordis.patch.yml'), '- id: conductable-session\n')
+
+    // Intact plugin files alone must NOT satisfy activation verification
+    expect(verifyInstalledPluginIds(profileDir, ['conductable-session']).ok).toBe(true)
+
+    const overlay = writeCrossHostActivationProbeOverlay({ workDir, dshHome })
+    expect(readFileSync(overlay.homePatchPath, 'utf8')).toContain('conductable-cross-host-activation-probe')
+
+    const reportPath = join(workDir, 'probe.json')
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'missing-report',
+    })
+
+    // Stale report from an earlier boot
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-1',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.3',
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'stale-nonce',
+    })
+
+    // Matching nonce but inactive provider
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-2',
+      activatedInHost: true,
+      dshProviderActive: false,
+      cordisVersion: '4.3.1-alpha.3',
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'provider-inactive',
+    })
+
+    // Matching nonce and active provider but missing Cordis version
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-2',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: null,
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'missing-cordis-version',
+    })
+
+    // Fresh valid report
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-2',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.3',
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toEqual({
+      ok: true,
+      reason: 'ok',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.3',
+    })
   })
 })

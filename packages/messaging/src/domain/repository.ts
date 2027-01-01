@@ -175,15 +175,18 @@ export class MessagingRepository {
   private readonly db: DatabaseSync
   private readonly now: () => number
   private readonly onInboxEvents?: (events: readonly RecordedInboxEvent[]) => void
+  private readonly onBeforeOutboxInsert?: () => void
 
   constructor(
     db: DatabaseSync,
     clock: () => number = () => Date.now(),
     onInboxEvents?: (events: readonly RecordedInboxEvent[]) => void,
+    onBeforeOutboxInsert?: () => void,
   ) {
     this.db = db
     this.now = clock
     if (onInboxEvents !== undefined) this.onInboxEvents = onInboxEvents
+    if (onBeforeOutboxInsert !== undefined) this.onBeforeOutboxInsert = onBeforeOutboxInsert
   }
 
   /** Atomically persist message + delivery (`accepted`) + outbox with namespace-keyed `requestId` dedupe. */
@@ -791,6 +794,7 @@ export class MessagingRepository {
           "INSERT INTO deliveries (id, message_id, recipient_id, endpoint_ref, batch_parent_id, state, attempts, next_attempt_at, claimed_until, external_receipt_id, last_error_code, created_at, updated_at) VALUES (?, ?, ?, NULL, NULL, 'accepted', 0, ?, NULL, NULL, NULL, ?, ?)",
         )
         .run(deliveryId, messageId, fields.to, ts, ts, ts)
+      this.onBeforeOutboxInsert?.()
       this.db
         .prepare("INSERT INTO outbox (id, delivery_id, status, priority, next_attempt_at, claimed_until, created_at) VALUES (?, ?, 'pending', ?, ?, NULL, ?)")
         .run(`out_${randomUUID()}`, deliveryId, fields.priority, ts, ts)

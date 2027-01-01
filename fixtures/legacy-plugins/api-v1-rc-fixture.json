@@ -4,7 +4,7 @@
   "packageVersion": "0.0.0",
   "apiMajor": 1,
   "consumerDir": "fixtures/legacy-plugins/rc-consumer",
-  "reportSha256": "3816ad315ca0cfa20ec82c632da7b3c3d9e9370ec6e78eb512bb1e2048f3e2bc",
+  "reportSha256": "0e0a296ca82600893d4ccd8fa7ff7c58bf00c78cde13b1171e4546650000c707",
   "expectedExports": [
     ".",
     "./access",

@@ -5,9 +5,10 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY } from '@conductable/api-v1/access'
-import { SESSION_SERVICE_KEY } from '@conductable/api-v1/session'
+import { RECOVERY_GATE_SERVICE_KEY, SESSION_SERVICE_KEY } from '@conductable/api-v1/session'
 import { createAccessService } from './access/access-service.js'
 import { FileOwnerSecretStore, InMemoryOwnerSecretStore, type OwnerSecretStore } from './access/owner-secret.js'
+import { createRecoveryGate, type RecoveryGateRuntime } from './domain/recovery-gate.js'
 import {
   resolveSessionBackupDir,
   resolveSessionDbPath,
@@ -27,7 +28,18 @@ export interface SessionPluginConfig {
   readonly backupDir?: string
   /** SQLite journal mode; defaults to `'WAL'`. */
   readonly journalMode?: SessionJournalMode
+  /** Optional externally constructed recovery gate runtime (ADR-0012); defaults to a fresh instance. */
+  readonly recoveryGate?: RecoveryGateRuntime
+  /**
+   * Explicit opt-in for isolated standalone profiles without organization/provider stage owners
+   * (ADR-0012 §2). Defaults to `false` so `@conductable/session` never marks `identity-grants`
+   * or provider stages ready on behalf of their actual owners.
+   */
+  readonly allowStandaloneRecovery?: boolean
 }
+
+/** Internal Cordis service key for stage-owner registration (never exposed on `conductableRecoveryGateV1`). */
+const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
 
 const SAFE_PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -61,12 +73,95 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
   try {
     const access = createAccessService({ ownerSecretStore: resolveOwnerSecretStore(ctx) })
     const session = createSessionRegistry({ repository, ...(logger ? { logger } : {}) })
+    const ownsGate = config?.recoveryGate === undefined
+    const recoveryGate = config?.recoveryGate ?? createRecoveryGate()
     const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
+    const abortController = new AbortController()
+    let disposed = false
 
+    // Publish services and internal reporter registry BEFORE advancing any recovery stage so
+    // sibling plugins applied in the same boot turn can register as Stage 1–5 owners without CONFLICT.
     ctx.provide(ACCESS_SERVICE_KEY, access)
     ctx.provide(SESSION_SERVICE_KEY, session)
+    ctx.provide(RECOVERY_GATE_SERVICE_KEY, recoveryGate.observer)
+    ;(ctx as unknown as { provide(key: string, value: unknown): void }).provide(
+      RECOVERY_GATE_REPORTER_REGISTRY_KEY,
+      Object.freeze({ registerOwner: recoveryGate.registerOwner }),
+    )
+
+    if (ownsGate && config?.allowStandaloneRecovery) {
+      const standaloneOwner = recoveryGate.registerOwner('conductable-session-standalone', [
+        'migration-backup',
+        'identity-grants',
+        'provider-register-fence',
+        'native-snapshot-reconcile',
+      ])
+      for (const stage of standaloneOwner.stages) {
+        standaloneOwner.start(stage)
+        standaloneOwner.complete(stage, 'ready')
+      }
+    } else if (ownsGate) {
+      // ADR-0012 §§1–2: session owns its own Stage 1 SQLite migration/backup and coordinates
+      // Stages 3–4 (provider registration/fencing and native snapshot reconciliation) once
+      // Stage 2 (`identity-grants`) completes. Stage 2 stays pending until `@conductable/organization`
+      // (or another Stage 2 owner) registers and completes it.
+      const sessionMigrationOwner = recoveryGate.registerOwner('conductable-session', ['migration-backup'])
+      const providerStageOwner = recoveryGate.registerOwner('conductable-session-providers', [
+        'provider-register-fence',
+        'native-snapshot-reconcile',
+      ])
+      sessionMigrationOwner.start('migration-backup')
+
+      queueMicrotask(() => {
+        if (disposed) return
+        try {
+          sessionMigrationOwner.complete('migration-backup', 'ready')
+        } catch {
+          return
+        }
+        void (async () => {
+          try {
+            const stage2 = await recoveryGate.observer.waitFor('identity-grants', {
+              signal: abortController.signal,
+            })
+            if (disposed || stage2.status !== 'ready') return
+            providerStageOwner.start('provider-register-fence')
+            providerStageOwner.complete('provider-register-fence', 'ready')
+            // Await aggregate Stage 3 readiness across all registered provider owners
+            // (ready or degraded) before entering Stage 4 (ADR-0012 §1 rows 3–4).
+            const stage3 = await recoveryGate.observer.waitFor('provider-register-fence', {
+              signal: abortController.signal,
+            })
+            if (disposed || (stage3.status !== 'ready' && stage3.status !== 'degraded')) return
+            providerStageOwner.start('native-snapshot-reconcile')
+            const reconcileSummary = await session.awaitProvidersReconciled(abortController.signal)
+            if (disposed) return
+            if (reconcileSummary.failedProviders.length > 0) {
+              providerStageOwner.complete('native-snapshot-reconcile', 'degraded', {
+                reconciledProviders: reconcileSummary.total - reconcileSummary.failedProviders.length,
+                degradedProviders: reconcileSummary.failedProviders,
+              })
+            } else {
+              providerStageOwner.complete('native-snapshot-reconcile', 'ready', {
+                reconciledProviders: reconcileSummary.total,
+              })
+            }
+          } catch (err) {
+            if (!disposed && !abortController.signal.aborted) {
+              logger?.warn(
+                `conductable-session recovery startup aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+              )
+            }
+          }
+        })()
+      })
+    }
+
     ctx.effect(() => () => {
+      disposed = true
+      abortController.abort()
       disposeView()
+      if (ownsGate) recoveryGate.dispose()
       session.dispose()
       access.dispose()
     })
@@ -86,6 +181,12 @@ export {
   InMemoryOwnerSecretStore,
   type OwnerSecretStore,
 } from './access/owner-secret.js'
+export {
+  createRecoveryGate,
+  type RecoveryGateRuntime,
+  type RecoveryOwnerOutcome,
+  type RecoveryStageReporterHandle,
+} from './domain/recovery-gate.js'
 export {
   SESSION_STARTUP_PHASES,
   SessionStartupGate,
