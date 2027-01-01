@@ -25,6 +25,9 @@ import { DatabaseSync } from 'node:sqlite'
 /** Pinned DSH Desktop/CLI version (docs/upstream-matrix.md). */
 export const PINNED_DSH_VERSION = '0.4.1-alpha.1'
 
+/** Pinned DSH Desktop/CLI cross-host upgrade target version (D316, docs/upstream-matrix.md). */
+export const PINNED_DSH_UPGRADE_VERSION = '0.4.1-alpha.2'
+
 /** Pinned Apple Developer ID TeamIdentifier for official DeepSeek Harness Desktop builds. */
 export const PINNED_DSH_TEAM_ID = 'NAN929V4UM'
 
@@ -207,8 +210,9 @@ export function verifyPackagedDesktopApp(appPath, options = {}, deps = {}) {
   const expectedVersion = options.expectedVersion ?? PINNED_DSH_VERSION
   const expectedTeamId = options.expectedTeamId ?? PINNED_DSH_TEAM_ID
 
-  const plistPath = join(appPath, 'Contents', 'Info.plist')
-  if (!fileExists(appPath) || !fileExists(plistPath)) {
+  const resolvedAppPath = resolve(appPath)
+  const plistPath = join(resolvedAppPath, 'Contents', 'Info.plist')
+  if (!fileExists(resolvedAppPath) || !fileExists(plistPath)) {
     throw new Error(`Packaged Desktop .app or Info.plist not found`)
   }
   const version = run('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plistPath]).trim()
@@ -216,24 +220,62 @@ export function verifyPackagedDesktopApp(appPath, options = {}, deps = {}) {
     throw new Error(`Packaged Desktop version mismatch: expected ${expectedVersion}, got ${version}`)
   }
   const bundleExec = run('plutil', ['-extract', 'CFBundleExecutable', 'raw', plistPath]).trim()
-  const executable = join(appPath, 'Contents', 'MacOS', bundleExec)
-  const dshCli = join(appPath, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
+  const executable = join(resolvedAppPath, 'Contents', 'MacOS', bundleExec)
+  const dshCli = join(resolvedAppPath, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
   if (!fileExists(executable)) throw new Error('Packaged Desktop executable missing')
   if (!fileExists(dshCli)) throw new Error('Packaged DSH CLI missing')
 
-  run('codesign', ['--verify', '--deep', '--strict', appPath])
-  const signInfo = run('codesign', ['-dv', appPath])
+  run('codesign', ['--verify', '--deep', '--strict', resolvedAppPath])
+  const signInfo = run('codesign', ['-dv', resolvedAppPath])
   const teamMatch = /^TeamIdentifier=(.+)$/m.exec(signInfo)
   const teamId = teamMatch?.[1]?.trim() ?? ''
   if (teamId !== expectedTeamId) {
     throw new Error(`Packaged Desktop TeamIdentifier mismatch: expected ${expectedTeamId}, got "${teamId}"`)
   }
   try {
-    run('spctl', ['--assess', '--type', 'execute', appPath])
+    run('spctl', ['--assess', '--type', 'execute', resolvedAppPath])
   } catch (err) {
     throw new Error(`Gatekeeper (spctl) rejected packaged Desktop: ${err instanceof Error ? err.message : String(err)}`)
   }
-  return { appPath, executable, dshCli, version, teamId }
+  return { appPath: resolvedAppPath, executable, dshCli, version, teamId }
+}
+
+/**
+ * Resolves and verifies the second packaged DSH Desktop `.app` (`dmg2`, D316) for cross-host
+ * upgrade (`0.4.1-alpha.1` -> `0.4.1-alpha.2`) and rollback.
+ *
+ * Returns `{ available: false, reason: 'missing-upgrade-app' }` when `upgradeAppPath` is unset or
+ * absent on disk so the caller keeps aggregate `INSTALL-01` as `NOT_VERIFIED`. Throws if
+ * `upgradeAppPath` points to the same `.app` as `baseAppPath` or fails version/codesign/spctl checks.
+ * @param {string} baseAppPath
+ * @param {string | undefined} upgradeAppPath
+ * @param {{ expectedVersion?: string, expectedTeamId?: string }} [options]
+ * @param {{
+ *   platform?: string,
+ *   fileExists?: (path: string) => boolean,
+ *   execFileSync?: (cmd: string, args: string[]) => string,
+ * }} [deps]
+ */
+export function resolveCrossHostUpgradeApp(baseAppPath, upgradeAppPath, options = {}, deps = {}) {
+  const fileExists = deps.fileExists ?? existsSync
+  const trimmed = typeof upgradeAppPath === 'string' ? upgradeAppPath.trim() : ''
+  if (!trimmed || !fileExists(trimmed)) {
+    return { available: false, reason: 'missing-upgrade-app' }
+  }
+  const realBase = resolveTarget(baseAppPath)
+  const realUpgrade = resolveTarget(trimmed)
+  if (realBase === realUpgrade) {
+    throw new InstallGateError('cross-host-upgrade', 'CROSS_HOST_SAME_APP', 'upgrade app must be distinct from base app')
+  }
+  const app = verifyPackagedDesktopApp(
+    trimmed,
+    {
+      expectedVersion: options.expectedVersion ?? PINNED_DSH_UPGRADE_VERSION,
+      expectedTeamId: options.expectedTeamId ?? PINNED_DSH_TEAM_ID,
+    },
+    deps,
+  )
+  return { available: true, app }
 }
 
 /**

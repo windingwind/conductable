@@ -5,11 +5,12 @@
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   InstallGateError,
   PINNED_DSH_TEAM_ID,
+  PINNED_DSH_UPGRADE_VERSION,
   PINNED_DSH_VERSION,
   assertIsolatedDesktopPaths,
   assertPathContainedIn,
@@ -19,6 +20,7 @@ import {
   hasFreshActivity,
   parseDevToolsReadyLine,
   readIsolatedFile,
+  resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
   sanitizeDiagnostic,
   seedUserProfileData,
@@ -353,6 +355,107 @@ describe('verifyPackagedDesktopApp', () => {
       fileExists: () => true,
       execFileSync: fakeExec({ spctl: new Error('rejected') }),
     })).toThrow(/Gatekeeper|spctl/i)
+  })
+})
+
+describe('resolveCrossHostUpgradeApp (D316 alpha.1 -> alpha.2)', () => {
+  function fakeExecUpgrade(overrides: Partial<Record<string, string | Error>> = {}) {
+    return (cmd: string, args: string[]) => {
+      const key = `${cmd} ${args[0] ?? ''} ${args[1] ?? ''}`.trim()
+      for (const [pattern, response] of Object.entries(overrides)) {
+        if (key.includes(pattern) || args.join(' ').includes(pattern)) {
+          if (response instanceof Error) throw response
+          return response ?? ''
+        }
+      }
+      if (cmd === 'plutil' && args.includes('CFBundleExecutable')) return 'DeepSeek Harness\n'
+      if (cmd === 'plutil' && args.includes('CFBundleShortVersionString')) return `${PINNED_DSH_UPGRADE_VERSION}\n`
+      if (cmd === 'codesign' && args.includes('--verify')) return ''
+      if (cmd === 'codesign' && args.includes('-dv')) return `TeamIdentifier=${PINNED_DSH_TEAM_ID}\n`
+      if (cmd === 'spctl') return ''
+      return ''
+    }
+  }
+
+  it('returns available:false when upgradeAppPath is unset or missing on disk', () => {
+    expect(resolveCrossHostUpgradeApp('/fake/alpha1/DeepSeek Harness.app', '', {}, {
+      platform: 'darwin',
+      fileExists: () => false,
+    })).toEqual({ available: false, reason: 'missing-upgrade-app' })
+
+    expect(resolveCrossHostUpgradeApp('/fake/alpha1/DeepSeek Harness.app', '/fake/missing/DeepSeek Harness.app', {}, {
+      platform: 'darwin',
+      fileExists: () => false,
+    })).toEqual({ available: false, reason: 'missing-upgrade-app' })
+  })
+
+  it('verifies a distinct 0.4.1-alpha.2 .app bundle with TeamIdentifier and Gatekeeper checks (normalizing relative paths)', () => {
+    const relUpgrade = 'relative-upgrade/DeepSeek Harness.app'
+    const absUpgrade = resolve(relUpgrade)
+    const res = resolveCrossHostUpgradeApp(
+      '/fake/alpha1/DeepSeek Harness.app',
+      relUpgrade,
+      {},
+      {
+        platform: 'darwin',
+        fileExists: () => true,
+        execFileSync: fakeExecUpgrade(),
+      },
+    )
+    expect(res).toEqual({
+      available: true,
+      app: {
+        appPath: absUpgrade,
+        executable: join(absUpgrade, 'Contents', 'MacOS', 'DeepSeek Harness'),
+        dshCli: join(absUpgrade, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh'),
+        version: '0.4.1-alpha.2',
+        teamId: PINNED_DSH_TEAM_ID,
+      },
+    })
+  })
+
+  it('rejects upgradeAppPath pointing to the same .app as baseAppPath (including via symlink)', () => {
+    const dir = makeTempDir('install-gate-same-app-')
+    const baseApp = join(dir, 'DeepSeek Harness.app')
+    const linkApp = join(dir, 'DeepSeek Harness Link.app')
+    mkdirSync(baseApp, { recursive: true })
+    symlinkSync(baseApp, linkApp)
+
+    expect(() => resolveCrossHostUpgradeApp(baseApp, baseApp, {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExecUpgrade(),
+    })).toThrow(/distinct/i)
+
+    expect(() => resolveCrossHostUpgradeApp(baseApp, linkApp, {}, {
+      platform: 'darwin',
+      fileExists: () => true,
+      execFileSync: fakeExecUpgrade(),
+    })).toThrow(/distinct/i)
+  })
+
+  it('fails closed when upgradeAppPath has wrong version or wrong TeamIdentifier', () => {
+    expect(() => resolveCrossHostUpgradeApp(
+      '/fake/alpha1/DeepSeek Harness.app',
+      '/fake/alpha2/DeepSeek Harness.app',
+      {},
+      {
+        platform: 'darwin',
+        fileExists: () => true,
+        execFileSync: fakeExecUpgrade({ CFBundleShortVersionString: `${PINNED_DSH_VERSION}\n` }),
+      },
+    )).toThrow(/version mismatch/i)
+
+    expect(() => resolveCrossHostUpgradeApp(
+      '/fake/alpha1/DeepSeek Harness.app',
+      '/fake/alpha2/DeepSeek Harness.app',
+      {},
+      {
+        platform: 'darwin',
+        fileExists: () => true,
+        execFileSync: fakeExecUpgrade({ '-dv': 'TeamIdentifier=BADTEAM123\n' }),
+      },
+    )).toThrow(/TeamIdentifier/i)
   })
 })
 

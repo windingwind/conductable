@@ -23,6 +23,7 @@ import {
   hasFreshActivity,
   parseDevToolsReadyLine,
   readIsolatedFile,
+  resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
   seedUserProfileData,
   snapshotProfileState,
@@ -52,6 +53,7 @@ const UPGRADE_VERSION = '0.0.1'
 const SEED_KEY = 'install-01-seed'
 const SEED_BASE_VALUE = 'base-v0.0.0-user-state'
 const SEED_MUTATED_VALUE = 'mutated-post-upgrade-state'
+const SEED_CROSS_HOST_MUTATED_VALUE = 'mutated-post-cross-host-upgrade-state'
 const USER_PATCH_MARKER = '# conductable-install-01-user-override'
 const BUNDLE_PLUGIN_IDS = [
   'conductable-session',
@@ -350,6 +352,7 @@ function hasUserPatchMarker(profileDir, workDir, marker) {
 
 async function main() {
   const appPath = process.env.DSH_APP ?? DEFAULT_DSH_APP
+  const upgradeAppPath = process.env.DSH_APP_UPGRADE ?? ''
   const command = 'corepack pnpm@11.28.5 test:install'
   if (!existsSync(appPath)) {
     const { dir } = writeEvidence({
@@ -588,6 +591,101 @@ async function main() {
       durationMs: Date.now() - tNeg,
     })
 
+    // 6. Cross-host DSH Desktop upgrade (0.4.1-alpha.1 -> 0.4.1-alpha.2) and rollback (D316, ADR-0014 §1)
+    currentStage = 'cross-host-upgrade'
+    const tCross = Date.now()
+    let crossHostVerified = false
+    let crossHostRollbackVerified = false
+    let upgradeDesktopVersion = null
+    let upgradeDshCliVersion = null
+    const crossHostApp = resolveCrossHostUpgradeApp(appPath, upgradeAppPath)
+    if (crossHostApp.available) {
+      const upgApp = crossHostApp.app
+      upgradeDesktopVersion = upgApp.version
+      upgradeDshCliVersion = (await runDsh(upgApp.dshCli, env, ['--version'])).stdout.trim()
+      if (upgradeDshCliVersion !== upgApp.version) {
+        throw new InstallGateError(currentStage, 'UPGRADE_CLI_VERSION_MISMATCH', `cli=${upgradeDshCliVersion} app=${upgApp.version}`)
+      }
+      verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
+      const crossHostSnapshotDir = join(workDir, 'pre-cross-host-snapshot')
+      const crossSnap = snapshotProfileState({ profileDir, snapshotDir: crossHostSnapshotDir, workDir })
+
+      // Boot 0.4.1-alpha.2 against the same isolated DSH_HOME + --user-data-dir with existing plugins unchanged
+      const bootCrossUpg = await bootDesktopAndVerify({
+        executable: upgApp.executable,
+        workDir,
+        dshHome,
+        userDataDir,
+        profileDir,
+        env,
+      })
+      const crossPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+      if (!crossPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', crossPlugins.missing.join(','))
+      const crossBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
+      const crossExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
+      if (crossBundleVer !== BASE_VERSION || crossExVer !== BASE_VERSION) {
+        throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${crossBundleVer} example=${crossExVer}`)
+      }
+      const crossData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+      const crossPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
+      if (!crossData.ok || !crossPatchPreserved) {
+        throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${crossData.ok} patch=${crossPatchPreserved}`)
+      }
+      const examplePkgJson = JSON.parse(readFileSync(join(profileDir, 'node_modules', '@conductable', 'example-provider', 'package.json'), 'utf8'))
+      const crossHostEngineCheck = checkPackageHostEngine(examplePkgJson, upgApp.version)
+      if (!crossHostEngineCheck.ok) {
+        throw new InstallGateError(currentStage, 'CROSS_HOST_ENGINE_MISMATCH', crossHostEngineCheck.error.component)
+      }
+      crossHostVerified = true
+
+      // Cross-host rollback: mutate post-upgrade state, restore pre-cross-host snapshot, and reboot 0.4.1-alpha.1
+      currentStage = 'cross-host-rollback'
+      const tCrossRb = Date.now()
+      verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
+      seedUserProfileData({ profileDir, workDir, markerKey: SEED_KEY, markerValue: SEED_CROSS_HOST_MUTATED_VALUE })
+      writeIsolatedFile(join(profileDir, 'cordis.patch.yml'), '# mutated-post-cross-host-upgrade\n', workDir, 'cordis.patch.yml')
+      restoreProfileSnapshot({ profileDir, snapshotDir: crossHostSnapshotDir, workDir })
+      const bootCrossRb = await bootDesktopAndVerify({
+        executable: desktopApp.executable,
+        workDir,
+        dshHome,
+        userDataDir,
+        profileDir,
+        env,
+      })
+      const crossRbPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+      if (!crossRbPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', crossRbPlugins.missing.join(','))
+      const crossRbData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+      const crossRbPatchRestored = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
+      if (!crossRbData.ok || !crossRbPatchRestored) {
+        throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${crossRbData.ok} patch=${crossRbPatchRestored}`)
+      }
+      crossHostRollbackVerified = true
+      trace.push({
+        step: 'cross-host-upgrade-and-rollback',
+        verified: true,
+        fromHostVersion: desktopApp.version,
+        toHostVersion: upgApp.version,
+        toHostTeamId: upgApp.teamId,
+        snapshottedFiles: crossSnap.files.length,
+        upgradeBootDurationMs: bootCrossUpg.durationMs,
+        userDataSurvivedCrossHostUpgrade: crossData.ok,
+        userPatchPreservedCrossHostUpgrade: crossPatchPreserved,
+        rollbackBootDurationMs: bootCrossRb.durationMs,
+        userDataRestoredCrossHostRollback: crossRbData.ok,
+        userPatchRestoredCrossHostRollback: crossRbPatchRestored,
+        rollbackDurationMs: Date.now() - tCrossRb,
+        durationMs: Date.now() - tCross,
+      })
+    } else {
+      trace.push({
+        step: 'cross-host-upgrade-and-rollback',
+        verified: false,
+        reason: crossHostApp.reason,
+        durationMs: Date.now() - tCross,
+      })
+    }
+
     // Aggregate INSTALL-01 stays NOT_VERIFIED until remaining ADR-0014 items are verified
     const remainingChecks = [
       ...(!hostInstallProbe.refusedByHost
@@ -595,6 +693,9 @@ async function main() {
         : []),
       ...(bundledCordisPeerCompatible !== true
         ? ['bundled @deepseek-ai/cordis peer-range check (live host Cordis version was not resolvable, ADR-0014 §2)']
+        : []),
+      ...(!crossHostVerified || !crossHostRollbackVerified
+        ? ['cross-host DSH Desktop upgrade (0.4.1-alpha.1 -> 0.4.1-alpha.2) and rollback (set DSH_APP_UPGRADE to verified 0.4.1-alpha.2 .app, D316 / ADR-0014 §1)']
         : []),
       'actual user config key override preservation and real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)',
     ]
@@ -604,7 +705,15 @@ async function main() {
       status: 'NOT_VERIFIED',
       mode: 'real',
       command,
-      versions: { dshDesktop: desktopApp.version, dshCli: dshVersion, cordis: installedCordisVersion, teamId: desktopApp.teamId, pnpm: pnpmVersion, node: process.version },
+      versions: {
+        dshDesktop: desktopApp.version,
+        dshCli: dshVersion,
+        ...(upgradeDesktopVersion ? { dshDesktopUpgrade: upgradeDesktopVersion, dshCliUpgrade: upgradeDshCliVersion } : {}),
+        cordis: installedCordisVersion,
+        teamId: desktopApp.teamId,
+        pnpm: pnpmVersion,
+        node: process.version,
+      },
       expected: {
         desktopAppVerified: true,
         packVerified: true,
@@ -616,6 +725,8 @@ async function main() {
         userDataRestoredOnRollback: true,
         exampleUninstallReinstall: true,
         runtimeApiRangeRefusedInDesktop: 'UNSUPPORTED',
+        crossHostUpgradeVerified: true,
+        crossHostRollbackVerified: true,
       },
       actual: {
         slice1ChecksPassed: true,
@@ -624,6 +735,8 @@ async function main() {
         hostEngineInstallProbeReason: hostInstallProbe.reason,
         bundledCordisPeerCompatible,
         preflightHostEngineRefused: negHostPreflight.error.code,
+        crossHostUpgradeVerified: crossHostVerified,
+        crossHostRollbackVerified: crossHostRollbackVerified,
         remainingChecks,
         isolationRoots: { dshHome: '<isolated-run>/dsh-home', userDataDir: '<isolated-run>/user-data', profile: PROFILE },
         artifacts: verifiedArtifacts,
@@ -632,9 +745,9 @@ async function main() {
         steps: trace,
       },
       trace,
-      notes: `ADR-0014 Slice 1 + real packaged-Desktop runtime apiRange refusal (UNSUPPORTED on live conductableSessionV1 with dsh:local active) passed; aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
+      notes: `ADR-0014 Slice 1 + Desktop runtime apiRange refusal + cross-host upgrade/rollback (crossHostVerified=${crossHostVerified}, rollback=${crossHostRollbackVerified}); aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
     })
-    console.log(`[test:install] NOT_VERIFIED (Desktop runtime apiRange refusal passed; hostEngineInstallRefusedByHost=${hostInstallProbe.refusedByHost}, reason=${hostInstallProbe.reason}). Evidence: ${dir}`)
+    console.log(`[test:install] NOT_VERIFIED (crossHostUpgrade=${crossHostVerified}, crossHostRollback=${crossHostRollbackVerified}, hostEngineInstallRefusedByHost=${hostInstallProbe.refusedByHost}). Evidence: ${dir}`)
     process.exitCode = 3
   } catch (err) {
     const safeDiagnostic = formatFailureDiagnostic(err, currentStage)
