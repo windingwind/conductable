@@ -258,9 +258,9 @@ export class DeliveryWorker {
   private notifyWakeupError(deliveryId: DeliveryId, error: ConductableErrorV1): void {
     if (!this.onWakeupError) return
     try {
-      this.onWakeupError(deliveryId, error)
+      void Promise.resolve(this.onWakeupError(deliveryId, error)).catch(() => {})
     } catch {
-      // Isolate observer failures so delivery, settlement, and ProcessOutcome are unaffected.
+      // Isolate synchronous and asynchronous observer failures so delivery, settlement, and ProcessOutcome are unaffected.
     }
   }
 

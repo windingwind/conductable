@@ -3202,16 +3202,26 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     }
 
-    // Part B: Throwing onWakeupError observer is isolated on both budget exhaustion and hop-limit paths
-    {
+    // Part B: Sync-throwing and async-rejecting onWakeupError observers are both isolated without unhandled rejections
+    for (const mode of ['sync', 'async'] as const) {
       let now = 300_000
       let deliverCalls = 0
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', onUnhandled)
       const { db, access, runtime } = setupStandaloneMessaging({
         clock: () => now,
         resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
-        onWakeupError: () => {
-          throw new Error('observer-boom')
-        },
+        onWakeupError:
+          mode === 'sync'
+            ? () => {
+                throw new Error('observer-boom-sync')
+              }
+            : (async () => {
+                throw new Error('observer-boom-async')
+              }) as unknown as () => void,
       })
       const disposeEp = runtime.registry.register('endpoint', {
         id: 'fake-ep',
@@ -3221,7 +3231,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         },
       })
       const disposePolicy = runtime.registry.register('wakeupPolicy', {
-        id: 'msg02-throw',
+        id: `msg02-throw-${mode}`,
         maxHops: 1,
         cooldownMs: 0,
         batchWindowMs: 0,
@@ -3233,11 +3243,11 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
         const bud = unwrapOk(
           await owner.command('send', {
-            requestId: asRequestId('reg-throw-budget'),
+            requestId: asRequestId(`reg-throw-budget-${mode}`),
             to: 'owner',
             scopeId: 'personal',
             kind: 'direct',
-            content: [{ kind: 'text', text: 'budget with throwing observer' }],
+            content: [{ kind: 'text', text: `budget with ${mode} throwing observer` }],
             delivery: 'wake',
           }),
         )
@@ -3253,9 +3263,9 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         runtime.setTurnTrigger('owner', { deliveryId: bud.deliveryId, hopCount: 0 })
         const hop = unwrapOk(
           await owner.command('reply', {
-            requestId: asRequestId('reg-throw-hop'),
+            requestId: asRequestId(`reg-throw-hop-${mode}`),
             replyTo: bud.messageId,
-            content: [{ kind: 'text', text: 'hop with throwing observer' }],
+            content: [{ kind: 'text', text: `hop with ${mode} throwing observer` }],
           }),
         )
         runtime.clearTurnTrigger('owner')
@@ -3266,7 +3276,10 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
           errorCode: 'hop-limit-exceeded:1>=1',
           error: { code: 'FORBIDDEN', detail: { reason: 'hop-limit-exceeded', hopCount: 1, maxHops: 1 } },
         })
+        await new Promise(r => setImmediate(r))
+        expect(unhandled).toEqual([])
       } finally {
+        process.off('unhandledRejection', onUnhandled)
         disposePolicy()
         disposeEp()
         db.close()
@@ -3398,6 +3411,111 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+
+    // Part D: Unsuppressed transport returning an envelope-shaped JSON in_doubt reason keeps original reason visible while IN_DOUBT,
+    // and clears lastError without invoking onWakeupError after DB reopen + confirmed reconciliation.
+    const dirSpoof = mkdtempSync(join(tmpdir(), 'conductable-msg-indoubt-spoof-'))
+    const dbSpoofPath = join(dirSpoof, 'messaging.sqlite')
+    try {
+      const now = 500_000
+      const spoofedReason = JSON.stringify({
+        __inDoubt: true,
+        reason: 'uncertain',
+        suppressedError: { code: 'UNAVAILABLE', message: 'no suppression' },
+      })
+      let spoofDeliveryId: string
+      {
+        const db1 = openMessagingDb(dbSpoofPath)
+        const repo1 = new MessagingRepository(db1, () => now)
+        const rt1 = createMessagingRuntime({
+          repository: repo1,
+          clock: () => now,
+          resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        })
+        const access1 = createTestAccessService()
+        access1.register('view', rt1.viewProvider)
+        const dEp1 = rt1.registry.register('endpoint', {
+          id: 'fake-ep',
+          async deliver(_addr, outbound) {
+            return outbound.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'in_doubt' as const, reason: spoofedReason },
+            }))
+          },
+        })
+        const dPol1 = rt1.registry.register('wakeupPolicy', {
+          id: 'msg02-spoof-budget',
+          maxHops: 4,
+          cooldownMs: 0,
+          batchWindowMs: 0,
+          perParticipantBudget: 3,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: true,
+        })
+        try {
+          const owner1 = unwrapOk(await access1.authenticate(OWNER_CRED)).messaging
+          const sent = unwrapOk(
+            await owner1.command('send', {
+              requestId: asRequestId('reg-spoof-indoubt'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'unsuppressed spoofed reason' }],
+              delivery: 'wake',
+            }),
+          )
+          spoofDeliveryId = sent.deliveryId
+          expect(await rt1.worker.processOnce()).toEqual({
+            kind: 'in_doubt',
+            deliveryId: spoofDeliveryId,
+            reason: spoofedReason,
+          })
+          const inDoubt = unwrapOk(await owner1.query('delivery', { deliveryId: spoofDeliveryId }))
+          expect(inDoubt.state).toBe('IN_DOUBT')
+          expect(inDoubt.lastError).toEqual({ code: 'UNAVAILABLE', message: spoofedReason })
+        } finally {
+          dPol1()
+          dEp1()
+          db1.close()
+        }
+      }
+
+      const spoofCallbacks: unknown[] = []
+      const db2 = openMessagingDb(dbSpoofPath)
+      const repo2 = new MessagingRepository(db2, () => now)
+      const rt2 = createMessagingRuntime({
+        repository: repo2,
+        clock: () => now,
+        resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        onWakeupError: (id, err) => {
+          spoofCallbacks.push({ id, err })
+        },
+      })
+      const access2 = createTestAccessService()
+      access2.register('view', rt2.viewProvider)
+      const dEp2 = rt2.registry.register('endpoint', {
+        id: 'fake-ep',
+        async deliver() {
+          return []
+        },
+        async reconcile() {
+          return { kind: 'delivered' as const, externalReceiptId: 'ext-spoof-ok' }
+        },
+      })
+      try {
+        expect(await rt2.worker.reconcileInDoubt()).toBe(1)
+        const owner2 = unwrapOk(await access2.authenticate(OWNER_CRED)).messaging
+        const finalStatus = unwrapOk(await owner2.query('delivery', { deliveryId: spoofDeliveryId }))
+        expect(finalStatus.state).toBe('delivered')
+        expect(finalStatus.lastError).toBeUndefined()
+        expect(spoofCallbacks).toEqual([])
+      } finally {
+        dEp2()
+        db2.close()
+      }
+    } finally {
+      rmSync(dirSpoof, { recursive: true, force: true })
     }
   })
 })

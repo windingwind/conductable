@@ -106,24 +106,33 @@ function rowToMessage(r: MessageRow): MessageRecordV1 {
 interface InDoubtErrorEnvelope {
   readonly __inDoubt: true
   readonly reason: string
-  readonly suppressedError: ConductableErrorV1
+  readonly suppressedError?: ConductableErrorV1
 }
 
 function isInDoubtErrorEnvelope(value: unknown): value is InDoubtErrorEnvelope {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const rec = value as Record<string, unknown>
-  return rec['__inDoubt'] === true && typeof rec['reason'] === 'string' && isConductableErrorV1(rec['suppressedError'])
+  if (rec['__inDoubt'] !== true || typeof rec['reason'] !== 'string') return false
+  return rec['suppressedError'] === undefined || isConductableErrorV1(rec['suppressedError'])
 }
 
 function encodeInDoubtError(reason: string, suppressedErrorJson?: string): string {
-  if (!suppressedErrorJson) return reason
-  try {
-    const parsed = JSON.parse(suppressedErrorJson) as unknown
-    if (isConductableErrorV1(parsed)) {
-      return JSON.stringify({ __inDoubt: true, reason, suppressedError: parsed } satisfies InDoubtErrorEnvelope)
+  let suppressedError: ConductableErrorV1 | undefined
+  if (suppressedErrorJson) {
+    try {
+      const parsed = JSON.parse(suppressedErrorJson) as unknown
+      if (isConductableErrorV1(parsed)) suppressedError = parsed
+    } catch {
+      // Ignore malformed suppression JSON.
     }
-  } catch {
-    // Fall back to plain reason string.
+  }
+  if (suppressedError !== undefined) {
+    return JSON.stringify({ __inDoubt: true, reason, suppressedError } satisfies InDoubtErrorEnvelope)
+  }
+  // Wrap JSON-object-shaped transport reasons in an outer envelope with no suppressedError
+  // so an unsuppressed transport cannot spoof a persisted suppression envelope.
+  if (reason.startsWith('{')) {
+    return JSON.stringify({ __inDoubt: true, reason } satisfies InDoubtErrorEnvelope)
   }
   return reason
 }
@@ -132,7 +141,9 @@ function extractInDoubtSuppressedErrorJson(raw: string | null): string | null {
   if (raw === null || !raw.startsWith('{')) return null
   try {
     const parsed = JSON.parse(raw) as unknown
-    if (isInDoubtErrorEnvelope(parsed)) return JSON.stringify(parsed.suppressedError)
+    if (isInDoubtErrorEnvelope(parsed) && parsed.suppressedError !== undefined) {
+      return JSON.stringify(parsed.suppressedError)
+    }
   } catch {
     // Ignore non-JSON rows.
   }
