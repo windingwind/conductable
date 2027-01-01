@@ -8,7 +8,7 @@
  * separate host processes, and verifies organization + inbox state survive restart.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
@@ -48,7 +48,9 @@ describe('Real-host restart durability (@conductable/organization + @conductable
     expect(existsSync(ORG_PLUGIN), 'build @conductable/organization before running integration test').toBe(true)
     expect(existsSync(MSG_PLUGIN), 'build @conductable/messaging before running integration test').toBe(true)
 
-    const runDir = join(ROOT, 'artifacts', 'tmp', `org-msg-restart-${Date.now()}`)
+    const tmpBase = join(ROOT, 'artifacts', 'tmp')
+    mkdirSync(tmpBase, { recursive: true })
+    const runDir = mkdtempSync(join(tmpBase, 'org-msg-restart-'))
     const dshHome = join(runDir, 'dsh-home')
     const workspaceDir = join(runDir, 'workspace')
     const traceFile = join(runDir, 'trace.jsonl')
@@ -94,6 +96,7 @@ describe('Real-host restart durability (@conductable/organization + @conductable
         { ORG_MSG_PHASE: 'seed', ORG_MSG_TRACE_FILE: traceFile },
       )
       expect(seed.status, `seed phase failed:\n${seed.stderr}`).toBe(0)
+      expect(existsSync(traceFile), `seed phase exited 0 without writing trace:\nstdout=${seed.stdout}\nstderr=${seed.stderr}`).toBe(true)
 
       const verify = runDsh(
         dshHome,
