@@ -55,9 +55,14 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     ).rejects.toThrow(HarnessIsolationError)
   })
 
-  it('rejects a zero-byte or structurally empty DSH .credentials.yaml fixture as NOT_VERIFIED', async () => {
+  it('rejects empty, structurally empty, and metadata-only DSH .credentials.yaml fixtures while accepting recognized DSH auth', async () => {
     const root = makeTempDir('conductable-empty-dsh-ev-')
-    for (const content of ['', 'deepseek-account: ""\n']) {
+    const negativeFixtures = [
+      '',
+      'deepseek-account: ""\n',
+      'deepseek-account: ""\nmetadata:\n  key: display-name\n',
+    ]
+    for (const content of negativeFixtures) {
       const dshHome = makeTempDir('conductable-empty-dsh-')
       writeFileSync(join(dshHome, '.credentials.yaml'), content, 'utf8')
       const report = await checkRingPreflight({
@@ -74,14 +79,32 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       expect(outcome.evidence.manifest.status).toBe('NOT_VERIFIED')
       expect(outcome.evidence.manifest.credentialsPresent).toBe(false)
     }
+
+    const validDshHome = makeTempDir('conductable-positive-dsh-')
+    writeFileSync(
+      join(validDshHome, '.credentials.yaml'),
+      'deepseek-account:\n  accessToken: tok-valid-fixture\n',
+      'utf8',
+    )
+    const positive = await checkRingPreflight({
+      CONDUCTABLE_TEST_DSH_HOME: validDshHome,
+      CONDUCTABLE_TEST_ANTHROPIC_API_KEY: 'sk-ant-placeholder-for-preflight-check',
+    })
+    const dshPositive = positive.harnesses.find((h) => h.harness === 'dsh')
+    expect(dshPositive?.ready).toBe(Boolean(dshPositive?.cliVersion))
   })
 
-  it('rejects an empty Claude home or empty {"claudeAiOauth":{}} credentials file as NOT_VERIFIED', async () => {
+  it('rejects empty, {"claudeAiOauth":{}}, and metadata-only Claude fixtures while accepting recognized Claude OAuth', async () => {
     const root = makeTempDir('conductable-empty-claude-ev-')
     const dshHome = makeTempDir('conductable-valid-dsh-')
     writeFileSync(join(dshHome, '.credentials.yaml'), 'deepseek-account:\n  accessToken: tok-valid-fixture\n', 'utf8')
 
-    for (const credsJson of [null, '{"claudeAiOauth":{}}\n']) {
+    const negativeFixtures = [
+      null,
+      '{"claudeAiOauth":{}}\n',
+      '{"claudeAiOauth":{},"metadata":{"key":"display-name"}}\n',
+    ]
+    for (const credsJson of negativeFixtures) {
       const claudeHome = makeTempDir('conductable-empty-claude-')
       if (credsJson !== null) {
         writeFileSync(join(claudeHome, '.credentials.json'), credsJson, 'utf8')
@@ -100,6 +123,19 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       expect(outcome.evidence.manifest.status).toBe('NOT_VERIFIED')
       expect(outcome.evidence.manifest.credentialsPresent).toBe(false)
     }
+
+    const validClaudeHome = makeTempDir('conductable-positive-claude-')
+    writeFileSync(
+      join(validClaudeHome, '.credentials.json'),
+      '{"claudeAiOauth":{"accessToken":"tok-valid-claude-fixture"}}\n',
+      'utf8',
+    )
+    const positive = await checkRingPreflight({
+      CONDUCTABLE_TEST_DSH_HOME: dshHome,
+      CONDUCTABLE_TEST_CLAUDE_HOME: validClaudeHome,
+    })
+    const claudePositive = positive.harnesses.find((h) => h.harness === 'claude')
+    expect(claudePositive?.ready).toBe(Boolean(claudePositive?.cliVersion))
   })
 
   it('records BLOCKED (not throw/PASS) when all preconditions are ready before live wiring', () => {

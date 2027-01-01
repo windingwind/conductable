@@ -80,24 +80,25 @@ export interface LiveRingEvaluation {
   readonly evidence: WrittenProbeEvidence
 }
 
-const RECOGNIZED_CREDENTIAL_KEY_RE =
-  /^(?:access_?token|refresh_?token|oauth_?token|api_?key|session_?(?:key|token)|token|secret|cookie|key)$/i
-
-function hasRecognizedNonEmptyCredential(value: unknown, depth = 0): boolean {
-  if (depth > 6 || !value || typeof value !== 'object') return false
-  if (Array.isArray(value)) {
-    return value.some((item) => hasRecognizedNonEmptyCredential(item, depth + 1))
-  }
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (RECOGNIZED_CREDENTIAL_KEY_RE.test(key) && typeof entry === 'string' && entry.trim().length > 0) {
-      return true
-    }
-    if (entry && typeof entry === 'object' && hasRecognizedNonEmptyCredential(entry, depth + 1)) {
-      return true
-    }
-  }
-  return false
+function isNonEmptyStr(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
 }
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function hasAnyField(obj: Record<string, unknown> | null, keys: readonly string[]): boolean {
+  if (!obj) return false
+  return keys.some((key) => isNonEmptyStr(obj[key]))
+}
+
+const DSH_PROVIDER_SECTIONS = ['deepseek-account', 'deepseek', 'anthropic', 'openai', 'openrouter'] as const
+const DSH_CREDENTIAL_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'apiKey', 'api_key', 'token'] as const
+const CLAUDE_OAUTH_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token'] as const
+const CLAUDE_TOP_LEVEL_FIELDS = ['accessToken', 'access_token', 'oauthToken', 'apiKey', 'api_key', 'sessionKey'] as const
 
 function runVersion(bin: string, args: readonly string[], env?: NodeJS.ProcessEnv): string | null {
   try {
@@ -117,8 +118,14 @@ function hasUsableDshCredentials(homeDir: string): boolean {
   const credsPath = join(homeDir, '.credentials.yaml')
   if (!existsSync(credsPath)) return false
   try {
-    const parsed = parseYaml(readFileSync(credsPath, 'utf8')) as unknown
-    return hasRecognizedNonEmptyCredential(parsed)
+    const root = asRecord(parseYaml(readFileSync(credsPath, 'utf8')))
+    if (!root) return false
+    const providers = asRecord(root['providers'])
+    for (const section of DSH_PROVIDER_SECTIONS) {
+      if (hasAnyField(asRecord(root[section]), DSH_CREDENTIAL_FIELDS)) return true
+      if (hasAnyField(asRecord(providers?.[section]), DSH_CREDENTIAL_FIELDS)) return true
+    }
+    return false
   } catch {
     // Unreadable or malformed YAML credential file is treated as unusable.
     return false
@@ -130,8 +137,11 @@ function hasUsableClaudeHomeAuth(homeDir: string): boolean {
     const candidate = join(homeDir, filename)
     if (!existsSync(candidate)) continue
     try {
-      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as unknown
-      if (hasRecognizedNonEmptyCredential(parsed)) return true
+      const root = asRecord(JSON.parse(readFileSync(candidate, 'utf8')))
+      if (!root) continue
+      if (hasAnyField(asRecord(root['claudeAiOauth']), CLAUDE_OAUTH_FIELDS)) return true
+      if (hasAnyField(asRecord(root['oauthAccount']), CLAUDE_OAUTH_FIELDS)) return true
+      if (hasAnyField(root, CLAUDE_TOP_LEVEL_FIELDS)) return true
     } catch {
       // Malformed JSON is not usable auth.
     }
