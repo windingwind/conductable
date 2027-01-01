@@ -74,7 +74,8 @@ interface DeliveryRow {
   id: string; message_id: string; recipient_id: string; endpoint_ref: string | null
   wake_requested: number; wake_batch_id: string | null
   state: DeliveryState; attempts: number; next_attempt_at: number | null; claimed_until: number | null
-  external_receipt_id: string | null; last_error_code: string | null; created_at: number; updated_at: number
+  external_receipt_id: string | null; last_error_code: string | null; suppressed_error_json: string | null
+  created_at: number; updated_at: number
 }
 
 interface InboxEventRow {
@@ -385,7 +386,7 @@ export class MessagingRepository {
     return row !== undefined
   }
 
-  /** Conditionally persist uncertain IN_DOUBT state, target endpoint, and wake metadata BEFORE external I/O. */
+  /** Conditionally persist uncertain IN_DOUBT state, target endpoint, wake metadata, and optional suppressed-wake error BEFORE external I/O. */
   beginExternalAttempt(
     deliveryId: DeliveryId,
     outboxId: string,
@@ -395,6 +396,7 @@ export class MessagingRepository {
     batchParentId?: DeliveryId,
     wakeRequested = false,
     wakeBatchId?: string,
+    suppressedErrorJson?: string,
   ): boolean {
     return withTransaction(this.db, () => {
       const outboxRes = this.db
@@ -403,9 +405,9 @@ export class MessagingRepository {
       if (Number(outboxRes.changes) === 0) return false
       this.db
         .prepare(
-          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, wake_requested = ?, wake_batch_id = ?, last_error_code = 'DISPATCH_IN_FLIGHT', claimed_until = NULL, updated_at = ? WHERE id = ?",
+          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, wake_requested = ?, wake_batch_id = ?, last_error_code = 'DISPATCH_IN_FLIGHT', suppressed_error_json = ?, claimed_until = NULL, updated_at = ? WHERE id = ?",
         )
-        .run(endpointRef, batchParentId ?? null, wakeRequested ? 1 : 0, wakeBatchId ?? null, ts, deliveryId)
+        .run(endpointRef, batchParentId ?? null, wakeRequested ? 1 : 0, wakeBatchId ?? null, suppressedErrorJson ?? null, ts, deliveryId)
       return true
     })
   }
@@ -500,7 +502,7 @@ export class MessagingRepository {
             .prepare('INSERT OR IGNORE INTO delivery_endpoints_sent (delivery_id, endpoint_key, sent_at) VALUES (?, ?, ?)')
             .run(entry.deliveryId, entry.endpointRef, ts)
           this.db
-            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = ?, suppressed_error_json = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
             .run(entry.endpointRef, entry.externalReceiptId ?? null, entry.lastErrorJson ?? null, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'done', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
           const delivery = this.deliveryStatus(entry.deliveryId)
@@ -520,12 +522,12 @@ export class MessagingRepository {
         } else if (entry.retryable && entry.attempts < entry.maxAttempts) {
           const nextAt = ts + entry.retryDelayMs
           this.db
-            .prepare("UPDATE deliveries SET state = 'accepted', batch_parent_id = NULL, last_error_code = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .prepare("UPDATE deliveries SET state = 'accepted', batch_parent_id = NULL, last_error_code = ?, suppressed_error_json = NULL, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
             .run(entry.errorCode, nextAt, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'pending', next_attempt_at = ?, claimed_until = NULL WHERE id = ?").run(nextAt, entry.outboxId)
         } else {
           this.db
-            .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, suppressed_error_json = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
             .run(entry.errorCode, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'dead_letter', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
           const delivery = this.deliveryStatus(entry.deliveryId)
@@ -616,8 +618,8 @@ export class MessagingRepository {
       if (!row) return false
       if (outcome.kind === 'delivered') {
         this.db
-          .prepare("UPDATE deliveries SET state = 'delivered', batch_parent_id = NULL, external_receipt_id = ?, last_error_code = NULL, updated_at = ? WHERE id = ?")
-          .run(outcome.externalReceiptId ?? null, ts, deliveryId)
+          .prepare("UPDATE deliveries SET state = 'delivered', batch_parent_id = NULL, external_receipt_id = ?, last_error_code = ?, suppressed_error_json = NULL, updated_at = ? WHERE id = ?")
+          .run(outcome.externalReceiptId ?? null, row.suppressed_error_json ?? null, ts, deliveryId)
         this.db.prepare("UPDATE outbox SET status = 'done' WHERE delivery_id = ?").run(deliveryId)
         if (row.wake_requested === 1) {
           this.db
@@ -631,7 +633,7 @@ export class MessagingRepository {
       }
       if (outcome.kind === 'failed' && !outcome.retryable) {
         this.db
-          .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, updated_at = ? WHERE id = ?")
+          .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, suppressed_error_json = NULL, updated_at = ? WHERE id = ?")
           .run(outcome.errorCode, ts, deliveryId)
         this.db.prepare("UPDATE outbox SET status = 'dead_letter' WHERE delivery_id = ?").run(deliveryId)
         const msg = this.getMessage(row.message_id)
@@ -644,18 +646,18 @@ export class MessagingRepository {
     return settled
   }
 
-  /** Count recent wakeups for `participantId` since `sinceTs`. */
+  /** Count recent wakeups for `participantId` strictly after `sinceTs` (half-open window `(sinceTs, now]`). */
   countRecentWakes(participantId: string, sinceTs: number): number {
     const row = this.db
-      .prepare('SELECT COUNT(*) AS cnt FROM wakeup_events WHERE participant_id = ? AND woken_at >= ?')
+      .prepare('SELECT COUNT(*) AS cnt FROM wakeup_events WHERE participant_id = ? AND woken_at > ?')
       .get(participantId, sinceTs) as { cnt: number }
     return row.cnt
   }
 
-  /** Return earliest wakeup timestamp for `participantId` inside `[sinceTs, +inf)`, if any. */
+  /** Return earliest wakeup timestamp for `participantId` inside `(sinceTs, +inf)`, if any. */
   earliestWakeTime(participantId: string, sinceTs: number): number | undefined {
     const row = this.db
-      .prepare('SELECT MIN(woken_at) AS earliest FROM wakeup_events WHERE participant_id = ? AND woken_at >= ?')
+      .prepare('SELECT MIN(woken_at) AS earliest FROM wakeup_events WHERE participant_id = ? AND woken_at > ?')
       .get(participantId, sinceTs) as { earliest: number | null }
     return row.earliest ?? undefined
   }
