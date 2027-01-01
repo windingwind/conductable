@@ -948,8 +948,33 @@ describe('tools/merge-pr', () => {
       assert.equal(checkLaneOwnership('lane/L6-compat-rc-fixture-v2', [file]).ok, true, `L6 should own ${file}`)
       assert.equal(checkLaneOwnership('lane/L5-other', [file]).ok, false, `L5 must not own ${file}`)
     }
-    assert.equal(checkLaneOwnership('lane/L10-adr', ['docs/adr/0008-ui-and-examples.md']).ok, true)
-    assert.equal(checkLaneOwnership('lane/L2-other', ['docs/adr/0008-ui-and-examples.md']).ok, false)
+    assert.equal(
+      checkLaneOwnership('lane/L10-adr', ['docs/adr/0009-ui-and-examples.md', 'docs/adr/README.md'], {
+        fileExistsOnBase: () => false,
+      }).ok,
+      true,
+    )
+    assert.equal(
+      checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md', 'docs/adr/README.md'], {
+        fileExistsOnBase: () => false,
+      }).ok,
+      true,
+    )
+    // Editing an existing ADR stays out of scope for EVERY lane (including L10)
+    assert.equal(
+      checkLaneOwnership('lane/L10-adr', ['docs/adr/0001-repo-and-toolchain.md'], {
+        fileExistsOnBase: () => true,
+      }).ok,
+      false,
+    )
+    assert.equal(
+      checkLaneOwnership('lane/L2-adr', ['docs/adr/0001-repo-and-toolchain.md'], {
+        fileExistsOnBase: () => true,
+      }).ok,
+      false,
+    )
+    // Fails closed if fileExistsOnBase is omitted for docs/adr/NNNN-*.md
+    assert.equal(checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md']).ok, false)
   })
 
   it('deduplicates statusCheckRollup by check name using the latest run so earlier draft verify:SKIPPED does not poison newer verify:SUCCESS', () => {
@@ -1046,6 +1071,28 @@ describe('tools/merge-pr', () => {
       const rQueued = evaluateChecks([...triple, hostSkip], { allowSkippedHost: true })
       assert.equal(rQueued.ok, false)
       assert.match(rQueued.pending.join(','), /verify:QUEUED/)
+    }
+
+    // Identical start and completion timestamps: SUCCESS deterministically beats SKIPPED in BOTH orders
+    const sameTsOk = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SUCCESS',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    const sameTsSkip = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SKIPPED',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    for (const pair of [
+      [sameTsOk, sameTsSkip, hostSkip],
+      [sameTsSkip, sameTsOk, hostSkip],
+    ]) {
+      assert.equal(evaluateChecks(pair, { allowSkippedHost: true }).ok, true)
     }
   })
 })

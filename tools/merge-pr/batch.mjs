@@ -154,6 +154,9 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
       const res = git(['show', '--format=', '--remerge-diff', sha])
       return res.status === 0 ? res.stdout : 'remerge-diff-error'
     },
+    fileExistsOnBase(relPath) {
+      return git(['cat-file', '-e', `refs/remotes/origin/${baseBranch}:${relPath}`]).status === 0
+    },
     listOpenPrNumbers() {
       const raw = execFileSync(
         'gh',
@@ -413,6 +416,7 @@ export function validateBatchCandidate({ pr, baseBranch, baseRef, adapter, coord
     baseBranch,
     coordinator,
     confirmNeedsResolved,
+    fileExistsOnBase: adapter.fileExistsOnBase,
   })
   if (staticFailure) return { ok: false, reason: staticFailure.message }
 

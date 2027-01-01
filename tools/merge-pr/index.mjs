@@ -67,8 +67,10 @@ const LANE_OWNERSHIP = {
   7: ['tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
   8: ['tests/e2e/', 'tests/host/e2e/'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
-  10: ['docs/delivery/', 'docs/adr/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
+  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
 }
+const ADR_INDEX_PATH = 'docs/adr/README.md'
+const NEW_ADR_PATH_RE = /^docs\/adr\/\d{4}-[a-z0-9][a-z0-9-]*\.md$/i
 
 /**
  * Returns coordinator-only files touched by the PR (empty array if none).
@@ -115,20 +117,28 @@ function findUnnamedGateFiles(body, gateFiles) {
 /**
  * Checks lane branch recognition and file ownership for `lane/L<n>-*` branches.
  * Refuses unrecognized branch formats and unknown lane numbers (owner decision D303).
+ * Any known lane (L1–L10) may edit its own `docs/assumptions/L<n>.md`, edit `docs/adr/README.md`,
+ * and add a brand-new `docs/adr/NNNN-*.md` file (when `fileExistsOnBase(file)` returns `false`);
+ * editing an existing ADR stays out of scope (fails closed if `fileExistsOnBase` is absent).
  * @param {string} branchName
  * @param {readonly string[]} files
+ * @param {{ fileExistsOnBase?: (relPath: string) => boolean }} [opts]
  * @returns {{ ok: boolean, unknownLane?: boolean, outOfScope: string[] }}
  */
-export function checkLaneOwnership(branchName, files) {
+export function checkLaneOwnership(branchName, files, { fileExistsOnBase } = {}) {
   const match = LANE_BRANCH_RE.exec(branchName)
   if (!match) return { ok: false, unknownLane: true, outOfScope: [] }
   const laneNum = Number(match[1])
   const allowed = LANE_OWNERSHIP[laneNum]
   if (!allowed) return { ok: false, unknownLane: true, outOfScope: [] }
   const laneAssumptions = `docs/assumptions/L${laneNum}.md`
-  const outOfScope = files.filter(
-    (file) => file !== laneAssumptions && !allowed.some((prefix) => file === prefix || file.startsWith(prefix)),
-  )
+  const outOfScope = files.filter((file) => {
+    if (file === laneAssumptions || file === ADR_INDEX_PATH) return false
+    if (NEW_ADR_PATH_RE.test(file)) {
+      return typeof fileExistsOnBase === 'function' ? Boolean(fileExistsOnBase(file)) : true
+    }
+    return !allowed.some((prefix) => file === prefix || file.startsWith(prefix))
+  })
   return { ok: outOfScope.length === 0, outOfScope }
 }
 
@@ -184,10 +194,17 @@ function checkSupersedes(prev, next) {
       return false
     }
     if (next.blocking !== prev.blocking) return next.blocking
+    const nextIsSuccess = String(next.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+    const prevIsSuccess = String(prev.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+    if (nextIsSuccess !== prevIsSuccess) return nextIsSuccess
     return next.idx > prev.idx
   }
-  // Recency cannot be established: always retain blocking (pending/failed) runs over non-blocking ones.
+  // Recency cannot be established: always retain blocking (pending/failed) runs over non-blocking ones,
+  // and deterministically prefer SUCCESS over SKIPPED on untimestamped non-blocking ties.
   if (next.blocking !== prev.blocking) return next.blocking
+  const nextIsSuccess = String(next.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+  const prevIsSuccess = String(prev.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+  if (nextIsSuccess !== prevIsSuccess) return nextIsSuccess
   return next.idx > prev.idx
 }
 
@@ -642,6 +659,18 @@ export function createLiveAdapter({ repo, baseBranch }) {
         timeout: EXEC_TIMEOUT_MS,
       })
     },
+    fileExistsOnBase(relPath) {
+      try {
+        execFileSync('git', ['cat-file', '-e', `origin/${baseBranch}:${relPath}`], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+        })
+        return true
+      } catch {
+        return false
+      }
+    },
     viewPr(prNumber) {
       const raw = execFileSync(
         'gh',
@@ -693,7 +722,7 @@ export function createLiveAdapter({ repo, baseBranch }) {
  *   confirmNeedsResolved: boolean,
  * }} ctx
  */
-export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved }) {
+export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase }) {
   if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
     return { ok: false, action: /** @type {const} */ ('refused'), message: `PR #${prNumber} is ${pr.state}, not OPEN` }
   }
@@ -725,7 +754,7 @@ export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confi
       }
     }
 
-    const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), pr.files)
+    const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), pr.files, { fileExistsOnBase })
     if (!ownership.ok) {
       const reason = ownership.unknownLane
         ? `unknown lane branch "${pr.headRefName}" (cannot verify lane ownership for self-merge)`
@@ -816,7 +845,7 @@ export async function runMergePr(options) {
   if (dryRun) {
     adapter.fetch(prNumber)
     const pr = adapter.viewPr(prNumber)
-    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase })
     if (staticFailure) return staticFailure
 
     if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
@@ -877,7 +906,7 @@ export async function runMergePr(options) {
     let pr = adapter.viewPr(prNumber)
 
     // Pre-check static guards and verdicts before updating or waiting for CI
-    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase })
     if (initialStaticFailure) return initialStaticFailure
 
     const initialAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
@@ -924,7 +953,7 @@ export async function runMergePr(options) {
       }
 
       adapter.fetch(prNumber)
-      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase })
       if (postUpdateStatic) return postUpdateStatic
 
       // Verify the update-branch merge carried over verdicts (conflict-free); fail fast if not
@@ -993,7 +1022,7 @@ export async function runMergePr(options) {
     // (3) Final re-check of up-to-date, static guards, CI, and verdicts before merging
     adapter.fetch(prNumber)
     pr = adapter.viewPr(prNumber)
-    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase })
     if (finalStaticFailure) return finalStaticFailure
 
     if (pr.headRefOid !== targetHead) {
