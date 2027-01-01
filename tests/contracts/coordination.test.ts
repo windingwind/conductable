@@ -149,6 +149,7 @@ function makeTestHarness() {
 
   return {
     db,
+    repository,
     runtime,
     grants,
     deliveredReports,
@@ -673,6 +674,358 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       expect(outsiderLease.ok && outsiderLease.value).toBeNull()
     } finally {
       h.close()
+    }
+  })
+
+  it('regression: snapshots mutable command input before async authorize so caller mutation cannot redirect target', async () => {
+    const h = makeTestHarness()
+    try {
+      const lead = h.openClient('lead-1')
+      const t1 = await lead.client.command('createTask', {
+        requestId: asRequestId('snap-t1'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Authorized task',
+        goal: 'Stay target of claim',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      const t2 = await lead.client.command('createTask', {
+        requestId: asRequestId('snap-t2'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Other task',
+        goal: 'Must not be claimed via mutation',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(t1.ok && t2.ok).toBe(true)
+      if (!t1.ok || !t2.ok) return
+
+      let releaseAuth!: () => void
+      const authGate = new Promise<void>((resolve) => {
+        releaseAuth = resolve
+      })
+      let authEntered!: () => void
+      const authEnteredPromise = new Promise<void>((resolve) => {
+        authEntered = resolve
+      })
+      const principal: AccessPrincipalV1 = {
+        subject: {
+          kind: 'participant',
+          participantId: 'worker-snap' as ParticipantId,
+          endpointRef: 'ep:worker-snap' as never,
+          bindingId: 'bind:worker-snap' as never,
+          epoch: 1,
+          ingressId: 'test-ingress' as never,
+        },
+        namespace: 'ns:worker-snap' as IdentityNamespace,
+        check: () => ok(undefined),
+        authorize: async () => {
+          authEntered()
+          await authGate
+          return ok(undefined)
+        },
+        onInvalidated: () => () => {},
+      }
+      const workerClient = h.runtime.viewProvider.open(principal)
+      const mutableInput = {
+        requestId: asRequestId('snap-claim'),
+        taskId: t1.value.data.id,
+      }
+      const pending = workerClient.command('claimAssignment', mutableInput)
+      await authEnteredPromise
+      // Mutate caller object while authorize() is suspended.
+      mutableInput.taskId = t2.value.data.id
+      releaseAuth()
+      const res = await pending
+      expect(res.ok).toBe(true)
+      if (!res.ok) return
+      expect(res.value.data.taskId).toBe(t1.value.data.id)
+      const t2Assignments = await lead.client.query('listAssignments', { taskId: t2.value.data.id })
+      expect(t2Assignments.ok && t2Assignments.value.items.length).toBe(0)
+    } finally {
+      h.close()
+    }
+  })
+
+  it('regression: rejects non-canonical SessionRef id so callers cannot forge a second lease for the same session', async () => {
+    const h = makeTestHarness()
+    try {
+      const lead = h.openClient('lead-1')
+      const created = await lead.client.command('createTask', {
+        requestId: asRequestId('canon-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Canonical SessionRef check',
+        goal: 'Reject mismatched SessionRef.id',
+        mode: 'collaborative',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const a1 = await lead.client.command('claimAssignment', {
+        requestId: asRequestId('canon-claim'),
+        taskId: created.value.data.id,
+      })
+      expect(a1.ok).toBe(true)
+      if (!a1.ok) return
+
+      const forgedSessionRef = {
+        id: makeSessionRef(asProviderInstanceId('claude:local'), asNativeSessionId('other-native')).id,
+        providerInstanceId: SESS_A.providerInstanceId,
+        nativeId: SESS_A.nativeId,
+      }
+      const started = await lead.client.command('startRun', {
+        requestId: asRequestId('canon-start'),
+        assignmentId: a1.value.data.id,
+        sessionRef: forgedSessionRef,
+        maxAttempts: 1,
+        reason: 'forged session id',
+      })
+      expect(!started.ok && started.error.code).toBe('INVALID')
+      const leaseQuery = await lead.client.query('getSessionLease', { sessionRef: forgedSessionRef })
+      expect(!leaseQuery.ok && leaseQuery.error.code).toBe('INVALID')
+    } finally {
+      h.close()
+    }
+  })
+
+  it('regression: recordAttemptOutcome rejects late outcomes on superseded or restart-fenced in-doubt attempts', async () => {
+    const h = makeTestHarness()
+    try {
+      const lead = h.openClient('lead-1')
+      const created = await lead.client.command('createTask', {
+        requestId: asRequestId('late-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Late attempt outcome guard',
+        goal: 'Reject stale and fenced attempt outcomes',
+        mode: 'collaborative',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const a1 = await lead.client.command('claimAssignment', {
+        requestId: asRequestId('late-claim-1'),
+        taskId: created.value.data.id,
+      })
+      expect(a1.ok).toBe(true)
+      if (!a1.ok) return
+
+      // Case 1: fail attempt 1, start attempt 2, then try to report late completion on attempt 1.
+      const run1 = await lead.client.command('startRun', {
+        requestId: asRequestId('late-run-1'),
+        assignmentId: a1.value.data.id,
+        sessionRef: SESS_A,
+        maxAttempts: 2,
+        reason: 'first run',
+      })
+      expect(run1.ok).toBe(true)
+      if (!run1.ok) return
+      const fail1 = await lead.client.command('recordAttemptOutcome', {
+        requestId: asRequestId('late-fail-1'),
+        attemptId: run1.value.data.attempt.id,
+        state: 'failed',
+        reason: 'transient error',
+      })
+      expect(fail1.ok).toBe(true)
+      const retry = await lead.client.command('retryAttempt', {
+        requestId: asRequestId('late-retry-2'),
+        runId: run1.value.data.run.id,
+        reason: 'retry after failure',
+        evidence: { kind: 'log', summary: 'attempt 1 failed' },
+      })
+      expect(retry.ok).toBe(true)
+      if (!retry.ok) return
+
+      const lateAttempt1 = await lead.client.command('recordAttemptOutcome', {
+        requestId: asRequestId('late-stale-1'),
+        attemptId: run1.value.data.attempt.id,
+        state: 'completed',
+        reason: 'stale completion',
+      })
+      expect(!lateAttempt1.ok && lateAttempt1.error.code).toBe('CONFLICT')
+      const leaseAfterStale = await lead.client.query('getSessionLease', { sessionRef: SESS_A })
+      expect(leaseAfterStale.ok && leaseAfterStale.value?.attemptId).toBe(retry.value.data.attempt.id)
+
+      // Case 2: restart fences attempt 2 into in-doubt; late outcome must not overwrite in-doubt.
+      const reconciled = h.repository.reconcileAfterRestart({
+        activeProviderGenerations: { 'claude:local': 2 },
+      })
+      expect(reconciled.inDoubtAttemptIds).toContain(retry.value.data.attempt.id)
+
+      const lateFenced = await lead.client.command('recordAttemptOutcome', {
+        requestId: asRequestId('late-fenced-2'),
+        attemptId: retry.value.data.attempt.id,
+        state: 'failed',
+        reason: 'late error after restart fence',
+      })
+      expect(!lateFenced.ok && lateFenced.error.code).toBe('CONFLICT')
+
+      const blindRetry = await lead.client.command('retryAttempt', {
+        requestId: asRequestId('late-blind-retry'),
+        runId: run1.value.data.run.id,
+        reason: 'must stay blocked by in-doubt',
+        evidence: { kind: 'note', summary: 'none' },
+      })
+      expect(!blindRetry.ok && blindRetry.error.code).toBe('IN_DOUBT')
+    } finally {
+      h.close()
+    }
+  })
+
+  it('regression: concurrent identical delegate calls single-flight issueTaskGrant and never strand grants', async () => {
+    const db = openCoordinationDb(':memory:')
+    let grantCalls = 0
+    let releaseGrant!: () => void
+    const grantGate = new Promise<void>((resolve) => {
+      releaseGrant = resolve
+    })
+    let grantEntered!: () => void
+    const grantEnteredPromise = new Promise<void>((resolve) => {
+      grantEntered = resolve
+    })
+    const repository = new CoordinationRepository(db)
+    const runtime = createCoordinationRuntime({
+      repository,
+      issueTaskGrant: async () => {
+        grantCalls += 1
+        grantEntered()
+        await grantGate
+        return `grant_sf_${grantCalls}` as GrantId
+      },
+    })
+    try {
+      const principal: AccessPrincipalV1 = {
+        subject: {
+          kind: 'participant',
+          participantId: 'lead-sf' as ParticipantId,
+          endpointRef: 'ep:lead-sf' as never,
+          bindingId: 'bind:lead-sf' as never,
+          epoch: 1,
+          ingressId: 'test-ingress' as never,
+        },
+        namespace: 'ns:lead-sf' as IdentityNamespace,
+        check: () => ok(undefined),
+        authorize: async () => ok(undefined),
+        onInvalidated: () => () => {},
+      }
+      const client = runtime.viewProvider.open(principal)
+      const created = await client.command('createTask', {
+        requestId: asRequestId('sf-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Single-flight delegate',
+        goal: 'Prevent duplicate grant minting',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+
+      const delegateInput = {
+        requestId: asRequestId('sf-del'),
+        taskId: created.value.data.id,
+        participantId: 'ext-sf' as ParticipantId,
+        grantExpiresAt: new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp,
+        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+      }
+      const p1 = client.command('delegate', delegateInput)
+      await grantEnteredPromise
+      const p2 = client.command('delegate', delegateInput)
+      const pConflict = client.command('delegate', {
+        ...delegateInput,
+        participantId: 'ext-other' as ParticipantId,
+      })
+      releaseGrant()
+      const [r1, r2, rConflict] = await Promise.all([p1, p2, pConflict])
+      expect(grantCalls).toBe(1)
+      expect(r1.ok && r2.ok).toBe(true)
+      if (r1.ok && r2.ok) {
+        expect(r1.value.replayed).toBe(false)
+        expect(r2.value.replayed).toBe(true)
+        expect(r2.value.data.grantId).toBe(r1.value.data.grantId)
+      }
+      expect(!rConflict.ok && rConflict.error.code).toBe('CONFLICT')
+    } finally {
+      runtime.dispose()
+      db.close()
+    }
+  })
+
+  it('regression: processOutboxOnce leaves rows pending when handlers are missing and prevents duplicate concurrent dispatch', async () => {
+    const db = openCoordinationDb(':memory:')
+    const repository = new CoordinationRepository(db)
+    let deliveryCount = 0
+    let releaseDelivery!: () => void
+    const deliveryGate = new Promise<void>((resolve) => {
+      releaseDelivery = resolve
+    })
+    let deliveryEntered!: () => void
+    const deliveryEnteredPromise = new Promise<void>((resolve) => {
+      deliveryEntered = resolve
+    })
+    const runtimeWithDelivery = createCoordinationRuntime({
+      repository,
+      deliverTaskReport: async () => {
+        deliveryCount += 1
+        deliveryEntered()
+        await deliveryGate
+      },
+    })
+    const runtimeWithoutDelivery = createCoordinationRuntime({ repository })
+    try {
+      const principal: AccessPrincipalV1 = {
+        subject: {
+          kind: 'participant',
+          participantId: 'lead-outbox' as ParticipantId,
+          endpointRef: 'ep:lead-outbox' as never,
+          bindingId: 'bind:lead-outbox' as never,
+          epoch: 1,
+          ingressId: 'test-ingress' as never,
+        },
+        namespace: 'ns:lead-outbox' as IdentityNamespace,
+        check: () => ok(undefined),
+        authorize: async () => ok(undefined),
+        onInvalidated: () => () => {},
+      }
+      const client = runtimeWithDelivery.viewProvider.open(principal)
+      const created = await client.command('createTask', {
+        requestId: asRequestId('ob-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Outbox durability check',
+        goal: 'Keep pending without handler and deduplicate concurrent drain',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+        reportRoutes: ['director-1' as ParticipantId],
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const submitted = await client.command('submitReport', {
+        requestId: asRequestId('ob-report'),
+        taskId: created.value.data.id,
+        summary: 'Queued for delivery',
+        evidence: { kind: 'summary', summary: 'queued report' },
+      })
+      expect(submitted.ok && submitted.value.data.deliveryStatus).toBe('queued')
+
+      // Without deliverTaskReport hook, processOutboxOnce must return idle and leave row pending.
+      expect(await runtimeWithoutDelivery.processOutboxOnce()).toBe('idle')
+      expect(repository.listPendingOutbox()).toHaveLength(1)
+      const stillQueued = await client.query('listReports', { taskId: created.value.data.id })
+      expect(stillQueued.ok && stillQueued.value.items[0]?.deliveryStatus).toBe('queued')
+
+      // With deliverTaskReport hook held, concurrent processOutboxOnce calls must dispatch exactly once.
+      const d1 = runtimeWithDelivery.processOutboxOnce()
+      await deliveryEnteredPromise
+      const d2 = runtimeWithDelivery.processOutboxOnce()
+      releaseDelivery()
+      const [res1, res2] = await Promise.all([d1, d2])
+      expect(deliveryCount).toBe(1)
+      expect([res1, res2].toSorted()).toEqual(['idle', 'processed'])
+      expect(repository.listPendingOutbox()).toHaveLength(0)
+      const delivered = await client.query('listReports', { taskId: created.value.data.id })
+      expect(delivered.ok && delivered.value.items[0]?.deliveryStatus).toBe('delivered')
+    } finally {
+      runtimeWithoutDelivery.dispose()
+      runtimeWithDelivery.dispose()
+      db.close()
     }
   })
 })

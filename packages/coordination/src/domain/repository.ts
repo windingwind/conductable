@@ -14,7 +14,6 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   asCursor,
   nowIsoTimestamp,
-  toIsoTimestamp,
   type Cursor,
   type IdentityNamespace,
   type IsoTimestamp,
@@ -34,7 +33,6 @@ import type {
   CreateTaskInputV1,
   DelegateTaskInputV1,
   ExecutionLeaseV1,
-  LeaseId,
   ListAssignmentsQueryV1,
   ListAttemptsQueryV1,
   ListReportsQueryV1,
@@ -71,35 +69,33 @@ import {
   type RunRow,
   type TaskRow,
 } from './repository-records.js'
+import {
+  mutateAttachTurn,
+  mutateRecordAttemptOutcome,
+  mutateRetryAttempt,
+  mutateStartRun,
+  mutateSubmitReport,
+  type CoordinationEventPayload,
+  type RunMutationHost,
+} from './run-mutations.js'
+import {
+  mutateCancelTask,
+  mutateClaimAssignment,
+  mutateCompleteTask,
+  mutateCreateTask,
+  mutateDelegate,
+  type TaskMutationHost,
+} from './task-mutations.js'
 
-const DEFAULT_LEASE_TTL_MS = 5 * 60 * 1000
-
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
-
-/** Durable outbox entry persisted atomically with task/report mutations. */
-export interface CoordinationOutboxRow {
-  readonly id: string
-  readonly kind: 'grant.revoke' | 'report.deliver'
-  readonly taskId: TaskId
-  readonly payload: Readonly<Record<string, unknown>>
-  readonly status: 'pending' | 'completed' | 'failed'
-  readonly attempts: number
-}
-
-/** Result of `CoordinationRepository.reconcileAfterRestart`. */
-export interface RestartReconcileSummary {
-  readonly fencedLeaseIds: readonly LeaseId[]
-  readonly inDoubtRunIds: readonly RunId[]
-  readonly inDoubtAttemptIds: readonly AttemptId[]
-}
-
-/** Options for `CoordinationRepository.reconcileAfterRestart`. */
-export interface RestartReconcileOptions {
-  /** Current active provider generation per provider instance (older leases are fenced). */
-  readonly activeProviderGenerations?: Readonly<Record<string, number>>
-  /** Current wall-clock time in ms (defaults to `Date.now()`). */
-  readonly nowMs?: number
-}
+import {
+  completeOutboxRow,
+  queryPendingOutbox,
+  runReconcileAfterRestart,
+  type CoordinationOutboxRow,
+  type RestartReconcileOptions,
+  type RestartReconcileSummary,
+} from './reconcile-outbox.js'
+export type { CoordinationOutboxRow, RestartReconcileOptions, RestartReconcileSummary }
 
 /** Caller-partitioned ledger metadata for idempotent command commits. */
 export interface LedgerContext {
@@ -111,10 +107,32 @@ export interface LedgerContext {
 
 /** SQLite-backed persistence and transactional state machine for `@conductable/coordination`. */
 export class CoordinationRepository {
+  private readonly runHost: RunMutationHost
+  private readonly taskHost: TaskMutationHost
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly onEvents?: (events: readonly CoordinationEventV1[]) => void,
-  ) {}
+  ) {
+    this.runHost = {
+      db: this.db,
+      getTask: (id) => this.getTask(id),
+      requireOpenOrActiveTask: (id) => this.requireOpenOrActiveTask(id),
+      getAssignment: (id) => this.getAssignment(id),
+      getRun: (id) => this.getRun(id),
+      getAttempt: (id) => this.getAttempt(id),
+      listAttemptsForRun: (runId) => this.listAttempts({ runId }).items,
+      insertLease: (lease) => this.insertLease(lease),
+      enqueueOutbox: (kind, taskId, payload, now) => this.enqueueOutbox(kind, taskId, payload, now),
+    }
+    this.taskHost = {
+      db: this.db,
+      requireOpenOrActiveTask: (id) => this.requireOpenOrActiveTask(id),
+      getAssignment: (id) => this.getAssignment(id),
+      closeTaskAssignmentsAndEnqueueGrantRevokes: (taskId, terminalState, now) =>
+        this.closeTaskAssignmentsAndEnqueueGrantRevokes(taskId, terminalState, now),
+    }
+  }
 
   /** Fast synchronous check used by `AuthorityPolicyV1` to fence terminal task grants immediately. */
   isTaskTerminal(taskId: string): boolean {
@@ -262,49 +280,9 @@ export class CoordinationRepository {
     actorId: ParticipantId,
     input: CreateTaskInputV1,
   ): CoordinationCommandReceiptV1<TaskRecordV1> {
-    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) => {
-      const id = `task_${randomUUID()}` as TaskId
-      const task: TaskRecordV1 = {
-        id,
-        scopeId: input.scopeId,
-        requester: actorId,
-        owner: actorId,
-        ...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
-        title: input.title,
-        goal: input.goal,
-        mode: input.mode,
-        completionCriteria: input.completionCriteria,
-        reportRoutes: input.reportRoutes ? [...input.reportRoutes] : [],
-        state: 'open',
-        revision: 1,
-        createdAt: now,
-        updatedAt: now,
-      }
-      this.db
-        .prepare(
-          `INSERT INTO tasks (id, scope_id, requester, owner, parent_task_id, title, goal, mode,
-            completion_criteria_json, report_routes_json, state, revision, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          task.id,
-          task.scopeId,
-          task.requester,
-          task.owner,
-          task.parentTaskId ?? null,
-          task.title,
-          task.goal,
-          task.mode,
-          JSON.stringify(task.completionCriteria),
-          JSON.stringify(task.reportRoutes),
-          task.state,
-          task.revision,
-          task.createdAt,
-          task.updatedAt,
-        )
-      emit({ kind: 'task.created', taskId: task.id, scopeId: task.scopeId, occurredAt: now, task })
-      return task
-    })
+    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) =>
+      mutateCreateTask(this.taskHost, actorId, input, now, emit),
+    )
   }
 
   /** Atomically delegates a task to a participant, storing optional cross-team `grantId`. */
@@ -313,38 +291,9 @@ export class CoordinationRepository {
     input: DelegateTaskInputV1,
     grantId?: GrantId,
   ): CoordinationCommandReceiptV1<AssignmentRecordV1> {
-    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) => {
-      const task = this.requireOpenOrActiveTask(input.taskId)
-      const assignment: AssignmentRecordV1 = {
-        id: `asgn_${randomUUID()}` as AssignmentId,
-        taskId: task.id,
-        participantId: input.participantId,
-        mode: task.mode,
-        state: 'offered',
-        ...(grantId ? { grantId } : {}),
-        revision: 1,
-        createdAt: now,
-        updatedAt: now,
-      }
-      this.db
-        .prepare(
-          `INSERT INTO assignments (id, task_id, participant_id, mode, state, grant_id, lease_id, revision, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
-        )
-        .run(
-          assignment.id,
-          assignment.taskId,
-          assignment.participantId,
-          assignment.mode,
-          assignment.state,
-          assignment.grantId ?? null,
-          assignment.revision,
-          assignment.createdAt,
-          assignment.updatedAt,
-        )
-      emit({ kind: 'assignment.delegated', taskId: task.id, scopeId: task.scopeId, occurredAt: now, assignment })
-      return assignment
-    })
+    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) =>
+      mutateDelegate(this.taskHost, input, grantId, now, emit),
+    )
   }
 
   /** Atomically claims an exclusive task (CAS via unique partial index) or accepts a collaborative assignment. */
@@ -353,64 +302,9 @@ export class CoordinationRepository {
     actorId: ParticipantId,
     input: ClaimAssignmentInputV1,
   ): CoordinationCommandReceiptV1<AssignmentRecordV1> {
-    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) => {
-      const task = this.requireOpenOrActiveTask(input.taskId)
-      if (input.expectedRevision !== undefined && task.revision !== input.expectedRevision) {
-        throw new CoordinationError('CONFLICT', 'task revision mismatch on claimAssignment')
-      }
-
-      let assignment: AssignmentRecordV1
-      if (input.assignmentId) {
-        const existing = this.getAssignment(input.assignmentId)
-        if (!existing || existing.taskId !== task.id) {
-          throw new CoordinationError('NOT_FOUND', 'assignment not found for task')
-        }
-        if (existing.participantId !== actorId) {
-          throw new CoordinationError('FORBIDDEN', 'cannot claim another participant assignment')
-        }
-        if (existing.state !== 'offered') {
-          throw new CoordinationError('CONFLICT', 'assignment is not claimable')
-        }
-        try {
-          this.db
-            .prepare('UPDATE assignments SET state = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-            .run('claimed', now, existing.id)
-        } catch {
-          throw new CoordinationError('CONFLICT', 'exclusive task already claimed')
-        }
-        assignment = { ...existing, state: 'claimed', revision: existing.revision + 1, updatedAt: now }
-      } else {
-        const id = `asgn_${randomUUID()}` as AssignmentId
-        try {
-          this.db
-            .prepare(
-              `INSERT INTO assignments (id, task_id, participant_id, mode, state, grant_id, lease_id, revision, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'claimed', NULL, NULL, 1, ?, ?)`,
-            )
-            .run(id, task.id, actorId, task.mode, now, now)
-        } catch {
-          throw new CoordinationError('CONFLICT', 'exclusive task already claimed')
-        }
-        assignment = {
-          id,
-          taskId: task.id,
-          participantId: actorId,
-          mode: task.mode,
-          state: 'claimed',
-          revision: 1,
-          createdAt: now,
-          updatedAt: now,
-        }
-      }
-
-      if (task.state === 'open') {
-        this.db
-          .prepare('UPDATE tasks SET state = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-          .run('active', now, task.id)
-      }
-      emit({ kind: 'assignment.claimed', taskId: task.id, scopeId: task.scopeId, occurredAt: now, assignment })
-      return assignment
-    })
+    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) =>
+      mutateClaimAssignment(this.taskHost, actorId, input, now, emit),
+    )
   }
 
   /** Atomically acquires a per-session execution lease and starts Run + Attempt #1. */
@@ -420,208 +314,35 @@ export class CoordinationRepository {
     input: StartRunInputV1,
     providerGeneration = 1,
   ): CoordinationCommandReceiptV1<RunAttemptLeaseResultV1> {
-    return this.commitCommand<RunAttemptLeaseResultV1>(ledger, (now, emit) => {
-      const assignment = this.getAssignment(input.assignmentId)
-      if (!assignment) throw new CoordinationError('NOT_FOUND', 'assignment not found')
-      if (assignment.participantId !== actorId) {
-        throw new CoordinationError('FORBIDDEN', 'cannot start run for another participant assignment')
-      }
-      if (assignment.state !== 'claimed' && assignment.state !== 'active') {
-        throw new CoordinationError('CONFLICT', 'assignment must be claimed before starting a run')
-      }
-      const task = this.requireOpenOrActiveTask(assignment.taskId)
-      const runId = `run_${randomUUID()}` as RunId
-      const attemptId = `att_${randomUUID()}` as AttemptId
-      const leaseId = `lease_${randomUUID()}` as LeaseId
-      const ttlMs = input.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
-      const expiresAt = toIsoTimestamp(Date.parse(now) + ttlMs)
-
-      const run: RunRecordV1 = {
-        id: runId,
-        taskId: task.id,
-        assignmentId: assignment.id,
-        sessionRef: input.sessionRef,
-        state: 'running',
-        maxAttempts: input.maxAttempts,
-        attemptCount: 1,
-        revision: 1,
-        createdAt: now,
-        updatedAt: now,
-      }
-      const attempt: AttemptRecordV1 = {
-        id: attemptId,
-        runId,
-        index: 1,
-        state: 'running',
-        reason: input.reason,
-        commandIds: [ledger.requestId],
-        turnRefs: [],
-        startedAt: now,
-      }
-      const lease: ExecutionLeaseV1 = {
-        leaseId,
-        sessionRef: input.sessionRef,
-        assignmentId: assignment.id,
-        runId,
-        attemptId,
-        providerGeneration,
-        acquiredAt: now,
-        expiresAt,
-      }
-
-      this.insertLease(lease)
-      this.db
-        .prepare(
-          `INSERT INTO runs (id, task_id, assignment_id, session_ref_json, state, max_attempts, attempt_count, result_ref_json, revision, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)`,
-        )
-        .run(run.id, run.taskId, run.assignmentId, JSON.stringify(run.sessionRef), run.state, run.maxAttempts, run.attemptCount, now, now)
-      this.db
-        .prepare(
-          `INSERT INTO attempts (id, run_id, idx, state, reason, evidence_json, command_ids_json, turn_refs_json, started_at, ended_at)
-           VALUES (?, ?, 1, 'running', ?, NULL, ?, '[]', ?, NULL)`,
-        )
-        .run(attempt.id, attempt.runId, attempt.reason, JSON.stringify(attempt.commandIds), now)
-      this.db
-        .prepare('UPDATE assignments SET state = ?, lease_id = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-        .run('active', leaseId, now, assignment.id)
-
-      emit({ kind: 'run.started', taskId: task.id, scopeId: task.scopeId, occurredAt: now, run, attempt, lease })
-      return { run, attempt, lease }
-    })
+    return this.commitCommand<RunAttemptLeaseResultV1>(ledger, (now, emit) =>
+      mutateStartRun(this.runHost, ledger, actorId, input, providerGeneration, now, emit),
+    )
   }
 
   /** Links a harness `ExecutionRef` (Turn) onto an attempt without completing the task. */
   attachTurn(ledger: LedgerContext, input: AttachTurnInputV1): CoordinationCommandReceiptV1<AttemptRecordV1> {
-    return this.commitCommand<AttemptRecordV1>(ledger, (now, emit) => {
-      const attempt = this.getAttempt(input.attemptId)
-      if (!attempt) throw new CoordinationError('NOT_FOUND', 'attempt not found')
-      const run = this.getRun(attempt.runId)
-      if (!run) throw new CoordinationError('NOT_FOUND', 'run not found')
-      const task = this.getTask(run.taskId)
-      if (!task) throw new CoordinationError('NOT_FOUND', 'task not found')
-
-      const turnRefs = [...attempt.turnRefs, input.turnRef]
-      const commandIds = input.commandId ? [...attempt.commandIds, input.commandId] : attempt.commandIds
-      this.db
-        .prepare('UPDATE attempts SET turn_refs_json = ?, command_ids_json = ? WHERE id = ?')
-        .run(JSON.stringify(turnRefs), JSON.stringify(commandIds), attempt.id)
-      const updated: AttemptRecordV1 = { ...attempt, turnRefs, commandIds }
-      emit({ kind: 'attempt.updated', taskId: task.id, scopeId: task.scopeId, occurredAt: now, attempt: updated })
-      return updated
-    })
+    return this.commitCommand<AttemptRecordV1>(ledger, (now, emit) => mutateAttachTurn(this.runHost, input, now, emit))
   }
 
-  /** Records an attempt outcome and releases its lease; NEVER transitions Task to `completed` (spec p.27). */
+  /** Records an outcome on the active running attempt; rejects late/fenced updates with `CONFLICT`. */
   recordAttemptOutcome(
     ledger: LedgerContext,
     input: RecordAttemptOutcomeInputV1,
   ): CoordinationCommandReceiptV1<AttemptRecordV1> {
-    return this.commitCommand<AttemptRecordV1>(ledger, (now, emit) => {
-      const attempt = this.getAttempt(input.attemptId)
-      if (!attempt) throw new CoordinationError('NOT_FOUND', 'attempt not found')
-      const run = this.getRun(attempt.runId)
-      if (!run) throw new CoordinationError('NOT_FOUND', 'run not found')
-      const task = this.getTask(run.taskId)
-      if (!task) throw new CoordinationError('NOT_FOUND', 'task not found')
-
-      this.db
-        .prepare('UPDATE attempts SET state = ?, reason = ?, evidence_json = ?, ended_at = ? WHERE id = ?')
-        .run(input.state, input.reason, input.evidence ? JSON.stringify(input.evidence) : null, now, attempt.id)
-      this.db
-        .prepare('UPDATE runs SET state = ?, result_ref_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-        .run(input.state, input.evidence ? JSON.stringify(input.evidence) : null, now, run.id)
-      this.db.prepare('DELETE FROM execution_leases WHERE attempt_id = ?').run(attempt.id)
-      this.db.prepare('UPDATE assignments SET lease_id = NULL, updated_at = ? WHERE id = ?').run(now, run.assignmentId)
-
-      const updated: AttemptRecordV1 = {
-        ...attempt,
-        state: input.state,
-        reason: input.reason,
-        ...(input.evidence ? { evidence: input.evidence } : {}),
-        endedAt: now,
-      }
-      emit({ kind: 'attempt.updated', taskId: task.id, scopeId: task.scopeId, occurredAt: now, attempt: updated })
-      return updated
-    })
+    return this.commitCommand<AttemptRecordV1>(ledger, (now, emit) =>
+      mutateRecordAttemptOutcome(this.runHost, input, now, emit),
+    )
   }
 
-  /** Allocates a bounded retry attempt with new `AttemptId`; rejects `in-doubt` with `IN_DOUBT` (no blind retry). */
+  /** Allocates a bounded retry attempt with new `AttemptId`; rejects `in-doubt` with `IN_DOUBT`. */
   retryAttempt(
     ledger: LedgerContext,
     input: RetryAttemptInputV1,
     providerGeneration = 1,
   ): CoordinationCommandReceiptV1<RunAttemptLeaseResultV1> {
-    return this.commitCommand<RunAttemptLeaseResultV1>(ledger, (now, emit) => {
-      const run = this.getRun(input.runId)
-      if (!run) throw new CoordinationError('NOT_FOUND', 'run not found')
-      const task = this.requireOpenOrActiveTask(run.taskId)
-      if (run.state === 'in-doubt') {
-        throw new CoordinationError('IN_DOUBT', 'cannot blindly retry a run in in-doubt state')
-      }
-      const attempts = this.listAttempts({ runId: run.id }).items
-      const latest = attempts.at(-1)
-      if (latest?.state === 'in-doubt') {
-        throw new CoordinationError('IN_DOUBT', 'cannot blindly retry an in-doubt attempt')
-      }
-      if (latest?.state === 'running') {
-        throw new CoordinationError('CONFLICT', 'cannot retry while an attempt is still running')
-      }
-      if (run.attemptCount >= run.maxAttempts) {
-        throw new CoordinationError('CONFLICT', 'maximum bounded retry attempts exhausted')
-      }
-
-      const nextIndex = run.attemptCount + 1
-      const attemptId = `att_${randomUUID()}` as AttemptId
-      const leaseId = `lease_${randomUUID()}` as LeaseId
-      const expiresAt = toIsoTimestamp(Date.parse(now) + (input.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS))
-
-      const lease: ExecutionLeaseV1 = {
-        leaseId,
-        sessionRef: run.sessionRef,
-        assignmentId: run.assignmentId,
-        runId: run.id,
-        attemptId,
-        providerGeneration,
-        acquiredAt: now,
-        expiresAt,
-      }
-      this.insertLease(lease)
-
-      const attempt: AttemptRecordV1 = {
-        id: attemptId,
-        runId: run.id,
-        index: nextIndex,
-        state: 'running',
-        reason: input.reason,
-        evidence: input.evidence,
-        commandIds: [ledger.requestId],
-        turnRefs: [],
-        startedAt: now,
-      }
-      this.db
-        .prepare(
-          `INSERT INTO attempts (id, run_id, idx, state, reason, evidence_json, command_ids_json, turn_refs_json, started_at, ended_at)
-           VALUES (?, ?, ?, 'running', ?, ?, ?, '[]', ?, NULL)`,
-        )
-        .run(attempt.id, attempt.runId, attempt.index, attempt.reason, JSON.stringify(input.evidence), JSON.stringify(attempt.commandIds), now)
-      this.db
-        .prepare('UPDATE runs SET state = ?, attempt_count = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
-        .run('running', nextIndex, now, run.id)
-      this.db
-        .prepare('UPDATE assignments SET lease_id = ?, updated_at = ? WHERE id = ?')
-        .run(leaseId, now, run.assignmentId)
-
-      const updatedRun: RunRecordV1 = {
-        ...run,
-        state: 'running',
-        attemptCount: nextIndex,
-        revision: run.revision + 1,
-        updatedAt: now,
-      }
-      emit({ kind: 'attempt.retried', taskId: task.id, scopeId: task.scopeId, occurredAt: now, run: updatedRun, attempt })
-      return { run: updatedRun, attempt, lease }
-    })
+    return this.commitCommand<RunAttemptLeaseResultV1>(ledger, (now, emit) =>
+      mutateRetryAttempt(this.runHost, ledger, input, providerGeneration, now, emit),
+    )
   }
 
   /** Persists an independent report and enqueues a `report.deliver` outbox entry when recipients exist. */
@@ -632,185 +353,39 @@ export class CoordinationRepository {
     recipients: readonly ParticipantId[],
     deliveryStatus: ReportDeliveryStatus,
   ): CoordinationCommandReceiptV1<TaskReportRecordV1> {
-    return this.commitCommand<TaskReportRecordV1>(ledger, (now, emit) => {
-      const task = this.getTask(input.taskId)
-      if (!task) throw new CoordinationError('NOT_FOUND', 'task not found')
-      const report: TaskReportRecordV1 = {
-        id: `rep_${randomUUID()}` as ReportId,
-        taskId: task.id,
-        ...(input.assignmentId ? { assignmentId: input.assignmentId } : {}),
-        ...(input.runId ? { runId: input.runId } : {}),
-        ...(input.attemptId ? { attemptId: input.attemptId } : {}),
-        author: actorId,
-        recipients: [...recipients],
-        scopeId: task.scopeId,
-        summary: input.summary,
-        ...(input.evidence ? { evidence: input.evidence } : {}),
-        deliveryStatus,
-        createdAt: now,
-      }
-      this.db
-        .prepare(
-          `INSERT INTO task_reports (id, task_id, assignment_id, run_id, attempt_id, author, recipients_json, scope_id, summary, evidence_json, delivery_status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          report.id,
-          report.taskId,
-          report.assignmentId ?? null,
-          report.runId ?? null,
-          report.attemptId ?? null,
-          report.author,
-          JSON.stringify(report.recipients),
-          report.scopeId,
-          report.summary,
-          report.evidence ? JSON.stringify(report.evidence) : null,
-          report.deliveryStatus,
-          now,
-        )
-      if (deliveryStatus === 'queued' && recipients.length > 0) {
-        this.enqueueOutbox('report.deliver', task.id, { reportId: report.id, recipients, taskId: task.id, scopeId: task.scopeId }, now)
-      }
-      emit({ kind: 'report.submitted', taskId: task.id, scopeId: task.scopeId, occurredAt: now, report })
-      return report
-    })
+    return this.commitCommand<TaskReportRecordV1>(ledger, (now, emit) =>
+      mutateSubmitReport(this.runHost, actorId, input, recipients, deliveryStatus, now, emit),
+    )
   }
 
   /** Explicitly completes a task with evidence + revision CAS, immediately fencing grants and enqueuing `grant.revoke`. */
   completeTask(ledger: LedgerContext, input: CompleteTaskInputV1): CoordinationCommandReceiptV1<TaskRecordV1> {
-    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) => {
-      const task = this.requireOpenOrActiveTask(input.taskId)
-      if (task.revision !== input.expectedRevision) {
-        throw new CoordinationError('CONFLICT', 'task revision mismatch on completeTask')
-      }
-      if (task.completionCriteria.requiresReviewer && !input.reviewerEvidence) {
-        throw new CoordinationError('INVALID', 'reviewerEvidence is required by task completionCriteria')
-      }
-      this.db
-        .prepare(
-          `UPDATE tasks SET state = 'completed', completion_evidence_json = ?, reviewer_evidence_json = ?,
-            revision = revision + 1, updated_at = ? WHERE id = ?`,
-        )
-        .run(
-          JSON.stringify(input.evidence),
-          input.reviewerEvidence ? JSON.stringify(input.reviewerEvidence) : null,
-          now,
-          task.id,
-        )
-      this.closeTaskAssignmentsAndEnqueueGrantRevokes(task.id, 'completed', now)
-      const updated: TaskRecordV1 = {
-        ...task,
-        state: 'completed',
-        completionEvidence: input.evidence,
-        ...(input.reviewerEvidence ? { reviewerEvidence: input.reviewerEvidence } : {}),
-        revision: task.revision + 1,
-        updatedAt: now,
-      }
-      emit({ kind: 'task.completed', taskId: task.id, scopeId: task.scopeId, occurredAt: now, task: updated })
-      return updated
-    })
+    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) => mutateCompleteTask(this.taskHost, input, now, emit))
   }
 
   /** Explicitly cancels a task with revision CAS, immediately fencing grants and enqueuing `grant.revoke`. */
   cancelTask(ledger: LedgerContext, input: CancelTaskInputV1): CoordinationCommandReceiptV1<TaskRecordV1> {
-    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) => {
-      const task = this.requireOpenOrActiveTask(input.taskId)
-      if (task.revision !== input.expectedRevision) {
-        throw new CoordinationError('CONFLICT', 'task revision mismatch on cancelTask')
-      }
-      this.db
-        .prepare(
-          `UPDATE tasks SET state = 'cancelled', cancel_reason = ?, revision = revision + 1, updated_at = ? WHERE id = ?`,
-        )
-        .run(input.reason, now, task.id)
-      this.closeTaskAssignmentsAndEnqueueGrantRevokes(task.id, 'cancelled', now)
-      const updated: TaskRecordV1 = {
-        ...task,
-        state: 'cancelled',
-        cancelReason: input.reason,
-        revision: task.revision + 1,
-        updatedAt: now,
-      }
-      emit({ kind: 'task.cancelled', taskId: task.id, scopeId: task.scopeId, occurredAt: now, task: updated })
-      return updated
-    })
+    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) => mutateCancelTask(this.taskHost, input, now, emit))
   }
 
   /** Fences stale execution leases and marks active runs/attempts whose outcome is unknown as `in-doubt`. */
   reconcileAfterRestart(options?: RestartReconcileOptions): RestartReconcileSummary {
-    const nowMs = options?.nowMs ?? Date.now()
-    const now = toIsoTimestamp(nowMs)
-    const gens = options?.activeProviderGenerations ?? {}
-    return withTransaction(this.db, () => {
-      const leases = this.db.prepare('SELECT * FROM execution_leases').all() as unknown as LeaseRow[]
-      const fencedLeaseIds: LeaseId[] = []
-      const inDoubtRunIds: RunId[] = []
-      const inDoubtAttemptIds: AttemptId[] = []
-
-      for (const row of leases) {
-        const lease = toLeaseRecord(row)
-        const currentGen = gens[lease.sessionRef.providerInstanceId]
-        const expired = Date.parse(lease.expiresAt) <= nowMs
-        const staleGen = currentGen === undefined || lease.providerGeneration < currentGen
-        if (!expired && !staleGen) continue
-
-        fencedLeaseIds.push(lease.leaseId)
-        this.db.prepare('DELETE FROM execution_leases WHERE lease_id = ?').run(lease.leaseId)
-        this.db.prepare('UPDATE assignments SET lease_id = NULL, updated_at = ? WHERE id = ?').run(now, lease.assignmentId)
-        this.db
-          .prepare(`UPDATE attempts SET state = 'in-doubt', reason = ?, ended_at = ? WHERE id = ? AND state = 'running'`)
-          .run('fenced after restart; execution outcome unknown', now, lease.attemptId)
-        this.db
-          .prepare(`UPDATE runs SET state = 'in-doubt', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'running'`)
-          .run(now, lease.runId)
-        inDoubtRunIds.push(lease.runId)
-        inDoubtAttemptIds.push(lease.attemptId)
-      }
-      return { fencedLeaseIds, inDoubtRunIds, inDoubtAttemptIds }
-    })
+    return runReconcileAfterRestart(this.db, options)
   }
 
   /** Lists pending outbox rows in FIFO order for background drainage. */
   listPendingOutbox(): readonly CoordinationOutboxRow[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM coordination_outbox WHERE status = 'pending' ORDER BY created_at ASC, id ASC`)
-      .all() as Array<{
-      id: string
-      kind: 'grant.revoke' | 'report.deliver'
-      task_id: string
-      payload_json: string
-      status: 'pending' | 'completed' | 'failed'
-      attempts: number
-    }>
-    return rows.map((r) => ({
-      id: r.id,
-      kind: r.kind,
-      taskId: r.task_id as TaskId,
-      payload: JSON.parse(r.payload_json) as Readonly<Record<string, unknown>>,
-      status: r.status,
-      attempts: r.attempts,
-    }))
+    return queryPendingOutbox(this.db)
   }
 
   /** Marks an outbox row completed (and updates report delivery status when applicable). */
   markOutboxCompleted(outboxId: string, reportId?: ReportId): void {
-    const now = nowIsoTimestamp()
-    withTransaction(this.db, () => {
-      this.db
-        .prepare(`UPDATE coordination_outbox SET status = 'completed', attempts = attempts + 1, updated_at = ? WHERE id = ?`)
-        .run(now, outboxId)
-      if (reportId) {
-        this.db.prepare(`UPDATE task_reports SET delivery_status = 'delivered' WHERE id = ?`).run(reportId)
-      }
-    })
+    completeOutboxRow(this.db, outboxId, reportId)
   }
 
   private commitCommand<T>(
     ledger: LedgerContext,
-    mutate: (
-      now: IsoTimestamp,
-      emit: (payload: DistributiveOmit<CoordinationEventV1, 'cursor'>) => void,
-    ) => T,
+    mutate: (now: IsoTimestamp, emit: (payload: CoordinationEventPayload) => void) => T,
   ): CoordinationCommandReceiptV1<T> {
     const published: CoordinationEventV1[] = []
     const receipt = withTransaction(this.db, () => {

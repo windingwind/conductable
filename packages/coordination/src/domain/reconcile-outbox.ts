@@ -1,0 +1,113 @@
+/**
+ * Restart reconciliation and durable outbox persistence helpers for `CoordinationRepository`.
+ */
+import type { DatabaseSync } from 'node:sqlite'
+import { nowIsoTimestamp, toIsoTimestamp } from '@conductable/api-v1/common'
+import type { AttemptId, LeaseId, ReportId, RunId, TaskId } from '@conductable/api-v1/coordination'
+import { withTransaction } from '../infra/sqlite.js'
+import { toLeaseRecord, type LeaseRow } from './repository-records.js'
+
+/** Durable outbox entry persisted atomically with task/report mutations. */
+export interface CoordinationOutboxRow {
+  readonly id: string
+  readonly kind: 'grant.revoke' | 'report.deliver'
+  readonly taskId: TaskId
+  readonly payload: Readonly<Record<string, unknown>>
+  readonly status: 'pending' | 'completed' | 'failed'
+  readonly attempts: number
+}
+
+/** Result of `CoordinationRepository.reconcileAfterRestart`. */
+export interface RestartReconcileSummary {
+  readonly fencedLeaseIds: readonly LeaseId[]
+  readonly inDoubtRunIds: readonly RunId[]
+  readonly inDoubtAttemptIds: readonly AttemptId[]
+}
+
+/** Options for `CoordinationRepository.reconcileAfterRestart`. */
+export interface RestartReconcileOptions {
+  /** Current active provider generation per provider instance (older leases are fenced). */
+  readonly activeProviderGenerations?: Readonly<Record<string, number>>
+  /** Current wall-clock time in ms (defaults to `Date.now()`). */
+  readonly nowMs?: number
+}
+
+/** Fences stale execution leases and marks active runs/attempts whose outcome is unknown as `in-doubt`. */
+export function runReconcileAfterRestart(
+  db: DatabaseSync,
+  options?: RestartReconcileOptions,
+): RestartReconcileSummary {
+  const nowMs = options?.nowMs ?? Date.now()
+  const now = toIsoTimestamp(nowMs)
+  const gens = options?.activeProviderGenerations ?? {}
+  return withTransaction(db, () => {
+    const leases = db.prepare('SELECT * FROM execution_leases').all() as unknown as LeaseRow[]
+    const fencedLeaseIds: LeaseId[] = []
+    const inDoubtRunIds: RunId[] = []
+    const inDoubtAttemptIds: AttemptId[] = []
+
+    for (const row of leases) {
+      const lease = toLeaseRecord(row)
+      const currentGen = gens[lease.sessionRef.providerInstanceId]
+      const expired = Date.parse(lease.expiresAt) <= nowMs
+      const staleGen = currentGen === undefined || lease.providerGeneration < currentGen
+      if (!expired && !staleGen) continue
+
+      fencedLeaseIds.push(lease.leaseId)
+      db.prepare('DELETE FROM execution_leases WHERE lease_id = ?').run(lease.leaseId)
+      db.prepare('UPDATE assignments SET lease_id = NULL, updated_at = ? WHERE id = ? AND lease_id = ?').run(
+        now,
+        lease.assignmentId,
+        lease.leaseId,
+      )
+      db.prepare(`UPDATE attempts SET state = 'in-doubt', reason = ?, ended_at = ? WHERE id = ? AND state = 'running'`).run(
+        'fenced after restart; execution outcome unknown',
+        now,
+        lease.attemptId,
+      )
+      db.prepare(`UPDATE runs SET state = 'in-doubt', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'running'`).run(
+        now,
+        lease.runId,
+      )
+      inDoubtRunIds.push(lease.runId)
+      inDoubtAttemptIds.push(lease.attemptId)
+    }
+    return { fencedLeaseIds, inDoubtRunIds, inDoubtAttemptIds }
+  })
+}
+
+/** Lists pending outbox rows in FIFO order for background drainage. */
+export function queryPendingOutbox(db: DatabaseSync): readonly CoordinationOutboxRow[] {
+  const rows = db
+    .prepare(`SELECT * FROM coordination_outbox WHERE status = 'pending' ORDER BY created_at ASC, id ASC`)
+    .all() as Array<{
+    id: string
+    kind: 'grant.revoke' | 'report.deliver'
+    task_id: string
+    payload_json: string
+    status: 'pending' | 'completed' | 'failed'
+    attempts: number
+  }>
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    taskId: r.task_id as TaskId,
+    payload: JSON.parse(r.payload_json) as Readonly<Record<string, unknown>>,
+    status: r.status,
+    attempts: r.attempts,
+  }))
+}
+
+/** Marks an outbox row completed (and updates report delivery status when applicable). */
+export function completeOutboxRow(db: DatabaseSync, outboxId: string, reportId?: ReportId): void {
+  const now = nowIsoTimestamp()
+  withTransaction(db, () => {
+    db.prepare(`UPDATE coordination_outbox SET status = 'completed', attempts = attempts + 1, updated_at = ? WHERE id = ?`).run(
+      now,
+      outboxId,
+    )
+    if (reportId) {
+      db.prepare(`UPDATE task_reports SET delivery_status = 'delivered' WHERE id = ?`).run(reportId)
+    }
+  })
+}
