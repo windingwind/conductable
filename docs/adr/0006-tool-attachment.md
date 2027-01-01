@@ -200,7 +200,7 @@ export interface ToolAttachmentResolverV1 {
 ## Alternatives Considered
 1. **Pass raw `mcpServers` / `env` directly in `CreateSessionInputV1` and `RuntimeCommandV1`:**
    Rejected — `SessionServiceV1` persists command inputs in its ledger and exposes them in diagnostics,
-   which would persist raw bearer tokens in violation of spec p.30 and `L5-agent-tools.md`.
+   which would persist raw bearer tokens in violation of spec p.30.
 2. **Pass `toolAttachmentRef` only from `create`/`resume` callers (caller-scoped):**
    Rejected — Claude opens a fresh `sdk.query({ resume })` per turn and Codex needs `config.mcp_servers`
    re-injected after App Server restarts; caller-scoped refs would drop tools on `send` or UI/conductor
