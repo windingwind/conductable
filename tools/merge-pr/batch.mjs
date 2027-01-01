@@ -41,7 +41,7 @@ import {
   parseNameStatusDiff,
   W2_BASE,
 } from './index.mjs'
-import { DEFAULT_TRAIN_DATA_DIR } from './queue.mjs'
+import { DEFAULT_TRAIN_DATA_DIR, readReviewerOverrides } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
 
 /** @param {string} branchName */
@@ -535,7 +535,15 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
  * }} ctx
  * @returns {{ ok: boolean, reason?: string }}
  */
-export function validateBatchCandidate({ pr, baseBranch, baseRef, adapter, coordinator, confirmNeedsResolved }) {
+export function validateBatchCandidate({
+  pr,
+  baseBranch,
+  baseRef,
+  adapter,
+  coordinator,
+  confirmNeedsResolved,
+  reviewerOverrides,
+}) {
   const staticFailure = checkStaticGuards({
     pr,
     prNumber: pr.number,
@@ -558,10 +566,21 @@ export function validateBatchCandidate({ pr, baseBranch, baseRef, adapter, coord
   }
 
   const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-  const verdictRes = evaluateVerdicts(pr, acceptedHeads)
-  if (!verdictRes.ok) return { ok: false, reason: `review gate failed: ${verdictRes.reason}` }
+  const verdictRes = evaluateVerdicts(pr, acceptedHeads, { reviewerOverrides })
+  if (!verdictRes.ok) {
+    return {
+      ok: false,
+      reason: `review gate failed: ${verdictRes.reason}`,
+      appliedOverrides: verdictRes.appliedOverrides ?? [],
+      overrideWarnings: verdictRes.overrideWarnings ?? [],
+    }
+  }
 
-  return { ok: true }
+  return {
+    ok: true,
+    appliedOverrides: verdictRes.appliedOverrides ?? [],
+    overrideWarnings: verdictRes.overrideWarnings ?? [],
+  }
 }
 
 /**
@@ -665,6 +684,25 @@ export async function runBatchMergeTrain(options = {}) {
 
   const adapter = options.adapter ?? createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir })
   const baseRef = `origin/${baseBranch}`
+  const overridesData = options.reviewerOverrides
+    ? { overrides: options.reviewerOverrides, warnings: [] }
+    : readReviewerOverrides(options.reviewerOverridesFile ?? join(trainDir, 'reviewer-overrides.txt'))
+  const overrideWarningsAll = [...overridesData.warnings]
+  for (const w of overridesData.warnings) log(`[merge-train] warning: ${w}`)
+  const reviewerOverrides = overridesData.overrides
+  const appliedOverridesAll = []
+  const recordOverrides = (res) => {
+    for (const w of res?.overrideWarnings ?? []) {
+      overrideWarningsAll.push(w)
+      log(`[merge-train] warning: ${w}`)
+    }
+    for (const ov of res?.appliedOverrides ?? []) {
+      if (!appliedOverridesAll.some((x) => x.prNumber === ov.prNumber && x.replace === ov.replace && x.with === ov.with)) {
+        appliedOverridesAll.push(ov)
+        log(`[merge-train] applied reviewer override on PR #${ov.prNumber}: replace=${ov.replace} with=${ov.with}`)
+      }
+    }
+  }
 
   const mergedAll = []
   const evictedAll = []
@@ -704,7 +742,9 @@ export async function runBatchMergeTrain(options = {}) {
         adapter,
         coordinator: prOpts.coordinator,
         confirmNeedsResolved: prOpts.confirmNeedsResolved,
+        reviewerOverrides,
       })
+      recordOverrides(check)
       if (!check.ok) {
         skippedAll.push({ number: num, reason: check.reason })
         log(`[merge-train] skipping PR #${num}: ${check.reason}`)
@@ -837,7 +877,9 @@ export async function runBatchMergeTrain(options = {}) {
                 adapter,
                 coordinator: prOpts.coordinator,
                 confirmNeedsResolved: prOpts.confirmNeedsResolved,
+                reviewerOverrides,
               })
+          recordOverrides(eligibility)
 
           if (!eligibility.ok) {
             const reason = `ineligible before merge: ${eligibility.reason}`
@@ -939,7 +981,8 @@ export async function runBatchMergeTrain(options = {}) {
     log,
   })
   try {
-    return await runInsideLock()
+    const res = await runInsideLock()
+    return { ...res, appliedReviewerOverrides: appliedOverridesAll, reviewerOverrideWarnings: overrideWarningsAll }
   } finally {
     lock.release()
   }
