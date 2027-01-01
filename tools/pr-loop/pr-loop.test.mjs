@@ -2012,9 +2012,9 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
       })
       assert.equal(dry.records.some((r) => r.action === 'enqueue-pr' && r.key === 'enqueue:pr#88:a111111' && r.status === 'dry-run'), true)
       assert.equal(dry.records.some((r) => r.key.includes('pr#89') && r.action === 'enqueue-pr'), false)
-      assert.equal(existsSync(join(trainDir, 'queue', 'pr-88.json')), false)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json')), false)
 
-      // 2. Live run writes pr-88.json (never pr-89.json) and ping-lane-merge says `enqueue 88`, never `gh pr merge`
+      // 2. Live run writes queue/integration-m2/pr-88.json (never pr-89.json) and ping-lane-merge says `enqueue 88`, never `gh pr merge`
       const live1 = runPrLoop({
         dryRun: false,
         stateFile,
@@ -2030,11 +2030,12 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
         sendPing: (target, message) => sent.push({ target, message }),
       })
       assert.equal(live1.records.some((r) => r.action === 'enqueue-pr' && r.status === 'enqueued'), true)
-      assert.equal(existsSync(join(trainDir, 'queue', 'pr-88.json')), true)
-      assert.equal(existsSync(join(trainDir, 'queue', 'pr-89.json')), false)
-      const qEntry = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json')), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-89.json')), false)
+      const qEntry = JSON.parse(readFileSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json'), 'utf8'))
       assert.equal(qEntry.kind, 'conductable-merge-train-entry/v1')
       assert.equal(qEntry.prNumber, 88)
+      assert.equal(qEntry.baseBranch, 'integration/m2')
       assert.equal(qEntry.coordinator, false)
       assert.equal(qEntry.enqueuedAtMs, T0)
 
@@ -2058,7 +2059,7 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
         sendPing: (target, message) => sent.push({ target, message }),
       })
       assert.equal(live2.records.some((r) => r.action === 'enqueue-pr' && r.status === 'already-queued'), true)
-      const qEntry2 = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
+      const qEntry2 = JSON.parse(readFileSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json'), 'utf8'))
       assert.equal(qEntry2.enqueuedAtMs, T0)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
@@ -2423,6 +2424,128 @@ process.exit(1)
       assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 1)
     } finally {
       process.env.PATH = prevPath
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('covers both integration/m2 and integration/w2 for idle, stall, and per-base auto-enqueue while refusing main (D310)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-twobase-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const trainDir = join(tmp, 'train')
+    const T0 = Date.parse('2027-01-01T18:00:00Z')
+    try {
+      // Refuses main
+      assert.throws(
+        () =>
+          runPrLoop({
+            baseBranch: 'main',
+            stateFile,
+            logFile,
+            offFile,
+            trainDir,
+            nowMs: T0,
+            fetchPrsForBase: () => [],
+            fetchSessions: () => [],
+            fetchBasePushCiForBase: () => null,
+            sendPing: () => {},
+          }),
+        /Unauthorized base branch/,
+      )
+
+      const m2Pr = {
+        number: 120,
+        headRefName: 'lane/L10-m2-fix',
+        headRefOid: '120aaaa000000000000000000000000000000000',
+        mergeable: 'MERGEABLE',
+        files: ['tools/pr-loop/index.mjs'],
+        commits: [{ oid: '120aaaa000000000000000000000000000000000', committedDate: '2027-01-01T17:50:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T17:55:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T17:55:00Z' },
+        ],
+        comments: [],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review4 at 120aaaa',
+            commit: { oid: '120aaaa000000000000000000000000000000000' },
+            submittedAt: '2027-01-01T17:56:00Z',
+          },
+        ],
+      }
+      const w2Pr = {
+        number: 121,
+        headRefName: 'lane/L8-w2-e2e',
+        headRefOid: '121bbbb000000000000000000000000000000000',
+        mergeable: 'MERGEABLE',
+        files: ['tests/e2e/w2.test.ts'],
+        commits: [{ oid: '121bbbb000000000000000000000000000000000', committedDate: '2027-01-01T17:50:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T17:55:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T17:55:00Z' },
+        ],
+        comments: [],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review4 at 121bbbb',
+            commit: { oid: '121bbbb000000000000000000000000000000000' },
+            submittedAt: '2027-01-01T17:56:00Z',
+          },
+        ],
+      }
+      // dsh-gem-8 has an open PR on integration/w2 ONLY -> MUST NOT be marked idle!
+      // dsh-gem-9 has NO open PR on either base -> MUST be marked idle!
+      const sessions = [
+        { title: 'dsh-gem-8', status: 'waiting', lastOutput: 'waiting on PR #121' },
+        { title: 'dsh-gem-9', status: 'waiting', lastOutput: 'done with previous task' },
+        { title: 'dsh-gem-10', status: 'running', lastOutput: 'working' },
+      ]
+
+      const sent = []
+      const runAt = (nowMs, w2Sha = 'w2base0000000000000000000000000000000000') =>
+        runPrLoop({
+          dryRun: false,
+          baseBranches: ['integration/m2', 'integration/w2'],
+          stateFile,
+          logFile,
+          offFile,
+          trainDir,
+          nowMs,
+          coordinatorSession: 'coord-session',
+          ciHeld: false,
+          fetchPrsForBase: (base) => (base === 'integration/m2' ? [m2Pr] : [w2Pr]),
+          fetchSessions: () => sessions,
+          fetchBasePushCiForBase: (base) =>
+            base === 'integration/m2'
+              ? { headSha: 'm2base0000000000000000000000000000000000', status: 'completed', conclusion: 'SUCCESS' }
+              : { headSha: w2Sha, status: 'completed', conclusion: 'SUCCESS' },
+          sendPing: (target, message) => sent.push({ target, message }),
+        })
+
+      // Tick 1 at T0: auto-enqueues #120 into integration-m2 and #121 into integration-w2; only dsh-gem-9 is idle
+      const r1 = runAt(T0)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-120.json')), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-w2', 'pr-121.json')), true)
+      assert.equal(sent.some((s) => s.message.includes('dsh-gem-8 is idle')), false)
+      assert.equal(sent.some((s) => s.message.includes('dsh-gem-9 is idle (no open PR to integration/m2 or integration/w2)')), true)
+      assert.equal(r1.prCount, 2)
+
+      // Tick 2 at T0 + 46 min: both bases stalled -> stall-base fires for BOTH integration/m2 and integration/w2
+      // Also advance w2Sha on tick 3 and verify NO M2 audit-refresh reminder is emitted for integration/w2
+      sent.length = 0
+      runAt(T0 + 46 * 60_000)
+      assert.equal(sent.some((s) => s.target === 'coord-session' && s.message.includes('Stall: integration/m2')), true)
+      assert.equal(sent.some((s) => s.target === 'coord-session' && s.message.includes('Stall: integration/w2')), true)
+
+      sent.length = 0
+      runAt(T0 + 47 * 60_000, 'w2base1111111111111111111111111111111111')
+      assert.equal(sent.some((s) => s.message.includes('tools/audit-matrix')), false)
+    } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })

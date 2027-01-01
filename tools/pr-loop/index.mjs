@@ -52,7 +52,7 @@ export const CONTINUE_MESSAGE = 'continue: fix your red checks / next queued bri
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
 const KNOWN_LANE_NUMBERS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 const LANE_TITLE_RE = /^dsh-gem-(\d+)$/
-const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
+const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|agent-tools|coordination|conductor|channel-[^/]+|ui|bundle|provider-[^/]+)\/|examples\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
 const COORDINATOR_ONLY_PATH_RE = /^(?:tests\/pending-gates\.json|tests\/suites\.json|\.github\/|tests\/architecture\/|scripts\/architecture\/|packages\/api-v1\/)$/
@@ -79,7 +79,21 @@ const REQUIRED_CLOUD_CHECK_SETS = [
 function hasCompleteCheckSet(satisfied, extra = []) {
   return REQUIRED_CLOUD_CHECK_SETS.some((set) => [...set, ...extra].every((req) => satisfied.has(req)))
 }
-const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
+export const M2_BASE = 'integration/m2'
+export const W2_BASE = 'integration/w2'
+export const AUTHORIZED_BASES = [M2_BASE, W2_BASE]
+export const AUTHORIZED_BASE_SET = new Set(AUTHORIZED_BASES)
+const AUTHORIZED_SELF_MERGE_BASE = M2_BASE
+
+/** @param {string} base @returns {boolean} */
+export function isAuthorizedBase(base) {
+  return AUTHORIZED_BASE_SET.has(base)
+}
+
+/** @param {string} base @returns {string} */
+export function baseSlug(base) {
+  return String(base).replace(/\//g, '-')
+}
 const EXEC_TIMEOUT_MS = 15_000
 const AGENT_DECK_TIMEOUT_MS = 10_000
 
@@ -455,7 +469,10 @@ export function evaluatePrLoop(
   nowMs,
   cooldownMs = DEFAULT_COOLDOWN_MS,
   baseBranch = AUTHORIZED_SELF_MERGE_BASE,
+  opts = {},
 ) {
+  const skipIdleCheck = opts.skipIdleCheck === true
+  const activeBases = Array.isArray(opts.activeBases) && opts.activeBases.length > 0 ? opts.activeBases : [baseBranch]
   const lastSentAt = state.lastSentAt ?? {}
   const baseCiHoldByBranch = { ...state.baseCiHoldByBranch }
   const alertedBaseFailKeys = { ...state.alertedBaseFailKeys }
@@ -472,7 +489,7 @@ export function evaluatePrLoop(
 
   // (B) Per-branch base push CI hold: set on failure, persists across in_progress/unavailable,
   // cleared ONLY on explicit SUCCESS. Coordinator alert is deduped permanently once per full SHA.
-  // Also track base SHA advances to remind L10 to refresh docs/delivery/M2-audit-response.md.
+  // Also track integration/m2 SHA advances to remind L10 to refresh the M2 audit matrix.
   const baseCi = snapshot.basePushCi ?? null
   const baseCiOutcome = String(baseCi?.conclusion ?? '').toUpperCase()
   // While CI is held, red base CI reflects the outage, not the code: no hold, no alert.
@@ -484,17 +501,20 @@ export function evaluatePrLoop(
     if (!prevBaseSha) {
       // Seed initial baseline without emitting a reminder.
       lastSeenBaseShaByBranch[baseBranch] = baseCi.headSha
-    } else if (prevBaseSha !== baseCi.headSha) {
-      // Emit reminder; caller advances lastSeenBaseShaByBranch ONLY on successful delivery (or already delivered).
+    } else if (prevBaseSha !== baseCi.headSha && baseBranch === M2_BASE) {
+      // Emit M2 audit-matrix reminder; caller advances lastSeenBaseShaByBranch ONLY on successful delivery (or already delivered).
       rawActions.push({
         action: 'ping-lane-audit-refresh',
         key: `audit-refresh:${baseBranch}:${baseCi.headSha}`,
         onceForever: true,
         advanceBaseSha: baseCi.headSha,
+        baseBranch,
         target: 'dsh-gem-10',
         message: `Reminder: ${baseBranch} advanced to ${baseCi.headSha.slice(0, 7)}. Run tools/audit-matrix (CONDUCTABLE_AUDIT_MATRIX) to refresh the audit matrix.`,
         reason: `${baseBranch} advanced from ${prevBaseSha.slice(0, 7)} to ${baseCi.headSha.slice(0, 7)}`,
       })
+    } else if (prevBaseSha !== baseCi.headSha) {
+      lastSeenBaseShaByBranch[baseBranch] = baseCi.headSha
     }
   }
   if (baseCiRed && baseCi && baseCi.headSha) {
@@ -736,7 +756,7 @@ export function evaluatePrLoop(
     const isKnownLane = Boolean(laneNumMatch && KNOWN_LANE_NUMBERS.has(Number(laneNumMatch[1])))
     if (
       !ciHeld &&
-      baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
+      isAuthorizedBase(baseBranch) &&
       laneTitle &&
       isKnownLane &&
       allReviewersApprovedCurrentHead &&
@@ -760,17 +780,19 @@ export function evaluatePrLoop(
         rawActions.push({
           action: 'enqueue-pr',
           prNumber: pr.number,
+          baseBranch,
           key: `enqueue:pr#${pr.number}:${shortHead}`,
           target: 'merge-train',
-          message: `enqueue ${pr.number}`,
-          reason: `PR #${pr.number} is green and approved; auto-enqueue for merge train`,
+          message: `enqueue ${pr.number} --base ${baseBranch}`,
+          reason: `PR #${pr.number} (${baseBranch}) is green and approved; auto-enqueue for merge train`,
         })
         if (laneTitle && laneIdle) {
+          const baseFlag = baseBranch === M2_BASE ? '' : ` --base ${baseBranch}`
           rawActions.push({
             action: 'ping-lane-merge',
             key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
             target: laneTitle,
-            message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Enqueue it for the merge train with: node tools/merge-pr/cli.mjs enqueue ${pr.number}`,
+            message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Enqueue it for the merge train with: node tools/merge-pr/cli.mjs enqueue ${pr.number}${baseFlag}`,
             reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
           })
         }
@@ -795,27 +817,30 @@ export function evaluatePrLoop(
     })
   }
 
-  for (const lane of coordinatorSession ? laneSessions : []) {
-    const needsBrief = endsWithNeedNextBrief(lane.lastOutput ?? '')
-    const hasOpenPr = lanesWithOpenPr.has(lane.title)
-    if (!hasOpenPr && !needsBrief) {
-      rawActions.push({
-        action: 'ping-lane-continue',
-        key: `continue:${lane.title}:no-open-pr`,
-        target: lane.title,
-        message: CONTINUE_MESSAGE,
-        reason: `${lane.title} waiting with no open PR`,
-      })
-    }
-    if (!hasOpenPr || needsBrief) {
-      const cause = needsBrief ? 'need-next-brief' : 'no-open-pr'
-      rawActions.push({
-        action: 'ping-coordinator',
-        key: `idle:${lane.title}:${cause}`,
-        target: coordinatorSession,
-        message: `Reminder: ${lane.title} is idle (${needsBrief ? 'last output ends with NEED: next brief' : 'no open PR to integration/m2'}).`,
-        reason: `${lane.title} waiting (${cause})`,
-      })
+  if (!skipIdleCheck) {
+    const baseListText = activeBases.join(' or ')
+    for (const lane of coordinatorSession ? laneSessions : []) {
+      const needsBrief = endsWithNeedNextBrief(lane.lastOutput ?? '')
+      const hasOpenPr = lanesWithOpenPr.has(lane.title)
+      if (!hasOpenPr && !needsBrief) {
+        rawActions.push({
+          action: 'ping-lane-continue',
+          key: `continue:${lane.title}:no-open-pr`,
+          target: lane.title,
+          message: CONTINUE_MESSAGE,
+          reason: `${lane.title} waiting with no open PR`,
+        })
+      }
+      if (!hasOpenPr || needsBrief) {
+        const cause = needsBrief ? 'need-next-brief' : 'no-open-pr'
+        rawActions.push({
+          action: 'ping-coordinator',
+          key: `idle:${lane.title}:${cause}`,
+          target: coordinatorSession,
+          message: `Reminder: ${lane.title} is idle (${needsBrief ? 'last output ends with NEED: next brief' : `no open PR to ${baseListText}`}).`,
+          reason: `${lane.title} waiting (${cause})`,
+        })
+      }
     }
   }
 
@@ -828,6 +853,7 @@ export function evaluatePrLoop(
 
   return {
     decisions,
+    lanesWithOpenPr: [...lanesWithOpenPr],
     nextBaseCiHoldByBranch: baseCiHoldByBranch,
     nextLastSeenBaseShaByBranch: lastSeenBaseShaByBranch,
     nextBaseAdvancedAtByBranch: baseAdvancedAtByBranch,
@@ -1303,13 +1329,17 @@ export function appendLog(logFile, record) {
  * @param {{ prNumber: number, trainDir?: string, nowMs?: number }} opts
  * @returns {{ status: 'enqueued' | 'already-queued', filePath: string }}
  */
-export function enqueuePrForTrain({ prNumber, trainDir = DEFAULT_TRAIN_DATA_DIR, nowMs = Date.now() }) {
-  const qDir = join(trainDir, 'queue')
+export function enqueuePrForTrain({ prNumber, baseBranch = M2_BASE, trainDir = DEFAULT_TRAIN_DATA_DIR, nowMs = Date.now() }) {
+  if (!isAuthorizedBase(baseBranch)) {
+    throw new RangeError(`Unauthorized base branch for enqueue: ${baseBranch} (allowed: ${AUTHORIZED_BASES.join(', ')})`)
+  }
+  const qDir = join(trainDir, 'queue', baseSlug(baseBranch))
   mkdirSync(qDir, { recursive: true })
   const filePath = join(qDir, `pr-${prNumber}.json`)
   const entry = {
     kind: 'conductable-merge-train-entry/v1',
     prNumber,
+    baseBranch,
     coordinator: false,
     confirmNeedsResolved: false,
     enqueuedAt: new Date(nowMs).toISOString(),
@@ -1328,35 +1358,77 @@ export function enqueuePrForTrain({ prNumber, trainDir = DEFAULT_TRAIN_DATA_DIR,
 }
 
 /**
- * Runs one complete pr-loop pass: checks OFF flag, evaluates, auto-enqueues green+approved
- * non-coordinator PRs, sends pings with one ETIMEDOUT retry, updates cooldown state, and logs JSON lines.
+ * Evaluates idle-lane reminders once across the union of open PRs on all monitored bases.
  * @param {{
- *   dryRun?: boolean,
- *   repo?: string,
- *   baseBranch?: string,
- *   stateFile?: string,
- *   logFile?: string,
- *   offFile?: string,
- *   trainDir?: string,
- *   nowMs?: number,
- *   cooldownMs?: number,
- *   dedupeMs?: number,
- *   retryBackoffMs?: number,
- *   sleep?: (ms: number) => void,
- *   fetchPrs?: () => ReturnType<typeof fetchLivePrs>,
- *   fetchSessions?: () => ReturnType<typeof fetchLiveLaneSessions>,
- *   fetchBasePushCi?: () => { headSha: string, status?: string, conclusion?: string | null } | null,
- *   sendPing?: (target: string, message: string) => void,
- *   enqueuePr?: typeof enqueuePrForTrain,
- *   coordinatorSession?: string | null,
- *   ciHeld?: boolean
- * }} [options] `coordinatorSession` defaults to `CONDUCTABLE_COORDINATOR_SESSION`; `ciHeld` to
- *   `CONDUCTABLE_PRLOOP_CI_HELD=1`.
+ *   sessions: readonly { title: string, status: string, lastOutput?: string }[],
+ *   lanesWithOpenPr: ReadonlySet<string>,
+ *   activeBases: readonly string[],
+ *   coordinatorSession: string | null,
+ *   state: any,
+ *   nowMs: number,
+ *   cooldownMs: number,
+ * }} ctx
  */
+function evaluateIdleLanesAcrossBases({
+  sessions,
+  lanesWithOpenPr,
+  activeBases,
+  coordinatorSession,
+  state,
+  nowMs,
+  cooldownMs,
+}) {
+  if (!coordinatorSession) return []
+  const lastSentAt = state.lastSentAt ?? {}
+  const laneSessions = sessions
+    .filter((s) => LANE_TITLE_RE.test(s.title) && s.status === 'waiting')
+    .toSorted((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0))
+  const baseListText = activeBases.join(' or ')
+  const rawActions = []
+  for (const lane of laneSessions) {
+    const needsBrief = endsWithNeedNextBrief(lane.lastOutput ?? '')
+    const hasOpenPr = lanesWithOpenPr.has(lane.title)
+    if (!hasOpenPr && !needsBrief) {
+      rawActions.push({
+        action: 'ping-lane-continue',
+        key: `continue:${lane.title}:no-open-pr`,
+        target: lane.title,
+        message: CONTINUE_MESSAGE,
+        reason: `${lane.title} waiting with no open PR`,
+      })
+    }
+    if (!hasOpenPr || needsBrief) {
+      const cause = needsBrief ? 'need-next-brief' : 'no-open-pr'
+      rawActions.push({
+        action: 'ping-coordinator',
+        key: `idle:${lane.title}:${cause}`,
+        target: coordinatorSession,
+        message: `Reminder: ${lane.title} is idle (${needsBrief ? 'last output ends with NEED: next brief' : `no open PR to ${baseListText}`}).`,
+        reason: `${lane.title} waiting (${cause})`,
+      })
+    }
+  }
+  return rawActions.map((item) => ({
+    ...item,
+    deduped: typeof lastSentAt[item.key] === 'number' && nowMs - lastSentAt[item.key] < cooldownMs,
+  }))
+}
+
 export function runPrLoop(options = {}) {
   const dryRun = options.dryRun === true
   const repo = options.repo ?? 'windingwind/conductable'
-  const baseBranch = options.baseBranch ?? 'integration/m2'
+  const baseBranches = options.baseBranches
+    ? [...options.baseBranches]
+    : options.baseBranch
+      ? [options.baseBranch]
+      : options.fetchPrs && !options.fetchPrsForBase
+        ? [M2_BASE]
+        : [...AUTHORIZED_BASES]
+  for (const b of baseBranches) {
+    if (!isAuthorizedBase(b)) {
+      throw new RangeError(`Unauthorized base branch for pr-loop: ${b} (allowed: ${AUTHORIZED_BASES.join(', ')})`)
+    }
+  }
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE
   const logFile = options.logFile ?? DEFAULT_LOG_FILE
   const offFile = options.offFile ?? DEFAULT_OFF_FILE
@@ -1375,62 +1447,96 @@ export function runPrLoop(options = {}) {
   }
 
   const state = loadState(stateFile)
-  const checkedShas = new Set(Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch]) ? state.checkedBaseHostSkipShas[baseBranch] : [])
-  const skipAlertPrefix = `base-host-skipped:${baseBranch}:`
-  for (const key of Object.keys(state.alertedBaseFailKeys ?? {})) {
-    if (key.startsWith(skipAlertPrefix)) checkedShas.add(key.slice(skipAlertPrefix.length))
-  }
-  const pendingRuns = Array.isArray(state.pendingBaseHostSkipRuns?.[baseBranch])
-    ? state.pendingBaseHostSkipRuns[baseBranch]
-    : []
-  const lastSeenRunId = Number(state.lastSeenBaseRunIdByBranch?.[baseBranch] ?? 0)
-
-  const fetchPrs = options.fetchPrs ?? (() => fetchLivePrs({ repo, baseBranch }))
   const fetchSessions = options.fetchSessions ?? fetchLiveLaneSessions
-  const fetchBasePushCi =
-    options.fetchBasePushCi ??
-    (() => fetchLatestBasePushCi({ repo, baseBranch, checkedShas, pendingRuns, lastSeenRunId }))
   const sendPing = options.sendPing ?? sendAgentDeckPing
   const enqueuePr = options.enqueuePr ?? enqueuePrForTrain
-
   const coordinatorSession =
     options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
   const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
-  const basePushCi = fetchBasePushCi()
-  if (Array.isArray(basePushCi?.cleanCheckedShas) && basePushCi.cleanCheckedShas.length > 0) {
-    const existing = Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch])
-      ? state.checkedBaseHostSkipShas[baseBranch]
-      : []
-    const merged = [...new Set([...existing, ...basePushCi.cleanCheckedShas])].slice(-50)
-    state.checkedBaseHostSkipShas = { ...state.checkedBaseHostSkipShas, [baseBranch]: merged }
-  }
-  if (Array.isArray(basePushCi?.nextPendingRuns)) {
-    state.pendingBaseHostSkipRuns = {
-      ...state.pendingBaseHostSkipRuns,
-      [baseBranch]: basePushCi.nextPendingRuns.slice(-50),
-    }
-  }
-  if (Number.isInteger(basePushCi?.highestRunId) && basePushCi.highestRunId > lastSeenRunId) {
-    state.lastSeenBaseRunIdByBranch = {
-      ...state.lastSeenBaseRunIdByBranch,
-      [baseBranch]: basePushCi.highestRunId,
-    }
-  }
-  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi, coordinatorSession, ciHeld }
-  const {
-    decisions,
-    nextBaseCiHoldByBranch,
-    nextLastSeenBaseShaByBranch,
-    nextBaseAdvancedAtByBranch,
-    nextMergeReadySinceByPr,
-  } = evaluatePrLoop(snapshot, state, nowMs, cooldownMs, baseBranch)
-  state.baseCiHoldByBranch = nextBaseCiHoldByBranch
-  state.lastSeenBaseShaByBranch = nextLastSeenBaseShaByBranch
-  state.baseAdvancedAtByBranch = nextBaseAdvancedAtByBranch
-  state.mergeReadySinceByPr = nextMergeReadySinceByPr
-  const records = []
 
-  for (const decision of decisions) {
+  const sessions = fetchSessions()
+  const allDecisions = []
+  const lanesWithOpenPrAll = new Set()
+  const mergedMergeReadySinceByPr = {}
+  let totalPrCount = 0
+
+  for (const baseBranch of baseBranches) {
+    const checkedShas = new Set(
+      Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch]) ? state.checkedBaseHostSkipShas[baseBranch] : [],
+    )
+    const skipAlertPrefix = `base-host-skipped:${baseBranch}:`
+    for (const key of Object.keys(state.alertedBaseFailKeys ?? {})) {
+      if (key.startsWith(skipAlertPrefix)) checkedShas.add(key.slice(skipAlertPrefix.length))
+    }
+    const pendingRuns = Array.isArray(state.pendingBaseHostSkipRuns?.[baseBranch])
+      ? state.pendingBaseHostSkipRuns[baseBranch]
+      : []
+    const lastSeenRunId = Number(state.lastSeenBaseRunIdByBranch?.[baseBranch] ?? 0)
+
+    const prs = options.fetchPrsForBase
+      ? options.fetchPrsForBase(baseBranch)
+      : options.fetchPrs
+        ? options.fetchPrs(baseBranch)
+        : fetchLivePrs({ repo, baseBranch })
+    totalPrCount += prs.length
+
+    const basePushCi = options.fetchBasePushCiForBase
+      ? options.fetchBasePushCiForBase(baseBranch, { checkedShas, pendingRuns, lastSeenRunId })
+      : options.fetchBasePushCi
+        ? options.fetchBasePushCi(baseBranch)
+        : fetchLatestBasePushCi({ repo, baseBranch, checkedShas, pendingRuns, lastSeenRunId })
+
+    if (Array.isArray(basePushCi?.cleanCheckedShas) && basePushCi.cleanCheckedShas.length > 0) {
+      const existing = Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch])
+        ? state.checkedBaseHostSkipShas[baseBranch]
+        : []
+      const merged = [...new Set([...existing, ...basePushCi.cleanCheckedShas])].slice(-50)
+      state.checkedBaseHostSkipShas = { ...state.checkedBaseHostSkipShas, [baseBranch]: merged }
+    }
+    if (Array.isArray(basePushCi?.nextPendingRuns)) {
+      state.pendingBaseHostSkipRuns = {
+        ...state.pendingBaseHostSkipRuns,
+        [baseBranch]: basePushCi.nextPendingRuns.slice(-50),
+      }
+    }
+    if (Number.isInteger(basePushCi?.highestRunId) && basePushCi.highestRunId > lastSeenRunId) {
+      state.lastSeenBaseRunIdByBranch = {
+        ...state.lastSeenBaseRunIdByBranch,
+        [baseBranch]: basePushCi.highestRunId,
+      }
+    }
+
+    const evaluated = evaluatePrLoop(
+      { prs, sessions, basePushCi, coordinatorSession, ciHeld },
+      state,
+      nowMs,
+      cooldownMs,
+      baseBranch,
+      { skipIdleCheck: true, activeBases: baseBranches },
+    )
+    state.baseCiHoldByBranch = evaluated.nextBaseCiHoldByBranch
+    state.lastSeenBaseShaByBranch = evaluated.nextLastSeenBaseShaByBranch
+    state.baseAdvancedAtByBranch = evaluated.nextBaseAdvancedAtByBranch
+    Object.assign(mergedMergeReadySinceByPr, evaluated.nextMergeReadySinceByPr)
+    for (const lane of evaluated.lanesWithOpenPr) lanesWithOpenPrAll.add(lane)
+    allDecisions.push(...evaluated.decisions)
+  }
+
+  state.mergeReadySinceByPr = mergedMergeReadySinceByPr
+  allDecisions.push(
+    ...evaluateIdleLanesAcrossBases({
+      sessions,
+      lanesWithOpenPr: lanesWithOpenPrAll,
+      activeBases: baseBranches,
+      coordinatorSession,
+      state,
+      nowMs,
+      cooldownMs,
+    }),
+  )
+
+  const records = []
+  for (const decision of allDecisions) {
     let status = 'deduped'
     let retried = false
     let errorMessage
@@ -1439,7 +1545,12 @@ export function runPrLoop(options = {}) {
         status = 'dry-run'
       } else if (decision.action === 'enqueue-pr') {
         try {
-          const res = enqueuePr({ prNumber: decision.prNumber, trainDir, nowMs })
+          const res = enqueuePr({
+            prNumber: decision.prNumber,
+            baseBranch: decision.baseBranch ?? M2_BASE,
+            trainDir,
+            nowMs,
+          })
           status = res.status
           state.lastSentAt[decision.key] = nowMs
         } catch (err) {
@@ -1457,12 +1568,12 @@ export function runPrLoop(options = {}) {
             state.alertedBaseFailKeys[decision.key] = nowMs
           }
           if (decision.advanceBaseSha) {
-            state.lastSeenBaseShaByBranch[baseBranch] = decision.advanceBaseSha
+            state.lastSeenBaseShaByBranch[decision.baseBranch ?? M2_BASE] = decision.advanceBaseSha
           }
         }
       }
     } else if (decision.advanceBaseSha) {
-      state.lastSeenBaseShaByBranch[baseBranch] = decision.advanceBaseSha
+      state.lastSeenBaseShaByBranch[decision.baseBranch ?? M2_BASE] = decision.advanceBaseSha
     }
 
     const record = {
@@ -1484,12 +1595,12 @@ export function runPrLoop(options = {}) {
 
   if (!dryRun) {
     if (records.length === 0) {
-      appendLog(logFile, { timestamp, dryRun: false, action: 'noop', status: 'idle', prCount: snapshot.prs.length })
+      appendLog(logFile, { timestamp, dryRun: false, action: 'noop', status: 'idle', prCount: totalPrCount })
     }
     saveState(stateFile, state)
   }
 
-  return { timestamp, dryRun, off: false, prCount: snapshot.prs.length, laneCount: snapshot.sessions.length, records }
+  return { timestamp, dryRun, off: false, prCount: totalPrCount, laneCount: sessions.length, records }
 }
 
 /**

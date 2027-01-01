@@ -13,6 +13,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { AUTHORIZED_BASES, baseSlug, isAuthorizedBase, M2_BASE } from './index.mjs'
 
 export const DEFAULT_TRAIN_DATA_DIR = join(homedir(), '.local', 'share', 'conductable', 'merge-train')
 export const DEFAULT_TRAIN_OFF_FILE = join(DEFAULT_TRAIN_DATA_DIR, 'OFF')
@@ -27,6 +28,7 @@ let nextLocalSeq = 0
  * @typedef {{
  *   kind: string,
  *   prNumber: number,
+ *   baseBranch?: string,
  *   coordinator: boolean,
  *   confirmNeedsResolved: boolean,
  *   enqueuedAt: string,
@@ -35,9 +37,39 @@ let nextLocalSeq = 0
  * }} QueueEntry
  */
 
-/** @param {string} trainDir */
-export function queueDirFor(trainDir = DEFAULT_TRAIN_DATA_DIR) {
-  return join(trainDir, 'queue')
+/** @param {string} [trainDir] @param {string} [baseBranch] */
+export function queueDirFor(trainDir = DEFAULT_TRAIN_DATA_DIR, baseBranch) {
+  if (!baseBranch) return join(trainDir, 'queue')
+  if (!isAuthorizedBase(baseBranch)) {
+    throw new RangeError(`Unauthorized base branch for queue: ${baseBranch} (allowed: ${AUTHORIZED_BASES.join(', ')})`)
+  }
+  return join(trainDir, 'queue', baseSlug(baseBranch))
+}
+
+/**
+ * Resolves the priority file path for `baseBranch`, checking:
+ *   1. `priority-<baseSlug>.txt` (e.g. `priority-integration-m2.txt`, `priority-integration-w2.txt`)
+ *   2. `priority-<shortName>.txt` (e.g. `priority-m2.txt`, `priority-w2.txt`)
+ *   3. Legacy `priority.txt` for `integration/m2` only.
+ * @param {string} trainDir
+ * @param {string} baseBranch
+ * @returns {string}
+ */
+export function resolvePriorityFileForBase(trainDir = DEFAULT_TRAIN_DATA_DIR, baseBranch = M2_BASE) {
+  if (!isAuthorizedBase(baseBranch)) {
+    throw new RangeError(`Unauthorized base branch for priority file: ${baseBranch} (allowed: ${AUTHORIZED_BASES.join(', ')})`)
+  }
+  const slugPath = join(trainDir, `priority-${baseSlug(baseBranch)}.txt`)
+  if (existsSync(slugPath)) return slugPath
+  if (baseBranch.startsWith('integration/')) {
+    const shortPath = join(trainDir, `priority-${baseBranch.slice('integration/'.length)}.txt`)
+    if (existsSync(shortPath)) return shortPath
+  }
+  if (baseBranch === M2_BASE) {
+    const legacyPath = join(trainDir, 'priority.txt')
+    if (existsSync(legacyPath)) return legacyPath
+  }
+  return slugPath
 }
 
 /** @param {unknown} value @returns {value is QueueEntry} */
@@ -70,6 +102,7 @@ function isQueueEntry(value) {
  */
 export function enqueuePr({
   prNumber,
+  baseBranch = M2_BASE,
   coordinator = false,
   confirmNeedsResolved = false,
   trainDir = DEFAULT_TRAIN_DATA_DIR,
@@ -78,7 +111,10 @@ export function enqueuePr({
   if (!Number.isInteger(prNumber) || prNumber <= 0) {
     throw new RangeError(`Invalid PR number: ${prNumber}`)
   }
-  const qDir = queueDirFor(trainDir)
+  if (!isAuthorizedBase(baseBranch)) {
+    throw new RangeError(`Unauthorized base branch: ${baseBranch} (allowed: ${AUTHORIZED_BASES.join(', ')})`)
+  }
+  const qDir = queueDirFor(trainDir, baseBranch)
   mkdirSync(qDir, { recursive: true })
   const filePath = join(qDir, `pr-${prNumber}.json`)
 
@@ -97,6 +133,7 @@ export function enqueuePr({
   const entry = {
     kind: ENTRY_KIND,
     prNumber,
+    baseBranch,
     coordinator: Boolean(coordinator || existing?.coordinator),
     confirmNeedsResolved: Boolean(confirmNeedsResolved || existing?.confirmNeedsResolved),
     enqueuedAt: existing?.enqueuedAt ?? new Date(nowMs).toISOString(),
@@ -108,31 +145,44 @@ export function enqueuePr({
 }
 
 /**
- * Removes PR `<prNumber>` from `<trainDir>/queue/`. Returns true if it was present.
- * @param {{ prNumber: number, trainDir?: string }} opts
+ * Removes PR `<prNumber>` from the per-base queue (and legacy flat queue for `integration/m2`,
+ * or all authorized bases when `baseBranch` is omitted). Returns true if any entry was removed.
+ * @param {{ prNumber: number, baseBranch?: string, trainDir?: string }} opts
  * @returns {boolean}
  */
-export function dequeuePr({ prNumber, trainDir = DEFAULT_TRAIN_DATA_DIR }) {
-  const filePath = join(queueDirFor(trainDir), `pr-${prNumber}.json`)
-  try {
-    unlinkSync(filePath)
-    return true
-  } catch (err) {
-    if (/** @type {NodeJS.ErrnoException} */ (err)?.code === 'ENOENT') return false
-    throw err
+export function dequeuePr({ prNumber, baseBranch, trainDir = DEFAULT_TRAIN_DATA_DIR }) {
+  const candidates = []
+  if (baseBranch) {
+    candidates.push(join(queueDirFor(trainDir, baseBranch), `pr-${prNumber}.json`))
+    if (baseBranch === M2_BASE) candidates.push(join(queueDirFor(trainDir), `pr-${prNumber}.json`))
+  } else {
+    for (const base of AUTHORIZED_BASES) {
+      candidates.push(join(queueDirFor(trainDir, base), `pr-${prNumber}.json`))
+    }
+    candidates.push(join(queueDirFor(trainDir), `pr-${prNumber}.json`))
   }
+  let removed = false
+  for (const filePath of candidates) {
+    try {
+      unlinkSync(filePath)
+      removed = true
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err)?.code !== 'ENOENT') throw err
+    }
+  }
+  return removed
 }
 
 /**
- * Lists all valid queued entries in enqueue order (`enqueuedAtMs`, `enqueuedSeq`, `prNumber`).
- * @param {string} [trainDir]
+ * Reads valid queue entries from a single directory.
+ * @param {string} dir
+ * @param {string} defaultBase
  * @returns {QueueEntry[]}
  */
-export function listQueuedEntries(trainDir = DEFAULT_TRAIN_DATA_DIR) {
-  const qDir = queueDirFor(trainDir)
+function readQueueDir(dir, defaultBase) {
   let names
   try {
-    names = readdirSync(qDir)
+    names = readdirSync(dir)
   } catch (err) {
     if (/** @type {NodeJS.ErrnoException} */ (err)?.code === 'ENOENT') return []
     throw err
@@ -142,13 +192,33 @@ export function listQueuedEntries(trainDir = DEFAULT_TRAIN_DATA_DIR) {
   for (const name of names) {
     if (!ENTRY_FILE_RE.test(name)) continue
     try {
-      const parsed = JSON.parse(readFileSync(join(qDir, name), 'utf8'))
-      if (isQueueEntry(parsed)) entries.push(parsed)
+      const parsed = JSON.parse(readFileSync(join(dir, name), 'utf8'))
+      if (isQueueEntry(parsed)) entries.push({ ...parsed, baseBranch: parsed.baseBranch ?? defaultBase })
     } catch {
       // Ignore corrupt or concurrently-unlinked files
     }
   }
-  return entries.toSorted(
+  return entries
+}
+
+/**
+ * Lists all valid queued entries for `baseBranch` (defaults to `integration/m2`, including
+ * legacy flat `queue/pr-<N>.json` files for backwards compatibility) in enqueue order.
+ * @param {string} [trainDir]
+ * @param {string} [baseBranch]
+ * @returns {QueueEntry[]}
+ */
+export function listQueuedEntries(trainDir = DEFAULT_TRAIN_DATA_DIR, baseBranch = M2_BASE) {
+  const byPr = new Map()
+  if (baseBranch === M2_BASE) {
+    for (const entry of readQueueDir(queueDirFor(trainDir), M2_BASE)) {
+      byPr.set(entry.prNumber, entry)
+    }
+  }
+  for (const entry of readQueueDir(queueDirFor(trainDir, baseBranch), baseBranch)) {
+    byPr.set(entry.prNumber, entry)
+  }
+  return [...byPr.values()].toSorted(
     (a, b) => a.enqueuedAtMs - b.enqueuedAtMs || a.enqueuedSeq - b.enqueuedSeq || a.prNumber - b.prNumber,
   )
 }

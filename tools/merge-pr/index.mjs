@@ -23,7 +23,22 @@ import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
 
 export { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR }
 
-const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
+/** Allowlisted merge-train target bases in batch priority order (owner decision D310; never `main`). */
+export const M2_BASE = 'integration/m2'
+export const W2_BASE = 'integration/w2'
+export const AUTHORIZED_BASES = [M2_BASE, W2_BASE]
+export const AUTHORIZED_BASE_SET = new Set(AUTHORIZED_BASES)
+const AUTHORIZED_SELF_MERGE_BASE = M2_BASE
+
+/** @param {string} base @returns {boolean} */
+export function isAuthorizedBase(base) {
+  return AUTHORIZED_BASE_SET.has(base)
+}
+
+/** @param {string} base @returns {string} */
+export function baseSlug(base) {
+  return String(base).replace(/\//g, '-')
+}
 const DEFAULT_CI_TIMEOUT_MS = 45 * 60_000
 const DEFAULT_CI_POLL_MS = 15_000
 const DEFAULT_LOCK_TIMEOUT_MS = 90 * 60_000
@@ -43,7 +58,7 @@ const GATE_PREFIXES = ['.github/', 'tests/architecture/', 'scripts/architecture/
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
 const SIGNED_REVIEWER_LINE_RE = /^Reviewer:\s*(dsh-[a-z0-9-]+)\s+at\s+([0-9a-f]{7,40})\b/i
 const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
-const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
+const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|agent-tools|coordination|conductor|channel-[^/]+|ui|bundle|provider-[^/]+)\/|examples\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
@@ -56,18 +71,18 @@ const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
-/** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
+/** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0014). */
 const LANE_OWNERSHIP = {
-  1: ['packages/session/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/host/session-restart/'],
+  1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
   2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/'],
-  3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/'],
-  4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
+  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/'],
+  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'scripts/test-install.mjs', 'scripts/pack-all.mjs', 'tests/install/'],
   5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
-  7: ['tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
-  8: ['tests/e2e/', 'tests/host/e2e/'],
+  7: ['packages/channel-telegram/', 'packages/channel-discord/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
+  8: ['tests/e2e/', 'tests/host/e2e/', 'tests/scenarios/'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
-  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
+  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/', 'packages/ui/', 'examples/provider/', 'examples/policy/', 'examples/custom-client/', 'tests/contracts/ui', 'tests/contracts/examples', 'tests/host/ui/'],
 }
 const ADR_INDEX_PATH = 'docs/adr/README.md'
 const NEW_ADR_PATH_RE = /^docs\/adr\/\d{4}-[a-z0-9][a-z0-9-]*\.md$/i
@@ -638,11 +653,64 @@ export function evaluateVerdicts(pr, acceptedHeads) {
 export function createLiveAdapter({ repo, baseBranch }) {
   return {
     fetch(prNumber) {
-      execFileSync('git', ['fetch', 'origin', baseBranch, `pull/${prNumber}/head`], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: EXEC_TIMEOUT_MS,
-      })
+      execFileSync(
+        'git',
+        ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`, `pull/${prNumber}/head`],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+        },
+      )
+      if (baseBranch === M2_BASE) {
+        try {
+          execFileSync(
+            'git',
+            ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${W2_BASE}:refs/remotes/origin/${W2_BASE}`],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+          )
+        } catch {
+          // integration/w2 may not exist on remote in older test repos
+        }
+      }
+    },
+    findW2BackflowCommits(headRefOid) {
+      try {
+        execFileSync('git', ['rev-parse', '--verify', `refs/remotes/origin/${W2_BASE}`], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+        })
+      } catch {
+        return []
+      }
+      try {
+        const out = execFileSync(
+          'git',
+          ['merge-base', '--all', headRefOid, `refs/remotes/origin/${W2_BASE}`],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+        )
+        const bases = out
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const backflow = []
+        for (const mb of bases) {
+          let inM2 = false
+          try {
+            execFileSync('git', ['merge-base', '--is-ancestor', mb, `refs/remotes/origin/${M2_BASE}`], {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: EXEC_TIMEOUT_MS,
+            })
+            inM2 = true
+          } catch {
+            inM2 = false
+          }
+          if (!inM2) backflow.push(mb)
+        }
+        return backflow
+      } catch {
+        return null
+      }
     },
     isAncestor(ancestor, descendant) {
       try {
@@ -792,7 +860,16 @@ export function checkStaticGuards({
   confirmNeedsResolved,
   fileExistsOnBase,
   listChangedFilesNoRenames,
+  findW2BackflowCommits,
 }) {
+  if (!isAuthorizedBase(baseBranch)) {
+    return {
+      ok: false,
+      action: /** @type {const} */ ('refused'),
+      message: `merge-pr train only targets ${AUTHORIZED_BASES.join(', ')} (got ${baseBranch})`,
+      headRefOid: pr.headRefOid,
+    }
+  }
   if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
     return { ok: false, action: /** @type {const} */ ('refused'), message: `PR #${prNumber} is ${pr.state}, not OPEN` }
   }
@@ -802,6 +879,25 @@ export function checkStaticGuards({
       action: /** @type {const} */ ('refused'),
       message: `PR #${prNumber} targets ${pr.baseRefName}, not ${baseBranch}`,
       headRefOid: pr.headRefOid,
+    }
+  }
+  if (baseBranch === M2_BASE && typeof findW2BackflowCommits === 'function') {
+    const backflow = findW2BackflowCommits(pr.headRefOid)
+    if (backflow === null) {
+      return {
+        ok: false,
+        action: /** @type {const} */ ('refused'),
+        message: `cannot verify ${W2_BASE} backflow guard on PR #${prNumber}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+    if (backflow.length > 0) {
+      return {
+        ok: false,
+        action: /** @type {const} */ ('refused'),
+        message: `backflow refused: PR #${prNumber} targets ${M2_BASE} but head ${String(pr.headRefOid ?? '').slice(0, 7)} contains ${W2_BASE}-only commit(s): ${backflow.map((s) => s.slice(0, 7)).join(', ')}`,
+        headRefOid: pr.headRefOid,
+      }
     }
   }
   if (pr.mergeable === 'CONFLICTING') {
@@ -928,11 +1024,11 @@ export async function runMergePr(options) {
     acquireLock = acquireTrainLock,
   } = options
 
-  if (baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
+  if (!isAuthorizedBase(baseBranch)) {
     return {
       ok: false,
       action: 'refused',
-      message: `merge-pr train only targets ${AUTHORIZED_SELF_MERGE_BASE} (got ${baseBranch})`,
+      message: `merge-pr train only targets ${AUTHORIZED_BASES.join(', ')} (got ${baseBranch})`,
     }
   }
 
@@ -942,7 +1038,7 @@ export async function runMergePr(options) {
   if (dryRun) {
     adapter.fetch(prNumber)
     const pr = adapter.viewPr(prNumber)
-    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames })
+    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
     if (staticFailure) return staticFailure
 
     if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
@@ -1003,7 +1099,7 @@ export async function runMergePr(options) {
     let pr = adapter.viewPr(prNumber)
 
     // Pre-check static guards and verdicts before updating or waiting for CI
-    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames })
+    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
     if (initialStaticFailure) return initialStaticFailure
 
     const initialAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
@@ -1050,7 +1146,7 @@ export async function runMergePr(options) {
       }
 
       adapter.fetch(prNumber)
-      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames })
+      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
       if (postUpdateStatic) return postUpdateStatic
 
       // Verify the update-branch merge carried over verdicts (conflict-free); fail fast if not
@@ -1119,7 +1215,7 @@ export async function runMergePr(options) {
     // (3) Final re-check of up-to-date, static guards, CI, and verdicts before merging
     adapter.fetch(prNumber)
     pr = adapter.viewPr(prNumber)
-    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames })
+    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
     if (finalStaticFailure) return finalStaticFailure
 
     if (pr.headRefOid !== targetHead) {
