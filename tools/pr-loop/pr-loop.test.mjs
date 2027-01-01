@@ -21,6 +21,10 @@ const T0 = Date.parse('2027-01-01T01:00:00Z')
 const CLOUD_GREEN_CHECKS = [
   { name: 'checks', conclusion: 'SUCCESS' },
   { name: 'gates (test:integration)', conclusion: 'SUCCESS' },
+  { name: 'gates (test:contract)', conclusion: 'SUCCESS' },
+  { name: 'gates (test:security)', conclusion: 'SUCCESS' },
+  { name: 'gates (test:e2e:fake)', conclusion: 'SUCCESS' },
+  { name: 'gates (test:compat)', conclusion: 'SUCCESS' },
   { name: 'api-diff', conclusion: 'SUCCESS' },
   { name: 'secret-scan', conclusion: 'SUCCESS' },
 ]
@@ -129,11 +133,7 @@ describe('tools/pr-loop', () => {
             },
           ],
           comments: [],
-          checks: [
-            { name: 'checks', conclusion: 'SUCCESS' },
-            { name: 'host', conclusion: 'SUCCESS' },
-            { name: 'main-via-pr', conclusion: 'SKIPPED' },
-          ],
+          checks: [...ALL_GREEN_CHECKS, { name: 'main-via-pr', conclusion: 'SKIPPED' }],
         },
         // (3a) Idle lane with open PR having red non-host checks -> ping lane to continue
         {
@@ -1269,7 +1269,35 @@ describe('tools/pr-loop', () => {
     const sha = '3333333333333333333333333333333333333333'
     const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
 
-    // 1. Cloud checks still IN_PROGRESS -> do NOT ping reviewer yet
+    // 1. Cloud checks incomplete (missing 4 of 5 matrix jobs) or IN_PROGRESS -> do NOT ping reviewer
+    const partialCloud = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 80,
+            title: 'tools change',
+            headRefName: 'lane/L10-tools',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tools/pr-loop/index.mjs'],
+            reviews: [],
+            comments: [],
+            checks: [
+              { name: 'checks', conclusion: 'SUCCESS' },
+              { name: 'gates (test:compat)', conclusion: 'SUCCESS' },
+              { name: 'api-diff', conclusion: 'SUCCESS' },
+              { name: 'secret-scan', conclusion: 'SUCCESS' },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(partialCloud.decisions.some((d) => d.action === 'ping-reviewer'), false)
+
     const cloudPending = evaluatePrLoop(
       {
         prs: [
@@ -1284,10 +1312,8 @@ describe('tools/pr-loop', () => {
             reviews: [],
             comments: [],
             checks: [
+              ...CLOUD_GREEN_CHECKS.slice(1),
               { name: 'checks', status: 'IN_PROGRESS', conclusion: '' },
-              { name: 'gates (test:integration)', conclusion: 'SUCCESS' },
-              { name: 'api-diff', conclusion: 'SUCCESS' },
-              { name: 'secret-scan', conclusion: 'SUCCESS' },
               { name: 'host', status: 'QUEUED', conclusion: '' },
             ],
           },
@@ -1299,7 +1325,7 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(cloudPending.decisions.some((d) => d.action === 'ping-reviewer'), false)
 
-    // 2. Cloud checks all SUCCESS while host is QUEUED -> DO ping reviewer (host does not gate review)
+    // 2. Complete cloud checks all SUCCESS while host is QUEUED -> DO ping reviewer (host does not gate review)
     const cloudReady = evaluatePrLoop(
       {
         prs: [
@@ -1323,7 +1349,8 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(cloudReady.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
 
-    // 3. Approved PR with host:SKIPPED -> counts as satisfied (emits ping-lane-merge); host:FAILURE -> does NOT
+    // 3. Approved PR: checks + host:SKIPPED WITHOUT all 5 matrix jobs -> NO ping-lane-merge;
+    //    complete cloud checks + host:SKIPPED -> emits ping-lane-merge; host:FAILURE -> NO ping-lane-merge
     const approvedBase = {
       number: 81,
       title: 'docs update',
@@ -1343,6 +1370,24 @@ describe('tools/pr-loop', () => {
       ],
       comments: [],
     }
+    const partialMergeRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...approvedBase,
+            checks: [
+              { name: 'checks', conclusion: 'SUCCESS' },
+              { name: 'host', conclusion: 'SKIPPED' },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(partialMergeRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
     const skippedHostRes = evaluatePrLoop(
       { prs: [{ ...approvedBase, checks: [...CLOUD_GREEN_CHECKS, { name: 'host', conclusion: 'SKIPPED' }] }], sessions },
       { lastSentAt: {} },
@@ -1357,28 +1402,82 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(failedHostRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
 
-    // 4. After-merge audit-matrix reminder: basePushCi headSha advances -> emits ping-lane-audit-refresh once per SHA
+    // 4. After-merge audit-matrix reminder: failed send on B retries on next cycle, then stays silent after success
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-audit-refresh-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
     const baseOld = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     const baseNew = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-    const firstSeen = evaluatePrLoop(
-      { prs: [], sessions: [], basePushCi: { headSha: baseOld, status: 'completed', conclusion: 'SUCCESS' } },
-      { lastSentAt: {}, lastSeenBaseShaByBranch: {} },
-      T0,
-    )
-    assert.equal(firstSeen.decisions.some((d) => d.action === 'ping-lane-audit-refresh'), false)
-    assert.equal(firstSeen.nextLastSeenBaseShaByBranch['integration/m2'], baseOld)
+    let sendCalls = 0
+    try {
+      // Cycle 1 (A): seeds baseline, no reminder
+      const c1 = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({ headSha: baseOld, status: 'completed', conclusion: 'SUCCESS' }),
+        sendPing: () => {
+          sendCalls += 1
+        },
+      })
+      assert.equal(c1.records.length, 0)
 
-    const advanced = evaluatePrLoop(
-      { prs: [], sessions: [], basePushCi: { headSha: baseNew, status: 'in_progress', conclusion: null } },
-      { lastSentAt: {}, lastSeenBaseShaByBranch: firstSeen.nextLastSeenBaseShaByBranch },
-      T0 + 60_000,
-    )
-    assert.equal(
-      advanced.decisions.some(
-        (d) => d.action === 'ping-lane-audit-refresh' && d.target === 'dsh-gem-10' && !d.deduped,
-      ),
-      true,
-    )
-    assert.equal(advanced.nextLastSeenBaseShaByBranch['integration/m2'], baseNew)
+      // Cycle 2 (B, sender throws): logged as error, does NOT advance lastSeenBaseShaByBranch
+      const c2 = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 60_000,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({ headSha: baseNew, status: 'in_progress', conclusion: null }),
+        sendPing: () => {
+          sendCalls += 1
+          throw new Error('temporary send failure')
+        },
+      })
+      assert.equal(c2.records.some((r) => r.action === 'ping-lane-audit-refresh' && r.status === 'error'), true)
+
+      // Cycle 3 (B, sender recovers): retries and succeeds, advancing lastSeenBaseShaByBranch to B
+      const c3 = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 120_000,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({ headSha: baseNew, status: 'in_progress', conclusion: null }),
+        sendPing: () => {
+          sendCalls += 1
+        },
+      })
+      assert.equal(c3.records.some((r) => r.action === 'ping-lane-audit-refresh' && r.status === 'sent'), true)
+
+      // Cycle 4 (B, after success): silent
+      const c4 = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 180_000,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({ headSha: baseNew, status: 'completed', conclusion: 'SUCCESS' }),
+        sendPing: () => {
+          sendCalls += 1
+        },
+      })
+      assert.equal(c4.records.length, 0)
+      assert.equal(sendCalls, 2)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

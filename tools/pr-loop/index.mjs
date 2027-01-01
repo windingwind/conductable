@@ -32,7 +32,17 @@ const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|scripts
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
 const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
 const RED_CHECK_OUTCOMES = new Set(['FAILURE', 'TIMED_OUT', 'ERROR', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
-const REQUIRED_CHECKS = ['checks', 'host']
+const REQUIRED_CLOUD_CHECKS = [
+  'checks',
+  'gates (test:integration)',
+  'gates (test:contract)',
+  'gates (test:security)',
+  'gates (test:e2e:fake)',
+  'gates (test:compat)',
+  'api-diff',
+  'secret-scan',
+]
+const REQUIRED_CHECKS = [...REQUIRED_CLOUD_CHECKS, 'host']
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
 const EXEC_TIMEOUT_MS = 15_000
 const AGENT_DECK_TIMEOUT_MS = 10_000
@@ -257,30 +267,28 @@ function commentCoversAcceptedHead(comment, acceptedHeads) {
 }
 
 /**
- * Checks whether the cloud CI jobs (`checks`, `gates (...)`, `api-diff`, `secret-scan`)
- * are all green on the PR head. `host` does NOT gate review (adjustment from #73).
+ * Checks whether the complete set of cloud CI jobs (`checks`, all 5 `gates (...)` matrix jobs,
+ * `api-diff`, `secret-scan`) are green on the PR head. `host` does NOT gate review (#73).
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
  * @returns {boolean}
  */
 export function areCloudChecksGreen(checks) {
   if (!Array.isArray(checks) || checks.length === 0) return false
   const succeeded = new Set()
-  let hasGateJob = false
   for (const check of checks) {
     const name = String(check.name || check.context || '')
-    if (name === 'host' || name === 'main-via-pr') continue
+    if (name === 'host' || name === 'main-via-pr' || name === 'host-scope') continue
     const outcome = String(check.conclusion || check.status || '').toUpperCase()
     if (outcome !== 'SUCCESS') return false
     succeeded.add(name)
-    if (name.startsWith('gates')) hasGateJob = true
   }
-  return succeeded.has('checks') && succeeded.has('api-diff') && succeeded.has('secret-scan') && hasGateJob
+  return REQUIRED_CLOUD_CHECKS.every((req) => succeeded.has(req))
 }
 
 /**
- * Checks whether all CI checks on the PR head are green and required checks (`checks`, `host`)
- * are satisfied. Per #73, a PR-level `host` check that was `SKIPPED` counts as satisfied;
- * a red or pending `host` check does NOT.
+ * Checks whether all CI checks on the PR head are green and the complete cloud check set
+ * plus `host` are satisfied. Per #73, a PR-level `host` check that was `SKIPPED` counts as
+ * satisfied; a red or pending `host` check does NOT.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
  * @returns {boolean}
  */
@@ -294,7 +302,7 @@ export function areChecksGreen(checks) {
       satisfied.add(name)
       continue
     }
-    if (outcome === 'SKIPPED' && (name === 'main-via-pr' || name === 'host')) {
+    if (outcome === 'SKIPPED' && (name === 'main-via-pr' || name === 'host' || name === 'host-scope')) {
       satisfied.add(name)
       continue
     }
@@ -391,17 +399,21 @@ export function evaluatePrLoop(
   const baseCiRed = Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
   if (baseCi && baseCi.headSha) {
     const prevBaseSha = lastSeenBaseShaByBranch[baseBranch]
-    if (prevBaseSha && prevBaseSha !== baseCi.headSha) {
+    if (!prevBaseSha) {
+      // Seed initial baseline without emitting a reminder.
+      lastSeenBaseShaByBranch[baseBranch] = baseCi.headSha
+    } else if (prevBaseSha !== baseCi.headSha) {
+      // Emit reminder; caller advances lastSeenBaseShaByBranch ONLY on successful delivery (or already delivered).
       rawActions.push({
         action: 'ping-lane-audit-refresh',
         key: `audit-refresh:${baseBranch}:${baseCi.headSha}`,
         onceForever: true,
+        advanceBaseSha: baseCi.headSha,
         target: 'dsh-gem-10',
         message: `Reminder: ${baseBranch} advanced to ${baseCi.headSha.slice(0, 7)}. Run tools/audit-matrix to refresh docs/delivery/M2-audit-response.md.`,
         reason: `${baseBranch} advanced from ${prevBaseSha.slice(0, 7)} to ${baseCi.headSha.slice(0, 7)}`,
       })
     }
-    lastSeenBaseShaByBranch[baseBranch] = baseCi.headSha
   }
   if (baseCiRed && baseCi && baseCi.headSha) {
     baseCiHoldByBranch[baseBranch] = baseCi.headSha
@@ -965,8 +977,13 @@ export function runPrLoop(options = {}) {
           if (decision.onceForever) {
             state.alertedBaseFailKeys[decision.key] = nowMs
           }
+          if (decision.advanceBaseSha) {
+            state.lastSeenBaseShaByBranch[baseBranch] = decision.advanceBaseSha
+          }
         }
       }
+    } else if (decision.advanceBaseSha) {
+      state.lastSeenBaseShaByBranch[baseBranch] = decision.advanceBaseSha
     }
 
     const record = {
