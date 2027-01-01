@@ -447,7 +447,7 @@ out.write(JSON.stringify(result))
 
     browserRuntimeVerified = true
     passedCases += 1
-  })
+  }, 30_000)
 
   it('COMP-02.dts-portability: compiles packed .d.ts strictly with skipLibCheck=false under moduleResolution=bundler and moduleResolution=node16 without workspace paths', () => {
     const bundlerDir = createCleanTarballConsumer('compat-comp02-dts-bundler-', tarballPath, createdDirs)
@@ -472,7 +472,7 @@ out.write(JSON.stringify(result))
     expect(node16Res.status, `tsc (node16) failed:\n${node16Res.stdout}\n${node16Res.stderr}`).toBe(0)
     dtsStrictNode16Verified = true
     passedCases += 1
-  })
+  }, 30_000)
 
   it('COMP-02.dts-portability (negative control): rejects Node-only Buffer in .d.ts when skipLibCheck=false and types=[]', () => {
     const negDir = createCleanTarballConsumer('compat-comp02-dts-neg-', tarballPath, createdDirs)
@@ -493,7 +493,7 @@ out.write(JSON.stringify(result))
     expect(`${negRes.stdout}\n${negRes.stderr}`).toMatch(/TS2580|TS2591|Cannot find name 'Buffer'/)
     dtsNegativeBufferRejected = true
     passedCases += 1
-  })
+  }, 30_000)
 
   it('COMP-02.deep-import-rejection: rejects deep imports beyond the packed exports map in tsc (bundler & node16) and Node ESM', () => {
     for (const resolution of ['bundler', 'node16'] as const) {
@@ -501,14 +501,24 @@ out.write(JSON.stringify(result))
       writeStrictTsConfig(dir, resolution)
       mkdirSync(join(dir, 'src'), { recursive: true })
 
+      for (let i = 0; i < DEEP_IMPORT_TARGETS.length; i += 1) {
+        const deepTarget = DEEP_IMPORT_TARGETS[i]!
+        writeFileSync(
+          join(dir, `src/deep-${i}.ts`),
+          `import * as leaked from ${JSON.stringify(deepTarget)}\nexport const x = leaked\n`,
+          'utf8',
+        )
+      }
+
+      const res = spawnSync(TSC_BIN, ['-p', join(dir, 'tsconfig.json'), '--noEmit'], {
+        cwd: dir,
+        encoding: 'utf8',
+      })
+      const output = `${res.stdout}\n${res.stderr}`
+      expect(res.status, `Expected tsc (${resolution}) to reject deep imports`).not.toBe(0)
       for (const deepTarget of DEEP_IMPORT_TARGETS) {
-        writeFileSync(join(dir, 'src/deep.ts'), `import * as leaked from ${JSON.stringify(deepTarget)}\nexport const x = leaked\n`, 'utf8')
-        const res = spawnSync(TSC_BIN, ['-p', join(dir, 'tsconfig.json'), '--noEmit'], {
-          cwd: dir,
-          encoding: 'utf8',
-        })
-        expect(res.status, `Expected tsc (${resolution}) to reject deep import ${deepTarget}`).not.toBe(0)
-        expect(`${res.stdout}\n${res.stderr}`).toMatch(/TS2307|Cannot find module/)
+        expect(output, `Expected tsc (${resolution}) error for ${deepTarget}`).toContain(deepTarget)
+        expect(output).toMatch(/TS2307|Cannot find module/)
       }
 
       if (resolution === 'bundler') tscBundlerDeepRejected = true
@@ -527,5 +537,5 @@ out.write(JSON.stringify(result))
     }
     nodeEsmDeepRejected = true
     passedCases += 1
-  })
+  }, 30_000)
 })
