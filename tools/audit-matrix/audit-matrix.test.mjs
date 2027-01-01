@@ -242,9 +242,26 @@ describe('tools/audit-matrix', () => {
     assert.equal(parsed.get('m1')?.testId, '`t-small-m1`')
   })
 
+  it('CLI refuses to run without an explicit matrix path (no default location)', () => {
+    let stderr = ''
+    let exitCode = 0
+    try {
+      execFileSync(process.execPath, [CLI, '--check'], {
+        stdio: 'pipe',
+        env: { ...process.env, CONDUCTABLE_AUDIT_MATRIX: '' },
+      })
+    } catch (err) {
+      const e = /** @type {{ status?: number, stderr?: Buffer }} */ (err)
+      exitCode = e.status ?? 1
+      stderr = e.stderr?.toString() ?? ''
+    }
+    assert.notEqual(exitCode, 0)
+    assert.match(stderr, /CONDUCTABLE_AUDIT_MATRIX/)
+  })
+
   it('CLI updates matrix from fixtures, fails --check when stale, and passes --check after sync', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'audit-matrix-test-'))
-    const matrixCopy = join(tmp, 'M2-audit-response.md')
+    const matrixCopy = join(tmp, 'audit-matrix.md')
     copyFileSync(join(FIXTURES, 'sample-matrix.md'), matrixCopy)
 
     try {
