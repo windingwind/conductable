@@ -140,7 +140,7 @@ export async function createAgentToolsRuntime(options: AgentToolsRuntimeOptions)
         context: hostContext,
       })
       if (!auth.ok) return auth
-      return executeAgentTool(auth.value.messaging, toolName, rawArgs)
+      return executeAgentTool(auth.value, toolName, rawArgs)
     },
     close: () => broker.close(),
   }
