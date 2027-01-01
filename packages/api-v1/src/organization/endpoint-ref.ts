@@ -1,9 +1,14 @@
 /**
- * Canonical channel `EndpointRef` parser and validator for `@conductable/api-v1/organization`
- * (spec pp.18, 29, 30; ADR-0009 §1; AUTH-02 / P30-04).
+ * Canonical channel `EndpointRef` parser and syntactic validator for `@conductable/api-v1/organization`
+ * (spec pp.18, 29, 30; ADR-0013 §§1, 4; AUTH-02 / P30-04).
  *
- * Enforces `<platform>:<botOrAppId>:<verifiedPlatformUserId>` for human channel adapters and
- * rejects group, chat, channel, or guild identifiers from ever being bound as participant identity.
+ * Enforces `<platform>:<botOrAppId>:<verifiedPlatformUserId>` where `platformUserId` is a positive
+ * decimal platform user ID (Telegram user ID or Discord snowflake), rejecting handles, mentions,
+ * negative group chat IDs, control characters, and reserved container tokens. Because syntactic
+ * validation alone cannot establish provenance (e.g. Discord guild/channel/user IDs share snowflake
+ * syntax), channel adapters MUST still extract `platformUserId` exclusively from verified author
+ * fields per ADR-0013 §4.
+ *
  * Browser-safe: zero Node imports.
  */
 import type { EndpointRef } from './types.js'
@@ -20,7 +25,7 @@ export interface ParsedChannelEndpointRefV1 {
   readonly platform: ChannelEndpointPlatform
   /** Bot or application identifier. */
   readonly botOrAppId: string
-  /** Verified platform user identifier (never a group/chat/channel/guild ID). */
+  /** Verified positive decimal platform user identifier (preserved as a string). */
   readonly platformUserId: string
 }
 
@@ -35,49 +40,49 @@ const RESERVED_CONTAINER_TOKENS = new Set([
   'thread',
 ])
 
-const WHITESPACE_RE = /\s/
+/** Positive unsigned decimal ID (Telegram Bot API integer user ID or Discord snowflake). */
+const POSITIVE_DECIMAL_ID_RE = /^[1-9]\d*$/
+
+/** Safe printable bot/application identifier segment (no whitespace, mentions, or control chars). */
+const BOT_OR_APP_ID_RE = /^[A-Za-z0-9._-]+$/
 
 function isChannelPlatform(value: string): value is ChannelEndpointPlatform {
   return (CHANNEL_ENDPOINT_PLATFORMS as readonly string[]).includes(value)
 }
 
-function isReservedContainerSegment(segment: string): boolean {
-  const lower = segment.toLowerCase()
-  if (RESERVED_CONTAINER_TOKENS.has(lower)) return true
-  // Telegram group/supergroup/channel chat IDs are negative integers (e.g. -1001234567890).
-  if (lower.startsWith('-')) return true
-  return false
-}
-
 /**
- * Returns `true` when `endpointRef` uses a known human channel prefix (`telegram:` or `discord:`).
+ * Returns `true` when `endpointRef` uses a known human channel prefix (`telegram:` or `discord:`,
+ * matched case-insensitively so uppercase variants cannot bypass canonical validation).
  * Non-channel endpoints (e.g. `codex:...`, `claude:...`, `dsh:...`) return `false`.
  */
 export function isChannelEndpointRef(endpointRef: EndpointRef): boolean {
   const idx = endpointRef.indexOf(':')
   if (idx <= 0) return false
-  return isChannelPlatform(endpointRef.slice(0, idx))
+  return isChannelPlatform(endpointRef.slice(0, idx).toLowerCase())
 }
 
 /**
  * Parses a canonical channel `EndpointRef` of the form
  * `<platform>:<botOrAppId>:<verifiedPlatformUserId>`.
  *
- * Returns `undefined` if the ref is not a recognized channel platform, does not have exactly three
- * non-empty whitespace-free segments, or uses a container/group/chat/guild identifier.
+ * Returns `undefined` if the ref is not a lowercase recognized channel platform, does not have
+ * exactly three segments, uses a reserved container token or unsafe characters in `botOrAppId`,
+ * or has a non-numeric / non-positive `platformUserId` (rejecting handles like `@news_channel`,
+ * mentions like `<#12345>`, negative Telegram group IDs, and control characters).
  */
 export function parseChannelEndpointRef(endpointRef: EndpointRef): ParsedChannelEndpointRefV1 | undefined {
-  if (!endpointRef || WHITESPACE_RE.test(endpointRef)) return undefined
+  if (!endpointRef) return undefined
   const parts = endpointRef.split(':')
   if (parts.length !== 3) return undefined
   const [platform, botOrAppId, platformUserId] = parts
   if (!platform || !isChannelPlatform(platform)) return undefined
-  if (!botOrAppId || !platformUserId) return undefined
-  if (isReservedContainerSegment(botOrAppId) || isReservedContainerSegment(platformUserId)) return undefined
+  if (!botOrAppId || !BOT_OR_APP_ID_RE.test(botOrAppId)) return undefined
+  if (RESERVED_CONTAINER_TOKENS.has(botOrAppId.toLowerCase())) return undefined
+  if (!platformUserId || !POSITIVE_DECIMAL_ID_RE.test(platformUserId)) return undefined
   return { platform, botOrAppId, platformUserId }
 }
 
-/** Returns `true` when `endpointRef` is a valid canonical human channel user `EndpointRef`. */
+/** Returns `true` when `endpointRef` passes canonical human channel user `EndpointRef` syntax. */
 export function isValidChannelEndpointRef(endpointRef: EndpointRef): boolean {
   return parseChannelEndpointRef(endpointRef) !== undefined
 }

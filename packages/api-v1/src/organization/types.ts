@@ -29,8 +29,8 @@ export type AuditId = string
 /**
  * Opaque reference to an external endpoint (provider instance + account + channel/session).
  * Channel endpoints (`telegram:`, `discord:`) MUST use the canonical 3-segment user identity format
- * `<platform>:<botOrAppId>:<verifiedPlatformUserId>` (never group, chat, channel, or guild IDs;
- * spec pp.18, 29, ADR-0009 §1).
+ * `<platform>:<botOrAppId>:<verifiedPlatformUserId>` with a positive decimal user ID (never group,
+ * chat, channel, or guild IDs; spec pp.18, 29, ADR-0013 §§1, 4).
  */
 export type EndpointRef = string
 

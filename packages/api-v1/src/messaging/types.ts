@@ -71,7 +71,7 @@ export interface WakeupPolicyV1 {
   readonly queueWhenRunning: boolean
 }
 
-/** One ordered candidate endpoint selected by an `EndpointRoutingPolicyV1` (spec p.29, ADR-0009). */
+/** One ordered candidate endpoint selected by an `EndpointRoutingPolicyV1` (spec p.29, ADR-0013 §1). */
 export interface EndpointCandidateV1 {
   /** Bound endpoint reference for audit/dedupe correlation. */
   readonly endpointRef: EndpointRef
@@ -93,7 +93,7 @@ export interface EndpointRoutingContextV1 {
   readonly urgency: DeliveryMode
 }
 
-/** Pure selector returning ordered primary and backup delivery candidates for a participant (spec p.29, ADR-0009). */
+/** Pure selector returning ordered primary and backup delivery candidates for a participant (spec p.29, ADR-0013 §1). */
 export interface EndpointRoutingPolicyV1 {
   /** Unique policy identifier. */
   readonly id: EndpointRoutingPolicyId

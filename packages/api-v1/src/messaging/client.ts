@@ -99,6 +99,6 @@ export interface MessagingRegistryV1 {
   register(kind: 'endpoint', transport: EndpointTransportV1): Disposer
   /** Registers a wakeup policy; a duplicate id throws `CONFLICT`. */
   register(kind: 'wakeupPolicy', policy: WakeupPolicyV1): Disposer
-  /** Registers an endpoint routing policy for multi-endpoint primary/backup failover (ADR-0009); a duplicate id throws `CONFLICT`. */
+  /** Registers an endpoint routing policy for multi-endpoint primary/backup failover (ADR-0013 §1); a duplicate id throws `CONFLICT`. */
   register(kind: 'endpointPolicy', policy: EndpointRoutingPolicyV1): Disposer
 }
