@@ -1,14 +1,22 @@
 /**
  * Deterministic tests for spec p.32 Claude restart reconcile (R08):
  * fence -> transcript snapshot -> pending canUseTool request reconcile
- * (continue only with evidence, otherwise in-doubt; never replay stale approvals).
+ * (continue only with live same-generation + matching-ID/digest evidence, otherwise in-doubt;
+ * single closure when live callbacks overlap priorPendingRequests; real SDK tool_result mapping;
+ * generation fencing across held async reads).
  */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk'
 import { asRequestId, nowIsoTimestamp } from '@conductable/api-v1/common'
 import type { HistoryEntryV1, PendingRequest, RuntimeEventV1, SessionRef } from '@conductable/api-v1/session'
+import { createClaudeProvider } from '../index.js'
+import { toHistoryEntry } from '../infra/sdk-transport.js'
 import { ClaudeRuntimeProvider } from '../public/claude-provider.js'
 import { reconcilePendingRequest } from './restart-reconcile.js'
-import type { ClaudeRuntimeTransport, PersistedClaudeSession } from './types.js'
+import type { ClaudeRuntimeTransport, ClaudeTurnParams, PersistedClaudeSession } from './types.js'
 
 function makePending(
   sessionRef: SessionRef,
@@ -30,96 +38,117 @@ function makePending(
 }
 
 describe('Claude restart reconcile (R08, spec p.32)', () => {
-  it('enforces strict phase order: fence -> transcript snapshot -> pending request reconcile, and marks unprovable crash as in-doubt', async () => {
-    const callOrder: string[] = []
-    const persisted: PersistedClaudeSession[] = [
-      { nativeId: 'sess-crash-1', cwd: '/tmp/ws', title: 'Crashed mid-turn' },
-    ]
-    const historyById = new Map<string, HistoryEntryV1[]>([
-      [
-        'sess-crash-1',
-        [{ id: 'msg-user-1', role: 'user', content: 'write the file' }],
-      ],
-    ])
+  it('closes a live canUseTool callback + matching priorPendingRequest exactly once after snapshots', async () => {
+    let capturedParams: ClaudeTurnParams | null = null
+    let releaseTurn: (() => void) | null = null
     const transport: ClaudeRuntimeTransport = {
-      startTurn: () => {
-        throw new Error('startTurn must not run during cold restart reconcile')
+      startTurn: (params) => {
+        capturedParams = params
+        return {
+          events: {
+            async *[Symbol.asyncIterator]() {
+              yield { kind: 'init', nativeSessionId: params.sessionId ?? 'sess-live' }
+              await new Promise<void>((r) => {
+                releaseTurn = r
+              })
+            },
+          },
+          interrupt: async () => releaseTurn?.(),
+          close: () => releaseTurn?.(),
+        }
       },
-      discoverPersisted: async () => {
-        callOrder.push('discoverPersisted')
-        return persisted
-      },
-      listHistory: async (nativeId) => {
-        callOrder.push(`listHistory:${nativeId}`)
-        return historyById.get(nativeId) ?? []
-      },
+      discoverPersisted: async () => [],
+      listHistory: async () => [{ id: 'msg-1', role: 'user', content: 'write file' }],
     }
 
     const provider = new ClaudeRuntimeProvider(transport)
-    const ref = provider.seedObservedSession('sess-crash-1', { rootPath: '/tmp/ws' }, 'Crashed mid-turn')
-    const events: RuntimeEventV1[] = []
-    provider.subscribe((ev) => {
-      events.push(ev)
-      if (ev.kind === 'provider.resyncRequired') callOrder.push('event:fence:resyncRequired')
-      if (ev.kind === 'session.observed' && ev.source === 'snapshot') callOrder.push('event:snapshot:observed')
-      if (ev.kind === 'request.closed') callOrder.push(`event:reconcile:closed:${ev.status}`)
+    const createReceipt = await provider.create({
+      requestId: asRequestId('create-live-req'),
+      workspace: { rootPath: '/tmp/ws' },
+    })
+    const ref = createReceipt.data?.sessionRef
+    if (!ref) throw new Error('expected sessionRef')
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('send-live'), content: 'go' })
+    await new Promise((r) => setTimeout(r, 10))
+    if (!capturedParams) throw new Error('expected startTurn params')
+
+    const ac = new AbortController()
+    const permPromise = (capturedParams as ClaudeTurnParams).onPermissionRequest({
+      requestId: 'live-native-req-1',
+      toolUseId: 'toolu-live-1',
+      toolName: 'Write',
+      input: { file_path: '/tmp/ws/a.txt', content: 'x' },
+      signal: ac.signal,
+    })
+    const livePending = (await provider.snapshot(ref)).pendingRequests[0]
+    if (!livePending) throw new Error('expected live pending request')
+
+    const order: string[] = []
+    provider.subscribe((ev: RuntimeEventV1) => {
+      if (ev.kind === 'provider.resyncRequired') order.push(`fence:${ev.generation}`)
+      if (ev.kind === 'session.observed' && ev.source === 'snapshot') order.push(`snapshot:${ev.generation}`)
+      if (ev.kind === 'request.closed') order.push(`closed:${ev.status}:${ev.generation}:${ev.nativeRequestId}`)
     })
 
-    const priorReq = makePending(ref, 'native-req-crash', 1, 'toolu-unconfirmed')
     const report = await provider.reconcileAfterRestart({
-      reason: 'process restart recovery',
-      workspaceRoot: '/tmp/ws',
-      priorPendingRequests: [priorReq],
+      reason: 'restart with live callback',
+      priorPendingRequests: [livePending],
     })
 
+    expect(await permPromise).toEqual({ kind: 'deny', message: 'Pending native request expired.' })
     expect(report.fencedGeneration).toBe(2)
-    expect(report.phases).toEqual(['fence', 'transcript-snapshot', 'pending-request-reconcile'])
-    expect(callOrder).toEqual([
-      'event:fence:resyncRequired',
-      'discoverPersisted',
-      'listHistory:sess-crash-1',
-      'event:snapshot:observed',
-      'event:reconcile:closed:in-doubt',
-    ])
-    expect(report.transcripts).toEqual([
-      {
-        sessionRef: ref,
-        ownership: 'observed',
-        lifecycle: 'cold',
-        transcriptReadable: true,
-        messageCount: 1,
-        lastMessageId: 'msg-user-1',
-      },
-    ])
-    expect(report.pendingRequests).toEqual([
-      {
-        nativeRequestId: 'native-req-crash',
-        sessionRef: ref,
-        priorGeneration: 1,
-        resolution: 'in-doubt',
-        reason: 'no_conclusive_transcript_evidence',
-      },
-    ])
+    expect(report.pendingRequests).toHaveLength(1)
+    expect(report.pendingRequests[0]?.resolution).toBe('in-doubt')
+    expect(order).toEqual(['fence:2', 'snapshot:2', 'closed:in-doubt:2:live-native-req-1'])
 
     // Stale approval must never replay after restart reconcile.
-    await provider.execute(ref, { kind: 'resume', requestId: asRequestId('adopt-after-reconcile'), adopt: true })
     const replayReceipt = await provider.execute(ref, {
       kind: 'resolveRequest',
       requestId: asRequestId('replay-stale-req'),
-      nativeRequestId: priorReq.nativeRequestId,
-      actionDigest: priorReq.actionDigest,
-      generation: priorReq.generation,
+      nativeRequestId: livePending.nativeRequestId,
+      actionDigest: livePending.actionDigest,
+      generation: livePending.generation,
       decision: { action: 'approve' },
     })
     expect(replayReceipt.status).toBe('rejected')
     expect(replayReceipt.error?.code).toBe('EXPIRED')
-    expect(events.some((e) => e.kind === 'request.closed' && e.status === 'in-doubt')).toBe(true)
   })
 
-  it('reconciles transcript-confirmed requests as resolved, empty transcripts as expired, and unreadable/missing sessions as in-doubt', async () => {
+  it('classifies empty/unflushed SDK transcript and unreadable/missing transcripts as in-doubt, and confirms real SDK tool_result as resolved', async () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'claude-reconcile-empty-'))
+    try {
+      // Real ClaudeSdkTransport fallback with empty isolated configDir -> [] -> must be in-doubt (never expired).
+      const realProvider = createClaudeProvider({ configDir: emptyDir, defaultWorkspace: { rootPath: '/tmp/ws' } })
+      const realRef = realProvider.seedObservedSession('sess-empty-real', { rootPath: '/tmp/ws' })
+      const realReport = await realProvider.reconcileAfterRestart({
+        priorPendingRequests: [makePending(realRef, 'req-empty-real', 1, 'toolu-empty-real')],
+      })
+      expect(realReport.pendingRequests[0]).toMatchObject({
+        nativeRequestId: 'req-empty-real',
+        resolution: 'in-doubt',
+        reason: 'no_conclusive_transcript_evidence',
+      })
+      realProvider.dispose()
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true })
+    }
+
+    // Real SDK toHistoryEntry mapping for tool_result vs uncompleted ID match.
+    const sdkToolResultMsg = {
+      type: 'user',
+      uuid: 'msg-tool-res-1',
+      session_id: 'sess-confirmed',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu-confirmed', content: 'wrote ok' }],
+      },
+    } as unknown as SessionMessage
+    const mappedConfirmed = toHistoryEntry(sdkToolResultMsg)
+
     const persisted: PersistedClaudeSession[] = [
       { nativeId: 'sess-confirmed', cwd: '/tmp/ws' },
-      { nativeId: 'sess-empty', cwd: '/tmp/ws' },
+      { nativeId: 'sess-id-only', cwd: '/tmp/ws' },
       { nativeId: 'sess-unreadable', cwd: '/tmp/ws' },
     ]
     const transport: ClaudeRuntimeTransport = {
@@ -127,19 +156,18 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
         throw new Error('unused')
       },
       discoverPersisted: async () => persisted,
-      listHistory: async (nativeId) => {
+      listHistory: async (nativeId): Promise<readonly HistoryEntryV1[]> => {
         if (nativeId === 'sess-unreadable') throw new Error('EACCES: transcript locked')
-        if (nativeId === 'sess-empty') return []
-        return [
-          { id: 'msg-1', role: 'user', content: 'run tool' },
-          { id: 'toolu-confirmed', role: 'assistant', content: 'done', metadata: { toolUseId: 'toolu-confirmed', completed: true } },
-        ]
+        if (nativeId === 'sess-id-only') {
+          return [{ id: 'toolu-id-only', role: 'user', content: 'not done', metadata: { completed: false } }]
+        }
+        return [mappedConfirmed]
       },
     }
 
     const provider = new ClaudeRuntimeProvider(transport)
     const refConfirmed = provider.seedObservedSession('sess-confirmed', { rootPath: '/tmp/ws' })
-    const refEmpty = provider.seedObservedSession('sess-empty', { rootPath: '/tmp/ws' })
+    const refIdOnly = provider.seedObservedSession('sess-id-only', { rootPath: '/tmp/ws' })
     const refUnreadable = provider.seedObservedSession('sess-unreadable', { rootPath: '/tmp/ws' })
     const refMissing: SessionRef = {
       id: `${provider.describe().id}:sess-missing` as SessionRef['id'],
@@ -147,35 +175,70 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
       nativeId: 'sess-missing' as SessionRef['nativeId'],
     }
 
-    const closedEvents: Array<{ id: string; status: string }> = []
-    provider.subscribe((ev) => {
-      if (ev.kind === 'request.closed') closedEvents.push({ id: ev.nativeRequestId, status: ev.status })
-    })
-
     const report = await provider.reconcileAfterRestart({
       priorPendingRequests: [
         makePending(refConfirmed, 'req-confirmed', 1, 'toolu-confirmed'),
-        makePending(refEmpty, 'req-empty', 1, 'toolu-empty'),
+        makePending(refIdOnly, 'req-id-only', 1, 'toolu-id-only'),
         makePending(refUnreadable, 'req-unreadable', 1, 'toolu-unreadable'),
         makePending(refMissing, 'req-missing', 1, 'toolu-missing'),
       ],
     })
 
-    expect(report.pendingRequests.map((r) => ({ id: r.nativeRequestId, res: r.resolution, reason: r.reason }))).toEqual([
-      { id: 'req-confirmed', res: 'resolved', reason: 'transcript_completion_confirmed' },
-      { id: 'req-empty', res: 'expired', reason: 'empty_transcript_no_execution' },
-      { id: 'req-unreadable', res: 'in-doubt', reason: 'transcript_unreadable' },
-      { id: 'req-missing', res: 'in-doubt', reason: 'session_missing_after_restart' },
-    ])
-    expect(closedEvents).toEqual([
-      { id: 'req-confirmed', status: 'resolved' },
-      { id: 'req-empty', status: 'expired' },
-      { id: 'req-unreadable', status: 'in-doubt' },
-      { id: 'req-missing', status: 'in-doubt' },
+    expect(report.pendingRequests.map((r) => ({ id: r.nativeRequestId, res: r.resolution }))).toEqual([
+      { id: 'req-confirmed', res: 'resolved' },
+      { id: 'req-id-only', res: 'in-doubt' },
+      { id: 'req-unreadable', res: 'in-doubt' },
+      { id: 'req-missing', res: 'in-doubt' },
     ])
   })
 
-  it('continues a pending request only with live same-generation + digest evidence, and rejects reconcile after dispose', async () => {
+  it('fences held reconcile pass A when pass B advances generation so stale reads never publish under generation 3', async () => {
+    const gateA: { release: () => void } = { release: () => undefined }
+    let readCount = 0
+    const transport: ClaudeRuntimeTransport = {
+      startTurn: () => {
+        throw new Error('unused')
+      },
+      discoverPersisted: async () => [{ nativeId: 'sess-race', cwd: '/tmp/ws' }],
+      listHistory: async () => {
+        readCount += 1
+        if (readCount === 1) {
+          await new Promise<void>((r) => {
+            gateA.release = r
+          })
+        }
+        return [{ id: 'm1', role: 'user', content: 'hi' }]
+      },
+    }
+
+    const provider = new ClaudeRuntimeProvider(transport)
+    const ref = provider.seedObservedSession('sess-race', { rootPath: '/tmp/ws' })
+    const closedEvents: Array<{ gen: number; id: string }> = []
+    const snapshotGens: number[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'session.observed' && ev.source === 'snapshot') snapshotGens.push(ev.generation)
+      if (ev.kind === 'request.closed') closedEvents.push({ gen: ev.generation, id: ev.nativeRequestId })
+    })
+
+    const passA = provider.reconcileAfterRestart({
+      reason: 'pass A',
+      priorPendingRequests: [makePending(ref, 'req-pass-a', 1, 'toolu-a')],
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    const passB = await provider.reconcileAfterRestart({
+      reason: 'pass B',
+      priorPendingRequests: [makePending(ref, 'req-pass-b', 2, 'toolu-b')],
+    })
+    gateA.release()
+    const reportA = await passA
+
+    expect(reportA.fencedGeneration).toBe(2)
+    expect(passB.fencedGeneration).toBe(3)
+    expect(snapshotGens).toEqual([3])
+    expect(closedEvents).toEqual([{ gen: 3, id: 'req-pass-b' }])
+  })
+
+  it('continues a pending request only with matching nativeRequestId, generation, and digest, and rejects after dispose', async () => {
     const transport: ClaudeRuntimeTransport = {
       startTurn: () => {
         throw new Error('unused')
@@ -187,10 +250,12 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
     const sameGenReq = makePending(ref, 'req-live', 2, 'toolu-live')
     const staleGenReq = makePending(ref, 'req-live', 1, 'toolu-live')
     const wrongDigestLive: PendingRequest = { ...sameGenReq, actionDigest: 'sha256:other' }
+    const wrongIdLive: PendingRequest = { ...sameGenReq, nativeRequestId: 'req-other-id' }
 
     expect(reconcilePendingRequest(sameGenReq, undefined, sameGenReq, 2).resolution).toBe('continued')
     expect(reconcilePendingRequest(staleGenReq, undefined, sameGenReq, 2).resolution).toBe('in-doubt')
     expect(reconcilePendingRequest(sameGenReq, undefined, wrongDigestLive, 2).resolution).toBe('in-doubt')
+    expect(reconcilePendingRequest(sameGenReq, undefined, wrongIdLive, 2).resolution).toBe('in-doubt')
 
     provider.dispose()
     await expect(provider.reconcileAfterRestart()).rejects.toMatchObject({ code: 'UNAVAILABLE' })

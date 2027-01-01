@@ -95,7 +95,11 @@ export interface SessionTranscriptEvidence {
 
 /** Injected host callbacks decouple `runRestartReconcile` from `ClaudeRuntimeProvider` internals. */
 export interface RestartReconcileHost {
-  fence(reason: string): number
+  fenceForRestart(reason: string): {
+    readonly fencedGeneration: number
+    readonly invalidatedLiveRequests: readonly PendingRequest[]
+  }
+  isCurrentGeneration(generation: number): boolean
   discoverRecords(workspaceRoot?: string): Promise<readonly ClaudeSessionRecord[]>
   readNativeTranscript(record: ClaudeSessionRecord): Promise<{
     readonly readable: boolean
@@ -113,8 +117,8 @@ export interface RestartReconcileHost {
 
 /**
  * Pure spec p.32 decision for one prior pending `canUseTool` request.
- * Continues ONLY with live same-generation evidence; otherwise closes as `resolved`/`expired`
- * only when the native transcript proves the outcome, or `in-doubt` when unprovable.
+ * Continues ONLY with live same-generation + matching-ID/digest evidence; closes as `resolved`
+ * only when the native transcript contains a correlated `tool_result`; otherwise `in-doubt`.
  */
 export function reconcilePendingRequest(
   req: PendingRequest,
@@ -125,6 +129,7 @@ export function reconcilePendingRequest(
   if (
     liveMatch &&
     liveMatch.status === 'pending' &&
+    liveMatch.nativeRequestId === req.nativeRequestId &&
     liveMatch.generation === fencedGeneration &&
     req.generation === fencedGeneration &&
     liveMatch.sessionRef.id === req.sessionRef.id &&
@@ -159,23 +164,13 @@ export function reconcilePendingRequest(
     }
   }
 
-  if (evidence.entries.length === 0) {
-    return {
-      nativeRequestId: req.nativeRequestId,
-      sessionRef: req.sessionRef,
-      priorGeneration: req.generation,
-      resolution: 'expired',
-      reason: 'empty_transcript_no_execution',
-    }
-  }
-
   if (hasTranscriptCompletionEvidence(req, evidence.entries)) {
     return {
       nativeRequestId: req.nativeRequestId,
       sessionRef: req.sessionRef,
       priorGeneration: req.generation,
       resolution: 'resolved',
-      reason: 'transcript_completion_confirmed',
+      reason: 'transcript_tool_result_confirmed',
     }
   }
 
@@ -193,15 +188,36 @@ export async function runRestartReconcile(
   host: RestartReconcileHost,
   input?: ClaudeRestartReconcileInput,
 ): Promise<ClaudeRestartReconcileReport> {
-  // Phase 1: fence generation, close owned handles, expire in-memory volatile callbacks.
-  const fencedGeneration = host.fence(input?.reason ?? 'host restart reconcile')
+  // Phase 1: fence generation, close owned handles, invalidate live callbacks without emitting early closures.
+  const { fencedGeneration, invalidatedLiveRequests } = host.fenceForRestart(
+    input?.reason ?? 'host restart reconcile',
+  )
 
   // Phase 2: discover persisted sessions and snapshot native transcripts without waking cold agents.
   const records = await host.discoverRecords(input?.workspaceRoot)
+  if (!host.isCurrentGeneration(fencedGeneration)) {
+    return {
+      fencedGeneration,
+      phases: [...CLAUDE_RECONCILE_PHASES],
+      transcripts: [],
+      pendingRequests: [],
+      reconciledAt: nowIsoTimestamp(),
+    }
+  }
+
   const evidenceBySessionId = new Map<string, SessionTranscriptEvidence>()
   const transcripts: ClaudeTranscriptSnapshot[] = []
   for (const record of records) {
     const read = await host.readNativeTranscript(record)
+    if (!host.isCurrentGeneration(fencedGeneration)) {
+      return {
+        fencedGeneration,
+        phases: [...CLAUDE_RECONCILE_PHASES],
+        transcripts,
+        pendingRequests: [],
+        reconciledAt: nowIsoTimestamp(),
+      }
+    }
     const last = read.entries.at(-1)
     const snapshot: ClaudeTranscriptSnapshot = {
       sessionRef: record.ref,
@@ -216,9 +232,11 @@ export async function runRestartReconcile(
     host.emitSnapshotObservation(record)
   }
 
-  // Phase 3: reconcile prior pending canUseTool requests (continue only with evidence, else in-doubt).
+  // Phase 3: merge invalidated live callbacks and caller-supplied prior requests (close each once).
+  const mergedPrior = mergeUniquePendingRequests(invalidatedLiveRequests, input?.priorPendingRequests ?? [])
   const pendingRequests: ClaudeReconciledPendingRequest[] = []
-  for (const req of input?.priorPendingRequests ?? []) {
+  for (const req of mergedPrior) {
+    if (!host.isCurrentGeneration(fencedGeneration)) break
     const decision = reconcilePendingRequest(
       req,
       evidenceBySessionId.get(req.sessionRef.id),
@@ -240,17 +258,26 @@ export async function runRestartReconcile(
   }
 }
 
+function mergeUniquePendingRequests(
+  invalidatedLive: readonly PendingRequest[],
+  suppliedPrior: readonly PendingRequest[],
+): readonly PendingRequest[] {
+  const seen = new Set<string>()
+  const merged: PendingRequest[] = []
+  for (const req of [...invalidatedLive, ...suppliedPrior]) {
+    const key = `${req.sessionRef.id}:${req.generation}:${req.nativeRequestId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(req)
+  }
+  return merged
+}
+
 function hasTranscriptCompletionEvidence(req: PendingRequest, entries: readonly HistoryEntryV1[]): boolean {
   const toolUseId = typeof req.detail?.['toolUseId'] === 'string' ? req.detail['toolUseId'] : null
+  if (!toolUseId) return false
   return entries.some((entry) => {
-    if (toolUseId && entry.id === toolUseId) return true
-    if (entry.id === req.nativeRequestId) return true
-    const metaToolUseId = entry.metadata?.['toolUseId']
-    const metaReqId = entry.metadata?.['nativeRequestId']
-    const metaCompleted = entry.metadata?.['completed'] === true
-    if (metaCompleted && ((toolUseId && metaToolUseId === toolUseId) || metaReqId === req.nativeRequestId)) {
-      return true
-    }
-    return false
+    const completedIds = entry.metadata?.['completedToolUseIds']
+    return Array.isArray(completedIds) && completedIds.includes(toolUseId)
   })
 }

@@ -238,13 +238,29 @@ function extractAssistantText(content: unknown): readonly ClaudeStreamEvent[] {
   return events
 }
 
-function toHistoryEntry(msg: SessionMessage): HistoryEntryV1 {
+/** Maps an SDK `SessionMessage` into a v1 `HistoryEntryV1`, preserving correlated `tool_result` IDs. */
+export function toHistoryEntry(msg: SessionMessage): HistoryEntryV1 {
   const role = msg.type === 'user' || msg.type === 'assistant' ? msg.type : 'unknown'
+  const completedToolUseIds = extractCompletedToolUseIds(msg.message)
   return {
     id: msg.uuid,
     role,
     content: extractMessageText(msg.message),
+    ...(completedToolUseIds.length > 0 ? { metadata: { completedToolUseIds } } : {}),
   }
+}
+
+function extractCompletedToolUseIds(message: unknown): readonly string[] {
+  if (!isRecord(message)) return []
+  const content = message['content']
+  if (!Array.isArray(content)) return []
+  const ids: string[] = []
+  for (const block of content) {
+    if (isRecord(block) && block['type'] === 'tool_result' && typeof block['tool_use_id'] === 'string') {
+      ids.push(block['tool_use_id'])
+    }
+  }
+  return ids
 }
 
 function extractMessageText(message: unknown): string {

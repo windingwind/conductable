@@ -269,10 +269,16 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     }
     return runRestartReconcile(
       {
-        fence: (reason) => {
-          this.reload(reason)
-          return this.generation
+        fenceForRestart: (reason) => {
+          const invalidatedLiveRequests = this.gate.listPending()
+          this.gate.expireLive()
+          this.stopOwnedHandles()
+          this.generation += 1
+          this.sequence = 0
+          this.emit({ kind: 'provider.resyncRequired', reason })
+          return { fencedGeneration: this.generation, invalidatedLiveRequests }
         },
+        isCurrentGeneration: (gen) => !this.disposed && this.generation === gen,
         discoverRecords: async (workspaceRoot) => {
           await this.discover(workspaceRoot ? { workspaceRoot } : undefined)
           return this.store.values().filter((r) => !workspaceRoot || r.workspace.rootPath === workspaceRoot)
