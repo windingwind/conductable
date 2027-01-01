@@ -527,6 +527,12 @@ async function main() {
       removeNegHost: async () => {
         await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', NEG_HOST_PKG_NAME])
       },
+      expected: {
+        pkgName: NEG_HOST_PKG_NAME,
+        pkgVersion: BASE_VERSION,
+        requiredRange: '>=0.5.0',
+        dshVersion: desktopApp.version,
+      },
     })
     if (!hostInstallProbe.cleanupOk) {
       throw new InstallGateError(currentStage, 'NEG_HOST_CLEANUP_FAILED', hostInstallProbe.reason)

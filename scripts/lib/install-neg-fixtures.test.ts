@@ -77,20 +77,35 @@ describe('checkPackageHostEngine and satisfiesSemverRange (ADR-0014 §2 Axis 1)'
 })
 
 describe('probeIncompatibleHostInstall', () => {
-  it('counts refusal only when add fails with an engine-incompatibility diagnostic', async () => {
+  it('counts refusal only when add fails with a specific DSH refusal diagnostic for the fixture and range', async () => {
+    const realDshRefusal = [
+      'dsh: @conductable/install-neg-host@0.0.0 is incompatible with DSH 0.4.1-alpha.1 (engines.dsh >=0.5.0)',
+      'dsh: to accept the risk, run: dsh plugin --profile desktop allow-version @conductable/install-neg-host@0.0.0 --dsh-version 0.4.1-alpha.1 --accept-risk',
+    ].join('\n')
     const res = await probeIncompatibleHostInstall({
-      addNegHost: async () => ({ ok: false, output: 'ERR_PNPM_UNSUPPORTED_ENGINE engines.dsh >=0.5.0' }),
+      addNegHost: async () => ({ ok: false, output: realDshRefusal }),
       removeNegHost: async () => { throw new Error('should not be called') },
+      expected: { dshVersion: '0.4.1-alpha.1' },
     })
     expect(res).toEqual({ refusedByHost: true, reason: 'engine-incompatible', cleanupOk: true })
   })
 
-  it('does not count an unrelated add error (e.g. registry timeout) as a host engine refusal', async () => {
-    const res = await probeIncompatibleHostInstall({
-      addNegHost: async () => ({ ok: false, output: 'ECONNREFUSED 127.0.0.1' }),
-      removeNegHost: async () => {},
-    })
-    expect(res).toEqual({ refusedByHost: false, reason: 'unrelated-add-error', cleanupOk: true })
+  it('rejects generic Node/pnpm engine errors, mixed WARN+fetch errors, and unrelated range mentions', async () => {
+    const ambiguousOutputs = [
+      'ECONNREFUSED 127.0.0.1',
+      'ERR_PNPM_UNSUPPORTED_ENGINE Unsupported environment (bad pnpm and/or Node.js version)',
+      'WARN Unsupported engine: wanted: {"node":">=26"}\nERR_PNPM_FETCH_503 Service Unavailable',
+      'WARN engines.dsh >=0.5.0\nERR_PNPM_FETCH_503 Service Unavailable',
+      'Unable to download dependency foo@>=0.5.0',
+    ]
+    for (const output of ambiguousOutputs) {
+      const res = await probeIncompatibleHostInstall({
+        addNegHost: async () => ({ ok: false, output }),
+        removeNegHost: async () => {},
+        expected: { dshVersion: '0.4.1-alpha.1' },
+      })
+      expect(res, `output=${output}`).toEqual({ refusedByHost: false, reason: 'unrelated-add-error', cleanupOk: true })
+    }
   })
 
   it('does not count a successful add followed by a failed remove as a host engine refusal', async () => {

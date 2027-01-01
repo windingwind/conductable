@@ -21,7 +21,32 @@ export const NEG_HOST_PKG_NAME = '@conductable/install-neg-host'
 export const NEG_APIRANGE_PKG_NAME = '@conductable/install-neg-apirange'
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
-const ENGINE_REFUSAL_RE = /ERR_PNPM_UNSUPPORTED_ENGINE|Unsupported engine|engines\.dsh|incompatible.*dsh|>=0\.5\.0/i
+
+/**
+ * Returns true only when `output` contains an unambiguous DSH host refusal diagnostic for the
+ * specific incompatible fixture package and `engines.dsh` range (rejecting Node/pnpm engine
+ * errors, generic range mentions, `WARN` lines, and mixed `ERR_PNPM_FETCH_*` failures).
+ * @param {string} output
+ * @param {{ pkgName?: string, pkgVersion?: string, requiredRange?: string, dshVersion?: string }} [expected]
+ */
+export function isDshHostEngineRefusal(output, expected = {}) {
+  const text = String(output ?? '')
+  if (!text || /\bERR_PNPM_FETCH_\d+/i.test(text)) return false
+  const pkgName = expected.pkgName ?? NEG_HOST_PKG_NAME
+  const pkgVersion = expected.pkgVersion ?? '0.0.0'
+  const requiredRange = expected.requiredRange ?? '>=0.5.0'
+  const dshVersion = expected.dshVersion
+  const pkgSpec = `${pkgName}@${pkgVersion}`
+  if (!text.includes(pkgSpec)) return false
+  const hasAllowHint =
+    text.includes(`allow-version ${pkgSpec}`) &&
+    text.includes('--dsh-version') &&
+    (!dshVersion || text.includes(`--dsh-version ${dshVersion}`))
+  const hasNonWarnIncompat = text
+    .split(/\r?\n/)
+    .some((line) => !/^\s*WARN\b/i.test(line) && line.includes(pkgSpec) && /engines\.dsh/i.test(line) && line.includes(requiredRange))
+  return hasAllowHint || hasNonWarnIncompat
+}
 
 function parseSemver(raw) {
   const m = SEMVER_RE.exec(String(raw ?? '').trim())
@@ -153,17 +178,18 @@ export function checkPackageHostEngine(pkgJson, hostDshVersion, cordisVersion) {
 
 /**
  * Probes whether the host's `dsh plugin add` specifically refuses an incompatible `engines.dsh`
- * package. Keeps add failure classification separate from cleanup (`remove`) so a failed remove
- * or an unrelated registry/network add error can never masquerade as a host engine refusal.
+ * package. Keeps add failure classification separate from cleanup (`remove`) so a failed remove,
+ * a Node/pnpm engine error, or a mixed warning/fetch error can never masquerade as a DSH refusal.
  * @param {{
  *   addNegHost: () => Promise<{ ok: boolean, output?: string }>,
  *   removeNegHost: () => Promise<void>,
+ *   expected?: { pkgName?: string, pkgVersion?: string, requiredRange?: string, dshVersion?: string },
  * }} deps
  */
-export async function probeIncompatibleHostInstall({ addNegHost, removeNegHost }) {
+export async function probeIncompatibleHostInstall({ addNegHost, removeNegHost, expected }) {
   const addRes = await addNegHost()
   if (!addRes.ok) {
-    const matchedEngine = ENGINE_REFUSAL_RE.test(addRes.output ?? '')
+    const matchedEngine = isDshHostEngineRefusal(addRes.output ?? '', expected)
     return {
       refusedByHost: matchedEngine,
       reason: matchedEngine ? 'engine-incompatible' : 'unrelated-add-error',
