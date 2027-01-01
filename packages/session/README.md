@@ -29,6 +29,7 @@ tracking, and internal `AccessServiceV1` host (Work package W1 · R01, R08; ADR-
 
 ## Limits (M2)
 - Durable SQLite persistence, crash recovery at reservation/dispatch/settlement, backup-before-migrate,
-  and verified restore are verified in deterministic unit tests (`packages/session/src/infra/sqlite-repository.test.ts`);
-  host-level real DSH process restart (`tests/host/session-restart/`) remains `NOT_VERIFIED` until the
-  follow-up L4-coordinated host restart suite lands.
+  and verified restore are verified in deterministic unit tests (`packages/session/src/infra/sqlite-repository.test.ts`),
+  and real DSH host process restart durability (including `owner.secret`, `session.sqlite`,
+  `restoreOwnership` before `discover()`, idempotent replay, and `in-doubt` recovery) is verified
+  in `tests/host/session-restart/session-restart.test.ts` (`pnpm test:host`).
