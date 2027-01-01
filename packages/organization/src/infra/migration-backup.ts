@@ -9,7 +9,7 @@
  * before advancing `user_version`, and rolls back atomically on failure.
  */
 import { randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, openSync, renameSync, unlinkSync } from 'node:fs'
+import { chmodSync, closeSync, constants, existsSync, openSync, readSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { OrganizationError } from '../domain/errors.js'
 
@@ -30,6 +30,8 @@ export interface OrganizationBackupSummary {
 export interface RestoreOrganizationBackupOptions {
   readonly expectedCounts?: Readonly<Record<string, number>>
   readonly renameFile?: (from: string, to: string) => void
+  readonly stagePath?: string
+  readonly onStaged?: (stagedPath: string) => void
 }
 
 const SAFE_TABLE_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -136,6 +138,25 @@ function createPrivateEmptyFile(filePath: string): void {
   closeSync(fd)
 }
 
+function copyBytesToFd(srcPath: string, dstFd: number): void {
+  let srcFd: number | undefined
+  try {
+    srcFd = openSync(srcPath, constants.O_RDONLY)
+    const buf = Buffer.allocUnsafe(64 * 1024)
+    for (;;) {
+      const n = readSync(srcFd, buf, 0, buf.length, null)
+      if (n === 0) break
+      let written = 0
+      while (written < n) {
+        written += writeSync(dstFd, buf, written, n - written)
+      }
+    }
+  } finally {
+    if (srcFd !== undefined) closeSync(srcFd)
+    closeSync(dstFd)
+  }
+}
+
 /**
  * Create a consistent `VACUUM INTO` backup of `db` before migration into a pre-created
  * `0o600` file (closing any umask window before `chmod`), and verify that the backup
@@ -179,20 +200,23 @@ export function restoreOrganizationBackup(
 ): OrganizationBackupSummary {
   const isOptions =
     expectedCountsOrOptions !== undefined &&
-    ('expectedCounts' in expectedCountsOrOptions || 'renameFile' in expectedCountsOrOptions)
+    ('expectedCounts' in expectedCountsOrOptions
+      || 'renameFile' in expectedCountsOrOptions
+      || 'stagePath' in expectedCountsOrOptions
+      || 'onStaged' in expectedCountsOrOptions)
+  const opts = isOptions ? (expectedCountsOrOptions as RestoreOrganizationBackupOptions) : undefined
   const expectedCounts = isOptions
-    ? (expectedCountsOrOptions as RestoreOrganizationBackupOptions).expectedCounts
+    ? opts?.expectedCounts
     : (expectedCountsOrOptions as Readonly<Record<string, number>> | undefined)
-  const renameFile = isOptions
-    ? ((expectedCountsOrOptions as RestoreOrganizationBackupOptions).renameFile ?? renameSync)
-    : renameSync
+  const renameFile = opts?.renameFile ?? renameSync
 
   const source = verifySqliteFile(backupPath, undefined, expectedCounts)
-  const tmpPath = `${targetDbPath}.restore-${randomUUID().slice(0, 8)}.tmp`
+  const tmpPath = opts?.stagePath ?? `${targetDbPath}.restore-${randomUUID().slice(0, 8)}.tmp`
+  // Create exclusively BEFORE entering cleanup try so EEXIST never deletes an existing file.
+  const dstFd = openSync(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600)
   try {
-    createPrivateEmptyFile(tmpPath)
-    copyFileSync(backupPath, tmpPath)
-    chmodSync(tmpPath, 0o600)
+    copyBytesToFd(backupPath, dstFd)
+    opts?.onStaged?.(tmpPath)
     verifySqliteFile(tmpPath, source.schemaVersion, source.rowCounts)
     checkpointOfflineTarget(targetDbPath)
     renameFile(tmpPath, targetDbPath)

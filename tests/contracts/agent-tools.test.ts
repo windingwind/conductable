@@ -17,7 +17,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Context } from '@deepseek-ai/cordis'
-import { ACCESS_SERVICE_KEY, type AccessPrincipalV1 } from '../../packages/api-v1/src/access/index.js'
+import {
+  ACCESS_SERVICE_KEY,
+  type AccessPrincipalV1,
+  type IngressVerifierV1,
+} from '../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
   conductableError,
@@ -511,7 +515,7 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       expect(resumed1?.launch.env['CONDUCTABLE_BINDING_TOKEN']).toBe(resumed2?.launch.env['CONDUCTABLE_BINDING_TOKEN'])
       expect(agentTools.store.activeTokenCount()).toBe(1)
 
-      // Oversized broker body (>256 KiB) rejected with 413 INVALID before authentication
+      // Oversized broker body (>256 KiB) rejected with 413 INVALID after authentication
       const hugeResp = await fetch(agentTools.broker.url, {
         method: 'POST',
         headers: {
@@ -1285,8 +1289,18 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
     access.register('view', msgRuntime.viewProvider)
 
     let lateAuthority: typeof orgRuntime.authority | undefined
+    let capturedMcpIngress: IngressVerifierV1 | undefined
+    const spyingAccess = {
+      authenticate: access.authenticate.bind(access),
+      register(kind: string, impl: unknown) {
+        if (kind === 'ingress' && (impl as IngressVerifierV1).id === AGENT_TOOLS_MCP_INGRESS_ID) {
+          capturedMcpIngress = impl as IngressVerifierV1
+        }
+        return (access.register as (k: string, i: unknown) => () => void)(kind, impl)
+      },
+    }
     const lateCtx = new Context()
-    lateCtx.provide(ACCESS_SERVICE_KEY, access)
+    lateCtx.provide(ACCESS_SERVICE_KEY, spyingAccess)
     let registeredResolver: ToolAttachmentResolverV1 | undefined
     lateCtx.provide(SESSION_SERVICE_KEY, {
       register(kind: string, impl: ToolAttachmentResolverV1) {
@@ -1379,13 +1393,27 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       })
       expect(tooLargeRes.status).toBe(413)
 
-      // Revoking binding invalidates the token via the lazily wired subscription
+      // Revoking binding purges the token from the MCP verifier store via the lazily wired subscription
+      const beforeRevokeVerify = await capturedMcpIngress?.verify({
+        kind: 'endpointBinding',
+        ingressId: AGENT_TOOLS_MCP_INGRESS_ID,
+        token: validToken,
+      })
+      expect(beforeRevokeVerify).toMatchObject({ endpointRef: 'codex:local:late-sess-1', epoch: lateBind.epoch })
+
       unwrapOk(
         await ownerClient.organization.command('revoke', {
           requestId: asRequestId('cleanup-revoke-late'),
           target: { kind: 'binding', bindingId: lateBind.bindingId },
         }),
       )
+      const afterRevokeVerify = await capturedMcpIngress?.verify({
+        kind: 'endpointBinding',
+        ingressId: AGENT_TOOLS_MCP_INGRESS_ID,
+        token: validToken,
+      })
+      expect(afterRevokeVerify).toBeUndefined()
+
       const afterRevoke = await access.authenticate({
         kind: 'endpointBinding',
         ingressId: AGENT_TOOLS_MCP_INGRESS_ID,
