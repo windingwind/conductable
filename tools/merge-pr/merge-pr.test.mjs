@@ -434,7 +434,7 @@ describe('tools/merge-pr', () => {
     assert.equal(normalRes.ok, false)
     assert.match(normalRes.message, /coordinator merge/)
 
-    // With --coordinator, bare "VERDICT: APPROVE" without naming gate files -> refused (PROCESS §5)
+    // With --coordinator, bare "VERDICT: APPROVE" without naming gate files -> refused (owner decision D300b/D303)
     const bareStub = makeStubAdapter({ pr: gatePrBare })
     const bareRes = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: bareStub.adapter })
     assert.equal(bareRes.ok, false)

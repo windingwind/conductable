@@ -5,12 +5,14 @@
  * `artifacts/tmp/` and serves them over `http://127.0.0.1:<ephemeral>` so `dsh plugin add`
  * installs strictly from packed `.tgz` artifacts with zero workspace links.
  */
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 
+const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
 /** Handle for a running disposable staging registry serving packed `@conductable/*` tarballs. */
@@ -32,11 +34,11 @@ interface PackedMeta {
   readonly integrity: string
 }
 
-function packWorkspacePackage(pkgDir: string, destDir: string): PackedMeta {
-  const raw = execFileSync('pnpm', ['pack', '--pack-destination', destDir, '--json'], {
+async function packWorkspacePackage(pkgDir: string, destDir: string): Promise<PackedMeta> {
+  const { stdout: raw } = await execFileAsync('pnpm', ['pack', '--pack-destination', destDir, '--json'], {
     cwd: pkgDir,
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 10 * 1024 * 1024,
   })
   const parsed = JSON.parse(raw) as { filename?: string }
   if (!parsed.filename) {
@@ -44,7 +46,7 @@ function packWorkspacePackage(pkgDir: string, destDir: string): PackedMeta {
   }
   const tarballPath = parsed.filename.startsWith('/') ? parsed.filename : join(destDir, parsed.filename)
   const filename = tarballPath.split('/').pop() ?? parsed.filename
-  const pkgJsonRaw = execFileSync('tar', ['-xOzf', tarballPath, 'package/package.json'], {
+  const { stdout: pkgJsonRaw } = await execFileAsync('tar', ['-xOzf', tarballPath, 'package/package.json'], {
     cwd: destDir,
     encoding: 'utf8',
   })
@@ -88,9 +90,10 @@ export async function startPackedStagingRegistry(
   const versions: Record<string, string> = {}
 
   try {
-    for (const relDir of packageDirs) {
-      const absDir = join(REPO_ROOT, relDir)
-      const meta = packWorkspacePackage(absDir, scratchDir)
+    const metas = await Promise.all(
+      packageDirs.map((relDir) => packWorkspacePackage(join(REPO_ROOT, relDir), scratchDir)),
+    )
+    for (const meta of metas) {
       tarballs.set(meta.filename, readFileSync(join(scratchDir, meta.filename)))
       packuments.set(meta.pkgJson.name, meta)
       versions[meta.pkgJson.name] = meta.pkgJson.version
