@@ -1,0 +1,5 @@
+{"ts":"2026-12-31T15:36:20.208Z","event":"p0-e/boot1-created","nativeId":"6a4c836d-3cdb-4ef9-9e6f-1b9bcace9685"}
+{"ts":"2026-12-31T15:36:22.319Z","event":"p0-e/boot1-turn1-flushed","nativeId":"6a4c836d-3cdb-4ef9-9e6f-1b9bcace9685","seqAfterTurn1":27,"sideEffects":1}
+{"ts":"2026-12-31T15:36:22.376Z","event":"p0-e/boot1-approval-pending","nativeId":"6a4c836d-3cdb-4ef9-9e6f-1b9bcace9685","toolName":"conductable_p0e_gated","callId":"call-gate-1"}
+{"ts":"2026-12-31T15:36:32.900Z","event":"p0-e/boot2-recovered","nativeId":"6a4c836d-3cdb-4ef9-9e6f-1b9bcace9685","resumedId":"6a4c836d-3cdb-4ef9-9e6f-1b9bcace9685","idPreserved":true,"persistedFound":true,"seqAfterTurn1":27,"seqAfterResume":35,"seqAfterTurn3":46,"sideEffectsAfterRestart":1,"approvalResurrected":false,"approvalAudit":[]}
+{"ts":"2026-12-31T15:36:32.904Z","event":"probe/done","ok":true}

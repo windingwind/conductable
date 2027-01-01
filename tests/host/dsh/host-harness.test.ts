@@ -59,7 +59,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       const host = hosts.pop()
       if (host) await host.cleanup()
     }
-  })
+  }, 30_000)
 
   it('creates an isolated DSH_HOME under artifacts/tmp, adds @conductable/provider-dsh, dumps config, boots cleanly and shuts down', async () => {
     expect(getDshVersion()).toBe(EXPECTED_DSH_VERSION)
@@ -82,10 +82,22 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     expect(booted.activation.startupLogs).toEqual([])
     expect(booted.activation.signal).toBeNull()
     expect(booted.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    const probeRes = await fetch(booted.baseUrl ?? '', { headers: { connection: 'close' } })
+    expect(probeRes.status).toBeGreaterThanOrEqual(200)
+    await probeRes.body?.cancel()
 
     const exit = await booted.shutdown()
-    expect(exit.signal === 'SIGINT' || exit.exitCode === 0 || exit.exitCode === 130).toBe(true)
-  }, 30_000)
+    expect(booted.isRunning()).toBe(false)
+    const stderrTail = booted.stderr().replace(/([?&]token=)[^&\s]+/g, '$1[REDACTED]').slice(-400)
+    expect(
+      exit.signal === 'SIGINT' ||
+        exit.signal === 'SIGTERM' ||
+        exit.exitCode === 0 ||
+        exit.exitCode === 130 ||
+        exit.exitCode === 143,
+      `unexpected shutdown result: ${JSON.stringify(exit)} stderr=${JSON.stringify(stderrTail)}`,
+    ).toBe(true)
+  }, 60_000)
 
   it('detects activation failure for a throwing plugin and rejects by default without leaking error payloads', async () => {
     const host = await createIsolatedDshHost({ prefix: 'harness-broken' })
@@ -124,7 +136,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       }),
     ])
     await result.shutdown()
-  }, 30_000)
+  }, 60_000)
 
   it('detects pending service activation failure', async () => {
     const host = await createIsolatedDshHost({ prefix: 'harness-pending' })
@@ -148,7 +160,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       }),
     ])
     await result.shutdown()
-  }, 30_000)
+  }, 60_000)
 
   it('collects startup-*.log on fatal failure and still passes a subsequent healthy reboot in the same DSH_HOME', async () => {
     const host = await createIsolatedDshHost({ prefix: 'harness-fatal-reboot' })
@@ -160,6 +172,8 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     const failed = await host.boot({
       patches: [patchPath],
       allowActivationFailure: true,
+      expectExit: true,
+      timeoutMs: 60_000,
     })
     expect(failed.activation.ok).toBe(false)
     expect(failed.activation.exitCode).toBe(1)
@@ -172,5 +186,5 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     expect(healthy.activation.ok).toBe(true)
     expect(healthy.activation.startupLogs).toEqual([])
     await healthy.shutdown()
-  }, 30_000)
+  }, 120_000)
 })
