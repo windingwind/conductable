@@ -43,8 +43,8 @@ const RESERVED_CONTAINER_TOKENS = new Set([
 /** Positive unsigned decimal ID (Telegram Bot API integer user ID or Discord snowflake). */
 const POSITIVE_DECIMAL_ID_RE = /^[1-9]\d*$/
 
-/** Safe printable bot/application identifier segment (no whitespace, mentions, or control chars). */
-const BOT_OR_APP_ID_RE = /^[A-Za-z0-9._-]+$/
+/** Safe printable bot/application identifier segment starting with alphanumeric (preserves hyphenated aliases, rejects negative chat IDs). */
+const BOT_OR_APP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 function isChannelPlatform(value: string): value is ChannelEndpointPlatform {
   return (CHANNEL_ENDPOINT_PLATFORMS as readonly string[]).includes(value)

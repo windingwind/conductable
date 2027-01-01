@@ -20,6 +20,7 @@ describe('canonical channel EndpointRef validation', () => {
       botOrAppId: 'app99',
       platformUserId: '887766554433221100',
     })
+    expect(isValidChannelEndpointRef('telegram:bot-prod-1:987654321')).toBe(true)
     expect(isValidChannelEndpointRef('telegram:123456:987654321')).toBe(true)
     expect(isChannelEndpointRef('telegram:123456:987654321')).toBe(true)
   })
@@ -33,6 +34,7 @@ describe('canonical channel EndpointRef validation', () => {
       'Telegram:bot42:100123456',
       'DISCORD:app99:8877665544',
       'telegram:bot42:-1001234567890',
+      'telegram:-1001234567890:12345',
       'telegram:bot42:0',
       'telegram:bot42:00123',
       'telegram:chat:12345',
