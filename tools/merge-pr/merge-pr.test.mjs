@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { acquireTrainLock, runMergePr } from './index.mjs'
+import { acquireTrainLock, checkLaneOwnership, runMergePr } from './index.mjs'
 
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
 const MERGE_B = 'bbbbbbb000000000000000000000000000000000'
@@ -906,5 +906,37 @@ describe('tools/merge-pr', () => {
     const rWrong = await runMergePr({ prNumber: 57, dryRun: true, adapter: signedWrongSha.adapter })
     assert.equal(rWrong.ok, false)
     assert.match(rWrong.message, /stale-verdict/)
+  })
+
+  it('allows wave host-test prefixes per lane and each lane own docs/assumptions/L<n>.md while rejecting cross-lane edits', () => {
+    const allowedCases = [
+      ['lane/L1-host-restart', 'tests/host/session-restart/restart.test.ts'],
+      ['lane/L2-codex-host', 'tests/host/codex/codex-host.test.ts'],
+      ['lane/L3-claude-host', 'tests/host/claude/claude-host.test.ts'],
+      ['lane/L4-host-plugins', 'tests/host/plugins/lifecycle.test.ts'],
+      ['lane/L4-host-support', 'tests/host/support/helpers.ts'],
+      ['lane/L5-host-tools', 'tests/host/agent-tools/attach.test.ts'],
+      ['lane/L7-host-creds', 'tests/host/credentials/canary.test.ts'],
+      ['lane/L8-host-e2e', 'tests/host/e2e/matrix.test.ts'],
+    ]
+    for (const [branch, file] of allowedCases) {
+      const res = checkLaneOwnership(branch, [file])
+      assert.equal(res.ok, true, `${branch} should own ${file}`)
+      assert.deepEqual(res.outOfScope, [])
+    }
+
+    // Every lane 1..10 owns its own docs/assumptions/L<n>.md, never another lane's
+    for (let n = 1; n <= 10; n += 1) {
+      const own = checkLaneOwnership(`lane/L${n}-hygiene`, [`docs/assumptions/L${n}.md`])
+      assert.equal(own.ok, true, `L${n} should own docs/assumptions/L${n}.md`)
+      const otherNum = n === 10 ? 1 : n + 1
+      const cross = checkLaneOwnership(`lane/L${n}-hygiene`, [`docs/assumptions/L${otherNum}.md`])
+      assert.equal(cross.ok, false, `L${n} must not own docs/assumptions/L${otherNum}.md`)
+    }
+
+    // Cross-lane host-test edits must still be rejected
+    assert.equal(checkLaneOwnership('lane/L2-codex-host', ['tests/host/claude/claude-host.test.ts']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L5-host-tools', ['tests/host/support/helpers.ts']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L7-host-creds', ['tests/host/e2e/matrix.test.ts']).ok, false)
   })
 })
