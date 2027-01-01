@@ -404,4 +404,115 @@ describe('Spec p.30 P30-04 & ADR-0013: channel group impersonation, containment,
     })
     expect(dcStillActive).toEqual({ kind: 'dispatched', requestId: 'ch:dc:dc_ha_after_tg_revoke' })
   })
+
+  it('R06 primary-to-backup failover: falls over from Telegram to Discord via EndpointRoutingPolicyV1 on non-retryable failure without duplicates', async () => {
+    const stack = await composeM2Stack({ dirPrefix: 'p30-04-failover-' })
+    stacks.push(stack)
+
+    unwrapOk(
+      await stack.owner.organization.command('commit', {
+        requestId: asRequestId('req_failover_setup'),
+        changes: [
+          { kind: 'createScope', id: 'scope_fo', name: 'Failover Team', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+          { kind: 'createParticipant', id: 'p_agent', participantKind: 'agent', name: 'Failover Agent' },
+          { kind: 'createParticipant', id: 'p_human_a', participantKind: 'human', name: 'Dual-Endpoint Human' },
+          { kind: 'grantCapability', id: 'g_ag_send', principalId: 'p_agent', capability: 'messaging.send', scopeId: 'scope_fo' },
+        ],
+      }),
+    )
+    unwrapOk(
+      await stack.owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('req_fo_bind_tg'),
+        participantId: 'p_human_a',
+        endpointRef: 'telegram:bot_42:10001',
+      }),
+    )
+    unwrapOk(
+      await stack.owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('req_fo_bind_dc'),
+        participantId: 'p_human_a',
+        endpointRef: 'discord:120000000000000001:980000000000000002',
+      }),
+    )
+    unwrapOk(
+      await stack.owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('req_fo_bind_ag'),
+        participantId: 'p_agent',
+        endpointRef: 'dsh:fo-agent',
+      }),
+    )
+
+    const fakeTg = new FakeTelegramApiClient()
+    // Primary Telegram fails non-retryably (HTTP 403 bot blocked by user).
+    fakeTg.queueSendResult({ kind: 'error', status: 403, message: 'bot blocked by user' })
+    const fakeDc = new FakeDiscordApiClient()
+
+    const tgRuntime = createTelegramChannelRuntime({
+      botId: 'bot_42',
+      dbPath: join(stack.dataDir, 'tg-fo.sqlite'),
+      apiClient: fakeTg,
+      access: stack.access,
+    })
+    tgRuntimes.push(tgRuntime)
+    stack.msgRegistry.register('endpoint', tgRuntime.transport)
+
+    const dcRuntime = createDiscordChannelRuntime({
+      appId: '120000000000000001',
+      dbPath: join(stack.dataDir, 'dc-fo.sqlite'),
+      apiClient: fakeDc,
+      access: stack.access,
+    })
+    dcRuntimes.push(dcRuntime)
+    stack.msgRegistry.register('endpoint', dcRuntime.transport)
+
+    // Register primary (Telegram) -> backup (Discord) routing policy.
+    stack.msgRegistry.register('endpointPolicy', {
+      id: 'policy-tg-then-dc',
+      select(ctx) {
+        if (ctx.participantId !== 'p_human_a') return []
+        return [
+          {
+            endpointRef: 'telegram:bot_42:10001',
+            address: { providerId: 'telegram', accountId: '10001', conversationId: '10001' },
+          },
+          {
+            endpointRef: 'discord:120000000000000001:980000000000000002',
+            address: { providerId: 'discord', accountId: '980000000000000002', conversationId: 'dm_ha' },
+          },
+        ]
+      },
+    })
+
+    const agentClient = unwrapOk(
+      await stack.access.authenticate({
+        kind: 'hostCall',
+        ingressId: stack.agentTools!.dshIngress.id,
+        context: { agent: 'fo-agent' },
+      }),
+    )
+    unwrapOk(
+      await agentClient.messaging.command('send', {
+        requestId: asRequestId('req_fo_alert'),
+        to: 'p_human_a',
+        scopeId: 'scope_fo',
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'Failover alert for Human A' }],
+        delivery: 'wake',
+      }),
+    )
+
+    for (let i = 0; i < 6; i += 1) {
+      const step = await stack.msgRuntime.worker.processOnce()
+      if (step.kind === 'idle') break
+    }
+
+    expect(fakeTg.sent).toHaveLength(1)
+    expect(fakeTg.sent[0]?.text).toBe('Failover alert for Human A')
+    expect(fakeDc.sent).toHaveLength(1)
+    expect(fakeDc.sent[0]).toEqual({ channelId: 'dm_ha', content: 'Failover alert for Human A' })
+
+    // Re-draining produces zero duplicate deliveries.
+    expect((await stack.msgRuntime.worker.processOnce()).kind).toBe('idle')
+    expect(fakeDc.sent).toHaveLength(1)
+  })
 })
