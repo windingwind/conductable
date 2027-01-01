@@ -1,4 +1,6 @@
 name: ci
+# Triggers: pull_request and push only. Never pull_request_target: fork PRs must run with the
+# read-only token and without secrets (the repo is public; outside-contributor workflows need approval).
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -11,11 +13,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same PR (or train branch) cancels the superseded run. Integration and main
-# pushes are never cancelled. Each main push gets its own group (by sha), because a group keeps at most
-# one pending run and would drop an older queued one; main-via-pr must check every push.
+# Shared, cancel-in-progress group only for PRs and merge-train branches: a newer push there supersedes
+# the older run. Integration and main pushes get a unique group (run_id): a group keeps at most one
+# pending run and would drop an older queued one, and every integration tip and every main push
+# (main-via-pr) must be tested.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  group: ${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/')) && format('ci-{0}', github.event.pull_request.number || github.ref) || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/') }}
 
 jobs:
@@ -140,36 +143,74 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "host: $run"
 
-  # L2 host tests (owner decision D300a): real pinned DSH CLI on the self-hosted macOS runner of this
-  # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
-  # artifacts/tmp/, and the checkout keeps no credentials. One run at a time. Runs after verify, when
-  # verify's scope step says so (always on integration and merge-train pushes).
+  # L2 host tests: the real pinned DSH CLI on a GitHub-hosted macOS runner (arm64). Tests only: no
+  # secrets are provided, each test isolates DSH_HOME under artifacts/tmp/, and the checkout keeps no
+  # credentials. DSH is downloaded from the vendor on every run, pinned by version and SHA-256; the
+  # DMG is never cached, uploaded as an artifact or committed. If the pin is missing or the download
+  # or checksum fails, the job reports "host: SKIPPED (reason)" with a warning and exits 0 without
+  # running the suite. A skip is NOT a pass: release must treat it as NOT_VERIFIED (docs/assumptions.md
+  # A-16). No fallback to any self-hosted runner. Runs after verify, when verify's scope step says so
+  # (always on integration and merge-train pushes). It inherits the workflow concurrency group.
   host:
     needs: verify
     if: ${{ needs.verify.result == 'success' && needs.verify.outputs.host == 'true' }}
-    # Per-PR (or per-integration-branch) group: a new push cancels only that PR's or branch's superseded
-    # host run. No shared group: a shared group keeps one pending job and cancels other PRs' queued
-    # runs; the single runner serializes jobs.
-    runs-on: [self-hosted, dsh-host]
-    concurrency:
-      group: host-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+    runs-on: macos-latest
+    timeout-minutes: 30
     env:
-      DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
+      DSH_VERSION: 0.4.1-alpha.1
+      # Owner to supply: the vendor URL of deepseek-harness-0.4.1-alpha.1-mac-arm64.dmg and its SHA-256.
+      # Empty values make the job skip with a reason instead of running unpinned.
+      DSH_DMG_URL: ''
+      DSH_DMG_SHA256: ''
     steps:
-      - uses: actions/checkout@v4
+      - id: dsh
+        name: install pinned DSH from the vendor (skip with reason on any failure)
+        run: |
+          skip() {
+            echo "::warning title=host skipped::$1"
+            echo "host: SKIPPED ($1)" >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [ -n "$DSH_DMG_URL" ] && [ -n "$DSH_DMG_SHA256" ] || skip "DSH ${DSH_VERSION} download URL or SHA-256 not pinned (owner to supply)"
+          dmg="$RUNNER_TEMP/dsh.dmg"
+          curl -sSfL --retry 2 --connect-timeout 20 --max-time 900 -o "$dmg" "$DSH_DMG_URL" \
+            || skip "vendor download failed: $DSH_DMG_URL"
+          echo "${DSH_DMG_SHA256}  $dmg" | shasum -a 256 -c - >/dev/null 2>&1 \
+            || skip "SHA-256 mismatch for DSH ${DSH_VERSION} (expected $DSH_DMG_SHA256)"
+          # A DMG fetched with curl carries no com.apple.quarantine attribute, so Gatekeeper does not
+          # block the CLI inside the copied bundle.
+          mnt="$RUNNER_TEMP/dsh-mnt"; app_dir="$RUNNER_TEMP/dsh-app"
+          mkdir -p "$mnt" "$app_dir"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || skip "hdiutil attach failed"
+          app="$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)"
+          [ -n "$app" ] || { hdiutil detach "$mnt" >/dev/null; skip "no .app bundle in the DMG"; }
+          ditto "$app" "$app_dir/DeepSeek Harness.app"
+          hdiutil detach "$mnt" >/dev/null
+          rm -f "$dmg"
+          cli="$app_dir/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+          [ -x "$cli" ] || skip "dsh CLI missing in the bundle at $cli"
+          {
+            echo "DSH_APP=$app_dir/DeepSeek Harness.app"
+            echo "DSH_CLI=$cli"
+          } >> "$GITHUB_ENV"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - if: steps.dsh.outputs.ready == 'true'
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - if: steps.dsh.outputs.ready == 'true'
+        uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test:host
-      # The runner workspace is reused across jobs on a small disk; drop isolated DSH homes and evidence.
-      - if: always()
-        run: rm -rf artifacts/tmp artifacts/evidence
+      - if: steps.dsh.outputs.ready == 'true'
+        run: corepack enable
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm build
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm test:host
 
   # Detection only, not prevention: branch protection is unavailable for this private repo on the
   # current GitHub plan. scripts/ci/check-main-via-pr.mjs fails when a push to main contains any
