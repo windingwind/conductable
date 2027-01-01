@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs tools/pr-loop into ~/.local/share/conductable-pr-loop/ and loads the
-# macOS launchd user agent (StartInterval=300s). Copies off /Volumes because
-# macOS launchd refuses to execute scripts from external volumes (exit 126).
+# macOS launchd user agent (StartInterval=300s). Copies off external volumes because
+# macOS launchd refuses to execute scripts from removable/external volumes (exit 126).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

@@ -244,7 +244,7 @@ function isTrustedAuthor(entry) {
 
 /**
  * Walks backwards from `headSha` across conflict-free merges of `baseRef`
- * (`git show --format= --remerge-diff <merge>` prints nothing, per PROCESS.md §4),
+ * (`git show --format= --remerge-diff <merge>` prints nothing, per owner decision D303),
  * returning all commit SHAs whose reviewer verdicts carry over to `headSha`.
  * Fails closed to `[headSha]` on any git error or non-empty remerge diff.
  * @param {string} headSha
@@ -509,6 +509,25 @@ export function evaluatePrLoop(
     })
   } else if (baseCiOutcome === 'SUCCESS') {
     delete baseCiHoldByBranch[baseBranch]
+  }
+  if (
+    !ciHeld &&
+    coordinatorSession &&
+    baseCi &&
+    baseCi.headSha &&
+    baseCi.hostSkippedReason &&
+    baseBranch.startsWith('integration/')
+  ) {
+    const fullBaseSha = baseCi.headSha
+    const shortBaseSha = fullBaseSha.slice(0, 7)
+    rawActions.push({
+      action: 'ping-coordinator',
+      key: `base-host-skipped:${baseBranch}:${fullBaseSha}`,
+      onceForever: true,
+      target: coordinatorSession,
+      message: `Notice: host was skipped (NOT_VERIFIED) on ${baseBranch} (${shortBaseSha}): ${baseCi.hostSkippedReason}.`,
+      reason: `host skipped on ${baseBranch} (${shortBaseSha}): ${baseCi.hostSkippedReason}`,
+    })
   }
   const activeHoldSha = baseCiHoldByBranch[baseBranch] ?? null
 
@@ -795,7 +814,7 @@ export function evaluatePrLoop(
 
 /**
  * Resolves conflict-free sync-merge carry-over SHAs for open PRs using a local bare git cache
- * (stored off `/Volumes` under `DEFAULT_STATE_DIR/repo.git` for macOS launchd compatibility).
+ * (stored under `DEFAULT_STATE_DIR/repo.git` off external volumes for macOS launchd compatibility).
  * Fails closed to `[pr.headRefOid]` on any git/network error.
  * @param {{ repo: string, baseBranch: string, prs: readonly { number: number, headRefOid: string }[], gitDir?: string }} opts
  * @returns {Map<number, string[]>}
@@ -941,17 +960,54 @@ export function fetchLatestBasePushCi({ repo, baseBranch }) {
         '--limit',
         '1',
         '--json',
-        'headSha,status,conclusion',
+        'databaseId,headSha,status,conclusion',
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
     )
     const runs = JSON.parse(raw)
     const latest = Array.isArray(runs) ? runs[0] : null
     if (!latest || typeof latest.headSha !== 'string') return null
+    let hostSkippedReason = null
+    if (
+      String(latest.status ?? '').toLowerCase() === 'completed' &&
+      String(latest.conclusion ?? '').toUpperCase() === 'SUCCESS' &&
+      Number.isInteger(Number(latest.databaseId))
+    ) {
+      try {
+        const jobsRaw = execFileSync(
+          'gh',
+          ['run', 'view', String(latest.databaseId), '--repo', repo, '--json', 'jobs'],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+        )
+        const jobs = JSON.parse(jobsRaw)?.jobs ?? []
+        const hostJob = Array.isArray(jobs) ? jobs.find((j) => String(j.name ?? '') === 'host') : null
+        const hostJobId = Number(hostJob?.databaseId ?? 0)
+        if (Number.isInteger(hostJobId) && hostJobId > 0) {
+          const annRaw = execFileSync(
+            'gh',
+            ['api', '--paginate', '--slurp', `repos/${repo}/check-runs/${hostJobId}/annotations`],
+            {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: EXEC_TIMEOUT_MS,
+            },
+          )
+          const parsed = JSON.parse(annRaw)
+          const annotations = Array.isArray(parsed) ? parsed.flat(Infinity) : []
+          const found = annotations.find((a) => String(a?.title ?? '').trim().toLowerCase() === 'host skipped')
+          if (found) {
+            hostSkippedReason = String(found.message ?? '').trim() || 'host skipped (no reason provided)'
+          }
+        }
+      } catch {
+        // Ignore annotation lookup failure; treat as no skipped-host warning
+      }
+    }
     return {
       headSha: latest.headSha,
       status: String(latest.status ?? ''),
       conclusion: latest.conclusion ? String(latest.conclusion) : null,
+      ...(hostSkippedReason ? { hostSkippedReason } : {}),
     }
   } catch {
     return null

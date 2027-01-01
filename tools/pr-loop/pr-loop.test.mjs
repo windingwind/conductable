@@ -1747,6 +1747,85 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
     assert.equal(merge(true), false)
   })
 
+  it('pings coordinator once per SHA when host is skipped on an integration/** push (#81)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-host-skip-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const sha1 = '5555555555555555555555555555555555555555'
+    const sha2 = '6666666666666666666666666666666666666666'
+    const sent = []
+    try {
+      runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({
+          headSha: sha1,
+          status: 'completed',
+          conclusion: 'SUCCESS',
+          hostSkippedReason: 'DSH vendor pin unreachable',
+        }),
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].target, 'coord-session')
+      assert.match(sent[0].message, /host was skipped \(NOT_VERIFIED\).*DSH vendor pin unreachable/)
+
+      // Same sha1 even 2 hours later -> STILL deduped once per SHA forever
+      runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 2 * 60 * 60_000,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({
+          headSha: sha1,
+          status: 'completed',
+          conclusion: 'SUCCESS',
+          hostSkippedReason: 'DSH vendor pin unreachable',
+        }),
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+      assert.equal(sent.length, 1)
+
+      // New sha2 -> pings again
+      runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 3 * 60 * 60_000,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => ({
+          headSha: sha2,
+          status: 'completed',
+          conclusion: 'SUCCESS',
+          hostSkippedReason: 'DSH vendor pin missing',
+        }),
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+      const hostSkipMsgs = sent.filter((s) => s.message.includes('host was skipped'))
+      assert.equal(hostSkipMsgs.length, 2)
+      assert.match(hostSkipMsgs[1].message, /6666666.*DSH vendor pin missing/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   it('treats line-2 "Reviewer: <handle> at <sha>" as authoritative for comments and reviews, ignoring hex/digit URLs', () => {
     const head = 'd6b1303000000000000000000000000000000000'
     const sessions = [{ id: 's1', title: 'dsh-gem-1', status: 'waiting', lastOutput: 'done' }]
