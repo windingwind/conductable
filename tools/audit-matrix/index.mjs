@@ -3,7 +3,7 @@
  *
  * Reads PR metadata and directive §11 evidence tables via `gh` (or injected fixtures)
  * and updates ONLY the `Commit`, `Regression Test ID` (managed `PR:` segment), and
- * `Result` columns of `docs/delivery/M2-audit-response.md`, preserving human-authored
+ * `Result` columns of the per-finding audit evidence matrix (path passed by the caller), preserving human-authored
  * `Disposition`, local test coverage, and surrounding text verbatim. Zero external deps.
  */
 import { execFileSync } from 'node:child_process'
@@ -184,7 +184,7 @@ export function mergeManagedTestIds(existingCell, prTestIds, hasMatchedEvidence 
 
 /**
  * Updates ONLY the `Commit`, `Regression Test ID` (managed PR segment), and `Result`
- * columns of the findings table in `M2-audit-response.md`, preserving `Disposition`,
+ * columns of the findings table in the audit evidence matrix, preserving `Disposition`,
  * local test coverage, and all other columns verbatim.
  * @param {string} markdown
  * @param {ReadonlyMap<number, {
