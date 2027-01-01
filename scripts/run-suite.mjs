@@ -1,7 +1,7 @@
 // CLI for one gate suite: wires real I/O into scripts/lib/suite-runner.mjs (see its header for rules).
 import { spawnSync } from 'node:child_process'
-import { globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { EXIT, runSuite } from './lib/suite-runner.mjs'
+import { existsSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { EXIT, runSuite, spawnPnpm } from './lib/suite-runner.mjs'
 
 const readJson = path => JSON.parse(readFileSync(path, 'utf8'))
 
@@ -14,8 +14,13 @@ function spawnVitest(suite, reportPath) {
     `--outputFile.json=${reportPath}`,
     ...process.argv.slice(3),
   ]
-  const result = spawnSync('pnpm', args, { stdio: 'inherit' })
-  return result.status ?? EXIT.FAIL
+  return spawnPnpm(args, {
+    env: process.env,
+    nodeExecPath: process.execPath,
+    fileExists: existsSync,
+    spawnSync: (command, commandArgs) => spawnSync(command, commandArgs, { stdio: 'inherit' }),
+    log: message => console.error(message),
+  })
 }
 
 const suite = process.argv[2]
