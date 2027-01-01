@@ -589,7 +589,8 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(workerRev.ok).toBe(false)
       if (!workerRev.ok) expect(workerRev.error.code).toBe('FORBIDDEN')
 
-      // Scoped organization.grant.revoke holder (non-owner service client) CAN revoke the task grant
+      // Scoped organization.grant.revoke holder (non-owner service client) CAN revoke the task grant,
+      // and retrying the exact revoke request after deletion replays the receipt idempotently
       const cleanerRev = unwrapOk(
         await cleaner.command('revoke', {
           requestId: asRequestId('w2-cleaner-rev'),
@@ -597,9 +598,51 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         }),
       )
       expect(cleanerRev.revoked).toBe(true)
+      expect(cleanerRev.replayed).toBe(false)
+      const cleanerRevRetry = unwrapOk(
+        await cleaner.command('revoke', {
+          requestId: asRequestId('w2-cleaner-rev'),
+          target: { kind: 'grant', grantId: 'g_task_1' },
+        }),
+      )
+      expect(cleanerRevRetry.revoked).toBe(true)
+      expect(cleanerRevRetry.replayed).toBe(true)
       expect(
         unwrapOk(await worker.query('explainAuthority', { action: 'coordination.task.read', scopeId: 's_proj', resourceRef: 'task:t_1' })).allowed,
       ).toBe(false)
+
+      // Project-only committer (p_lead, no root commit grant) can revoke its own grant via commit/revokeGrant,
+      // and retrying that commit replays the receipt after deletion
+      unwrapOk(
+        await lead.command('commit', {
+          requestId: asRequestId('w2-del-ok-2'),
+          changes: [{
+            kind: 'grantCapability',
+            id: 'g_task_2',
+            principalId: 'p_worker',
+            capability: 'coordination.task.read',
+            scopeId: 's_proj',
+            resourceRef: 'task:t_2',
+            expiresAt: toIsoTimestamp(now + 60_000),
+          }],
+        }),
+      )
+      const leadCommitRev = unwrapOk(
+        await lead.command('commit', {
+          requestId: asRequestId('w2-lead-commit-rev'),
+          changes: [{ kind: 'revokeGrant', grantId: 'g_task_2' }],
+        }),
+      )
+      expect(leadCommitRev.appliedCount).toBe(1)
+      expect(leadCommitRev.replayed).toBe(false)
+      const leadCommitRevRetry = unwrapOk(
+        await lead.command('commit', {
+          requestId: asRequestId('w2-lead-commit-rev'),
+          changes: [{ kind: 'revokeGrant', grantId: 'g_task_2' }],
+        }),
+      )
+      expect(leadCommitRevRetry.appliedCount).toBe(1)
+      expect(leadCommitRevRetry.replayed).toBe(true)
 
       // Non-owner CANNOT revoke an owner-issued deny grant
       unwrapOk(
@@ -718,7 +761,7 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
     }
   })
 
-  it('W2 (ADR-0009): validates canonical channel EndpointRefs on bindEndpoint and rejects group/chat/guild IDs', async () => {
+  it('W2 (ADR-0013): validates canonical channel EndpointRefs on bindEndpoint and rejects group/chat/guild IDs', async () => {
     const { db, access } = setupOrg()
     try {
       const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization

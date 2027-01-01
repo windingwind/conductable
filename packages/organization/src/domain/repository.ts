@@ -495,6 +495,22 @@ export class OrganizationRepository {
       }))
   }
 
+  /** Peek a previously committed `commit` receipt for `(namespace, requestId, payload)` so retries of deleted grants still replay. */
+  peekCommitReplay(namespace: IdentityNamespace, input: CommitInputV1): CommitReceiptV1 | undefined {
+    if (!input.requestId.trim()) return undefined
+    const payloadHash = hashPayload({ expectedRevision: input.expectedRevision ?? null, changes: input.changes })
+    const cached = this.checkIdempotency<CommitReceiptV1>(namespace, 'commit', input.requestId, payloadHash)
+    return cached ? { ...cached, replayed: true } : undefined
+  }
+
+  /** Peek a previously committed `revoke` receipt for `(namespace, requestId, payload)` so retries of deleted grants still replay. */
+  peekRevokeReplay(namespace: IdentityNamespace, input: RevokeInputV1): RevocationReceiptV1 | undefined {
+    if (!input.requestId.trim()) return undefined
+    const payloadHash = hashPayload({ target: input.target })
+    const cached = this.checkIdempotency<RevocationReceiptV1>(namespace, 'revoke', input.requestId, payloadHash)
+    return cached ? { ...cached, replayed: true } : undefined
+  }
+
   /** Lookup a single grant by ID (including expired grants) for scoped revocation checks. */
   getGrant(grantId: GrantId): GrantRecordV1 | undefined {
     const r = this.db

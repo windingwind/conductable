@@ -194,7 +194,11 @@ function isOwnerSubject(subject: AccessSubjectV1): boolean {
   return subject.kind === 'localOwner' || subject.participantId === DEFAULT_OWNER_PARTICIPANT_ID
 }
 
-function affectedScopeOfEdit(edit: OrganizationEditV1, newScopeRefs: ReadonlyMap<string, ScopeId>): ScopeId {
+function affectedScopeOfEdit(
+  repository: OrganizationRepository,
+  edit: OrganizationEditV1,
+  newScopeRefs: ReadonlyMap<string, ScopeId>,
+): ScopeId {
   switch (edit.kind) {
     case 'createScope':
       return edit.parentUnitId ? (newScopeRefs.get(edit.parentUnitId) ?? edit.parentUnitId) : DEFAULT_PERSONAL_SCOPE_ID
@@ -204,6 +208,8 @@ function affectedScopeOfEdit(edit: OrganizationEditV1, newScopeRefs: ReadonlyMap
     case 'addReportRoute':
     case 'grantCapability':
       return newScopeRefs.get(edit.scopeId) ?? edit.scopeId
+    case 'revokeGrant':
+      return repository.getGrant(edit.grantId)?.scopeId ?? DEFAULT_PERSONAL_SCOPE_ID
     default:
       return DEFAULT_PERSONAL_SCOPE_ID
   }
@@ -300,7 +306,7 @@ async function authorizeCommit(state: RuntimeState, principal: AccessPrincipalV1
     if (!edit || typeof edit !== 'object' || typeof (edit as { kind?: unknown }).kind !== 'string') {
       return fail(conductableError('INVALID', 'every organization change must have a valid kind'))
     }
-    const editScope = affectedScopeOfEdit(edit, newScopeRefs)
+    const editScope = affectedScopeOfEdit(state.repository, edit, newScopeRefs)
     if ((edit.kind === 'grantCapability' || edit.kind === 'revokeGrant') && !isOwnerSubject(principal.subject)) {
       const grantAuth = await authorizeNonOwnerGrantEdit(state, principal, edit, editScope)
       if (!grantAuth.ok) return grantAuth
@@ -424,6 +430,8 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
     switch (name) {
       case 'commit': {
         const req = input as CommitInputV1
+        const replay = state.repository.peekCommitReplay(principal.namespace, req)
+        if (replay) return ok(replay) as ResultV1<OrganizationCommandsV1[K]['output']>
         const auth = await authorizeCommit(state, principal, req)
         if (!auth.ok) return auth
         const { receipt, occurredAt } = state.repository.commit(principal.namespace, actorIdOf(principal.subject), req)
@@ -453,6 +461,8 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
       }
       case 'revoke': {
         const req = input as RevokeInputV1
+        const replay = state.repository.peekRevokeReplay(principal.namespace, req)
+        if (replay) return ok(replay) as ResultV1<OrganizationCommandsV1[K]['output']>
         const auth =
           req.target.kind === 'grant' && !isOwnerSubject(principal.subject)
             ? await authorizeGrantRevoke(state, principal, req.target.grantId)
