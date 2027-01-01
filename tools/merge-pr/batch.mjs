@@ -43,6 +43,20 @@ const DEFAULT_CI_POLL_MS = 15_000
 const DEFAULT_LOCK_TIMEOUT_MS = 90 * 60_000
 const DEFAULT_LOCK_POLL_MS = 5_000
 
+/** Jobs that are PR-only and legitimately `SKIPPED` on `train/**` pushes. */
+export const TRAIN_PUSH_ALLOWED_SKIPPED_JOBS = ['main-via-pr', 'api-diff', 'host-scope']
+/** Complete set of jobs that MUST conclude `SUCCESS` on a `train/**` push run. */
+export const TRAIN_PUSH_REQUIRED_JOBS = [
+  'checks',
+  'gates (test:integration)',
+  'gates (test:contract)',
+  'gates (test:security)',
+  'gates (test:e2e:fake)',
+  'gates (test:compat)',
+  'secret-scan',
+  'host',
+]
+
 /**
  * Runs a git command synchronously and returns `{ status, stdout, stderr }`.
  * @param {readonly string[]} args
@@ -105,9 +119,22 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
       }
       return rev.stdout.trim()
     },
+    getBaseTreeSha() {
+      const fetchRes = runGit(['fetch', '--no-tags', '--quiet', 'origin', baseBranch], repoRoot)
+      if (fetchRes.status !== 0) {
+        throw new Error(`git fetch origin ${baseBranch} failed: ${fetchRes.stderr.trim()}`)
+      }
+      const rev = runGit(['rev-parse', `origin/${baseBranch}^{tree}`], repoRoot)
+      if (rev.status !== 0) {
+        throw new Error(`git rev-parse origin/${baseBranch}^{tree} failed: ${rev.stderr.trim()}`)
+      }
+      return rev.stdout.trim()
+    },
     /**
-     * Combines `baseSha` + `prs` in exact queue order in a throwaway worktree under `artifacts/tmp/`,
-     * pushes `train/<batchId>` to `origin`, and always cleans up the local throwaway worktree.
+     * Combines `baseSha` + `prs` in exact queue order using one squash commit per PR
+     * (matching `gh pr merge --squash` so shared-history PRs produce the identical tree),
+     * records each prefix `treeSha`, pushes `train/<batchId>` to `origin`, and always
+     * cleans up the local throwaway worktree.
      */
     combineAndPush({ batchId, baseSha, prs }) {
       const branchName = `train/${batchId}`
@@ -119,6 +146,7 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
       }
       const merged = []
       const conflicted = []
+      const prefixTrees = []
       try {
         for (const pr of prs) {
           const fetchPr = runGit(['fetch', '--no-tags', '--quiet', 'origin', `refs/pull/${pr.number}/head`], worktreeDir)
@@ -126,22 +154,40 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
             conflicted.push({ pr, files: [], reason: `git fetch PR #${pr.number} failed: ${fetchPr.stderr.trim()}` })
             continue
           }
-          const mergeRes = runGit(
-            ['merge', '--no-ff', '--no-edit', '-m', `merge-train: #${pr.number} (${pr.headRefOid.slice(0, 7)})`, pr.headRefOid],
-            worktreeDir,
-          )
-          if (mergeRes.status !== 0) {
+          const squashRes = runGit(['merge', '--squash', pr.headRefOid], worktreeDir)
+          if (squashRes.status !== 0) {
             const diffFiles = runGit(['diff', '--name-only', '--diff-filter=U'], worktreeDir)
             const files = diffFiles.stdout.trim().split('\n').filter(Boolean)
-            runGit(['merge', '--abort'], worktreeDir)
+            runGit(['reset', '--hard', 'HEAD'], worktreeDir)
+            runGit(['clean', '-fd'], worktreeDir)
             conflicted.push({ pr, files, reason: `merge conflict on ${files.join(', ') || 'unknown files'}` })
             continue
           }
+          const commitRes = runGit(
+            [
+              '-c',
+              'user.name=conductable-merge-train',
+              '-c',
+              'user.email=merge-train@conductable.local',
+              'commit',
+              '--allow-empty',
+              '-m',
+              `merge-train: squash #${pr.number} (${pr.headRefOid.slice(0, 7)})`,
+            ],
+            worktreeDir,
+          )
+          if (commitRes.status !== 0) {
+            runGit(['reset', '--hard', 'HEAD'], worktreeDir)
+            conflicted.push({ pr, files: [], reason: `squash commit failed: ${commitRes.stderr.trim()}` })
+            continue
+          }
+          const stepTree = runGit(['rev-parse', 'HEAD^{tree}'], worktreeDir).stdout.trim()
           merged.push(pr)
+          prefixTrees.push({ number: pr.number, treeSha: stepTree })
         }
 
         if (merged.length === 0) {
-          return { branchName, combinedHead: null, treeSha: null, merged, conflicted }
+          return { branchName, combinedHead: null, treeSha: null, prefixTrees, merged, conflicted }
         }
 
         const headRes = runGit(['rev-parse', 'HEAD'], worktreeDir)
@@ -153,14 +199,17 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
         if (pushRes.status !== 0) {
           throw new Error(`git push origin ${branchName} failed: ${pushRes.stderr.trim()}`)
         }
-        return { branchName, combinedHead, treeSha, merged, conflicted }
+        return { branchName, combinedHead, treeSha, prefixTrees, merged, conflicted }
       } finally {
         runGit(['worktree', 'remove', '--force', worktreeDir], repoRoot)
         rmSync(worktreeDir, { recursive: true, force: true })
       }
     },
     deleteRemoteBranch(branchName) {
-      runGit(['push', 'origin', '--delete', branchName], repoRoot)
+      const res = runGit(['push', 'origin', '--delete', branchName], repoRoot)
+      if (res.status !== 0) {
+        throw new Error(`git push origin --delete ${branchName} failed (exit ${res.status}): ${res.stderr.trim()}`)
+      }
     },
     /**
      * Queries the latest push workflow run for `train/<batchId>` at `combinedHead`,
@@ -202,8 +251,13 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
         conclusion: j.conclusion ? String(j.conclusion) : '',
       }))
 
-      // On the combined train tip, host MUST run and succeed (allowSkippedHost: false)
-      const evalRes = evaluateChecks(checks, { allowSkippedHost: false })
+      // On the combined train tip, PR-only jobs (main-via-pr, api-diff, host-scope) may be SKIPPED,
+      // while all push jobs including all 5 gates and host MUST run and conclude SUCCESS.
+      const evalRes = evaluateChecks(checks, {
+        allowSkippedHost: false,
+        allowedSkippedChecks: TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
+        requiredChecks: TRAIN_PUSH_REQUIRED_JOBS,
+      })
       if (evalRes.failed.length > 0) {
         return { state: 'failed', detail: `failed=[${evalRes.failed.join(', ')}]` }
       }
@@ -452,10 +506,52 @@ export async function runBatchMergeTrain(options = {}) {
             `[merge-train] ${baseBranch} drifted from ${baseSha.slice(0, 7)} to ${currentBaseSha.slice(0, 7)} during ${combined.branchName} CI; refusing to merge without re-testing`,
           )
         }
-        for (const pr of activeBatch) {
+        const prefixTrees = Array.isArray(combined.prefixTrees) ? combined.prefixTrees : []
+        for (let i = 0; i < activeBatch.length; i += 1) {
+          const pr = activeBatch[i]
+          // Re-fetch and re-verify eligibility (latest verdict, head SHA, checks, guards) before each merge (PROCESS §4)
+          adapter.fetch(pr.number)
+          const freshPr = adapter.viewPr(pr.number)
+          const headChanged = freshPr.headRefOid !== pr.headRefOid
+          const eligibility = headChanged
+            ? { ok: false, reason: `head changed from ${pr.headRefOid.slice(0, 7)} to ${String(freshPr.headRefOid ?? '').slice(0, 7)} during train CI` }
+            : validateBatchCandidate({ pr: freshPr, baseBranch, baseRef, adapter, coordinator, confirmNeedsResolved })
+
+          if (!eligibility.ok) {
+            const reason = `ineligible before merge: ${eligibility.reason}`
+            log(`[merge-train] stopping batch before #${pr.number}: ${reason}`)
+            skippedAll.push({ number: pr.number, reason })
+            const remaining = activeBatch.slice(i + 1)
+            if (remaining.length > 0) {
+              log(`[merge-train] rebuilding remaining batch [${remaining.map((p) => `#${p.number}`).join(', ')}]`)
+              await processBatch(remaining)
+            }
+            return
+          }
+
+          // Verify actual base tree matches the previous tested prefix tree before merging
+          if (i > 0 && typeof adapter.getBaseTreeSha === 'function' && prefixTrees[i - 1]?.treeSha) {
+            const actualTree = adapter.getBaseTreeSha()
+            if (actualTree !== prefixTrees[i - 1].treeSha) {
+              throw new Error(
+                `[merge-train] base tree ${actualTree.slice(0, 7)} diverged from tested prefix tree ${prefixTrees[i - 1].treeSha.slice(0, 7)} before #${pr.number}; aborting batch`,
+              )
+            }
+          }
+
           adapter.mergePr(pr.number, pr.headRefOid)
           mergedAll.push({ number: pr.number, headRefOid: pr.headRefOid })
           log(`[merge-train] merged #${pr.number} ${pr.headRefOid.slice(0, 7)} (tested on ${combined.branchName})`)
+        }
+
+        // Verify final landed base tree equals the tested combined tip tree
+        if (typeof adapter.getBaseTreeSha === 'function' && combined.treeSha) {
+          const finalTree = adapter.getBaseTreeSha()
+          if (finalTree !== combined.treeSha) {
+            throw new Error(
+              `[merge-train] final ${baseBranch} tree ${finalTree.slice(0, 7)} diverged from tested ${combined.branchName} tree ${combined.treeSha.slice(0, 7)}`,
+            )
+          }
         }
         return
       }

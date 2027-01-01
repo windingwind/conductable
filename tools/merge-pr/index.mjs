@@ -143,14 +143,28 @@ export function hasUnresolvedNeed(pr) {
 }
 
 /**
- * Evaluates PR status checks, separating terminal failures from still-pending checks.
+ * Evaluates PR or train-push status checks, separating terminal failures from still-pending checks.
  * Per #73, a PR-level `host` check that was `SKIPPED` counts as satisfied when
  * `allowSkippedHost` is true (default); a red or pending `host` check never passes.
+ * For `train/**` pushes, pass `allowSkippedHost: false`, `allowedSkippedChecks: ['main-via-pr', 'api-diff', 'host-scope']`,
+ * and `requiredChecks` covering all expected push jobs.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
- * @param {{ allowSkippedHost?: boolean }} [opts]
+ * @param {{
+ *   allowSkippedHost?: boolean,
+ *   allowedSkippedChecks?: readonly string[],
+ *   requiredChecks?: readonly string[],
+ * }} [opts]
  * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
-export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
+export function evaluateChecks(
+  checks,
+  {
+    allowSkippedHost = true,
+    allowedSkippedChecks = ['main-via-pr'],
+    requiredChecks = REQUIRED_CHECKS,
+  } = {},
+) {
+  const skippedAllowed = new Set(allowedSkippedChecks)
   const succeeded = new Set()
   const failed = []
   const pending = []
@@ -163,7 +177,7 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
       succeeded.add(name)
       continue
     }
-    if (outcome === 'SKIPPED' && name === 'main-via-pr') continue
+    if (outcome === 'SKIPPED' && skippedAllowed.has(name)) continue
     if (allowSkippedHost && outcome === 'SKIPPED' && name === 'host') {
       succeeded.add(name)
       continue
@@ -174,7 +188,7 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
       failed.push(`${name}:${outcome}`)
     }
   }
-  const missing = REQUIRED_CHECKS.filter((req) => !succeeded.has(req))
+  const missing = requiredChecks.filter((req) => !succeeded.has(req))
   const failing = [...failed, ...pending]
   return {
     ok: failed.length === 0 && pending.length === 0 && missing.length === 0,

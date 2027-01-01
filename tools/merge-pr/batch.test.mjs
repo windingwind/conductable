@@ -3,12 +3,33 @@
  * Zero external dependencies.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { runBatchMergeTrain } from './batch.mjs'
+import {
+  createLiveBatchAdapter,
+  runBatchMergeTrain,
+  TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
+  TRAIN_PUSH_REQUIRED_JOBS,
+} from './batch.mjs'
 import { acquireTrainLock, evaluateChecks } from './index.mjs'
+
+function runGitFixture(args, cwd) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@local',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@local',
+    },
+  }).trim()
+}
 
 function makePr(number, overrides = {}) {
   const head = `${String(number).padStart(7, '0')}${'a'.repeat(33)}`
@@ -44,7 +65,7 @@ function makePr(number, overrides = {}) {
 }
 
 describe('tools/merge-pr batched merge train', () => {
-  it('treats PR-level host:SKIPPED as satisfied, rejects red host, and requires host SUCCESS on train tips', () => {
+  it('treats PR-level host:SKIPPED as satisfied, rejects red host, and accepts PR-only skipped jobs on train/** push runs', () => {
     const skippedHost = [
       { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
       { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED' },
@@ -57,6 +78,29 @@ describe('tools/merge-pr batched merge train', () => {
       { name: 'host', status: 'COMPLETED', conclusion: 'FAILURE' },
     ]
     assert.equal(evaluateChecks(redHost, { allowSkippedHost: true }).ok, false)
+
+    // Full train/** push job list: PR-only jobs (main-via-pr, api-diff, host-scope) are SKIPPED;
+    // checks, all 5 gates, secret-scan, and host are SUCCESS -> PASS
+    const fullTrainPush = [
+      ...TRAIN_PUSH_REQUIRED_JOBS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
+      ...TRAIN_PUSH_ALLOWED_SKIPPED_JOBS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SKIPPED' })),
+    ]
+    const trainOk = evaluateChecks(fullTrainPush, {
+      allowSkippedHost: false,
+      allowedSkippedChecks: TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
+      requiredChecks: TRAIN_PUSH_REQUIRED_JOBS,
+    })
+    assert.equal(trainOk.ok, true)
+
+    // If host is SKIPPED on a train push -> FAIL
+    const trainSkippedHost = fullTrainPush.map((c) => (c.name === 'host' ? { ...c, conclusion: 'SKIPPED' } : c))
+    const trainBadHost = evaluateChecks(trainSkippedHost, {
+      allowSkippedHost: false,
+      allowedSkippedChecks: TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
+      requiredChecks: TRAIN_PUSH_REQUIRED_JOBS,
+    })
+    assert.equal(trainBadHost.ok, false)
+    assert.match(trainBadHost.failed.join(','), /host:SKIPPED/)
   })
 
   it('batches green+approved PRs onto train/<batch-id>, tests once, merges in queue order, deletes remote branch, and releases lock', async () => {
@@ -299,6 +343,151 @@ describe('tools/merge-pr batched merge train', () => {
       // Lock still released after drift error
       const afterDrift = await acquireTrainLock({ label: 'after-drift', lockDir, log: () => {} })
       afterDrift.release()
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('re-validates latest PR verdict before each merge and rebuilds remaining batch when a PR loses approval mid-train (Major 3)', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-recheck-'))
+    const lockDir = join(tmp, 'merge-train.lock')
+    const pr10 = makePr(10, { headRefName: 'lane/L10-a' })
+    const pr11 = makePr(11, { headRefName: 'lane/L10-b' })
+    const prs = new Map([
+      [10, pr10],
+      [11, pr11],
+    ])
+    const testedBatches = []
+    const mergedNumbers = []
+    let revoked = false
+    let seq = 0
+
+    const adapter = {
+      fetch() {},
+      viewPr: (n) => prs.get(n),
+      isAncestor: () => true,
+      getParents: () => [],
+      getRemergeDiff: () => '',
+      listOpenPrNumbers: () => [10, 11],
+      getBaseSha: () => 'base000000000000000000000000000000000000',
+      combineAndPush({ batchId, prs: batch }) {
+        testedBatches.push(batch.map((p) => p.number))
+        return {
+          branchName: `train/${batchId}`,
+          combinedHead: `comb${batchId.padEnd(36, '0').slice(0, 36)}`,
+          treeSha: 'tree1',
+          prefixTrees: batch.map((p) => ({ number: p.number, treeSha: 'tree1' })),
+          merged: batch,
+          conflicted: [],
+        }
+      },
+      getTrainRunStatus() {
+        // While batch 1 is running, a new REQUEST-CHANGES arrives on PR #10's SAME head!
+        if (!revoked) {
+          revoked = true
+          prs.set(10, {
+            ...pr10,
+            reviews: [
+              ...pr10.reviews,
+              {
+                author: { login: 'dsh-codex-review4' },
+                state: 'COMMENTED',
+                body: 'VERDICT: REQUEST-CHANGES',
+                commit: { oid: pr10.headRefOid },
+                submittedAt: '2027-01-01T02:05:00Z',
+              },
+            ],
+          })
+        }
+        return { state: 'passed', detail: 'ok' }
+      },
+      deleteRemoteBranch() {},
+      mergePr: (n) => mergedNumbers.push(n),
+      notifyLane() {},
+    }
+
+    try {
+      const res = await runBatchMergeTrain({
+        lockDir,
+        ciPollMs: 10,
+        sleep: async () => {},
+        log: () => {},
+        makeBatchId: () => `r${++seq}`,
+        adapter,
+      })
+      assert.equal(res.ok, true)
+      assert.deepEqual(testedBatches, [[10, 11], [11]])
+      assert.deepEqual(mergedNumbers, [11])
+      assert.equal(res.skipped.some((s) => s.number === 10), true)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('squash-per-PR combine matches sequential squash-merge tree even for shared-history PRs (Major 2)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-squash-git-'))
+    const originDir = join(tmp, 'origin.git')
+    const repoDir = join(tmp, 'repo')
+
+    try {
+      runGitFixture(['init', '--bare', originDir], tmp)
+      runGitFixture(['clone', originDir, repoDir], tmp)
+      runGitFixture(['checkout', '-b', 'integration/m2'], repoDir)
+      writeFileSync(join(repoDir, 'base.txt'), 'base\n')
+      runGitFixture(['add', 'base.txt'], repoDir)
+      runGitFixture(['commit', '-m', 'base'], repoDir)
+      const baseSha = runGitFixture(['rev-parse', 'HEAD'], repoDir)
+      runGitFixture(['push', '-u', 'origin', 'integration/m2'], repoDir)
+
+      // PR #1 (A): adds x
+      runGitFixture(['checkout', '-b', 'pr-a', baseSha], repoDir)
+      writeFileSync(join(repoDir, 'x.txt'), 'from A\n')
+      runGitFixture(['add', 'x.txt'], repoDir)
+      runGitFixture(['commit', '-m', 'A adds x'], repoDir)
+      const shaA = runGitFixture(['rev-parse', 'HEAD'], repoDir)
+      runGitFixture(['push', 'origin', `${shaA}:refs/pull/1/head`], repoDir)
+
+      // PR #2 (B): branches from A, deletes x, adds y
+      runGitFixture(['checkout', '-b', 'pr-b', shaA], repoDir)
+      rmSync(join(repoDir, 'x.txt'))
+      writeFileSync(join(repoDir, 'y.txt'), 'from B\n')
+      runGitFixture(['add', '-A'], repoDir)
+      runGitFixture(['commit', '-m', 'B deletes x and adds y'], repoDir)
+      const shaB = runGitFixture(['rev-parse', 'HEAD'], repoDir)
+      runGitFixture(['push', 'origin', `${shaB}:refs/pull/2/head`], repoDir)
+
+      // Run combineAndPush via createLiveBatchAdapter
+      const liveAdapter = createLiveBatchAdapter({
+        repo: 'local/test',
+        baseBranch: 'integration/m2',
+        repoRoot: repoDir,
+      })
+      const combined = liveAdapter.combineAndPush({
+        batchId: 'shared-hist',
+        baseSha,
+        prs: [
+          { number: 1, headRefOid: shaA },
+          { number: 2, headRefOid: shaB },
+        ],
+      })
+      assert.equal(combined.merged.length, 2)
+      assert.equal(combined.prefixTrees.length, 2)
+
+      // Simulate GitHub sequential `gh pr merge --squash` of #1 then #2 onto integration/m2
+      runGitFixture(['checkout', 'integration/m2'], repoDir)
+      runGitFixture(['merge', '--squash', shaA], repoDir)
+      runGitFixture(['commit', '-m', 'squash #1'], repoDir)
+      const treeAfter1 = runGitFixture(['rev-parse', 'HEAD^{tree}'], repoDir)
+      assert.equal(treeAfter1, combined.prefixTrees[0].treeSha)
+
+      runGitFixture(['merge', '--squash', shaB], repoDir)
+      runGitFixture(['commit', '-m', 'squash #2'], repoDir)
+      const treeAfter2 = runGitFixture(['rev-parse', 'HEAD^{tree}'], repoDir)
+      assert.equal(treeAfter2, combined.treeSha)
+
+      // Verify deleteRemoteBranch cleans up train/shared-hist and throws on nonexistent branch
+      liveAdapter.deleteRemoteBranch(combined.branchName)
+      assert.throws(() => liveAdapter.deleteRemoteBranch('train/does-not-exist'), /failed/)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
