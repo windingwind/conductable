@@ -2,7 +2,8 @@
  * Colocated unit tests for organization graph algorithms (N-level trees >= 4 depth,
  * cycle detection, and deterministic report-recipient resolution).
  */
-import type { RelationV1, ScopeV1 } from '@conductable/api-v1/organization'
+import { toIsoTimestamp } from '@conductable/api-v1/common'
+import type { RelationRecordV1, ScopeRecordV1 } from '@conductable/api-v1/organization'
 import { describe, expect, it } from 'vitest'
 import {
   isManagerOf,
@@ -13,8 +14,10 @@ import {
   type ManagesEdge,
 } from './graph.js'
 
-function buildNLevelScopeTree(depth: number): Map<string, ScopeV1> {
-  const scopes = new Map<string, ScopeV1>()
+const T1 = toIsoTimestamp(1)
+
+function buildNLevelScopeTree(depth: number): Map<string, ScopeRecordV1> {
+  const scopes = new Map<string, ScopeRecordV1>()
   for (let i = 0; i < depth; i++) {
     const id = `s_${i}`
     scopes.set(id, {
@@ -22,8 +25,8 @@ function buildNLevelScopeTree(depth: number): Map<string, ScopeV1> {
       name: `Level ${i}`,
       ...(i > 0 ? { parentUnitId: `s_${i - 1}` } : {}),
       rev: 1,
-      createdAt: 1,
-      updatedAt: 1,
+      createdAt: T1,
+      updatedAt: T1,
     })
   }
   return scopes
@@ -52,14 +55,13 @@ describe('organization graph algorithms', () => {
     expect(isManagerOf(edges, 's_a', 'p_4', 'p_0')).toBe(false)
     expect(wouldCreateManagementCycle(edges, 's_a', 'p_0', 'p_4')).toBe(true)
     expect(wouldCreateManagementCycle(edges, 's_a', 'p_2', 'p_2')).toBe(true)
-    // In a different scope s_b, p_4 managing p_0 is completely legal!
     expect(wouldCreateManagementCycle(edges, 's_b', 'p_0', 'p_4')).toBe(false)
   })
 
   it('resolves report recipients in deterministic spec p.19 order and dead-letters when none match', () => {
     const scopes = buildNLevelScopeTree(4)
-    const relations: RelationV1[] = [
-      { id: 'r1', from: 'p_mgr', kind: 'manages', to: 'p_worker', scopeId: 's_3', rev: 1, createdAt: 1 },
+    const relations: RelationRecordV1[] = [
+      { id: 'r1', from: 'p_mgr', kind: 'manages', to: 'p_worker', scopeId: 's_3', rev: 1, createdAt: T1 },
       {
         id: 'r2',
         from: 'p_worker',
@@ -68,7 +70,7 @@ describe('organization graph algorithms', () => {
         scopeId: 's_0',
         rev: 1,
         metadata: { eventCategory: 'security', mandatoryHumanReview: true, priority: 10 },
-        createdAt: 1,
+        createdAt: T1,
       },
       {
         id: 'r3',
@@ -78,7 +80,7 @@ describe('organization graph algorithms', () => {
         scopeId: 's_3',
         rev: 1,
         metadata: { eventCategory: 'security', priority: 5 },
-        createdAt: 1,
+        createdAt: T1,
       },
       {
         id: 'r4',
@@ -88,7 +90,7 @@ describe('organization graph algorithms', () => {
         scopeId: 's_3',
         rev: 1,
         metadata: { eventCategory: 'security', priority: 5 },
-        createdAt: 1,
+        createdAt: T1,
       },
     ]
 
@@ -101,10 +103,8 @@ describe('organization graph algorithms', () => {
       taskExplicitRecipients: ['p_explicit'],
     })
     expect(sec.deadLetter).toBe(false)
-    // Mandatory human review first, then task explicit, then scope routes sorted by priority + stable ID
     expect(sec.recipients).toEqual(['p_human_sec', 'p_explicit', 'p_reviewer_a', 'p_reviewer_b'])
 
-    // Fallback to task requester, then primary manager, then dead-letter
     const fallbackRequester = resolveReportRecipients({
       scopes,
       relations,

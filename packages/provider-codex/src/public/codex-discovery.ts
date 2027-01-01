@@ -24,26 +24,6 @@ export function mapTurnOutcome(status: TurnStatus): 'completed' | 'interrupted' 
   return 'unknown'
 }
 
-/** Reconciles all tracked sessions via `thread/read` after an App Server reconnect. */
-export async function reconcileAllSnapshots(
-  client: CodexAppServerClient,
-  providerInstanceId: ProviderInstanceId,
-  sessions: Map<string, TrackedSessionState>,
-  observe: (state: TrackedSessionState) => SessionObservation,
-  emit: (partial: { readonly kind: RuntimeEventV1['kind']; readonly [key: string]: unknown }) => void,
-): Promise<void> {
-  for (const session of sessions.values()) {
-    try {
-      const res = await client.threadRead({ threadId: session.ref.nativeId, includeTurns: false })
-      const reconciled = trackedStateFromThread(providerInstanceId, res.thread, session)
-      sessions.set(session.ref.nativeId, reconciled)
-      emit({ kind: 'session.observed', sessionRef: reconciled.ref, observation: observe(reconciled) })
-    } catch {
-      // Leave session state marked unknown/cold if thread/read fails during reconcile.
-    }
-  }
-}
-
 /** Reconciles an active session with unknown local execution when `turn/completed` arrives. */
 export async function reconcileUnknownActiveCompletion(
   client: CodexAppServerClient | null,
