@@ -5,9 +5,9 @@
  * Separates writer/index checks from release-gate eligibility: a release consumer MUST verify
  * `mode === 'real'`, affirmative `credentialsPresent === true`, non-empty real `models`
  * (rejecting scripted/fake model IDs), positive integer `traceCount`, non-blank `logFile` and
- * `traceFile`, and on-disk artifact presence before accepting `PASS`.
+ * `traceFile`, and canonical regular-file presence inside `manifestDir` before accepting `PASS`.
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { expect } from 'vitest'
 import {
@@ -28,31 +28,57 @@ export interface ReleaseGateEligibility {
 
 /** Options for `evaluateReleaseGateEligibility`. */
 export interface ReleaseGateCheckOptions {
-  /** Run directory containing `manifest.json`; when supplied, `logFile` and `traceFile` are verified on disk. */
-  readonly manifestDir?: string
+  /** Run directory containing `manifest.json`; required to verify regular artifacts on disk. */
+  readonly manifestDir: string
 }
 
 function isNonBlankString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
 }
 
-function resolveInsideDir(baseDir: string, relFile: string): string | null {
-  if (isAbsolute(relFile)) return null
-  const resolvedBase = resolve(baseDir)
-  const resolvedTarget = resolve(resolvedBase, relFile)
-  const rel = relative(resolvedBase, resolvedTarget)
-  if (rel.startsWith('..') || isAbsolute(rel) || rel.length === 0) return null
-  return resolvedTarget
+function isContainedPath(canonicalBase: string, candidate: string): boolean {
+  const rel = relative(canonicalBase, candidate)
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+function verifyRegularArtifact(
+  canonicalBase: string,
+  relFile: string,
+  label: string,
+  requireNonEmpty: boolean,
+): string | null {
+  if (isAbsolute(relFile)) return `${label} "${relFile}" must be relative to manifestDir`
+  const candidate = resolve(canonicalBase, relFile)
+  if (!isContainedPath(canonicalBase, candidate)) {
+    return `${label} "${relFile}" escapes manifestDir`
+  }
+  try {
+    const lst = lstatSync(candidate)
+    if (lst.isSymbolicLink()) return `${label} "${relFile}" must not be a symbolic link`
+    const realTarget = realpathSync(candidate)
+    if (!isContainedPath(canonicalBase, realTarget)) {
+      return `${label} "${relFile}" resolves outside manifestDir`
+    }
+    const st = statSync(realTarget)
+    if (!st.isFile()) return `${label} "${relFile}" is not a regular file`
+    if (requireNonEmpty && readFileSync(realTarget, 'utf8').trim().length === 0) {
+      return `${label} "${relFile}" is empty`
+    }
+    return null
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : 'ERR'
+    return `${label} "${relFile}" could not be verified on disk (${code})`
+  }
 }
 
 /**
  * Evaluates ADR-0008 §6 release-gate eligibility directly on a parsed manifest object.
- * Never throws on omitted/malformed fields; fails closed on non-real modes, omitted/false
- * credentials, scripted/missing models, invalid trace counts, or missing on-disk artifacts.
+ * Never throws on omitted/malformed fields or filesystem errors; fails closed when `manifestDir`
+ * is absent, artifacts are missing/symlinks/directories, or any release-gate invariant is unmet.
  */
 export function evaluateReleaseGateEligibility(
   manifest: Partial<ProbeEvidenceManifest>,
-  options?: ReleaseGateCheckOptions,
+  options?: Partial<ReleaseGateCheckOptions>,
 ): ReleaseGateEligibility {
   const reasons: string[] = []
   if (manifest.status !== 'PASS') {
@@ -94,16 +120,18 @@ export function evaluateReleaseGateEligibility(
   const traceFileValid = isNonBlankString(manifest.traceFile)
   if (!logFileValid || !traceFileValid) {
     reasons.push('non-blank logFile and traceFile are required for release-gate PASS')
-  } else if (options?.manifestDir) {
-    const logPath = resolveInsideDir(options.manifestDir, manifest.logFile as string)
-    const tracePath = resolveInsideDir(options.manifestDir, manifest.traceFile as string)
-    if (!logPath || !existsSync(logPath)) {
-      reasons.push(`logFile "${String(manifest.logFile)}" does not exist inside manifestDir`)
-    }
-    if (!tracePath || !existsSync(tracePath)) {
-      reasons.push(`traceFile "${String(manifest.traceFile)}" does not exist inside manifestDir`)
-    } else if (readFileSync(tracePath, 'utf8').trim().length === 0) {
-      reasons.push(`traceFile "${String(manifest.traceFile)}" is empty`)
+  } else if (!options || !isNonBlankString(options.manifestDir)) {
+    reasons.push('manifestDir is required to verify logFile and traceFile on disk')
+  } else {
+    try {
+      const canonicalBase = realpathSync(options.manifestDir)
+      const logErr = verifyRegularArtifact(canonicalBase, manifest.logFile as string, 'logFile', false)
+      if (logErr) reasons.push(logErr)
+      const traceErr = verifyRegularArtifact(canonicalBase, manifest.traceFile as string, 'traceFile', true)
+      if (traceErr) reasons.push(traceErr)
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : 'ERR'
+      reasons.push(`manifestDir could not be resolved (${code})`)
     }
   }
 
