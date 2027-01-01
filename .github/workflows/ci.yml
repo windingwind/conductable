@@ -2,7 +2,9 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    # integration/**: self-merges land there without a branch-protection "up to date" check (not
+    # available on this plan), so every new integration tip is re-tested as a whole.
+    branches: [main, 'integration/**']
 
 permissions:
   contents: read
@@ -56,12 +58,13 @@ jobs:
   # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
   # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
   host:
-    if: github.event_name == 'pull_request'
-    # Per-PR group: a new push cancels only that PR's superseded host run. No shared group: a shared
-    # group keeps one pending job and cancels other PRs' queued runs; the single runner serializes jobs.
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/integration/')
+    # Per-PR (or per-integration-branch) group: a new push cancels only that PR's or branch's superseded
+    # host run. No shared group: a shared group keeps one pending job and cancels other PRs' queued
+    # runs; the single runner serializes jobs.
     runs-on: [self-hosted, dsh-host]
     concurrency:
-      group: host-pr-${{ github.event.pull_request.number }}
+      group: host-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     env:
       DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
