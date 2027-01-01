@@ -642,7 +642,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
 
     // Codex Majors 1, 2, 4 via real plugin apply() entry point (no lookupActiveBindings):
     // - M6: unresolved wake sent BEFORE transport registers stays accepted (deferred), then delivers with wake=true once registered
-    // - Directive §6: isTargetRunning forwarded through apply() downgrades wake -> wake=false when target is running
+    // - Running target: isTargetRunning forwarded through apply() downgrades wake -> wake=false when target is running
     // - M7: getTurnTrigger forwarded through apply() stamps hopCount & causationId on bound-client sends, and resets to hop 0 after turn ends
     const pluginAccess = createTestAccessService()
     const pluginProvided = new Map<string, unknown>([[ACCESS_SERVICE_KEY, pluginAccess]])

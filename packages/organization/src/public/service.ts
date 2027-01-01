@@ -1,6 +1,6 @@
 /**
  * Bound organization view provider, `AuthorityAdapterV1`, and `OrganizationRegistryV1`
- * for `@conductable/organization` (ADR-0007 §2, §6, §10; directive §3, §8).
+ * for `@conductable/organization` (ADR-0007 §2, §6, §10; R02, R08).
  *
  * No request carries caller identity: the bound `AccessPrincipalV1` is the actor.
  * All public client operations return `ResultV1`, list queries page with opaque cursors,
@@ -93,7 +93,7 @@ function emitChange(state: RuntimeState, event: OrganizationChangeEventV1): void
     try {
       listener(event)
     } catch {
-      // Isolate subscriber exceptions (directive §4, §8).
+      // Isolate subscriber exceptions so one failing listener never breaks commit fan-out (T-L5-06).
     }
   }
 }
@@ -412,6 +412,7 @@ export function createOrganizationRuntime(options: OrganizationRuntimeOptions): 
       try {
         return state.repository.isBindingActive(bindingId, epoch)
       } catch {
+        // Fail closed on storage/query error.
         return false
       }
     },

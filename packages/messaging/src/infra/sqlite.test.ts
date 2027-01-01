@@ -1,7 +1,7 @@
 /**
  * Colocated unit tests for `@conductable/messaging` pre-migration consistent
  * backup, verified restore (`PRAGMA integrity_check` + row counts), and rollback
- * on injected migration failure (directive §8).
+ * on injected migration failure (R08).
  */
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'

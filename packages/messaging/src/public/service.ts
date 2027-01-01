@@ -1,6 +1,6 @@
 /**
  * Bound messaging view provider and `MessagingRegistryV1` for `@conductable/messaging`
- * (ADR-0007 §2, §8, §10; directive §3, §6, §8).
+ * (ADR-0007 §2, §8, §10; R03, R08).
  *
  * No request carries sender, reader, causation, or hop fields: `from` comes from
  * the bound `AccessPrincipalV1`, hop/causation come from the host's turn-scoped
@@ -283,6 +283,24 @@ function parseSeqCursor(cursor: string | undefined): number {
   return match ? Number(match[1]) : 0
 }
 
+function enqueueForSubscriber(sub: InboxSubscriber, recorded: RecordedInboxEvent): void {
+  if (sub.disposed) return
+  if (sub.participantId !== recorded.participantId) return
+  if (sub.scopeId !== undefined && sub.scopeId !== recorded.scopeId) return
+  if (recorded.seq <= sub.lastDeliveredSeq) return
+  sub.lastDeliveredSeq = recorded.seq
+  sub.queue = sub.queue.then(async () => {
+    if (sub.disposed || !sub.principal.check().ok) return
+    const auth = await sub.principal.authorize({ action: 'messaging.read', scopeId: recorded.scopeId })
+    if (!auth.ok || sub.disposed) return
+    try {
+      sub.listener(recorded.event)
+    } catch {
+      // Isolate throwing subscriber so one failing listener never breaks others (T-L5-06).
+    }
+  })
+}
+
 /** Create the `@conductable/messaging` registry, bound view provider, and delivery worker. */
 export function createMessagingRuntime(options: MessagingRuntimeOptions): MessagingRuntime {
   const state: RuntimeState = {
@@ -296,24 +314,6 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     subscribers: new Set(),
     ...(options.onWorkQueued !== undefined ? { onWorkQueued: options.onWorkQueued } : {}),
     activeWakeupPolicy: DEFAULT_WAKEUP_POLICY,
-  }
-
-  const enqueueForSubscriber = (sub: InboxSubscriber, recorded: RecordedInboxEvent): void => {
-    if (sub.disposed) return
-    if (sub.participantId !== recorded.participantId) return
-    if (sub.scopeId !== undefined && sub.scopeId !== recorded.scopeId) return
-    if (recorded.seq <= sub.lastDeliveredSeq) return
-    sub.lastDeliveredSeq = recorded.seq
-    sub.queue = sub.queue.then(async () => {
-      if (sub.disposed || !sub.principal.check().ok) return
-      const auth = await sub.principal.authorize({ action: 'messaging.read', scopeId: recorded.scopeId })
-      if (!auth.ok || sub.disposed) return
-      try {
-        sub.listener(recorded.event)
-      } catch {
-        // Isolate throwing subscriber (directive §4, §8).
-      }
-    })
   }
 
   const notifyInboxEvents = (events: readonly RecordedInboxEvent[]): void => {
