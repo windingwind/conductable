@@ -170,17 +170,23 @@ function paginate<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
 /**
  * Parse a bound `endpointRef` into an outbound `EndpointAddressV1`.
  *
- * Canonical channel endpoints (`telegram:<botId>:<userId>`, `discord:<appId>:<userId>`)
- * are validated strictly via `parseChannelEndpointRef` and mapped to
- * `{ providerId: platform, accountId: platformUserId }` (ADR-0013 §1); malformed channel
- * refs return `undefined` (fail closed). Non-channel endpoints preserve colon-delimited
+ * Canonical channel endpoints are validated strictly via `parseChannelEndpointRef` (ADR-0013 §1, §A.5/§A.6):
+ * - `telegram:<botId>:<userId>` and `discord:<appId>:<userId>` map to `{ providerId: platform, accountId: platformUserId }`.
+ * - `feishu:<appId>:<openId>` maps to `{ providerId: 'feishu', accountId: '<appId>:<openId>' }` so rotated apps cannot collide.
+ * Malformed channel refs return `undefined` (fail closed). Non-channel endpoints preserve colon-delimited
  * `providerId:accountId[:conversationId[:threadId]]` parsing.
  */
 export function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undefined {
   if (isChannelEndpointRef(endpointRef)) {
     const parsed = parseChannelEndpointRef(endpointRef)
     if (!parsed) return undefined
-    return { providerId: parsed.platform, accountId: parsed.platformUserId }
+    return {
+      providerId: parsed.platform,
+      accountId:
+        parsed.platform === 'feishu'
+          ? `${parsed.botOrAppId}:${parsed.platformUserId}`
+          : parsed.platformUserId,
+    }
   }
   const parts = endpointRef.split(':')
   const providerId = parts[0]
@@ -230,12 +236,9 @@ function filterPolicyCandidatesByActiveBindings(
   const activeChannelRefs = new Map<string, EndpointAddressV1>()
   for (const binding of activeBindings) {
     if (!isChannelEndpointRef(binding.endpointRef)) continue
-    const parsed = parseChannelEndpointRef(binding.endpointRef)
+    const parsed = parseBindingEndpointRef(binding.endpointRef)
     if (!parsed) continue
-    activeChannelRefs.set(binding.endpointRef, {
-      providerId: parsed.platform,
-      accountId: parsed.platformUserId,
-    })
+    activeChannelRefs.set(binding.endpointRef, parsed)
   }
   const valid: EndpointCandidateV1[] = []
   for (const candidate of selected) {
