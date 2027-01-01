@@ -34,6 +34,50 @@ import {
 } from './index.mjs'
 
 const DEC03_MODES = ['deterministic', 'real', 'real-l3']
+const EXPECTED_REC01_ORDER = [
+  'migration-backup',
+  'identity-grants',
+  'provider-register-fence',
+  'native-snapshot-reconcile',
+  'outbox',
+  'automation',
+]
+
+/**
+ * Checks ADR-0008 §6 live-scenario release eligibility:
+ * requires affirmative `credentialsPresent === true`, at least one real model
+ * (`kind === 'real'` with non-empty `modelId`), non-empty trace/log evidence, and a
+ * non-fake command (never `test:e2e:fake`).
+ * @param {Record<string, unknown> | null} details
+ * @returns {string | null}
+ */
+function checkLiveScenarioEligibility(details) {
+  if (!details) return 'missing manifest details'
+  const missing = []
+  if (details.credentialsPresent !== true) missing.push('credentialsPresent=true')
+  const models = Array.isArray(details.models) ? details.models : []
+  const hasRealModel =
+    models.length > 0 &&
+    models.every(
+      (m) =>
+        m !== null &&
+        typeof m === 'object' &&
+        m.kind === 'real' &&
+        typeof m.modelId === 'string' &&
+        m.modelId.trim().length > 0,
+    )
+  if (!hasRealModel) missing.push('real models[]')
+  const hasTraceOrLog =
+    Boolean(details.logFile) ||
+    Boolean(details.traceFile) ||
+    Number(details.traceCount) > 0 ||
+    (Array.isArray(details.trace) && details.trace.length > 0)
+  if (!hasTraceOrLog) missing.push('log/trace evidence')
+  const cmd = typeof details.command === 'string' ? details.command : ''
+  if (!cmd || /test:e2e:fake/i.test(cmd)) missing.push('non-fake live command')
+  if (missing.length === 0) return null
+  return `live scenario eligibility failed (ADR-0008 §6); missing: ${missing.join(', ')}`
+}
 
 /**
  * Wave-2 acceptance metadata overriding/extending M2 metadata for `integration/w2`:
@@ -108,12 +152,11 @@ export const W2_ACCEPTANCE_TEST_META = {
               const a = asRecord(m.actual)
               const dr = asRecord(a?.deferResume)
               return (
-                (dr?.supported === true &&
-                  dr?.outcome === 'correlated_resume' &&
-                  dr?.correlated === true &&
-                  dr?.fileWrittenBeforeResume === false &&
-                  dr?.fileWrittenAfterResume === true) ||
-                a?.deferExercised === true
+                dr?.supported === true &&
+                dr?.outcome === 'correlated_resume' &&
+                dr?.correlated === true &&
+                dr?.fileWrittenBeforeResume === false &&
+                dr?.fileWrittenAfterResume === true
               )
             },
           },
@@ -225,14 +268,15 @@ export const W2_ACCEPTANCE_TEST_META = {
       evaluateSubcriteria(
         [
           {
-            label: 'frozen RC baseline tarball verified without recompilation',
+            label: 'real frozen RC baseline with retained artifacts and matching unmodified consumer',
             check: (m) => {
               const a = asRecord(m.actual)
               const e = asRecord(m.expected)
-              return (
-                (a?.frozenBaselinePresent === true || e?.isRealFrozenRc === true) &&
-                (a?.unmodifiedConsumerMatches === true || a?.usedRetainedFrozenArtifacts === true)
-              )
+              const isRealFrozen = a?.isRealFrozenRc === true || e?.isRealFrozenRc === true
+              const usedRetained =
+                a?.usedRetainedFrozenArtifacts === true || e?.usedRetainedFrozenArtifacts === true
+              const consumerMatches = a?.unmodifiedConsumerMatches === true
+              return isRealFrozen && usedRetained && consumerMatches
             },
           },
         ],
@@ -292,19 +336,30 @@ export const W2_ACCEPTANCE_TEST_META = {
       evaluateSubcriteria(
         [
           {
-            label: 'observable spec p.32 startup-gating order (outbox + automation)',
+            label: 'exact spec p.32 startup-gating order (migration-backup -> ... -> outbox -> automation)',
             check: (m) => {
               const a = asRecord(m.actual)
-              const order = Array.isArray(a?.observedOrder) ? a.observedOrder : []
+              if (!Array.isArray(a?.observedOrder)) return false
+              const order = a.observedOrder
               return (
-                a?.startupOrderVerified === true ||
-                (order.includes('migration-backup') &&
-                  order.includes('identity-grants') &&
-                  order.includes('provider-register-fence') &&
-                  order.includes('native-snapshot-reconcile') &&
-                  order.includes('outbox') &&
-                  order.includes('automation'))
+                order.length === EXPECTED_REC01_ORDER.length &&
+                EXPECTED_REC01_ORDER.every((stage, idx) => order[idx] === stage)
               )
+            },
+          },
+          {
+            label: 'generation fencing and stale-approval rejection',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              if (!a) return false
+              if (a.staleApprovalStatus === 'accepted' || a.staleStatus === 'accepted') return false
+              const fenced =
+                a.generationFenced === true ||
+                Number(a.rotatedEpoch) >= 2 ||
+                a.providerOwnershipRestored === true
+              const staleRejected =
+                a.staleApprovalStatus === 'rejected' || a.staleApprovalRejected === true
+              return fenced && staleRejected
             },
           },
           {
@@ -333,31 +388,44 @@ export const W2_ACCEPTANCE_TEST_META = {
           {
             label: 'pre-migration SQLite backup (0600, integrity ok, seeded rows intact)',
             check: (m) => {
-              const a = asRecord(m.actual)
-              const b = asRecord(a?.preMigrationBackup)
+              const b = asRecord(asRecord(m.actual)?.preMigrationBackup)
               return (
-                (b?.backupCreated === true &&
-                  b?.backupFileMode === '0600' &&
-                  b?.backupIntegrityOk === true &&
-                  b?.backupSeededRowsIntact === true &&
-                  b?.liveIntegrityOk === true &&
-                  b?.liveSeededRowsIntact === true) ||
-                a?.preMigrationBackup === true
+                b?.backupCreated === true &&
+                b?.backupFileMode === '0600' &&
+                b?.backupIntegrityOk === true &&
+                b?.backupSeededRowsIntact === true &&
+                b?.liveIntegrityOk === true &&
+                b?.liveSeededRowsIntact === true
               )
             },
           },
           {
-            label: 'crash point 1 (SIGKILL before outbox write)',
+            label: 'crash point 1 (SIGKILL before outbox write: 0 partial rows, 0->1 delivery on retry)',
             check: (m) => {
               const cp1 = asRecord(asRecord(m.actual)?.crashBeforeOutboxWrite)
-              return cp1?.boot1BarrierHitBeforeOutboxInsert === true && cp1?.sqliteIntegrityOk === true
+              return (
+                cp1?.boot1BarrierHitBeforeOutboxInsert === true &&
+                cp1?.sqliteIntegrityOk === true &&
+                cp1?.sqliteMessagesBeforeRetry === 0 &&
+                cp1?.sqliteDeliveriesBeforeRetry === 0 &&
+                cp1?.sqliteOutboxBeforeRetry === 0 &&
+                cp1?.externalDeliveriesBeforeRetry === 0 &&
+                cp1?.retryDeliveryState === 'delivered' &&
+                cp1?.externalDeliveriesAfterRetry === 1
+              )
             },
           },
           {
-            label: 'crash point 2 (SIGKILL after outbox write before transport)',
+            label: 'crash point 2 (SIGKILL after outbox write before transport: accepted->delivered, 0->1 delivery)',
             check: (m) => {
               const cp2 = asRecord(asRecord(m.actual)?.crashAfterWriteBeforeTransport)
-              return cp2 !== null && cp2?.sqliteIntegrityOk === true
+              return (
+                cp2?.sqliteIntegrityOk === true &&
+                cp2?.deliveryStateBoot1 === 'accepted' &&
+                cp2?.deliveryStateBoot2 === 'delivered' &&
+                cp2?.externalDeliveriesBoot1 === 0 &&
+                cp2?.externalDeliveriesBoot2 === 1
+              )
             },
           },
           {
@@ -428,7 +496,13 @@ export const W2_ACCEPTANCE_TEST_META = {
             label: 'decision bound to nativeRequestId, actionDigest, and sessionGeneration',
             check: (m) => {
               const a = asRecord(m.actual)
-              return Number(a?.openedDecisionCount) >= 1 || a?.decisionBound === true
+              if (!a || a.decisionBound === false) return false
+              return (
+                a.decisionBound === true ||
+                (a.nativeRequestIdBound === true &&
+                  a.sessionGenerationBound === true &&
+                  a.actionDigestBound === true)
+              )
             },
           },
           {
@@ -485,6 +559,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real three-provider E01 manifest',
   },
   'E02': {
@@ -492,6 +567,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real three-provider E02 manifest',
   },
   'E03': {
@@ -499,6 +575,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real E03 hierarchy manifest',
   },
   'E04': {
@@ -506,6 +583,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real E04 escalation manifest',
   },
   'E04-channels': {
@@ -513,6 +591,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:smoke:channels',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real Telegram and Discord channel smoke manifest (L7)',
   },
   'E04-feishu': {
@@ -520,13 +599,36 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:smoke:channels',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real Feishu/Lark channel smoke manifest (L7, D315)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'distinct human routing and verified card callbacks',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.distinctHumanRoutingVerified === true && a?.cardCallbackVerified === true
+            },
+          },
+          {
+            label: 'group-impersonation refusal',
+            check: (m) => asRecord(m.actual)?.groupImpersonationRefused === true,
+          },
+          {
+            label: 'four-secret isolation',
+            check: (m) => asRecord(m.actual)?.fourSecretIsolationVerified === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'E05': {
     criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending real-host E05 recovery manifest',
   },
   'E06': {
@@ -534,6 +636,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending E06 template and config retention manifest',
   },
   'E07': {
@@ -541,6 +644,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:compat',
     scope: 'w2',
     allowedModes: REAL_MODES,
+    requireLiveScenarioEligibility: true,
     defaultReason: 'pending E07 frozen-RC extension upgrade manifest',
   },
 }
@@ -686,6 +790,8 @@ export function generateW2Evidence({
           note = `same-commit FAIL run(s) present (${failedRuns.map((r) => `\`${escapeCell(r)}\``).join(', ')}); latest run \`${escapeCell(evidence.latestRun)}\` cannot override a failed run at the same commit`
         } else if (!allowedModes.includes(manifestMode)) {
           note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} is not in accepted modes [${allowedModes.join(', ')}] for ${testId}`
+        } else if (meta.requireLiveScenarioEligibility && checkLiveScenarioEligibility(details)) {
+          note = checkLiveScenarioEligibility(details)
         } else {
           const companions = listCompanionPassingRuns(evidenceDir, primaryTestId, evidence.latestRun, acceptedShas, allowedModes)
           const incompleteReason =

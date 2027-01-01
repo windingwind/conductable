@@ -769,7 +769,21 @@ export function readManifestDetails(repoRoot, manifestRelPath) {
         break
       }
     }
-    return { mode, commit, gitDirty, command, reason, actual: parsed?.actual ?? null }
+    return {
+      mode,
+      commit,
+      gitDirty,
+      command,
+      reason,
+      expected: parsed?.expected ?? null,
+      actual: parsed?.actual ?? null,
+      credentialsPresent: typeof parsed?.credentialsPresent === 'boolean' ? parsed.credentialsPresent : null,
+      models: Array.isArray(parsed?.models) ? parsed.models : [],
+      logFile: typeof parsed?.logFile === 'string' && parsed.logFile.trim().length > 0 ? parsed.logFile.trim() : null,
+      traceFile: typeof parsed?.traceFile === 'string' && parsed.traceFile.trim().length > 0 ? parsed.traceFile.trim() : null,
+      traceCount: Number.isFinite(Number(parsed?.traceCount)) ? Number(parsed.traceCount) : 0,
+      trace: Array.isArray(parsed?.trace) ? parsed.trace : [],
+    }
   } catch {
     return null
   }
@@ -855,7 +869,7 @@ export function listCompanionPassingRuns(evidenceDir, testId, latestRun, accepte
       if (!commitsMatchAnyCandidate(commit, acceptedShas)) continue
       const mode = String(m?.mode ?? '')
       if (!allowedModes.includes(mode)) continue
-      companions.push({ runId: run, actual: m?.actual ?? null })
+      companions.push({ runId: run, expected: m?.expected ?? null, actual: m?.actual ?? null })
     } catch {
       // Ignore malformed companion manifests
     }

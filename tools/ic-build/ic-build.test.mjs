@@ -1094,12 +1094,50 @@ process.exit(1)
         )
       }
 
-      // 1. M2 byte-identity check: default generateM2Evidence is identical regardless of W2 module presence
-      const m2Before = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      const m2Again = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      assert.equal(m2Before.markdown, m2Again.markdown)
-      assert.equal(m2Before.evidenceIndexMarkdown, m2Again.evidenceIndexMarkdown)
-      assert.doesNotMatch(m2Before.markdown, /E04-feishu/)
+      // 1. M2 golden byte-identity check: compare against pinned pre-W2 M2 golden header & row bytes
+      const m2MiniTmp = mkdtempSync(join(tmpdir(), 'ic-build-m2-golden-'))
+      try {
+        mkdirSync(join(m2MiniTmp, 'requirements'), { recursive: true })
+        writeFileSync(
+          join(m2MiniTmp, 'requirements/R07.yaml'),
+          'id: R07\ntitle: "Compatibility"\nacceptance_tests: [COMP-01, COMP-02]\n',
+        )
+        const m2GoldenActual = generateM2Evidence({
+          repoRoot: m2MiniTmp,
+          evidenceDir: join(m2MiniTmp, 'artifacts/evidence'),
+          candidateSha: sha,
+        })
+        const expectedM2Golden = [
+          '# M2 Integration Candidate — Acceptance Evidence',
+          '',
+          'Generated deterministically by `node tools/ic-build/cli.mjs` for `integration/m2`.',
+          '',
+          '- Evidence index: [evidence-index.md](evidence-index.md)',
+          '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `Out of M2 scope (wave 2)`',
+          '- Per-row mode rule (spec p.36): live-harness criteria (`PROV-01`, `PROV-02`, `PROV-03`, `MSG-03`) accept only `mode=real` (or `real-l3`) with live credentials; contract, security, and compatibility criteria (`ORG-*`, `AUTH-*`, `MSG-01`, `MSG-02`, `COMP-*`) accept only `mode=deterministic`; host-recovery criteria (`REC-01`, `REC-02`) accept `mode=scripted` or `mode=real` (`real-l3`). `mode=fake` is never accepted for `M2: PASS`.',
+          '- Provenance and completeness rules: every `M2: PASS` requires a clean-tree manifest (`gitDirty=false`) whose `conductableCommit` matches the candidate (or an ancestor separated only by `docs/delivery/**` commits), zero same-commit `FAIL` runs for that test ID (any failed same-commit run forces `M2: NOT_VERIFIED` and cites the failed run), and full criterion coverage (partial coverage renders as `M2: NOT_VERIFIED` naming what is proven vs missing).',
+          '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, dirty tree, stale commit, failed same-commit attempt, missing required mode, incomplete criterion coverage, or missing manifest) renders as `M2: NOT_VERIFIED` with the reason in Notes.',
+          '',
+          '## R07: Compatibility',
+          '',
+          '| Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |',
+          '| --- | --- | --- | --- | --- | --- |',
+          '| Host support matrix alignment | `COMP-01` | `pnpm test:compat` | — | `M2: NOT_VERIFIED` | pending host support matrix evidence manifest (L6) |',
+          '| Frozen RC tarball compatibility without recompilation | `COMP-02` | `pnpm test:compat` | — | `Out of M2 scope (wave 2)` | awaiting first frozen RC candidate tarballs (R1 gate) |',
+          '',
+          '## Known limits',
+          '',
+          'Trade-offs recorded in `docs/assumptions.md` and `docs/assumptions/L*.md`:',
+          '',
+          '| ID | Trade-off / Known Limit | Alternative Rejected | Source |',
+          '| --- | --- | --- | --- |',
+          '| _none_ | — | — | — |',
+          '',
+        ].join('\n')
+        assert.equal(m2GoldenActual.markdown, expectedM2Golden)
+      } finally {
+        rmSync(m2MiniTmp, { recursive: true, force: true })
+      }
 
       // 2. Populate W2 manifests: COMP-HOST, COMP-03 (complete), PROV-03 (with deferResume correlated_resume),
       //    MSG-02 (L5 + L8 companion), REC-02 (#153 backup + 3 crash points), REC-01 (startup gates), DEC-03 (digest alignment)
@@ -1165,6 +1203,10 @@ process.exit(1)
         command: 'pnpm test:contract',
         actual: { cooldownVerified: true, hopLimitVerified: true, budgetVerified: true },
       })
+      writeM('COMP-01', '2027-01-02T00-00-01Z-frozen', {
+        expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true, unmodifiedConsumerMatches: true },
+        actual: { unmodifiedConsumerMatches: true },
+      })
       writeM('REC-01', '2027-01-02T00-00-07Z', {
         requirement: 'R08',
         mode: 'scripted',
@@ -1178,6 +1220,8 @@ process.exit(1)
             'outbox',
             'automation',
           ],
+          generationFenced: true,
+          staleApprovalStatus: 'rejected',
           gatedSideEffects: 0,
           stage5OutboxBarrier: true,
         },
@@ -1195,8 +1239,23 @@ process.exit(1)
             liveIntegrityOk: true,
             liveSeededRowsIntact: true,
           },
-          crashBeforeOutboxWrite: { boot1BarrierHitBeforeOutboxInsert: true, sqliteIntegrityOk: true },
-          crashAfterWriteBeforeTransport: { sqliteIntegrityOk: true },
+          crashBeforeOutboxWrite: {
+            boot1BarrierHitBeforeOutboxInsert: true,
+            sqliteIntegrityOk: true,
+            sqliteMessagesBeforeRetry: 0,
+            sqliteDeliveriesBeforeRetry: 0,
+            sqliteOutboxBeforeRetry: 0,
+            externalDeliveriesBeforeRetry: 0,
+            retryDeliveryState: 'delivered',
+            externalDeliveriesAfterRetry: 1,
+          },
+          crashAfterWriteBeforeTransport: {
+            sqliteIntegrityOk: true,
+            deliveryStateBoot1: 'accepted',
+            deliveryStateBoot2: 'delivered',
+            externalDeliveriesBoot1: 0,
+            externalDeliveriesBoot2: 1,
+          },
           crashAfterTransportBeforeAck: {
             sqliteIntegrityOk: true,
             rotatedEpoch: 2,
@@ -1215,52 +1274,125 @@ process.exit(1)
         command: 'pnpm test:probes',
         actual: {
           openedDecisionCount: 1,
+          decisionBound: true,
           staleDigestConflict: true,
           bridgeAppliedCount: 1,
           fileContentMatches: true,
           crossProviderDigestAligned: true,
         },
       })
-      // Negative control: E04-feishu with mode="fake" MUST stay W2: NOT_VERIFIED
+      // Negative control: E01 with mode="real" but missing credentialsPresent/models/log/trace & fallback fake command -> W2: NOT_VERIFIED
+      writeM('E01', '2027-01-02T00-00-09Z', {
+        requirement: 'R01',
+        mode: 'real',
+        command: 'pnpm test:e2e:fake',
+        actual: {},
+      })
+      // Negative control: E04-feishu with mode="real", live eligibility fields, but empty actual={} -> W2: NOT_VERIFIED
       writeM('E04-feishu', '2027-01-02T00-00-10Z', {
         requirement: 'R06',
-        mode: 'fake',
-        command: 'pnpm test:smoke:channels',
+        mode: 'real',
+        command: 'pnpm test:smoke:channels -- feishu',
+        credentialsPresent: true,
+        models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+        traceFile: 'trace.jsonl',
+        traceCount: 1,
+        actual: {},
       })
 
       const w2Res = generateW2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      // All 7 newly-wired W2 IDs pass with affirmative subcriteria
+      // All 8 newly-wired W2 IDs pass with affirmative subcriteria (incl. COMP-02 frozen RC producer shape)
       assert.match(w2Res.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*COMP-HOST.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /\| Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .*COMP-01.* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .*COMP-03.* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Real Claude Code provider.* \| `PROV-03` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Wakeup batching.* \| `MSG-02` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Real DSH host restart recovery order.* \| `REC-01` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Pre-migration SQLite backup.* \| `REC-02` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Decision bound to live native request ID.* \| `DEC-03` \| .* \| `W2: PASS` \|/)
-      // E04-feishu (D315) is listed under R06 and rejects mode="fake"
-      assert.match(w2Res.markdown, /\| Real Feishu\/Lark channel adapter.* \| `E04-feishu` \| .* \| `W2: NOT_VERIFIED` \| manifest mode "fake".*\[real, real-l3\] for E04-feishu \|/)
-      assert.equal(w2Res.counts.PASS, 7)
+      // E01 without live credentials/models/trace stays W2: NOT_VERIFIED
+      assert.match(w2Res.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: credentialsPresent=true, real models\[\], log\/trace evidence, non-fake live command \|/)
+      // E04-feishu with empty actual={} stays W2: NOT_VERIFIED naming all 3 ADR-0013 §A.7 controls
+      assert.match(w2Res.markdown, /\| Real Feishu\/Lark channel adapter.* \| `E04-feishu` \| .* \| `W2: NOT_VERIFIED` \| proven: none; missing: distinct human routing and verified card callbacks, group-impersonation refusal, four-secret isolation \|/)
+      assert.equal(w2Res.counts.PASS, 8)
       // Total rows = 47 M2 rows + 1 E04-feishu = 48 rows
       assert.equal(w2Res.rowCount, 48)
 
-      // Negative control: PROV-03 with expired_fail_safe deferResume MUST stay W2: NOT_VERIFIED
-      writeM('PROV-03', '2027-01-02T00-00-20Z-defer-resume', {
+      // Negative controls for all 6 reviewer findings:
+      const evW2Neg = join(tmp, 'artifacts/evidence-w2-neg')
+      const writeW2Neg = (testId, runId, extra) => {
+        mkdirSync(join(evW2Neg, testId, runId), { recursive: true })
+        writeFileSync(
+          join(evW2Neg, testId, runId, 'manifest.json'),
+          JSON.stringify({
+            requirement: 'R08',
+            test: testId,
+            status: 'PASS',
+            mode: 'scripted',
+            command: 'pnpm test:host',
+            conductableCommit: sha,
+            gitDirty: false,
+            versions: { node: '24.21.0' },
+            ...extra,
+          }),
+        )
+      }
+      // (a) PROV-03 with expired_fail_safe + legacy deferExercised=true MUST stay W2: NOT_VERIFIED
+      writeW2Neg('PROV-03', '2027-01-02T00-00-20Z-defer', {
         requirement: 'R01',
         mode: 'real',
-        command: 'pnpm test:probes tests/probes/claude/prov-03.probes.test.ts',
+        command: 'pnpm test:probes',
         actual: {
-          deferResume: {
-            supported: false,
-            outcome: 'expired_fail_safe',
-            correlated: false,
-            fileWrittenBeforeResume: false,
-            fileWrittenAfterResume: false,
-          },
+          smokePassed: true,
+          interruptVerified: true,
+          resumeVerified: true,
+          approvalVerified: true,
+          reservedRestartVerified: true,
+          memoryRecallVerified: true,
+          deferExercised: true,
+          deferResume: { supported: false, outcome: 'expired_fail_safe', correlated: false, fileWrittenBeforeResume: false, fileWrittenAfterResume: false },
         },
       })
-      rmSync(join(evDir, 'PROV-03/2027-01-02T00-00-04Z-defer-resume'), { recursive: true, force: true })
-      const w2Expired = generateW2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      assert.match(w2Expired.markdown, /\| `PROV-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: defer\/resume \(PreToolUse defer across restart\) \|/)
+      // (b) REC-01 with reversed order + staleStatus='accepted' MUST stay W2: NOT_VERIFIED
+      writeW2Neg('REC-01', '2027-01-02T00-00-21Z', {
+        actual: {
+          observedOrder: ['automation', 'outbox', 'native-snapshot-reconcile', 'provider-register-fence', 'identity-grants', 'migration-backup'],
+          startupOrderVerified: true,
+          generationFenced: true,
+          staleStatus: 'accepted',
+          gatedSideEffects: 0,
+          stage5OutboxBarrier: true,
+        },
+      })
+      // (c) REC-02 with bare preMigrationBackup=true, CP1 afterRetry=2, CP2 1->2 MUST stay W2: NOT_VERIFIED
+      writeW2Neg('REC-02', '2027-01-02T00-00-22Z', {
+        actual: {
+          preMigrationBackup: true,
+          crashBeforeOutboxWrite: { boot1BarrierHitBeforeOutboxInsert: true, sqliteIntegrityOk: true, externalDeliveriesAfterRetry: 2 },
+          crashAfterWriteBeforeTransport: { sqliteIntegrityOk: true, externalDeliveriesBoot1: 1, externalDeliveriesBoot2: 2 },
+          crashAfterTransportBeforeAck: { sqliteIntegrityOk: true, rotatedEpoch: 2, staleApprovalStatus: 'rejected', deliveryStateBoot2: 'IN_DOUBT', externalDeliveries: 1, gatedSideEffects: 0, reconcileObserved: true, sentinelDeliveries: 1 },
+        },
+      })
+      // (d) DEC-03 with openedDecisionCount=1 and decisionBound=false MUST stay W2: NOT_VERIFIED
+      writeW2Neg('DEC-03', '2027-01-02T00-00-23Z', {
+        requirement: 'R05',
+        mode: 'real',
+        actual: { openedDecisionCount: 1, decisionBound: false, staleDigestConflict: true, bridgeAppliedCount: 1, fileContentMatches: true, crossProviderDigestAligned: true },
+      })
+      // (e) COMP-02 source-rebuilt (isRealFrozenRc=false) MUST stay W2: NOT_VERIFIED
+      writeW2Neg('COMP-01', '2027-01-02T00-00-24Z', {
+        requirement: 'R07',
+        mode: 'deterministic',
+        expected: { isRealFrozenRc: false, usedRetainedFrozenArtifacts: false },
+        actual: { unmodifiedConsumerMatches: true },
+      })
+
+      const w2Neg = generateW2Evidence({ repoRoot: tmp, evidenceDir: evW2Neg, candidateSha: sha })
+      assert.match(w2Neg.markdown, /\| `PROV-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: defer\/resume \(PreToolUse defer across restart\) \|/)
+      assert.match(w2Neg.markdown, /\| `REC-01` \| .* \| `W2: NOT_VERIFIED` \| .*missing: exact spec p\.32 startup-gating order.*generation fencing and stale-approval rejection \|/)
+      assert.match(w2Neg.markdown, /\| `REC-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: pre-migration SQLite backup.*crash point 1.*crash point 2.* \|/)
+      assert.match(w2Neg.markdown, /\| `DEC-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: decision bound to nativeRequestId, actionDigest, and sessionGeneration \|/)
+      assert.match(w2Neg.markdown, /\| `COMP-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: real frozen RC baseline with retained artifacts and matching unmodified consumer \|/)
 
       // 3. runW2IcBuild dry-run creates ic/w2-20270102 branch name, writes W2-evidence.md + pr-body.md, pushes nothing
       const bareDir = join(tmp, 'origin.git')

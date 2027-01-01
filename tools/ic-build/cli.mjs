@@ -169,7 +169,7 @@ try {
   process.stdout.write(`origin/${opts.mainBranch}: ${result.mainSha}\n`)
   process.stdout.write(`origin/${opts.integrationBranch}: ${result.integrationSha}\n\n`)
   process.stdout.write(`${result.message}\n\n`)
-  process.stdout.write('=== Diffstat (main..integration/m2) ===\n')
+  process.stdout.write(`=== Diffstat (${opts.mainBranch}..${opts.integrationBranch}) ===\n`)
   process.stdout.write(`${result.diffstat}\n\n`)
   process.stdout.write(
     `=== Files present on ${opts.mainBranch} but absent on ${opts.integrationBranch} (${result.removedFromMain.length}) ===\n`,
