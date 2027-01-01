@@ -146,9 +146,22 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
   let closed = false
   let runtimeRef: AgentToolsRuntime | undefined
 
+  let subscribedAuthority: AuthorityAdapterV1 | undefined
+  let disposeInvalidation: (() => void) | undefined
+  const getAuthorityWithSubscription = (): AuthorityAdapterV1 | undefined => {
+    const current = config?.getAuthority?.()
+    if (current && current !== subscribedAuthority && runtimeRef && !closed) {
+      disposeInvalidation?.()
+      subscribedAuthority = current
+      const rt = runtimeRef
+      disposeInvalidation = current.onBindingInvalidated(bindingId => rt.store.invalidateBinding(bindingId))
+    }
+    return current
+  }
+
   const startPromise = createAgentToolsRuntime({
     getAccess: () => ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined,
-    getAuthority: config?.getAuthority ?? (() => undefined),
+    getAuthority: getAuthorityWithSubscription,
     bindExecutionEndpoint:
       config?.bindExecutionEndpoint
       ?? (async () => fail(conductableError('UNAVAILABLE', 'organization endpoint binder not configured'))),
@@ -177,10 +190,12 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
       session => session.register('toolAttachmentResolver', rt.attachments.resolver),
       disposers,
     )
-    const authority = config?.getAuthority?.()
-    if (authority) {
-      disposers.push(authority.onBindingInvalidated(bindingId => rt.store.invalidateBinding(bindingId)))
-    }
+    getAuthorityWithSubscription()
+    disposers.push(() => {
+      disposeInvalidation?.()
+      disposeInvalidation = undefined
+      subscribedAuthority = undefined
+    })
     whenService<DshHostToolsRegistry>(
       ctx,
       'tools',
