@@ -3,95 +3,95 @@
 Generated deterministically by `node tools/ic-build/cli.mjs` for `integration/m2`.
 
 - Evidence index: [evidence-index.md](evidence-index.md)
-- Status vocabulary: `PASS` | `FAIL` | `BLOCKED` | `NOT_VERIFIED` | `NOT_APPLICABLE`
-- Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `NOT_VERIFIED` with their reason, never `PASS`.
+- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `M2: FAIL` | `M2: BLOCKED` | `Out of M2 scope (wave 2)`
+- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `M2: NOT_VERIFIED` with their reason.
 
 ## R01: Three real, independent runtime providers
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Real DSH provider session lifecycle, history, send/resume/interrupt, and approval round trip | `PROV-01` | `pnpm test:smoke:dsh` | — | `NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/PROV-01/ |
-| Real Codex provider active tool comms, session lifecycle, and approval round trip | `PROV-02` | `pnpm test:smoke:codex` | — | `NOT_VERIFIED` | isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME) |
-| Real Claude Code provider native config, tools, approvals, defer/resume, and restart | `PROV-03` | `pnpm test:smoke:claude` | — | `NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/PROV-03/ |
-| Provider install/reload/uninstall isolation without stopping other owners sessions | `E01` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | real three-provider E01 run pending R1 acceptance |
+| Real DSH provider session lifecycle, history, send/resume/interrupt, and approval round trip | `PROV-01` | `pnpm test:smoke:dsh` | — | `M2: NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/PROV-01/ |
+| Real Codex provider active tool comms, session lifecycle, and approval round trip | `PROV-02` | `pnpm test:smoke:codex` | — | `M2: NOT_VERIFIED` | isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME) |
+| Real Claude Code provider native config, tools, approvals, defer/resume, and restart | `PROV-03` | `pnpm test:smoke:claude` | — | `M2: NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/PROV-03/ |
+| Provider install/reload/uninstall isolation without stopping other owners sessions | `E01` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | real three-provider E01 scenario in wave 2/R1 |
 
 ## R02: Organization: identities, scopes, relations, authority
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Participant identity, binding epochs, and acyclic scope management | `ORG-01` | `pnpm test:contract` | — | `NOT_VERIFIED` | covered by deterministic contract suite; no artifacts/evidence/ORG-01/ manifest |
-| Independent reporting routes, deterministic resolution order, and dead-letter handling | `ORG-02` | `pnpm test:contract` | — | `NOT_VERIFIED` | covered by deterministic contract suite; no artifacts/evidence/ORG-02/ manifest |
-| Default personal organization creation and cross-group membership | `ORG-03` | `pnpm test:contract` | — | `NOT_VERIFIED` | covered by deterministic contract suite; no artifacts/evidence/ORG-03/ manifest |
-| Default-deny grants, explicit delegation, and temporary grant expiry | `AUTH-01` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; no artifacts/evidence/AUTH-01/ manifest |
-| Group/endpoint impersonation and revoked-binding rejection | `AUTH-02` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; channel ingress pending wave-2 |
-| Standalone owner-only fail-closed policy when organization authority is absent | `AUTH-03` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; no artifacts/evidence/AUTH-03/ manifest |
-| End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting | `E03` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 E03 scenario pending coordination package |
+| Participant identity, binding epochs, and acyclic scope management | `ORG-01` | `pnpm test:contract` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Independent reporting routes, deterministic resolution order, and dead-letter handling | `ORG-02` | `pnpm test:contract` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Default personal organization creation and cross-group membership | `ORG-03` | `pnpm test:contract` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Default-deny grants, explicit delegation, and temporary grant expiry | `AUTH-01` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Group/endpoint impersonation and revoked-binding rejection | `AUTH-02` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5); channel ingress in wave 2 |
+| Standalone owner-only fail-closed policy when organization authority is absent | `AUTH-03` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting | `E03` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | E03 scenario pending packages/coordination in wave 2 |
 
 ## R03: Active, authenticated direct communication
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Authenticated direct messaging with durable inbox/outbox and delivery states | `MSG-01` | `pnpm test:contract` | — | `NOT_VERIFIED` | covered by deterministic contract suite; no artifacts/evidence/MSG-01/ manifest |
-| Wakeup batching, cooldown, hop limit, budget, and IN_DOUBT reconciliation | `MSG-02` | `pnpm test:contract` | — | `NOT_VERIFIED` | covered by deterministic contract suite; no artifacts/evidence/MSG-02/ manifest |
-| Three-harness active communication ring (DSH <-> Codex <-> Claude) without conductor relay | `MSG-03` | `pnpm test:probes` | — | `NOT_VERIFIED` | isolated test-home login pending (Codex/Claude live credentials) |
-| End-to-end active multi-harness communication without conductor relay | `E02` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | real three-provider E02 run pending live test-home credentials |
+| Authenticated direct messaging with durable inbox/outbox and delivery states | `MSG-01` | `pnpm test:contract` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Wakeup batching, cooldown, hop limit, budget, and IN_DOUBT reconciliation | `MSG-02` | `pnpm test:contract` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Three-harness active communication ring (DSH <-> Codex <-> Claude) without conductor relay | `MSG-03` | `pnpm test:probes` | — | `M2: NOT_VERIFIED` | isolated test-home login pending (Codex/Claude live credentials) |
+| End-to-end active multi-harness communication without conductor relay | `E02` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | real three-provider E02 scenario in wave 2/R1 |
 
 ## R04: Tasks distinct from execution
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Distinct Task, Assignment, Run, Attempt, and Turn lifecycle | `TASK-01` | `pnpm test:contract` | — | `NOT_VERIFIED` | wave-2 scope (packages/coordination stubbed in M2) |
-| Exclusive atomic CAS claim and collaborative assignments with active lease | `TASK-02` | `pnpm test:contract` | — | `NOT_VERIFIED` | wave-2 scope (packages/coordination stubbed in M2) |
-| Explicit task completion with evidence and scoped cross-team task grants | `TASK-03` | `pnpm test:contract` | — | `NOT_VERIFIED` | wave-2 scope (packages/coordination stubbed in M2) |
-| End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting | `E03` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 E03 scenario pending coordination package |
+| Distinct Task, Assignment, Run, Attempt, and Turn lifecycle | `TASK-01` | `pnpm test:contract` | — | `Out of M2 scope (wave 2)` | packages/coordination stubbed in M2 |
+| Exclusive atomic CAS claim and collaborative assignments with active lease | `TASK-02` | `pnpm test:contract` | — | `Out of M2 scope (wave 2)` | packages/coordination stubbed in M2 |
+| Explicit task completion with evidence and scoped cross-team task grants | `TASK-03` | `pnpm test:contract` | — | `Out of M2 scope (wave 2)` | packages/coordination stubbed in M2 |
+| End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting | `E03` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | E03 scenario pending packages/coordination in wave 2 |
 
 ## R05: Decisions, escalation and nested conductors
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Nested ordinary DSH session conductors with serial escalation keeping original Decision ID | `DEC-01` | `pnpm test:contract` | — | `NOT_VERIFIED` | wave-2 scope (packages/conductor stubbed in M2) |
-| Multiple human decision makers routed by domain with revision CAS | `DEC-02` | `pnpm test:contract` | — | `NOT_VERIFIED` | wave-2 scope (packages/coordination and packages/conductor stubbed in M2) |
-| Decision bound to live native request ID, action digest, and session generation | `DEC-03` | `pnpm test:contract` | — | `NOT_VERIFIED` | wave-2 scope (packages/coordination stubbed in M2) |
-| End-to-end nested conductor escalation and two-human approval routing | `E04` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 E04 scenario pending conductor and channel packages |
+| Nested ordinary DSH session conductors with serial escalation keeping original Decision ID | `DEC-01` | `pnpm test:contract` | — | `Out of M2 scope (wave 2)` | packages/conductor stubbed in M2 |
+| Multiple human decision makers routed by domain with revision CAS | `DEC-02` | `pnpm test:contract` | — | `Out of M2 scope (wave 2)` | packages/coordination and packages/conductor stubbed in M2 |
+| Decision bound to live native request ID, action digest, and session generation | `DEC-03` | `pnpm test:contract` | — | `Out of M2 scope (wave 2)` | packages/coordination stubbed in M2 |
+| End-to-end nested conductor escalation and two-human approval routing | `E04` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | E04 scenario pending conductor and channels in wave 2 |
 
 ## R06: Human endpoints and modes
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Group/endpoint impersonation and revoked-binding rejection | `AUTH-02` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; channel ingress pending wave-2 |
-| End-to-end nested conductor escalation and two-human approval routing | `E04` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 E04 scenario pending conductor and channel packages |
-| Real Telegram and Discord channel adapters with two distinct human identities | `E04-channels` | `pnpm test:smoke:channels` | — | `NOT_VERIFIED` | wave-2/R1 scope (channel adapters stubbed; dedicated test bots pending) |
-| Personal and team organization templates with preserved user configuration | `E06` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 scope (templates and UI stubbed in M2) |
+| Group/endpoint impersonation and revoked-binding rejection | `AUTH-02` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5); channel ingress in wave 2 |
+| End-to-end nested conductor escalation and two-human approval routing | `E04` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | E04 scenario pending conductor and channels in wave 2 |
+| Real Telegram and Discord channel adapters with two distinct human identities | `E04-channels` | `pnpm test:smoke:channels` | — | `Out of M2 scope (wave 2)` | channel adapters stubbed; dedicated test bots pending wave 2 |
+| Personal and team organization templates with preserved user configuration | `E06` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | templates and UI stubbed in M2 |
 
 ## R07: Versioned public API and extensibility
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Independent external provider and policy example packages over api-v1 | `EXT-01` | `pnpm test:compat` | — | `NOT_VERIFIED` | wave-2/R1 scope (examples/provider and examples/policy scaffolds in M2) |
-| Independent external custom client example over authorized remote surface | `EXT-02` | `pnpm test:compat` | — | `NOT_VERIFIED` | wave-2/R1 scope (examples/custom-client scaffold in M2) |
-| Host support matrix and api-v1 public/browser consumer compatibility gate | `COMP-01` | `pnpm test:compat` | — | `NOT_VERIFIED` | covered by deterministic compat suite; no artifacts/evidence/COMP-01/ manifest |
-| Frozen RC tarball compatibility without recompilation | `COMP-02` | `pnpm test:compat` | — | `NOT_VERIFIED` | awaiting first frozen RC candidate tarballs (R1 gate) |
-| API-range negotiation rejects incompatible versions cleanly | `COMP-03` | `pnpm test:compat` | — | `NOT_VERIFIED` | covered by deterministic compat suite; no artifacts/evidence/COMP-03/ manifest |
-| Personal and team organization templates with preserved user configuration | `E06` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 scope (templates and UI stubbed in M2) |
-| Independent extension compatibility and API-range rejection across upgrades | `E07` | `pnpm test:compat` | — | `NOT_VERIFIED` | awaiting first frozen RC candidate tarballs (R1 gate) |
+| Independent external provider and policy example packages over api-v1 | `EXT-01` | `pnpm test:compat` | — | `Out of M2 scope (wave 2)` | examples/provider and examples/policy scaffolds in M2 |
+| Independent external custom client example over authorized remote surface | `EXT-02` | `pnpm test:compat` | — | `Out of M2 scope (wave 2)` | examples/custom-client scaffold in M2 |
+| Host support matrix and api-v1 public/browser consumer compatibility gate | `COMP-01` | `pnpm test:compat` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L6) |
+| Frozen RC tarball compatibility without recompilation | `COMP-02` | `pnpm test:compat` | — | `Out of M2 scope (wave 2)` | awaiting first frozen RC candidate tarballs (R1 gate) |
+| API-range negotiation rejects incompatible versions cleanly | `COMP-03` | `pnpm test:compat` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L6) |
+| Personal and team organization templates with preserved user configuration | `E06` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | templates and UI stubbed in M2 |
+| Independent extension compatibility and API-range rejection across upgrades | `E07` | `pnpm test:compat` | — | `Out of M2 scope (wave 2)` | awaiting first frozen RC candidate tarballs in wave 2/R1 |
 
 ## R08: Recovery, security, audit and release gates
 
 | Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |
 | --- | --- | --- | --- | --- | --- |
-| Real DSH host restart recovery order, generation fencing, and stale-approval expiration | `REC-01` | `pnpm test:host` | — | `NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/REC-01/ |
-| Pre-migration SQLite backup, crash injection, and IN_DOUBT no-blind-resend | `REC-02` | `pnpm test:host` | — | `NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/REC-02/ |
-| Default-deny grants, explicit delegation, and temporary grant expiry | `AUTH-01` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; no artifacts/evidence/AUTH-01/ manifest |
-| Group/endpoint impersonation and revoked-binding rejection | `AUTH-02` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; channel ingress pending wave-2 |
-| Standalone owner-only fail-closed policy when organization authority is absent | `AUTH-03` | `pnpm test:security` | — | `NOT_VERIFIED` | covered by deterministic security suite; no artifacts/evidence/AUTH-03/ manifest |
-| Provider install/reload/uninstall isolation without stopping other owners sessions | `E01` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | real three-provider E01 run pending R1 acceptance |
-| End-to-end active multi-harness communication without conductor relay | `E02` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | real three-provider E02 run pending live test-home credentials |
-| End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting | `E03` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 E03 scenario pending coordination package |
-| End-to-end nested conductor escalation and two-human approval routing | `E04` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 E04 scenario pending conductor and channel packages |
-| End-to-end host/provider crash recovery and safe reconciliation | `E05` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | deterministic E05 matrix in e2e suite; real-host R1 run pending |
-| Personal and team organization templates with preserved user configuration | `E06` | `pnpm test:e2e:fake` | — | `NOT_VERIFIED` | wave-2/R1 scope (templates and UI stubbed in M2) |
-| Independent extension compatibility and API-range rejection across upgrades | `E07` | `pnpm test:compat` | — | `NOT_VERIFIED` | awaiting first frozen RC candidate tarballs (R1 gate) |
-| Clean-profile pack, install, activation, upgrade, and rollback on pinned DSH host | `INSTALL-01` | `pnpm test:install` | — | `NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/INSTALL-01/ |
+| Real DSH host restart recovery order, generation fencing, and stale-approval expiration | `REC-01` | `pnpm test:host` | — | `M2: NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/REC-01/ |
+| Pre-migration SQLite backup, crash injection, and IN_DOUBT no-blind-resend | `REC-02` | `pnpm test:host` | — | `M2: NOT_VERIFIED` | no release-candidate manifest under artifacts/evidence/REC-02/ |
+| Default-deny grants, explicit delegation, and temporary grant expiry | `AUTH-01` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Group/endpoint impersonation and revoked-binding rejection | `AUTH-02` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5); channel ingress in wave 2 |
+| Standalone owner-only fail-closed policy when organization authority is absent | `AUTH-03` | `pnpm test:security` | — | `M2: NOT_VERIFIED` | pending evidence manifest (L5) |
+| Provider install/reload/uninstall isolation without stopping other owners sessions | `E01` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | real three-provider E01 scenario in wave 2/R1 |
+| End-to-end active multi-harness communication without conductor relay | `E02` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | real three-provider E02 scenario in wave 2/R1 |
+| End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting | `E03` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | E03 scenario pending packages/coordination in wave 2 |
+| End-to-end nested conductor escalation and two-human approval routing | `E04` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | E04 scenario pending conductor and channels in wave 2 |
+| End-to-end host/provider crash recovery and safe reconciliation | `E05` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | real-host E05 acceptance scenario in wave 2/R1 |
+| Personal and team organization templates with preserved user configuration | `E06` | `pnpm test:e2e:fake` | — | `Out of M2 scope (wave 2)` | templates and UI stubbed in M2 |
+| Independent extension compatibility and API-range rejection across upgrades | `E07` | `pnpm test:compat` | — | `Out of M2 scope (wave 2)` | awaiting first frozen RC candidate tarballs in wave 2/R1 |
+| Clean-profile pack, install, activation, upgrade, and rollback on packaged Desktop host | `INSTALL-01` | `pnpm test:install` | — | `Out of M2 scope (wave 2)` | packaged Desktop acceptance in wave 2/R1 (M2 runs CLI staging-registry install smoke) |
 
 ## Known limits
 

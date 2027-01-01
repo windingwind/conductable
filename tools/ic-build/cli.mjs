@@ -7,7 +7,7 @@
  *   node tools/ic-build/cli.mjs --evidence-only [--dry-run] [--out-dir <path>] [--output docs/delivery/M2-evidence.md]
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { generateM2Evidence, runIcBuild } from './index.mjs'
 
@@ -53,18 +53,49 @@ function parseArgs(argv) {
   return { dryRun, evidenceOnly, dateStamp, outDir, output, repo, mainBranch, integrationBranch }
 }
 
+/** @param {string} p */
+function canonicalPath(p) {
+  const abs = resolve(p)
+  if (existsSync(abs)) return realpathSync(abs)
+  const parent = dirname(abs)
+  if (parent !== abs && existsSync(parent)) {
+    return join(realpathSync(parent), abs.slice(parent.length + 1))
+  }
+  return abs
+}
+
+/**
+ * Ensures a `--dry-run` destination never points inside a tracked repository path:
+ * if `targetPath` is inside `repoRoot`, it MUST be inside `<repoRoot>/artifacts/tmp/`.
+ * @param {string} targetPath
+ * @param {string} repoRoot
+ */
+function assertSafeDryRunPath(targetPath, repoRoot) {
+  const absRepo = canonicalPath(repoRoot)
+  const absTarget = canonicalPath(targetPath)
+  const relToRepo = relative(absRepo, absTarget)
+  const insideRepo = relToRepo === '' || (!relToRepo.startsWith('..') && !relToRepo.startsWith('/'))
+  if (!insideRepo) return
+  const allowedTmpRoot = join(absRepo, 'artifacts', 'tmp')
+  const relToTmp = relative(allowedTmpRoot, absTarget)
+  const insideTmp = relToTmp === '' || (!relToTmp.startsWith('..') && !relToTmp.startsWith('/'))
+  if (!insideTmp) {
+    throw new RangeError(
+      `Refusing --dry-run write to tracked repository path (${absTarget}); dry-run outputs inside the repo must live under ${allowedTmpRoot}`,
+    )
+  }
+}
+
 try {
   const opts = parseArgs(process.argv.slice(2))
+  const repoRoot = process.cwd()
+  if (opts.dryRun && opts.outDir) {
+    assertSafeDryRunPath(opts.outDir, repoRoot)
+  }
   if (opts.evidenceOnly) {
-    const repoRoot = process.cwd()
     const dryRunOutDir = opts.outDir ?? resolve(repoRoot, 'artifacts/tmp/ic')
     if (opts.dryRun && opts.output) {
-      const rel = relative(dryRunOutDir, opts.output)
-      if (rel.startsWith('..')) {
-        throw new RangeError(
-          `Refusing --dry-run --evidence-only with --output outside ${dryRunOutDir} (${opts.output}); omit --output to write under artifacts/tmp/ic/`,
-        )
-      }
+      assertSafeDryRunPath(opts.output, repoRoot)
     }
     let candidateSha = 'unknown'
     try {
@@ -80,10 +111,11 @@ try {
     const target = opts.dryRun
       ? (opts.output ?? join(dryRunOutDir, 'M2-evidence.md'))
       : (opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md'))
+    if (opts.dryRun) assertSafeDryRunPath(target, repoRoot)
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, res.markdown, 'utf8')
     process.stdout.write(
-      `Wrote ${target} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; PASS=${res.counts.PASS}, NOT_VERIFIED=${res.counts.NOT_VERIFIED})\n`,
+      `Wrote ${target} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; M2:PASS=${res.counts.PASS}, M2:NOT_VERIFIED=${res.counts.NOT_VERIFIED}, OutOfM2=${res.counts.OUT_OF_M2_SCOPE})\n`,
     )
     process.exit(0)
   }

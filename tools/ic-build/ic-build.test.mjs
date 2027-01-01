@@ -212,7 +212,7 @@ process.exit(1)
         }),
       )
 
-      // 3. PROV-02 FAIL with free-form notes containing /private/tmp path and email -> redacted before render
+      // 3. PROV-02 FAIL with free-form notes & command containing =/tmp, Authorization: Bearer, email, /private/tmp -> redacted
       mkdirSync(join(evDir, 'PROV-02/2027-01-01T00-00-00Z'), { recursive: true })
       writeFileSync(
         join(evDir, 'PROV-02/2027-01-01T00-00-00Z/manifest.json'),
@@ -221,12 +221,13 @@ process.exit(1)
           status: 'FAIL',
           mode: 'real',
           conductableCommit: '37d6cfe',
+          command: 'AUTH="Bearer synthetic-cmd-val" trace=/tmp/cmd-trace/run.sh',
           versions: { node: '24.22.3', codex: '0.180.0' },
-          notes: 'fixture at /private/tmp/example123/trace with user@example.invalid',
+          notes: 'trace=/tmp/fixture/trace Authorization: Bearer synthetic-test-value user@example.invalid /private/tmp/fixture',
         }),
       )
 
-      // 4. REC-01 scripted PASS at matching candidate 37d6cfe with custom command -> PASS
+      // 4. REC-01 scripted PASS at matching candidate 37d6cfe with custom command -> M2: PASS
       mkdirSync(join(evDir, 'REC-01/2027-01-01T00-00-00Z'), { recursive: true })
       writeFileSync(
         join(evDir, 'REC-01/2027-01-01T00-00-00Z/manifest.json'),
@@ -247,21 +248,28 @@ process.exit(1)
       const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: '37d6cfe0000000000000' })
       assert.equal(res.counts.PASS, 1)
       assert.equal(res.counts.FAIL, 1)
-      assert.equal(res.counts.NOT_VERIFIED, 3)
+      assert.equal(res.counts.NOT_VERIFIED, 2)
+      assert.equal(res.counts.OUT_OF_M2_SCOPE, 1)
 
-      // Stale PROV-01 downgraded to NOT_VERIFIED with actual command and provenance note
-      assert.match(res.markdown, /\| `PROV-01` \| `pnpm test:smoke:dsh --real` \| .* \| `NOT_VERIFIED` \| evidence commit deadbee does not match candidate 37d6cfe/)
-      // Deterministic MSG-03 downgraded to NOT_VERIFIED
-      assert.match(res.markdown, /\| `MSG-03` \| `pnpm test:probes` \| .* \| `NOT_VERIFIED` \| manifest mode "deterministic" at 37d6cfe does not satisfy real-harness requirement/)
-      // Matching REC-01 awarded PASS with manifest command
-      assert.match(res.markdown, /\| `REC-01` \| `pnpm test:host -- rec-01` \| .* \| `PASS` \|/)
-      // Free-form FAIL notes redacted cleanly (no /private/tmp or email)
+      // Stale PROV-01 downgraded to M2: NOT_VERIFIED with actual command and provenance note
+      assert.match(res.markdown, /\| `PROV-01` \| `pnpm test:smoke:dsh --real` \| .* \| `M2: NOT_VERIFIED` \| evidence commit deadbee does not match candidate 37d6cfe/)
+      // Deterministic MSG-03 downgraded to M2: NOT_VERIFIED
+      assert.match(res.markdown, /\| `MSG-03` \| `pnpm test:probes` \| .* \| `M2: NOT_VERIFIED` \| manifest mode "deterministic" at 37d6cfe does not satisfy real-harness requirement/)
+      // Matching REC-01 awarded M2: PASS with manifest command
+      assert.match(res.markdown, /\| `REC-01` \| `pnpm test:host -- rec-01` \| .* \| `M2: PASS` \|/)
+      // Wave-2 INSTALL-01 explicitly marked Out of M2 scope (wave 2)
+      assert.match(res.markdown, /\| `INSTALL-01` \| .* \| `Out of M2 scope \(wave 2\)` \|/)
+      // Free-form FAIL notes & command redacted cleanly (no /tmp, /private/tmp, Bearer, or email)
+      assert.doesNotMatch(res.markdown, /\/tmp\//)
       assert.doesNotMatch(res.markdown, /\/private\/tmp\//)
+      assert.doesNotMatch(res.markdown, /synthetic-test-value/)
+      assert.doesNotMatch(res.markdown, /synthetic-cmd-val/)
       assert.doesNotMatch(res.markdown, /user@example\.invalid/)
-      assert.match(res.markdown, /fixture at <redacted-path> with <redacted-email>/)
       assert.deepEqual(findPublicSafetyViolations(res.markdown), [])
 
-      // Defense-in-depth validator directly catches /private/tmp, emails, and /Users
+      // Defense-in-depth validator directly catches =/tmp, Authorization: Bearer, /private/tmp, emails, and /Users
+      assert.ok(findPublicSafetyViolations('trace=/tmp/fixture/trace').length > 0)
+      assert.ok(findPublicSafetyViolations('Authorization: Bearer synthetic-test-value').length > 0)
       assert.ok(findPublicSafetyViolations('fixture at /private/tmp/example123/trace').length > 0)
       assert.ok(findPublicSafetyViolations('contact user@example.invalid').length > 0)
       assert.ok(findPublicSafetyViolations('missing /Users/alice/.codex/auth.json').length > 0)
@@ -356,24 +364,43 @@ process.exit(1)
       assert.equal(refusedStale.ok, false)
       assert.match(refusedStale.message, /M2-evidence\.md is stale/)
 
-      // Now commit the freshly generated M2-evidence.md on integration/m2 and verify live assembly succeeds!
+      // 4. End-to-end evidence-only publication with a valid REC-01 PASS at tested parentSha (Major 1):
+      const testedParentSha = runGit(['rev-parse', 'origin/integration/m2'], workDir)
+      const evDir = join(workDir, 'artifacts/evidence')
+      mkdirSync(join(evDir, 'REC-01/2027-01-01T00-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'REC-01/2027-01-01T00-00-00Z/manifest.json'),
+        JSON.stringify({
+          test: 'REC-01',
+          status: 'PASS',
+          mode: 'scripted',
+          conductableCommit: testedParentSha,
+          versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
+        }),
+      )
       const freshEvidence = generateM2Evidence({
         repoRoot: workDir,
+        evidenceDir: evDir,
+        candidateSha: testedParentSha,
         candidateBranch: 'integration/m2',
       }).markdown
+      assert.match(freshEvidence, new RegExp(`M2: PASS.*${testedParentSha.slice(0, 7)}`))
       writeFileSync(join(workDir, 'docs/delivery/M2-evidence.md'), freshEvidence)
       runGit(['add', 'docs/delivery/M2-evidence.md'], workDir)
       runGit(['commit', '-m', 'docs: publish M2-evidence.md'], workDir)
       runGit(['push', 'origin', 'integration/m2'], workDir)
 
+      // Live assembly MUST accept the tested parent SHA because child commit only touched docs/delivery/M2-evidence.md
       const liveRes = runIcBuild({
         repoRoot: workDir,
+        evidenceDir: evDir,
         dateStamp: '20270101',
         dryRun: false,
         outDir,
         adapter: stubbedAdapter,
       })
-      assert.equal(liveRes.ok, true)
+      assert.equal(liveRes.ok, true, liveRes.message)
+      assert.equal(liveRes.evidenceCounts.PASS, 1)
       assert.ok(liveRes.squashSha)
       const mainSha = runGit(['rev-parse', 'origin/main'], workDir)
       const intTree = runGit(['rev-parse', 'origin/integration/m2^{tree}'], workDir)
@@ -383,6 +410,23 @@ process.exit(1)
       assert.equal(pushedSha, liveRes.squashSha)
       assert.equal(pushedTree, intTree)
       assert.deepEqual(parents, [mainSha])
+
+      // 5. Negative control (Major 1): touching a source file invalidates the parent PASS -> refuses live assembly
+      writeFileSync(join(workDir, 'feature.txt'), 'changed after REC-01\n')
+      runGit(['add', 'feature.txt'], workDir)
+      runGit(['commit', '-m', 'feat: post-evidence source change'], workDir)
+      runGit(['push', 'origin', 'integration/m2'], workDir)
+
+      const refusedAfterSourceChange = runIcBuild({
+        repoRoot: workDir,
+        evidenceDir: evDir,
+        dateStamp: '20270101',
+        dryRun: false,
+        outDir,
+        adapter: stubbedAdapter,
+      })
+      assert.equal(refusedAfterSourceChange.ok, false)
+      assert.match(refusedAfterSourceChange.message, /M2-evidence\.md is stale/)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
@@ -404,12 +448,21 @@ process.exit(1)
       assert.equal(readFileSync(trackedPath, 'utf8'), 'ORIGINAL_TRACKED_CONTENT\n')
       assert.equal(existsSync(join(tmp, 'artifacts/tmp/ic/M2-evidence.md')), true)
 
-      // Refuses --dry-run --evidence-only --output pointing outside artifacts/tmp/ic/
+      // Refuses --dry-run --evidence-only --output pointing outside artifacts/tmp/
       const bad = spawnSync(process.execPath, [CLI_PATH, '--dry-run', '--evidence-only', '--output', trackedPath], {
         cwd: tmp,
         encoding: 'utf8',
       })
       assert.notEqual(bad.status, 0)
+      assert.equal(readFileSync(trackedPath, 'utf8'), 'ORIGINAL_TRACKED_CONTENT\n')
+
+      // Refuses --dry-run --evidence-only --out-dir docs/delivery (Major 3)
+      const badOutDir = spawnSync(
+        process.execPath,
+        [CLI_PATH, '--dry-run', '--evidence-only', '--out-dir', 'docs/delivery'],
+        { cwd: tmp, encoding: 'utf8' },
+      )
+      assert.notEqual(badOutDir.status, 0)
       assert.equal(readFileSync(trackedPath, 'utf8'), 'ORIGINAL_TRACKED_CONTENT\n')
     } finally {
       rmSync(tmp, { recursive: true, force: true })

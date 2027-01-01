@@ -38,12 +38,13 @@ const GATE_PATHS = [
 
 /** Patterns forbidden in public-safe delivery docs (`docs/delivery/M2-evidence.md`, PR body). */
 const PUBLIC_LEAK_PATTERNS = [
-  { label: 'macOS external volume path', re: /\/Volumes\/[^\s)`"']+/ },
-  { label: 'macOS home path', re: /\/Users\/[^\s)`"']+/ },
-  { label: 'macOS private temp path', re: /\/private\/(?:tmp|var)\/[^\s)`"']+/ },
-  { label: 'POSIX temp path', re: /(?:^|[\s(`"'])\/tmp\/[^\s)`"']+/ },
-  { label: 'Linux home path', re: /\/home\/[a-z0-9._-]+\/[^\s)`"']*/i },
+  { label: 'macOS external volume path', re: /\/Volumes\/[^\s)`"',;]+/ },
+  { label: 'macOS home path', re: /\/Users\/[^\s)`"',;]+/ },
+  { label: 'macOS private temp path', re: /(?:^|[\s(`"'=:,])\/private\/(?:tmp|var)\/[^\s)`"',;]+/ },
+  { label: 'POSIX temp path', re: /(?:^|[\s(`"'=:,])\/tmp\/[^\s)`"',;]+/ },
+  { label: 'Linux home path', re: /(?:^|[\s(`"'=:,])\/home\/[a-z0-9._-]+\/[^\s)`"',;]*/i },
   { label: 'email address', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
+  { label: 'bearer authorization value', re: /\b(?:Authorization:\s*)?Bearer\s+[A-Za-z0-9._~+/-]{4,}/i },
   { label: 'token/key-like value', re: /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16})\b/ },
   { label: 'internal session id', re: /\b[0-9a-f]{8}-\d{10}\b/ },
   { label: 'internal owner-directives reference', re: /owner-directives\//i },
@@ -54,213 +55,247 @@ const PUBLIC_LEAK_PATTERNS = [
 
 /**
  * Deterministic metadata for each R01–R08 acceptance test ID:
- * acceptance criterion summary, reproducible command, required evidence mode (`real` vs `any`),
- * and default public-safe NOT_VERIFIED reason when no matching manifest exists.
+ * acceptance criterion summary, reproducible command, M2 vs wave-2 scope (`m2` | `wave2`),
+ * required evidence mode (`real` vs `any`), and default public-safe NOT_VERIFIED/wave-2 reason.
  */
 export const ACCEPTANCE_TEST_META = {
   'PROV-01': {
     criterion: 'Real DSH provider session lifecycle, history, send/resume/interrupt, and approval round trip',
     command: 'pnpm test:smoke:dsh',
+    scope: 'm2',
     requiredMode: 'real',
     defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-01/',
   },
   'PROV-02': {
     criterion: 'Real Codex provider active tool comms, session lifecycle, and approval round trip',
     command: 'pnpm test:smoke:codex',
+    scope: 'm2',
     requiredMode: 'real',
     defaultReason: 'isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME)',
   },
   'PROV-03': {
     criterion: 'Real Claude Code provider native config, tools, approvals, defer/resume, and restart',
     command: 'pnpm test:smoke:claude',
+    scope: 'm2',
     requiredMode: 'real',
     defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-03/',
   },
   'ORG-01': {
     criterion: 'Participant identity, binding epochs, and acyclic scope management',
     command: 'pnpm test:contract',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic contract suite; no artifacts/evidence/ORG-01/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'ORG-02': {
     criterion: 'Independent reporting routes, deterministic resolution order, and dead-letter handling',
     command: 'pnpm test:contract',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic contract suite; no artifacts/evidence/ORG-02/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'ORG-03': {
     criterion: 'Default personal organization creation and cross-group membership',
     command: 'pnpm test:contract',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic contract suite; no artifacts/evidence/ORG-03/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'AUTH-01': {
     criterion: 'Default-deny grants, explicit delegation, and temporary grant expiry',
     command: 'pnpm test:security',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic security suite; no artifacts/evidence/AUTH-01/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'AUTH-02': {
     criterion: 'Group/endpoint impersonation and revoked-binding rejection',
     command: 'pnpm test:security',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic security suite; channel ingress pending wave-2',
+    defaultReason: 'pending evidence manifest (L5); channel ingress in wave 2',
   },
   'AUTH-03': {
     criterion: 'Standalone owner-only fail-closed policy when organization authority is absent',
     command: 'pnpm test:security',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic security suite; no artifacts/evidence/AUTH-03/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-01': {
     criterion: 'Authenticated direct messaging with durable inbox/outbox and delivery states',
     command: 'pnpm test:contract',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic contract suite; no artifacts/evidence/MSG-01/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-02': {
     criterion: 'Wakeup batching, cooldown, hop limit, budget, and IN_DOUBT reconciliation',
     command: 'pnpm test:contract',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic contract suite; no artifacts/evidence/MSG-02/ manifest',
+    defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-03': {
     criterion: 'Three-harness active communication ring (DSH <-> Codex <-> Claude) without conductor relay',
     command: 'pnpm test:probes',
+    scope: 'm2',
     requiredMode: 'real',
     defaultReason: 'isolated test-home login pending (Codex/Claude live credentials)',
   },
   'TASK-01': {
     criterion: 'Distinct Task, Assignment, Run, Attempt, and Turn lifecycle',
     command: 'pnpm test:contract',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2 scope (packages/coordination stubbed in M2)',
+    defaultReason: 'packages/coordination stubbed in M2',
   },
   'TASK-02': {
     criterion: 'Exclusive atomic CAS claim and collaborative assignments with active lease',
     command: 'pnpm test:contract',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2 scope (packages/coordination stubbed in M2)',
+    defaultReason: 'packages/coordination stubbed in M2',
   },
   'TASK-03': {
     criterion: 'Explicit task completion with evidence and scoped cross-team task grants',
     command: 'pnpm test:contract',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2 scope (packages/coordination stubbed in M2)',
+    defaultReason: 'packages/coordination stubbed in M2',
   },
   'DEC-01': {
     criterion: 'Nested ordinary DSH session conductors with serial escalation keeping original Decision ID',
     command: 'pnpm test:contract',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2 scope (packages/conductor stubbed in M2)',
+    defaultReason: 'packages/conductor stubbed in M2',
   },
   'DEC-02': {
     criterion: 'Multiple human decision makers routed by domain with revision CAS',
     command: 'pnpm test:contract',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2 scope (packages/coordination and packages/conductor stubbed in M2)',
+    defaultReason: 'packages/coordination and packages/conductor stubbed in M2',
   },
   'DEC-03': {
     criterion: 'Decision bound to live native request ID, action digest, and session generation',
     command: 'pnpm test:contract',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2 scope (packages/coordination stubbed in M2)',
+    defaultReason: 'packages/coordination stubbed in M2',
   },
   'EXT-01': {
     criterion: 'Independent external provider and policy example packages over api-v1',
     command: 'pnpm test:compat',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2/R1 scope (examples/provider and examples/policy scaffolds in M2)',
+    defaultReason: 'examples/provider and examples/policy scaffolds in M2',
   },
   'EXT-02': {
     criterion: 'Independent external custom client example over authorized remote surface',
     command: 'pnpm test:compat',
+    scope: 'wave2',
     requiredMode: 'any',
-    defaultReason: 'wave-2/R1 scope (examples/custom-client scaffold in M2)',
+    defaultReason: 'examples/custom-client scaffold in M2',
   },
   'COMP-01': {
     criterion: 'Host support matrix and api-v1 public/browser consumer compatibility gate',
     command: 'pnpm test:compat',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic compat suite; no artifacts/evidence/COMP-01/ manifest',
+    defaultReason: 'pending evidence manifest (L6)',
   },
   'COMP-02': {
     criterion: 'Frozen RC tarball compatibility without recompilation',
     command: 'pnpm test:compat',
+    scope: 'wave2',
     requiredMode: 'any',
     defaultReason: 'awaiting first frozen RC candidate tarballs (R1 gate)',
   },
   'COMP-03': {
     criterion: 'API-range negotiation rejects incompatible versions cleanly',
     command: 'pnpm test:compat',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'covered by deterministic compat suite; no artifacts/evidence/COMP-03/ manifest',
+    defaultReason: 'pending evidence manifest (L6)',
   },
   'REC-01': {
     criterion: 'Real DSH host restart recovery order, generation fencing, and stale-approval expiration',
     command: 'pnpm test:host',
+    scope: 'm2',
     requiredMode: 'any',
     defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-01/',
   },
   'REC-02': {
     criterion: 'Pre-migration SQLite backup, crash injection, and IN_DOUBT no-blind-resend',
     command: 'pnpm test:host',
+    scope: 'm2',
     requiredMode: 'any',
     defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-02/',
   },
   'INSTALL-01': {
-    criterion: 'Clean-profile pack, install, activation, upgrade, and rollback on pinned DSH host',
+    criterion: 'Clean-profile pack, install, activation, upgrade, and rollback on packaged Desktop host',
     command: 'pnpm test:install',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'no release-candidate manifest under artifacts/evidence/INSTALL-01/',
+    defaultReason: 'packaged Desktop acceptance in wave 2/R1 (M2 runs CLI staging-registry install smoke)',
   },
   'E01': {
     criterion: 'Provider install/reload/uninstall isolation without stopping other owners sessions',
     command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'real three-provider E01 run pending R1 acceptance',
+    defaultReason: 'real three-provider E01 scenario in wave 2/R1',
   },
   'E02': {
     criterion: 'End-to-end active multi-harness communication without conductor relay',
     command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'real three-provider E02 run pending live test-home credentials',
+    defaultReason: 'real three-provider E02 scenario in wave 2/R1',
   },
   'E03': {
     criterion: 'End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting',
     command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'wave-2/R1 E03 scenario pending coordination package',
+    defaultReason: 'E03 scenario pending packages/coordination in wave 2',
   },
   'E04': {
     criterion: 'End-to-end nested conductor escalation and two-human approval routing',
     command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'wave-2/R1 E04 scenario pending conductor and channel packages',
+    defaultReason: 'E04 scenario pending conductor and channels in wave 2',
   },
   'E04-channels': {
     criterion: 'Real Telegram and Discord channel adapters with two distinct human identities',
     command: 'pnpm test:smoke:channels',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'wave-2/R1 scope (channel adapters stubbed; dedicated test bots pending)',
+    defaultReason: 'channel adapters stubbed; dedicated test bots pending wave 2',
   },
   'E05': {
     criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
     command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'deterministic E05 matrix in e2e suite; real-host R1 run pending',
+    defaultReason: 'real-host E05 acceptance scenario in wave 2/R1',
   },
   'E06': {
     criterion: 'Personal and team organization templates with preserved user configuration',
     command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'wave-2/R1 scope (templates and UI stubbed in M2)',
+    defaultReason: 'templates and UI stubbed in M2',
   },
   'E07': {
     criterion: 'Independent extension compatibility and API-range rejection across upgrades',
     command: 'pnpm test:compat',
+    scope: 'wave2',
     requiredMode: 'real',
-    defaultReason: 'awaiting first frozen RC candidate tarballs (R1 gate)',
+    defaultReason: 'awaiting first frozen RC candidate tarballs in wave 2/R1',
   },
 }
 
@@ -316,12 +351,13 @@ export function sanitizePublicText(text) {
  */
 export function redactManifestReason(raw) {
   return sanitizePublicText(raw)
-    .replace(/\/Volumes\/[^\s)`"']+/g, '<redacted-path>')
-    .replace(/\/Users\/[^\s)`"']+/g, '<redacted-path>')
-    .replace(/\/private\/(?:tmp|var)\/[^\s)`"']+/g, '<redacted-path>')
-    .replace(/(^|[\s(`"'])\/tmp\/[^\s)`"']+/g, '$1<redacted-path>')
-    .replace(/\/home\/[a-z0-9._-]+\/[^\s)`"']*/gi, '<redacted-path>')
+    .replace(/\/Volumes\/[^\s)`"',;]+/g, '<redacted-path>')
+    .replace(/\/Users\/[^\s)`"',;]+/g, '<redacted-path>')
+    .replace(/(^|[\s(`"'=:,])\/private\/(?:tmp|var)\/[^\s)`"',;]+/g, '$1<redacted-path>')
+    .replace(/(^|[\s(`"'=:,])\/tmp\/[^\s)`"',;]+/g, '$1<redacted-path>')
+    .replace(/(^|[\s(`"'=:,])\/home\/[a-z0-9._-]+\/[^\s)`"',;]*/gi, '$1<redacted-path>')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '<redacted-email>')
+    .replace(/\b(?:Authorization:\s*)?Bearer\s+[A-Za-z0-9._~+/-]{4,}/gi, '<redacted-bearer>')
     .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16})\b/g, '<redacted-token>')
     .replace(/\b[0-9a-f]{8}-\d{10}\b/g, '<redacted-id>')
 }
@@ -489,33 +525,43 @@ function readManifestDetails(repoRoot, manifestRelPath) {
 }
 
 /**
- * Checks whether a manifest commit SHA matches `candidateSha` (>= 7 hex chars prefix match).
+ * Checks whether a manifest commit SHA matches any accepted candidate SHA
+ * (>= 7 hex chars prefix match).
  * @param {string} manifestCommit
- * @param {string} candidateSha
+ * @param {readonly string[]} acceptedCandidateShas
  * @returns {boolean}
  */
-function commitsMatchCandidate(manifestCommit, candidateSha) {
+function commitsMatchAnyCandidate(manifestCommit, acceptedCandidateShas) {
   const m = String(manifestCommit ?? '').trim().toLowerCase()
-  const c = String(candidateSha ?? '').trim().toLowerCase()
-  if (!/^[0-9a-f]{7,40}$/.test(m) || !/^[0-9a-f]{7,40}$/.test(c)) return false
-  return c.startsWith(m) || m.startsWith(c)
+  if (!/^[0-9a-f]{7,40}$/.test(m)) return false
+  for (const candidateSha of acceptedCandidateShas) {
+    const c = String(candidateSha ?? '').trim().toLowerCase()
+    if (!/^[0-9a-f]{7,40}$/.test(c)) continue
+    if (c.startsWith(m) || m.startsWith(c)) return true
+  }
+  return false
 }
 
 /**
- * Counts status cells (`PASS`, `NOT_VERIFIED`, `FAIL`, `BLOCKED`, `NOT_APPLICABLE`) in a
- * rendered `M2-evidence.md` document.
+ * Counts status cells (`M2: PASS`, `M2: NOT_VERIFIED`, `M2: FAIL`, `M2: BLOCKED`,
+ * `Out of M2 scope (wave 2)`) in a rendered `M2-evidence.md` document.
  * @param {string} markdown
  * @returns {Record<string, number>}
  */
 export function countEvidenceStatusesInMarkdown(markdown) {
-  const counts = { PASS: 0, NOT_VERIFIED: 0, FAIL: 0, BLOCKED: 0, NOT_APPLICABLE: 0 }
+  const counts = { PASS: 0, NOT_VERIFIED: 0, FAIL: 0, BLOCKED: 0, NOT_APPLICABLE: 0, OUT_OF_M2_SCOPE: 0 }
   for (const rawLine of String(markdown ?? '').split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line.startsWith('|')) continue
     const cells = splitMarkdownTableRow(line)
     if (cells.length < 6) continue
     const statusCell = (cells[4] ?? '').replace(/^`|`$/g, '').trim()
-    if (Object.hasOwn(counts, statusCell)) {
+    if (statusCell === 'Out of M2 scope (wave 2)') {
+      counts.OUT_OF_M2_SCOPE += 1
+    } else if (statusCell.startsWith('M2: ')) {
+      const key = statusCell.slice(4).trim()
+      if (Object.hasOwn(counts, key)) counts[key] += 1
+    } else if (Object.hasOwn(counts, statusCell)) {
       counts[statusCell] += 1
     }
   }
@@ -525,11 +571,16 @@ export function countEvidenceStatusesInMarkdown(markdown) {
 /**
  * Generates public-safe `docs/delivery/M2-evidence.md` from requirements, evidence-index,
  * and trade-offs from `docs/assumptions*.md`.
- * Enforces candidate-commit provenance and required evidence mode before awarding `PASS`.
+ * Each criterion is placed in one of three states:
+ *   - `M2: PASS` / `M2: NOT_VERIFIED` (or `M2: FAIL` / `M2: BLOCKED`)
+ *   - `Out of M2 scope (wave 2)` (never omitted and never counted as a pass)
+ * Enforces candidate-commit provenance (including evidence-only publication parents) and
+ * required evidence mode before awarding `M2: PASS`.
  * @param {{
  *   repoRoot: string,
  *   evidenceDir?: string,
  *   candidateSha?: string,
+ *   acceptedCandidateShas?: readonly string[],
  *   candidateBranch?: string,
  *   requirements?: Array<{ id: string, title: string, acceptanceTests: string[] }>,
  *   tradeOffs?: Array<{ id: string, tradeOff: string, alternativeRejected: string, source: string }>,
@@ -540,6 +591,7 @@ export function generateM2Evidence({
   repoRoot,
   evidenceDir = join(repoRoot, 'artifacts/evidence'),
   candidateSha = 'unknown',
+  acceptedCandidateShas: acceptedShasOverride,
   candidateBranch = 'integration/m2',
   requirements: requirementsOverride,
   tradeOffs: tradeOffsOverride,
@@ -551,8 +603,12 @@ export function generateM2Evidence({
   }
   const byTestId = new Map(entries.map((e) => [e.testId, e]))
   const tradeOffs = tradeOffsOverride ?? parseTradeOffsFromAssumptions(repoRoot)
+  const acceptedShas =
+    Array.isArray(acceptedShasOverride) && acceptedShasOverride.length > 0
+      ? [...acceptedShasOverride]
+      : [candidateSha]
 
-  const counts = { PASS: 0, NOT_VERIFIED: 0, FAIL: 0, BLOCKED: 0, NOT_APPLICABLE: 0 }
+  const counts = { PASS: 0, NOT_VERIFIED: 0, FAIL: 0, BLOCKED: 0, NOT_APPLICABLE: 0, OUT_OF_M2_SCOPE: 0 }
   let rowCount = 0
   const shortCandidate = candidateSha.slice(0, 7)
 
@@ -562,8 +618,8 @@ export function generateM2Evidence({
     `Generated deterministically by \`node tools/ic-build/cli.mjs\` for \`${escapeCell(candidateBranch)}\`.`,
     '',
     '- Evidence index: [evidence-index.md](evidence-index.md)',
-    '- Status vocabulary: `PASS` | `FAIL` | `BLOCKED` | `NOT_VERIFIED` | `NOT_APPLICABLE`',
-    '- Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `NOT_VERIFIED` with their reason, never `PASS`.',
+    '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `M2: FAIL` | `M2: BLOCKED` | `Out of M2 scope (wave 2)`',
+    '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `M2: NOT_VERIFIED` with their reason.',
     '',
   ]
 
@@ -576,9 +632,20 @@ export function generateM2Evidence({
       const meta = ACCEPTANCE_TEST_META[testId] ?? {
         criterion: `${req.id} acceptance check (${testId})`,
         command: 'pnpm test',
+        scope: 'm2',
         requiredMode: 'any',
         defaultReason: `no release-candidate manifest under artifacts/evidence/${testId}/`,
       }
+
+      if (meta.scope === 'wave2') {
+        counts.OUT_OF_M2_SCOPE += 1
+        rowCount += 1
+        lines.push(
+          `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(meta.command)}\` | — | \`Out of M2 scope (wave 2)\` | ${escapeCell(meta.defaultReason)} |`,
+        )
+        continue
+      }
+
       const evidence = byTestId.get(testId)
       const details = evidence ? readManifestDetails(repoRoot, evidence.path) : null
       const commandCell = details?.command || meta.command
@@ -590,7 +657,7 @@ export function generateM2Evidence({
       if (evidence && status === 'PASS') {
         const manifestCommit = details?.commit || evidence.commit
         const manifestMode = details?.mode || 'unknown'
-        if (!commitsMatchCandidate(manifestCommit, candidateSha)) {
+        if (!commitsMatchAnyCandidate(manifestCommit, acceptedShas)) {
           status = 'NOT_VERIFIED'
           note = `evidence commit ${manifestCommit.slice(0, 7) || 'unknown'} does not match candidate ${shortCandidate} (mode=${manifestMode})`
         } else if (meta.requiredMode === 'real' && !REAL_MODES.has(manifestMode)) {
@@ -609,7 +676,7 @@ export function generateM2Evidence({
       rowCount += 1
 
       lines.push(
-        `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(commandCell)}\` | ${artifactCell} | \`${escapeCell(status)}\` | ${escapeCell(note)} |`,
+        `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(commandCell)}\` | ${artifactCell} | \`M2: ${escapeCell(status)}\` | ${escapeCell(note)} |`,
       )
     }
     lines.push('')
@@ -727,7 +794,7 @@ export function renderIcPrBody(data) {
   }
   lines.push('- Evidence index: [`docs/delivery/evidence-index.md`](docs/delivery/evidence-index.md)')
   lines.push(
-    `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`PASS=${data.evidenceCounts.PASS ?? 0}\`, \`NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`FAIL=${data.evidenceCounts.FAIL ?? 0}\`, \`BLOCKED=${data.evidenceCounts.BLOCKED ?? 0}\``,
+    `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`M2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`M2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`M2: FAIL=${data.evidenceCounts.FAIL ?? 0}\`, \`M2: BLOCKED=${data.evidenceCounts.BLOCKED ?? 0}\`, \`Out of M2 scope (wave 2)=${data.evidenceCounts.OUT_OF_M2_SCOPE ?? 0}\``,
   )
   lines.push('')
 
@@ -824,6 +891,18 @@ export function createLiveIcAdapter({ repo, repoRoot }) {
         .map((l) => l.trim())
         .filter(Boolean)
         .toSorted()
+    },
+    getParents(sha) {
+      const res = runGit(['rev-list', '--parents', '-n', '1', sha], repoRoot)
+      return res.status === 0 ? res.stdout.trim().split(/\s+/).slice(1) : []
+    },
+    listChangedFiles(fromSha, toSha) {
+      const res = runGit(['diff', '--name-only', fromSha, toSha], repoRoot)
+      if (res.status !== 0) return null
+      return res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
     },
     diffStat(fromSha, toSha) {
       const res = runGit(['diff', '--stat', `${fromSha}..${toSha}`], repoRoot)
@@ -1052,10 +1131,26 @@ export function runIcBuild(options = {}) {
     integrationSha,
   )
 
+  const acceptedCandidateShas = [integrationSha]
+  const EVIDENCE_ONLY_FILES = new Set(['docs/delivery/M2-evidence.md', 'docs/delivery/evidence-index.md'])
+  if (typeof adapter.getParents === 'function' && typeof adapter.listChangedFiles === 'function') {
+    let cursor = integrationSha
+    for (let depth = 0; depth < 3; depth += 1) {
+      const parents = adapter.getParents(cursor)
+      if (parents.length !== 1 || !parents[0]) break
+      const parentSha = parents[0]
+      const changed = adapter.listChangedFiles(parentSha, cursor)
+      if (!changed || changed.length === 0 || !changed.every((f) => EVIDENCE_ONLY_FILES.has(f))) break
+      acceptedCandidateShas.push(parentSha)
+      cursor = parentSha
+    }
+  }
+
   const generatedEvidence = generateM2Evidence({
     repoRoot,
     evidenceDir,
     candidateSha: integrationSha,
+    acceptedCandidateShas,
     candidateBranch: integrationBranch,
     requirements,
     tradeOffs,
