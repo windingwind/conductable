@@ -20,7 +20,6 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   ACCESS_SERVICE_KEY,
   type AccessPrincipalV1,
-  type AccessServiceV1,
   type IngressVerifierV1,
 } from '../../packages/api-v1/src/access/index.js'
 import {
@@ -36,8 +35,11 @@ import {
 import {
   asDecisionId,
   type CoordinationClientV1,
+  type DecisionId,
   type DecisionRouteExplanationV1,
   type DecisionV1,
+  type EscalateDecisionInputV1,
+  type RespondDecisionInputV1,
 } from '../../packages/api-v1/src/coordination/index.js'
 import {
   MESSAGING_SERVICE_KEY,
@@ -83,6 +85,7 @@ import {
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
+import { createAccessService, InMemoryOwnerSecretStore } from '../../packages/session/src/index.js'
 import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
 const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
@@ -1456,9 +1459,10 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
     }
   })
 
-  it('W2 (ADR-0011 §2): exposes scoped conductor decision & session tools over DSH native and MCP stdio, rejects spoofed identity keys, and fails closed when coordination is absent', async () => {
+  it('W2 (ADR-0011 §2): exposes scoped conductor decision & session tools over DSH native and MCP stdio via real AccessServiceV1, enforces stateful CAS/stage errors, rejects spoofed identity keys, and fails closed when coordination is absent', async () => {
     const orgDb = openOrganizationDb(':memory:')
     const msgDb = openMessagingDb(':memory:')
+    const access = createAccessService({ ownerSecretStore: new InMemoryOwnerSecretStore(OWNER_CRED.secret) })
     let mcp: McpClient | undefined
     try {
       const orgRepo = new OrganizationRepository(orgDb)
@@ -1470,22 +1474,22 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         lookupActiveBindings: participantId => orgRepo.listBindings({ participantId, status: 'active' }),
       })
 
-      const baseAccess = createTestAccessService()
-      baseAccess.register('authority', orgRuntime.authority)
-      baseAccess.register('view', orgRuntime.viewProvider)
-      baseAccess.register('view', msgRuntime.viewProvider)
+      access.register('authority', orgRuntime.authority)
+      access.register('view', orgRuntime.viewProvider)
+      access.register('view', msgRuntime.viewProvider)
 
       const targetSession = makeSessionRef('provider-dsh:local' as ProviderInstanceId, 'worker-sess-1' as NativeSessionId)
-      const decId = asDecisionId('dec_w2_conductor_1')
-      const recordedCalls: Array<{ view: 'coordination' | 'session'; op: string; input: unknown; actor?: string }> = []
+      const decEscalateId = asDecisionId('dec_w2_conductor_escalate')
+      const decRespondId = asDecisionId('dec_w2_conductor_respond')
+      const recordedCalls: Array<{ view: 'coordination' | 'session'; op: string; input: unknown; actor: string }> = []
 
-      const sampleDecision: DecisionV1 = {
-        id: decId,
+      const makePendingDecision = (id: DecisionId, actionDigest: string): DecisionV1 => ({
+        id,
         requester: 'p_worker',
         scopeId: DEFAULT_PERSONAL_SCOPE_ID,
         target: targetSession,
-        nativeRequestId: 'nr_1',
-        actionDigest: 'sha256:abc123',
+        nativeRequestId: `nr_${id}`,
+        actionDigest,
         sessionGeneration: 1,
         route: [
           { stageIndex: 0, approverId: 'p_cond', kind: 'conductor' },
@@ -1498,20 +1502,17 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         applyState: 'not-applied',
         createdAt: toIsoTimestamp(Date.now()),
         updatedAt: toIsoTimestamp(Date.now()),
-      }
-      const sampleRoute: DecisionRouteExplanationV1 = {
-        decisionId: decId,
-        currentStage: 0,
-        route: sampleDecision.route,
-        reason: 'matched conductor stage 0',
-      }
+      })
 
-      let lastOpenedActor = 'owner'
-      baseAccess.register('view', {
+      const decisions = new Map<DecisionId, DecisionV1>([
+        [decEscalateId, makePendingDecision(decEscalateId, 'sha256:esc123')],
+        [decRespondId, makePendingDecision(decRespondId, 'sha256:resp456')],
+      ])
+
+      access.register('view', {
         kind: 'session',
         open(principal: AccessPrincipalV1): SessionClientV1 {
           const actor = principal.subject.participantId ?? 'owner'
-          lastOpenedActor = actor
           return {
             query: async (name, input) => {
               recordedCalls.push({ view: 'session', op: String(name), input, actor })
@@ -1538,44 +1539,80 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         },
       })
 
-      let coordinationEnabled = true
-      const makeCoordinationView = (actor: string): CoordinationClientV1 => ({
-        query: async (name, input) => {
-          recordedCalls.push({ view: 'coordination', op: String(name), input, actor })
-          if (name === 'getDecision') return ok(sampleDecision as never)
-          if (name === 'explainDecisionRoute') return ok(sampleRoute as never)
-          return { ok: false, error: conductableError('NOT_FOUND', `unexpected query: ${String(name)}`) }
-        },
-        command: async (name, input) => {
-          recordedCalls.push({ view: 'coordination', op: String(name), input, actor })
-          if (name === 'respondDecision') {
-            return ok({
-              decision: { ...sampleDecision, status: 'approved', revision: 2 as Revision, decidedBy: actor },
-              replayed: false,
-            } as never)
+      const disposeCoordView = access.register('view', {
+        kind: 'coordination',
+        open(principal: AccessPrincipalV1): CoordinationClientV1 {
+          const actor = principal.subject.participantId ?? 'owner'
+          return {
+            query: async (name, input) => {
+              recordedCalls.push({ view: 'coordination', op: String(name), input, actor })
+              if (name === 'getDecision') {
+                const q = input as { readonly decisionId: DecisionId }
+                const found = decisions.get(q.decisionId)
+                return found ? ok(found as never) : { ok: false, error: conductableError('NOT_FOUND', `decision not found: ${q.decisionId}`) }
+              }
+              if (name === 'explainDecisionRoute') {
+                const q = input as { readonly decisionId: DecisionId }
+                const found = decisions.get(q.decisionId)
+                if (!found) return { ok: false, error: conductableError('NOT_FOUND', `decision not found: ${q.decisionId}`) }
+                const explanation: DecisionRouteExplanationV1 = {
+                  decisionId: found.id,
+                  currentStage: found.currentStage,
+                  route: found.route,
+                  reason: `matched stage ${found.currentStage}`,
+                }
+                return ok(explanation as never)
+              }
+              return { ok: false, error: conductableError('NOT_FOUND', `unexpected query: ${String(name)}`) }
+            },
+            command: async (name, input) => {
+              recordedCalls.push({ view: 'coordination', op: String(name), input, actor })
+              if (name === 'escalateDecision') {
+                const req = input as EscalateDecisionInputV1
+                const current = decisions.get(req.decisionId)
+                if (!current) return { ok: false, error: conductableError('NOT_FOUND', `decision not found: ${req.decisionId}`) }
+                if (current.revision !== req.revision) return { ok: false, error: conductableError('CONFLICT', 'stale decision revision') }
+                const activeStage = current.route[current.currentStage]
+                if (!activeStage || activeStage.approverId !== actor) {
+                  return { ok: false, error: conductableError('FORBIDDEN', 'caller is not active stage approver') }
+                }
+                const updated: DecisionV1 = {
+                  ...current,
+                  currentStage: current.currentStage + 1,
+                  revision: (current.revision + 1) as Revision,
+                }
+                decisions.set(req.decisionId, updated)
+                return ok({ decision: updated, replayed: false } as never)
+              }
+              if (name === 'respondDecision') {
+                const req = input as RespondDecisionInputV1
+                const current = decisions.get(req.decisionId)
+                if (!current) return { ok: false, error: conductableError('NOT_FOUND', `decision not found: ${req.decisionId}`) }
+                if (current.revision !== req.revision) return { ok: false, error: conductableError('CONFLICT', 'stale decision revision') }
+                if (current.actionDigest !== req.expectedActionDigest) {
+                  return { ok: false, error: conductableError('CONFLICT', 'actionDigest mismatch') }
+                }
+                const activeStage = current.route[current.currentStage]
+                if (!activeStage || activeStage.approverId !== actor) {
+                  return { ok: false, error: conductableError('FORBIDDEN', 'caller is not active stage approver') }
+                }
+                const updated: DecisionV1 = {
+                  ...current,
+                  status: req.decision.action === 'deny' ? 'denied' : 'approved',
+                  revision: (current.revision + 1) as Revision,
+                  decidedBy: actor,
+                  decision: req.decision,
+                }
+                decisions.set(req.decisionId, updated)
+                return ok({ decision: updated, replayed: false } as never)
+              }
+              return { ok: false, error: conductableError('NOT_FOUND', `unexpected command: ${String(name)}`) }
+            },
+            subscribe: () => () => {},
+            subscribeDecisions: () => () => {},
           }
-          if (name === 'escalateDecision') {
-            return ok({
-              decision: { ...sampleDecision, currentStage: 1, revision: 2 as Revision },
-              replayed: false,
-            } as never)
-          }
-          return { ok: false, error: conductableError('NOT_FOUND', `unexpected command: ${String(name)}`) }
         },
-        subscribe: () => () => {},
-        subscribeDecisions: () => () => {},
       })
-
-      const access: AccessServiceV1 = {
-        ...baseAccess,
-        async authenticate(cred) {
-          const res = await baseAccess.authenticate(cred)
-          if (!res.ok) return res
-          const actor = lastOpenedActor
-          if (!coordinationEnabled) return res
-          return ok({ ...res.value, coordination: makeCoordinationView(actor) })
-        },
-      }
 
       const ownerClient = unwrapOk(await access.authenticate(OWNER_CRED))
       const ownerNs = 'ns:localOwner' as IdentityNamespace
@@ -1613,13 +1650,13 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       access.register('ingress', agentTools.dshIngress)
 
       try {
-        // 1. DSH native path: conductor queries decision + route + session get/history and responds/escalates
+        // 1. DSH native path (through real AccessServiceV1): inspect decision + route + session get/history and escalate decEscalateId
         const dshCtx = { agent: 'cond-agent-1' }
-        const got = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_get', { decisionId: decId }))
-        expect(got).toMatchObject({ id: decId, status: 'pending' })
+        const got = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_get', { decisionId: decEscalateId }))
+        expect(got).toMatchObject({ id: decEscalateId, status: 'pending', currentStage: 0, revision: 1 })
 
-        const route = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_explain_route', { decisionId: decId }))
-        expect(route).toMatchObject({ decisionId: decId, currentStage: 0 })
+        const route = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_explain_route', { decisionId: decEscalateId }))
+        expect(route).toMatchObject({ decisionId: decEscalateId, currentStage: 0 })
 
         const sess = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_session_get', { sessionId: targetSession.id }))
         expect(sess).toMatchObject({ ref: targetSession, lifecycle: 'live' })
@@ -1629,14 +1666,47 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
 
         const escalated = unwrapOk(
           await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_escalate', {
-            decisionId: decId,
+            requestId: 'req-cond-escalate-1',
+            decisionId: decEscalateId,
             revision: 1,
             reason: 'requires deploy human approval',
           }),
         )
-        expect(escalated).toMatchObject({ decision: { id: decId, currentStage: 1 } })
+        expect(escalated).toMatchObject({ decision: { id: decEscalateId, currentStage: 1, revision: 2 } })
+        expect(recordedCalls.at(-1)).toEqual({
+          view: 'coordination',
+          op: 'escalateDecision',
+          actor: 'p_cond',
+          input: {
+            requestId: 'req-cond-escalate-1',
+            decisionId: decEscalateId,
+            revision: 1,
+            reason: 'requires deploy human approval',
+          },
+        })
 
-        // 2. MCP stdio bridge path: confirm attachment and call conductable_decision_respond
+        // 1b. Propagate stateful CAS CONFLICT (stale revision 1) and FORBIDDEN (stage 1 belongs to owner, not p_cond)
+        const staleResp = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_respond', {
+          requestId: 'req-cond-stale-1',
+          decisionId: decEscalateId,
+          revision: 1,
+          expectedActionDigest: 'sha256:esc123',
+          decision: { action: 'approve' },
+        })
+        expect(staleResp.ok).toBe(false)
+        if (!staleResp.ok) expect(staleResp.error.code).toBe('CONFLICT')
+
+        const wrongStageResp = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_respond', {
+          requestId: 'req-cond-wrong-stage-1',
+          decisionId: decEscalateId,
+          revision: 2,
+          expectedActionDigest: 'sha256:esc123',
+          decision: { action: 'approve' },
+        })
+        expect(wrongStageResp.ok).toBe(false)
+        if (!wrongStageResp.ok) expect(wrongStageResp.error.code).toBe('FORBIDDEN')
+
+        // 2. MCP stdio bridge path (through real AccessServiceV1): respond on separate pending decRespondId and assert exact forwarded payload
         const condRef = unwrapOk(
           await agentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_cond' }),
         )
@@ -1653,18 +1723,30 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         await mcp.request('initialize')
         const responded = await mcp.callTool('conductable_decision_respond', {
           requestId: 'req-cond-approve-1',
-          decisionId: decId,
+          decisionId: decRespondId,
           revision: 1,
-          expectedActionDigest: 'sha256:abc123',
+          expectedActionDigest: 'sha256:resp456',
           decision: { action: 'approve', reason: 'verified diff' },
         })
         expect(responded.ok).toBe(true)
-        if (responded.ok) expect(responded.value).toMatchObject({ decision: { id: decId, status: 'approved', decidedBy: 'p_cond' } })
+        if (responded.ok) expect(responded.value).toMatchObject({ decision: { id: decRespondId, status: 'approved', revision: 2, decidedBy: 'p_cond' } })
+        expect(recordedCalls.at(-1)).toEqual({
+          view: 'coordination',
+          op: 'respondDecision',
+          actor: 'p_cond',
+          input: {
+            requestId: 'req-cond-approve-1',
+            decisionId: decRespondId,
+            revision: 1,
+            expectedActionDigest: 'sha256:resp456',
+            decision: { action: 'approve', reason: 'verified diff' },
+          },
+        })
 
-        // 3. Reject spoofed identity/secret keys (both top-level and nested inside decision) with FORBIDDEN before reaching views
+        // 3. Reject spoofed identity/secret keys (top-level ADR-0007 IdentityField + nested inside decision) with FORBIDDEN before reaching views
         const callsBeforeSpoof = recordedCalls.length
         const spoofTop = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_escalate', {
-          decisionId: decId,
+          decisionId: decRespondId,
           revision: 1,
           reason: 'spoof',
           approverId: 'owner',
@@ -1672,10 +1754,17 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         expect(spoofTop.ok).toBe(false)
         if (!spoofTop.ok) expect(spoofTop.error.code).toBe('FORBIDDEN')
 
+        const spoofCaller = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_get', {
+          decisionId: decRespondId,
+          caller: 'owner',
+        })
+        expect(spoofCaller.ok).toBe(false)
+        if (!spoofCaller.ok) expect(spoofCaller.error.code).toBe('FORBIDDEN')
+
         const spoofNested = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_respond', {
-          decisionId: decId,
+          decisionId: decRespondId,
           revision: 1,
-          expectedActionDigest: 'sha256:abc123',
+          expectedActionDigest: 'sha256:resp456',
           decision: { action: 'approve', decidedBy: 'owner' },
         })
         expect(spoofNested.ok).toBe(false)
@@ -1683,9 +1772,9 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
 
         // 4. Reject invalid payloads with INVALID before reaching views
         const badAnswer = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_respond', {
-          decisionId: decId,
+          decisionId: decRespondId,
           revision: 1,
-          expectedActionDigest: 'sha256:abc123',
+          expectedActionDigest: 'sha256:resp456',
           decision: { action: 'answer' },
         })
         expect(badAnswer.ok).toBe(false)
@@ -1699,13 +1788,13 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         if (!badLimit.ok) expect(badLimit.error.code).toBe('INVALID')
         expect(recordedCalls.length).toBe(callsBeforeSpoof)
 
-        // 5. Fail closed with UNAVAILABLE when @conductable/coordination view is absent
-        coordinationEnabled = false
+        // 5. Fail closed with UNAVAILABLE when @conductable/coordination view provider is disposed/absent
+        disposeCoordView()
         for (const [tool, args] of [
-          ['conductable_decision_get', { decisionId: decId }],
-          ['conductable_decision_explain_route', { decisionId: decId }],
-          ['conductable_decision_escalate', { decisionId: decId, revision: 1, reason: 'no coord' }],
-          ['conductable_decision_respond', { decisionId: decId, revision: 1, expectedActionDigest: 'sha256:abc123', decision: { action: 'deny' } }],
+          ['conductable_decision_get', { decisionId: decRespondId }],
+          ['conductable_decision_explain_route', { decisionId: decRespondId }],
+          ['conductable_decision_escalate', { decisionId: decRespondId, revision: 1, reason: 'no coord' }],
+          ['conductable_decision_respond', { decisionId: decRespondId, revision: 1, expectedActionDigest: 'sha256:resp456', decision: { action: 'deny' } }],
         ] as const) {
           const res = await agentTools.invokeDshNativeTool(dshCtx, tool, args)
           expect(res.ok).toBe(false)
@@ -1716,6 +1805,7 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         await agentTools.close()
       }
     } finally {
+      access.dispose()
       msgDb.close()
       orgDb.close()
     }
