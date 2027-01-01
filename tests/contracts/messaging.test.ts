@@ -24,6 +24,7 @@ import {
   type SendRequestV1,
 } from '../../packages/api-v1/src/messaging/index.js'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import {
   MessagingRepository,
   apply as applyMessagingPlugin,
@@ -48,6 +49,31 @@ class SimulatedTransportDropError extends Error {
 }
 
 const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
+const SQLITE_VERSION = process.versions['sqlite'] ?? 'unknown'
+
+async function withMessagingEvidence(
+  spec: { readonly testId: string; readonly expected: string; readonly notes: string },
+  run: () => Promise<Record<string, unknown>>,
+): Promise<void> {
+  let actual: Record<string, unknown> = {}
+  let passed = false
+  try {
+    actual = await run()
+    passed = true
+  } finally {
+    writeProbeEvidence({
+      requirement: 'R03',
+      testId: spec.testId,
+      status: passed ? 'PASS' : 'FAIL',
+      mode: 'deterministic',
+      command: 'corepack pnpm@11.28.5 test:contract',
+      versions: { node: process.version, sqlite: SQLITE_VERSION },
+      expected: spec.expected,
+      actual: passed ? actual : { failed: true },
+      notes: spec.notes,
+    })
+  }
+}
 
 function setupStandaloneMessaging(options?: {
   clock?: () => number
@@ -77,7 +103,14 @@ function setupStandaloneMessaging(options?: {
 
 describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
   it('MSG-01: validates strict inputs, creates 0600 DB files, canonicalizes JSON idempotency, enforces explicit ack, and streams inbox subscriptions', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-mode-'))
+    await withMessagingEvidence(
+      {
+        testId: 'MSG-01',
+        expected: 'strict input validation, 0600 DBs, canonical JSON idempotency, explicit ack processed transition, cursor-paged inbox and replay subscriptions',
+        notes: 'Deterministic contract suite for @conductable/messaging (MSG-01).',
+      },
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-mode-'))
     const filePath = join(dir, 'msg.sqlite')
     const fileDb = openMessagingDb(filePath)
     try {
@@ -242,13 +275,24 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       const page1 = unwrapOk(await owner.query('inbox', { limit: 1 }))
       expect(page1.items).toHaveLength(1)
       expect(page1.nextCursor).toBeDefined()
+
+      return { liveEvents: liveEvents.length, replayedEvents: replayedEvents.length, cursorPaged: true }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('MSG-02 & M5: parks lost-receipt exceptions in IN_DOUBT, settles per-member batches atomically, reconciles independently with timeout/isolation', async () => {
-    let now = 1_000
+    await withMessagingEvidence(
+      {
+        testId: 'MSG-02',
+        expected: 'lost-receipt exceptions park IN_DOUBT, atomic per-member batch settlement, independent bounded reconciliation with failure isolation',
+        notes: 'Deterministic contract suite for @conductable/messaging (MSG-02).',
+      },
+      async () => {
+        let now = 1_000
     const deliveredLog: OutboundDeliveryV1[] = []
     let mode: 'throw_after_effect' | 'retryable_fail' | 'ok' | 'partial' | 'omit_peer' = 'throw_after_effect'
     let externalEffects = 0
@@ -513,9 +557,13 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       } finally {
         iso.db.close()
       }
+
+      return { reconciledIsolatedCount: 1, inDoubtPreserved: true, batchSettledPerMember: true }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('M6 (default resolver) & plugin apply(): defers missing transport until registration, and plugin drives live reconcile', async () => {
@@ -942,6 +990,184 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('coalesces batch peers deferred inside the primary batch window into one delivery while respecting retry backoff', async () => {
+    let now = 10_000
+    const batches: string[][] = []
+    let failB3Once = true
+    const { db, runtime, access } = setupStandaloneMessaging({
+      clock: () => now,
+      retryDelayMs: 500,
+      resolveAddress: () => ({ providerId: 'batch-ep', accountId: 'acc-1' }),
+    })
+    try {
+      const disposePolicy = runtime.registry.register('wakeupPolicy', {
+        id: 'batch-coalesce',
+        maxHops: 3,
+        cooldownMs: 0,
+        batchWindowMs: 120,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const disposeTransport = runtime.registry.register('endpoint', {
+        id: 'batch-ep',
+        async deliver(_addr, outbound) {
+          batches.push(outbound.members.map(m => m.deliveryId))
+          return outbound.members.map(m => {
+            if (failB3Once && m.message.content[0]?.kind === 'text' && m.message.content[0].text === 'b3-retry') {
+              failB3Once = false
+              return { deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: true, errorCode: 'TEMP_FAIL' } }
+            }
+            return { deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }
+          })
+        },
+      })
+      try {
+        const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+        // Seed b3 first, let it fail with retryable backoff until t=10_625 (last_error_code = TEMP_FAIL).
+        const b3 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('batch-b3'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b3-retry' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_125
+        expect((await runtime.worker.processOnce()).kind).toBe('retried')
+        expect(batches).toHaveLength(1)
+
+        // Enqueue b1 at t=10_200, defer it on a tick at t=10_210 (next_attempt_at = 10_320).
+        now = 10_200
+        const b1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('batch-b1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b1' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_210
+        expect((await runtime.worker.processOnce()).kind).toBe('deferred')
+
+        // Enqueue b2 at t=10_215 inside b1's batch window; a tick at t=10_235 defers b2 to 10_335.
+        now = 10_215
+        const b2 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('batch-b2'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b2' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_235
+        expect((await runtime.worker.processOnce()).kind).toBe('deferred')
+
+        // At t=10_325, b1's window has expired while b2's window expires at 10_335 and b3 is in retry backoff until 10_625.
+        // b1 and b2 MUST coalesce into one batch delivery; b3 MUST stay in retry backoff.
+        now = 10_325
+        expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+        expect(batches).toHaveLength(2)
+        expect(batches[1]).toEqual([b1.deliveryId, b2.deliveryId])
+        expect(unwrapOk(await owner.query('delivery', { deliveryId: b3.deliveryId })).state).toBe('accepted')
+
+        // At t=10_630, b3's retry backoff has elapsed and it flushes cleanly.
+        now = 10_630
+        expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+        expect(batches).toHaveLength(3)
+        expect(batches[2]).toEqual([b3.deliveryId])
+      } finally {
+        disposeTransport()
+        disposePolicy()
+      }
+    } finally {
+      db.close()
+    }
+  })
+
+  it('honors nextAttemptAt for endpoint-provider-missing deferrals when a later batch flushes', async () => {
+    let now = 10_000
+    let addressReady = false
+    const batches: string[][] = []
+    const { db, runtime, access } = setupStandaloneMessaging({
+      clock: () => now,
+      retryDelayMs: 500,
+      resolveAddress: () => (addressReady ? { providerId: 'batch-ep', accountId: 'acc-1' } : undefined),
+    })
+    try {
+      const disposePolicy = runtime.registry.register('wakeupPolicy', {
+        id: 'batch-missing-addr',
+        maxHops: 3,
+        cooldownMs: 0,
+        batchWindowMs: 120,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const disposeTransport = runtime.registry.register('endpoint', {
+        id: 'batch-ep',
+        async deliver(_addr, outbound) {
+          batches.push(outbound.members.map(m => m.deliveryId))
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      try {
+        const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+        // b3 is deferred for endpoint-provider-missing at t=10_125 with nextAttemptAt = 10_625.
+        const b3 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('missing-addr-b3'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b3-missing' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_125
+        expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'deferred', reason: 'endpoint-provider-missing' })
+        expect(batches).toHaveLength(0)
+
+        // Address becomes available; b1 is enqueued at t=10_200 and flushes at t=10_325.
+        // b3 MUST NOT be piggybacked 300ms before its published nextAttemptAt (10_625).
+        addressReady = true
+        now = 10_200
+        const b1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('missing-addr-b1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b1' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_325
+        expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+        expect(batches).toEqual([[b1.deliveryId]])
+        expect(unwrapOk(await owner.query('delivery', { deliveryId: b3.deliveryId })).state).toBe('accepted')
+
+        // At t=10_630, b3's deferral has elapsed and it delivers cleanly.
+        now = 10_630
+        expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+        expect(batches).toEqual([[b1.deliveryId], [b3.deliveryId]])
+      } finally {
+        disposeTransport()
+        disposePolicy()
+      }
+    } finally {
+      db.close()
     }
   })
 })

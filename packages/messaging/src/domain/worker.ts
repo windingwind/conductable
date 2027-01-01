@@ -158,8 +158,8 @@ export class DeliveryWorker {
       // independently of shouldWake (e.g. even when targetRunning downgrades wake to false).
       if (primary.message.delivery !== 'inbox') {
         const deferUntil = ts + this.retryDelayMs
-        this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts)
-        for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts)
+        this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+        for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
         return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
       }
       if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
@@ -174,8 +174,8 @@ export class DeliveryWorker {
     const transport = this.getTransport(address.providerId)
     if (!transport) {
       const deferUntil = ts + this.retryDelayMs
-      this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts)
-      for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts)
+      this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+      for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
       return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
     }
 
