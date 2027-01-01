@@ -37,7 +37,7 @@ const REQUIRED_CHECKS = ['checks', 'host']
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
 
 /**
- * Returns true if any changed file is coordinator-only (D303 / PROCESS.md §5).
+ * Returns true if any changed file is coordinator-only (owner decision D303; AGENTS.md rule 6).
  * @param {readonly string[]} files
  * @returns {boolean}
  */
