@@ -4,14 +4,15 @@
  * Zero external dependencies.
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { createLiveBatchAdapter, findHostSkippedReason, runBatchMergeTrain } from './batch.mjs'
 import { runForwardSyncCycle, runTrainDaemonCycle } from './daemon.mjs'
-import { checkLaneOwnership, checkStaticGuards, evaluateChecks, M2_BASE, W2_BASE } from './index.mjs'
+import { checkLaneOwnership, checkStaticGuards, createLiveAdapter, evaluateChecks, M2_BASE, W2_BASE } from './index.mjs'
 import {
   dequeuePr,
   enqueuePr,
@@ -750,12 +751,23 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
       runGit(['commit', '-m', 'fix: clean m2'], workDir)
       const cleanHead = runGit(['rev-parse', 'HEAD'], workDir)
 
-      runGit(['fetch', 'origin', '+refs/heads/integration/m2:refs/remotes/origin/integration/m2', '+refs/heads/integration/w2:refs/remotes/origin/integration/w2'], workDir)
+      // Publish pull/42/head and pull/43/head on bare origin so both live adapters can fetch them
+      runGit(['push', 'origin', `${backflowHead}:refs/pull/42/head`, `${cleanHead}:refs/pull/43/head`], workDir)
 
-      const liveAdapter = createLiveBatchAdapter({ repo: 'windingwind/conductable', baseBranch: M2_BASE, repoRoot: workDir })
-      const backflowCommits = liveAdapter.findW2BackflowCommits(backflowHead)
-      assert.deepEqual(backflowCommits, [w2OnlySha])
-      assert.deepEqual(liveAdapter.findW2BackflowCommits(cleanHead), [])
+      const liveBatch = createLiveBatchAdapter({ repo: 'windingwind/conductable', baseBranch: M2_BASE, repoRoot: workDir })
+      const liveSingle = createLiveAdapter({ repo: 'windingwind/conductable', baseBranch: M2_BASE, cwd: workDir })
+
+      // 1. Before any fetch -> both adapters fail closed (null)
+      assert.equal(liveBatch.findW2BackflowCommits(backflowHead), null)
+      assert.equal(liveSingle.findW2BackflowCommits(backflowHead), null)
+
+      // 2. Normal fetch -> detects W2-only commit on PR #42 and accepts clean PR #43
+      liveBatch.fetch(42)
+      liveSingle.fetch(42)
+      assert.deepEqual(liveBatch.findW2BackflowCommits(backflowHead), [w2OnlySha])
+      assert.deepEqual(liveSingle.findW2BackflowCommits(backflowHead), [w2OnlySha])
+      assert.deepEqual(liveBatch.findW2BackflowCommits(cleanHead), [])
+      assert.deepEqual(liveSingle.findW2BackflowCommits(cleanHead), [])
 
       // Even with coordinator=true, checkStaticGuards refuses backflow into integration/m2
       const refused = checkStaticGuards({
@@ -764,7 +776,7 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
         baseBranch: M2_BASE,
         coordinator: true,
         confirmNeedsResolved: false,
-        findW2BackflowCommits: liveAdapter.findW2BackflowCommits,
+        findW2BackflowCommits: liveBatch.findW2BackflowCommits,
       })
       assert.ok(refused)
       assert.match(refused.message, /backflow refused:.*integration\/w2-only/)
@@ -775,18 +787,152 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
         baseBranch: M2_BASE,
         coordinator: true,
         confirmNeedsResolved: false,
-        findW2BackflowCommits: liveAdapter.findW2BackflowCommits,
+        findW2BackflowCommits: liveBatch.findW2BackflowCommits,
       })
       assert.equal(allowed, null)
+
+      // 3. Stale/hidden W2 ref (uploadpack.hideRefs on origin) -> BOTH live adapters MUST fail closed (null),
+      // never returning [] against a stale cached ref (Codex3 Major 1 + Codex4 Major 3)
+      runGit(['config', 'uploadpack.hideRefs', 'refs/heads/integration/w2'], bareDir)
+      liveBatch.fetch(42)
+      liveSingle.fetch(42)
+      assert.equal(liveBatch.findW2BackflowCommits(backflowHead), null)
+      assert.equal(liveSingle.findW2BackflowCommits(backflowHead), null)
+      const refusedStale = checkStaticGuards({
+        pr: makeVerifyPr(301, { baseRefName: M2_BASE, headRefOid: backflowHead }),
+        prNumber: 301,
+        baseBranch: M2_BASE,
+        coordinator: true,
+        confirmNeedsResolved: false,
+        findW2BackflowCommits: liveSingle.findW2BackflowCommits,
+      })
+      assert.ok(refusedStale)
+      assert.match(refusedStale.message, /cannot verify integration\/w2 backflow guard/)
+
+      // Restoring visibility detects the W2-only commit again
+      runGit(['config', '--unset', 'uploadpack.hideRefs'], bareDir)
+      liveBatch.fetch(42)
+      liveSingle.fetch(42)
+      assert.deepEqual(liveBatch.findW2BackflowCommits(backflowHead), [w2OnlySha])
+      assert.deepEqual(liveSingle.findW2BackflowCommits(backflowHead), [w2OnlySha])
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })
 
-  it('extends lane ownership map with wave-2 paths from ADR-0008..0014 while rejecting cross-lane edits', () => {
+  it('refuses forwardSyncBranch for any direction other than integration/m2 -> integration/w2 and holds W2 batch on conflict (Codex3 Major 2, Codex4 Major 1)', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-hold-w2-'))
+    const lockDir = join(tmp, 'lock')
+    const offFile = join(tmp, 'OFF')
+    const logFile = join(tmp, 'train-daemon.log')
+    try {
+      // 1. forwardSyncBranch direction guard refuses main and W2 -> M2 before any git call
+      const repoDir = join(tmp, 'repo')
+      mkdirSync(join(repoDir, '.git'), { recursive: true })
+      const liveBatch = createLiveBatchAdapter({ repo: 'windingwind/conductable', baseBranch: W2_BASE, repoRoot: repoDir, trainDir: tmp })
+      const badMain = liveBatch.forwardSyncBranch({ fromBranch: W2_BASE, toBranch: 'main', dryRun: true })
+      assert.equal(badMain.status, 'error')
+      assert.match(badMain.reason, /only allows integration\/m2 -> integration\/w2/)
+      const badReverse = liveBatch.forwardSyncBranch({ fromBranch: W2_BASE, toBranch: M2_BASE, dryRun: true })
+      assert.equal(badReverse.status, 'error')
+      assert.match(badReverse.reason, /only allows integration\/m2 -> integration\/w2/)
+
+      // 2. When forward-sync conflicts in daemon cycle, W2 batch is held (NO combine/merge), queue preserved, res.ok=false
+      enqueuePr({ prNumber: 201, baseBranch: W2_BASE, trainDir: tmp })
+      enqueuePr({ prNumber: 202, baseBranch: W2_BASE, trainDir: tmp })
+      const w2Events = []
+      const res = await runTrainDaemonCycle({
+        trainDir: tmp,
+        lockDir,
+        offFile,
+        logFile,
+        coordinatorSession: 'coord-session',
+        ciPollMs: 10,
+        sleep: async () => {},
+        log: () => {},
+        adapterForBase: (base) => ({
+          listOpenPrNumbers: () => [],
+          fetch: () => {},
+          viewPr: (n) => makeVerifyPr(n, { baseRefName: base }),
+          isAncestor: () => true,
+          getParents: () => [],
+          getRemergeDiff: () => '',
+          getBaseSha: () => 'sha0',
+          getBaseTreeSha: () => 'tree0',
+          combineAndPush: () => {
+            w2Events.push(`combine:${base}`)
+            throw new Error('W2 combine must not run on conflicted forward-sync')
+          },
+          mergePr: (n) => w2Events.push(`merge:${base}:${n}`),
+          notifyLane: () => {},
+          forwardSyncBranch: () => ({
+            status: 'conflict',
+            fromSha: 'aaaa111',
+            toSha: 'bbbb222',
+            conflictFiles: ['shared.txt'],
+            reason: 'conflict on shared.txt',
+          }),
+        }),
+      })
+      assert.equal(res.ok, false)
+      assert.equal(res.byBase[W2_BASE].held, true)
+      assert.deepEqual(w2Events, [])
+      assert.deepEqual(
+        listQueuedEntries(tmp, W2_BASE).map((e) => e.prNumber),
+        [201, 202],
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('install.sh forwards CONDUCTABLE_COORDINATOR_SESSION into the launchd plist (Codex3 Major 3)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-install-'))
+    const fakeHome = join(tmp, 'home')
+    const binDir = join(tmp, 'bin')
+    mkdirSync(fakeHome, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    const stubLaunchctl = join(binDir, 'launchctl')
+    writeFileSync(stubLaunchctl, '#!/usr/bin/env bash\nexit 0\n')
+    chmodSync(stubLaunchctl, 0o755)
+    // Stub agent-deck/gh if not in PATH
+    for (const cmd of ['agent-deck', 'gh']) {
+      const p = join(binDir, cmd)
+      writeFileSync(p, '#!/usr/bin/env bash\nexit 0\n')
+      chmodSync(p, 0o755)
+    }
+    const installScript = resolve(fileURLToPath(new URL('./install.sh', import.meta.url)))
+    try {
+      const res = spawnSync('bash', [installScript], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          PATH: `${binDir}:${process.env.PATH ?? ''}`,
+          CONDUCTABLE_COORDINATOR_SESSION: 'fixture-coordinator',
+        },
+      })
+      assert.equal(res.status, 0, res.stderr)
+      const plist = readFileSync(join(fakeHome, 'Library/LaunchAgents/dev.conductable.merge-train.plist'), 'utf8')
+      assert.match(plist, /<key>CONDUCTABLE_COORDINATOR_SESSION<\/key>\s*<string>fixture-coordinator<\/string>/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('extends lane ownership map with wave-2 paths from ADR-0008..0014 (incl. L4 #121 install-gate files) while rejecting cross-lane edits', () => {
     assert.equal(checkLaneOwnership('lane/L1-conductor', ['packages/conductor/src/index.ts', 'tests/contracts/conductor.test.ts']).ok, true)
     assert.equal(checkLaneOwnership('lane/L3-coordination', ['packages/coordination/src/task.ts', 'tests/host/coordination/task.test.ts']).ok, true)
-    assert.equal(checkLaneOwnership('lane/L4-install', ['packages/bundle/package.json', 'scripts/test-install.mjs', 'tests/install/desktop.test.ts']).ok, true)
+    assert.equal(
+      checkLaneOwnership('lane/L4-install', [
+        'packages/bundle/package.json',
+        'scripts/test-install.mjs',
+        'scripts/lib/install-gate.mjs',
+        'scripts/lib/install-gate.test.ts',
+        'tests/install/desktop.test.ts',
+      ]).ok,
+      true,
+    )
     assert.equal(checkLaneOwnership('lane/L7-channels', ['packages/channel-telegram/src/index.ts', 'packages/channel-discord/src/index.ts', 'tests/smoke/channels.mjs']).ok, true)
     assert.equal(checkLaneOwnership('lane/L8-e2e', ['tests/scenarios/e01.test.ts', 'tests/host/e2e/e02.test.ts']).ok, true)
     assert.equal(

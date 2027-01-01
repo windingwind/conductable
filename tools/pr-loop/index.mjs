@@ -710,7 +710,7 @@ export function evaluatePrLoop(
       areChecksGreen(pr.checks) &&
       pr.mergeable === 'MERGEABLE'
 
-    const readyKey = `${pr.number}:${pr.headRefOid}`
+    const readyKey = `${baseBranch}:${pr.number}:${pr.headRefOid}`
     if (isMergeReady) {
       anyMergeReady = true
       const approvedAt = Math.max(...[...latestApprovedByReviewer.values()].map((v) => Date.parse(v.submittedAt)))
@@ -781,7 +781,7 @@ export function evaluatePrLoop(
           action: 'enqueue-pr',
           prNumber: pr.number,
           baseBranch,
-          key: `enqueue:pr#${pr.number}:${shortHead}`,
+          key: `enqueue:${baseBranch}:pr#${pr.number}:${shortHead}`,
           target: 'merge-train',
           message: `enqueue ${pr.number} --base ${baseBranch}`,
           reason: `PR #${pr.number} (${baseBranch}) is green and approved; auto-enqueue for merge train`,
@@ -790,7 +790,7 @@ export function evaluatePrLoop(
           const baseFlag = baseBranch === M2_BASE ? '' : ` --base ${baseBranch}`
           rawActions.push({
             action: 'ping-lane-merge',
-            key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
+            key: `merge:${baseBranch}:pr#${pr.number}:${laneTitle}:${shortHead}`,
             target: laneTitle,
             message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Enqueue it for the merge train with: node tools/merge-pr/cli.mjs enqueue ${pr.number}${baseFlag}`,
             reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
@@ -1336,6 +1336,13 @@ export function enqueuePrForTrain({ prNumber, baseBranch = M2_BASE, trainDir = D
   const qDir = join(trainDir, 'queue', baseSlug(baseBranch))
   mkdirSync(qDir, { recursive: true })
   const filePath = join(qDir, `pr-${prNumber}.json`)
+  // Preserve any existing legacy flat queue entry for integration/m2 (including coordinator flags and original timestamp)
+  if (baseBranch === M2_BASE) {
+    const legacyPath = join(trainDir, 'queue', `pr-${prNumber}.json`)
+    if (existsSync(legacyPath)) {
+      return { status: 'already-queued', filePath: legacyPath }
+    }
+  }
   const entry = {
     kind: 'conductable-merge-train-entry/v1',
     prNumber,

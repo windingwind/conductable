@@ -290,9 +290,24 @@ export async function runTrainDaemonCycle(options = {}) {
     }
   }
 
-  // 3. Batch integration/w2 next
+  // 3. Batch integration/w2 next — UNLESS forward-sync conflicted or errored (hold W2, preserve queue)
   if (orderedBases.includes(W2_BASE)) {
-    await runBaseBatch(W2_BASE)
+    if (forwardSync && (forwardSync.status === 'conflict' || forwardSync.status === 'error')) {
+      const heldQueued = listQueuedEntries(trainDir, W2_BASE).map((e) => e.prNumber)
+      byBase[W2_BASE] = {
+        ok: false,
+        held: true,
+        queued: heldQueued,
+        merged: [],
+        evicted: [],
+        skipped: [],
+        message: `held: forward-sync ${forwardSync.status} (${forwardSync.reason ?? 'manual resolution required'})`,
+      }
+      allQueued.push(...heldQueued)
+      anyBatchOk = false
+    } else {
+      await runBaseBatch(W2_BASE)
+    }
   }
 
   if (allQueued.length === 0) {

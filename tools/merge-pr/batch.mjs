@@ -143,18 +143,22 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
   const ws = resolveGitWorkspace({ repo, repoRoot, trainDir })
   const baseAdapter = createLiveAdapter({ repo, baseBranch })
   const git = (args, cwd = ws.gitCwd) => runGit(cwd === ws.gitCwd ? [...ws.gitPrefixArgs, ...args] : args, cwd)
+  let w2FetchOk = false
 
   return {
     ...baseAdapter,
     fetch(prNumber) {
+      w2FetchOk = false
       git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`, `+refs/pull/${prNumber}/head:refs/remotes/origin/pr-${prNumber}`])
       if (baseBranch === M2_BASE) {
-        git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${W2_BASE}:refs/remotes/origin/${W2_BASE}`])
+        const w2Res = git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${W2_BASE}:refs/remotes/origin/${W2_BASE}`])
+        w2FetchOk = w2Res.status === 0
       }
     },
     findW2BackflowCommits(headRefOid) {
+      if (!w2FetchOk) return null
       const verifyW2 = git(['rev-parse', '--verify', `refs/remotes/origin/${W2_BASE}`])
-      if (verifyW2.status !== 0) return []
+      if (verifyW2.status !== 0) return null
       const mbRes = git(['merge-base', '--all', headRefOid, `refs/remotes/origin/${W2_BASE}`])
       if (mbRes.status !== 0) return null
       const bases = mbRes.stdout
@@ -170,10 +174,17 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
       return backflow
     },
     /**
-     * Merges `fromBranch` (default `integration/m2`) forward into `toBranch` (default `integration/w2`)
-     * using a merge commit (`--no-ff`) inside a disposable worktree. Never auto-resolves conflicts.
+     * Merges `integration/m2` forward into `integration/w2` using a merge commit (`--no-ff`)
+     * inside a disposable worktree. Never auto-resolves conflicts and refuses any other direction
+     * or destination (e.g. `main` or `integration/w2` -> `integration/m2`) before any git call.
      */
     forwardSyncBranch({ fromBranch = M2_BASE, toBranch = W2_BASE, dryRun = false } = {}) {
+      if (fromBranch !== M2_BASE || toBranch !== W2_BASE) {
+        return {
+          status: 'error',
+          reason: `forwardSyncBranch only allows ${M2_BASE} -> ${W2_BASE} (got ${fromBranch} -> ${toBranch})`,
+        }
+      }
       const fetchFrom = git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${fromBranch}:refs/remotes/origin/${fromBranch}`])
       if (fetchFrom.status !== 0) {
         return { status: 'error', reason: `git fetch origin ${fromBranch} failed: ${fetchFrom.stderr.trim()}` }

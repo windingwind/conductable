@@ -3,12 +3,12 @@
  * CLI entrypoint for `tools/merge-pr` (owner decision D303 guarded merge train).
  *
  * Subcommands:
- *   node tools/merge-pr/cli.mjs enqueue <N> [--coordinator] [--confirm-needs-resolved] [--train-dir <path>]
- *   node tools/merge-pr/cli.mjs dequeue <N> [--train-dir <path>]
- *   node tools/merge-pr/cli.mjs queue [--train-dir <path>]
- *   node tools/merge-pr/cli.mjs daemon [--dry-run] [--train-dir <path>] [--ci-timeout-min 45]
- *   node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--dry-run] [--coordinator] [--ci-timeout-min 45]
- *   node tools/merge-pr/cli.mjs <N> [--dry-run] [--coordinator] [--confirm-needs-resolved] [--ci-timeout-min 45]
+ *   node tools/merge-pr/cli.mjs enqueue <N> [--base integration/m2|integration/w2] [--coordinator] [--confirm-needs-resolved] [--train-dir <path>]
+ *   node tools/merge-pr/cli.mjs dequeue <N> [--base integration/m2|integration/w2] [--train-dir <path>]
+ *   node tools/merge-pr/cli.mjs queue [--base integration/m2|integration/w2] [--train-dir <path>]
+ *   node tools/merge-pr/cli.mjs daemon [--base integration/m2|integration/w2] [--dry-run] [--train-dir <path>] [--ci-timeout-min 45]
+ *   node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--base integration/m2|integration/w2] [--dry-run] [--coordinator] [--ci-timeout-min 45]
+ *   node tools/merge-pr/cli.mjs <N> [--base integration/m2|integration/w2] [--dry-run] [--coordinator] [--confirm-needs-resolved] [--ci-timeout-min 45]
  */
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -91,10 +91,10 @@ function parseArgs(argv) {
 
   if ((command === 'single' || command === 'enqueue' || command === 'dequeue') && prNumbers.length !== 1) {
     throw new RangeError(
-      'Usage: node tools/merge-pr/cli.mjs <enqueue|dequeue> <PR-number> [--coordinator] [--train-dir <path>]\n' +
-        '       node tools/merge-pr/cli.mjs <queue|daemon> [--dry-run] [--train-dir <path>]\n' +
-        '       node tools/merge-pr/cli.mjs <PR-number> [--dry-run] [--coordinator]\n' +
-        '       node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--dry-run] [--coordinator]',
+      'Usage: node tools/merge-pr/cli.mjs <enqueue|dequeue> <PR-number> [--base integration/m2|integration/w2] [--coordinator] [--train-dir <path>]\n' +
+        '       node tools/merge-pr/cli.mjs <queue|daemon> [--base integration/m2|integration/w2] [--dry-run] [--train-dir <path>]\n' +
+        '       node tools/merge-pr/cli.mjs <PR-number> [--base integration/m2|integration/w2] [--dry-run] [--coordinator]\n' +
+        '       node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--base integration/m2|integration/w2] [--dry-run] [--coordinator]',
     )
   }
 

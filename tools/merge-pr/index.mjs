@@ -76,7 +76,7 @@ const LANE_OWNERSHIP = {
   1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
   2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/'],
   3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/'],
-  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'scripts/test-install.mjs', 'scripts/pack-all.mjs', 'tests/install/'],
+  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'scripts/test-install.mjs', 'scripts/lib/install-gate.mjs', 'scripts/lib/install-gate.test.ts', 'scripts/pack-all.mjs', 'tests/install/'],
   5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
   7: ['packages/channel-telegram/', 'packages/channel-discord/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
@@ -650,44 +650,48 @@ export function evaluateVerdicts(pr, acceptedHeads) {
 }
 
 /** Creates the real `git` + `gh` adapter backed by `execFileSync`. */
-export function createLiveAdapter({ repo, baseBranch }) {
+export function createLiveAdapter({ repo, baseBranch, cwd }) {
+  const execOpts = {
+    ...(cwd ? { cwd } : {}),
+    encoding: /** @type {const} */ ('utf8'),
+    stdio: /** @type {const} */ (['ignore', 'pipe', 'pipe']),
+    timeout: EXEC_TIMEOUT_MS,
+  }
+  let w2FetchOk = false
   return {
     fetch(prNumber) {
+      w2FetchOk = false
       execFileSync(
         'git',
         ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`, `pull/${prNumber}/head`],
-        {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: EXEC_TIMEOUT_MS,
-        },
+        execOpts,
       )
       if (baseBranch === M2_BASE) {
         try {
           execFileSync(
             'git',
             ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${W2_BASE}:refs/remotes/origin/${W2_BASE}`],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+            execOpts,
           )
+          w2FetchOk = true
         } catch {
-          // integration/w2 may not exist on remote in older test repos
+          // Fail closed: findW2BackflowCommits will return null when W2 could not be refreshed.
+          w2FetchOk = false
         }
       }
     },
     findW2BackflowCommits(headRefOid) {
+      if (!w2FetchOk) return null
       try {
-        execFileSync('git', ['rev-parse', '--verify', `refs/remotes/origin/${W2_BASE}`], {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: EXEC_TIMEOUT_MS,
-        })
+        execFileSync('git', ['rev-parse', '--verify', `refs/remotes/origin/${W2_BASE}`], execOpts)
       } catch {
-        return []
+        return null
       }
       try {
         const out = execFileSync(
           'git',
           ['merge-base', '--all', headRefOid, `refs/remotes/origin/${W2_BASE}`],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+          execOpts,
         )
         const bases = out
           .split(/\r?\n/)
@@ -697,10 +701,7 @@ export function createLiveAdapter({ repo, baseBranch }) {
         for (const mb of bases) {
           let inM2 = false
           try {
-            execFileSync('git', ['merge-base', '--is-ancestor', mb, `refs/remotes/origin/${M2_BASE}`], {
-              stdio: ['ignore', 'pipe', 'pipe'],
-              timeout: EXEC_TIMEOUT_MS,
-            })
+            execFileSync('git', ['merge-base', '--is-ancestor', mb, `refs/remotes/origin/${M2_BASE}`], execOpts)
             inM2 = true
           } catch {
             inM2 = false

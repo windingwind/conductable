@@ -1,12 +1,13 @@
 /**
- * Persistent queue and coordinator priority-file management for the merge-train daemon
- * (`~/.local/share/conductable/merge-train/`).
+ * Persistent per-base queue and coordinator priority-file management for the merge-train daemon
+ * (`~/.local/share/conductable/merge-train/`, owner decision D310).
  *
- * - Lanes enqueue PRs with `node tools/merge-pr/cli.mjs enqueue <N>` (or coordinator with `--coordinator`).
- * - Queue files live under `<trainDir>/queue/pr-<N>.json`.
- * - Coordinator priority file `<trainDir>/priority.txt` lists PR numbers (one per line, top first;
- *   comments `#...` and blank lines ignored; optional `#` prefix allowed). Unlisted PRs follow in
- *   exact enqueue order.
+ * - Lanes enqueue PRs with `node tools/merge-pr/cli.mjs enqueue <N> [--base integration/m2|integration/w2]`
+ *   (or coordinator with `--coordinator`).
+ * - Queue files live under `<trainDir>/queue/<baseSlug>/pr-<N>.json` (with legacy flat
+ *   `<trainDir>/queue/pr-<N>.json` read and preserved for `integration/m2`).
+ * - Coordinator priority files resolve `<trainDir>/priority-<baseSlug>.txt` ->
+ *   `<trainDir>/priority-<short>.txt` -> legacy `<trainDir>/priority.txt` (`integration/m2` only).
  *
  * Zero external dependencies.
  */
@@ -119,12 +120,17 @@ export function enqueuePr({
   const filePath = join(qDir, `pr-${prNumber}.json`)
 
   let existing = null
-  if (existsSync(filePath)) {
+  const legacyPath = baseBranch === M2_BASE ? join(queueDirFor(trainDir), `pr-${prNumber}.json`) : null
+  for (const candidate of [filePath, ...(legacyPath ? [legacyPath] : [])]) {
+    if (!existsSync(candidate)) continue
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
-      if (isQueueEntry(parsed)) existing = parsed
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8'))
+      if (isQueueEntry(parsed)) {
+        existing = parsed
+        break
+      }
     } catch {
-      existing = null
+      // Ignore corrupt entry and continue
     }
   }
 
