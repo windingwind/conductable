@@ -1,9 +1,13 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import {
+  RECOVERY_GATE_SERVICE_KEY,
   RESTART_RECOVERY_STAGES,
   hasStrictStageOrdering,
+  type RecoveryGateObserverV1,
   type RecoveryStageTransitionV1,
 } from '@conductable/api-v1/session'
+import { apply as applySession } from '../index.js'
 import { createRecoveryGate } from './recovery-gate.js'
 
 describe('RecoveryGateRuntime (ADR-0012)', () => {
@@ -118,26 +122,81 @@ describe('RecoveryGateRuntime (ADR-0012)', () => {
     failedGate.dispose()
   })
 
-  it('redacts sensitive fields and local paths in detail and rejects pending waitFor on dispose', async () => {
+  it('redacts sensitive fields, JWTs, bot tokens, and local paths, isolates snapshot mutations, and rejects pending waitFor on dispose', async () => {
     const gate = createRecoveryGate()
     const owner = gate.registerOwner('host', ['migration-backup', 'identity-grants'])
 
     owner.start('migration-backup', {
       authToken: 'secret-token-value',
-      message: 'Bearer abc.def.ghi at /Users/alice/.dsh/db.sqlite',
+      nested: { note: 'safe-note' },
+      message:
+        'Bearer abc.def.ghi eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 at /Users/alice/.dsh/db.sqlite /tmp/leak.db',
     })
     owner.complete('migration-backup', 'ready')
 
-    const snap = gate.observer.snapshot()
-    const serialized = JSON.stringify(snap)
+    const snap1 = gate.observer.snapshot()
+    const serialized = JSON.stringify(snap1)
     expect(serialized).not.toContain('secret-token-value')
     expect(serialized).not.toContain('abc.def.ghi')
+    expect(serialized).not.toContain('eyJhbGciOiJIUzI1NiJ9')
+    expect(serialized).not.toContain('123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456')
     expect(serialized).not.toContain('/Users/alice')
+    expect(serialized).not.toContain('/tmp/leak.db')
     expect(serialized).toContain('[REDACTED]')
     expect(serialized).toContain('<REDACTED_PATH>')
+
+    // Mutating returned snapshot detail must NOT affect subsequent snapshots.
+    const hostDetail = snap1.stages[0]?.detail?.['host'] as { nested?: { note?: string } }
+    if (hostDetail?.nested) hostDetail.nested.note = 'mutated-by-observer'
+    const snap2 = gate.observer.snapshot()
+    const hostDetail2 = snap2.stages[0]?.detail?.['host'] as { nested?: { note?: string } }
+    expect(hostDetail2?.nested?.note).toBe('safe-note')
+
+    // Subscriber mutating emitted event.seq or detail must NOT corrupt stored transitions or snapshots.
+    const subUnsub = gate.observer.subscribe((ev) => {
+      ;(ev as { seq: number }).seq = 999
+      if (ev.detail && typeof ev.detail === 'object') {
+        ;(ev.detail as Record<string, unknown>)['injected'] = 'tampered'
+      }
+    })
+    owner.start('identity-grants', { note: 'clean' })
+    owner.complete('identity-grants', 'ready')
+    subUnsub()
+    const snapAfterSub = gate.observer.snapshot()
+    expect(snapAfterSub.transitions.some((t) => t.seq === 999)).toBe(false)
+    expect(JSON.stringify(snapAfterSub)).not.toContain('tampered')
 
     const pendingWait = gate.observer.waitFor('outbox')
     gate.dispose()
     await expect(pendingWait).rejects.toThrow(/disposed/i)
+  })
+
+  it('default session apply() completes only migration-backup and leaves identity-grants through automation pending for their owners', () => {
+    const provided = new Map<string, unknown>()
+    const disposers: Array<() => void> = []
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => void) => {
+        disposers.push(fn())
+      },
+    } as unknown as Context
+
+    applySession(fakeCtx, { dbPath: ':memory:' })
+    try {
+      const observer = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      expect(observer).toBeDefined()
+      const snap = observer.snapshot()
+      expect(snap.stages[0]?.stage).toBe('migration-backup')
+      expect(snap.stages[0]?.status).toBe('ready')
+      for (const stage of snap.stages.slice(1)) {
+        expect(stage.status, `${stage.stage} must remain pending`).toBe('pending')
+      }
+      expect(hasStrictStageOrdering(snap)).toBe(false)
+    } finally {
+      for (const d of disposers) d()
+    }
   })
 })

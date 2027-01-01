@@ -30,7 +30,16 @@ export interface SessionPluginConfig {
   readonly journalMode?: SessionJournalMode
   /** Optional externally constructed recovery gate runtime (ADR-0012); defaults to a fresh instance. */
   readonly recoveryGate?: RecoveryGateRuntime
+  /**
+   * Explicit opt-in for isolated standalone profiles without organization/provider stage owners
+   * (ADR-0012 §2). Defaults to `false` so `@conductable/session` never marks `identity-grants`
+   * or provider stages ready on behalf of their actual owners.
+   */
+  readonly allowStandaloneRecovery?: boolean
 }
+
+/** Internal Cordis service key for stage-owner registration (never exposed on `conductableRecoveryGateV1`). */
+const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
 
 const SAFE_PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -66,26 +75,33 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
     const session = createSessionRegistry({ repository, ...(logger ? { logger } : {}) })
     const ownsGate = config?.recoveryGate === undefined
     const recoveryGate = config?.recoveryGate ?? createRecoveryGate()
-    if (ownsGate) {
-      // Default single-plugin activation advances session-owned stages 1-4 in strict order so
-      // downstream Stage 5 (`@conductable/messaging`) still traverses `waitFor('native-snapshot-reconcile')`
-      // without deadlocking profiles that do not yet mount an external Wave-2 boot coordinator.
-      const defaultOwner = recoveryGate.registerOwner('conductable-session', [
+    if (ownsGate && config?.allowStandaloneRecovery) {
+      const standaloneOwner = recoveryGate.registerOwner('conductable-session-standalone', [
         'migration-backup',
         'identity-grants',
         'provider-register-fence',
         'native-snapshot-reconcile',
       ])
-      for (const stage of defaultOwner.stages) {
-        defaultOwner.start(stage)
-        defaultOwner.complete(stage, 'ready')
+      for (const stage of standaloneOwner.stages) {
+        standaloneOwner.start(stage)
+        standaloneOwner.complete(stage, 'ready')
       }
+    } else if (ownsGate) {
+      // Session owns only its own SQLite migration/backup stage; identity-grants and provider
+      // stages remain pending for their actual owners (ADR-0012 §1, §3).
+      const sessionMigrationOwner = recoveryGate.registerOwner('conductable-session', ['migration-backup'])
+      sessionMigrationOwner.start('migration-backup')
+      sessionMigrationOwner.complete('migration-backup', 'ready')
     }
     const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
 
     ctx.provide(ACCESS_SERVICE_KEY, access)
     ctx.provide(SESSION_SERVICE_KEY, session)
     ctx.provide(RECOVERY_GATE_SERVICE_KEY, recoveryGate.observer)
+    ;(ctx as unknown as { provide(key: string, value: unknown): void }).provide(
+      RECOVERY_GATE_REPORTER_REGISTRY_KEY,
+      Object.freeze({ registerOwner: recoveryGate.registerOwner }),
+    )
     ctx.effect(() => () => {
       disposeView()
       if (ownsGate) recoveryGate.dispose()

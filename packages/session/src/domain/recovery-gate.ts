@@ -63,8 +63,9 @@ const DEGRADABLE_STAGES: ReadonlySet<RestartRecoveryStageV1> = new Set([
 
 const SENSITIVE_KEY_RE = /secret|token|password|passwd|apikey|api_key|auth|cookie|credential/i
 const SECRET_VALUE_RE =
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|\bsk-[A-Za-z0-9_-]{8,}|\b(?:token|api_key|apikey|secret|password)\s*[=:]\s*[^\s,;]+/gi
-const LOCAL_PATH_RE = /(?:\/Users\/|\/home\/|\/Volumes\/)[^\s"'`]+/g
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|\bsk-[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\b\d{6,}:[A-Za-z0-9_-]{30,}\b|\b(?:token|api_key|apikey|secret|password)\s*[=:]\s*[^\s,;]+/gi
+const LOCAL_PATH_RE =
+  /(?:\/Users\/|\/home\/|\/Volumes\/|\/root\/|\/tmp\/|\/private\/var\/folders\/)[^\s"'`]+|[A-Za-z]:\\Users\\[^\s"'`]+/g
 const MAX_STRING_LEN = 240
 
 function redactString(raw: string): string {
@@ -79,13 +80,15 @@ function redactValue(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value
   if (typeof value === 'string') return redactString(value)
   if (typeof value === 'number' || typeof value === 'boolean') return value
-  if (Array.isArray(value)) return value.slice(0, 32).map((item) => redactValue(item, depth + 1))
+  if (Array.isArray(value)) {
+    return Object.freeze(value.slice(0, 32).map((item) => redactValue(item, depth + 1)))
+  }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       out[k] = SENSITIVE_KEY_RE.test(k) ? '[REDACTED]' : redactValue(v, depth + 1)
     }
-    return out
+    return Object.freeze(out)
   }
   return String(value)
 }
@@ -152,15 +155,22 @@ export function createRecoveryGate(options: { readonly now?: () => IsoTimestamp 
       completeSeq: s.completeSeq,
       startedAt: s.startedAt,
       completedAt: s.completedAt,
-      ...(s.detail ? { detail: { ...s.detail } } : {}),
+      ...(s.detail ? { detail: structuredClone(s.detail) } : {}),
     }
   }
 
   const emitTransition = (event: RecoveryStageTransitionV1): void => {
-    transitions.push(event)
+    const stored: RecoveryStageTransitionV1 = Object.freeze({
+      ...event,
+      ...(event.detail ? { detail: structuredClone(event.detail) } : {}),
+    })
+    transitions.push(stored)
     for (const listener of Array.from(listeners)) {
       try {
-        listener(event)
+        listener({
+          ...stored,
+          ...(stored.detail ? { detail: structuredClone(stored.detail) } : {}),
+        })
       } catch {
         // Isolate throwing observer subscribers so recovery gating is never disrupted.
       }
@@ -209,7 +219,10 @@ export function createRecoveryGate(options: { readonly now?: () => IsoTimestamp 
     snapshot(): RecoveryGateSnapshotV1 {
       return {
         stages: RESTART_RECOVERY_STAGES.map((stage) => toPublicRecord(stage)),
-        transitions: transitions.map((t) => ({ ...t, ...(t.detail ? { detail: { ...t.detail } } : {}) })),
+        transitions: transitions.map((t) => ({
+          ...t,
+          ...(t.detail ? { detail: structuredClone(t.detail) } : {}),
+        })),
       }
     },
 

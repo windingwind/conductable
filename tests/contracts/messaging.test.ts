@@ -642,7 +642,11 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       logger: { warn: () => {} },
     } as unknown as Context
 
-    applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+    applyMessagingPlugin(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      allowStandaloneWithoutGate: true,
+    })
     const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
     const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
     const received: OutboundDeliveryV1[] = []
@@ -708,6 +712,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       dbPath: ':memory:',
       pollIntervalMs: 10,
       retryDelayMs: 25,
+      allowStandaloneWithoutGate: true,
       isTargetRunning: () => targetRunning,
       getTurnTrigger: () => activeTrigger,
     })
@@ -1569,6 +1574,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     applyMessagingPlugin(fakeCtx, {
       dbPath: ':memory:',
       pollIntervalMs: 10,
+      allowStandaloneWithoutGate: true,
       revalidateSender: () => new Set(),
       lookupActiveBindings: () => [{ id: 'b_p', participantId: 'owner', endpointRef: 'plug-ep:acc1', primary: true, epoch: 1, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never }],
     })

@@ -48,12 +48,29 @@ export interface MessagingPluginConfig {
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly isTargetRunning?: TargetRunningProbe
   readonly revalidateSender?: SenderRevalidator
-  /** Explicit opt-in for isolated tests running without `conductableRecoveryGateV1` (ADR-0012 §2). */
+  /**
+   * Explicit opt-in for isolated standalone tests running without `conductableRecoveryGateV1`
+   * (ADR-0012 §2). Defaults to `false` (fail closed when gate is absent).
+   */
   readonly allowStandaloneWithoutGate?: boolean
-  /** When true, fail closed (do not arm the delivery worker) if `conductableRecoveryGateV1` is absent. */
-  readonly requireRecoveryGate?: boolean
   /** Optional Stage 5 reporter handle invoked around the initial reconciliation + drain pass. */
   readonly recoveryReporter?: MessagingRecoveryReporter
+}
+
+const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
+
+interface InternalRecoveryReporterRegistry {
+  readonly registerOwner: (
+    ownerId: string,
+    stages: readonly ['outbox'],
+  ) => {
+    start(stage: 'outbox', detail?: Readonly<Record<string, unknown>>): void
+    complete(
+      stage: 'outbox',
+      outcome: 'ready' | 'failed',
+      detail?: Readonly<Record<string, unknown>>,
+    ): void
+  }
 }
 
 export {
@@ -92,11 +109,14 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     const abortController = new AbortController()
     const repository = new MessagingRepository(db, undefined, events => notifyEvents?.(events))
 
+    const MAX_DRAIN_PASS_STEPS = 256
     const drainDueWork = async (): Promise<void> => {
-      for (;;) {
+      for (let step = 0; step < MAX_DRAIN_PASS_STEPS; step += 1) {
         if (stopped) break
         const outcome = await runtime.worker.processOnce()
-        if (outcome.kind === 'idle' || outcome.kind === 'deferred') break
+        if (outcome.kind === 'idle') break
+        // `deferred` moves the parked delivery's `nextAttemptAt` into the future, so continue
+        // visiting remaining eligible due items within this bounded pass.
       }
     }
 
@@ -134,36 +154,64 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     notifyEvents = runtime.notifyInboxEvents
 
     const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
-    if (gate && !config?.allowStandaloneWithoutGate) {
-      // ADR-0012 Stage 5: wait for Stage 4 (`native-snapshot-reconcile`), run reconcileInDoubt +
-      // initial drain pass over eligible due restored work, report Stage 5 ready, then arm timer.
-      draining = (async () => {
-        try {
-          const stage4 = await gate.waitFor('native-snapshot-reconcile', { signal: abortController.signal })
-          if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
-          config?.recoveryReporter?.startOutbox()
-          await runtime.worker.reconcileInDoubt()
-          await drainDueWork()
-          if (stopped) return
-          config?.recoveryReporter?.completeOutbox('ready')
-          armWorkerLoop()
-        } catch (err) {
-          if (!stopped) {
-            config?.recoveryReporter?.completeOutbox('failed', {
-              error: err instanceof Error ? err.name : 'unknown',
-            })
-            ctx.logger?.warn?.(
-              `conductable-messaging Stage 5 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
-            )
-          }
-        } finally {
-          draining = undefined
-        }
-      })()
-    } else if (config?.requireRecoveryGate && !config?.allowStandaloneWithoutGate) {
-      ctx.logger?.warn?.('conductable-messaging failed closed: conductableRecoveryGateV1 is absent')
-    } else {
+    if (config?.allowStandaloneWithoutGate) {
       armWorkerLoop()
+    } else if (gate) {
+      // ADR-0012 §2: messaging MUST register as a counted Stage 5 owner before Stage 5 can complete.
+      let reporter = config?.recoveryReporter
+      if (!reporter) {
+        const internalRegistry = (
+          ctx as unknown as { get(key: string): InternalRecoveryReporterRegistry | undefined }
+        ).get(RECOVERY_GATE_REPORTER_REGISTRY_KEY)
+        if (internalRegistry) {
+          const handle = internalRegistry.registerOwner('conductable-messaging', ['outbox'])
+          reporter = {
+            startOutbox: () => handle.start('outbox'),
+            completeOutbox: (outcome, detail) => handle.complete('outbox', outcome, detail),
+          }
+        }
+      }
+      if (!reporter) {
+        ctx.logger?.warn?.(
+          'conductable-messaging failed closed: conductableRecoveryGateV1 is present without a Stage 5 reporter handle',
+        )
+      } else {
+        const boundReporter = reporter
+        // ADR-0012 Stage 5: wait for Stage 4 (`native-snapshot-reconcile`), run reconcileInDoubt +
+        // initial drain pass over eligible due restored work, report Stage 5 ready, then arm timer.
+        draining = (async () => {
+          try {
+            const stage4 = await gate.waitFor('native-snapshot-reconcile', { signal: abortController.signal })
+            if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
+            boundReporter.startOutbox()
+            await runtime.worker.reconcileInDoubt()
+            await drainDueWork()
+            if (stopped) return
+            boundReporter.completeOutbox('ready')
+            // ADR-0012 §1 row 5: wait for aggregate Stage 5 (`outbox`) readiness across all enabled
+            // Stage 5 owners (e.g., messaging + coordination) before arming the recurring timer.
+            const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
+            if (stopped || stage5.status !== 'ready') return
+            draining = undefined
+            armWorkerLoop()
+            kickDrain()
+          } catch (err) {
+            if (!stopped) {
+              boundReporter.completeOutbox('failed', {
+                error: err instanceof Error ? err.name : 'unknown',
+              })
+              ctx.logger?.warn?.(
+                `conductable-messaging Stage 5 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+              )
+            }
+          } finally {
+            draining = undefined
+          }
+        })()
+      }
+    } else {
+      // ADR-0012 §2: fail closed by default when conductableRecoveryGateV1 is absent.
+      ctx.logger?.warn?.('conductable-messaging failed closed: conductableRecoveryGateV1 is absent')
     }
 
     ctx.provide(MESSAGING_SERVICE_KEY, runtime.registry)
