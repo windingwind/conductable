@@ -197,7 +197,11 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         cwd: record.workspace.rootPath,
         ...(record.title !== null ? { title: record.title } : {}),
       })
-    } catch {
+    } catch (err) {
+      this.logger.warn('claude-provider persistPendingSession failed', {
+        nativeId: record.ref.nativeId,
+        reason: err instanceof Error ? err.name : 'unknown',
+      })
       return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Failed to persist native session identity.') }
     }
     this.store.set(record)
@@ -382,7 +386,11 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         readNativeTranscript: async (record) => {
           try {
             return { readable: true, entries: await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath) }
-          } catch {
+          } catch (err) {
+            this.logger.warn('claude-provider reconcile transcript read failed', {
+              nativeId: record.ref.nativeId,
+              reason: err instanceof Error ? err.name : 'unknown',
+            })
             return { readable: false, entries: [] }
           }
         },
@@ -480,7 +488,12 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
         onInitConfirmed: (rec) => {
           onInit?.()
-          void this.transport.clearPendingSession?.(rec.ref.nativeId).catch(() => undefined)
+          void this.transport.clearPendingSession?.(rec.ref.nativeId).catch((err: unknown) => {
+            this.logger.warn('claude-provider clearPendingSession failed', {
+              nativeId: rec.ref.nativeId,
+              reason: err instanceof Error ? err.name : 'unknown',
+            })
+          })
         },
       },
       record,
