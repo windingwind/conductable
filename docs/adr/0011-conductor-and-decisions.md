@@ -105,8 +105,13 @@ No package implementation code is included here.
   3. On `request.updated`, it refreshes metadata and `expiresAt` on the correlated pending Decision.
   4. On `request.closed`, it matches `(sessionRef.id, nativeRequestId, requestGeneration)` and
      reconciles all three terminal outcomes (`packages/api-v1/src/session/events.ts`):
-     - `status: 'resolved'`: reconciles `applyState` to `'applied'` if the decision was being applied
-       (or closes an externally resolved pending Decision without re-applying).
+     - `status: 'resolved'`: **never** marks `applyState: 'applied'` on its own (the event carries no
+       apply `requestId` or decision outcome and can be emitted externally before outbox dispatch).
+       Instead, it stops any queued redispatch and triggers reconciliation via
+       `session.query('commandStatus', { requestId: deterministicApplyRequestId(decisionId, revision) })`
+       under the same principal: only `state: 'completed'` transitions `applyState` to `'applied'`;
+       `NOT_FOUND` or `failed` records `applyState: 'not-applied'` (closed externally); `in-doubt`
+       records `applyState: 'in-doubt'`.
      - `status: 'expired'`: transitions a pending Decision to `status: 'expired'`,
        `applyState: 'not-applied'` (including direct expiry without any preceding `request.updated`).
      - `status: 'in-doubt'`: marks `applyState: 'in-doubt'` with no blind resend until reconciled.
@@ -118,10 +123,11 @@ No package implementation code is included here.
      `generation`, `actionDigest`, ownership, and `request.approval` / `request.question` capability)
      and returns a `ResultV1<SessionCommandReceiptV1>`.
   7. `@conductable/coordination` maps the receipt by `SessionCommandReceiptV1.state` (never treating
-     `dispatched` as `applied`):
+     `dispatched` or an uncorrelated `request.closed` event as `applied`):
      - `ok: true` with `state: 'reserved' | 'dispatched'`: keep `applyState: 'pending'`; confirm
-       completion via `session.query('commandStatus', { requestId: deterministicApplyRequestId(decisionId, revision) })`
-       under the **same principal** and/or the matching `request.closed` (`resolved`) event.
+       completion solely via `session.query('commandStatus', { requestId: deterministicApplyRequestId(decisionId, revision) })`
+       under the **same principal** reaching `state: 'completed'` (with `request.closed` acting only
+       as a reconciliation trigger, never as proof of apply).
      - `ok: true` with `state: 'completed'`: transition `applyState` to `'applied'`.
      - `ok: true` with `state: 'failed'` or `ok: false` (`EXPIRED` / `CONFLICT` / `NOT_FOUND` /
        `FORBIDDEN`): handle separately — do not retry against a new native request; mark Decision
@@ -204,7 +210,7 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
 
 | Layer | Location / command | Coverage | Requirements / scenarios |
 | --- | --- | --- | --- |
-| Contract | `tests/contracts/coordination-decisions.test.ts`, `tests/contracts/conductor.test.ts` (`pnpm test:contract`) | Strict DTO validation, `revision` CAS conflict, `actionDigest`/`generation` mismatch (`CONFLICT`/`EXPIRED`), idempotent `(namespace, requestId)` replay, `request.closed` (`resolved`/`expired`/`in-doubt`) without preceding `request.updated`, delayed settlement (`dispatched` -> `commandStatus` -> `completed`), serial escalation preserving `DecisionId`, multi-human domain routing, conductor-disabled operation | `R05` (`DEC-01`, `DEC-02`, `DEC-03`) |
+| Contract | `tests/contracts/coordination-decisions.test.ts`, `tests/contracts/conductor.test.ts` (`pnpm test:contract`) | Strict DTO validation, `revision` CAS conflict, `actionDigest`/`generation` mismatch (`CONFLICT`/`EXPIRED`), idempotent `(namespace, requestId)` replay, `request.closed` (`resolved`/`expired`/`in-doubt`) without preceding `request.updated`, external `request.closed` (`resolved`) before outbox dispatch (must stop redispatch and stay `not-applied`, never `applied`), delayed settlement (`dispatched` -> `commandStatus` -> `completed`), serial escalation preserving `DecisionId`, multi-human domain routing, conductor-disabled operation | `R05` (`DEC-01`, `DEC-02`, `DEC-03`) |
 | Security | `tests/security/decision-authz.test.ts` (`pnpm test:security`) | Forged approver, text-as-approval rejection, revoked binding before apply, stale generation callback, duplicate approval replay, missing `AuthorityAdapterV1` fail-closed (`UNAVAILABLE`) | `R05`, `R08` (`AUTH-01..03`, `DEC-02`) |
 | Deterministic E2E | `tests/e2e/e04-decisions-conductor.test.ts` (`pnpm test:e2e:fake`) | ≥2-level nested DSH conductor sessions + 2 distinct humans routed by domain; low-level handling vs multi-hop escalation with stable `DecisionId`; concurrent CAS; expiry/revocation; conductor disabled | `R05` (`DEC-01`, `DEC-02`, `DEC-03`, `E04`) |
 | Real Host | `tests/host/conductor-decisions/` (`pnpm test:host`) | Isolated `DSH_HOME` with `provider-dsh` (scripted model), `session.sqlite`, `coordination.sqlite`: R08 startup order (automation last), `SIGKILL` before/after commit and after `resolveRequest` dispatch before settlement (`dispatched` -> `commandStatus` `in-doubt` / `expired`), real native DSH conductor session | `R05`, `R08` (`DEC-03`, `REC-01`, `REC-02`, `E05`) |
