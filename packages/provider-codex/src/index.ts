@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   asProviderInstanceId,
   SESSION_SERVICE_KEY,
-  type SessionServiceV1,
+  type SessionRegistryV1,
 } from '@conductable/api-v1/session'
 import { CODEX_SUPPORTED_CAPABILITIES } from './domain/session-mapper.js'
 import { CodexRuntimeProvider } from './public/codex-provider.js'
@@ -47,10 +47,10 @@ export interface CodexPluginConfig {
 
 /** Activates the Codex App Server provider plugin and registers it with `conductableSessionV1`. */
 export function apply(ctx: Context, config: CodexPluginConfig = {}): void {
-  const sessionService = (ctx as unknown as Record<string, SessionServiceV1 | undefined>)[
+  const sessionRegistry = (ctx as unknown as Record<string, SessionRegistryV1 | undefined>)[
     SESSION_SERVICE_KEY
   ]
-  if (!sessionService) return
+  if (!sessionRegistry) return
 
   const providerId = asProviderInstanceId(config.providerInstanceId ?? 'codex:local')
   const provider = new CodexRuntimeProvider({
@@ -60,7 +60,7 @@ export function apply(ctx: Context, config: CodexPluginConfig = {}): void {
   })
 
   ctx.effect(() => {
-    const unregister = sessionService.register('provider', {
+    const unregister = sessionRegistry.register('provider', {
       id: providerId,
       apiRange: '^1.0.0',
       capabilities: CODEX_SUPPORTED_CAPABILITIES,
