@@ -20,7 +20,18 @@
  *   node scripts/compat/pack-rc-baseline.mjs [--ref <git-ref>] [--out <dir>] [--baseline <path>]
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildApiReport } from '../api-report.mjs'
@@ -467,8 +478,10 @@ export function verifyFrozenBaselineArtifacts(opts) {
 }
 
 /**
- * Verifies both the pre-compiled consumer SHA-256 and target tarball SHA-256, extracts the
- * tarball into `consumerDir/node_modules/<packageName>`, and runs the pre-compiled consumer
+ * Verifies both the pre-compiled consumer SHA-256 and target tarball SHA-256, stages ONLY the
+ * verified consumer entry and target tarball into a fresh isolated temporary execution directory
+ * (leaving `consumerDir` strictly read-only and preventing any stale `node_modules` in the
+ * retained directory from shadowing the target tarball), and runs the pre-compiled consumer
  * without recompilation.
  *
  * @param {{
@@ -484,7 +497,8 @@ export function runUnmodifiedConsumerAgainstTarball(opts) {
   if (!existsSync(opts.compiledEntry)) {
     throw new Error(`Pre-compiled consumer entry missing: ${opts.compiledEntry}`)
   }
-  const actualConsumerSha = sha256Hex(readFileSync(opts.compiledEntry))
+  const consumerBytes = readFileSync(opts.compiledEntry)
+  const actualConsumerSha = sha256Hex(consumerBytes)
   if (actualConsumerSha !== opts.expectedConsumerSha256) {
     throw new Error(
       `Pre-compiled consumer SHA-256 mismatch (must not recompile): expected ${opts.expectedConsumerSha256}, got ${actualConsumerSha}`,
@@ -494,9 +508,32 @@ export function runUnmodifiedConsumerAgainstTarball(opts) {
   if (actualTarSha !== opts.expectedTarballSha256) {
     throw new Error(`Tarball SHA-256 mismatch: expected ${opts.expectedTarballSha256}, got ${actualTarSha}`)
   }
-  extractTarballToNodeModules(opts.tarballPath, opts.consumerDir, opts.packageName ?? '@conductable/api-v1')
-  const stdout = execFileSync(process.execPath, [opts.compiledEntry], { cwd: opts.consumerDir, encoding: 'utf8' })
-  return JSON.parse(stdout)
+
+  let moduleType = 'module'
+  const consumerPkgPath = join(opts.consumerDir, 'package.json')
+  if (existsSync(consumerPkgPath)) {
+    const parsedPkg = JSON.parse(readFileSync(consumerPkgPath, 'utf8'))
+    if (typeof parsedPkg?.type === 'string' && parsedPkg.type.length > 0) {
+      moduleType = parsedPkg.type
+    }
+  }
+
+  const execDir = mkdtempSync(join(tmpdir(), 'conductable-comp01-run-'))
+  try {
+    mkdirSync(join(execDir, 'dist'), { recursive: true })
+    writeFileSync(
+      join(execDir, 'package.json'),
+      `${JSON.stringify({ name: 'comp01-staged-consumer', private: true, type: moduleType }, null, 2)}\n`,
+      'utf8',
+    )
+    const stagedEntry = join(execDir, 'dist/consumer.js')
+    writeFileSync(stagedEntry, consumerBytes)
+    extractTarballToNodeModules(opts.tarballPath, execDir, opts.packageName ?? '@conductable/api-v1')
+    const stdout = execFileSync(process.execPath, [stagedEntry], { cwd: execDir, encoding: 'utf8' })
+    return JSON.parse(stdout)
+  } finally {
+    rmSync(execDir, { recursive: true, force: true })
+  }
 }
 
 function parseCliArgs(argv) {

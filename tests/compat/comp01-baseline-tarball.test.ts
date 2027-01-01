@@ -13,7 +13,8 @@
  *   containing the original retained tarball and pre-compiled consumer. Performs zero
  *   compilation and fails closed if any retained artifact or pin is missing or changed.
  */
-import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -221,10 +222,20 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
   it('verifies retained frozen RC artifacts with zero compilation and fails closed when pins or retained artifacts are missing or altered', () => {
     const standin = loadComp01Baseline(REPO_ROOT)
 
-    // Negative control: flipping isRealFrozenRc=true on the stand-in without pinned hashes fails validation.
+    // Negative controls: explicitly clear each pin so these remain valid negative fixtures even
+    // after comp01-baseline.json is populated with real frozen RC hashes.
     expect(() =>
-      validateComp01Baseline({ ...standin, isRealFrozenRc: true }, 'missing-pins-control'),
+      validateComp01Baseline(
+        { ...standin, isRealFrozenRc: true, pinnedTarballSha256: null, pinnedConsumerSha256: null },
+        'missing-tarball-pin-control',
+      ),
     ).toThrow(/requires 64-hex "pinnedTarballSha256"/)
+    expect(() =>
+      validateComp01Baseline(
+        { ...standin, isRealFrozenRc: true, pinnedTarballSha256: 'a'.repeat(64), pinnedConsumerSha256: null },
+        'missing-consumer-pin-control',
+      ),
+    ).toThrow(/requires 64-hex "pinnedConsumerSha256"/)
 
     // Negative control: isRealFrozenRc=true with source-rebuilt flag (usedRetainedFrozenArtifacts=false) cannot emit PASS.
     expect(() =>
@@ -268,7 +279,9 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
       verifyFrozenBaselineArtifacts({ baselineDir: undefined, baseline: frozenDescriptor }),
     ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
 
-    // Positive frozen path: verifies retained artifacts with zero compilation and runs against current tarball.
+    // Positive frozen path: verifies retained artifacts with zero compilation, keeps retained
+    // consumerDir strictly untouched, and runs against current tarball in a fresh staged dir.
+    rmSync(join(frozenBuild.consumerDir, 'node_modules'), { recursive: true, force: true })
     const verifiedFrozen = verifyFrozenBaselineArtifacts({
       baselineDir: frozenDir,
       baseline: frozenDescriptor,
@@ -284,7 +297,36 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     }) as ConsumerOutput
     expect(frozenOut.major).toBe(1)
     expect(frozenOut.acceptedOk).toBe(true)
+    expect(existsSync(join(verifiedFrozen.consumerDir, 'node_modules'))).toBe(false)
     expect(resolveComp01Status({ baseline: frozenDescriptor, usedRetainedFrozenArtifacts: true })).toBe('PASS')
+
+    // Negative control: a stale baseline installation under retained consumer/dist/node_modules
+    // MUST NOT shadow a broken candidate tarball that removes the ./session export.
+    extractTarballToNodeModules(
+      verifiedFrozen.tarballPath,
+      join(verifiedFrozen.consumerDir, 'dist'),
+      frozenDescriptor.packageName,
+    )
+    const brokenTarStage = join(candidateDir, 'broken-candidate')
+    mkdirSync(brokenTarStage, { recursive: true })
+    execFileSync('tar', ['-xzf', currentTar.tarballPath, '-C', brokenTarStage])
+    const brokenPkgPath = join(brokenTarStage, 'package/package.json')
+    const brokenPkg = JSON.parse(readFileSync(brokenPkgPath, 'utf8')) as { exports: Record<string, unknown> }
+    delete brokenPkg.exports['./session']
+    writeFileSync(brokenPkgPath, `${JSON.stringify(brokenPkg, null, 2)}\n`, 'utf8')
+    const brokenTarPath = join(candidateDir, 'broken-missing-session.tgz')
+    execFileSync('tar', ['-czf', brokenTarPath, '-C', brokenTarStage, 'package'])
+    const brokenTarSha = sha256Hex(readFileSync(brokenTarPath))
+    expect(() =>
+      runUnmodifiedConsumerAgainstTarball({
+        consumerDir: verifiedFrozen.consumerDir,
+        compiledEntry: verifiedFrozen.compiledEntry,
+        expectedConsumerSha256: frozenDescriptor.pinnedConsumerSha256!,
+        tarballPath: brokenTarPath,
+        expectedTarballSha256: brokenTarSha,
+        packageName: frozenDescriptor.packageName,
+      }),
+    ).toThrow(/ERR_PACKAGE_PATH_NOT_EXPORTED/)
 
     // Negative control: if consumer JS is re-emitted/modified AND the directory's local manifest +
     // SHA256SUMS are rewritten to match, independently pinned pinnedConsumerSha256 STILL rejects it.
