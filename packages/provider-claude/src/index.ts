@@ -78,6 +78,16 @@ function createCordisLogger(ctx: Context): ClaudeLogger {
 export { ClaudeRuntimeProvider } from './public/claude-provider.js'
 export { ClaudeSdkTransport } from './infra/sdk-transport.js'
 export {
+  CLAUDE_RECONCILE_PHASES,
+  reconcilePendingRequest,
+  type ClaudePendingRequestResolution,
+  type ClaudeReconcilePhase,
+  type ClaudeReconciledPendingRequest,
+  type ClaudeRestartReconcileInput,
+  type ClaudeRestartReconcileReport,
+  type ClaudeTranscriptSnapshot,
+} from './domain/restart-reconcile.js'
+export {
   CLAUDE_PROVIDER_VERSION,
   CLAUDE_RUNTIME_VERSION,
   CLAUDE_SUPPORTED_CAPABILITIES,
