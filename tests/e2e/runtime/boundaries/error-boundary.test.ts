@@ -319,7 +319,7 @@ describe('M2 runtime joint gate: audit m4 error boundaries', () => {
         expect(capStrErr).toEqual({ code: 'UNAVAILABLE', message: 'internal error' })
         assertNoSecretLeak(capStrErr, FORBIDDEN_SNIPPETS, 'capabilities non-Error')
 
-        // 3. Command execute throwing native RPC Error -> IN_DOUBT with fixed message, zero leak in receipt/ledger/events.
+        // 3. Command execute throwing native RPC Error -> IN_DOUBT with exact fixed fallback message, zero leak.
         throwMode = 'rpc-error'
         const sendRpc = unwrapOk(
           await owner.session.command('send', {
@@ -329,7 +329,10 @@ describe('M2 runtime joint gate: audit m4 error boundaries', () => {
           }),
         )
         expect(sendRpc.state).toBe('in-doubt')
-        expect(sendRpc.error?.code).toBe('IN_DOUBT')
+        expect(sendRpc.error).toEqual({
+          code: 'IN_DOUBT',
+          message: "Uncertain outcome for 'send'; reconcile via snapshot",
+        })
         assertNoSecretLeak(sendRpc, FORBIDDEN_SNIPPETS, 'send RPC receipt')
 
         // 4. Command execute throwing spoofed DTO with extra fields -> failed with fixed UNAVAILABLE fallback, zero secret leak.

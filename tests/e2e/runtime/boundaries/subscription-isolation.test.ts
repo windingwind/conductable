@@ -106,8 +106,10 @@ describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
 
       const aliceEvents: OrganizationChangeEventV1[] = []
       const bobEvents: OrganizationChangeEventV1[] = []
+      let orgThrowCalls = 0
 
       const unsubThrowing = alice.organization.subscribe(() => {
+        orgThrowCalls += 1
         throw new Error('throwing org listener must be isolated')
       })
       const unsubAlice = alice.organization.subscribe(ev => aliceEvents.push(ev))
@@ -125,6 +127,7 @@ describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
         )
         await flushAsync()
 
+        expect(orgThrowCalls).toBeGreaterThanOrEqual(1)
         expect(aliceEvents.some(e => e.kind === 'committed' && e.requestId === 'm1-org-mut-1')).toBe(true)
         expect(bobEvents.some(e => e.kind === 'committed' && e.requestId === 'm1-org-mut-1')).toBe(true)
 
@@ -210,9 +213,11 @@ describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
 
       const aliceEvents: InboxEventV1[] = []
       const bobEvents: InboxEventV1[] = []
+      let msgThrowCalls = 0
 
       // Throwing sibling subscriber on Alice must not disrupt Alice's healthy subscriber or Bob's.
       const unsubAliceThrowing = alice.messaging.subscribe({ after: asCursor('seq:0') }, () => {
+        msgThrowCalls += 1
         throw new Error('throwing inbox listener should be isolated')
       })
       const unsubAlice = alice.messaging.subscribe({ after: asCursor('seq:0') }, ev => aliceEvents.push(ev))
@@ -221,16 +226,15 @@ describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
       try {
         await flushAsync()
 
-        // Replay isolation: Alice receives only preAlice (not preBob and not preAliceUnauthorizedScope).
-        expect(aliceEvents.map(deliveryIdOf)).toContain(preAlice.deliveryId)
-        expect(aliceEvents.some(e => deliveryIdOf(e) === preBob.deliveryId)).toBe(false)
-        expect(aliceEvents.some(e => deliveryIdOf(e) === preAliceUnauthorizedScope.deliveryId)).toBe(false)
+        // Complete replay-set isolation: Alice sees ONLY preAlice (never preBob or preAliceUnauthorizedScope),
+        // and Bob sees ONLY preBob (never preAlice and never preAliceUnauthorizedScope even though it is in scope_b).
+        expect(msgThrowCalls).toBeGreaterThanOrEqual(1)
+        expect(aliceEvents.map(deliveryIdOf)).toEqual([preAlice.deliveryId])
+        expect(bobEvents.map(deliveryIdOf)).toEqual([preBob.deliveryId])
+        expect(aliceEvents.map(deliveryIdOf)).not.toContain(preAliceUnauthorizedScope.deliveryId)
+        expect(bobEvents.map(deliveryIdOf)).not.toContain(preAliceUnauthorizedScope.deliveryId)
 
-        // Bob receives only preBob (never preAlice).
-        expect(bobEvents.map(deliveryIdOf)).toContain(preBob.deliveryId)
-        expect(bobEvents.some(e => deliveryIdOf(e) === preAlice.deliveryId)).toBe(false)
-
-        // Live stream isolation: send live messages to Alice and Bob.
+        // Live stream isolation: send to Alice in scope_a, Bob in scope_b, AND Alice in unauthorized scope_b.
         const liveAlice = unwrapOk(
           await owner.messaging.command('send', {
             requestId: asRequestId('m1-live-alice'),
@@ -251,15 +255,26 @@ describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
             delivery: 'inbox',
           }),
         )
+        const liveAliceUnauthorizedScope = unwrapOk(
+          await owner.messaging.command('send', {
+            requestId: asRequestId('m1-live-alice-unauth-scope'),
+            to: 'p_alice',
+            scopeId: 'scope_b',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'live unauthorized scope for alice' }],
+            delivery: 'inbox',
+          }),
+        )
         while ((await stack.msgRuntime.worker.processOnce()).kind !== 'idle') {
           // Drain live deliveries.
         }
         await flushAsync()
 
-        expect(aliceEvents.some(e => deliveryIdOf(e) === liveAlice.deliveryId)).toBe(true)
-        expect(aliceEvents.some(e => deliveryIdOf(e) === liveBob.deliveryId)).toBe(false)
-        expect(bobEvents.some(e => deliveryIdOf(e) === liveBob.deliveryId)).toBe(true)
-        expect(bobEvents.some(e => deliveryIdOf(e) === liveAlice.deliveryId)).toBe(false)
+        // Complete live+replay sets: liveAliceUnauthorizedScope reaches NEITHER Alice (no scope_b read) NOR Bob (wrong recipient).
+        expect(aliceEvents.map(deliveryIdOf)).toEqual([preAlice.deliveryId, liveAlice.deliveryId])
+        expect(bobEvents.map(deliveryIdOf)).toEqual([preBob.deliveryId, liveBob.deliveryId])
+        expect(aliceEvents.some(e => deliveryIdOf(e) === liveAliceUnauthorizedScope.deliveryId)).toBe(false)
+        expect(bobEvents.some(e => deliveryIdOf(e) === liveAliceUnauthorizedScope.deliveryId)).toBe(false)
 
         // Binding invalidation: revoke Alice's binding -> subsequent messages to Alice do not reach old subscriber.
         const aliceCountBeforeRevoke = aliceEvents.length
@@ -324,54 +339,81 @@ describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
 
       const aliceSettled: RuntimeEventV1[] = []
       const bobSettled: RuntimeEventV1[] = []
+      const aliceObserved: RuntimeEventV1[] = []
+      const bobObserved: RuntimeEventV1[] = []
+      let sessThrowCalls = 0
 
       const unsubThrowing = alice.session.subscribe({ kinds: ['command.settled'] }, () => {
+        sessThrowCalls += 1
         throw new Error('throwing session listener must be isolated')
       })
       const unsubAlice = alice.session.subscribe({ kinds: ['command.settled'] }, ev => aliceSettled.push(ev))
       const unsubBob = bob.session.subscribe({ kinds: ['command.settled'] }, ev => bobSettled.push(ev))
+      const unsubAliceObs = alice.session.subscribe({ kinds: ['session.observed'] }, ev => aliceObserved.push(ev))
+      const unsubBobObs = bob.session.subscribe({ kinds: ['session.observed'] }, ev => bobObserved.push(ev))
 
       try {
         unwrapOk(await alice.session.command('send', { sessionId: s1, requestId: asRequestId('m1-send-alice'), content: 'a' }))
         unwrapOk(await bob.session.command('send', { sessionId: s2, requestId: asRequestId('m1-send-bob'), content: 'b' }))
         await flushAsync()
 
-        // Namespace isolation: Alice sees ONLY her command.settled, Bob sees ONLY his.
+        // Namespace isolation: Alice sees ONLY her command.settled, Bob sees ONLY his; throwing listener ran and was isolated.
+        expect(sessThrowCalls).toBe(1)
         expect(aliceSettled.map(e => (e.kind === 'command.settled' ? e.requestId : ''))).toEqual(['m1-send-alice'])
         expect(bobSettled.map(e => (e.kind === 'command.settled' ? e.requestId : ''))).toEqual(['m1-send-bob'])
 
-        // Binding invalidation: revoke Alice -> Alice receives zero further session events, Bob continues working.
-        const aliceAllEvents: RuntimeEventV1[] = []
-        const unsubAliceAll = alice.session.subscribe({}, ev => aliceAllEvents.push(ev))
-        try {
-          unwrapOk(
-            await owner.organization.command('revoke', {
-              requestId: asRequestId('m1-revoke-alice-sess'),
-              target: { kind: 'binding', bindingId: aliceBindingId },
-            }),
-          )
-          unwrapOk(
-            await bob.session.command('send', {
-              sessionId: s2,
-              requestId: asRequestId('m1-send-bob-2'),
-              content: 'b2',
-            }),
-          )
-          await flushAsync()
+        // Positive control BEFORE revocation: a session.observed event is delivered to BOTH Alice and Bob.
+        const preRevokeSession = unwrapOk(
+          await owner.session.command('create', {
+            providerInstanceId: prov.providerId,
+            requestId: asRequestId('m1-obs-before-revoke'),
+            title: 'Observed before Alice revoke',
+          }),
+        ).sessionId
+        if (!preRevokeSession) throw new Error('expected preRevokeSession')
+        await flushAsync()
 
-          expect(aliceAllEvents).toHaveLength(0)
-          expect(aliceSettled).toHaveLength(1)
-          expect(bobSettled.map(e => (e.kind === 'command.settled' ? e.requestId : ''))).toEqual([
-            'm1-send-bob',
-            'm1-send-bob-2',
-          ])
-        } finally {
-          unsubAliceAll()
-        }
+        expect(aliceObserved.some(e => e.kind === 'session.observed' && e.observation.ref.id === preRevokeSession)).toBe(true)
+        expect(bobObserved.some(e => e.kind === 'session.observed' && e.observation.ref.id === preRevokeSession)).toBe(true)
+
+        // Binding invalidation: revoke Alice -> Alice receives ZERO further session.observed events while Bob receives the new one.
+        const aliceObsBeforeRevoke = aliceObserved.length
+        unwrapOk(
+          await owner.organization.command('revoke', {
+            requestId: asRequestId('m1-revoke-alice-sess'),
+            target: { kind: 'binding', bindingId: aliceBindingId },
+          }),
+        )
+        const postRevokeSession = unwrapOk(
+          await owner.session.command('create', {
+            providerInstanceId: prov.providerId,
+            requestId: asRequestId('m1-obs-after-revoke'),
+            title: 'Observed after Alice revoke',
+          }),
+        ).sessionId
+        if (!postRevokeSession) throw new Error('expected postRevokeSession')
+        unwrapOk(
+          await bob.session.command('send', {
+            sessionId: s2,
+            requestId: asRequestId('m1-send-bob-2'),
+            content: 'b2',
+          }),
+        )
+        await flushAsync()
+
+        expect(aliceObserved).toHaveLength(aliceObsBeforeRevoke)
+        expect(bobObserved.some(e => e.kind === 'session.observed' && e.observation.ref.id === postRevokeSession)).toBe(true)
+        expect(aliceSettled).toHaveLength(1)
+        expect(bobSettled.map(e => (e.kind === 'command.settled' ? e.requestId : ''))).toEqual([
+          'm1-send-bob',
+          'm1-send-bob-2',
+        ])
       } finally {
         unsubThrowing()
         unsubAlice()
         unsubBob()
+        unsubAliceObs()
+        unsubBobObs()
       }
     } finally {
       prov.dispose()
