@@ -3,16 +3,19 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  DIRECTIVE_10_JOINT_GATES,
+  evaluateJointGates,
   extractFilesFromOutput,
   laneFromBranch,
   orderPrsForIntegration,
   ownerForFile,
   parseVitestFailures,
+  parseVitestFileStats,
   renderDryRunReport,
   runIcDryRun,
   sessionForLane,
@@ -420,6 +423,163 @@ describe('runIcDryRun end-to-end throwaway worktree', () => {
       assert.equal(result.merges[2]?.status, 'conflict')
       assert.deepEqual(result.merges[2]?.conflictFiles, ['multi.txt'])
       assert.deepEqual(result.merges[2]?.conflictPairs, ['lane/L3-p7 <-> lane/L1-p5'])
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('directive §10 joint gate evaluation (--gates)', () => {
+  it('defines all 8 directive §10 joint gates (JG-01..JG-08)', () => {
+    assert.deepEqual(
+      DIRECTIVE_10_JOINT_GATES.map(g => g.id),
+      ['JG-01', 'JG-02', 'JG-03', 'JG-04', 'JG-05', 'JG-06', 'JG-07', 'JG-08'],
+    )
+    for (const gate of DIRECTIVE_10_JOINT_GATES) {
+      assert.ok(gate.tests.length > 0, `${gate.id} must map to at least one test`)
+    }
+  })
+
+  it('reports PASS, FAIL, NOT_VERIFIED, and MISSING accurately', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ic-dryrun-gates-'))
+    try {
+      const touch = rel => {
+        const full = join(dir, rel)
+        mkdirSync(dirname(full), { recursive: true })
+        writeFileSync(full, '// fixture\n')
+      }
+      touch('tests/e2e/pass.test.ts')
+      touch('tests/e2e/fail.test.ts')
+      touch('tests/host/not-run.test.ts')
+      touch('tests/e2e/skipped.test.ts')
+
+      const reportPath = join(dir, 'vitest-e2e.json')
+      writeFileSync(reportPath, JSON.stringify({
+        testResults: [
+          {
+            name: join(dir, 'tests/e2e/pass.test.ts'),
+            status: 'passed',
+            assertionResults: [{ status: 'passed', fullName: 'ok' }],
+          },
+          {
+            name: join(dir, 'tests/e2e/fail.test.ts'),
+            status: 'failed',
+            assertionResults: [{ status: 'failed', fullName: 'boom' }],
+          },
+          {
+            name: join(dir, 'tests/e2e/skipped.test.ts'),
+            status: 'passed',
+            assertionResults: [
+              { status: 'passed', fullName: 'ok' },
+              { status: 'skipped', fullName: 'skip' },
+            ],
+          },
+        ],
+      }))
+
+      const fileStats = parseVitestFileStats(reportPath, dir, 'test:e2e:fake')
+      const results = evaluateJointGates({
+        worktreeDir: dir,
+        fileStats,
+        executedSuites: new Set(['test:e2e:fake']),
+        failedSuites: new Set(['test:e2e:fake']),
+        gates: [
+          { id: 'G-PASS', name: 'Passing gate', tests: [{ suite: 'test:e2e:fake', file: 'tests/e2e/pass.test.ts' }] },
+          {
+            id: 'G-FAIL',
+            name: 'Failing gate (FAIL beats NOT_RUN and MISSING)',
+            tests: [
+              { suite: 'test:e2e:fake', file: 'tests/e2e/fail.test.ts' },
+              { suite: 'test:host', file: 'tests/host/not-run.test.ts' },
+              { suite: 'test:e2e:fake', file: 'tests/e2e/missing.test.ts' },
+            ],
+          },
+          {
+            id: 'G-NV-HOST',
+            name: 'Not verified due to unrun host suite',
+            tests: [
+              { suite: 'test:e2e:fake', file: 'tests/e2e/pass.test.ts' },
+              { suite: 'test:host', file: 'tests/host/not-run.test.ts' },
+            ],
+          },
+          {
+            id: 'G-NV-SKIP',
+            name: 'Not verified due to skipped assertion',
+            tests: [{ suite: 'test:e2e:fake', file: 'tests/e2e/skipped.test.ts' }],
+          },
+          {
+            id: 'G-MISSING',
+            name: 'Missing test file',
+            tests: [
+              { suite: 'test:e2e:fake', file: 'tests/e2e/pass.test.ts' },
+              { suite: 'test:e2e:fake', file: 'tests/e2e/does-not-exist.test.ts' },
+            ],
+          },
+        ],
+      })
+
+      assert.deepEqual(
+        results.map(r => [r.id, r.status]),
+        [
+          ['G-PASS', 'PASS'],
+          ['G-FAIL', 'FAIL'],
+          ['G-NV-HOST', 'NOT_VERIFIED'],
+          ['G-NV-SKIP', 'NOT_VERIFIED'],
+          ['G-MISSING', 'MISSING'],
+        ],
+      )
+
+      const md = renderDryRunReport({
+        baseRef: 'origin/integration/m2',
+        baseSha: '1111111',
+        combinedHead: '2222222',
+        merges: [],
+        suites: [],
+        jointGates: results,
+      })
+      assert.match(md, /## Directive §10 Joint Gate Table/)
+      assert.match(md, /\| `G-PASS` \| Passing gate \| `test:e2e:fake` \|.*\| `PASS` \|/)
+      assert.match(md, /\| `G-FAIL` \|.*\| `FAIL` \|/)
+      assert.match(md, /\| `G-NV-HOST` \|.*\| `NOT_VERIFIED` \|/)
+      assert.match(md, /\| `G-MISSING` \|.*\| `MISSING` \|/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('evaluates joint gates inside the throwaway worktree when runIcDryRun({ gates: true }) is called', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'ic-dryrun-gates-e2e-'))
+    try {
+      gitIn(repo, 'init', '-b', 'integration/m2')
+      mkdirSync(join(repo, 'tests/e2e'), { recursive: true })
+      writeFileSync(join(repo, 'tests/e2e/sample.test.ts'), '// sample\n')
+      gitIn(repo, 'add', '.')
+      gitIn(repo, 'commit', '-m', 'base')
+
+      const result = runIcDryRun({
+        repoRoot: repo,
+        baseRef: 'integration/m2',
+        outputPath: 'docs/delivery/ic-dryrun.md',
+        skipFetch: true,
+        skipInstall: true,
+        gates: true,
+        prs: [],
+        checks: [],
+        jointGateSpecs: [
+          { id: 'JG-01', name: 'Sample exists', tests: [{ suite: 'test:e2e:fake', file: 'tests/e2e/sample.test.ts' }] },
+          { id: 'JG-02', name: 'Sample missing', tests: [{ suite: 'test:e2e:fake', file: 'tests/e2e/absent.test.ts' }] },
+        ],
+      })
+
+      assert.deepEqual(
+        result.jointGates?.map(g => [g.id, g.status]),
+        [
+          ['JG-01', 'NOT_VERIFIED'],
+          ['JG-02', 'MISSING'],
+        ],
+      )
+      const md = readFileSync(join(repo, 'docs/delivery/ic-dryrun.md'), 'utf8')
+      assert.match(md, /## Directive §10 Joint Gate Table/)
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
