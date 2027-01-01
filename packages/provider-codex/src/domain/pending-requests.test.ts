@@ -2,8 +2,9 @@
  * Unit tests for Codex pending request digesting, lossless wire ID encoding,
  * question-ID answer mapping, and permission-broadening refusal.
  */
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { nowIsoTimestamp } from '@conductable/api-v1/common'
+import { canonicalJson, nowIsoTimestamp } from '@conductable/api-v1/common'
 import { asProviderInstanceId } from '@conductable/api-v1/session'
 import type { ServerRequest } from '../infra/protocol/ServerRequest.js'
 import {
@@ -26,6 +27,13 @@ describe('pending-requests', () => {
     expect(d1).toBe(d2)
     expect(d1).not.toBe(d3)
     expect(d1).not.toBe(d4)
+
+    // Matches api-v1 RFC 8785 canonicalJson (UTF-16 code-unit order: 'B' precedes 'a').
+    const params = { a: 1, B: 2 }
+    const expectedHash = createHash('sha256')
+      .update(canonicalJson({ incarnationId: 'inc-1', method: 'm', params }))
+      .digest('hex')
+    expect(computeActionDigest('m', params, 'inc-1')).toBe(`sha256:${expectedHash}`)
   })
 
   it('losslessly distinguishes numeric and string wire RequestIds (B1)', () => {
