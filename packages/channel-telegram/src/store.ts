@@ -75,14 +75,15 @@ export class TelegramChannelStore {
     this.db.exec('PRAGMA synchronous = NORMAL;')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS outbound_correlations (
-        delivery_id TEXT PRIMARY KEY,
+        delivery_id TEXT NOT NULL,
         endpoint_ref TEXT NOT NULL,
         external_message_id TEXT,
         status TEXT NOT NULL,
         retryable INTEGER NOT NULL DEFAULT 0,
         error_code TEXT,
         reason TEXT,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (delivery_id, endpoint_ref)
       ) STRICT;
 
       CREATE TABLE IF NOT EXISTS inbound_dedupe (
@@ -99,14 +100,13 @@ export class TelegramChannelStore {
     `)
   }
 
-  /** Record or update an outbound delivery correlation entry. */
+  /** Record or update an outbound delivery correlation entry keyed by `(deliveryId, endpointRef)`. */
   recordCorrelation(row: OutboundCorrelationRow): void {
     this.db
       .prepare(
         `INSERT INTO outbound_correlations (delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(delivery_id) DO UPDATE SET
-           endpoint_ref = excluded.endpoint_ref,
+         ON CONFLICT(delivery_id, endpoint_ref) DO UPDATE SET
            external_message_id = excluded.external_message_id,
            status = excluded.status,
            retryable = excluded.retryable,
@@ -126,14 +126,14 @@ export class TelegramChannelStore {
       )
   }
 
-  /** Look up a persisted outbound delivery correlation by `deliveryId`. */
-  getCorrelation(deliveryId: string): OutboundCorrelationRow | undefined {
+  /** Look up a persisted outbound delivery correlation by `(deliveryId, endpointRef)`. */
+  getCorrelation(deliveryId: string, endpointRef: string): OutboundCorrelationRow | undefined {
     const raw = this.db
       .prepare(
         `SELECT delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, updated_at
-         FROM outbound_correlations WHERE delivery_id = ?`,
+         FROM outbound_correlations WHERE delivery_id = ? AND endpoint_ref = ?`,
       )
-      .get(deliveryId) as Record<string, unknown> | undefined
+      .get(deliveryId, endpointRef) as Record<string, unknown> | undefined
     if (!raw) return undefined
     return {
       deliveryId: String(raw['delivery_id']),
@@ -171,6 +171,32 @@ export class TelegramChannelStore {
            )`,
         )
         .run(excess)
+    }
+  }
+
+  /**
+   * Atomically record a processed inbound event ID and (optionally) advance a monotonic numeric
+   * cursor inside a single SQLite transaction. Called only after command dispatch succeeds.
+   */
+  recordInboundSuccess(
+    eventId: string,
+    requestId: string,
+    processedAt: number,
+    cursor?: { readonly key: string; readonly value: number },
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.recordInboundEvent(eventId, requestId, processedAt)
+      if (cursor !== undefined) {
+        const prev = Number(this.getCursor(cursor.key) ?? '-1')
+        if (cursor.value > prev) {
+          this.setCursor(cursor.key, String(cursor.value), processedAt)
+        }
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
     }
   }
 
