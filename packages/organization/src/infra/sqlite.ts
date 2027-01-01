@@ -10,6 +10,29 @@ import { closeSync, constants, mkdirSync, openSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { OrganizationError } from '../domain/errors.js'
+import {
+  collectOrganizationRowCounts,
+  createVerifiedOrganizationBackup,
+  restoreOrganizationBackup,
+  runOrganizationMigrations,
+  type OrganizationBackupSummary,
+  type OrganizationMigrationStep,
+} from './migration-backup.js'
+
+export {
+  collectOrganizationRowCounts,
+  createVerifiedOrganizationBackup,
+  restoreOrganizationBackup,
+  type OrganizationBackupSummary,
+  type OrganizationMigrationStep,
+}
+
+/** Optional migration overrides for opening the organization database. */
+export interface OpenOrganizationDbOptions {
+  readonly targetVersion?: number
+  readonly migrations?: readonly OrganizationMigrationStep[]
+  readonly onBackupCreated?: (summary: OrganizationBackupSummary) => void
+}
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const SCHEMA_VERSION = 2
@@ -165,30 +188,23 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   return cols.some(c => c.name === column)
 }
 
-function backupAndVerifyV1(db: DatabaseSync, dbPath: string): void {
-  if (dbPath === ':memory:') return
-  const backupPath = `${dbPath}.v1-${Date.now()}.bak`
-  const escaped = backupPath.replace(/'/g, "''")
-  db.exec(`VACUUM INTO '${escaped}'`)
-  const verifyDb = new DatabaseSync(backupPath, { readOnly: true })
-  try {
-    const check = verifyDb.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined
-    if (check?.quick_check !== 'ok') {
-      throw new OrganizationError('UNAVAILABLE', 'pre-migration organization DB backup verification failed')
-    }
-  } finally {
-    verifyDb.close()
-  }
-}
-
 function migrateV1ToV2(db: DatabaseSync): void {
   if (!hasColumn(db, 'idempotency_keys', 'payload_hash')) {
     db.exec("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
   }
 }
 
-/** Open and migrate the organization SQLite database; closes handle on any setup error. */
-export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'WAL'): DatabaseSync {
+const BUILTIN_ORGANIZATION_MIGRATIONS: readonly OrganizationMigrationStep[] = [
+  { toVersion: 2, apply: migrateV1ToV2 },
+]
+
+/** Open and migrate the organization SQLite database; takes a verified backup before any schema upgrade and rolls back on failure. */
+export function openOrganizationDb(
+  dbPath: string,
+  journalMode: JournalMode = 'WAL',
+  options?: OpenOrganizationDbOptions,
+): DatabaseSync {
+  const targetVersion = options?.targetVersion ?? SCHEMA_VERSION
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 })
     createOwnerOnlyFile(dbPath)
@@ -199,20 +215,21 @@ export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'W
     db.exec('PRAGMA busy_timeout = 5000')
     if (dbPath !== ':memory:') db.exec(`PRAGMA journal_mode = ${journalMode}`)
     const row = db.prepare('PRAGMA user_version').get() as { user_version: number }
-    if (row.user_version > SCHEMA_VERSION) {
+    if (row.user_version > targetVersion) {
       throw new OrganizationError('UNSUPPORTED', `unsupported organization schema version ${row.user_version}`)
     }
-    if (row.user_version === 0) {
+    let currentVersion = row.user_version
+    if (currentVersion === 0) {
       withTransaction(db, () => {
         applySchemaV1(db)
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       })
-    } else if (row.user_version === 1) {
-      backupAndVerifyV1(db, dbPath)
-      withTransaction(db, () => {
-        migrateV1ToV2(db)
-        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-      })
+      currentVersion = SCHEMA_VERSION
+    }
+    if (currentVersion < targetVersion) {
+      const steps = [...BUILTIN_ORGANIZATION_MIGRATIONS, ...(options?.migrations ?? [])]
+      const backup = runOrganizationMigrations(db, dbPath, currentVersion, targetVersion, steps)
+      if (backup) options?.onBackupCreated?.(backup)
     }
     return db
   } catch (err) {
