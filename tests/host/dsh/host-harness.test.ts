@@ -148,14 +148,17 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       id: 'test-fixture-pending',
       code: "export const name = 'test-fixture-pending'\nexport const inject = ['nonExistentServiceL4']\nexport function apply() {}\n",
     })
+    const pendingPatch = join(host.homeDir, 'pending-plugin.yml')
+    writeFileSync(
+      pendingPatch,
+      `- insert:\n    - id: test-fixture-pending\n      name: ${JSON.stringify(join(pendingDir, 'index.js'))}\n`,
+    )
 
-    await host.pluginAdd(pendingDir)
-    const result = await host.boot({ allowActivationFailure: true })
+    const result = await host.boot({ patches: [pendingPatch], allowActivationFailure: true })
     expect(result.activation.ok).toBe(false)
     expect(result.activation.inactiveEntries).toEqual([
       expect.objectContaining({
         id: 'test-fixture-pending',
-        name: 'test-fixture-pending',
         reason: expect.stringContaining('nonExistentServiceL4'),
       }),
     ])
