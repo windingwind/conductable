@@ -156,6 +156,11 @@ jobs:
     if: ${{ needs.verify.result == 'success' && needs.verify.outputs.host == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 30
+    # A skipped host run still concludes 'success'. Consumers (pr-loop, merge train, IC) must read the
+    # 'host skipped' warning annotation on this check run, or this output, and treat a skip as
+    # NOT_VERIFIED, never as a pass (docs/assumptions.md A-16).
+    outputs:
+      ran: ${{ steps.dsh.outputs.ready }}
     env:
       DSH_VERSION: 0.4.1-alpha.1
       # Owner to supply: the vendor URL of deepseek-harness-0.4.1-alpha.1-mac-arm64.dmg and its SHA-256.
