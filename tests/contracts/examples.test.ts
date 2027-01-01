@@ -15,6 +15,7 @@ import {
 } from '../../packages/api-v1/src/common/index.js'
 import {
   asNativeSessionId,
+  makeSessionRef,
   type ProviderRegistrationV1,
   type RuntimeEventV1,
   type SessionRegistryV1,
@@ -248,33 +249,69 @@ describe('EXT-01 / COMP-03: @conductable/example-provider', () => {
     expect(events.some((e) => e.kind === 'request.closed' && e.status === 'resolved')).toBe(true)
 
     unsub()
+    // Retain provider reference across disposal and verify pending requests are invalidated and execution is rejected (Major 2)
+    const preDisposeReq = provider.openPendingRequest(ref, 'stale after unload', 'digest-unload')
     for (const fn of disposeHandlers) fn()
     expect(active.size).toBe(0)
+    await expect(
+      provider.execute(ref, {
+        kind: 'resolveRequest',
+        requestId: asRequestId('ext01-appr-after-dispose'),
+        nativeRequestId: preDisposeReq.nativeRequestId,
+        actionDigest: preDisposeReq.actionDigest,
+        generation: preDisposeReq.generation,
+        decision: { action: 'approve' },
+      }),
+    ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
   })
 
-  it('keeps restored native session IDs distinct from newly created sessions (Major 4)', async () => {
-    const provider = new ExampleRuntimeProvider()
+  it('uses canonical makeSessionRef, rejects cross-provider/mismatched refs, keeps restored IDs distinct, and paginates discover/history (Majors 1, 4)', async () => {
+    const providerA = new ExampleRuntimeProvider({ id: 'example:default' })
+    const providerB = new ExampleRuntimeProvider({ id: 'example:second' })
+
     const restoredNativeId = asNativeSessionId('example-native-1')
-    await provider.restoreOwnership([
+    await providerA.restoreOwnership([
       { nativeId: restoredNativeId, ownership: 'managed', nativeState: 'created' },
     ])
 
-    const created = await provider.create({
+    const createdA = await providerA.create({
       requestId: asRequestId('ext01-create-after-restore'),
       initialPrompt: 'second',
     })
-    expect(created.status).toBe('accepted')
-    const newRef = created.data!.sessionRef
-    expect(newRef.nativeId).not.toBe(restoredNativeId)
+    expect(createdA.status).toBe('accepted')
+    const newRefA = createdA.data!.sessionRef
+    expect(newRefA.nativeId).not.toBe(restoredNativeId)
+    expect(newRefA.id).toBe(makeSessionRef(newRefA.providerInstanceId, newRefA.nativeId).id)
 
-    const restoredSnap = await provider.snapshot({
-      id: created.data!.sessionRef.id,
-      providerInstanceId: newRef.providerInstanceId,
-      nativeId: restoredNativeId,
+    const restoredRefA = makeSessionRef(newRefA.providerInstanceId, restoredNativeId)
+    const restoredSnap = await providerA.snapshot(restoredRefA)
+    expect(restoredSnap.ref).toEqual(restoredRefA)
+    expect((await providerA.history(restoredRefA)).items).toHaveLength(0)
+
+    // Cross-provider ref must be rejected even when nativeId matches
+    const createdB = await providerB.create({
+      requestId: asRequestId('ext01-create-b'),
+      initialPrompt: 'on provider B',
     })
-    expect(restoredSnap.ref.nativeId).toBe(restoredNativeId)
-    expect((await provider.history(restoredSnap.ref)).items).toHaveLength(0)
-    expect((await provider.history(newRef)).items).toHaveLength(2)
+    await expect(providerA.snapshot(createdB.data!.sessionRef)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+    // Cursor pagination on discover (2 sessions, limit 1 -> walks cleanly with no repeats)
+    const d1 = await providerA.discover({ limit: 1 })
+    expect(d1.items).toHaveLength(1)
+    expect(d1.nextCursor).toBe('1')
+    const d2 = await providerA.discover({ limit: 1, cursor: d1.nextCursor! })
+    expect(d2.items).toHaveLength(1)
+    expect(d2.nextCursor).toBeUndefined()
+    expect(d2.items[0]!.ref.nativeId).not.toBe(d1.items[0]!.ref.nativeId)
+
+    // Cursor pagination on history (2 entries, limit 1 -> walks cleanly with no repeats)
+    const h1 = await providerA.history(newRefA, { limit: 1 })
+    expect(h1.items).toHaveLength(1)
+    expect(h1.nextCursor).toBe('1')
+    const h2 = await providerA.history(newRefA, { limit: 1, cursor: h1.nextCursor! })
+    expect(h2.items).toHaveLength(1)
+    expect(h2.nextCursor).toBeUndefined()
+    expect(h2.items[0]!.id).not.toBe(h1.items[0]!.id)
   })
 
   it('rejects incompatible apiRange with UNSUPPORTED (COMP-03 / E07)', () => {
@@ -339,7 +376,19 @@ describe('EXT-01 / COMP-03: @conductable/example-policy', () => {
     })
     expect(deferred).toBeUndefined()
 
-    // Incompatible API range throws UNSUPPORTED
+    // Incompatible API range passed to apply() fails with UNSUPPORTED and zero registrations (Major 3)
+    const { registry: badReg, active: badActive } = createContractOrganizationRegistry()
+    const badCtx = {
+      conductableOrganizationV1: Object.assign(badReg, { apiVersion: '1.0.0' }),
+      effect() {},
+    }
+    expect(() => applyExamplePolicy(badCtx as never, { apiRange: '^2.0.0' })).toThrowError(/requires API range/)
+    try {
+      applyExamplePolicy(badCtx as never, { apiRange: '^2.0.0' })
+    } catch (e) {
+      expect((e as ConductableErrorV1).code).toBe('UNSUPPORTED')
+    }
+    expect(badActive.size).toBe(0)
     expect(() => assertPolicyApiCompatibility('2.0.0', EXAMPLE_POLICY_API_RANGE)).toThrowError(/requires API range/)
 
     // Unload disposes registration cleanly

@@ -91,15 +91,18 @@ export function assertPolicyApiCompatibility(
 }
 
 interface OrganizationHostContext extends Context {
-  conductableOrganizationV1: OrganizationRegistryV1
+  conductableOrganizationV1: OrganizationRegistryV1 & { readonly apiVersion?: string }
 }
 
 /**
  * Cordis plugin entrypoint registering `AuthorityPolicyV1` through `OrganizationRegistryV1`
+ * after validating `apiRange` against the served organization API version (`COMP-03`),
  * and disposing the registration cleanly on unload.
  */
 export function apply(ctx: Context, config: ExamplePolicyConfig = {}): void {
   const registry = (ctx as OrganizationHostContext).conductableOrganizationV1
+  const servedVersion = registry.apiVersion ?? '1.0.0'
+  assertPolicyApiCompatibility(servedVersion, config.apiRange ?? EXAMPLE_POLICY_API_RANGE)
   const policy = createExampleAuthorityPolicy(config)
   const disposeRegistration = registry.register('policy', policy)
   ctx.effect(() => () => {

@@ -14,13 +14,14 @@ import {
   asIsoTimestamp,
   conductableError,
   type CommandReceiptV1,
+  type Cursor,
   type Disposer,
   type PageV1,
 } from '@conductable/api-v1/common'
 import {
   asNativeSessionId,
   asProviderInstanceId,
-  asSessionId,
+  makeSessionRef,
   type CapabilitySet,
   type CapabilityState,
   type CreateSessionInputV1,
@@ -105,6 +106,7 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
   #generation = 1
   #sequence = 0
   #sessionCounter = 0
+  #disposed = false
 
   constructor(config: ExampleProviderConfig = {}) {
     if (config.id) this.#id = asProviderInstanceId(config.id)
@@ -136,8 +138,7 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
     if (query.workspaceRoot) {
       items = items.filter((s) => s.workspace?.rootPath === query.workspaceRoot)
     }
-    const limit = query.limit ?? items.length
-    return { items: items.slice(0, limit) }
+    return this.#paginate(items, query)
   }
 
   async snapshot(ref: SessionRef): Promise<SessionObservation> {
@@ -167,16 +168,13 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
   }
 
   async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+    this.#assertNotDisposed()
     this.#sessionCounter += 1
     while (this.#sessions.has(asNativeSessionId(`example-native-${this.#sessionCounter}`))) {
       this.#sessionCounter += 1
     }
     const nativeId = asNativeSessionId(`example-native-${this.#sessionCounter}`)
-    const ref: SessionRef = {
-      id: asSessionId(`${this.#id}:${nativeId}`),
-      providerInstanceId: this.#id,
-      nativeId,
-    }
+    const ref = makeSessionRef(this.#id, nativeId)
     const hasPrompt = typeof input.initialPrompt === 'string' && input.initialPrompt.length > 0
     const stored: StoredSession = {
       ref,
@@ -212,6 +210,7 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
   }
 
   async execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+    this.#assertNotDisposed()
     const stored = this.#requireSession(ref)
     if (cmd.kind === 'detach') {
       stored.lifecycle = 'cold'
@@ -268,7 +267,11 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
         throw conductableError('NOT_FOUND', `pending request ${cmd.nativeRequestId} not found`)
       }
       const req = stored.pendingRequests[idx]!
-      if (req.actionDigest !== cmd.actionDigest || req.generation !== cmd.generation) {
+      if (
+        req.actionDigest !== cmd.actionDigest ||
+        req.generation !== cmd.generation ||
+        req.generation !== this.#generation
+      ) {
         throw conductableError('CONFLICT', 'stale approval digest or generation rejected')
       }
       stored.pendingRequests.splice(idx, 1)
@@ -291,11 +294,7 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
         existing.ownership = item.ownership
         existing.nativeState = item.nativeState
       } else {
-        const ref: SessionRef = {
-          id: asSessionId(`${this.#id}:${item.nativeId}`),
-          providerInstanceId: this.#id,
-          nativeId: item.nativeId,
-        }
+        const ref = makeSessionRef(this.#id, item.nativeId)
         this.#sessions.set(item.nativeId, {
           ref,
           lifecycle: 'cold',
@@ -322,8 +321,7 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
 
   async history(ref: SessionRef, query: HistoryQueryV1 = {}): Promise<PageV1<HistoryEntryV1>> {
     const stored = this.#requireSession(ref)
-    const limit = query.limit ?? stored.history.length
-    return { items: stored.history.slice(0, limit) }
+    return this.#paginate(stored.history, query)
   }
 
   /** Helper for tests/demos to simulate a native approval request on a session. */
@@ -344,10 +342,39 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
     return req
   }
 
-  /** Advances provider generation and clears volatile listeners on plugin unload. */
+  /** Advances provider generation, invalidates pending requests, and marks provider disposed. */
   dispose(): void {
+    this.#disposed = true
     this.#generation += 1
+    for (const stored of this.#sessions.values()) {
+      stored.pendingRequests = []
+    }
     this.#listeners.clear()
+  }
+
+  #assertNotDisposed(): void {
+    if (this.#disposed) {
+      throw conductableError('UNAVAILABLE', 'provider instance has been disposed')
+    }
+  }
+
+  #paginate<T>(items: readonly T[], query: { readonly limit?: number; readonly cursor?: string }): PageV1<T> {
+    let offset = 0
+    if (query.cursor !== undefined) {
+      if (!/^\d+$/.test(query.cursor)) {
+        throw conductableError('INVALID', `invalid pagination cursor: ${query.cursor}`)
+      }
+      offset = Number(query.cursor)
+    }
+    const limit = query.limit ?? items.length
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw conductableError('INVALID', `invalid pagination limit: ${String(query.limit)}`)
+    }
+    const page = items.slice(offset, offset + limit)
+    const nextOffset = offset + page.length
+    return nextOffset < items.length
+      ? { items: page, nextCursor: String(nextOffset) as Cursor }
+      : { items: page }
   }
 
   #isoNow() {
@@ -355,8 +382,11 @@ export class ExampleRuntimeProvider implements RuntimeProviderV1 {
   }
 
   #requireSession(ref: SessionRef): StoredSession {
+    if (ref.providerInstanceId !== this.#id) {
+      throw conductableError('NOT_FOUND', `session ${ref.nativeId} does not belong to provider ${this.#id}`)
+    }
     const stored = this.#sessions.get(ref.nativeId)
-    if (!stored) {
+    if (!stored || stored.ref.id !== ref.id) {
       throw conductableError('NOT_FOUND', `session ${ref.nativeId} not found`)
     }
     return stored
