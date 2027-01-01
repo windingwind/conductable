@@ -10,7 +10,9 @@
  * 4. its authorized requester / approver (unauthorized -> `FORBIDDEN`; ledger isolated per identity),
  * 5. its valid time window (`expiresAt` elapsed -> `EXPIRED`, never dispatched to provider).
  */
+import type { BoundClientV1 } from '../../../packages/api-v1/src/access/index.js'
 import { asRequestId, toIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
+import type { SessionCommandReceiptV1 } from '../../../packages/api-v1/src/session/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../packages/organization/src/index.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -97,14 +99,14 @@ describe('E2E Authz A.2: approval expiry and parameter binding', () => {
       }),
     )
 
-    const approver = unwrapOk(
+    const approver: BoundClientV1 = unwrapOk(
       await stack.access.authenticate({
         kind: 'hostCall',
         ingressId: stack.agentTools!.dshIngress.id,
         context: { agent: 'approver-1' },
       }),
     )
-    const unauth = unwrapOk(
+    const unauth: BoundClientV1 = unwrapOk(
       await stack.access.authenticate({
         kind: 'hostCall',
         ingressId: stack.agentTools!.dshIngress.id,
@@ -170,7 +172,7 @@ describe('E2E Authz A.2: approval expiry and parameter binding', () => {
 
     // 5. Exact match within time window by authorized approver -> ACCEPTED
     stack.clock.advance(29_999)
-    const approved = unwrapOk(
+    const approved: SessionCommandReceiptV1 = unwrapOk(
       await approver.session.command('resolveRequest', {
         sessionId: s1Ref.id,
         requestId: asRequestId('resolve-exact-ok'),
@@ -185,7 +187,7 @@ describe('E2E Authz A.2: approval expiry and parameter binding', () => {
 
     // 6. Requester ledger isolation & idempotency:
     //    - same approver + same requestId + same payload -> idempotent replay (no second provider call)
-    const replayed = unwrapOk(
+    const replayed: SessionCommandReceiptV1 = unwrapOk(
       await approver.session.command('resolveRequest', {
         sessionId: s1Ref.id,
         requestId: asRequestId('resolve-exact-ok'),

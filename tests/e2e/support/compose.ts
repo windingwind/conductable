@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { Context } from '@deepseek-ai/cordis'
 import type { BoundClientV1 } from '../../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
@@ -23,6 +24,8 @@ import {
   type PageV1,
   type ResultV1,
 } from '../../../packages/api-v1/src/common/index.js'
+import type { MessagingRegistryV1 } from '../../../packages/api-v1/src/messaging/index.js'
+import type { OrganizationRegistryV1 } from '../../../packages/api-v1/src/organization/index.js'
 import {
   SESSION_CAPABILITIES,
   asNativeSessionId,
@@ -51,22 +54,30 @@ import {
   type SessionRef,
   type WorkspaceRef,
 } from '../../../packages/api-v1/src/session/index.js'
+import * as agentToolsPlugin from '../../../packages/agent-tools/src/index.js'
 import {
   createAgentToolsRuntime,
+  type AgentToolsPluginConfig,
   type AgentToolsRuntime,
 } from '../../../packages/agent-tools/src/index.js'
+import * as messagingPlugin from '../../../packages/messaging/src/index.js'
 import {
   MessagingRepository,
   createMessagingRuntime,
   openMessagingDb,
+  type MessagingPluginConfig,
   type MessagingRuntime,
+  type MessagingRuntimeOptions,
 } from '../../../packages/messaging/src/index.js'
+import * as organizationPlugin from '../../../packages/organization/src/index.js'
 import {
   OrganizationRepository,
   createOrganizationRuntime,
   openOrganizationDb,
+  type OrganizationPluginConfig,
   type OrganizationRuntime,
 } from '../../../packages/organization/src/index.js'
+import * as sessionPlugin from '../../../packages/session/src/index.js'
 import {
   FileOwnerSecretStore,
   createAccessService,
@@ -74,6 +85,10 @@ import {
   type AccessServiceHandle,
   type SessionRegistryHandle,
 } from '../../../packages/session/src/index.js'
+import {
+  InMemorySessionRepository,
+  type SessionRepository,
+} from '../../../packages/session/src/infra/repository.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
@@ -552,6 +567,12 @@ export function createE2eFakeProvider(options?: E2eFakeProviderOptions): E2eFake
   }
 }
 
+/** Deterministic messaging worker & delivery tuning options passed to `createMessagingRuntime`. */
+export type ComposeMessagingOptions = Omit<
+  MessagingRuntimeOptions,
+  'repository' | 'clock' | 'lookupActiveBindings'
+>
+
 /** Options for `composeM2Stack`. */
 export interface ComposeM2StackOptions {
   /** Existing isolated data directory (used for restart tests); created under `artifacts/tmp/` when omitted. */
@@ -560,10 +581,22 @@ export interface ComposeM2StackOptions {
   readonly dirPrefix?: string
   /** Shared controllable clock; defaults to a fresh clock at 2027-01-01T00:00:00.000Z. */
   readonly clock?: ControllableClock
+  /** Existing `SessionRepository` to reuse across restarts; defaults to a fresh `InMemorySessionRepository`. */
+  readonly sessionRepository?: SessionRepository
   /** Whether to compose `@conductable/organization` (default true). */
   readonly includeOrganization?: boolean
   /** Whether to compose `@conductable/agent-tools` (default true). */
   readonly includeAgentTools?: boolean
+  /** Optional deterministic messaging runtime tuning (retryDelayMs, maxAttempts, reconcileTimeoutMs, probes). */
+  readonly messaging?: ComposeMessagingOptions
+}
+
+/** Options for `ComposedM2Stack.restart()`. */
+export interface RestartM2StackOptions {
+  /** Reuse the same `SessionRepository` instance across restart (default true). */
+  readonly preserveSessionRepo?: boolean
+  /** Optional overrides for messaging runtime options on the restarted stack. */
+  readonly messaging?: ComposeMessagingOptions
 }
 
 /** Live composed stack of real M2 packages (`session` + `organization` + `messaging` + `agent-tools`). */
@@ -575,28 +608,34 @@ export interface ComposedM2Stack {
   readonly clock: ControllableClock
   readonly access: AccessServiceHandle
   readonly session: SessionRegistryHandle
+  readonly sessionRepo: SessionRepository
   readonly orgRepo?: OrganizationRepository
   readonly orgRuntime?: OrganizationRuntime
+  readonly orgRegistry?: OrganizationRegistryV1
   readonly msgRepo: MessagingRepository
   readonly msgRuntime: MessagingRuntime
+  readonly msgRegistry: MessagingRegistryV1
   readonly agentTools?: AgentToolsRuntime
+  /** Pre-authenticated local owner client bound to this stack's `AccessServiceV1`. */
+  readonly owner: BoundClientV1
   /** Returns the local owner secret persisted in `ownerSecretPath` (mode 0600). */
   ownerSecret(): string
-  /** Authenticates as the local owner using the file-backed secret. */
+  /** Authenticates a fresh local owner client using the file-backed secret. */
   authenticateOwner(): Promise<BoundClientV1>
-  /** Registers a `RuntimeProviderV1` and waits for its initial reconciliation to complete. */
+  /** Registers a `RuntimeProviderV1`, waits for reconciliation, and returns an independent idempotent disposer. */
   registerProvider(provider: RuntimeProviderV1, options?: { readonly namespace?: string }): Promise<Disposer>
-  /** Tears down this stack (preserving `dataDir`) and boots a fresh stack from the same on-disk files. */
-  restart(): Promise<ComposedM2Stack>
+  /** Tears down this stack (preserving `dataDir` and by default `sessionRepo`) and boots fresh handles. */
+  restart(options?: RestartM2StackOptions): Promise<ComposedM2Stack>
   /** Cleanly disposes all services, loopback servers, and SQLite DBs; optionally deletes `dataDir`. */
   dispose(options?: { readonly removeDataDir?: boolean }): Promise<void>
 }
 
-/** Compose the real M2 packages into an isolated in-process host stack. */
+/** Compose the real M2 packages into an isolated in-process host stack (no background polling timers). */
 export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<ComposedM2Stack> {
   const ownedDir = options?.dataDir === undefined
   const dataDir = options?.dataDir ?? makeE2eTempDir(options?.dirPrefix ?? 'm2')
   const clock = options?.clock ?? createControllableClock()
+  const sessionRepo = options?.sessionRepository ?? new InMemorySessionRepository()
   const includeOrg = options?.includeOrganization ?? true
   const includeAgentTools = options?.includeAgentTools ?? true
 
@@ -606,10 +645,10 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
 
   const ownerSecretStore = new FileOwnerSecretStore(ownerSecretPath)
   const access = createAccessService({ ownerSecretStore })
-  const session = createSessionRegistry({ clock: clock.nowIso })
-  const disposers: Disposer[] = []
+  const session = createSessionRegistry({ repository: sessionRepo, clock: clock.nowIso })
+  const disposers = new Set<Disposer>()
 
-  disposers.push(access.register('view', { kind: 'session', open: principal => session.openView(principal) }))
+  disposers.add(access.register('view', { kind: 'session', open: principal => session.openView(principal) }))
 
   let orgDb: ReturnType<typeof openOrganizationDb> | undefined
   let orgRepo: OrganizationRepository | undefined
@@ -619,14 +658,15 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
     orgRepo = new OrganizationRepository(orgDb, clock.nowMs)
     orgRepo.ensureDefaultPersonalOrg()
     orgRuntime = createOrganizationRuntime({ repository: orgRepo, clock: clock.nowMs })
-    disposers.push(access.register('authority', orgRuntime.authority))
-    disposers.push(access.register('view', orgRuntime.viewProvider))
+    disposers.add(access.register('authority', orgRuntime.authority))
+    disposers.add(access.register('view', orgRuntime.viewProvider))
   }
 
   const msgDb = openMessagingDb(msgDbPath, 'WAL')
   let notifyInbox: ((events: Parameters<MessagingRuntime['notifyInboxEvents']>[0]) => void) | undefined
   const msgRepo = new MessagingRepository(msgDb, clock.nowMs, events => notifyInbox?.(events))
   const msgRuntime = createMessagingRuntime({
+    ...options?.messaging,
     repository: msgRepo,
     clock: clock.nowMs,
     ...(orgRepo
@@ -637,29 +677,30 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
       : {}),
   })
   notifyInbox = msgRuntime.notifyInboxEvents
-  disposers.push(access.register('view', msgRuntime.viewProvider))
+  disposers.add(access.register('view', msgRuntime.viewProvider))
+
+  const owner = unwrapOk(await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }))
 
   let bindSeq = 0
   let agentTools: AgentToolsRuntime | undefined
   if (includeAgentTools) {
-    const ownerClient = unwrapOk(await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }))
     agentTools = await createAgentToolsRuntime({
       getAccess: () => access,
       getAuthority: () => orgRuntime?.authority,
       bindExecutionEndpoint: async ({ participantId, endpointRef }) => {
         bindSeq += 1
-        return ownerClient.organization.command('bindEndpoint', {
+        return owner.organization.command('bindEndpoint', {
           requestId: asRequestId(`compose-bind-${bindSeq}-${participantId}-${endpointRef}`),
           participantId,
           endpointRef,
         })
       },
     })
-    disposers.push(access.register('ingress', agentTools.mcpIngress))
-    disposers.push(access.register('ingress', agentTools.dshIngress))
-    disposers.push(session.register('toolAttachmentResolver', agentTools.attachments.resolver))
+    disposers.add(access.register('ingress', agentTools.mcpIngress))
+    disposers.add(access.register('ingress', agentTools.dshIngress))
+    disposers.add(session.register('toolAttachmentResolver', agentTools.attachments.resolver))
     if (orgRuntime) {
-      disposers.push(orgRuntime.authority.onBindingInvalidated(bindingId => agentTools?.store.invalidateBinding(bindingId)))
+      disposers.add(orgRuntime.authority.onBindingInvalidated(bindingId => agentTools?.store.invalidateBinding(bindingId)))
     }
   }
 
@@ -668,7 +709,9 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
   const dispose = async (disposeOpts?: { readonly removeDataDir?: boolean }): Promise<void> => {
     if (disposed) return
     disposed = true
-    for (const d of disposers.splice(0).toReversed()) {
+    const toDispose = Array.from(disposers).toReversed()
+    disposers.clear()
+    for (const d of toDispose) {
       try {
         d()
       } catch {
@@ -693,36 +736,200 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
     clock,
     access,
     session,
+    sessionRepo,
     ...(orgRepo ? { orgRepo } : {}),
-    ...(orgRuntime ? { orgRuntime } : {}),
+    ...(orgRuntime ? { orgRuntime, orgRegistry: orgRuntime.registry } : {}),
     msgRepo,
     msgRuntime,
+    msgRegistry: msgRuntime.registry,
     ...(agentTools ? { agentTools } : {}),
+    owner,
     ownerSecret: () => access.getOwnerSecret(),
     authenticateOwner: async () =>
       unwrapOk(await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })),
     async registerProvider(provider: RuntimeProviderV1, regOpts?: { readonly namespace?: string }): Promise<Disposer> {
       const desc = provider.describe()
-      const disposeProvider = session.register('provider', {
+      const rawDispose = session.register('provider', {
         id: desc.id,
         apiRange: '^1.0.0',
         capabilities: desc.supportedCapabilities,
         ...(regOpts?.namespace ? { namespace: regOpts.namespace } : {}),
         implementation: provider,
       })
-      disposers.push(disposeProvider)
+      let removed = false
+      const independentDispose: Disposer = () => {
+        if (removed) return
+        removed = true
+        disposers.delete(independentDispose)
+        rawDispose()
+      }
+      disposers.add(independentDispose)
       await session.reconcileProvider(desc.id)
-      return disposeProvider
+      return independentDispose
     },
-    async restart(): Promise<ComposedM2Stack> {
+    async restart(restartOpts?: RestartM2StackOptions): Promise<ComposedM2Stack> {
       await dispose({ removeDataDir: false })
+      const nextMessaging = restartOpts?.messaging ?? options?.messaging
       return composeM2Stack({
         dataDir,
         clock,
+        ...(restartOpts?.preserveSessionRepo === false ? {} : { sessionRepository: sessionRepo }),
         includeOrganization: includeOrg,
         includeAgentTools,
+        ...(nextMessaging ? { messaging: nextMessaging } : {}),
       })
     },
+    dispose,
+  }
+}
+
+/** Supported Cordis plugin names for order-independent composition and reload tests. */
+export type CordisPluginName = 'session' | 'organization' | 'messaging' | 'agent-tools'
+
+/** Per-plugin configuration overrides for `composeCordisPlugins`. */
+export interface CordisPluginConfigs {
+  readonly organization?: OrganizationPluginConfig
+  readonly messaging?: MessagingPluginConfig
+  readonly 'agent-tools'?: AgentToolsPluginConfig
+}
+
+/** Options for `composeCordisPlugins`. */
+export interface ComposeCordisPluginsOptions {
+  /** Isolated data directory; created under `artifacts/tmp/` when omitted. */
+  readonly dataDir?: string
+  /** Optional prefix when auto-creating a data directory under `artifacts/tmp/`. */
+  readonly dirPrefix?: string
+  /** Exact plugin load order (defaults to `['session', 'organization', 'messaging', 'agent-tools']`). */
+  readonly order?: readonly CordisPluginName[]
+  /** Optional per-plugin config overrides (defaults isolate SQLite & owner.secret inside `dataDir`). */
+  readonly configs?: CordisPluginConfigs
+}
+
+/** Live Cordis host composing conductable plugins in caller-specified order with per-plugin unload/reload. */
+export interface ComposedCordisHost {
+  readonly ctx: Context
+  readonly dataDir: string
+  readonly orgDbPath: string
+  readonly msgDbPath: string
+  readonly ownerSecretPath: string
+  /** Load one plugin fork in `ctx` and wait for activation. Throws if already loaded. */
+  load(name: CordisPluginName, configOverride?: unknown): Promise<void>
+  /** Dispose one plugin's Cordis fork without stopping sibling plugins. */
+  unload(name: CordisPluginName): Promise<void>
+  /** Unload and re-load one plugin fork in place. */
+  reload(name: CordisPluginName, configOverride?: unknown): Promise<void>
+  /** True while `name` has an active Cordis fork. */
+  isLoaded(name: CordisPluginName): boolean
+  /** Dispose all active plugin forks in reverse order, stop `ctx`, and optionally delete `dataDir`. */
+  dispose(options?: { readonly removeDataDir?: boolean }): Promise<void>
+}
+
+const DEFAULT_CORDIS_ORDER: readonly CordisPluginName[] = [
+  'session',
+  'organization',
+  'messaging',
+  'agent-tools',
+]
+
+/**
+ * Compose real conductable Cordis plugins in any caller-given order with per-plugin fork dispose & reload.
+ * Isolates `profileContext` and `dshPath` inside `artifacts/tmp/` so no plugin touches `~/.dsh`.
+ */
+export async function composeCordisPlugins(options?: ComposeCordisPluginsOptions): Promise<ComposedCordisHost> {
+  const ownedDir = options?.dataDir === undefined
+  const dataDir = options?.dataDir ?? makeE2eTempDir(options?.dirPrefix ?? 'cordis')
+  const profileName = 'e2e-isolated'
+  const orgDbPath = join(dataDir, 'organization.sqlite')
+  const msgDbPath = join(dataDir, 'messaging.sqlite')
+  const ownerSecretPath = join(dataDir, 'data', 'profiles', profileName, 'conductable-session', 'owner.secret')
+
+  const ctx = new Context()
+  ctx.provide('profileContext' as never, { name: profileName } as never)
+  ctx.provide(
+    'dshPath' as never,
+    ((category: string, ...segments: string[]) => join(dataDir, category, ...segments)) as never,
+  )
+
+  type CordisFork = ReturnType<Context['plugin']>
+  const forks = new Map<CordisPluginName, CordisFork>()
+  const loadOrder: CordisPluginName[] = []
+
+  const load = async (pluginName: CordisPluginName, configOverride?: unknown): Promise<void> => {
+    if (forks.has(pluginName)) {
+      throw new Error(`Cordis plugin '${pluginName}' is already loaded`)
+    }
+    let fork: CordisFork
+    switch (pluginName) {
+      case 'session':
+        fork = ctx.plugin(sessionPlugin)
+        break
+      case 'organization':
+        fork = ctx.plugin(organizationPlugin, {
+          dbPath: orgDbPath,
+          ...options?.configs?.organization,
+          ...(configOverride as OrganizationPluginConfig | undefined),
+        })
+        break
+      case 'messaging':
+        fork = ctx.plugin(messagingPlugin, {
+          dbPath: msgDbPath,
+          pollIntervalMs: 60_000,
+          ...options?.configs?.messaging,
+          ...(configOverride as MessagingPluginConfig | undefined),
+        })
+        break
+      case 'agent-tools':
+        fork = ctx.plugin(agentToolsPlugin, {
+          ...options?.configs?.['agent-tools'],
+          ...(configOverride as AgentToolsPluginConfig | undefined),
+        })
+        break
+    }
+    forks.set(pluginName, fork)
+    loadOrder.push(pluginName)
+    await fork.await()
+  }
+
+  const unload = async (pluginName: CordisPluginName): Promise<void> => {
+    const fork = forks.get(pluginName)
+    if (!fork) return
+    forks.delete(pluginName)
+    const idx = loadOrder.indexOf(pluginName)
+    if (idx !== -1) loadOrder.splice(idx, 1)
+    await fork.dispose()
+  }
+
+  const reload = async (pluginName: CordisPluginName, configOverride?: unknown): Promise<void> => {
+    await unload(pluginName)
+    await load(pluginName, configOverride)
+  }
+
+  for (const pluginName of options?.order ?? DEFAULT_CORDIS_ORDER) {
+    await load(pluginName)
+  }
+
+  let disposed = false
+  const dispose = async (disposeOpts?: { readonly removeDataDir?: boolean }): Promise<void> => {
+    if (disposed) return
+    disposed = true
+    for (const pluginName of loadOrder.toReversed()) {
+      await unload(pluginName)
+    }
+    if (disposeOpts?.removeDataDir ?? ownedDir) {
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  }
+
+  return {
+    ctx,
+    dataDir,
+    orgDbPath,
+    msgDbPath,
+    ownerSecretPath,
+    load,
+    unload,
+    reload,
+    isLoaded: name => forks.has(name),
     dispose,
   }
 }
