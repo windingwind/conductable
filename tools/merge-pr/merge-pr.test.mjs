@@ -985,5 +985,47 @@ describe('tools/merge-pr', () => {
     const rPend = evaluateChecks(successThenPending, { allowSkippedHost: true })
     assert.equal(rPend.ok, false)
     assert.match(rPend.pending.join(','), /verify:IN_PROGRESS/)
+
+    // Tied startedAt: later completedAt FAILURE must beat earlier completedAt SUCCESS in BOTH input orders
+    const tiedStartFail = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'FAILURE',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:02:00Z',
+    }
+    const tiedStartOk = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SUCCESS',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    const hostSkip = { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T10:02:01Z' }
+    for (const pair of [
+      [tiedStartFail, tiedStartOk, hostSkip],
+      [tiedStartOk, tiedStartFail, hostSkip],
+    ]) {
+      const rTied = evaluateChecks(pair, { allowSkippedHost: true })
+      assert.equal(rTied.ok, false)
+      assert.match(rTied.failed.join(','), /verify:FAILURE/)
+    }
+
+    // Untimestamped QUEUED check (zero timestamps) must NOT be discarded in EITHER order
+    const queuedZero = {
+      name: 'verify',
+      status: 'QUEUED',
+      conclusion: '',
+      startedAt: '0001-01-01T00:00:00Z',
+      completedAt: '0001-01-01T00:00:00Z',
+    }
+    for (const list of [
+      [queuedZero, ...outOfOrder],
+      [...outOfOrder, queuedZero],
+    ]) {
+      const rQueued = evaluateChecks(list, { allowSkippedHost: true })
+      assert.equal(rQueued.ok, false)
+      assert.match(rQueued.pending.join(','), /verify:QUEUED/)
+    }
   })
 })

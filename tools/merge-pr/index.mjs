@@ -143,17 +143,6 @@ export function hasUnresolvedNeed(pr) {
 }
 
 /**
- * Evaluates PR or train-push check runs for the consolidated `#81` workflow:
- * - Every check run on the head must be `SUCCESS` or `SKIPPED` (no failed or pending checks).
- * - PR level (`allowSkippedHost: true`, default): requires `verify=SUCCESS`; `host` may be
- *   `SUCCESS` or `SKIPPED` (a red or pending `host` still fails/waits).
- * - `train/**` push runs (`allowSkippedHost: false`): requires `verify=SUCCESS` AND `host=SUCCESS`.
- *
- * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
- * @param {{ allowSkippedHost?: boolean }} [opts]
- * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
- */
-/**
  * Parses a check-run timestamp, returning NaN for empty or zero-value sentinel timestamps.
  * @param {unknown} value
  * @returns {number}
@@ -164,10 +153,47 @@ function parseCheckTimestamp(value) {
   return Date.parse(s)
 }
 
+/** @param {{ conclusion?: string | null, status?: string | null }} check @returns {boolean} */
+function isBlockingCheck(check) {
+  const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
+  const status = String(check.status ?? '').trim().toUpperCase()
+  const outcome = conclusion || status || 'PENDING'
+  return outcome !== 'SUCCESS' && outcome !== 'SKIPPED'
+}
+
+/**
+ * Compares two check runs with the same name to decide whether `next` supersedes `prev`.
+ * - When both have valid timestamps: higher `startedAt` wins; on tied `startedAt`, higher valid
+ *   `completedAt` wins (and an in-progress run without `completedAt` beats a completed one); on
+ *   exact tie, a blocking (pending/failed) run is retained over `SUCCESS`/`SKIPPED`.
+ * - When recency cannot be established (either entry lacks timestamps, e.g. a `QUEUED` run with
+ *   zero timestamps): retain blocking checks rather than letting array order discard them.
+ * @param {{ check: any, rankMs: number, completedMs: number, blocking: boolean, idx: number }} prev
+ * @param {{ check: any, rankMs: number, completedMs: number, blocking: boolean, idx: number }} next
+ * @returns {boolean}
+ */
+function checkSupersedes(prev, next) {
+  if (Number.isFinite(next.rankMs) && Number.isFinite(prev.rankMs)) {
+    if (next.rankMs !== prev.rankMs) return next.rankMs > prev.rankMs
+    if (Number.isFinite(next.completedMs) && Number.isFinite(prev.completedMs)) {
+      if (next.completedMs !== prev.completedMs) return next.completedMs > prev.completedMs
+    } else if (!Number.isFinite(next.completedMs) && Number.isFinite(prev.completedMs)) {
+      // Tied start time: an unfinished/in-progress run is not beaten by an already-completed one.
+      return true
+    } else if (Number.isFinite(next.completedMs) && !Number.isFinite(prev.completedMs)) {
+      return false
+    }
+    if (next.blocking !== prev.blocking) return next.blocking
+    return next.idx > prev.idx
+  }
+  // Recency cannot be established: always retain blocking (pending/failed) runs over non-blocking ones.
+  if (next.blocking !== prev.blocking) return next.blocking
+  return next.idx > prev.idx
+}
+
 /**
  * Deduplicates `statusCheckRollup` entries by check name, retaining the latest run per name
- * (comparing `startedAt`, then `completedAt`, breaking ties by later array position).
- * Prevents an earlier draft-PR `verify:SKIPPED` or cancelled run from poisoning a newer `SUCCESS`.
+ * while never discarding a newer failure or an untimestamped queued/blocking check.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
  */
 function latestChecksByName(checks) {
@@ -179,22 +205,26 @@ function latestChecksByName(checks) {
     const startedMs = parseCheckTimestamp(check.startedAt)
     const completedMs = parseCheckTimestamp(check.completedAt)
     const rankMs = Number.isFinite(startedMs) ? startedMs : completedMs
+    const candidate = { check, rankMs, completedMs, blocking: isBlockingCheck(check), idx }
     const prev = byName.get(name)
-    if (!prev) {
-      byName.set(name, { check, rankMs, completedMs, idx })
-      continue
-    }
-    const newerByRank =
-      Number.isFinite(rankMs) && Number.isFinite(prev.rankMs)
-        ? rankMs > prev.rankMs || (rankMs === prev.rankMs && idx > prev.idx)
-        : idx > prev.idx
-    if (newerByRank) {
-      byName.set(name, { check, rankMs, completedMs, idx })
+    if (!prev || checkSupersedes(prev, candidate)) {
+      byName.set(name, candidate)
     }
   }
   return [...byName.values()].map((entry) => entry.check)
 }
 
+/**
+ * Evaluates PR or train-push check runs for the consolidated `#81` workflow:
+ * - Every check run on the head must be `SUCCESS` or `SKIPPED` (no failed or pending checks).
+ * - PR level (`allowSkippedHost: true`, default): requires `verify=SUCCESS`; `host` may be
+ *   `SUCCESS` or `SKIPPED` (a red or pending `host` still fails/waits).
+ * - `train/**` push runs (`allowSkippedHost: false`): requires `verify=SUCCESS` AND `host=SUCCESS`.
+ *
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
+ * @param {{ allowSkippedHost?: boolean }} [opts]
+ * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
+ */
 export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const succeeded = new Set()
   const skipped = new Set()
