@@ -192,8 +192,11 @@ function checkSupersedes(prev, next) {
 }
 
 /**
- * Deduplicates `statusCheckRollup` entries by check name, retaining the latest run per name
- * while never discarding a newer failure or an untimestamped queued/blocking check.
+ * Deduplicates `statusCheckRollup` entries by check name in an order-independent way:
+ * - Tracks untimestamped blocking checks (e.g. `QUEUED` with zero timestamps) independently
+ *   of timestamped runs so no combination of older/newer timestamped runs can erase them.
+ * - For timestamped runs of the same name, keeps the latest by `(startedAt, completedAt)`
+ *   (unfinished beats completed on tied `startedAt`; blocking beats non-blocking on exact tie).
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
  */
 function latestChecksByName(checks) {
@@ -205,13 +208,28 @@ function latestChecksByName(checks) {
     const startedMs = parseCheckTimestamp(check.startedAt)
     const completedMs = parseCheckTimestamp(check.completedAt)
     const rankMs = Number.isFinite(startedMs) ? startedMs : completedMs
-    const candidate = { check, rankMs, completedMs, blocking: isBlockingCheck(check), idx }
-    const prev = byName.get(name)
-    if (!prev || checkSupersedes(prev, candidate)) {
-      byName.set(name, candidate)
+    const blocking = isBlockingCheck(check)
+    const candidate = { check, rankMs, completedMs, blocking, idx }
+
+    let bucket = byName.get(name)
+    if (!bucket) {
+      bucket = { untimestampedBlocker: null, latest: null }
+      byName.set(name, bucket)
+    }
+    if (!Number.isFinite(rankMs) && blocking) {
+      if (!bucket.untimestampedBlocker) bucket.untimestampedBlocker = candidate
+      continue
+    }
+    if (!bucket.latest || checkSupersedes(bucket.latest, candidate)) {
+      bucket.latest = candidate
     }
   }
-  return [...byName.values()].map((entry) => entry.check)
+  const result = []
+  for (const bucket of byName.values()) {
+    if (bucket.untimestampedBlocker) result.push(bucket.untimestampedBlocker.check)
+    if (bucket.latest) result.push(bucket.latest.check)
+  }
+  return result
 }
 
 /**

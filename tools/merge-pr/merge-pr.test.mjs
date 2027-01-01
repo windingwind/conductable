@@ -1011,7 +1011,8 @@ describe('tools/merge-pr', () => {
       assert.match(rTied.failed.join(','), /verify:FAILURE/)
     }
 
-    // Untimestamped QUEUED check (zero timestamps) must NOT be discarded in EITHER order
+    // Untimestamped QUEUED check (zero timestamps) must NOT be discarded in ANY permutation
+    // (including all 6 permutations of [QUEUED, older FAILURE, newer SUCCESS])
     const queuedZero = {
       name: 'verify',
       status: 'QUEUED',
@@ -1019,11 +1020,30 @@ describe('tools/merge-pr', () => {
       startedAt: '0001-01-01T00:00:00Z',
       completedAt: '0001-01-01T00:00:00Z',
     }
-    for (const list of [
-      [queuedZero, ...outOfOrder],
-      [...outOfOrder, queuedZero],
-    ]) {
-      const rQueued = evaluateChecks(list, { allowSkippedHost: true })
+    const olderFail = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'FAILURE',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    const newerOk = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SUCCESS',
+      startedAt: '2027-01-01T10:02:00Z',
+      completedAt: '2027-01-01T10:03:00Z',
+    }
+    const permutations = [
+      [queuedZero, olderFail, newerOk],
+      [queuedZero, newerOk, olderFail],
+      [olderFail, queuedZero, newerOk],
+      [olderFail, newerOk, queuedZero],
+      [newerOk, queuedZero, olderFail],
+      [newerOk, olderFail, queuedZero],
+    ]
+    for (const triple of permutations) {
+      const rQueued = evaluateChecks([...triple, hostSkip], { allowSkippedHost: true })
       assert.equal(rQueued.ok, false)
       assert.match(rQueued.pending.join(','), /verify:QUEUED/)
     }
