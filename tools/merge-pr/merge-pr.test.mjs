@@ -280,4 +280,90 @@ describe('tools/merge-pr', () => {
     })
     assert.equal(rConfirmed.ok, true)
   })
+
+  it('rejects untrusted commenter verdicts, keeps ambiguous REQUEST-CHANGES blocking, refuses unknown lanes, and allows L4 provider-dsh contract test (Round-2 Majors 1-2 + Minor)', () => {
+    // 1. Unrelated user VERDICT: APPROVE comment must NOT approve a single-reviewer PR
+    const untrustedStub = makeStubAdapter({
+      pr: {
+        reviews: [],
+        comments: [
+          {
+            author: { login: 'unrelated-user' },
+            body: `VERDICT: APPROVE\nhead ${HEAD_A.slice(0, 7)}`,
+            createdAt: '2027-01-01T02:01:00Z',
+          },
+        ],
+      },
+    })
+    const rUntrusted = runMergePr({ prNumber: 57, dryRun: true, adapter: untrustedStub.adapter })
+    assert.equal(rUntrusted.ok, false)
+    assert.match(rUntrusted.message, /no-verdict/)
+
+    // 2. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES
+    const ambiguousClear = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L5-tools',
+        files: ['packages/agent-tools/src/index.ts'],
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-codex-review3\nVERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:00:00Z',
+          },
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-claude-review\nVERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:01:00Z',
+          },
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'VERDICT: REQUEST-CHANGES',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:02:00Z',
+          },
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:03:00Z',
+          },
+        ],
+      },
+    })
+    const rAmbig = runMergePr({ prNumber: 57, dryRun: true, adapter: ambiguousClear.adapter })
+    assert.equal(rAmbig.ok, false)
+    assert.match(rAmbig.message, /unattributed REQUEST-CHANGES/)
+
+    // 3. Unknown lane number (lane/L99-other) and unrecognized branch format must be refused
+    for (const badBranch of ['lane/L99-other', 'feat/random-branch']) {
+      const unknownLane = makeStubAdapter({ pr: { headRefName: badBranch } })
+      const rBad = runMergePr({ prNumber: 57, dryRun: true, adapter: unknownLane.adapter })
+      assert.equal(rBad.ok, false, badBranch)
+      assert.match(rBad.message, /unknown lane branch/, badBranch)
+    }
+
+    // 4. L4 documented path tests/contracts/provider-dsh.test.ts is allowed on lane/L4-provider-dsh
+    const l4Contract = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L4-provider-dsh',
+        files: ['tests/contracts/provider-dsh.test.ts'],
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-codex-review4\nVERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+      },
+    })
+    assert.equal(runMergePr({ prNumber: 57, dryRun: true, adapter: l4Contract.adapter }).ok, true)
+  })
 })

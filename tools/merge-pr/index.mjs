@@ -38,12 +38,15 @@ const LANE_BRANCH_RE = /^lane\/L(\d+)-/
 const NEED_LINE_RE = /^\s*NEED:/m
 const EXEC_TIMEOUT_MS = 30_000
 
+const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
+const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+
 /** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
 const LANE_OWNERSHIP = {
   1: ['packages/session/', 'tests/contracts/session', 'tests/contracts/provider/'],
-  2: ['packages/provider-codex/', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/'],
-  3: ['packages/provider-claude/', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/'],
-  4: ['packages/provider-dsh/', 'tests/host/dsh/', 'tests/host/storage/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
+  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/'],
+  3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/'],
+  4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
   5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/'],
   7: ['tests/e2e/', 'tests/security/'],
@@ -64,21 +67,23 @@ export function findCoordinatorOnlyFiles(files) {
 }
 
 /**
- * Checks whether all changed files stay inside the lane's ownership list for `lane/L<n>-*` branches.
+ * Checks lane branch recognition and file ownership for `lane/L<n>-*` branches.
+ * Refuses unrecognized branch formats and unknown lane numbers (PROCESS.md §4).
  * @param {string} branchName
  * @param {readonly string[]} files
- * @returns {string[]} Disallowed files (empty if compliant or not a numbered lane branch).
+ * @returns {{ ok: boolean, unknownLane?: boolean, outOfScope: string[] }}
  */
-export function findOutOfOwnershipFiles(branchName, files) {
+export function checkLaneOwnership(branchName, files) {
   const match = LANE_BRANCH_RE.exec(branchName)
-  if (!match) return []
+  if (!match) return { ok: false, unknownLane: true, outOfScope: [] }
   const laneNum = Number(match[1])
   const allowed = LANE_OWNERSHIP[laneNum]
-  if (!allowed) return []
+  if (!allowed) return { ok: false, unknownLane: true, outOfScope: [] }
   const laneAssumptions = `docs/assumptions/L${laneNum}.md`
-  return files.filter(
+  const outOfScope = files.filter(
     (file) => file !== laneAssumptions && !allowed.some((prefix) => file === prefix || file.startsWith(prefix)),
   )
+  return { ok: outOfScope.length === 0, outOfScope }
 }
 
 /**
@@ -185,7 +190,8 @@ export function collectAcceptedHeads(headRefOid, baseRef, git) {
 
 /**
  * Assigns a review or verdict comment to at most ONE explicit reviewer handle.
- * Never matches incidental topic words (like "Tested Claude") and never guesses on multi-reviewer PRs.
+ * Requires a known reviewer login or an explicit reviewer handle on a trusted shared account.
+ * Untrusted logins are never credited.
  * @param {{ author?: { login?: string }, body?: string }} entry
  * @param {readonly string[]} requiredReviewers
  * @returns {string | null}
@@ -193,19 +199,28 @@ export function collectAcceptedHeads(headRefOid, baseRef, git) {
 function attributeReviewer(entry, requiredReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
   const body = String(entry.body ?? '').toLowerCase()
-  const handles = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 
-  for (const handle of handles) {
+  for (const handle of REVIEWER_HANDLES) {
     if (login === handle || login.includes(handle)) return handle
   }
 
-  const bodyMatches = handles.filter((handle) => body.includes(handle))
+  if (!TRUSTED_SHARED_LOGINS.has(login)) {
+    return null
+  }
+
+  const bodyMatches = REVIEWER_HANDLES.filter((handle) => body.includes(handle))
   if (bodyMatches.length === 1) return bodyMatches[0] ?? null
   if (bodyMatches.length > 1) return null
 
-  // Unnamed verdict is only attributable when there is a single required reviewer.
+  // Unnamed verdict on trusted shared account is only attributable on a single-reviewer PR.
   if (requiredReviewers.length === 1) return requiredReviewers[0] ?? null
   return null
+}
+
+/** @param {{ author?: { login?: string } }} entry @returns {boolean} */
+function isTrustedAuthor(entry) {
+  const login = String(entry.author?.login ?? '').toLowerCase()
+  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLES.some((h) => login === h || login.includes(h))
 }
 
 /**
@@ -287,11 +302,12 @@ export function evaluateVerdicts(pr, acceptedHeads) {
     }
   }
 
-  // Any unresolved unattributed REQUEST-CHANGES on an accepted head blocks merge
-  const latestUnattributed = unattributedCurrent
-    .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-    .at(-1)
-  if (latestUnattributed && latestUnattributed.verdict === 'request-changes') {
+  // ANY unresolved unattributed REQUEST-CHANGES from a trusted author on an accepted head blocks merge.
+  // An unnamed APPROVE never clears an ambiguous REQUEST-CHANGES.
+  const hasUnattributedRequestChanges = unattributedCurrent.some(
+    (entry) => entry.verdict === 'request-changes' && isTrustedAuthor(entry),
+  )
+  if (hasUnattributedRequestChanges) {
     return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
   }
 
@@ -475,13 +491,16 @@ export function runMergePr(options) {
     }
   }
 
-  // (4b) Lane ownership check
-  const outOfScope = findOutOfOwnershipFiles(String(pr.headRefName ?? ''), pr.files)
-  if (outOfScope.length > 0) {
+  // (4b) Lane branch recognition + ownership check
+  const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), pr.files)
+  if (!ownership.ok) {
+    const reason = ownership.unknownLane
+      ? `unknown lane branch "${pr.headRefName}" (cannot verify lane ownership for self-merge)`
+      : `lane ownership violation on ${pr.headRefName} (out-of-scope files: ${ownership.outOfScope.join(', ')})`
     return {
       ok: false,
       action: 'refused',
-      message: `lane ownership violation on ${pr.headRefName} (out-of-scope files: ${outOfScope.join(', ')})`,
+      message: reason,
       headRefOid: pr.headRefOid,
     }
   }
