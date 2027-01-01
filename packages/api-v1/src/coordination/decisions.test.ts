@@ -2,6 +2,7 @@
  * Unit tests for `@conductable/api-v1/coordination` Decision slice (ADR-0011 §1) stacked on PR #120.
  */
 import { describe, expect, it } from 'vitest'
+import type { BoundClientV1 } from '../access/index.js'
 import { isConductableErrorV1 } from '../common/index.js'
 import { asNativeSessionId, asProviderInstanceId, toSessionId } from '../session/index.js'
 import {
@@ -15,7 +16,6 @@ import {
   validateReconcileDecisionInput,
   validateRequestDecisionInput,
   validateRespondDecisionInput,
-  type CoordinationClientV1,
   type CoordinationRegistryV1,
   type EscalationPolicyV1,
 } from './index.js'
@@ -29,24 +29,33 @@ function assertRegistryMerge(reg: CoordinationRegistryV1, pol: EscalationPolicyV
   reg.register('escalationPolicy', pol)
 }
 
-function assertClientMerge(client: CoordinationClientV1): void {
-  void client.query('getDecision', { decisionId: asDecisionId('d1') })
-  void client.query('explainDecisionRoute', { decisionId: asDecisionId('d1') })
+function assertBoundClientBothSlices(bound: BoundClientV1): void {
+  const coord = bound.coordination
+  if (!coord) return
+  void coord.query('getDecision', { decisionId: asDecisionId('d1') })
+  void coord.query('explainDecisionRoute', { decisionId: asDecisionId('d1') })
+  void coord.query('getTask', { taskId: asTaskId('t1') })
+  // Task event subscription and Decision event subscription both typecheck cleanly without ambiguity.
+  coord.subscribe({ taskId: asTaskId('t1') }, ev => {
+    if (ev.kind === 'task.created') void ev.task.id
+  })
+  coord.subscribeDecisions({ kinds: ['decision.opened'] }, ev => {
+    if (ev.kind === 'decision.opened') void ev.decisionId
+  })
 }
 
 describe('@conductable/api-v1/coordination (Decisions slice)', () => {
-  it('brands DecisionId / EscalationPolicyId and extends CoordinationClientV1 & CoordinationRegistryV1', () => {
+  it('brands DecisionId / EscalationPolicyId and extends BoundClientV1.coordination & CoordinationRegistryV1', () => {
     expect(asDecisionId('dec-1')).toBe('dec-1')
     expect(asEscalationPolicyId('pol-default')).toBe('pol-default')
     expect(() => asDecisionId('')).toThrow()
     expect(() => asDecisionId('\uD800')).toThrow()
     expect(() => asEscalationPolicyId('   ')).toThrow()
-
     expect(typeof assertRegistryMerge).toBe('function')
-    expect(typeof assertClientMerge).toBe('function')
+    expect(typeof assertBoundClientBothSlices).toBe('function')
   })
 
-  it('validates RequestDecisionInputV1 with TaskId linkage and rejects identity/unknown fields', () => {
+  it('validates RequestDecisionInputV1 with TaskId linkage and rejects identity fields and inconsistent SessionRef', () => {
     const valid = validateRequestDecisionInput({
       requestId: 'req-1',
       target: TARGET,
@@ -59,6 +68,32 @@ describe('@conductable/api-v1/coordination (Decisions slice)', () => {
       taskId: asTaskId('task-42'),
     })
     expect(valid.ok).toBe(true)
+
+    // Mismatched nativeId in SessionRef -> INVALID.
+    const badNative = validateRequestDecisionInput({
+      requestId: 'req-1',
+      target: { ...TARGET, nativeId: asNativeSessionId('native-other') },
+      nativeRequestId: 'nr-1',
+      actionDigest: 'sha256:abc',
+      sessionGeneration: 1,
+      scopeId: 'scope-eng',
+      expiresAt: ISO,
+    })
+    expect(badNative.ok).toBe(false)
+    if (!badNative.ok) expect(badNative.error.code).toBe('INVALID')
+
+    // Mismatched providerInstanceId in SessionRef -> INVALID.
+    const badProvider = validateRequestDecisionInput({
+      requestId: 'req-1',
+      target: { ...TARGET, providerInstanceId: asProviderInstanceId('provider-codex:local') },
+      nativeRequestId: 'nr-1',
+      actionDigest: 'sha256:abc',
+      sessionGeneration: 1,
+      scopeId: 'scope-eng',
+      expiresAt: ISO,
+    })
+    expect(badProvider.ok).toBe(false)
+    if (!badProvider.ok) expect(badProvider.error.code).toBe('INVALID')
 
     const withRequester = validateRequestDecisionInput({
       requestId: 'req-1',
@@ -85,15 +120,39 @@ describe('@conductable/api-v1/coordination (Decisions slice)', () => {
     expect(badTime.ok).toBe(false)
   })
 
-  it('validates RespondDecisionInputV1 strictly (revision CAS, actionDigest, decision payload, no approverId)', () => {
-    const okRes = validateRespondDecisionInput({
+  it('validates RespondDecisionInputV1 strictly (omitted, matching, and conflicting nested decision.decisionId)', () => {
+    // Omitted nested decisionId -> ok.
+    expect(
+      validateRespondDecisionInput({
+        requestId: 'req-2',
+        decisionId: 'dec-1',
+        revision: 0,
+        expectedActionDigest: 'sha256:abc',
+        decision: { action: 'approve', reason: 'safe command' },
+      }).ok,
+    ).toBe(true)
+
+    // Matching nested decisionId -> ok.
+    expect(
+      validateRespondDecisionInput({
+        requestId: 'req-2',
+        decisionId: 'dec-1',
+        revision: 0,
+        expectedActionDigest: 'sha256:abc',
+        decision: { action: 'approve', decisionId: 'dec-1' },
+      }).ok,
+    ).toBe(true)
+
+    // Conflicting nested decisionId -> INVALID.
+    const conflicting = validateRespondDecisionInput({
       requestId: 'req-2',
       decisionId: 'dec-1',
       revision: 0,
       expectedActionDigest: 'sha256:abc',
-      decision: { action: 'approve', reason: 'safe command' },
+      decision: { action: 'approve', decisionId: 'dec-2' },
     })
-    expect(okRes.ok).toBe(true)
+    expect(conflicting.ok).toBe(false)
+    if (!conflicting.ok) expect(conflicting.error.code).toBe('INVALID')
 
     const withActor = validateRespondDecisionInput({
       requestId: 'req-2',
