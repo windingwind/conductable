@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { IngressId } from '../../packages/api-v1/src/access/index.js'
-import { asRequestId, isIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
+import { asRequestId, isIsoTimestamp, toIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
 import type { OrganizationEditV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
 import { writeProbeEvidence } from '../probes/support/index.js'
@@ -462,6 +462,189 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('W2 (ADR-0010): supports bounded non-owner task-scoped grant delegation and scoped grant revocation without self-escalation', async () => {
+    const now = 10_000
+    const { db, access } = setupOrg(() => now)
+    try {
+      const tokens = new Map<string, { endpointRef: string; epoch: number }>()
+      access.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify(cred) {
+          return cred.kind === 'endpointBinding' ? tokens.get(cred.token) : undefined
+        },
+      })
+
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('w2-del-setup'),
+          changes: [
+            { kind: 'createScope', id: 's_proj', name: 'Project', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+            { kind: 'createParticipant', id: 'p_lead', participantKind: 'agent', name: 'Lead' },
+            { kind: 'createParticipant', id: 'p_worker', participantKind: 'agent', name: 'Worker' },
+            { kind: 'createParticipant', id: 'p_cleaner', participantKind: 'service', name: 'Cleanup Worker' },
+            { kind: 'grantCapability', principalId: 'p_lead', capability: 'organization.commit', scopeId: 's_proj' },
+            { kind: 'grantCapability', principalId: 'p_lead', capability: 'organization.delegateGrant', scopeId: 's_proj' },
+            { kind: 'grantCapability', principalId: 'p_lead', capability: 'coordination.task.read', scopeId: 's_proj' },
+            { kind: 'grantCapability', principalId: 'p_cleaner', capability: 'organization.grant.revoke', scopeId: 's_proj' },
+          ],
+        }),
+      )
+
+      const leadBind = unwrapOk(await owner.command('bindEndpoint', { requestId: asRequestId('w2-bind-lead'), participantId: 'p_lead', endpointRef: 'dsh:lead-1' }))
+      const workerBind = unwrapOk(await owner.command('bindEndpoint', { requestId: asRequestId('w2-bind-worker'), participantId: 'p_worker', endpointRef: 'dsh:worker-1' }))
+      const cleanerBind = unwrapOk(await owner.command('bindEndpoint', { requestId: asRequestId('w2-bind-cleaner'), participantId: 'p_cleaner', endpointRef: 'service:coord-cleaner' }))
+      tokens.set('tok-lead', { endpointRef: 'dsh:lead-1', epoch: leadBind.epoch })
+      tokens.set('tok-worker', { endpointRef: 'dsh:worker-1', epoch: workerBind.epoch })
+      tokens.set('tok-cleaner', { endpointRef: 'service:coord-cleaner', epoch: cleanerBind.epoch })
+
+      const lead = unwrapOk(await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-lead' })).organization
+      const worker = unwrapOk(await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-worker' })).organization
+      const cleaner = unwrapOk(await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-cleaner' })).organization
+
+      // Bounded delegation succeeds: subset of caller rights, concrete resourceRef, future expiresAt
+      const okGrant = unwrapOk(
+        await lead.command('commit', {
+          requestId: asRequestId('w2-del-ok'),
+          changes: [{
+            kind: 'grantCapability',
+            id: 'g_task_1',
+            principalId: 'p_worker',
+            capability: 'coordination.task.read',
+            scopeId: 's_proj',
+            resourceRef: 'task:t_1',
+            expiresAt: toIsoTimestamp(now + 60_000),
+          }],
+        }),
+      )
+      expect(okGrant.appliedCount).toBe(1)
+      expect(
+        unwrapOk(await worker.query('explainAuthority', { action: 'coordination.task.read', scopeId: 's_proj', resourceRef: 'task:t_1' })).allowed,
+      ).toBe(true)
+
+      // Self-escalation attempts MUST be refused with FORBIDDEN
+      const unheldCap = await lead.command('commit', {
+        requestId: asRequestId('w2-del-unheld'),
+        changes: [{
+          kind: 'grantCapability',
+          principalId: 'p_worker',
+          capability: 'coordination.task.complete',
+          scopeId: 's_proj',
+          resourceRef: 'task:t_1',
+          expiresAt: toIsoTimestamp(now + 60_000),
+        }],
+      })
+      expect(unheldCap.ok).toBe(false)
+      if (!unheldCap.ok) expect(unheldCap.error.code).toBe('FORBIDDEN')
+
+      const wildcardCap = await lead.command('commit', {
+        requestId: asRequestId('w2-del-wildcard'),
+        changes: [{
+          kind: 'grantCapability',
+          principalId: 'p_worker',
+          capability: '*',
+          scopeId: 's_proj',
+          resourceRef: 'task:t_1',
+          expiresAt: toIsoTimestamp(now + 60_000),
+        }],
+      })
+      expect(wildcardCap.ok).toBe(false)
+      if (!wildcardCap.ok) expect(wildcardCap.error.code).toBe('FORBIDDEN')
+
+      const missingResource = await lead.command('commit', {
+        requestId: asRequestId('w2-del-no-res'),
+        changes: [{
+          kind: 'grantCapability',
+          principalId: 'p_worker',
+          capability: 'coordination.task.read',
+          scopeId: 's_proj',
+          expiresAt: toIsoTimestamp(now + 60_000),
+        }],
+      })
+      expect(missingResource.ok).toBe(false)
+      if (!missingResource.ok) expect(missingResource.error.code).toBe('FORBIDDEN')
+
+      const missingExpiry = await lead.command('commit', {
+        requestId: asRequestId('w2-del-no-exp'),
+        changes: [{
+          kind: 'grantCapability',
+          principalId: 'p_worker',
+          capability: 'coordination.task.read',
+          scopeId: 's_proj',
+          resourceRef: 'task:t_1',
+        }],
+      })
+      expect(missingExpiry.ok).toBe(false)
+      if (!missingExpiry.ok) expect(missingExpiry.error.code).toBe('FORBIDDEN')
+
+      // Unrelated worker cannot revoke the grant
+      const workerRev = await worker.command('revoke', {
+        requestId: asRequestId('w2-worker-rev'),
+        target: { kind: 'grant', grantId: 'g_task_1' },
+      })
+      expect(workerRev.ok).toBe(false)
+      if (!workerRev.ok) expect(workerRev.error.code).toBe('FORBIDDEN')
+
+      // Scoped organization.grant.revoke holder (non-owner service client) CAN revoke the task grant
+      const cleanerRev = unwrapOk(
+        await cleaner.command('revoke', {
+          requestId: asRequestId('w2-cleaner-rev'),
+          target: { kind: 'grant', grantId: 'g_task_1' },
+        }),
+      )
+      expect(cleanerRev.revoked).toBe(true)
+      expect(
+        unwrapOk(await worker.query('explainAuthority', { action: 'coordination.task.read', scopeId: 's_proj', resourceRef: 'task:t_1' })).allowed,
+      ).toBe(false)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('W2 (ADR-0009): validates canonical channel EndpointRefs on bindEndpoint and rejects group/chat/guild IDs', async () => {
+    const { db, access } = setupOrg()
+    try {
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('w2-ch-human'),
+          changes: [{ kind: 'createParticipant', id: 'p_human', participantKind: 'human', name: 'Alice' }],
+        }),
+      )
+
+      const tgOk = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('w2-bind-tg'),
+          participantId: 'p_human',
+          endpointRef: 'telegram:bot42:1001',
+        }),
+      )
+      expect(tgOk.epoch).toBe(1)
+
+      const dcOk = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('w2-bind-dc'),
+          participantId: 'p_human',
+          endpointRef: 'discord:app99:88776655',
+        }),
+      )
+      expect(dcOk.epoch).toBeGreaterThanOrEqual(1)
+
+      for (const badRef of ['telegram:bot42:-100123456', 'telegram:group:123', 'discord:guild:456', 'discord:channel:789', 'telegram:bot42']) {
+        const res = await owner.command('bindEndpoint', {
+          requestId: asRequestId(`w2-bind-bad-${badRef}`),
+          participantId: 'p_human',
+          endpointRef: badRef,
+        })
+        expect(res.ok).toBe(false)
+        if (!res.ok) expect(res.error.code).toBe('INVALID')
+      }
+    } finally {
+      db.close()
     }
   })
 })

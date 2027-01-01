@@ -27,28 +27,31 @@ import {
   type PageV1,
   type ResultV1,
 } from '@conductable/api-v1/common'
-import type {
-  AuditPageQueryV1,
-  AuthorityDecisionV1,
-  AuthorityPolicyV1,
-  AuthorityQueryV1,
-  BindEndpointInputV1,
-  BindingId,
-  BindingPageQueryV1,
-  CommitInputV1,
-  GrantPageQueryV1,
-  OrganizationChangeEventV1,
-  OrganizationClientV1,
-  OrganizationCommandsV1,
-  OrganizationEditV1,
-  OrganizationQueriesV1,
-  OrganizationRegistryV1,
-  ParticipantId,
-  ParticipantPageQueryV1,
-  RelationPageQueryV1,
-  ResolveReportRecipientsQueryV1,
-  RevokeInputV1,
-  ScopeId,
+import {
+  isChannelEndpointRef,
+  isValidChannelEndpointRef,
+  type AuditPageQueryV1,
+  type AuthorityDecisionV1,
+  type AuthorityPolicyV1,
+  type AuthorityQueryV1,
+  type BindEndpointInputV1,
+  type BindingId,
+  type BindingPageQueryV1,
+  type CommitInputV1,
+  type GrantId,
+  type GrantPageQueryV1,
+  type OrganizationChangeEventV1,
+  type OrganizationClientV1,
+  type OrganizationCommandsV1,
+  type OrganizationEditV1,
+  type OrganizationQueriesV1,
+  type OrganizationRegistryV1,
+  type ParticipantId,
+  type ParticipantPageQueryV1,
+  type RelationPageQueryV1,
+  type ResolveReportRecipientsQueryV1,
+  type RevokeInputV1,
+  type ScopeId,
 } from '@conductable/api-v1/organization'
 import { evaluateAuthority } from '../domain/authority.js'
 import { OrganizationError } from '../domain/errors.js'
@@ -206,24 +209,69 @@ function affectedScopeOfEdit(edit: OrganizationEditV1, newScopeRefs: ReadonlyMap
   }
 }
 
-async function authorizeCommit(principal: AccessPrincipalV1, input: CommitInputV1): Promise<ResultV1<void>> {
+async function authorizeGrantRevoke(
+  state: RuntimeState,
+  principal: AccessPrincipalV1,
+  grantId: GrantId,
+): Promise<ResultV1<void>> {
+  const grant = state.repository.getGrant(grantId)
+  if (!grant) return fail(conductableError('FORBIDDEN', 'not authorized to revoke grant'))
+  const revokeAuth = await principal.authorize({
+    action: 'organization.grant.revoke',
+    scopeId: grant.scopeId,
+    ...(grant.resourceRef !== undefined ? { resourceRef: grant.resourceRef } : {}),
+  })
+  if (revokeAuth.ok) return ok(undefined)
+  if (grant.grantedBy === actorIdOf(principal.subject)) {
+    return principal.authorize({ action: 'organization.delegateGrant', scopeId: grant.scopeId })
+  }
+  return revokeAuth
+}
+
+async function authorizeNonOwnerGrantEdit(
+  state: RuntimeState,
+  principal: AccessPrincipalV1,
+  edit: Extract<OrganizationEditV1, { readonly kind: 'grantCapability' | 'revokeGrant' }>,
+  scopeId: ScopeId,
+): Promise<ResultV1<void>> {
+  if (edit.kind === 'revokeGrant') return authorizeGrantRevoke(state, principal, edit.grantId)
+  if (edit.effect === 'deny') return fail(conductableError('FORBIDDEN', 'only the owner may issue deny grants'))
+  if (!edit.capability.trim() || edit.capability === '*') {
+    return fail(conductableError('FORBIDDEN', 'non-owner delegation cannot grant wildcard capabilities'))
+  }
+  const ref = edit.resourceRef?.trim()
+  if (!ref || ref.includes('*')) {
+    return fail(conductableError('FORBIDDEN', 'non-owner delegation requires a concrete non-wildcard resourceRef'))
+  }
+  const expMs = edit.expiresAt ? Date.parse(edit.expiresAt) : Number.NaN
+  if (!Number.isFinite(expMs) || expMs <= state.now()) {
+    return fail(conductableError('FORBIDDEN', 'non-owner delegation requires a future expiresAt'))
+  }
+  const delAuth = await principal.authorize({ action: 'organization.delegateGrant', scopeId, resourceRef: ref })
+  if (!delAuth.ok) return delAuth
+  return principal.authorize({ action: edit.capability, scopeId, resourceRef: ref })
+}
+
+async function authorizeCommit(state: RuntimeState, principal: AccessPrincipalV1, input: CommitInputV1): Promise<ResultV1<void>> {
   if (!Array.isArray(input.changes)) return fail(conductableError('INVALID', 'changes must be an array'))
   const newScopeRefs = new Map<string, ScopeId>()
-  const scopesToCheck = new Set<ScopeId>([DEFAULT_PERSONAL_SCOPE_ID])
+  const scopesToCheck = new Set<ScopeId>(input.changes.length === 0 ? [DEFAULT_PERSONAL_SCOPE_ID] : [])
 
   for (const edit of input.changes) {
     if (!edit || typeof edit !== 'object' || typeof (edit as { kind?: unknown }).kind !== 'string') {
       return fail(conductableError('INVALID', 'every organization change must have a valid kind'))
     }
+    const editScope = affectedScopeOfEdit(edit, newScopeRefs)
     if ((edit.kind === 'grantCapability' || edit.kind === 'revokeGrant') && !isOwnerSubject(principal.subject)) {
-      return fail(conductableError('FORBIDDEN', 'only the authorized owner may modify grants'))
+      const grantAuth = await authorizeNonOwnerGrantEdit(state, principal, edit, editScope)
+      if (!grantAuth.ok) return grantAuth
     }
     if (edit.kind === 'createScope') {
       const parentScope = edit.parentUnitId ? (newScopeRefs.get(edit.parentUnitId) ?? edit.parentUnitId) : DEFAULT_PERSONAL_SCOPE_ID
       if (edit.ref) newScopeRefs.set(edit.ref, parentScope)
       if (edit.id) newScopeRefs.set(edit.id, parentScope)
     }
-    scopesToCheck.add(affectedScopeOfEdit(edit, newScopeRefs))
+    scopesToCheck.add(editScope)
   }
   for (const scopeId of scopesToCheck) {
     const auth = await principal.authorize({ action: 'organization.commit', scopeId })
@@ -337,7 +385,7 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
     switch (name) {
       case 'commit': {
         const req = input as CommitInputV1
-        const auth = await authorizeCommit(principal, req)
+        const auth = await authorizeCommit(state, principal, req)
         if (!auth.ok) return auth
         const { receipt, occurredAt } = state.repository.commit(principal.namespace, actorIdOf(principal.subject), req)
         if (!receipt.replayed) {
@@ -347,6 +395,9 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
       }
       case 'bindEndpoint': {
         const req = input as BindEndpointInputV1
+        if (isChannelEndpointRef(req.endpointRef) && !isValidChannelEndpointRef(req.endpointRef)) {
+          return fail(conductableError('INVALID', `channel endpointRef must use <platform>:<botOrAppId>:<userId>: ${req.endpointRef}`))
+        }
         const auth = await principal.authorize({
           action: 'organization.bindEndpoint',
           scopeId: DEFAULT_PERSONAL_SCOPE_ID,
@@ -363,10 +414,10 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
       }
       case 'revoke': {
         const req = input as RevokeInputV1
-        if (req.target.kind === 'grant' && !isOwnerSubject(principal.subject)) {
-          return fail(conductableError('FORBIDDEN', 'only the authorized owner may revoke grants'))
-        }
-        const auth = await principal.authorize({ action: 'organization.revoke', scopeId: DEFAULT_PERSONAL_SCOPE_ID })
+        const auth =
+          req.target.kind === 'grant' && !isOwnerSubject(principal.subject)
+            ? await authorizeGrantRevoke(state, principal, req.target.grantId)
+            : await principal.authorize({ action: 'organization.revoke', scopeId: DEFAULT_PERSONAL_SCOPE_ID })
         if (!auth.ok) return auth
         const res = state.repository.revoke(principal.namespace, req)
         if (res.invalidatedBindingId !== undefined) emitBindingInvalidated(state, res.invalidatedBindingId)
