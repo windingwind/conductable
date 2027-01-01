@@ -10,7 +10,17 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-export const COORDINATOR_SESSION_ID = '5a4a44ed-1798716333'
+/**
+ * Returns the coordinator's agent-deck session id or title from `CONDUCTABLE_COORDINATOR_SESSION`, or
+ * null. Without it, coordinator pings are skipped (no session id is ever hard-coded in the repo).
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string | null}
+ */
+export function resolveCoordinatorSession(env = process.env) {
+  const value = env['CONDUCTABLE_COORDINATOR_SESSION']?.trim()
+  return value ? value : null
+}
 export const DEFAULT_DEDUPE_MS = 30 * 60 * 1000
 export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable-pr-loop')
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
@@ -27,7 +37,7 @@ const REQUIRED_CHECKS = ['checks', 'host']
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
 
 /**
- * Returns true if any changed file is coordinator-only (D303 / PROCESS.md §5).
+ * Returns true if any changed file is coordinator-only (owner decision D303; AGENTS.md rule 6).
  * @param {readonly string[]} files
  * @returns {boolean}
  */
@@ -169,7 +179,8 @@ export function endsWithNeedNextBrief(output) {
  *     reviews: readonly { author?: { login?: string }, state?: string, body?: string, submittedAt: string }[],
  *     checks: readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]
  *   }[],
- *   sessions: readonly { id: string, title: string, status: string, lastOutput?: string }[]
+ *   sessions: readonly { id: string, title: string, status: string, lastOutput?: string }[],
+ *   coordinatorSession?: string | null
  * }} snapshot
  * @param {{ lastSentAt?: Record<string, number> }} state
  * @param {number} nowMs
@@ -298,7 +309,8 @@ export function evaluatePrLoop(
     .filter((s) => LANE_TITLE_RE.test(s.title) && s.status === 'waiting')
     .toSorted((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0))
 
-  for (const lane of laneSessions) {
+  const coordinatorSession = snapshot.coordinatorSession ?? null
+  for (const lane of coordinatorSession ? laneSessions : []) {
     const needsBrief = endsWithNeedNextBrief(lane.lastOutput ?? '')
     const hasOpenPr = lanesWithOpenPr.has(lane.title)
     if (!hasOpenPr || needsBrief) {
@@ -306,7 +318,7 @@ export function evaluatePrLoop(
       rawActions.push({
         action: 'ping-coordinator',
         key: `idle:${lane.title}:${cause}`,
-        target: COORDINATOR_SESSION_ID,
+        target: coordinatorSession,
         message: `Reminder: ${lane.title} is idle (${needsBrief ? 'last output ends with NEED: next brief' : 'no open PR to integration/m2'}).`,
         reason: `${lane.title} waiting (${cause})`,
       })
@@ -476,7 +488,9 @@ export function runPrLoop(options = {}) {
   const sendPing = options.sendPing ?? sendAgentDeckPing
 
   const state = loadState(stateFile)
-  const snapshot = { prs: fetchPrs(), sessions: fetchSessions() }
+  const coordinatorSession =
+    options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
+  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), coordinatorSession }
   const { decisions } = evaluatePrLoop(snapshot, state, nowMs, dedupeMs, baseBranch)
   const timestamp = new Date(nowMs).toISOString()
   const records = []

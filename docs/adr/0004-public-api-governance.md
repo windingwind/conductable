@@ -7,7 +7,7 @@ Spec pp.14–17: the contract (DTOs, query/command, registration, events, domain
 the compatibility promise; internals are free.
 
 ## Decision (proposed)
-1. `@conductable/api-v1` stays `0.x` while drafting. Each subpath has one owning lane (`docs/lanes/`).
+1. `@conductable/api-v1` stays `0.x` while drafting. Each subpath has one owning lane.
    Contract changes land as separate, small PRs with an API diff (`tsc` `.d.ts` diff of `lib/`).
 2. A seam is a **freeze candidate** only after: the three real providers (session) or the real
    consumers (other domains) exercise it; contract tests exist in `tests/contracts`; error codes and
