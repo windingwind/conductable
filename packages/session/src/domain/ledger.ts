@@ -238,7 +238,19 @@ export class CommandLedger {
       dispatchEpoch: meta.dispatchEpoch,
       record: initialRecord,
     }
-    this.repo.putLedger(stored)
+    const reserveOutcome = this.repo.reserveLedger(stored)
+    if (!reserveOutcome.inserted) {
+      const existing = reserveOutcome.existing
+      const storedKey: LedgerKeyV1 = {
+        namespace: existing.namespace,
+        requestId: existing.record.requestId,
+        payloadDigest: existing.record.payloadDigest,
+      }
+      if (matchLedgerKey(storedKey, incomingKey) === 'conflict') {
+        return { kind: 'conflict', error: ledgerConflictError(meta.requestId) }
+      }
+      return { kind: 'replayed', receipt: ok({ ...existing.record, replayed: true }) }
+    }
     this.correlationIndex.set(correlationId, { namespace: meta.namespace, requestId: meta.requestId })
 
     let resolveShared: (res: ResultV1<SessionCommandReceiptV1>) => void = noop
