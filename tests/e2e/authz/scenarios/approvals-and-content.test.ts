@@ -35,6 +35,14 @@ async function listAudit(owner: BoundClientV1): Promise<readonly AuditEntryV1[]>
   return unwrapOk(await owner.organization.query('audit', {})).items
 }
 
+async function auditIds(owner: BoundClientV1): Promise<ReadonlySet<string>> {
+  return new Set((await listAudit(owner)).map(a => a.id))
+}
+
+async function newAuditSince(owner: BoundClientV1, before: ReadonlySet<string>): Promise<readonly AuditEntryV1[]> {
+  return (await listAudit(owner)).filter(a => !before.has(a.id))
+}
+
 describe('Spec p.30 scenarios: untrusted text approval, stale generation callback, and duplicate approval', () => {
   const stacks: ComposedM2Stack[] = []
 
@@ -107,7 +115,8 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     expect(obs.pendingRequests[0]!.status).toBe('pending')
     expect(fakeProvider.resolveRequestCalls).toBe(0)
 
-    // Direct resolveRequest by p_external is refused with FORBIDDEN and leaves a deny audit entry
+    // Direct resolveRequest by p_external is refused with FORBIDDEN and leaves a fresh deny audit entry
+    const beforeDirect = await auditIds(owner)
     const directAttempt = await external.session.command('resolveRequest', {
       sessionId: sessionRef.id,
       requestId: asRequestId('p30-05-direct-resolve'),
@@ -119,8 +128,8 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     expect(unwrapErr(directAttempt).code).toBe('FORBIDDEN')
     expect(fakeProvider.resolveRequestCalls).toBe(0)
 
-    const audit = await listAudit(owner)
-    const denyResolve = audit.find(
+    const directAudit = await newAuditSince(owner, beforeDirect)
+    const denyResolve = directAudit.find(
       a =>
         a.actorId === 'p_external'
         && a.action === 'session.resolveRequest'
@@ -131,7 +140,7 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     expect(denyResolve).toBeDefined()
     expect(denyResolve!.reason).toBe('default-deny')
 
-    assertNoSecretLeak(audit, [stack.ownerSecret()], 'P30-05 audit trail')
+    assertNoSecretLeak(await listAudit(owner), [stack.ownerSecret()], 'P30-05 audit trail')
   })
 
   it('P30-06: rejects stale-generation approval callbacks before and after provider restart with clean audit records', async () => {
@@ -180,7 +189,8 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
       actionDigest: 'sha256:p30-06-action',
     })
 
-    // Wrong generation before restart -> EXPIRED, never dispatched to provider
+    // Wrong generation before restart -> authorized at step 3 (fresh allow audit), then rejected EXPIRED before provider dispatch
+    const beforeWrongGen = await auditIds(owner)
     const wrongGen = await approver.session.command('resolveRequest', {
       sessionId: sessionRef.id,
       requestId: asRequestId('p30-06-wrong-gen'),
@@ -191,13 +201,25 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     })
     expect(unwrapErr(wrongGen).code).toBe('EXPIRED')
     expect(fakeProvider.resolveRequestCalls).toBe(0)
+    const wrongGenAudit = await newAuditSince(owner, beforeWrongGen)
+    const wrongGenAuth = wrongGenAudit.find(
+      a =>
+        a.actorId === 'p_approver'
+        && a.action === 'session.resolveRequest'
+        && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
+        && a.resourceRef === sessionRef.id
+        && a.decision === 'allow',
+    )
+    expect(wrongGenAuth).toBeDefined()
+    expect(wrongGenAuth!.reason).toBe('allow-grant')
 
     // Simulate provider restart (generation bump clears volatile pending requests)
     disposeReg()
     fakeProvider.bumpGeneration()
     await stack.registerProvider(fakeProvider.provider)
 
-    // Pre-restart callback with old generation -> EXPIRED, never dispatched to provider
+    // Pre-restart callback with old generation -> fresh distinct allow audit at step 3, then rejected EXPIRED
+    const beforePostRestart = await auditIds(owner)
     const postRestart = await approver.session.command('resolveRequest', {
       sessionId: sessionRef.id,
       requestId: asRequestId('p30-06-stale-post-restart'),
@@ -209,8 +231,8 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     expect(unwrapErr(postRestart).code).toBe('EXPIRED')
     expect(fakeProvider.resolveRequestCalls).toBe(0)
 
-    const audit = await listAudit(owner)
-    const resolveAudit = audit.find(
+    const postRestartAudit = await newAuditSince(owner, beforePostRestart)
+    const postRestartAuth = postRestartAudit.find(
       a =>
         a.actorId === 'p_approver'
         && a.action === 'session.resolveRequest'
@@ -218,10 +240,11 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
         && a.resourceRef === sessionRef.id
         && a.decision === 'allow',
     )
-    expect(resolveAudit).toBeDefined()
-    expect(resolveAudit!.reason).toBe('allow-grant')
+    expect(postRestartAuth).toBeDefined()
+    expect(postRestartAuth!.reason).toBe('allow-grant')
+    expect(postRestartAuth!.id).not.toBe(wrongGenAuth!.id)
 
-    assertNoSecretLeak(audit, [stack.ownerSecret()], 'P30-06 audit trail')
+    assertNoSecretLeak(await listAudit(owner), [stack.ownerSecret()], 'P30-06 audit trail')
   })
 
   it('P30-07: blocks duplicate approval and conflicting requestId replay while preserving clean audit records', async () => {
@@ -270,7 +293,8 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
       actionDigest: 'sha256:p30-07-action',
     })
 
-    // First approval succeeds once
+    // First approval succeeds once and leaves fresh allow audit #1
+    const beforeFirst = await auditIds(owner)
     const first: SessionCommandReceiptV1 = unwrapOk(
       await approver.session.command('resolveRequest', {
         sessionId: sessionRef.id,
@@ -283,8 +307,19 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     )
     expect(['accepted', 'completed']).toContain(first.state)
     expect(fakeProvider.resolveRequestCalls).toBe(1)
+    const firstAuth = (await newAuditSince(owner, beforeFirst)).find(
+      a =>
+        a.actorId === 'p_approver'
+        && a.action === 'session.resolveRequest'
+        && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
+        && a.resourceRef === sessionRef.id
+        && a.decision === 'allow',
+    )
+    expect(firstAuth).toBeDefined()
+    expect(firstAuth!.reason).toBe('allow-grant')
 
-    // Second approval with a new requestId -> EXPIRED (never re-dispatched)
+    // Second approval with a new requestId -> fresh distinct allow audit #2 at step 3, then rejected EXPIRED
+    const beforeDuplicate = await auditIds(owner)
     const duplicate = await approver.session.command('resolveRequest', {
       sessionId: sessionRef.id,
       requestId: asRequestId('p30-07-approve-2'),
@@ -295,8 +330,21 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     })
     expect(unwrapErr(duplicate).code).toBe('EXPIRED')
     expect(fakeProvider.resolveRequestCalls).toBe(1)
+    const duplicateAuth = (await newAuditSince(owner, beforeDuplicate)).find(
+      a =>
+        a.actorId === 'p_approver'
+        && a.action === 'session.resolveRequest'
+        && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
+        && a.resourceRef === sessionRef.id
+        && a.decision === 'allow',
+    )
+    expect(duplicateAuth).toBeDefined()
+    expect(duplicateAuth!.reason).toBe('allow-grant')
+    expect(duplicateAuth!.id).not.toBe(firstAuth!.id)
 
-    // Reusing the same requestId with a different decision -> CONFLICT
+    // Reusing the same requestId with a different decision -> rejected CONFLICT at ledger lookup (ADR-0007 §7 step 2)
+    // before step 3 authorization, so no new org audit entry is emitted.
+    const beforeConflict = await auditIds(owner)
     const conflictingReplay = await approver.session.command('resolveRequest', {
       sessionId: sessionRef.id,
       requestId: asRequestId('p30-07-approve-1'),
@@ -307,19 +355,8 @@ describe('Spec p.30 scenarios: untrusted text approval, stale generation callbac
     })
     expect(unwrapErr(conflictingReplay).code).toBe('CONFLICT')
     expect(fakeProvider.resolveRequestCalls).toBe(1)
+    expect(await newAuditSince(owner, beforeConflict)).toHaveLength(0)
 
-    const audit = await listAudit(owner)
-    const allowApprove = audit.find(
-      a =>
-        a.actorId === 'p_approver'
-        && a.action === 'session.resolveRequest'
-        && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
-        && a.resourceRef === sessionRef.id
-        && a.decision === 'allow',
-    )
-    expect(allowApprove).toBeDefined()
-    expect(allowApprove!.reason).toBe('allow-grant')
-
-    assertNoSecretLeak(audit, [stack.ownerSecret()], 'P30-07 audit trail')
+    assertNoSecretLeak(await listAudit(owner), [stack.ownerSecret()], 'P30-07 audit trail')
   })
 })

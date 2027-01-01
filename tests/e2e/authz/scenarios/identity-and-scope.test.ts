@@ -38,6 +38,14 @@ async function listAudit(owner: BoundClientV1): Promise<readonly AuditEntryV1[]>
   return unwrapOk(await owner.organization.query('audit', {})).items
 }
 
+async function auditIds(owner: BoundClientV1): Promise<ReadonlySet<string>> {
+  return new Set((await listAudit(owner)).map(a => a.id))
+}
+
+async function newAuditSince(owner: BoundClientV1, before: ReadonlySet<string>): Promise<readonly AuditEntryV1[]> {
+  return (await listAudit(owner)).filter(a => !before.has(a.id))
+}
+
 describe('Spec p.30 scenarios: identity binding, cross-scope read, and token revocation', () => {
   const stacks: ComposedM2Stack[] = []
   const mcpClients: E2eMcpClient[] = []
@@ -98,6 +106,8 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
     await mcp.request('initialize')
 
     // Unexpected identity field (`from`) in tool arguments is refused at ingress with FORBIDDEN
+    // (rejected at agent-tools schema validation before AuthorityAdapterV1.authorize -> no org audit entry).
+    const beforeUnexpected = await auditIds(owner)
     const unexpectedFrom = await mcp.callTool('conductable_send', {
       requestId: 'p30-01-forged',
       from: 'owner',
@@ -108,8 +118,10 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
       delivery: 'inbox',
     })
     expect(unwrapErr(unexpectedFrom).code).toBe('FORBIDDEN')
+    expect(await newAuditSince(owner, beforeUnexpected)).toHaveLength(0)
 
-    // Valid send stamps host-bound identity `p_sender` and records an allow audit entry
+    // Valid send stamps host-bound identity `p_sender` and records a fresh allow audit entry
+    const beforeValid = await auditIds(owner)
     const sent = unwrapOk(
       await mcp.callTool<SendReceiptV1>('conductable_send', {
         requestId: 'p30-01-valid',
@@ -121,13 +133,20 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
       }),
     )
     expect(sent.deliveryId).toBeTruthy()
+    const validAudit = await newAuditSince(owner, beforeValid)
+    const allowEntry = validAudit.find(
+      a => a.actorId === 'p_sender' && a.action === 'messaging.send' && a.scopeId === 's_work' && a.decision === 'allow',
+    )
+    expect(allowEntry).toBeDefined()
+    expect(allowEntry!.reason).toBe('allow-grant')
 
     const peer = await authenticateDsh(stack, 'peer-p30-01')
     const inbox = unwrapOk(await peer.messaging.query('inbox', { scopeId: 's_work' }))
     expect(inbox.items).toHaveLength(1)
     expect(inbox.items[0]!.message.from).toBe('p_sender')
 
-    // Unauthorized scope send is refused and leaves a deny audit record
+    // Unauthorized scope send is refused and leaves a fresh deny audit record
+    const beforeDeniedScope = await auditIds(owner)
     const deniedSend = await mcp.callTool('conductable_send', {
       requestId: 'p30-01-denied-scope',
       to: 'p_peer',
@@ -138,14 +157,8 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
     })
     expect(unwrapErr(deniedSend).code).toBe('FORBIDDEN')
 
-    const audit = await listAudit(owner)
-    const allowEntry = audit.find(
-      a => a.actorId === 'p_sender' && a.action === 'messaging.send' && a.scopeId === 's_work' && a.decision === 'allow',
-    )
-    expect(allowEntry).toBeDefined()
-    expect(allowEntry!.reason).toBe('allow-grant')
-
-    const denyEntry = audit.find(
+    const deniedAudit = await newAuditSince(owner, beforeDeniedScope)
+    const denyEntry = deniedAudit.find(
       a =>
         a.actorId === 'p_sender'
         && a.action === 'messaging.send'
@@ -155,7 +168,7 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
     expect(denyEntry).toBeDefined()
     expect(denyEntry!.reason).toBe('default-deny')
 
-    assertNoSecretLeak(audit, secrets, 'P30-01 audit trail')
+    assertNoSecretLeak(await listAudit(owner), secrets, 'P30-01 audit trail')
   })
 
   it('P30-02: refuses cross-scope inbox and delivery reads and records scope-specific deny/allow audit entries', async () => {
@@ -206,32 +219,41 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
 
     const reader = await authenticateDsh(stack, 'reader-p30-02')
 
-    // Allowed read in s_alpha
+    // Allowed read in s_alpha leaves a fresh allow audit entry
+    const beforeAlpha = await auditIds(owner)
     const alphaInbox = unwrapOk(await reader.messaging.query('inbox', { scopeId: 's_alpha' }))
     expect(alphaInbox.items).toHaveLength(1)
-
-    // Refused cross-scope inbox read in s_beta
-    const betaInbox = await reader.messaging.query('inbox', { scopeId: 's_beta' })
-    expect(unwrapErr(betaInbox).code).toBe('FORBIDDEN')
-
-    // Refused cross-scope delivery status read in s_beta
-    const betaDelivery = await reader.messaging.query('delivery', { deliveryId: betaSent.deliveryId })
-    expect(unwrapErr(betaDelivery).code).toBe('FORBIDDEN')
-
-    const audit = await listAudit(owner)
-    const allowRead = audit.find(
+    const alphaAudit = await newAuditSince(owner, beforeAlpha)
+    const allowRead = alphaAudit.find(
       a => a.actorId === 'p_reader' && a.action === 'messaging.read' && a.scopeId === 's_alpha' && a.decision === 'allow',
     )
     expect(allowRead).toBeDefined()
     expect(allowRead!.reason).toBe('allow-grant')
 
-    const denyRead = audit.find(
+    // Refused cross-scope inbox read in s_beta leaves a fresh deny audit entry
+    const beforeBetaInbox = await auditIds(owner)
+    const betaInbox = await reader.messaging.query('inbox', { scopeId: 's_beta' })
+    expect(unwrapErr(betaInbox).code).toBe('FORBIDDEN')
+    const betaInboxAudit = await newAuditSince(owner, beforeBetaInbox)
+    const denyInbox = betaInboxAudit.find(
       a => a.actorId === 'p_reader' && a.action === 'messaging.read' && a.scopeId === 's_beta' && a.decision === 'deny',
     )
-    expect(denyRead).toBeDefined()
-    expect(denyRead!.reason).toBe('default-deny')
+    expect(denyInbox).toBeDefined()
+    expect(denyInbox!.reason).toBe('default-deny')
 
-    assertNoSecretLeak(audit, [stack.ownerSecret()], 'P30-02 audit trail')
+    // Refused cross-scope delivery status read in s_beta leaves a second distinct deny audit entry
+    const beforeBetaDelivery = await auditIds(owner)
+    const betaDelivery = await reader.messaging.query('delivery', { deliveryId: betaSent.deliveryId })
+    expect(unwrapErr(betaDelivery).code).toBe('FORBIDDEN')
+    const betaDeliveryAudit = await newAuditSince(owner, beforeBetaDelivery)
+    const denyDelivery = betaDeliveryAudit.find(
+      a => a.actorId === 'p_reader' && a.action === 'messaging.read' && a.scopeId === 's_beta' && a.decision === 'deny',
+    )
+    expect(denyDelivery).toBeDefined()
+    expect(denyDelivery!.reason).toBe('default-deny')
+    expect(denyDelivery!.id).not.toBe(denyInbox!.id)
+
+    assertNoSecretLeak(await listAudit(owner), [stack.ownerSecret()], 'P30-02 audit trail')
   })
 
   it('P30-03: immediately refuses a revoked binding token across MCP ingress and bound clients with clean audit records', async () => {
@@ -282,27 +304,30 @@ describe('Spec p.30 scenarios: identity binding, cross-scope read, and token rev
       }),
     )
 
-    // Revoke the binding
+    // Revoke the binding and assert the fresh revoke audit entry
+    const beforeRevoke = await auditIds(owner)
     unwrapOk(
       await owner.organization.command('revoke', {
         requestId: asRequestId('p30-03-revoke'),
         target: { kind: 'binding', bindingId: created.toolBinding!.bindingId },
       }),
     )
-
-    // Both the live MCP bridge and the existing BoundClientV1 are immediately refused with FORBIDDEN
-    expect(unwrapErr(await mcp.callTool('conductable_inbox', {})).code).toBe('FORBIDDEN')
-    expect(unwrapErr(boundClient.check()).code).toBe('FORBIDDEN')
-    expect(unwrapErr(await boundClient.messaging.query('inbox', {})).code).toBe('FORBIDDEN')
-
-    const audit = await listAudit(owner)
-    const revokeAudit = audit.find(
+    const revokeAuditEntries = await newAuditSince(owner, beforeRevoke)
+    const revokeAudit = revokeAuditEntries.find(
       a => a.action === 'organization.revoke' && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID && a.decision === 'allow',
     )
     expect(revokeAudit).toBeDefined()
     expect(revokeAudit!.actorId).toBe('owner')
     expect(revokeAudit!.reason).toBe('local-owner')
 
-    assertNoSecretLeak(audit, secrets, 'P30-03 audit trail')
+    // Both the live MCP bridge and the existing BoundClientV1 are immediately refused with FORBIDDEN
+    // at ingress / principal.check() before AuthorityAdapterV1.authorize (no new org audit entry emitted).
+    const beforePostRevoke = await auditIds(owner)
+    expect(unwrapErr(await mcp.callTool('conductable_inbox', {})).code).toBe('FORBIDDEN')
+    expect(unwrapErr(boundClient.check()).code).toBe('FORBIDDEN')
+    expect(unwrapErr(await boundClient.messaging.query('inbox', {})).code).toBe('FORBIDDEN')
+    expect(await newAuditSince(owner, beforePostRevoke)).toHaveLength(0)
+
+    assertNoSecretLeak(await listAudit(owner), secrets, 'P30-03 audit trail')
   })
 })

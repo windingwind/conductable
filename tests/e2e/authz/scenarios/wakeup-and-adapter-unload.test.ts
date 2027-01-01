@@ -35,6 +35,18 @@ async function authenticateDsh(stack: ComposedM2Stack, agentId: string): Promise
   )
 }
 
+async function listAudit(owner: BoundClientV1): Promise<readonly AuditEntryV1[]> {
+  return unwrapOk(await owner.organization.query('audit', {})).items
+}
+
+async function auditIds(owner: BoundClientV1): Promise<ReadonlySet<string>> {
+  return new Set((await listAudit(owner)).map(a => a.id))
+}
+
+async function newAuditSince(owner: BoundClientV1, before: ReadonlySet<string>): Promise<readonly AuditEntryV1[]> {
+  return (await listAudit(owner)).filter(a => !before.has(a.id))
+}
+
 describe('Spec p.30 scenarios: automatic wakeup loop suppression and authority adapter unload', () => {
   const stacks: ComposedM2Stack[] = []
   const cordisHosts: ComposedCordisHost[] = []
@@ -99,13 +111,14 @@ describe('Spec p.30 scenarios: automatic wakeup loop suppression and authority a
     // Drive a causal ping-pong loop between Alpha and Beta with host-derived turn triggers
     let lastDeliveryId: string | undefined
     let lastHop = -1
-    const outcomes: string[] = []
+    const outcomes: Array<{ readonly kind: string; readonly errorCode?: string }> = []
     for (let step = 0; step < 6; step++) {
       // Advance past default cooldown (5s) so hops 0..3 wake cleanly until maxHops (4) triggers loop suppression
       stack.clock.advance(6_000)
       const sender = step % 2 === 0 ? alpha : beta
       const senderId = step % 2 === 0 ? 'p_alpha' : 'p_beta'
       const recipientId = step % 2 === 0 ? 'p_beta' : 'p_alpha'
+      const beforeStep = await auditIds(owner)
       if (lastDeliveryId !== undefined) {
         stack.msgRuntime.setTurnTrigger(senderId, {
           deliveryId: lastDeliveryId,
@@ -123,33 +136,39 @@ describe('Spec p.30 scenarios: automatic wakeup loop suppression and authority a
         }),
       )
       stack.msgRuntime.clearTurnTrigger(senderId)
+
+      // Assert the fresh send audit entry for this exact turn's sender
+      const stepAudit = await newAuditSince(owner, beforeStep)
+      const turnAllow = stepAudit.find(
+        a =>
+          a.actorId === senderId
+          && a.action === 'messaging.send'
+          && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
+          && a.decision === 'allow',
+      )
+      expect(turnAllow).toBeDefined()
+      expect(turnAllow!.reason).toBe('allow-grant')
+
       const msg = stack.msgRepo.getMessage(receipt.messageId)!
       lastDeliveryId = receipt.deliveryId
       lastHop = msg.hopCount
       const outcome = await stack.msgRuntime.worker.processOnce()
-      outcomes.push(outcome.kind)
+      outcomes.push({
+        kind: outcome.kind,
+        ...('errorCode' in outcome && typeof outcome.errorCode === 'string' ? { errorCode: outcome.errorCode } : {}),
+      })
     }
 
-    // Host-derived hopCount increased monotonically; hops 0..3 woke, hops >= 4 were suppressed without waking transport
+    // Host-derived hopCount increased monotonically; hops 0..3 woke, hops 4 & 5 dead-lettered with hop-limit-exceeded
     expect(lastHop).toBe(5)
     expect(wakeFlags).toHaveLength(4)
     expect(wakeFlags.every(Boolean)).toBe(true)
-    expect(outcomes.slice(0, 4)).toEqual(['delivered', 'delivered', 'delivered', 'delivered'])
-    expect(outcomes.slice(4)).toEqual(['dead_letter', 'dead_letter'])
+    expect(outcomes.slice(0, 4).map(o => o.kind)).toEqual(['delivered', 'delivered', 'delivered', 'delivered'])
+    expect(outcomes.slice(4).map(o => o.kind)).toEqual(['dead_letter', 'dead_letter'])
+    expect(outcomes[4]?.errorCode).toContain('hop-limit-exceeded')
+    expect(outcomes[5]?.errorCode).toContain('hop-limit-exceeded')
 
-    const audit: readonly AuditEntryV1[] = unwrapOk(await owner.organization.query('audit', {})).items
-    const alphaAllow = audit.find(
-      a => a.actorId === 'p_alpha' && a.action === 'messaging.send' && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID && a.decision === 'allow',
-    )
-    const betaAllow = audit.find(
-      a => a.actorId === 'p_beta' && a.action === 'messaging.send' && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID && a.decision === 'allow',
-    )
-    expect(alphaAllow).toBeDefined()
-    expect(betaAllow).toBeDefined()
-    expect(alphaAllow!.reason).toBe('allow-grant')
-    expect(betaAllow!.reason).toBe('allow-grant')
-
-    assertNoSecretLeak(audit, [stack.ownerSecret()], 'P30-08 audit trail')
+    assertNoSecretLeak(await listAudit(owner), [stack.ownerSecret()], 'P30-08 audit trail')
   })
 
   it('P30-09: fails closed on authority adapter unload (non-owner refused, owner-only remains active, audit preserved cleanly)', async () => {
@@ -203,11 +222,24 @@ describe('Spec p.30 scenarios: automatic wakeup loop suppression and authority a
       })
     }
 
-    // Before unload: non-owner authenticates via real DSH hostCall ingress and reads inbox (records allow audit)
+    // Before unload: non-owner authenticates via real DSH hostCall ingress and reads inbox (records fresh allow audit)
     const worker = unwrapOk(workerAuth)
+    const beforePreUnloadRead = await auditIds(owner)
     unwrapOk(await worker.messaging.query('inbox', { scopeId: DEFAULT_PERSONAL_SCOPE_ID }))
+    const preUnloadAudit = await newAuditSince(owner, beforePreUnloadRead)
+    const preUnloadAllow = preUnloadAudit.find(
+      a =>
+        a.actorId === 'p_worker'
+        && a.action === 'messaging.read'
+        && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
+        && a.decision === 'allow',
+    )
+    expect(preUnloadAllow).toBeDefined()
+    expect(preUnloadAllow!.reason).toBe('allow-grant')
+    const idsBeforeUnload = await auditIds(owner)
 
-    // Unload the organization plugin (disposing AuthorityAdapterV1 from AccessServiceV1)
+    // Unload the organization plugin (disposing AuthorityAdapterV1 from AccessServiceV1).
+    // Post-unload refusals occur in AccessServiceV1 while AuthorityAdapterV1 is absent, so no org audit entries are written.
     await host.unload('organization')
     expect(host.isLoaded('organization')).toBe(false)
 
@@ -228,19 +260,12 @@ describe('Spec p.30 scenarios: automatic wakeup loop suppression and authority a
     const ownerStandalone = unwrapOk(await access.authenticate({ kind: 'localOwner', secret: ownerSecret }))
     expect(unwrapOk(await ownerStandalone.session.query('list', {})).items).toEqual([])
 
-    // 4. Reload organization plugin and verify persisted audit log has the pre-unload allow entry with zero secrets
+    // 4. Reload organization plugin: pre-unload audit entry is preserved on disk and post-unload refusals produced no org rows
     await host.load('organization')
     const ownerReloaded = unwrapOk(await access.authenticate({ kind: 'localOwner', secret: ownerSecret }))
-    const audit = unwrapOk(await ownerReloaded.organization.query('audit', {})).items
-    const workerAudit = audit.find(
-      a =>
-        a.actorId === 'p_worker'
-        && a.action === 'messaging.read'
-        && a.scopeId === DEFAULT_PERSONAL_SCOPE_ID
-        && a.decision === 'allow',
-    )
-    expect(workerAudit).toBeDefined()
-    expect(workerAudit!.reason).toBe('allow-grant')
+    expect(await newAuditSince(ownerReloaded, idsBeforeUnload)).toHaveLength(0)
+    const audit = await listAudit(ownerReloaded)
+    expect(audit.some(a => a.id === preUnloadAllow!.id)).toBe(true)
 
     assertNoSecretLeak(audit, [ownerSecret], 'P30-09 audit trail')
   })
