@@ -19,6 +19,13 @@ import type {
   RevokeInputV1,
 } from './requests.js'
 import type {
+  ApplyTemplateInputV1,
+  ApplyTemplateReceiptV1,
+  TemplateListResultV1,
+  TemplatePreviewInputV1,
+  TemplatePreviewResultV1,
+} from './templates.js'
+import type {
   AuthorityDecisionV1,
   ParticipantId,
   PolicyDecisionV1,
@@ -46,6 +53,10 @@ export interface OrganizationQueriesV1 {
   explainAuthority: { readonly input: AuthorityQueryV1; readonly output: AuthorityDecisionV1 }
   /** Deterministic report-recipient resolution (spec p.19). */
   resolveReportRecipients: { readonly input: ResolveReportRecipientsQueryV1; readonly output: ReportResolutionResultV1 }
+  /** Built-in organization templates and applied template history (ADR-0015). */
+  listTemplates: { readonly input: Record<string, never>; readonly output: TemplateListResultV1 }
+  /** Pure read-only template preview, diff, and conflict check (ADR-0015). */
+  previewTemplate: { readonly input: TemplatePreviewInputV1; readonly output: TemplatePreviewResultV1 }
 }
 
 /** Named commands of the bound organization view. */
@@ -56,6 +67,8 @@ export interface OrganizationCommandsV1 {
   bindEndpoint: { readonly input: BindEndpointInputV1; readonly output: BindEndpointReceiptV1 }
   /** Revokes a binding or grant. */
   revoke: { readonly input: RevokeInputV1; readonly output: RevocationReceiptV1 }
+  /** Atomically applies a previewed organization template with transactional CAS and TOCTOU guard (ADR-0015). */
+  applyTemplate: { readonly input: ApplyTemplateInputV1; readonly output: ApplyTemplateReceiptV1 }
 }
 
 /** Organization operations exposed to a bound client. */
