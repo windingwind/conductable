@@ -636,13 +636,13 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
         await customClient.queryState<{ builtin: readonly { id: string }[] }>('/organization/templates'),
       )
       expect(remoteTemplates.builtin.map(t => t.id)).toContain(TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID)
-      const expectedPayload = {
+      const expectedPayload = Object.freeze({
         action: 'approve',
         reason: 'E06 verified',
         requestId: 'e06-client-cmd-1',
-      }
+      })
       const cmdOk = unwrapOk(
-        await customClient.submitCommand<{ accepted: boolean }>('/decisions/respond', expectedPayload),
+        await customClient.submitCommand<{ accepted: boolean }>('/decisions/respond', { ...expectedPayload }),
       )
       expect(cmdOk.accepted).toBe(true)
       expect(capturedCommands).toEqual([{ path: '/decisions/respond', payload: expectedPayload }])
