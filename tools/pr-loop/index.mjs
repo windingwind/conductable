@@ -169,13 +169,30 @@ const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
+const SIGNED_REVIEWER_LINE_RE = /^Reviewer:\s*(dsh-[a-z0-9-]+)\s+at\s+([0-9a-f]{7,40})\b/i
+
+/**
+ * Parses an authoritative line-2 signature `Reviewer: <handle> at <sha>` from a verdict body.
+ * Line 2 is the second non-empty line of the body.
+ * @param {string | undefined} body
+ * @returns {{ reviewer: string, sha: string } | null}
+ */
+function parseSignedReviewerLine(body) {
+  const nonEmptyLines = String(body ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const line2 = nonEmptyLines[1] ?? ''
+  const match = SIGNED_REVIEWER_LINE_RE.exec(line2)
+  if (!match || !match[1] || !match[2]) return null
+  return { reviewer: match[1].toLowerCase(), sha: match[2].toLowerCase() }
+}
 
 /**
  * Assigns a review or verdict-comment entry to at most ONE explicit reviewer handle.
- * Requires exact normalized login membership for known reviewer accounts, or a
- * complete handle token (with hyphens part of the token) on a trusted shared account.
- * Untrusted or similar logins/handles (e.g. `dsh-claude-review-copy`) are never credited;
- * unnamed approvals on multi-reviewer PRs are never credited.
+ * When line 2 matches `Reviewer: <handle> at <sha>` on a trusted shared account, that
+ * signature is authoritative. Otherwise requires exact normalized login membership for
+ * known reviewer accounts, or a complete handle token on a trusted shared account.
  * @param {{ author?: { login?: string }, body?: string, source?: 'review' | 'comment' }} entry
  * @param {readonly string[]} applicableReviewers
  * @returns {{ reviewer: string, explicit: boolean } | null}
@@ -190,6 +207,11 @@ function attributeReviewer(entry, applicableReviewers) {
 
   if (!TRUSTED_SHARED_LOGINS.has(login)) {
     return null
+  }
+
+  const signed = parseSignedReviewerLine(body)
+  if (signed) {
+    return REVIEWER_HANDLE_SET.has(signed.reviewer) ? { reviewer: signed.reviewer, explicit: true } : null
   }
 
   const mentionedTokens = new Set(
@@ -268,19 +290,28 @@ export function collectAcceptedHeads(headSha, baseRef, gitOps) {
 /**
  * Returns true if a GitHub PR review applies to any accepted head commit
  * (current head or first-parent across conflict-free `integration/m2` merges).
- * Requires a non-empty `review.commit.oid` in `acceptedHeads` (no timestamp fallback).
- * @param {{ commit?: { oid?: string } | null }} review
+ * When line 2 matches `Reviewer: <handle> at <sha>`, that SHA is authoritative (other hex tokens ignored).
+ * Otherwise requires a non-empty `review.commit.oid` in `acceptedHeads` (no timestamp fallback).
+ * @param {{ commit?: { oid?: string } | null, body?: string }} review
  * @param {ReadonlySet<string>} acceptedHeads
  * @returns {boolean}
  */
 function reviewCoversAcceptedHead(review, acceptedHeads) {
+  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase()).filter((s) => s.length >= 7)
+  if (acceptedLower.length === 0) return false
+  const signed = parseSignedReviewerLine(review.body)
+  if (signed) {
+    return acceptedLower.some((sha) => sha.startsWith(signed.sha))
+  }
   const reviewOid = typeof review.commit?.oid === 'string' ? review.commit.oid.trim() : ''
   return reviewOid.length > 0 && acceptedHeads.has(reviewOid)
 }
 
 /**
- * Returns true if a PR verdict comment unambiguously references an accepted head SHA
- * (explicit 7-40 char hex SHA matching `acceptedHeads`, with no conflicting SHA; never time alone).
+ * Returns true if a PR verdict comment unambiguously references an accepted head SHA.
+ * When line 2 matches `Reviewer: <handle> at <sha>`, that SHA is authoritative and other
+ * hex-looking tokens in the body (e.g. GitHub review URLs) are ignored.
+ * Otherwise requires explicit 7-40 char hex SHA matching `acceptedHeads` with no conflicting SHA.
  * @param {{ body?: string }} comment
  * @param {ReadonlySet<string>} acceptedHeads
  * @returns {boolean}
@@ -289,6 +320,10 @@ function commentCoversAcceptedHead(comment, acceptedHeads) {
   const body = String(comment.body ?? '')
   const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase()).filter((s) => s.length >= 7)
   if (acceptedLower.length === 0) return false
+  const signed = parseSignedReviewerLine(body)
+  if (signed) {
+    return acceptedLower.some((sha) => sha.startsWith(signed.sha))
+  }
   const hexTokens = []
   for (const match of body.matchAll(HEX_SHA_RE)) {
     if (match[1]) hexTokens.push(match[1].toLowerCase())

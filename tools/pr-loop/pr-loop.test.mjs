@@ -1746,4 +1746,111 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
     assert.equal(merge(false), true)
     assert.equal(merge(true), false)
   })
+
+  it('treats line-2 "Reviewer: <handle> at <sha>" as authoritative for comments and reviews, ignoring hex/digit URLs', () => {
+    const head = 'd6b1303000000000000000000000000000000000'
+    const sessions = [{ id: 's1', title: 'dsh-gem-1', status: 'waiting', lastOutput: 'done' }]
+
+    // 1. Signed comment with numeric review ID in URL (#pullrequestreview-6583142797) and prose naming another reviewer -> counts!
+    const signedCommentRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 75,
+            title: 'session fix',
+            headRefName: 'lane/L1-session',
+            headRefOid: head,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['packages/session/src/index.ts'],
+            reviews: [],
+            comments: [
+              {
+                author: { login: 'windingwind' },
+                body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review3 at d6b1303\n\nSee [existing approval](https://github.com/windingwind/conductable/pull/75#pullrequestreview-6583142797).',
+                createdAt: '2027-01-01T00:30:00Z',
+              },
+            ],
+            checks: ALL_GREEN_CHECKS,
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(signedCommentRes.decisions.some((d) => d.action === 'ping-reviewer'), false)
+    assert.equal(signedCommentRes.decisions.some((d) => d.action === 'ping-lane-merge' && d.target === 'dsh-gem-1'), true)
+
+    // 2. Signed comment whose line-2 SHA is NOT the head (even if head appears later in prose) -> does NOT count!
+    const wrongSignedCommentRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 75,
+            title: 'session fix',
+            headRefName: 'lane/L1-session',
+            headRefOid: head,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['packages/session/src/index.ts'],
+            reviews: [],
+            comments: [
+              {
+                author: { login: 'windingwind' },
+                body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review3 at 1234567\n\nHead d6b1303 not reviewed.',
+                createdAt: '2027-01-01T00:30:00Z',
+              },
+            ],
+            checks: ALL_GREEN_CHECKS,
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(wrongSignedCommentRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(
+      wrongSignedCommentRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review3'),
+      true,
+    )
+
+    // 3. Same authoritative rule for PR reviews: wrong signed SHA does NOT count even if commit.oid matches head;
+    //    matching signed SHA counts even with numeric URLs in body.
+    const wrongSignedReviewRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 75,
+            title: 'session fix',
+            headRefName: 'lane/L1-session',
+            headRefOid: head,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['packages/session/src/index.ts'],
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review3 at 1234567\n',
+                commit: { oid: head },
+                submittedAt: '2027-01-01T00:30:00Z',
+              },
+            ],
+            comments: [],
+            checks: ALL_GREEN_CHECKS,
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(wrongSignedReviewRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(
+      wrongSignedReviewRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review3'),
+      true,
+    )
+  })
 })
