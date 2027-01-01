@@ -3,7 +3,7 @@
  * verifies `~/.codex` rejection independent of ambient env, `NOT_VERIFIED` preflight semantics,
  * native approval payload/digest sensitivity verification, and redacted evidence output.
  */
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -103,6 +103,51 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
     expect(smokeChildEnv['CODEX_HOME']).not.toBe(ambientHome)
     expect(smokeChildEnv['OPENAI_API_KEY']).toBeUndefined()
     expect(smokeChildEnv['CODEX_API_KEY']).toBeUndefined()
+  })
+
+  it('launches zero codex processes on absent/invalid designation even when parent process.env has CONDUCTABLE_TEST_CODEX_HOME set', () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'conductable-codex-stub-'))
+    const stubBin = join(tmpDir, 'codex')
+    const markerFile = join(tmpDir, 'codex-invoked.log')
+    const prevParent = process.env['CONDUCTABLE_TEST_CODEX_HOME']
+    try {
+      const parentDesignated = mkdtempSync(join(tmpDir, 'parent-home-'))
+      writeFileSync(
+        stubBin,
+        `#!/bin/sh\necho "$*|$CODEX_HOME" >> "${markerFile}"\necho "codex-cli 0.180.0"\necho "Logged in"\n`,
+        'utf8',
+      )
+      chmodSync(stubBin, 0o755)
+      process.env['CONDUCTABLE_TEST_CODEX_HOME'] = parentDesignated
+
+      const undesignatedSourceEnv: NodeJS.ProcessEnv = {
+        PATH: `${tmpDir}:${process.env['PATH'] ?? ''}`,
+        CODEX_HOME: join(tmpDir, 'ambient-home'),
+        OPENAI_API_KEY: 'SENTINEL_AMBIENT_OPENAI_KEY',
+      }
+
+      // Omitted rawEnv must read undesignatedSourceEnv (NOT parent process.env) and launch nothing.
+      const resOmitted = checkL3CodexPreflight(undefined, undesignatedSourceEnv)
+      expect(resOmitted.ready).toBe(false)
+      if (!resOmitted.ready) expect(resOmitted.status).toBe('NOT_VERIFIED')
+      expect(resOmitted.versions.codex).toBeNull()
+
+      // Invalid ~/.codex designation must also launch nothing.
+      const resOwnerHome = checkL3CodexPreflight(join(homedir(), '.codex'), undesignatedSourceEnv)
+      expect(resOwnerHome.ready).toBe(false)
+      if (!resOwnerHome.ready) expect(resOwnerHome.status).toBe('NOT_VERIFIED')
+      expect(resOwnerHome.versions.codex).toBeNull()
+
+      // Smoke preflight on undesignated sourceEnv must also return NOT_VERIFIED and launch nothing.
+      const smokeRes = smokePreflightChecks({ ok: true }, undesignatedSourceEnv)
+      expect(smokeRes.blocked?.status).toBe('NOT_VERIFIED')
+
+      expect(existsSync(markerFile)).toBe(false)
+    } finally {
+      if (prevParent === undefined) delete process.env['CONDUCTABLE_TEST_CODEX_HOME']
+      else process.env['CONDUCTABLE_TEST_CODEX_HOME'] = prevParent
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 
   it('verifies native MCP approval payload carries to/body and digest changes when mutating either argument', () => {

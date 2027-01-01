@@ -105,11 +105,7 @@ function readGitCommit(): string {
   }
 }
 
-function readCodexVersion(sourceEnv: NodeJS.ProcessEnv = process.env): string | null {
-  const env: NodeJS.ProcessEnv = { ...sourceEnv }
-  delete env['CODEX_HOME']
-  delete env['OPENAI_API_KEY']
-  delete env['CODEX_API_KEY']
+function readCodexVersion(env: NodeJS.ProcessEnv): string | null {
   try {
     return execFileSync('codex', ['--version'], { encoding: 'utf8', env }).trim()
   } catch {
@@ -137,9 +133,7 @@ export function formatProbeCommand(probeFile: string, testCodexHome: string | nu
 }
 
 /** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME` via shared `tests/probes/support` isolation guards. */
-export function resolveDedicatedCodexHome(
-  rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
-): string | null {
+export function resolveDedicatedCodexHome(rawEnv: string | null | undefined): string | null {
   if (rawEnv === null || rawEnv === undefined) return null
   try {
     const res = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', {
@@ -154,24 +148,43 @@ export function resolveDedicatedCodexHome(
 
 /** Verifies dedicated `CONDUCTABLE_TEST_CODEX_HOME`, pinned Codex CLI version, and login state. */
 export function checkL3CodexPreflight(
-  rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
+  rawEnv?: string | null,
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): L3PreflightResult {
-  const versions: L3VersionInfo = {
+  const effectiveRaw = rawEnv === undefined ? sourceEnv['CONDUCTABLE_TEST_CODEX_HOME'] : rawEnv
+  const conductableCommit = readGitCommit()
+  const baseVersions: L3VersionInfo = {
     node: process.version,
-    codex: readCodexVersion(sourceEnv),
-    conductableCommit: readGitCommit(),
+    codex: null,
+    conductableCommit,
   }
 
-  const testCodexHome = resolveDedicatedCodexHome(rawEnv)
+  const testCodexHome = resolveDedicatedCodexHome(effectiveRaw)
   if (!testCodexHome) {
     return {
       ready: false,
       status: 'NOT_VERIFIED',
       testCodexHome: null,
       reason: `CONDUCTABLE_TEST_CODEX_HOME is unset or points to ~/.codex (expected ${DEFAULT_TEST_CODEX_HOME})`,
-      versions,
+      versions: baseVersions,
     }
+  }
+
+  if (!existsSync(testCodexHome)) {
+    return {
+      ready: false,
+      status: 'NOT_VERIFIED',
+      testCodexHome,
+      reason: `Dedicated test CODEX_HOME does not exist yet: ${testCodexHome}`,
+      versions: baseVersions,
+    }
+  }
+
+  const isolatedEnv = buildIsolatedCodexEnv(testCodexHome, sourceEnv)
+  const versions: L3VersionInfo = {
+    node: process.version,
+    codex: readCodexVersion(isolatedEnv),
+    conductableCommit,
   }
 
   if (versions.codex !== PINNED_CODEX_VERSION) {
@@ -184,18 +197,8 @@ export function checkL3CodexPreflight(
     }
   }
 
-  if (!existsSync(testCodexHome)) {
-    return {
-      ready: false,
-      status: 'NOT_VERIFIED',
-      testCodexHome,
-      reason: `Dedicated test CODEX_HOME does not exist yet: ${testCodexHome}`,
-      versions,
-    }
-  }
-
   const login = spawnSync('codex', ['login', 'status'], {
-    env: buildIsolatedCodexEnv(testCodexHome, sourceEnv),
+    env: isolatedEnv,
     encoding: 'utf8',
   })
   const loginOutput = `${login.stdout ?? ''}${login.stderr ?? ''}`.trim()
