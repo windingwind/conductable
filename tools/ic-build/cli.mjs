@@ -118,11 +118,16 @@ try {
     const target = opts.dryRun
       ? (opts.output ?? join(dryRunOutDir, 'M2-evidence.md'))
       : (opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md'))
-    if (opts.dryRun) assertSafeDryRunPath(target, repoRoot)
+    const indexTarget = join(dirname(target), 'evidence-index.md')
+    if (opts.dryRun) {
+      assertSafeDryRunPath(target, repoRoot)
+      assertSafeDryRunPath(indexTarget, repoRoot)
+    }
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, res.markdown, 'utf8')
+    writeFileSync(indexTarget, res.evidenceIndexMarkdown, 'utf8')
     process.stdout.write(
-      `Wrote ${target} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; M2:PASS=${res.counts.PASS}, M2:NOT_VERIFIED=${res.counts.NOT_VERIFIED}, OutOfM2=${res.counts.OUT_OF_M2_SCOPE})\n`,
+      `Wrote ${target} and ${indexTarget} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; M2:PASS=${res.counts.PASS}, M2:NOT_VERIFIED=${res.counts.NOT_VERIFIED}, OutOfM2=${res.counts.OUT_OF_M2_SCOPE})\n`,
     )
     process.exit(0)
   }

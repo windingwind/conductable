@@ -23,17 +23,49 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { scanEvidenceDir } from '../evidence-index/index.mjs'
+import { renderEvidenceIndex, scanEvidenceDir } from '../evidence-index/index.mjs'
 import { findHostSkippedReason } from '../merge-pr/batch.mjs'
 
 const EXEC_TIMEOUT_MS = 30_000
-const REAL_MODES = new Set(['real', 'real-l3'])
+const REAL_MODES = ['real', 'real-l3']
+const DETERMINISTIC_MODES = ['deterministic']
+const RECOVERY_MODES = ['scripted', 'real', 'real-l3']
+
+/**
+ * Evaluates affirmative sub-criteria across all eligible same-commit runs and
+ * derives `proven` / `missing` lists directly from the checked manifest fields.
+ * Returns `null` when every sub-criterion is proven, or a derived reason string otherwise.
+ * @param {readonly { label: string, check: (m: { actual: unknown, expected?: unknown }) => boolean }[]} subcriteria
+ * @param {readonly { actual: unknown, expected?: unknown }[]} manifests
+ * @returns {string | null}
+ */
+function evaluateSubcriteria(subcriteria, manifests) {
+  const proven = []
+  const missing = []
+  for (const sc of subcriteria) {
+    if (manifests.some((m) => Boolean(m && sc.check(m)))) {
+      proven.push(sc.label)
+    } else {
+      missing.push(sc.label)
+    }
+  }
+  if (missing.length === 0) return null
+  return `proven: ${proven.length > 0 ? proven.join(', ') : 'none'}; missing: ${missing.join(', ')}`
+}
+
+/** @param {unknown} v @returns {Record<string, unknown> | null} */
+function asRecord(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? /** @type {Record<string, unknown>} */ (v) : null
+}
 const GATE_PATHS = [
   '.github/',
   'tests/pending-gates.json',
   'tests/suites.json',
   'tests/architecture/',
   'scripts/architecture/',
+  'scripts/run-suite.mjs',
+  'scripts/lib/suite-runner.mjs',
+  'tools/merge-pr/',
 ]
 
 /** Patterns forbidden in public-safe delivery docs (`docs/delivery/M2-evidence.md`, PR body). */
@@ -63,239 +95,453 @@ export const ACCEPTANCE_TEST_META = {
     criterion: 'Real DSH provider session lifecycle, history, send/resume/interrupt, and approval round trip',
     command: 'pnpm test:smoke:dsh',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-01/',
   },
   'PROV-02': {
     criterion: 'Real Codex provider active tool comms, session lifecycle, and approval round trip',
     command: 'pnpm test:smoke:codex',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'session lifecycle (create, detach/resume, interrupt)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.createAccepted === true &&
+                a?.detachAccepted === true &&
+                a?.resumeAccepted === true &&
+                a?.interruptAccepted === true &&
+                a?.interruptOutcome === 'interrupted'
+              )
+            },
+          },
+          {
+            label: 'active tool communications',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (Number(a?.approvedToolCalls) >= 1 && a?.sendAccepted === true) ||
+                (a?.exactApprovalAccepted === true && Number(a?.approvedDeliveries) >= 1)
+              )
+            },
+          },
+          {
+            label: 'approval round trip',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.approvalRoundTripAccepted === true ||
+                (a?.digestMismatchRejected === true &&
+                  a?.exactApprovalAccepted === true &&
+                  a?.sideEffectsBeforeApproval === 0)
+              )
+            },
+          },
+          {
+            label: 'native session history/restart persistence',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (a?.nativeIdPreserved === true && Number(a?.historyEntriesCount) >= 1) ||
+                (a?.nativeIdPreserved === true &&
+                  a?.recallTurnCompleted === true &&
+                  a?.recalledFactInRecallTurn === true)
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'PROV-03': {
     criterion: 'Real Claude Code provider native config, tools, approvals, defer/resume, and restart',
     command: 'pnpm test:smoke:claude',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-03/',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'native session smoke (config + tools)',
+            check: (m) =>
+              (typeof m.actual === 'string' && /PROV-03 checks passed/i.test(m.actual)) ||
+              asRecord(m.actual)?.smokePassed === true,
+          },
+          {
+            label: 'interrupt',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.turnCompletedOutcome === 'interrupted' || a?.interruptVerified === true
+            },
+          },
+          {
+            label: 'detach/resume',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (a?.resumeStatus === 'accepted' && a?.sameNativeSession === true) || a?.resumeVerified === true
+            },
+          },
+          {
+            label: 'native approval round trip',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (a?.allReceiptsAccepted === true && a?.tamperedRejectedBeforeWrite === true) ||
+                a?.approvalVerified === true
+              )
+            },
+          },
+          {
+            label: 'reserved-to-created restart',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (a?.beforeNativeState === 'reserved' && a?.afterNativeState === 'created') ||
+                a?.reservedRestartVerified === true
+              )
+            },
+          },
+          {
+            label: 'memory recall after restart',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (a?.rediscovered === true && a?.exactNewReplyMatch === true) || a?.memoryRecallVerified === true
+            },
+          },
+          {
+            label: 'defer/resume (expires in M2 per T-L3-04)',
+            check: (m) => asRecord(m.actual)?.deferExercised === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'ORG-01': {
     criterion: 'Participant identity, binding epochs, and acyclic scope management',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
+    additionalTestIds: ['ORG-02'],
     defaultReason: 'pending evidence manifest (L5)',
   },
   'ORG-02': {
     criterion: 'Independent reporting routes, deterministic resolution order, and dead-letter handling',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'ORG-03': {
     criterion: 'Default personal organization creation and cross-group membership',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
+    additionalTestIds: ['ORG-02'],
     defaultReason: 'pending evidence manifest (L5)',
   },
   'AUTH-01': {
     criterion: 'Default-deny grants, explicit delegation, and temporary grant expiry',
     command: 'pnpm test:security',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'AUTH-02': {
     criterion: 'Group/endpoint impersonation and revoked-binding rejection',
     command: 'pnpm test:security',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5); channel ingress in wave 2',
   },
   'AUTH-03': {
     criterion: 'Standalone owner-only fail-closed policy when organization authority is absent',
     command: 'pnpm test:security',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-01': {
     criterion: 'Authenticated direct messaging with durable inbox/outbox and delivery states',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-02': {
     criterion: 'Wakeup batching, cooldown, hop limit, budget, and IN_DOUBT reconciliation',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'IN_DOUBT parking on lost receipt',
+            check: (m) => asRecord(m.actual)?.inDoubtPreserved === true,
+          },
+          {
+            label: 'per-member batch settlement',
+            check: (m) => asRecord(m.actual)?.batchSettledPerMember === true,
+          },
+          {
+            label: 'bounded reconciliation with failure isolation',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return Number(a?.reconciledIsolatedCount) >= 1 || a?.reconciliationVerified === true
+            },
+          },
+          {
+            label: 'cooldown',
+            check: (m) => asRecord(m.actual)?.cooldownVerified === true,
+          },
+          {
+            label: 'hop limit',
+            check: (m) => asRecord(m.actual)?.hopLimitVerified === true,
+          },
+          {
+            label: 'budget',
+            check: (m) => asRecord(m.actual)?.budgetVerified === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'MSG-03': {
     criterion: 'Three-harness active communication ring (DSH <-> Codex <-> Claude) without conductor relay',
     command: 'pnpm test:probes',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'isolated test-home login pending (Codex/Claude live credentials)',
   },
   'TASK-01': {
     criterion: 'Distinct Task, Assignment, Run, Attempt, and Turn lifecycle',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'TASK-02': {
     criterion: 'Exclusive atomic CAS claim and collaborative assignments with active lease',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'TASK-03': {
     criterion: 'Explicit task completion with evidence and scoped cross-team task grants',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'DEC-01': {
     criterion: 'Nested ordinary DSH session conductors with serial escalation keeping original Decision ID',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/conductor stubbed in M2',
   },
   'DEC-02': {
     criterion: 'Multiple human decision makers routed by domain with revision CAS',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination and packages/conductor stubbed in M2',
   },
   'DEC-03': {
     criterion: 'Decision bound to live native request ID, action digest, and session generation',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'EXT-01': {
     criterion: 'Independent external provider and policy example packages over api-v1',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'examples/provider and examples/policy scaffolds in M2',
   },
   'EXT-02': {
     criterion: 'Independent external custom client example over authorized remote surface',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'examples/custom-client scaffold in M2',
   },
   'COMP-01': {
-    criterion: 'Frozen-RC consumer compatibility against packed @conductable/api-v1 tarball (without recompilation)',
+    criterion: 'Host support matrix alignment',
     command: 'pnpm test:compat',
     scope: 'm2',
-    requiredMode: 'any',
-    defaultReason: 'pending evidence manifest (L6)',
+    allowedModes: DETERMINISTIC_MODES,
+    evidenceTestId: 'COMP-03',
+    defaultReason: 'pending host support matrix evidence manifest (L6)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'host support matrix alignment (DSH CLI, Cordis, pnpm, Node, platform)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                Number(a?.passedCases) >= 15 &&
+                a?.dshCliChecked === true &&
+                typeof a?.detectedDshCliVersion === 'string' &&
+                a.detectedDshCliVersion.trim().length > 0 &&
+                typeof a?.detectedCordisVersion === 'string' &&
+                a.detectedCordisVersion.trim().length > 0
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'COMP-02': {
-    criterion: 'Public @conductable/api-v1 browser safety, declaration portability, and deep-import rejection',
+    criterion: 'Frozen RC tarball compatibility without recompilation',
     command: 'pnpm test:compat',
-    scope: 'm2',
-    requiredMode: 'any',
-    defaultReason: 'pending evidence manifest (L6)',
+    scope: 'wave2',
+    allowedModes: DETERMINISTIC_MODES,
+    defaultReason: 'awaiting first frozen RC candidate tarballs (R1 gate)',
   },
   'COMP-03': {
-    criterion:
-      'Host support matrix alignment and structured UNSUPPORTED refusal of unsupported host/runtime versions (provider apiRange refusal verified in pnpm test:contract, tests/contracts/session.contract.test.ts)',
+    criterion: 'API-range negotiation rejects incompatible versions cleanly',
     command: 'pnpm test:compat',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L6)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'incompatible apiRange negotiation refusal (host support matrix proof maps to COMP-01)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.apiRangeRefused === true || a?.incompatibleApiRangeRejected === true
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'REC-01': {
     criterion: 'Real DSH host restart recovery order, generation fencing, and stale-approval expiration',
     command: 'pnpm test:host',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: RECOVERY_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-01/',
   },
   'REC-02': {
     criterion: 'Pre-migration SQLite backup, crash injection, and IN_DOUBT no-blind-resend',
     command: 'pnpm test:host',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: RECOVERY_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-02/',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'epoch rotation and stale approval rejection',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return Number(a?.rotatedEpoch) >= 2 && a?.staleApprovalStatus === 'rejected'
+            },
+          },
+          {
+            label: 'IN_DOUBT side-effect count on SIGKILL crash',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.deliveryStateBoot2 === 'IN_DOUBT' &&
+                a?.gatedSideEffects === 0 &&
+                a?.externalDeliveries === 1
+              )
+            },
+          },
+          {
+            label: 'pre-migration SQLite backup',
+            check: (m) => asRecord(m.actual)?.preMigrationBackup === true,
+          },
+          {
+            label: 'multiple crash points',
+            check: (m) => Number(asRecord(m.actual)?.crashPoints) >= 2,
+          },
+          {
+            label: 'non-sleep no-blind-resend proof',
+            check: (m) => asRecord(m.actual)?.deterministicNoResend === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'INSTALL-01': {
     criterion: 'Clean-profile pack, install, activation, upgrade, and rollback on packaged Desktop host',
     command: 'pnpm test:install',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'packaged Desktop acceptance in wave 2/R1 (M2 runs CLI staging-registry install smoke)',
   },
   'E01': {
     criterion: 'Provider install/reload/uninstall isolation without stopping other owners sessions',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'real three-provider E01 scenario in wave 2/R1',
   },
   'E02': {
     criterion: 'End-to-end active multi-harness communication without conductor relay',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'real three-provider E02 scenario in wave 2/R1',
   },
   'E03': {
     criterion: 'End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'E03 scenario pending packages/coordination in wave 2',
   },
   'E04': {
     criterion: 'End-to-end nested conductor escalation and two-human approval routing',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'E04 scenario pending conductor and channels in wave 2',
   },
   'E04-channels': {
     criterion: 'Real Telegram and Discord channel adapters with two distinct human identities',
     command: 'pnpm test:smoke:channels',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'channel adapters stubbed; dedicated test bots pending wave 2',
   },
   'E05': {
     criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'real-host E05 acceptance scenario in wave 2/R1',
   },
   'E06': {
     criterion: 'Personal and team organization templates with preserved user configuration',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'templates and UI stubbed in M2',
   },
   'E07': {
     criterion: 'Independent extension compatibility and API-range rejection across upgrades',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'awaiting first frozen RC candidate tarballs in wave 2/R1',
   },
 }
@@ -492,10 +738,11 @@ export function parseTradeOffsFromAssumptions(repoRoot) {
 }
 
 /**
- * Reads structured provenance details (`mode`, `commit`, `command`, `reason`) from an evidence manifest.
+ * Reads structured provenance details (`mode`, `commit`, `gitDirty`, `command`, `reason`, `actual`)
+ * from an evidence manifest.
  * @param {string} repoRoot
  * @param {string} manifestRelPath
- * @returns {{ mode: string, commit: string, command: string | null, reason: string | null } | null}
+ * @returns {{ mode: string, commit: string, gitDirty: boolean | null, command: string | null, reason: string | null, actual: unknown } | null}
  */
 function readManifestDetails(repoRoot, manifestRelPath) {
   const abs = resolve(repoRoot, manifestRelPath)
@@ -504,6 +751,7 @@ function readManifestDetails(repoRoot, manifestRelPath) {
     const parsed = JSON.parse(readFileSync(abs, 'utf8'))
     const mode = typeof parsed?.mode === 'string' ? parsed.mode.trim() : ''
     const commit = typeof parsed?.conductableCommit === 'string' ? parsed.conductableCommit.trim() : ''
+    const gitDirty = typeof parsed?.gitDirty === 'boolean' ? parsed.gitDirty : null
     let command = null
     if (typeof parsed?.command === 'string' && parsed.command.trim().length > 0) {
       command = redactManifestReason(parsed.command.trim())
@@ -521,7 +769,7 @@ function readManifestDetails(repoRoot, manifestRelPath) {
         break
       }
     }
-    return { mode, commit, command, reason }
+    return { mode, commit, gitDirty, command, reason, actual: parsed?.actual ?? null }
   } catch {
     return null
   }
@@ -579,17 +827,17 @@ export function countEvidenceStatusesInMarkdown(markdown) {
  * @returns {string[]}
  */
 /**
- * Returns other passing run IDs under `<evidenceDir>/<testId>/` matching `acceptedShas`
- * and `requiredMode`, excluding `latestRun`, so multi-manifest gates (e.g. smoke + probes)
+ * Returns other clean passing runs under `<evidenceDir>/<testId>/` matching `acceptedShas`
+ * and `allowedModes`, excluding `latestRun`, so multi-manifest gates (e.g. smoke + probes)
  * cite all same-commit runs.
  * @param {string} evidenceDir
  * @param {string} testId
  * @param {string} latestRun
  * @param {readonly string[]} acceptedShas
- * @param {'real' | 'any'} requiredMode
- * @returns {string[]}
+ * @param {readonly string[]} allowedModes
+ * @returns {Array<{ runId: string, actual: unknown }>}
  */
-function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, requiredMode) {
+function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, allowedModes) {
   const dir = join(evidenceDir, testId)
   if (!existsSync(dir)) return []
   const runs = readdirSync(dir)
@@ -602,11 +850,12 @@ function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, 
     try {
       const m = JSON.parse(readFileSync(manifestPath, 'utf8'))
       if (String(m?.status ?? '').toUpperCase() !== 'PASS') continue
+      if (m?.gitDirty !== false) continue
       const commit = String(m?.conductableCommit ?? '')
       if (!commitsMatchAnyCandidate(commit, acceptedShas)) continue
       const mode = String(m?.mode ?? '')
-      if (requiredMode === 'real' && !REAL_MODES.has(mode)) continue
-      companions.push(run)
+      if (!allowedModes.includes(mode)) continue
+      companions.push({ runId: run, actual: m?.actual ?? null })
     } catch {
       // Ignore malformed companion manifests
     }
@@ -614,11 +863,39 @@ function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, 
   return companions
 }
 
+/**
+ * Returns any same-commit `FAIL` run IDs under `<evidenceDir>/<testId>/` so a later
+ * passing retry can never silently drop an earlier failure at the same commit.
+ * @param {string} evidenceDir
+ * @param {string} testId
+ * @param {readonly string[]} acceptedShas
+ * @returns {string[]}
+ */
+function listSameCommitFailedRuns(evidenceDir, testId, acceptedShas) {
+  const dir = join(evidenceDir, testId)
+  if (!existsSync(dir)) return []
+  const runs = readdirSync(dir).toSorted()
+  const failed = []
+  for (const run of runs) {
+    const manifestPath = join(dir, run, 'manifest.json')
+    if (!existsSync(manifestPath)) continue
+    try {
+      const m = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      if (String(m?.status ?? '').toUpperCase() !== 'FAIL') continue
+      const commit = String(m?.conductableCommit ?? '')
+      if (!commitsMatchAnyCandidate(commit, acceptedShas)) continue
+      failed.push(run)
+    } catch {
+      // Ignore malformed manifests
+    }
+  }
+  return failed
+}
+
 export function collectAcceptedCandidateShas(adapter, candidateSha) {
   const accepted = [candidateSha]
   if (!candidateSha || candidateSha === 'unknown') return accepted
-  const EVIDENCE_ONLY_FILES = new Set(['docs/delivery/M2-evidence.md', 'docs/delivery/evidence-index.md'])
-  const isDeliveryOnlyFile = (f) => EVIDENCE_ONLY_FILES.has(f) || f.startsWith('tools/ic-build/')
+  const isDeliveryOnlyFile = (f) => f.startsWith('docs/delivery/')
   if (typeof adapter?.getParents === 'function' && typeof adapter?.listChangedFiles === 'function') {
     let cursor = candidateSha
     for (let depth = 0; depth < 3; depth += 1) {
@@ -684,7 +961,9 @@ export function generateM2Evidence({
     '',
     '- Evidence index: [evidence-index.md](evidence-index.md)',
     '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `Out of M2 scope (wave 2)`',
-    '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, stale commit, non-real mode, or missing manifest) is rendered as `M2: NOT_VERIFIED` with the original status and reason in Notes.',
+    '- Per-row mode rule (spec p.36): live-harness criteria (`PROV-01`, `PROV-02`, `PROV-03`, `MSG-03`) accept only `mode=real` (or `real-l3`) with live credentials; contract, security, and compatibility criteria (`ORG-*`, `AUTH-*`, `MSG-01`, `MSG-02`, `COMP-*`) accept only `mode=deterministic`; host-recovery criteria (`REC-01`, `REC-02`) accept `mode=scripted` or `mode=real` (`real-l3`). `mode=fake` is never accepted for `M2: PASS`.',
+    '- Provenance and completeness rules: every `M2: PASS` requires a clean-tree manifest (`gitDirty=false`) whose `conductableCommit` matches the candidate (or an ancestor separated only by `docs/delivery/**` commits), zero same-commit `FAIL` runs for that test ID (any failed same-commit run forces `M2: NOT_VERIFIED` and cites the failed run), and full criterion coverage (partial coverage renders as `M2: NOT_VERIFIED` naming what is proven vs missing).',
+    '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, dirty tree, stale commit, failed same-commit attempt, missing required mode, incomplete criterion coverage, or missing manifest) renders as `M2: NOT_VERIFIED` with the reason in Notes.',
     '',
   ]
 
@@ -698,9 +977,10 @@ export function generateM2Evidence({
         criterion: `${req.id} acceptance check (${testId})`,
         command: 'pnpm test',
         scope: 'm2',
-        requiredMode: 'any',
+        allowedModes: DETERMINISTIC_MODES,
         defaultReason: `no release-candidate manifest under artifacts/evidence/${testId}/`,
       }
+      const allowedModes = Array.isArray(meta.allowedModes) ? meta.allowedModes : DETERMINISTIC_MODES
 
       if (meta.scope === 'wave2') {
         counts.OUT_OF_M2_SCOPE += 1
@@ -711,10 +991,20 @@ export function generateM2Evidence({
         continue
       }
 
-      const evidence = byTestId.get(testId)
-      const details = evidence ? readManifestDetails(repoRoot, evidence.path) : null
+      const primaryTestId = typeof meta.evidenceTestId === 'string' ? meta.evidenceTestId : testId
+      const evidence = byTestId.get(primaryTestId)
+      const details = evidence
+        ? readManifestDetails(evidenceDir, join(evidence.testId, evidence.latestRun, 'manifest.json'))
+        : null
       const commandCell = details?.command || meta.command
-      const artifactCell = evidence ? `\`${escapeCell(evidence.path)}\`` : '—'
+      const additionalIds = Array.isArray(meta.additionalTestIds) ? meta.additionalTestIds : []
+      const artifactPaths = []
+      if (evidence) artifactPaths.push(`\`${escapeCell(evidence.path)}\``)
+      for (const extraId of additionalIds) {
+        const extraEv = byTestId.get(extraId)
+        if (extraEv) artifactPaths.push(`\`${escapeCell(extraEv.path)}\``)
+      }
+      const artifactCell = artifactPaths.length > 0 ? artifactPaths.join(', ') : '—'
 
       let rowStatus = 'M2: NOT_VERIFIED'
       let note = ''
@@ -722,21 +1012,79 @@ export function generateM2Evidence({
       if (evidence && evidence.status === 'PASS') {
         const manifestCommit = details?.commit || evidence.commit
         const manifestMode = details?.mode || 'unknown'
+        const failedRuns = listSameCommitFailedRuns(evidenceDir, primaryTestId, acceptedShas)
         if (!commitsMatchAnyCandidate(manifestCommit, acceptedShas)) {
           note = `evidence commit ${manifestCommit.slice(0, 7) || 'unknown'} does not match candidate (mode=${manifestMode})`
-        } else if (meta.requiredMode === 'real' && !REAL_MODES.has(manifestMode)) {
-          note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} does not satisfy real-harness requirement`
+        } else if (details?.gitDirty === true) {
+          note = `evidence manifest recorded dirty working tree (gitDirty=true) at ${manifestCommit.slice(0, 7)}`
+        } else if (details?.gitDirty !== false) {
+          note = `evidence manifest missing clean-tree attestation (gitDirty!==false) at ${manifestCommit.slice(0, 7)}`
+        } else if (failedRuns.length > 0) {
+          note = `same-commit FAIL run(s) present (${failedRuns.map((r) => `\`${escapeCell(r)}\``).join(', ')}); latest run \`${escapeCell(evidence.latestRun)}\` cannot override a failed run at the same commit`
+        } else if (!allowedModes.includes(manifestMode)) {
+          note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} is not in accepted modes [${allowedModes.join(', ')}] for ${testId}`
         } else {
-          rowStatus = 'M2: PASS'
-          const companions = listCompanionPassingRuns(evidenceDir, testId, evidence.latestRun, acceptedShas, meta.requiredMode)
-          const companionNote =
-            companions.length > 0
-              ? `; companion runs: ${companions.map((c) => `\`${escapeCell(c)}\``).join(', ')}`
-              : ''
-          note = `run \`${escapeCell(evidence.latestRun)}\` (${escapeCell(manifestCommit.slice(0, 7))}, mode=${escapeCell(manifestMode)})${companionNote}`
+          const companions = listCompanionPassingRuns(evidenceDir, primaryTestId, evidence.latestRun, acceptedShas, allowedModes)
+          const incompleteReason =
+            typeof meta.completenessCheck === 'function' ? meta.completenessCheck(details, companions) : null
+          if (incompleteReason) {
+            note = incompleteReason
+          } else {
+            // Verify any additional cited test IDs (e.g. ORG-02 for ORG-01/ORG-03, COMP-03/COMP-02 for COMP-01)
+            let additionalFailure = null
+            const additionalNotes = []
+            for (const extraId of additionalIds) {
+              const extraEv = byTestId.get(extraId)
+              const extraDetails = extraEv
+                ? readManifestDetails(evidenceDir, join(extraEv.testId, extraEv.latestRun, 'manifest.json'))
+                : null
+              if (!extraEv || extraEv.status !== 'PASS') {
+                additionalFailure = `companion test ID ${extraId} is ${extraEv?.status ?? 'missing'}`
+                break
+              }
+              const extraCommit = extraDetails?.commit || extraEv.commit
+              const extraMode = extraDetails?.mode || 'unknown'
+              const extraFailed = listSameCommitFailedRuns(evidenceDir, extraId, acceptedShas)
+              if (!commitsMatchAnyCandidate(extraCommit, acceptedShas)) {
+                additionalFailure = `companion test ID ${extraId} commit ${extraCommit.slice(0, 7) || 'unknown'} does not match candidate`
+                break
+              }
+              if (extraDetails?.gitDirty !== false) {
+                additionalFailure = `companion test ID ${extraId} missing clean-tree attestation (gitDirty=${String(extraDetails?.gitDirty)})`
+                break
+              }
+              if (!allowedModes.includes(extraMode)) {
+                additionalFailure = `companion test ID ${extraId} mode "${extraMode}" not in accepted modes [${allowedModes.join(', ')}]`
+                break
+              }
+              if (extraFailed.length > 0) {
+                additionalFailure = `companion test ID ${extraId} has same-commit FAIL run(s): ${extraFailed.join(', ')}`
+                break
+              }
+              additionalNotes.push(`${extraId} run \`${escapeCell(extraEv.latestRun)}\``)
+            }
+            if (additionalFailure) {
+              note = additionalFailure
+            } else {
+              rowStatus = 'M2: PASS'
+              const companionNote =
+                companions.length > 0
+                  ? `; companion runs: ${companions.map((c) => `\`${escapeCell(c.runId)}\``).join(', ')}`
+                  : ''
+              const citedNote =
+                additionalNotes.length > 0 ? `; also cites ${additionalNotes.join(', ')}` : ''
+              note = `run \`${escapeCell(evidence.latestRun)}\` (${escapeCell(manifestCommit.slice(0, 7))}, mode=${escapeCell(manifestMode)})${companionNote}${citedNote}`
+            }
+          }
         }
       } else if (evidence) {
-        const reasonText = details?.reason ?? meta.defaultReason
+        let reasonText = details?.reason ?? meta.defaultReason
+        if (testId === 'REC-01' && /offline\s+sqlite\s+backup/i.test(reasonText)) {
+          reasonText = reasonText.replace(
+            /offline\s+sqlite\s+backup/gi,
+            'test-harness SQLite file copy (product backup path unverified)',
+          )
+        }
         note =
           evidence.status === 'NOT_VERIFIED'
             ? reasonText
@@ -756,6 +1104,61 @@ export function generateM2Evidence({
         `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(commandCell)}\` | ${artifactCell} | \`${escapeCell(rowStatus)}\` | ${escapeCell(note)} |`,
       )
     }
+    lines.push('')
+  }
+
+  // Supplementary checks (never counted in R01–R08 PASS totals)
+  const supplementaryRows = []
+  const comp02Supplementary = byTestId.get('COMP-02')
+  if (comp02Supplementary) {
+    const supDetails = readManifestDetails(
+      evidenceDir,
+      join(comp02Supplementary.testId, comp02Supplementary.latestRun, 'manifest.json'),
+    )
+    const supCommit = supDetails?.commit || comp02Supplementary.commit
+    const supFailed = listSameCommitFailedRuns(evidenceDir, 'COMP-02', acceptedShas)
+    const supCleanMatch =
+      comp02Supplementary.status === 'PASS' &&
+      commitsMatchAnyCandidate(supCommit, acceptedShas) &&
+      supDetails?.gitDirty === false &&
+      DETERMINISTIC_MODES.includes(supDetails?.mode || '') &&
+      supFailed.length === 0
+    const supStatus = supCleanMatch ? 'Supplementary: PASS' : 'Supplementary: NOT_VERIFIED'
+    const supNote = supCleanMatch
+      ? `run \`${escapeCell(comp02Supplementary.latestRun)}\` (${escapeCell(supCommit.slice(0, 7))}, mode=${escapeCell(supDetails?.mode || 'deterministic')}); informational only, not counted in R01–R08 PASS totals`
+      : `informational only (status=${comp02Supplementary.status}, commit=${supCommit.slice(0, 7) || 'unknown'}, gitDirty=${String(supDetails?.gitDirty)})`
+    supplementaryRows.push(
+      `| Public \`@conductable/api-v1\` browser safety and declaration portability | \`${escapeCell(supDetails?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp02Supplementary.path)}\` | \`${supStatus}\` | ${escapeCell(supNote)} |`,
+    )
+  }
+  const comp01Supplementary = byTestId.get('COMP-01')
+  if (comp01Supplementary) {
+    const c1Details = readManifestDetails(
+      evidenceDir,
+      join(comp01Supplementary.testId, comp01Supplementary.latestRun, 'manifest.json'),
+    )
+    const c1Actual = asRecord(c1Details?.actual)
+    if (c1Actual?.devRoundTripStatus === 'PASS') {
+      const c1Commit = c1Details?.commit || comp01Supplementary.commit
+      const c1CleanMatch =
+        commitsMatchAnyCandidate(c1Commit, acceptedShas) &&
+        c1Details?.gitDirty === false &&
+        DETERMINISTIC_MODES.includes(c1Details?.mode || '')
+      const c1Status = c1CleanMatch ? 'Supplementary: PASS' : 'Supplementary: NOT_VERIFIED'
+      const c1Note = c1CleanMatch
+        ? `run \`${escapeCell(comp01Supplementary.latestRun)}\` (${escapeCell(c1Commit.slice(0, 7))}, devRoundTripStatus=PASS; frozen-RC baseline still pending); informational only, not counted in R01–R08 PASS totals`
+        : `informational only (devRoundTripStatus=PASS, commit=${c1Commit.slice(0, 7) || 'unknown'}, gitDirty=${String(c1Details?.gitDirty)})`
+      supplementaryRows.push(
+        `| Packed \`@conductable/api-v1\` dev round-trip and deep-import rejection | \`${escapeCell(c1Details?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp01Supplementary.path)}\` | \`${c1Status}\` | ${escapeCell(c1Note)} |`,
+      )
+    }
+  }
+  if (supplementaryRows.length > 0) {
+    lines.push('## Supplementary checks (not counted in R01–R08 PASS totals)')
+    lines.push('')
+    lines.push('| Check | Command | Latest Artifact | Status | Notes |')
+    lines.push('| --- | --- | --- | --- | --- |')
+    lines.push(...supplementaryRows)
     lines.push('')
   }
 
@@ -784,7 +1187,21 @@ export function generateM2Evidence({
     )
   }
 
-  return { markdown, counts, rowCount, tradeOffCount: tradeOffs.length }
+  const evidenceIndexMarkdown = renderEvidenceIndex(entries)
+  const indexLeakViolations = findPublicSafetyViolations(evidenceIndexMarkdown)
+  if (indexLeakViolations.length > 0) {
+    throw new Error(
+      `Public-safety check failed for docs/delivery/evidence-index.md:\n- ${indexLeakViolations.join('\n- ')}`,
+    )
+  }
+
+  return {
+    markdown,
+    evidenceIndexMarkdown,
+    counts,
+    rowCount,
+    tradeOffCount: tradeOffs.length,
+  }
 }
 
 /**
@@ -878,7 +1295,7 @@ export function renderIcPrBody(data) {
   lines.push('## Gate changes since `main` (owner decision D300b audit list)')
   lines.push('')
   lines.push(
-    'Every commit touching `.github/`, `tests/pending-gates.json`, `tests/suites.json`, `tests/architecture/`, or `scripts/architecture/` between `origin/main` and `origin/integration/m2` for post-merge audit:',
+    'Every commit touching `.github/`, `tests/pending-gates.json`, `tests/suites.json`, `tests/architecture/`, `scripts/architecture/`, `scripts/run-suite.mjs`, `scripts/lib/suite-runner.mjs`, or `tools/merge-pr/` between `origin/main` and `origin/integration/m2` for post-merge audit:',
   )
   lines.push('')
   lines.push('| PR | Commit | Summary |')
@@ -980,12 +1397,9 @@ export function createLiveIcAdapter({ repo, repoRoot }) {
       return res.status === 0 ? res.stdout.trim().split(/\s+/).slice(1) : []
     },
     listChangedFiles(fromSha, toSha) {
-      const res = runGit(['diff', '--name-only', fromSha, toSha], repoRoot)
+      const res = runGit(['diff', '--no-renames', '--name-only', '-z', fromSha, toSha], repoRoot)
       if (res.status !== 0) return null
-      return res.stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean)
+      return res.stdout.split('\0').filter((entry) => entry.length > 0)
     },
     diffStat(fromSha, toSha) {
       const res = runGit(['diff', '--stat', `${fromSha}..${toSha}`], repoRoot)
@@ -1279,12 +1693,14 @@ export function runIcBuild(options = {}) {
 
   mkdirSync(outDir, { recursive: true })
   const evidenceOutPath = join(outDir, 'M2-evidence.md')
+  const evidenceIndexOutPath = join(outDir, 'evidence-index.md')
   const prBodyOutPath = join(outDir, 'pr-body.md')
   const diffstatOutPath = join(outDir, 'diffstat.txt')
   const removedOutPath = join(outDir, 'removed-from-main.txt')
   const summaryOutPath = join(outDir, 'ic-summary.json')
 
   writeFileSync(evidenceOutPath, generatedEvidence.markdown, 'utf8')
+  writeFileSync(evidenceIndexOutPath, generatedEvidence.evidenceIndexMarkdown, 'utf8')
   writeFileSync(prBodyOutPath, prBody, 'utf8')
   writeFileSync(diffstatOutPath, `${diffstat}\n`, 'utf8')
   writeFileSync(removedOutPath, removedFromMain.length > 0 ? `${removedFromMain.join('\n')}\n` : '', 'utf8')
