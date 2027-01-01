@@ -968,7 +968,7 @@ describe('tools/merge-pr', () => {
       }).ok,
       true,
     )
-    // Editing an existing ADR stays out of scope for EVERY lane (including L10)
+    // Editing an existing unowned ADR stays out of scope for every lane (only explicitly owned ADRs allow M/MODIFIED)
     assert.equal(
       checkLaneOwnership('lane/L10-adr', ['docs/adr/0001-repo-and-toolchain.md'], {
         fileExistsOnBase: () => true,
@@ -1304,5 +1304,47 @@ process.exit(0)
     assert.equal(checkLaneOwnership('lane/L9-w2-recovery', ['tests/host/recovery/rec-01-restart-order.test.ts']).ok, true)
     assert.equal(checkLaneOwnership('lane/L9-w2-recovery', ['packages/session/src/domain/recovery.ts']).ok, false)
     assert.equal(checkLaneOwnership('lane/L9-w2-recovery', ['packages/messaging/src/infra/recovery.ts']).ok, false)
+
+    // Owned-ADR deletion (D/DELETED) and rename (D+A) MUST be refused; only M/MODIFIED is allowed
+    for (const [branch, adrPath] of [
+      ['lane/L7-w2-channels', 'docs/adr/0013-channel-adapters.md'],
+      ['lane/L4-w2-install', 'docs/adr/0014-install-upgrade-matrix.md'],
+      ['lane/L5-w2-templates', 'docs/adr/0015-organization-templates.md'],
+    ]) {
+      assert.equal(
+        checkLaneOwnership(branch, [adrPath], {
+          fileExistsOnBase: () => true,
+          fileChangeTypes: { [adrPath]: 'MODIFIED' },
+        }).ok,
+        true,
+        `${branch} MODIFIED on owned ${adrPath} must be allowed`,
+      )
+      for (const badType of ['D', 'DELETED']) {
+        assert.equal(
+          checkLaneOwnership(branch, [adrPath], {
+            fileExistsOnBase: () => true,
+            fileChangeTypes: { [adrPath]: badType },
+          }).ok,
+          false,
+          `${branch} ${badType} on owned ${adrPath} must be refused`,
+        )
+      }
+      // Rename (D on existing owned ADR + A on replacement path) must be refused
+      const renamedTarget = `${adrPath.replace(/\.md$/, '-renamed.md')}`
+      assert.equal(
+        checkLaneOwnership(branch, [adrPath, renamedTarget], {
+          fileExistsOnBase: (p) => p === adrPath,
+          fileChangeTypes: { [adrPath]: 'D', [renamedTarget]: 'A' },
+        }).ok,
+        false,
+        `${branch} D+A rename of owned ${adrPath} must be refused`,
+      )
+      // Missing fileChangeTypes / missing fileExistsOnBase fails closed on existing owned ADR
+      assert.equal(
+        checkLaneOwnership(branch, [adrPath], { fileExistsOnBase: () => true }).ok,
+        false,
+      )
+      assert.equal(checkLaneOwnership(branch, [adrPath]).ok, false)
+    }
   })
 })

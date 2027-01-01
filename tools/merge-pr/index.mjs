@@ -136,8 +136,10 @@ function findUnnamedGateFiles(body, gateFiles) {
  * Refuses unrecognized branch formats and unknown lane numbers (owner decision D303).
  * Any known lane (L1–L10) may edit its own `docs/assumptions/L<n>.md`, edit `docs/adr/README.md`,
  * and add a brand-new `docs/adr/NNNN-*.md` file (when `fileExistsOnBase(file) === false` and,
- * if `fileChangeTypes` is provided, its change type is `A`/`ADDED`); editing, renaming, or
- * deleting an existing ADR stays out of scope (fails closed if `fileExistsOnBase` is absent).
+ * if `fileChangeTypes` is provided, its change type is `A`/`ADDED`). Editing an existing ADR is
+ * permitted ONLY when the ADR prefix is explicitly owned by that lane in `LANE_OWNERSHIP` and its
+ * change type is `M`/`MODIFIED`; deleting, renaming, or editing another lane's existing ADR stays
+ * out of scope (fails closed if `fileExistsOnBase` is absent).
  * @param {string} branchName
  * @param {readonly string[]} files
  * @param {{
@@ -160,14 +162,19 @@ export function checkLaneOwnership(branchName, files, { fileExistsOnBase, fileCh
   }
   const outOfScope = files.filter((file) => {
     if (file === laneAssumptions || file === ADR_INDEX_PATH) return false
-    if (allowed.some((prefix) => file === prefix || file.startsWith(prefix))) return false
+    const isOwned = allowed.some((prefix) => file === prefix || file.startsWith(prefix))
     if (NEW_ADR_PATH_RE.test(file)) {
-      if (typeof fileExistsOnBase !== 'function' || fileExistsOnBase(file) !== false) return true
+      if (typeof fileExistsOnBase !== 'function') return true
       const changeType = getChangeType(file)
-      if (changeType !== null && changeType !== 'A' && changeType !== 'ADDED') return true
-      return false
+      if (fileExistsOnBase(file) === false) {
+        if (changeType !== null && changeType !== 'A' && changeType !== 'ADDED') return true
+        return false
+      }
+      // Existing ADR: only in-place modification (M/MODIFIED) of a lane-owned ADR is permitted;
+      // deletions (D/DELETED), renames, or edits to other lanes' ADRs stay out of scope.
+      return !(isOwned && (changeType === 'M' || changeType === 'MODIFIED'))
     }
-    return true
+    return !isOwned
   })
   return { ok: outOfScope.length === 0, outOfScope }
 }
