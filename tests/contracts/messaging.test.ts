@@ -1819,36 +1819,42 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       db4.close()
     }
 
-    // 5. Untyped JS async callback returning a Promise fails closed with zero transport calls
+    // 5. Untyped JS async callbacks (both fulfilled and rejecting Promises) fail closed with zero transport calls and no unhandled rejection
     let asyncCallbackCalls = 0
-    const db5 = openMessagingDb(':memory:')
-    try {
-      const repo5 = new MessagingRepository(db5, () => 99_000)
-      const rt5 = createMessagingRuntime({
-        repository: repo5,
-        clock: () => 99_000,
-        resolveAddress: () => ({ providerId: 'js-ep', accountId: '1' }),
-        revalidateSender: (async () => false) as unknown as (msgs: readonly unknown[]) => ReadonlySet<string>,
-      })
-      const acc5 = createTestAccessService()
-      acc5.register('view', rt5.viewProvider)
-      const owner5 = unwrapOk(await acc5.authenticate(OWNER_CRED)).messaging
-      const dT5 = rt5.registry.register('endpoint', {
-        id: 'js-ep',
-        async deliver(_a, out) {
-          asyncCallbackCalls += 1
-          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
-        },
-      })
+    for (const [reqSuffix, badCallback] of [
+      ['fulfilled', async () => false],
+      ['rejected', async () => { throw new Error('test-authority-unavailable') }],
+    ] as const) {
+      const db5 = openMessagingDb(':memory:')
       try {
-        const m = unwrapOk(await owner5.command('send', { requestId: asRequestId('w2-js-async'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'async' }], delivery: 'wake' }))
-        expect(await rt5.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: m.deliveryId, errorCode: 'sender-authority-revoked' })
-        expect(asyncCallbackCalls).toBe(0)
+        const repo5 = new MessagingRepository(db5, () => 99_000)
+        const rt5 = createMessagingRuntime({
+          repository: repo5,
+          clock: () => 99_000,
+          resolveAddress: () => ({ providerId: 'js-ep', accountId: '1' }),
+          revalidateSender: badCallback as unknown as (msgs: readonly unknown[]) => ReadonlySet<string>,
+        })
+        const acc5 = createTestAccessService()
+        acc5.register('view', rt5.viewProvider)
+        const owner5 = unwrapOk(await acc5.authenticate(OWNER_CRED)).messaging
+        const dT5 = rt5.registry.register('endpoint', {
+          id: 'js-ep',
+          async deliver(_a, out) {
+            asyncCallbackCalls += 1
+            return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+          },
+        })
+        try {
+          const m = unwrapOk(await owner5.command('send', { requestId: asRequestId(`w2-js-async-${reqSuffix}`), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'async' }], delivery: 'wake' }))
+          expect(await rt5.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: m.deliveryId, errorCode: 'sender-authority-revoked' })
+          expect(asyncCallbackCalls).toBe(0)
+        } finally {
+          dT5()
+        }
       } finally {
-        dT5()
+        db5.close()
       }
-    } finally {
-      db5.close()
     }
+    await new Promise(resolve => setTimeout(resolve, 10))
   })
 })

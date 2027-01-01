@@ -200,6 +200,10 @@ export class DeliveryWorker {
     } catch {
       allowed = undefined
     }
+    if (allowed !== null && (typeof allowed === 'object' || typeof allowed === 'function') && typeof (allowed as { then?: unknown }).then === 'function') {
+      // Absorb asynchronous rejections from untyped JS async callbacks so they cannot crash the host.
+      void Promise.resolve(allowed).catch(() => {})
+    }
     const allowedSet = allowed instanceof Set ? allowed : undefined
     const survivors: ClaimedOutboxItem[] = []
     for (const item of items) {
