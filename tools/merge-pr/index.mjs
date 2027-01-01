@@ -38,6 +38,8 @@ const COORDINATOR_ONLY_PREFIXES = [
   'scripts/architecture/',
   'packages/api-v1/',
 ]
+const GATE_FILES = new Set(['tests/pending-gates.json', 'tests/suites.json'])
+const GATE_PREFIXES = ['.github/', 'tests/architecture/', 'scripts/architecture/']
 const REQUIRED_CHECKS = ['checks', 'host']
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
 const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
@@ -77,6 +79,31 @@ export function findCoordinatorOnlyFiles(files) {
   return files.filter(
     (f) => COORDINATOR_ONLY_FILES.has(f) || COORDINATOR_ONLY_PREFIXES.some((prefix) => f.startsWith(prefix)),
   )
+}
+
+/**
+ * Returns gate files touched by the PR (PROCESS.md §5 requires a Codex approval
+ * explicitly naming the gate change).
+ * @param {readonly string[]} files
+ * @returns {string[]}
+ */
+export function findGateFiles(files) {
+  return files.filter((f) => GATE_FILES.has(f) || GATE_PREFIXES.some((prefix) => f.startsWith(prefix)))
+}
+
+/**
+ * Checks whether a Codex approval body names each changed gate file (full path or basename).
+ * @param {string} body
+ * @param {readonly string[]} gateFiles
+ * @returns {string[]} missing gate files not named in `body`
+ */
+function findUnnamedGateFiles(body, gateFiles) {
+  const lower = String(body ?? '').toLowerCase()
+  return gateFiles.filter((file) => {
+    const lowerFile = file.toLowerCase()
+    const base = lowerFile.split('/').at(-1) ?? lowerFile
+    return !lower.includes(lowerFile) && !lower.includes(base)
+  })
 }
 
 /**
@@ -409,6 +436,23 @@ export function evaluateVerdicts(pr, acceptedHeads) {
     }
   }
 
+  // PROCESS.md §5: gate file changes require a Codex approval explicitly naming the gate change.
+  const gateFiles = findGateFiles(pr.files)
+  if (gateFiles.length > 0) {
+    const codexApprovals = approvedReviewers
+      .filter((r) => r.startsWith('dsh-codex-'))
+      .map((r) => latestApprovedByReviewer.get(r))
+      .filter(Boolean)
+    const namedByAnyCodex = codexApprovals.some((entry) => findUnnamedGateFiles(entry.body, gateFiles).length === 0)
+    if (!namedByAnyCodex) {
+      return {
+        ok: false,
+        reason: `gate change approval must explicitly name affected gate files (${gateFiles.join(', ')})`,
+        approvedReviewers,
+      }
+    }
+  }
+
   return { ok: true, approvedReviewers }
 }
 
@@ -609,11 +653,11 @@ export async function runMergePr(options) {
     acquireLock = acquireTrainLock,
   } = options
 
-  if (!coordinator && baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
+  if (baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
     return {
       ok: false,
       action: 'refused',
-      message: `coordinator merge required (lane self-merge is only allowed into ${AUTHORIZED_SELF_MERGE_BASE}, got ${baseBranch})`,
+      message: `merge-pr train only targets ${AUTHORIZED_SELF_MERGE_BASE} (got ${baseBranch})`,
     }
   }
 
@@ -694,6 +738,17 @@ export async function runMergePr(options) {
         ok: false,
         action: 'refused',
         message: `review gate failed on ${pr.headRefOid.slice(0, 7)}: ${initialVerdicts.reason}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    // Never blindly retry a red CI/host run via update-branch (PROCESS.md §4)
+    const initialChecks = evaluateChecks(pr.checks)
+    if (initialChecks.failed.length > 0) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `CI failed on ${pr.headRefOid.slice(0, 7)} before update: failed=[${initialChecks.failed.join(', ')}]`,
         headRefOid: pr.headRefOid,
       }
     }

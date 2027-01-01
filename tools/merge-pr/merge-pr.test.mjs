@@ -270,69 +270,74 @@ describe('tools/merge-pr', () => {
       assert.equal(timeoutRes.action, 'refused')
       assert.match(timeoutRes.message, /timed out/)
 
-      // Verify lock was released after timeout
-      const afterTimeout = await acquireTrainLock({ label: 'after-timeout', lockDir, log: () => {} })
-      afterTimeout.release()
+      // 3. Behind PR with terminal host:FAILURE on original head must abort BEFORE updateBranch/mergePr and release lock
+      const behindRedStub = makeStubAdapter({
+        pr: {
+          checks: [
+            { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { name: 'host', status: 'COMPLETED', conclusion: 'FAILURE' },
+          ],
+        },
+        methods: {
+          isAncestor: () => false,
+        },
+      })
+      const behindRedRes = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        log: () => {},
+        adapter: behindRedStub.adapter,
+      })
+      assert.equal(behindRedRes.ok, false)
+      assert.equal(behindRedRes.action, 'refused')
+      assert.match(behindRedRes.message, /host:FAILURE/)
+      assert.equal(behindRedStub.calls.some((c) => c[0] === 'updateBranch'), false)
+      assert.equal(behindRedStub.calls.some((c) => c[0] === 'mergePr'), false)
+
+      const afterBehindRed = await acquireTrainLock({ label: 'after-behind-red', lockDir, log: () => {} })
+      afterBehindRed.release()
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })
 
-  it('enforces FIFO merge-train lock order, stale-PID takeover, and refuses foreign lock entries', async () => {
+  it('enforces FIFO merge-train lock order (incl. 8 simultaneous same-ms arrivals), stale-PID takeover, and refuses foreign lock entries', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-lock-'))
     const lockDir = join(tmp, 'merge-train.lock')
     try {
-      // 1. FIFO ordering: holder A releases -> waiter B (t=1000) acquires before waiter C (t=2000)
-      const order = []
-      const logs = []
-      const lockA = await acquireTrainLock({
-        label: 'PR #1',
+      // 1. Simultaneous same-ms FIFO ordering: 8 waiters enqueued at the exact same timestamp
+      //    behind a holder must acquire in exact enqueue order 0..7
+      const holder = await acquireTrainLock({
+        label: 'PR #0',
         lockDir,
-        pid: 1001,
+        pid: 1000,
         now: () => 500,
         isAlive: () => true,
-        log: (m) => logs.push(m),
+        log: () => {},
       })
-      order.push('A-acquired')
-
-      const pB = acquireTrainLock({
-        label: 'PR #2',
-        lockDir,
-        pid: 1002,
-        now: () => 1000,
-        pollMs: 15,
-        isAlive: () => true,
-        log: (m) => logs.push(m),
-      }).then((l) => {
-        order.push('B-acquired')
-        return l
-      })
-
-      // Give B a tick to write its earlier ticket, then enqueue C with a later timestamp
-      await new Promise((r) => setTimeout(r, 10))
-      const pC = acquireTrainLock({
-        label: 'PR #3',
-        lockDir,
-        pid: 1003,
-        now: () => 2000,
-        pollMs: 15,
-        isAlive: () => true,
-        log: (m) => logs.push(m),
-      }).then((l) => {
-        order.push('C-acquired')
-        return l
-      })
-
-      await new Promise((r) => setTimeout(r, 30))
-      assert.equal(logs.some((l) => l.includes('waiting for pid 1001 (PR #1')), true)
-
-      lockA.release()
-      const lockB = await pB
-      assert.deepEqual(order, ['A-acquired', 'B-acquired'])
-      lockB.release()
-      const lockC = await pC
-      assert.deepEqual(order, ['A-acquired', 'B-acquired', 'C-acquired'])
-      lockC.release()
+      const acquiredOrder = []
+      const waiterPromises = []
+      for (let i = 0; i < 8; i += 1) {
+        waiterPromises.push(
+          acquireTrainLock({
+            label: `PR #${i + 1}`,
+            lockDir,
+            pid: 2000 + i,
+            now: () => 1000,
+            pollMs: 10,
+            isAlive: () => true,
+            log: () => {},
+          }).then((lock) => {
+            acquiredOrder.push(i)
+            lock.release()
+          }),
+        )
+      }
+      await new Promise((r) => setTimeout(r, 25))
+      holder.release()
+      await Promise.all(waiterPromises)
+      assert.deepEqual(acquiredOrder, [0, 1, 2, 3, 4, 5, 6, 7])
 
       // 2. Stale-PID takeover
       const staleLock = await acquireTrainLock({
@@ -369,8 +374,8 @@ describe('tools/merge-pr', () => {
     }
   })
 
-  it('supports --coordinator to skip ONLY ownership/coordinator-file checks while keeping all other gates', async () => {
-    const gatePr = {
+  it('supports --coordinator to skip ONLY ownership/coordinator-file checks while keeping base=integration/m2, gate-approval naming, and other gates', async () => {
+    const gatePrBare = {
       baseRefName: 'integration/m2',
       headRefName: 'coord/update-gates',
       files: ['.github/workflows/ci.yml', 'tests/suites.json', 'packages/api-v1/src/index.ts'],
@@ -385,26 +390,57 @@ describe('tools/merge-pr', () => {
       ],
     }
 
+    const gatePrNamed = {
+      ...gatePrBare,
+      reviews: [
+        {
+          author: { login: 'dsh-codex-review3' },
+          state: 'COMMENTED',
+          body: 'VERDICT: APPROVE\nApproved gate updates in .github/workflows/ci.yml and tests/suites.json.',
+          commit: { oid: HEAD_A },
+          submittedAt: '2027-01-01T02:00:00Z',
+        },
+      ],
+    }
+
     // Without --coordinator -> refused
-    const normalStub = makeStubAdapter({ pr: gatePr })
+    const normalStub = makeStubAdapter({ pr: gatePrNamed })
     const normalRes = await runMergePr({ prNumber: 70, dryRun: true, adapter: normalStub.adapter })
     assert.equal(normalRes.ok, false)
     assert.match(normalRes.message, /coordinator merge/)
 
-    // With --coordinator -> allowed when up-to-date, green, approved, no NEED:
-    const coordStub = makeStubAdapter({ pr: gatePr })
+    // With --coordinator, bare "VERDICT: APPROVE" without naming gate files -> refused (PROCESS §5)
+    const bareStub = makeStubAdapter({ pr: gatePrBare })
+    const bareRes = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: bareStub.adapter })
+    assert.equal(bareRes.ok, false)
+    assert.match(bareRes.message, /gate change approval must explicitly name/)
+
+    // With --coordinator, descriptive approval naming gate files -> allowed
+    const coordStub = makeStubAdapter({ pr: gatePrNamed })
     const coordRes = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordStub.adapter })
     assert.equal(coordRes.ok, true)
     assert.equal(coordRes.action, 'dry-run-merge')
 
+    // With --coordinator --base main -> STILL refused (base=integration/m2 is unconditional)
+    const coordMain = makeStubAdapter({ pr: { ...gatePrNamed, baseRefName: 'main' } })
+    const rMain = await runMergePr({
+      prNumber: 70,
+      dryRun: true,
+      coordinator: true,
+      baseBranch: 'main',
+      adapter: coordMain.adapter,
+    })
+    assert.equal(rMain.ok, false)
+    assert.match(rMain.message, /integration\/m2/)
+
     // With --coordinator, still refuses missing reviewer verdict!
-    const coordNoReview = makeStubAdapter({ pr: { ...gatePr, reviews: [] } })
+    const coordNoReview = makeStubAdapter({ pr: { ...gatePrNamed, reviews: [] } })
     const rNoRev = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordNoReview.adapter })
     assert.equal(rNoRev.ok, false)
     assert.match(rNoRev.message, /no-verdict/)
 
     // With --coordinator, still refuses unresolved NEED:!
-    const coordNeed = makeStubAdapter({ pr: { ...gatePr, body: 'NEED: owner signoff' } })
+    const coordNeed = makeStubAdapter({ pr: { ...gatePrNamed, body: 'NEED: owner signoff' } })
     const rNeed = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordNeed.adapter })
     assert.equal(rNeed.ok, false)
     assert.match(rNeed.message, /unresolved NEED:/)
@@ -543,7 +579,7 @@ describe('tools/merge-pr', () => {
     const mainBase = makeStubAdapter({ pr: { baseRefName: 'main' } })
     const resMain = await runMergePr({ prNumber: 57, dryRun: true, baseBranch: 'main', adapter: mainBase.adapter })
     assert.equal(resMain.ok, false)
-    assert.match(resMain.message, /coordinator merge/)
+    assert.match(resMain.message, /integration\/m2/)
   })
 
   it('enforces lane ownership and blocks unresolved NEED: lines unless explicitly confirmed (Major 4)', async () => {

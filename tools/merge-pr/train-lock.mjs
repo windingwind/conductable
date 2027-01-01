@@ -15,9 +15,10 @@ import { dirname, join } from 'node:path'
 
 export const DEFAULT_TRAIN_LOCK_DIR = join(homedir(), '.local', 'share', 'conductable', 'merge-train.lock')
 const OWNER_PATTERN = /^owner-[0-9a-f]{16}\.json$/
-const TICKET_PATTERN = /^ticket-\d{16}-[0-9a-f]{16}\.json$/
+const TICKET_PATTERN = /^ticket-\d{16}-\d{8}-[0-9a-f]{16}\.json$/
 const OWNER_KIND = 'conductable-merge-train-lock/v1'
 const TICKET_KIND = 'conductable-merge-train-ticket/v1'
+let nextEnqueueSeq = 0
 
 /** True when `kill(pid, 0)` reaches a live process. */
 export function isProcessAlive(pid) {
@@ -193,10 +194,12 @@ export async function acquireTrainLock({
   mkdirSync(queueDir, { recursive: true })
 
   const id = randomBytes(8).toString('hex')
+  const seq = (nextEnqueueSeq += 1)
   const startedAtMs = now()
   const startedAt = new Date(startedAtMs).toISOString()
   const paddedMs = String(Math.max(0, Math.floor(startedAtMs))).padStart(16, '0')
-  const ticketFile = `ticket-${paddedMs}-${id}.json`
+  const paddedSeq = String(seq).padStart(8, '0')
+  const ticketFile = `ticket-${paddedMs}-${paddedSeq}-${id}.json`
   const ticketPath = join(queueDir, ticketFile)
   /** @type {QueueTicket} */
   const ticket = { kind: TICKET_KIND, pid, label, startedAt, startedAtMs }
@@ -221,7 +224,6 @@ export async function acquireTrainLock({
         try {
           renameSync(staging, lockDir)
           unlinkIfPresent(ticketPath)
-          removeEmptyDir(queueDir)
           return createRelease(lockDir, ownerFile)
         } catch (error) {
           unlinkIfPresent(join(staging, ownerFile))
@@ -269,7 +271,6 @@ export async function acquireTrainLock({
     }
   } catch (err) {
     unlinkIfPresent(ticketPath)
-    removeEmptyDir(queueDir)
     throw err
   }
 }
