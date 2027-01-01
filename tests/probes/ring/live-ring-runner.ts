@@ -39,7 +39,11 @@ import {
 } from '../support/index.js'
 import { createRealDshLiveSession } from './dsh-live-session.js'
 import { createRingEnvironment, type RingEnvironment } from './ring-orchestrator.js'
-import type { RingHopRecord, RingPreflightReport } from './ring-preflight.js'
+import {
+  findAmbientClaudeOverrideVars,
+  type RingHopRecord,
+  type RingPreflightReport,
+} from './ring-preflight.js'
 
 /** One live harness session able to execute prompts with conductable tools attached. */
 export interface LiveHarnessSession {
@@ -107,7 +111,7 @@ function findNewEntry(
     entries.find((entry) => {
       if (seenDeliveryIds.has(entry.delivery.id)) return false
       if (entry.message.from !== `p_${from}`) return false
-      if (expectedReplyTo !== null && entry.message.replyTo !== expectedReplyTo) return false
+      if ((entry.message.replyTo ?? null) !== expectedReplyTo) return false
       return true
     }) ?? null
   )
@@ -312,6 +316,7 @@ async function executeAndVerifyHop(params: {
 export async function runLiveMsg03Ring(options: {
   readonly report: RingPreflightReport
   readonly createSession?: LiveSessionFactory
+  readonly env?: NodeJS.ProcessEnv
   readonly rootDir?: string
 }): Promise<LiveMsg03Result> {
   const { report } = options
@@ -334,14 +339,22 @@ export async function runLiveMsg03Ring(options: {
 
   const missingIsolatedHomes =
     !dshStatus?.homeDir || !claudeStatus?.homeDir || (report.ready && !codexStatus?.homeDir)
+  const ambientClaudeOverrides = isInjected
+    ? []
+    : findAmbientClaudeOverrideVars(options.env ?? process.env)
 
-  if ((!report.dshClaudeReady && !report.ready) || missingIsolatedHomes) {
+  if ((!report.dshClaudeReady && !report.ready) || missingIsolatedHomes || ambientClaudeOverrides.length > 0) {
     const reasons = [...report.missingReasons]
     if (!claudeStatus?.homeDir) {
       reasons.push('claude: isolated CONDUCTABLE_TEST_CLAUDE_HOME is required (never ~/.claude).')
     }
     if (!dshStatus?.homeDir) {
       reasons.push('dsh: isolated CONDUCTABLE_TEST_DSH_HOME is required (never ~/.dsh).')
+    }
+    if (ambientClaudeOverrides.length > 0) {
+      reasons.push(
+        `claude: ambient override env vars present (${ambientClaudeOverrides.join(', ')}); refusing live Claude run to protect isolated profile.`,
+      )
     }
     const evidence = writeMissingCredentialsEvidence({
       requirement: 'R03',

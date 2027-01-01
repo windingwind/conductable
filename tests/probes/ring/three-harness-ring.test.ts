@@ -15,6 +15,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { InboxEntryV1 } from '../../../packages/api-v1/src/messaging/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../packages/organization/src/index.js'
@@ -22,7 +23,7 @@ import {
   HarnessIsolationError,
   writeProbeEvidence,
 } from '../support/index.js'
-import { createDshNativeToolExecute } from './dsh-live-session.js'
+import { buildDshRingDriverPlugin } from './dsh-live-session.js'
 import { runLiveMsg03Ring, type LiveSessionFactory } from './live-ring-runner.js'
 import {
   runDeterministicThreeHarnessRing,
@@ -56,6 +57,7 @@ afterEach(() => {
 function createToolBackedLiveSessionFactory(opts: {
   readonly dropAllCalls?: boolean
   readonly forwardSendsOnly?: boolean
+  readonly substituteRevSend1WithReply?: boolean
 } = {}): LiveSessionFactory {
   return async ({ harness, env, attachment }) => {
     const mcp = harness !== 'dsh' && attachment ? spawnRingMcpBridge(attachment) : null
@@ -78,6 +80,20 @@ function createToolBackedLiveSessionFactory(opts: {
           return
         }
         const scopeId = DEFAULT_PERSONAL_SCOPE_ID
+        if (opts.substituteRevSend1WithReply && requestId === 'live-rev-send-1') {
+          const priorFromClaude = env
+            .listInboxFor('p_dsh')
+            .find((entry) => entry.message.from === 'p_claude')
+          if (priorFromClaude) {
+            await callTool('conductable_reply', {
+              requestId: `req-${requestId}`,
+              replyTo: priorFromClaude.message.id,
+              delivery: 'inbox',
+              content: [{ kind: 'text', text: 'substituted-reply-for-direct-send' }],
+            })
+            return
+          }
+        }
         const sendMatch = /conductable_send to="([^"]+)"/.exec(prompt)
         if (sendMatch) {
           await callTool('conductable_send', {
@@ -226,18 +242,54 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     })
     const claudePositive = positive.harnesses.find((h) => h.harness === 'claude')
     expect(claudePositive?.ready).toBe(Boolean(claudePositive?.cliVersion))
+
+    // Valid isolated Claude home + ambient auth/endpoint override vars MUST be refused as NOT_VERIFIED.
+    const ambientBlocked = await checkRingPreflight({
+      CONDUCTABLE_TEST_DSH_HOME: dshHome,
+      CONDUCTABLE_TEST_CLAUDE_HOME: validClaudeHome,
+      ANTHROPIC_API_KEY: 'ambient-sentinel-value',
+      ANTHROPIC_AUTH_TOKEN: 'ambient-token-sentinel',
+      ANTHROPIC_BASE_URL: 'https://fixture.invalid',
+      ANTHROPIC_CUSTOM_HEADERS: 'x-test: 1',
+    })
+    const claudeAmbient = ambientBlocked.harnesses.find((h) => h.harness === 'claude')
+    expect(claudeAmbient?.ready).toBe(false)
+    expect(claudeAmbient?.reason).toContain('ANTHROPIC_API_KEY')
+    expect(claudeAmbient?.reason).toContain('ANTHROPIC_BASE_URL')
+    expect(ambientBlocked.dshClaudeReady).toBe(false)
+
+    // Defense-in-depth: runLiveMsg03Ring also refuses ambient overrides even if given a ready report.
+    const runnerAmbientRes = await runLiveMsg03Ring({
+      report: positive,
+      env: { ANTHROPIC_API_KEY: 'ambient-sentinel-value' },
+      rootDir: root,
+    })
+    expect(runnerAmbientRes.status).toBe('NOT_VERIFIED')
+    expect(runnerAmbientRes.evidence.manifest.status).toBe('NOT_VERIFIED')
+    expect(runnerAmbientRes.evidence.manifest.credentialsPresent).toBe(false)
   })
 
-  it('refuses missing or mismatched ToolExecution.agent.id in DSH native tool handler before forwarding', async () => {
+  it('refuses missing or mismatched ToolExecution.agent.id in the generated DSH driver plugin handler before forwarding', async () => {
+    const dir = makeTempDir('conductable-dsh-plugin-handler-')
+    const pluginPath = join(dir, 'driver.mjs')
+    writeFileSync(pluginPath, buildDshRingDriverPlugin('0.4.1-alpha.1'), 'utf8')
+    const mod = (await import(pathToFileURL(pluginPath).href)) as {
+      createRingNativeToolExecute: (
+        expectedAgentId: string,
+        toolName: string,
+        forward: (caller: string, tool: string, args: Record<string, unknown>) => Promise<unknown>,
+      ) => (args: Record<string, unknown> | undefined, exec?: { agent?: { id?: string } }) => Promise<unknown>
+    }
+
     const forwarded: Array<{ caller: string; tool: string }> = []
-    const execute = createDshNativeToolExecute({
-      expectedAgentId: 'dsh-agent-1',
-      toolName: 'conductable_send',
-      forward: async (caller, tool) => {
+    const execute = mod.createRingNativeToolExecute(
+      'dsh-agent-1',
+      'conductable_send',
+      async (caller, tool) => {
         forwarded.push({ caller, tool })
         return { ok: true }
       },
-    })
+    )
 
     await expect(execute({ to: 'p_claude' }, {})).rejects.toThrow('MISSING_AGENT_CALLER')
     await expect(execute({ to: 'p_claude' }, { agent: { id: 'other-agent' } })).rejects.toThrow(
@@ -416,7 +468,17 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     expect(forwardOnlyRes.verifiedHops).toHaveLength(3)
     expect(forwardOnlyRes.evidence.manifest.status).toBe('FAIL')
 
-    // Negative control 2: zero tool calls -> FAIL.
+    // Negative control 2: substituting a direct send (live-rev-send-1) with a conductable_reply -> FAIL.
+    const replyForSendRes = await runLiveMsg03Ring({
+      report: fullReport,
+      createSession: createToolBackedLiveSessionFactory({ substituteRevSend1WithReply: true }),
+      rootDir: root,
+    })
+    expect(replyForSendRes.status).toBe('FAIL')
+    expect(replyForSendRes.verifiedHops.length).toBeLessThan(12)
+    expect(replyForSendRes.evidence.manifest.status).toBe('FAIL')
+
+    // Negative control 3: zero tool calls -> FAIL.
     const failedRes = await runLiveMsg03Ring({
       report: fullReport,
       createSession: createToolBackedLiveSessionFactory({ dropAllCalls: true }),
