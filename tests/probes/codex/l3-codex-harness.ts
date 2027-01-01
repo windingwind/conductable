@@ -8,7 +8,7 @@
  * isolated Codex App Server processes.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { nowIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
 import {
@@ -34,6 +34,10 @@ import {
   type ModelIdentity,
   type WrittenProbeEvidence,
 } from '../support/index.js'
+import {
+  buildIsolatedCodexEnv as buildAllowlistedCodexEnv,
+  isReadableDirectory,
+} from './codex-env-isolation.mjs'
 
 /**
  * Conventional location of the dedicated test Codex home, shown in NOT_VERIFIED reasons (never
@@ -113,16 +117,12 @@ function readCodexVersion(env: NodeJS.ProcessEnv): string | null {
   }
 }
 
-/** Builds an isolated child environment pinned to `testCodexHome` without ambient API keys or ambient `CODEX_HOME`. */
+/** Builds a minimal allowlisted child environment pinned to `testCodexHome` without ambient `OPENAI_*`/`CODEX_*` overrides. */
 export function buildIsolatedCodexEnv(
   testCodexHome: string,
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...sourceEnv }
-  delete env['OPENAI_API_KEY']
-  delete env['CODEX_API_KEY']
-  env['CODEX_HOME'] = testCodexHome
-  return env
+  return buildAllowlistedCodexEnv(testCodexHome, sourceEnv)
 }
 
 /** Formats a sanitized invocation command for evidence manifests without leaking host paths. */
@@ -170,12 +170,12 @@ export function checkL3CodexPreflight(
     }
   }
 
-  if (!existsSync(testCodexHome)) {
+  if (!isReadableDirectory(testCodexHome)) {
     return {
       ready: false,
       status: 'NOT_VERIFIED',
       testCodexHome,
-      reason: `Dedicated test CODEX_HOME does not exist yet: ${testCodexHome}`,
+      reason: `Dedicated test CODEX_HOME is missing, not a directory, or unreadable: ${testCodexHome}`,
       versions: baseVersions,
     }
   }

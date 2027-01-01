@@ -15,6 +15,10 @@ import { relative, resolve, dirname, basename, sep } from 'node:path'
 import { asRequestId } from '../../packages/api-v1/lib/common/index.js'
 import { asProviderInstanceId } from '../../packages/api-v1/lib/session/index.js'
 import { CodexRuntimeProvider } from '../../packages/provider-codex/lib/index.js'
+import {
+  buildIsolatedCodexEnv,
+  isReadableDirectory,
+} from '../probes/codex/codex-env-isolation.mjs'
 
 /** Requirement ID covered by this smoke driver. */
 export const requirement = 'R01'
@@ -67,13 +71,9 @@ export function resolveDedicatedTestCodexHome(env = process.env) {
   return resolvedHome
 }
 
-/** Builds an isolated child environment pinned to `testCodexHome` with ambient Codex/OpenAI credentials stripped. */
+/** Builds a minimal allowlisted child environment pinned to `testCodexHome` via the shared isolation helper. */
 export function buildIsolatedSmokeCodexEnv(testCodexHome, sourceEnv = process.env) {
-  const env = { ...sourceEnv }
-  delete env['OPENAI_API_KEY']
-  delete env['CODEX_API_KEY']
-  env['CODEX_HOME'] = testCodexHome
-  return env
+  return buildIsolatedCodexEnv(testCodexHome, sourceEnv)
 }
 
 function detectCodexCli(env) {
@@ -217,6 +217,17 @@ export function preflightChecks(expected, sourceEnv = process.env) {
         actual: { testCodexHomeConfigured: false },
         versions: { node: process.version },
         notes: 'Set CONDUCTABLE_TEST_CODEX_HOME to a dedicated authenticated test Codex home (never ~/.codex or ambient CODEX_HOME/OPENAI_API_KEY)',
+      },
+    }
+  }
+  if (!isReadableDirectory(testCodexHome)) {
+    return {
+      blocked: {
+        status: 'NOT_VERIFIED',
+        expected,
+        actual: { testCodexHomeConfigured: true, testCodexHomeReadableDir: false },
+        versions: { node: process.version },
+        notes: 'CONDUCTABLE_TEST_CODEX_HOME is missing, not a directory, or unreadable',
       },
     }
   }

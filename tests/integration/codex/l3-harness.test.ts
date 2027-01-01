@@ -68,6 +68,8 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
       PATH: process.env['PATH'],
       CODEX_HOME: ambientHome,
       OPENAI_API_KEY: 'SENTINEL_AMBIENT_OPENAI_KEY',
+      OPENAI_BASE_URL: 'https://fixture.invalid',
+      OPENAI_ORG_ID: 'fixture-org',
       CODEX_API_KEY: 'SENTINEL_AMBIENT_CODEX_KEY',
     }
 
@@ -95,26 +97,29 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
     const probeChildEnv = buildIsolatedCodexEnv(designatedHome, ambientPlusDesignated)
     expect(probeChildEnv['CODEX_HOME']).toBe(designatedHome)
     expect(probeChildEnv['CODEX_HOME']).not.toBe(ambientHome)
-    expect(probeChildEnv['OPENAI_API_KEY']).toBeUndefined()
+    expect(Object.keys(probeChildEnv).filter((k) => k.startsWith('OPENAI_'))).toEqual([])
     expect(probeChildEnv['CODEX_API_KEY']).toBeUndefined()
 
     const smokeChildEnv = buildIsolatedSmokeCodexEnv(designatedHome, ambientPlusDesignated)
     expect(smokeChildEnv['CODEX_HOME']).toBe(designatedHome)
     expect(smokeChildEnv['CODEX_HOME']).not.toBe(ambientHome)
-    expect(smokeChildEnv['OPENAI_API_KEY']).toBeUndefined()
+    expect(Object.keys(smokeChildEnv).filter((k) => k.startsWith('OPENAI_'))).toEqual([])
     expect(smokeChildEnv['CODEX_API_KEY']).toBeUndefined()
   })
 
-  it('launches zero codex processes on absent/invalid designation even when parent process.env has CONDUCTABLE_TEST_CODEX_HOME set', () => {
+  it('launches zero codex processes on absent/invalid/missing/non-dir designation and strips all OPENAI_* keys on valid designation', () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'conductable-codex-stub-'))
     const stubBin = join(tmpDir, 'codex')
     const markerFile = join(tmpDir, 'codex-invoked.log')
     const prevParent = process.env['CONDUCTABLE_TEST_CODEX_HOME']
     try {
       const parentDesignated = mkdtempSync(join(tmpDir, 'parent-home-'))
+      const missingDir = join(tmpDir, 'does-not-exist')
+      const regularFile = join(tmpDir, 'not-a-dir.txt')
+      writeFileSync(regularFile, 'plain-file', 'utf8')
       writeFileSync(
         stubBin,
-        `#!/bin/sh\necho "$*|$CODEX_HOME" >> "${markerFile}"\necho "codex-cli 0.180.0"\necho "Logged in"\n`,
+        `#!/bin/sh\necho "$*|CODEX_HOME=$CODEX_HOME|OPENAI_API_KEY=$OPENAI_API_KEY|OPENAI_BASE_URL=$OPENAI_BASE_URL|OPENAI_ORG_ID=$OPENAI_ORG_ID" >> "${markerFile}"\nif [ "$1" = "--version" ]; then echo "codex-cli 0.180.0"; else echo "Logged in"; fi\n`,
         'utf8',
       )
       chmodSync(stubBin, 0o755)
@@ -124,25 +129,44 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
         PATH: `${tmpDir}:${process.env['PATH'] ?? ''}`,
         CODEX_HOME: join(tmpDir, 'ambient-home'),
         OPENAI_API_KEY: 'SENTINEL_AMBIENT_OPENAI_KEY',
+        OPENAI_BASE_URL: 'https://fixture.invalid',
+        OPENAI_ORG_ID: 'fixture-org',
       }
 
-      // Omitted rawEnv must read undesignatedSourceEnv (NOT parent process.env) and launch nothing.
-      const resOmitted = checkL3CodexPreflight(undefined, undesignatedSourceEnv)
-      expect(resOmitted.ready).toBe(false)
-      if (!resOmitted.ready) expect(resOmitted.status).toBe('NOT_VERIFIED')
-      expect(resOmitted.versions.codex).toBeNull()
+      // Omitted rawEnv, ~/.codex, missing path, and regular file must all return NOT_VERIFIED and launch zero processes.
+      for (const badHome of [undefined, join(homedir(), '.codex'), missingDir, regularFile]) {
+        const res = checkL3CodexPreflight(badHome, undesignatedSourceEnv)
+        expect(res.ready).toBe(false)
+        if (!res.ready) expect(res.status).toBe('NOT_VERIFIED')
+        expect(res.versions.codex).toBeNull()
 
-      // Invalid ~/.codex designation must also launch nothing.
-      const resOwnerHome = checkL3CodexPreflight(join(homedir(), '.codex'), undesignatedSourceEnv)
-      expect(resOwnerHome.ready).toBe(false)
-      if (!resOwnerHome.ready) expect(resOwnerHome.status).toBe('NOT_VERIFIED')
-      expect(resOwnerHome.versions.codex).toBeNull()
-
-      // Smoke preflight on undesignated sourceEnv must also return NOT_VERIFIED and launch nothing.
-      const smokeRes = smokePreflightChecks({ ok: true }, undesignatedSourceEnv)
-      expect(smokeRes.blocked?.status).toBe('NOT_VERIFIED')
-
+        const smokeEnv =
+          badHome === undefined
+            ? undesignatedSourceEnv
+            : { ...undesignatedSourceEnv, CONDUCTABLE_TEST_CODEX_HOME: badHome }
+        const smokeRes = smokePreflightChecks({ ok: true }, smokeEnv)
+        expect(smokeRes.blocked?.status).toBe('NOT_VERIFIED')
+      }
       expect(existsSync(markerFile)).toBe(false)
+
+      // Valid readable directory: both probe and smoke invoke the stub with designated CODEX_HOME and zero OPENAI_* overrides.
+      const validEnv: NodeJS.ProcessEnv = {
+        ...undesignatedSourceEnv,
+        CONDUCTABLE_TEST_CODEX_HOME: parentDesignated,
+      }
+      const okProbe = checkL3CodexPreflight(undefined, validEnv)
+      expect(okProbe.ready).toBe(true)
+      const okSmoke = smokePreflightChecks({ ok: true }, validEnv)
+      expect(okSmoke.blocked).toBeUndefined()
+
+      const invocations = readFileSync(markerFile, 'utf8').trim().split('\n')
+      expect(invocations.length).toBeGreaterThanOrEqual(4)
+      for (const line of invocations) {
+        expect(line).toContain(`CODEX_HOME=${realpathSync(parentDesignated)}`)
+        expect(line).toContain('OPENAI_API_KEY=|OPENAI_BASE_URL=|OPENAI_ORG_ID=')
+        expect(line).not.toContain('fixture.invalid')
+        expect(line).not.toContain('fixture-org')
+      }
     } finally {
       if (prevParent === undefined) delete process.env['CONDUCTABLE_TEST_CODEX_HOME']
       else process.env['CONDUCTABLE_TEST_CODEX_HOME'] = prevParent
