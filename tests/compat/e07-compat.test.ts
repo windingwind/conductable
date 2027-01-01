@@ -14,7 +14,7 @@
  *    errors naming the rejected range and zero partial registration, leaving active v1 and v2
  *    providers/policies undisturbed.
  */
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -216,7 +216,7 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
     })
   })
 
-  it('E07-compat.frozen-v1-unchanged: loads the pinned v1 consumer unmodified against current api-v1 and the final v1+v2 Cordis composition', async () => {
+  it('E07-compat.frozen-v1-unchanged: runs the pinned pre-compiled v1 consumer against current api-v1 tarball and verifies baseline service keys against the v1+v2 Cordis composition', async () => {
     const outDir = makeWorkspaceTmpDir('e07-v1-baseline', createdDirs)
     const built = baseline.isRealFrozenRc
       ? verifyFrozenBaselineArtifacts({
@@ -299,8 +299,10 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
   it('E07-compat.v2-facade-coexistence: v1 and minimal test-v2 facade share registry, authorization, and durable data, and a pre-compiled v2 consumer runs unmodified', async () => {
     const workDir = makeTempDir('e07-v2-coexist', createdDirs)
 
-    // 1. Compile a standalone v2 consumer once against a minimal v2 contract package in os.tmpdir(),
-    // then run the compiled JS unmodified (zero recompilation) to prove v2 consumer portability.
+    // 1. Compile a standalone v2 consumer once against minimal v2 contract declarations in
+    // os.tmpdir() (zero recompilation afterwards). The compiled module exports `runV2ConsumerProbe`,
+    // which resolves the live published v2 services on the composed Cordis context, verifies all
+    // four service/client `apiMajor` values, and reads shared sessions/scopes through the live v2 facade.
     const v2ConsumerDir = join(workDir, 'v2-consumer')
     const v2PkgDir = join(v2ConsumerDir, 'node_modules/@conductable/api-v2-test')
     mkdirSync(join(v2PkgDir, 'lib'), { recursive: true })
@@ -323,7 +325,25 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         `export declare const API_V2_VERSION: '2.0.0'`,
         `export declare const SESSION_SERVICE_V2_KEY: 'conductableSessionV2'`,
         `export declare const ORGANIZATION_SERVICE_V2_KEY: 'conductableOrganizationV2'`,
-        `export declare function satisfiesApiV2Range(apiVersion: string, apiRange: string): boolean`,
+        `export interface SessionClientV2 {`,
+        `  readonly apiMajor: number`,
+        `  listSessions(): Promise<{ readonly ok: boolean; readonly value?: { readonly items: readonly { readonly ref: { readonly id: string } }[] } }>`,
+        `  getSession(sessionId: string): Promise<{ readonly ok: boolean; readonly value?: { readonly ref: { readonly id: string } } }>`,
+        `}`,
+        `export interface OrganizationClientV2 {`,
+        `  readonly apiMajor: number`,
+        `  listScopes(): Promise<{ readonly ok: boolean; readonly value?: { readonly items: readonly { readonly id: string }[] } }>`,
+        `}`,
+        `export interface SessionFacadeV2 {`,
+        `  readonly apiMajor: number`,
+        `  readonly apiVersion: string`,
+        `  openClient(client: unknown): SessionClientV2`,
+        `}`,
+        `export interface OrganizationFacadeV2 {`,
+        `  readonly apiMajor: number`,
+        `  readonly apiVersion: string`,
+        `  openClient(client: unknown): OrganizationClientV2`,
+        `}`,
       ].join('\n') + '\n',
       'utf8',
     )
@@ -334,18 +354,6 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         `export const API_V2_VERSION = ${JSON.stringify(API_V2_VERSION)}`,
         `export const SESSION_SERVICE_V2_KEY = ${JSON.stringify(SESSION_SERVICE_V2_KEY)}`,
         `export const ORGANIZATION_SERVICE_V2_KEY = ${JSON.stringify(ORGANIZATION_SERVICE_V2_KEY)}`,
-        `function parseSemver(v) { const m = /^(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(v.trim()); return m ? [+m[1], +m[2], +m[3]] : undefined }`,
-        `function cmpSemver(a, b) { return a[0] !== b[0] ? a[0] - b[0] : a[1] !== b[1] ? a[1] - b[1] : a[2] - b[2] }`,
-        `function matchesComparator(ver, tok) {`,
-        `  if (tok.startsWith('^')) { const base = parseSemver(tok.slice(1)); if (!base) return false; const upper = base[0] > 0 ? [base[0] + 1, 0, 0] : [0, base[1] + 1, 0]; return cmpSemver(ver, base) >= 0 && cmpSemver(ver, upper) < 0 }`,
-        `  const m = /^(>=|<=|>|<|=)?(\\d+\\.\\d+\\.\\d+)$/.exec(tok); if (!m) return false; const t = parseSemver(m[2]); if (!t) return false; const c = cmpSemver(ver, t);`,
-        `  return m[1] === '>=' ? c >= 0 : m[1] === '<=' ? c <= 0 : m[1] === '>' ? c > 0 : m[1] === '<' ? c < 0 : c === 0`,
-        `}`,
-        `export function satisfiesApiV2Range(apiVersion, apiRange) {`,
-        `  const parsed = parseSemver(apiVersion);`,
-        `  if (!parsed || typeof apiRange !== 'string' || apiRange.trim().length === 0) return false;`,
-        `  return apiRange.trim().split(/\\s+/).every(tok => matchesComparator(parsed, tok));`,
-        `}`,
       ].join('\n') + '\n',
       'utf8',
     )
@@ -380,16 +388,39 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         `  CONDUCTABLE_API_V2_MAJOR,`,
         `  ORGANIZATION_SERVICE_V2_KEY,`,
         `  SESSION_SERVICE_V2_KEY,`,
-        `  satisfiesApiV2Range,`,
+        `  type OrganizationFacadeV2,`,
+        `  type SessionFacadeV2,`,
         `} from '@conductable/api-v2-test'`,
-        `console.log(JSON.stringify({`,
-        `  major: CONDUCTABLE_API_V2_MAJOR,`,
-        `  version: API_V2_VERSION,`,
-        `  keys: [SESSION_SERVICE_V2_KEY, ORGANIZATION_SERVICE_V2_KEY],`,
-        `  v2Ok: satisfiesApiV2Range(API_V2_VERSION, '^2.0.0'),`,
-        `  v1Denied: satisfiesApiV2Range(API_V2_VERSION, '^1.0.0'),`,
-        `  v3Denied: satisfiesApiV2Range(API_V2_VERSION, '^3.0.0'),`,
-        `}))`,
+        `export async function runV2ConsumerProbe(`,
+        `  ctx: Record<string, unknown>,`,
+        `  boundClient: unknown,`,
+        `  expectedSessionId: string,`,
+        `) {`,
+        `  const sessionService = ctx[SESSION_SERVICE_V2_KEY] as SessionFacadeV2 | undefined`,
+        `  const orgService = ctx[ORGANIZATION_SERVICE_V2_KEY] as OrganizationFacadeV2 | undefined`,
+        `  if (!sessionService || !orgService) {`,
+        `    throw new Error('Published v2 services missing from composed Cordis context')`,
+        `  }`,
+        `  const sessionClient = sessionService.openClient(boundClient)`,
+        `  const orgClient = orgService.openClient(boundClient)`,
+        `  const got = await sessionClient.getSession(expectedSessionId)`,
+        `  const listed = await sessionClient.listSessions()`,
+        `  const scopes = await orgClient.listScopes()`,
+        `  return {`,
+        `    expectedMajor: CONDUCTABLE_API_V2_MAJOR,`,
+        `    expectedVersion: API_V2_VERSION,`,
+        `    sessionServiceMajor: sessionService.apiMajor,`,
+        `    sessionServiceVersion: sessionService.apiVersion,`,
+        `    orgServiceMajor: orgService.apiMajor,`,
+        `    orgServiceVersion: orgService.apiVersion,`,
+        `    sessionClientMajor: sessionClient.apiMajor,`,
+        `    orgClientMajor: orgClient.apiMajor,`,
+        `    sessionReadOk: got.ok,`,
+        `    readSessionId: got.ok ? got.value?.ref.id : undefined,`,
+        `    listedSessionIds: listed.ok ? (listed.value?.items.map(s => s.ref.id) ?? []).toSorted() : [],`,
+        `    scopeIds: scopes.ok ? (scopes.value?.items.map(s => s.id) ?? []) : [],`,
+        `  }`,
+        `}`,
       ].join('\n') + '\n',
       'utf8',
     )
@@ -399,22 +430,7 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
       encoding: 'utf8',
     })
     expect(tscRes.status, `v2 consumer tsc failed:\n${tscRes.stdout}\n${tscRes.stderr}`).toBe(0)
-
-    const v2RunOut = JSON.parse(
-      execFileSync(process.execPath, [join(v2ConsumerDir, 'dist/consumer.js')], {
-        cwd: v2ConsumerDir,
-        encoding: 'utf8',
-      }),
-    ) as Record<string, unknown>
-    expect(v2RunOut).toEqual({
-      major: 2,
-      version: '2.0.0',
-      keys: ['conductableSessionV2', 'conductableOrganizationV2'],
-      v2Ok: true,
-      v1Denied: false,
-      v3Denied: false,
-    })
-    v2ConsumerUnmodifiedLoaded = true
+    const compiledV2ConsumerPath = join(v2ConsumerDir, 'dist/consumer.js')
 
     // 2. Boot the real composed Cordis host with v1 AND the attached v2 facade.
     const composed = await composeCordisPlugins({
@@ -488,6 +504,41 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
       if (scopesFromV2.ok) {
         expect(scopesFromV2.value.items.some(s => s.id === DEFAULT_PERSONAL_SCOPE_ID)).toBe(true)
       }
+
+      // Execute the pre-compiled v2 consumer bytes directly against the live composed Cordis context,
+      // verifying all four actual published service/client apiMajor values and shared session reads.
+      const compiledV2Consumer = (await import(pathToFileURL(compiledV2ConsumerPath).href)) as {
+        runV2ConsumerProbe: (
+          ctx: Record<string, unknown>,
+          client: unknown,
+          expectedSessionId: string,
+        ) => Promise<{
+          expectedMajor: number
+          expectedVersion: string
+          sessionServiceMajor: number
+          sessionServiceVersion: string
+          orgServiceMajor: number
+          orgServiceVersion: string
+          sessionClientMajor: number
+          orgClientMajor: number
+          sessionReadOk: boolean
+          readSessionId: string | undefined
+          listedSessionIds: string[]
+          scopeIds: string[]
+        }>
+      }
+      const probeResult = await compiledV2Consumer.runV2ConsumerProbe(rec, boundClient, v1SessionId!)
+      expect(probeResult.sessionServiceMajor).toBe(CONDUCTABLE_API_V2_MAJOR)
+      expect(probeResult.sessionServiceVersion).toBe(API_V2_VERSION)
+      expect(probeResult.orgServiceMajor).toBe(CONDUCTABLE_API_V2_MAJOR)
+      expect(probeResult.orgServiceVersion).toBe(API_V2_VERSION)
+      expect(probeResult.sessionClientMajor).toBe(CONDUCTABLE_API_V2_MAJOR)
+      expect(probeResult.orgClientMajor).toBe(CONDUCTABLE_API_V2_MAJOR)
+      expect(probeResult.sessionReadOk).toBe(true)
+      expect(probeResult.readSessionId).toBe(v1SessionId)
+      expect(probeResult.listedSessionIds).toEqual([v1SessionId!, v2SessionId!].toSorted())
+      expect(probeResult.scopeIds).toContain(DEFAULT_PERSONAL_SCOPE_ID)
+      v2ConsumerUnmodifiedLoaded = true
       sharedRegistryVerified = true
       sharedDataVerified = true
 
@@ -579,9 +630,16 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
 
     try {
       const rec = composed.ctx as unknown as Record<string, unknown>
+      const access = rec[ACCESS_SERVICE_KEY] as AccessServiceHandle & AccessServiceV1
       const sessionV1 = rec[SESSION_SERVICE_KEY] as SessionRegistryV1
 
-      // Seed active v1 and v2 providers so we prove refusals do not disturb either.
+      const ownerAuth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+      expect(ownerAuth.ok).toBe(true)
+      if (!ownerAuth.ok) throw new Error(ownerAuth.error.message)
+      const boundClient = ownerAuth.value
+      const sessionClientV2 = v2.sessionV2.openClient(boundClient)
+
+      // Seed active v1 and v2 providers so we prove refusals do not disturb or evict either.
       const liveV1 = makeTrackedProviderSpec('example:live-v1', '^1.0.0')
       const liveV2 = makeTrackedProviderSpec('example:live-v2', '^2.0.0')
       const disposeLiveV1 = sessionV1.register('provider', liveV1.spec)
@@ -595,6 +653,18 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         expect(err.message).toContain(badV1Range)
         expect(bad.subscribeCalls()).toBe(0)
       }
+      // Prove BOTH original providers remain live and usable after v1 refusals.
+      const v1StillLiveA = await boundClient.session.command('create', {
+        requestId: asRequestId('e07-refusal-live-v1-after-v1'),
+        providerInstanceId: liveV1.spec.id,
+      })
+      const v2StillLiveA = await sessionClientV2.createSession({
+        requestId: asRequestId('e07-refusal-live-v2-after-v1'),
+        providerInstanceId: liveV2.spec.id,
+      })
+      expect(v1StillLiveA.ok).toBe(true)
+      expect(v2StillLiveA.ok).toBe(true)
+
       // Re-using the refused ID with a compatible v1 range succeeds cleanly (zero partial registration).
       const okV1AfterRefusal = makeTrackedProviderSpec('example:v1-refused', '^1.0.0')
       const disposeOkV1 = sessionV1.register('provider', okV1AfterRefusal.spec)
@@ -620,6 +690,17 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         expect(polErr.code).toBe('UNSUPPORTED')
         expect(polErr.message).toContain(badV2Range)
       }
+      // Prove BOTH original providers remain live and usable after v2 refusals.
+      const v1StillLiveB = await boundClient.session.command('create', {
+        requestId: asRequestId('e07-refusal-live-v1-after-v2'),
+        providerInstanceId: liveV1.spec.id,
+      })
+      const v2StillLiveB = await sessionClientV2.createSession({
+        requestId: asRequestId('e07-refusal-live-v2-after-v2'),
+        providerInstanceId: liveV2.spec.id,
+      })
+      expect(v1StillLiveB.ok).toBe(true)
+      expect(v2StillLiveB.ok).toBe(true)
 
       // Re-using both refused IDs with compatible v2 ranges succeeds cleanly (zero partial registration).
       const okV2Prov = makeTrackedProviderSpec('example:v2-refused', '^2.0.0')
