@@ -6,12 +6,15 @@
  * external messaging delivery, and around native approval answers, then restarts over the
  * exact same persisted storage (`artifacts/tmp/` + `SessionRepository`).
  */
-import type { IdentityNamespace, RequestId } from '../../../../packages/api-v1/src/common/index.js'
+import { asRequestId, type IdentityNamespace, type RequestId } from '../../../../packages/api-v1/src/common/index.js'
+import type { WakeupPolicyV1 } from '../../../../packages/api-v1/src/messaging/index.js'
 import type {
   ProviderInstanceId,
   SessionId,
   SessionObservation,
 } from '../../../../packages/api-v1/src/session/index.js'
+import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../../packages/agent-tools/src/index.js'
+import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../../packages/organization/src/index.js'
 import {
   InMemorySessionRepository,
   type LedgerRecord,
@@ -98,8 +101,63 @@ export class FaultInjectingSessionRepository implements SessionRepository {
 
 import {
   composeM2Stack,
+  unwrapOk,
   type ComposedM2Stack,
 } from '../../support/compose.js'
+
+/** Immediate zero-cooldown wakeup policy used by deterministic crash-matrix messaging rows. */
+export const IMMEDIATE_POLICY: WakeupPolicyV1 = {
+  id: 'cm-immediate',
+  maxHops: 10,
+  cooldownMs: 0,
+  batchWindowMs: 0,
+  perParticipantBudget: 20,
+  budgetWindowMs: 60_000,
+  queueWhenRunning: false,
+}
+
+/** Seed sender and target agent participants with DSH bindings for messaging crash-matrix rows. */
+export async function seedMessagingAgents(stack: ComposedM2Stack): Promise<void> {
+  const owner = await stack.authenticateOwner()
+  unwrapOk(
+    await owner.organization.command('commit', {
+      requestId: asRequestId('cm-seed-org'),
+      changes: [
+        { kind: 'createParticipant', id: 'p_sender', participantKind: 'agent', name: 'Sender' },
+        { kind: 'createParticipant', id: 'p_target', participantKind: 'agent', name: 'Target' },
+        { kind: 'grantCapability', principalId: 'p_sender', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+        { kind: 'grantCapability', principalId: 'p_target', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+      ],
+    }),
+  )
+  unwrapOk(
+    await owner.organization.command('bindEndpoint', {
+      requestId: asRequestId('cm-bind-sender'),
+      participantId: 'p_sender',
+      endpointRef: 'dsh:sender',
+      primary: true,
+    }),
+  )
+  unwrapOk(
+    await owner.organization.command('bindEndpoint', {
+      requestId: asRequestId('cm-bind-target'),
+      participantId: 'p_target',
+      endpointRef: 'dsh:target',
+      primary: true,
+    }),
+  )
+}
+
+/** Authenticate a seeded DSH agent participant via `agent-tools` `hostCall` ingress. */
+export async function authDshAgent(stack: ComposedM2Stack, agent: string) {
+  return unwrapOk(
+    await stack.access.authenticate({
+      kind: 'hostCall',
+      ingressId: AGENT_TOOLS_DSH_INGRESS_ID,
+      context: { agent },
+    }),
+  )
+}
 
 /** Deferred promise helper for pausing an in-flight provider call at a deterministic crash point. */
 export interface Deferred<T = void> {

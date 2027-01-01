@@ -12,10 +12,8 @@ import type {
   DeliveryReceiptV1,
   EndpointTransportV1,
   MemberReceiptV1,
-  WakeupPolicyV1,
 } from '../../../../packages/api-v1/src/messaging/index.js'
 import type { RuntimeProviderV1 } from '../../../../packages/api-v1/src/session/index.js'
-import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../../packages/agent-tools/src/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../../packages/organization/src/index.js'
 import {
   composeM2Stack,
@@ -26,61 +24,13 @@ import {
 } from '../../support/compose.js'
 import {
   FaultInjectingSessionRepository,
+  IMMEDIATE_POLICY,
   SimulatedCrashError,
+  authDshAgent,
   makeDeferred,
   restartFromCrashSnapshot,
+  seedMessagingAgents,
 } from './harness.js'
-
-const IMMEDIATE_POLICY: WakeupPolicyV1 = {
-  id: 'cm-immediate',
-  maxHops: 10,
-  cooldownMs: 0,
-  batchWindowMs: 0,
-  perParticipantBudget: 20,
-  budgetWindowMs: 60_000,
-  queueWhenRunning: false,
-}
-
-async function seedMessagingAgents(stack: ComposedM2Stack): Promise<void> {
-  const owner = await stack.authenticateOwner()
-  unwrapOk(
-    await owner.organization.command('commit', {
-      requestId: asRequestId('cm-seed-org'),
-      changes: [
-        { kind: 'createParticipant', id: 'p_sender', participantKind: 'agent', name: 'Sender' },
-        { kind: 'createParticipant', id: 'p_target', participantKind: 'agent', name: 'Target' },
-        { kind: 'grantCapability', principalId: 'p_sender', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
-        { kind: 'grantCapability', principalId: 'p_target', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
-      ],
-    }),
-  )
-  unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: asRequestId('cm-bind-sender'),
-      participantId: 'p_sender',
-      endpointRef: 'dsh:sender',
-      primary: true,
-    }),
-  )
-  unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: asRequestId('cm-bind-target'),
-      participantId: 'p_target',
-      endpointRef: 'dsh:target',
-      primary: true,
-    }),
-  )
-}
-
-async function authDshAgent(stack: ComposedM2Stack, agent: string) {
-  return unwrapOk(
-    await stack.access.authenticate({
-      kind: 'hostCall',
-      ingressId: AGENT_TOOLS_DSH_INGRESS_ID,
-      context: { agent },
-    }),
-  )
-}
 
 /** Runs an `org.commit` crash-matrix row (before or after durable SQLite commit). */
 export async function runOrgCommitCase(
@@ -174,6 +124,8 @@ export async function runMessagingCase(
   let restarted: ComposedM2Stack | undefined
   let deliverCalls = 0
   let externalEffects = 0
+  const deliveredMemberIds: DeliveryId[] = []
+  const reconciledIds: DeliveryId[] = []
   const statesAtDeliverEntry: Array<ReadonlyArray<string | undefined>> = []
   const reconcileMap = new Map<DeliveryId, DeliveryReceiptV1>()
 
@@ -189,6 +141,7 @@ export async function runMessagingCase(
       if (opts.throwBeforeEffect) {
         throw new SimulatedCrashError('before-external-send')
       }
+      for (const m of batch.members) deliveredMemberIds.push(m.deliveryId)
       externalEffects += batch.members.length
       if (opts.throwAfterEffect) {
         throw new SimulatedCrashError('after-external-send-before-receipt-commit')
@@ -199,6 +152,7 @@ export async function runMessagingCase(
       }))
     },
     async reconcile(deliveryId): Promise<DeliveryReceiptV1> {
+      reconciledIds.push(deliveryId)
       return reconcileMap.get(deliveryId) ?? { kind: 'in_doubt', reason: 'unknown' }
     },
   })
@@ -325,18 +279,27 @@ export async function runMessagingCase(
       return
     }
 
-    // Remote already applied the effect: reconcile settles to delivered without any duplicate send.
-    const expectedRemote = s2Id ? 2 : 1
-    expect(externalEffects).toBe(expectedRemote)
+    // Remote already applied the effect: verify per-member outbound IDs, per-member reconcile IDs,
+    // and each member's own persisted externalReceiptId with zero duplicate delivery.
+    const expectedIds: readonly DeliveryId[] = s2Id ? [s1.deliveryId, s2Id] : [s1.deliveryId]
+    expect(externalEffects).toBe(expectedIds.length)
+    expect(deliveredMemberIds).toHaveLength(expectedIds.length)
+    expect(new Set(deliveredMemberIds)).toEqual(new Set(expectedIds))
     reconcileMap.set(s1.deliveryId, { kind: 'delivered', externalReceiptId: 'ext-reconciled-1' })
     if (s2Id) reconcileMap.set(s2Id, { kind: 'delivered', externalReceiptId: 'ext-reconciled-2' })
-    expect(await restarted.msgRuntime.worker.reconcileInDoubt()).toBe(expectedRemote)
-    expect(unwrapOk(await sender2.messaging.query('delivery', { deliveryId: s1.deliveryId })).state).toBe('delivered')
+    expect(await restarted.msgRuntime.worker.reconcileInDoubt()).toBe(expectedIds.length)
+    expect(reconciledIds).toHaveLength(expectedIds.length)
+    expect(new Set(reconciledIds)).toEqual(new Set(expectedIds))
+    const d1 = unwrapOk(await sender2.messaging.query('delivery', { deliveryId: s1.deliveryId }))
+    expect(d1.state).toBe('delivered')
+    expect(d1.externalReceiptId).toBe('ext-reconciled-1')
     if (s2Id) {
-      expect(unwrapOk(await sender2.messaging.query('delivery', { deliveryId: s2Id })).state).toBe('delivered')
+      const d2 = unwrapOk(await sender2.messaging.query('delivery', { deliveryId: s2Id }))
+      expect(d2.state).toBe('delivered')
+      expect(d2.externalReceiptId).toBe('ext-reconciled-2')
     }
     expect(deliverCalls).toBe(1)
-    expect(externalEffects).toBe(expectedRemote)
+    expect(externalEffects).toBe(expectedIds.length)
   } finally {
     if (restarted) await restarted.dispose({ removeDataDir: true })
     else await stack.dispose({ removeDataDir: true })
