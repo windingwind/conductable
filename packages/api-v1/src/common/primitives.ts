@@ -56,9 +56,6 @@ export interface PageV1<T> {
   readonly total?: number
 }
 
-/** @deprecated removed before the M2 Integration Candidate; use `PageV1`. */
-export type Page<T> = PageV1<T>
-
 /** Exhaustive list of command receipt statuses (`accepted` != completed; spec pp.16, 20, 24). */
 export const COMMAND_RECEIPT_STATUSES = ['accepted', 'rejected', 'in-doubt'] as const
 
