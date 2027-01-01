@@ -13,7 +13,7 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY, type AccessPrincipalV1 } from '../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
@@ -39,9 +39,12 @@ import {
 } from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import {
+  AGENT_TOOLS_DSH_INGRESS_ID,
   AGENT_TOOLS_MCP_INGRESS_ID,
   apply as applyAgentToolsPlugin,
   createAgentToolsRuntime,
+  inject as agentToolsInject,
+  name as agentToolsName,
   type AgentToolsRuntime,
   type DshToolRegistrationSpec,
 } from '../../packages/agent-tools/src/index.js'
@@ -552,14 +555,31 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
 
       let registeredResolver: ToolAttachmentResolverV1 | undefined
       const registeredHostTools = new Map<string, DshToolRegistrationSpec>()
-      const sessionSendCalls: Array<{ sessionId: string; content: string }> = []
+      const sessionSendCalls: Array<{ sessionId: string; requestId: string; content: string }> = []
       let sessionSendMode: 'accepted' | 'in-doubt' = 'accepted'
+      const commandStates = new Map<string, 'dispatched' | 'completed' | 'in-doubt' | 'failed'>()
       const fakeSessionClient: SessionClientV1 = {
-        query: async () => ({ ok: false, error: { code: 'UNSUPPORTED', message: 'unused' } }),
+        async query(name, input) {
+          if (name === 'commandStatus') {
+            const q = input as { requestId: ReturnType<typeof asRequestId> }
+            const state = commandStates.get(q.requestId)
+            if (!state) return { ok: false, error: { code: 'NOT_FOUND', message: 'not found' } }
+            const ts = toIsoTimestamp(20_000)
+            return ok({
+              requestId: q.requestId,
+              operation: 'send' as const,
+              payloadDigest: `sha256:${'0'.repeat(64)}` as PayloadDigest,
+              state,
+              createdAt: ts,
+              updatedAt: ts,
+            })
+          }
+          return { ok: false, error: { code: 'UNSUPPORTED', message: 'unused' } }
+        },
         async command(name, input) {
           if (name === 'send') {
             const sendIn = input as { sessionId: string; requestId: ReturnType<typeof asRequestId>; content: string }
-            sessionSendCalls.push({ sessionId: sendIn.sessionId, content: sendIn.content })
+            sessionSendCalls.push({ sessionId: sendIn.sessionId, requestId: sendIn.requestId, content: sendIn.content })
             const ts = toIsoTimestamp(20_000)
             const baseReceipt = {
               requestId: sendIn.requestId,
@@ -571,8 +591,10 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
               replayed: false,
             }
             if (sessionSendMode === 'in-doubt') {
+              commandStates.set(sendIn.requestId, 'in-doubt')
               return ok({ ...baseReceipt, state: 'in-doubt' as const, error: { code: 'IN_DOUBT' as const, message: 'lost-session-ack' } })
             }
+            commandStates.set(sendIn.requestId, 'dispatched')
             return ok({ ...baseReceipt, state: 'dispatched' as const })
           }
           return { ok: false, error: { code: 'UNSUPPORTED', message: 'unused' } }
@@ -644,13 +666,14 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         expect(missingAgentRes.ok).toBe(false)
         if (!missingAgentRes.ok) expect(missingAgentRes.error.code).toBe('FORBIDDEN')
 
-        // Codex Major 3: agent EndpointTransportV1 wakes fake SessionClientV1 and preserves in-doubt
-        const plugSess: SessionRef = makeSessionRef('codex' as ProviderInstanceId, 'plug-inv-1' as NativeSessionId)
+        // Codex Major 1 & 3: colon-containing default provider IDs (codex:local, claude:local, dsh:local)
+        // preserve full providerInstanceId + nativeId; agent transport wakes session and reconciles via commandStatus
+        const plugSess: SessionRef = makeSessionRef('codex:local' as ProviderInstanceId, 'plug-inv-1' as NativeSessionId)
         const plugBind = unwrapOk(
           await ownerClient.organization.command('bindEndpoint', {
             requestId: asRequestId('plug-inv-bind'),
             participantId: 'p_agent',
-            endpointRef: 'codex:plug-inv-1',
+            endpointRef: 'codex:local:plug-inv-1',
           }),
         )
         const plugOwner = unwrapOk(await plugAccess.authenticate(OWNER_CRED)).messaging
@@ -670,7 +693,103 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         expect(sessionSendCalls[0]?.content).toContain('wake via agent transport')
         expect(plugMsgRepo.deliveryStatus(wakeSent.deliveryId)?.state).toBe('delivered')
 
+        // Also cover claude:local and dsh:local default provider IDs
+        unwrapOk(
+          await ownerClient.organization.command('commit', {
+            requestId: asRequestId('plug-other-harnesses'),
+            changes: [
+              { kind: 'createParticipant', id: 'p_cl_local', participantKind: 'agent', name: 'Claude Local' },
+              { kind: 'createParticipant', id: 'p_dsh_local', participantKind: 'agent', name: 'DSH Local' },
+            ],
+          }),
+        )
+        unwrapOk(
+          await ownerClient.organization.command('bindEndpoint', {
+            requestId: asRequestId('bind-cl-local'),
+            participantId: 'p_cl_local',
+            endpointRef: 'claude:local:cl-sess-1',
+          }),
+        )
+        unwrapOk(
+          await ownerClient.organization.command('bindEndpoint', {
+            requestId: asRequestId('bind-dsh-local'),
+            participantId: 'p_dsh_local',
+            endpointRef: 'dsh:local:dsh-sess-1',
+          }),
+        )
+        unwrapOk(
+          await plugOwner.command('send', {
+            requestId: asRequestId('wake-cl-local'),
+            to: 'p_cl_local',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'wake claude local' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await plugMsgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+        expect(sessionSendCalls.at(-1)?.sessionId).toBe(
+          makeSessionRef('claude:local' as ProviderInstanceId, 'cl-sess-1' as NativeSessionId).id,
+        )
+
+        unwrapOk(
+          await plugOwner.command('send', {
+            requestId: asRequestId('wake-dsh-local'),
+            to: 'p_dsh_local',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'wake dsh local' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await plugMsgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+        expect(sessionSendCalls.at(-1)?.sessionId).toBe(
+          makeSessionRef('dsh:local' as ProviderInstanceId, 'dsh-sess-1' as NativeSessionId).id,
+        )
+
+        // Codex Major 2: 2-member batch combines into ONE session wake (no self-induced busy CONFLICT)
+        const disposeNoCooldown = plugMsgRuntime.registry.register('wakeupPolicy', {
+          id: 'no-cooldown-test',
+          maxHops: 4,
+          cooldownMs: 0,
+          batchWindowMs: 0,
+          perParticipantBudget: 10,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: true,
+        })
+        const callsBeforeBatch = sessionSendCalls.length
+        const batchA = unwrapOk(
+          await plugOwner.command('send', {
+            requestId: asRequestId('plug-batch-a'),
+            to: 'p_agent',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'batch member A' }],
+            delivery: 'batch',
+            priority: 1,
+          }),
+        )
+        const batchB = unwrapOk(
+          await plugOwner.command('send', {
+            requestId: asRequestId('plug-batch-b'),
+            to: 'p_agent',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'batch member B' }],
+            delivery: 'batch',
+            priority: 0,
+          }),
+        )
+        expect(await plugMsgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+        expect(sessionSendCalls.length).toBe(callsBeforeBatch + 1)
+        expect(sessionSendCalls.at(-1)?.content).toContain('batch member A')
+        expect(sessionSendCalls.at(-1)?.content).toContain('batch member B')
+        expect(plugMsgRepo.deliveryStatus(batchA.deliveryId)?.state).toBe('delivered')
+        expect(plugMsgRepo.deliveryStatus(batchB.deliveryId)?.state).toBe('delivered')
+
+        // Codex Major 3: uncertain wake stays IN_DOUBT until commandStatus completes, then reconciles without another send
         sessionSendMode = 'in-doubt'
+        const callsBeforeUncertain = sessionSendCalls.length
         const uncertainWake = unwrapOk(
           await plugOwner.command('send', {
             requestId: asRequestId('plug-wake-indoubt'),
@@ -681,18 +800,23 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
             delivery: 'wake',
           }),
         )
-        // Cooldown is 5s so use a fresh participant or set policy cooldown=0 to trigger wake immediately
-        const disposeNoCooldown = plugMsgRuntime.registry.register('wakeupPolicy', {
-          id: 'no-cooldown-test',
-          maxHops: 4,
-          cooldownMs: 0,
-          batchWindowMs: 2_000,
-          perParticipantBudget: 10,
-          budgetWindowMs: 60_000,
-          queueWhenRunning: true,
-        })
         expect(await plugMsgRuntime.worker.processOnce()).toMatchObject({ kind: 'in_doubt' })
         expect(plugMsgRepo.deliveryStatus(uncertainWake.deliveryId)?.state).toBe('IN_DOUBT')
+        expect(sessionSendCalls.length).toBe(callsBeforeUncertain + 1)
+
+        // Still in-doubt -> reconcile leaves it IN_DOUBT without another send
+        expect(await plugMsgRuntime.worker.reconcileInDoubt()).toBe(0)
+        expect(plugMsgRepo.deliveryStatus(uncertainWake.deliveryId)?.state).toBe('IN_DOUBT')
+        expect(sessionSendCalls.length).toBe(callsBeforeUncertain + 1)
+
+        // Session ledger settles to completed -> reconcile resolves delivery to delivered with zero extra sends
+        const uncertainReqId = sessionSendCalls.at(-1)?.requestId
+        if (!uncertainReqId) throw new Error('expected uncertain wake requestId')
+        commandStates.set(uncertainReqId, 'completed')
+        expect(await plugMsgRuntime.worker.reconcileInDoubt()).toBe(1)
+        expect(plugMsgRepo.deliveryStatus(uncertainWake.deliveryId)?.state).toBe('delivered')
+        expect(sessionSendCalls.length).toBe(callsBeforeUncertain + 1)
+
         disposeNoCooldown()
         sessionSendMode = 'accepted'
 
@@ -716,6 +840,31 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       }
       // Verify unload disposed all 4 registered host tools
       expect(registeredHostTools.size).toBe(0)
+
+      // L8 Cordis activation regression: loading agent-tools in a real Cordis Context WITHOUT `tools`
+      // MUST activate immediately and register mcpIngress + dshIngress on conductableAccessV1.
+      const cordisCtx = new Context()
+      const cordisAccess = createTestAccessService()
+      cordisAccess.register('authority', orgRuntime.authority)
+      cordisAccess.register('view', orgRuntime.viewProvider)
+      cordisAccess.register('view', msgRuntime.viewProvider)
+      cordisCtx.provide(ACCESS_SERVICE_KEY, cordisAccess)
+      const fork = cordisCtx.plugin({ name: agentToolsName, inject: agentToolsInject, apply: applyAgentToolsPlugin }, {
+        getAuthority: () => orgRuntime.authority,
+      })
+      try {
+        await new Promise(r => setTimeout(r, 40))
+        // dshIngress MUST be registered (returns FORBIDDEN for unknown agent, NOT UNAVAILABLE 'ingress verifier not registered')
+        const hostCallRes = await cordisAccess.authenticate({
+          kind: 'hostCall',
+          ingressId: AGENT_TOOLS_DSH_INGRESS_ID,
+          context: { agent: 'unknown-agent' },
+        })
+        expect(hostCallRes.ok).toBe(false)
+        if (!hostCallRes.ok) expect(hostCallRes.error.code).toBe('NOT_FOUND')
+      } finally {
+        await fork.dispose()
+      }
 
       // D300d: without organization (standalone), every agent tool & ref issuance returns UNAVAILABLE,
       // while session send/resume lookup returns undefined (no tools) so standalone sessions still succeed.

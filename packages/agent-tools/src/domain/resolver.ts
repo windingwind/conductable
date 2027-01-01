@@ -54,9 +54,11 @@ export function endpointRefForSession(sessionRef: SessionRef): EndpointRef {
   return `${sessionRef.providerInstanceId}:${sessionRef.nativeId}`
 }
 
-/** Agent-tools attachment controller combining the session resolver and private ref issuer. */
+/** Agent-tools attachment controller combining the session resolver, canonical ref lookup, and private ref issuer. */
 export interface AttachmentController {
   readonly resolver: ToolAttachmentResolverV1
+  /** Look up the canonical `SessionRef` recorded for `endpointRef`, if known. */
+  lookupSessionRef(endpointRef: EndpointRef): SessionRef | undefined
   /** Issue a `ToolAttachmentRef` bound to `principal.namespace` after `session.attachTools` authorization. */
   issueAttachmentRef(
     principal: AccessPrincipalV1,
@@ -71,6 +73,7 @@ export interface AttachmentController {
 
 /** Create the ADR-0006 `ToolAttachmentResolverV1` and requester-bound ref issuer. */
 export function createAttachmentController(options: AttachmentResolverOptions): AttachmentController {
+  const sessionByEndpoint = new Map<EndpointRef, SessionRef>()
   const buildResolved = (binding: SessionToolBindingV1, token: string): ResolvedToolAttachmentV1 =>
     createResolvedToolAttachment(binding, {
       kind: 'mcp-stdio',
@@ -119,6 +122,7 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
       }
 
       // Reuse the single credential for (bindingId, epoch) instead of minting per send/resume.
+      sessionByEndpoint.set(endpointRef, lookup.sessionRef)
       const cred = options.store.getOrMintForBinding({
         bindingId: resolved.value.bindingId,
         participantId: resolved.value.participantId,
@@ -166,6 +170,7 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
       }
 
       pending.status = 'confirmed'
+      sessionByEndpoint.set(endpointRef, sessionRef)
       options.store.activateToken({
         token: pending.token,
         bindingId: bound.value.bindingId,
@@ -189,6 +194,7 @@ export function createAttachmentController(options: AttachmentResolverOptions): 
 
   return {
     resolver,
+    lookupSessionRef: endpointRef => sessionByEndpoint.get(endpointRef),
     async issueAttachmentRef(principal, params) {
       const chk = principal.check()
       if (!chk.ok) return chk
