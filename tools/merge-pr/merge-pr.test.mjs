@@ -282,63 +282,111 @@ describe('tools/merge-pr', () => {
   })
 
   it('rejects untrusted commenter verdicts, keeps ambiguous REQUEST-CHANGES blocking, refuses unknown lanes, and allows L4 provider-dsh contract test (Round-2 Majors 1-2 + Minor)', () => {
-    // 1. Unrelated user VERDICT: APPROVE comment must NOT approve a single-reviewer PR
-    const untrustedStub = makeStubAdapter({
+    // 1. Unrelated user and similar-login (dsh-codex-review4-copy) VERDICT: APPROVE comments
+    //    must NOT approve a single-reviewer PR; exact login dsh-codex-review4 DOES approve it.
+    for (const untrustedLogin of ['unrelated-user', 'dsh-codex-review4-copy']) {
+      const untrustedStub = makeStubAdapter({
+        pr: {
+          reviews: [],
+          comments: [
+            {
+              author: { login: untrustedLogin },
+              body: `VERDICT: APPROVE\nhead ${HEAD_A.slice(0, 7)}`,
+              createdAt: '2027-01-01T02:01:00Z',
+            },
+          ],
+        },
+      })
+      const rUntrusted = runMergePr({ prNumber: 57, dryRun: true, adapter: untrustedStub.adapter })
+      assert.equal(rUntrusted.ok, false, untrustedLogin)
+      assert.match(rUntrusted.message, /no-verdict/, untrustedLogin)
+    }
+
+    const exactLoginStub = makeStubAdapter({
       pr: {
         reviews: [],
         comments: [
           {
-            author: { login: 'unrelated-user' },
+            author: { login: 'dsh-codex-review4' },
             body: `VERDICT: APPROVE\nhead ${HEAD_A.slice(0, 7)}`,
             createdAt: '2027-01-01T02:01:00Z',
           },
         ],
       },
     })
-    const rUntrusted = runMergePr({ prNumber: 57, dryRun: true, adapter: untrustedStub.adapter })
-    assert.equal(rUntrusted.ok, false)
-    assert.match(rUntrusted.message, /no-verdict/)
+    const rExact = runMergePr({ prNumber: 57, dryRun: true, adapter: exactLoginStub.adapter })
+    assert.equal(rExact.ok, true)
+    assert.equal(rExact.action, 'dry-run-merge')
 
-    // 2. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES
+    // 2. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES,
+    //    while newer explicit approvals from ALL required reviewers DO clear it.
+    const ambiguousReviews = [
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'dsh-codex-review3\nVERDICT: APPROVE',
+        commit: { oid: HEAD_A },
+        submittedAt: '2027-01-01T02:00:00Z',
+      },
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'dsh-claude-review\nVERDICT: APPROVE',
+        commit: { oid: HEAD_A },
+        submittedAt: '2027-01-01T02:01:00Z',
+      },
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'VERDICT: REQUEST-CHANGES',
+        commit: { oid: HEAD_A },
+        submittedAt: '2027-01-01T02:02:00Z',
+      },
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'VERDICT: APPROVE',
+        commit: { oid: HEAD_A },
+        submittedAt: '2027-01-01T02:03:00Z',
+      },
+    ]
     const ambiguousClear = makeStubAdapter({
       pr: {
         headRefName: 'lane/L5-tools',
         files: ['packages/agent-tools/src/index.ts'],
+        reviews: ambiguousReviews,
+      },
+    })
+    const rAmbig = runMergePr({ prNumber: 57, dryRun: true, adapter: ambiguousClear.adapter })
+    assert.equal(rAmbig.ok, false)
+    assert.match(rAmbig.message, /unattributed REQUEST-CHANGES/)
+
+    const explicitReapproved = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L5-tools',
+        files: ['packages/agent-tools/src/index.ts'],
         reviews: [
+          ...ambiguousReviews,
           {
             author: { login: 'windingwind' },
             state: 'COMMENTED',
             body: 'dsh-codex-review3\nVERDICT: APPROVE',
             commit: { oid: HEAD_A },
-            submittedAt: '2027-01-01T02:00:00Z',
+            submittedAt: '2027-01-01T02:04:00Z',
           },
           {
             author: { login: 'windingwind' },
             state: 'COMMENTED',
             body: 'dsh-claude-review\nVERDICT: APPROVE',
             commit: { oid: HEAD_A },
-            submittedAt: '2027-01-01T02:01:00Z',
-          },
-          {
-            author: { login: 'windingwind' },
-            state: 'COMMENTED',
-            body: 'VERDICT: REQUEST-CHANGES',
-            commit: { oid: HEAD_A },
-            submittedAt: '2027-01-01T02:02:00Z',
-          },
-          {
-            author: { login: 'windingwind' },
-            state: 'COMMENTED',
-            body: 'VERDICT: APPROVE',
-            commit: { oid: HEAD_A },
-            submittedAt: '2027-01-01T02:03:00Z',
+            submittedAt: '2027-01-01T02:05:00Z',
           },
         ],
       },
     })
-    const rAmbig = runMergePr({ prNumber: 57, dryRun: true, adapter: ambiguousClear.adapter })
-    assert.equal(rAmbig.ok, false)
-    assert.match(rAmbig.message, /unattributed REQUEST-CHANGES/)
+    const rReapproved = runMergePr({ prNumber: 57, dryRun: true, adapter: explicitReapproved.adapter })
+    assert.equal(rReapproved.ok, true)
+    assert.equal(rReapproved.action, 'dry-run-merge')
 
     // 3. Unknown lane number (lane/L99-other) and unrecognized branch format must be refused
     for (const badBranch of ['lane/L99-other', 'feat/random-branch']) {

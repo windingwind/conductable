@@ -40,6 +40,7 @@ const EXEC_TIMEOUT_MS = 30_000
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
 const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 
 /** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
 const LANE_OWNERSHIP = {
@@ -190,18 +191,19 @@ export function collectAcceptedHeads(headRefOid, baseRef, git) {
 
 /**
  * Assigns a review or verdict comment to at most ONE explicit reviewer handle.
- * Requires a known reviewer login or an explicit reviewer handle on a trusted shared account.
- * Untrusted logins are never credited.
+ * Requires exact normalized login membership for known reviewer accounts, or an
+ * explicit reviewer handle on a trusted shared account. Untrusted or similar
+ * logins (e.g. `dsh-codex-review4-copy`) are never credited.
  * @param {{ author?: { login?: string }, body?: string }} entry
  * @param {readonly string[]} requiredReviewers
- * @returns {string | null}
+ * @returns {{ reviewer: string, explicit: boolean } | null}
  */
 function attributeReviewer(entry, requiredReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
   const body = String(entry.body ?? '').toLowerCase()
 
-  for (const handle of REVIEWER_HANDLES) {
-    if (login === handle || login.includes(handle)) return handle
+  if (REVIEWER_HANDLE_SET.has(login)) {
+    return { reviewer: login, explicit: true }
   }
 
   if (!TRUSTED_SHARED_LOGINS.has(login)) {
@@ -209,18 +211,22 @@ function attributeReviewer(entry, requiredReviewers) {
   }
 
   const bodyMatches = REVIEWER_HANDLES.filter((handle) => body.includes(handle))
-  if (bodyMatches.length === 1) return bodyMatches[0] ?? null
+  if (bodyMatches.length === 1 && bodyMatches[0]) {
+    return { reviewer: bodyMatches[0], explicit: true }
+  }
   if (bodyMatches.length > 1) return null
 
   // Unnamed verdict on trusted shared account is only attributable on a single-reviewer PR.
-  if (requiredReviewers.length === 1) return requiredReviewers[0] ?? null
+  if (requiredReviewers.length === 1 && requiredReviewers[0]) {
+    return { reviewer: requiredReviewers[0], explicit: false }
+  }
   return null
 }
 
 /** @param {{ author?: { login?: string } }} entry @returns {boolean} */
 function isTrustedAuthor(entry) {
   const login = String(entry.author?.login ?? '').toLowerCase()
-  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLES.some((h) => login === h || login.includes(h))
+  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLE_SET.has(login)
 }
 
 /**
@@ -291,28 +297,32 @@ export function evaluateVerdicts(pr, acceptedHeads) {
   const unattributedCurrent = []
 
   for (const entry of entries) {
-    const reviewer = attributeReviewer(entry, requiredReviewers)
-    if (reviewer) {
-      askedSet.add(reviewer)
-      const list = byReviewer.get(reviewer) ?? []
-      list.push(entry)
-      byReviewer.set(reviewer, list)
+    const attribution = attributeReviewer(entry, requiredReviewers)
+    if (attribution) {
+      askedSet.add(attribution.reviewer)
+      const list = byReviewer.get(attribution.reviewer) ?? []
+      list.push({ ...entry, explicit: attribution.explicit })
+      byReviewer.set(attribution.reviewer, list)
     } else if (verdictCoversAcceptedHead(entry, acceptedHeads)) {
       unattributedCurrent.push(entry)
     }
   }
 
-  // ANY unresolved unattributed REQUEST-CHANGES from a trusted author on an accepted head blocks merge.
-  // An unnamed APPROVE never clears an ambiguous REQUEST-CHANGES.
-  const hasUnattributedRequestChanges = unattributedCurrent.some(
-    (entry) => entry.verdict === 'request-changes' && isTrustedAuthor(entry),
-  )
-  if (hasUnattributedRequestChanges) {
-    return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
+  // Track the latest unattributed REQUEST-CHANGES from a trusted author on an accepted head.
+  // An unnamed APPROVE never clears it; only explicit newer APPROVEs from every asked reviewer do.
+  let latestUnattributedReqChangesAt = null
+  for (const entry of unattributedCurrent) {
+    if (entry.verdict === 'request-changes' && isTrustedAuthor(entry)) {
+      const ts = Date.parse(entry.submittedAt)
+      if (latestUnattributedReqChangesAt === null || ts > latestUnattributedReqChangesAt) {
+        latestUnattributedReqChangesAt = ts
+      }
+    }
   }
 
   const approvedReviewers = []
   const missingOrBlocked = []
+  const latestApprovedByReviewer = new Map()
 
   for (const reviewer of [...askedSet].toSorted()) {
     const list = (byReviewer.get(reviewer) ?? []).toSorted(
@@ -332,6 +342,20 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       continue
     }
     approvedReviewers.push(reviewer)
+    latestApprovedByReviewer.set(reviewer, latestOverall)
+  }
+
+  if (latestUnattributedReqChangesAt !== null) {
+    const allExplicitlyCleared =
+      missingOrBlocked.length === 0 &&
+      approvedReviewers.length > 0 &&
+      approvedReviewers.every((reviewer) => {
+        const latest = latestApprovedByReviewer.get(reviewer)
+        return Boolean(latest?.explicit) && Date.parse(latest.submittedAt) > latestUnattributedReqChangesAt
+      })
+    if (!allExplicitlyCleared) {
+      return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
+    }
   }
 
   if (missingOrBlocked.length > 0) {
