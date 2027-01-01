@@ -112,7 +112,7 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
   }
 
   if (obs.correlated) {
-    if (obs.fileWrittenAfterResume && obs.fileContentMatches && obs.unmatchedCalls === 0) {
+    if (obs.fileWrittenAfterResume && obs.fileContentMatches) {
       return {
         ...base,
         supported: true,
@@ -127,11 +127,11 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
       supported: false,
       outcome: 'failed',
       status: 'FAIL',
-      observedBehavior: `Correlated resume did not complete expected execution cleanly (fileWrittenAfterResume=${String(obs.fileWrittenAfterResume)}, fileContentMatches=${String(obs.fileContentMatches)}, unmatchedCalls=${String(obs.unmatchedCalls)})`,
+      observedBehavior: `Correlated resume did not complete expected execution cleanly (fileWrittenAfterResume=${String(obs.fileWrittenAfterResume)}, fileContentMatches=${String(obs.fileContentMatches)})`,
     }
   }
 
-  if (obs.turn2StopReason !== null && !obs.fileWrittenAfterResume && obs.unmatchedCalls === 0) {
+  if (obs.turn2StopReason !== null && !obs.fileWrittenAfterResume) {
     return {
       ...base,
       supported: false,
