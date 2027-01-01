@@ -10,6 +10,29 @@ import { closeSync, constants, mkdirSync, openSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { OrganizationError } from '../domain/errors.js'
+import {
+  collectOrganizationRowCounts,
+  createVerifiedOrganizationBackup,
+  restoreOrganizationBackup,
+  runOrganizationMigrations,
+  type OrganizationBackupSummary,
+  type OrganizationMigrationStep,
+} from './migration-backup.js'
+
+export {
+  collectOrganizationRowCounts,
+  createVerifiedOrganizationBackup,
+  restoreOrganizationBackup,
+  type OrganizationBackupSummary,
+  type OrganizationMigrationStep,
+}
+
+/** Optional migration overrides for opening the organization database. */
+export interface OpenOrganizationDbOptions {
+  readonly targetVersion?: number
+  readonly migrations?: readonly OrganizationMigrationStep[]
+  readonly onBackupCreated?: (summary: OrganizationBackupSummary) => void
+}
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const SCHEMA_VERSION = 1
@@ -159,8 +182,13 @@ function createOwnerOnlyFile(dbPath: string): void {
   }
 }
 
-/** Open and migrate the organization SQLite database; closes handle on any setup error. */
-export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'WAL'): DatabaseSync {
+/** Open and migrate the organization SQLite database; takes a verified backup before any schema upgrade and rolls back on failure. */
+export function openOrganizationDb(
+  dbPath: string,
+  journalMode: JournalMode = 'WAL',
+  options?: OpenOrganizationDbOptions,
+): DatabaseSync {
+  const targetVersion = options?.targetVersion ?? SCHEMA_VERSION
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 })
     createOwnerOnlyFile(dbPath)
@@ -171,10 +199,10 @@ export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'W
     db.exec('PRAGMA busy_timeout = 5000')
     if (dbPath !== ':memory:') db.exec(`PRAGMA journal_mode = ${journalMode}`)
     const row = db.prepare('PRAGMA user_version').get() as { user_version: number }
-    if (row.user_version > SCHEMA_VERSION) {
+    if (row.user_version > targetVersion) {
       throw new OrganizationError('UNSUPPORTED', `unsupported organization schema version ${row.user_version}`)
     }
-    if (row.user_version < SCHEMA_VERSION) {
+    if (row.user_version === 0) {
       db.exec('BEGIN IMMEDIATE')
       try {
         applySchemaV1(db)
@@ -184,6 +212,13 @@ export function openOrganizationDb(dbPath: string, journalMode: JournalMode = 'W
         if (db.isTransaction) db.exec('ROLLBACK')
         throw err
       }
+      if (targetVersion > SCHEMA_VERSION && options?.migrations) {
+        const backup = runOrganizationMigrations(db, dbPath, SCHEMA_VERSION, targetVersion, options.migrations)
+        if (backup) options.onBackupCreated?.(backup)
+      }
+    } else if (row.user_version < targetVersion) {
+      const backup = runOrganizationMigrations(db, dbPath, row.user_version, targetVersion, options?.migrations ?? [])
+      if (backup) options?.onBackupCreated?.(backup)
     }
     return db
   } catch (err) {
