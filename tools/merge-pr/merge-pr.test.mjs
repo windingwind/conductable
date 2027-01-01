@@ -3,12 +3,20 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { acquireTrainLock, checkLaneOwnership, runMergePr } from './index.mjs'
+import { createLiveBatchAdapter } from './batch.mjs'
+import {
+  acquireTrainLock,
+  checkLaneOwnership,
+  checkStaticGuards,
+  createLiveAdapter,
+  evaluateChecks,
+  runMergePr,
+} from './index.mjs'
 
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
 const MERGE_B = 'bbbbbbb000000000000000000000000000000000'
@@ -938,5 +946,295 @@ describe('tools/merge-pr', () => {
     assert.equal(checkLaneOwnership('lane/L2-codex-host', ['tests/host/claude/claude-host.test.ts']).ok, false)
     assert.equal(checkLaneOwnership('lane/L5-host-tools', ['tests/host/support/helpers.ts']).ok, false)
     assert.equal(checkLaneOwnership('lane/L7-host-creds', ['tests/host/e2e/matrix.test.ts']).ok, false)
+
+    // L6 compat fixture/script/test paths and L10 docs/adr/
+    for (const file of [
+      'tests/compat/api-v1-consumer.test.ts',
+      'scripts/compat/build-rc-fixture.mjs',
+      'fixtures/legacy-plugins/api-v1-rc-fixture.json',
+    ]) {
+      assert.equal(checkLaneOwnership('lane/L6-compat-rc-fixture-v2', [file]).ok, true, `L6 should own ${file}`)
+      assert.equal(checkLaneOwnership('lane/L5-other', [file]).ok, false, `L5 must not own ${file}`)
+    }
+    assert.equal(
+      checkLaneOwnership('lane/L10-adr', ['docs/adr/0009-ui-and-examples.md', 'docs/adr/README.md'], {
+        fileExistsOnBase: () => false,
+      }).ok,
+      true,
+    )
+    assert.equal(
+      checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md', 'docs/adr/README.md'], {
+        fileExistsOnBase: () => false,
+      }).ok,
+      true,
+    )
+    // Editing an existing ADR stays out of scope for EVERY lane (including L10)
+    assert.equal(
+      checkLaneOwnership('lane/L10-adr', ['docs/adr/0001-repo-and-toolchain.md'], {
+        fileExistsOnBase: () => true,
+      }).ok,
+      false,
+    )
+    assert.equal(
+      checkLaneOwnership('lane/L2-adr', ['docs/adr/0001-repo-and-toolchain.md'], {
+        fileExistsOnBase: () => true,
+      }).ok,
+      false,
+    )
+    // Fails closed if fileExistsOnBase is omitted or returns non-false (e.g. undefined)
+    assert.equal(checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md']).ok, false)
+    assert.equal(
+      checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md'], {
+        fileExistsOnBase: () => /** @type {any} */ (undefined),
+      }).ok,
+      false,
+    )
+
+    // Major 2: Renaming an existing ADR (changeType RENAMED or --no-renames D+A) MUST be refused for both L2 and L10
+    for (const branch of ['lane/L2-adr-rename', 'lane/L10-adr-rename']) {
+      const renamedOnlyDest = checkStaticGuards({
+        pr: {
+          state: 'OPEN',
+          baseRefName: 'integration/m2',
+          headRefName: branch,
+          headRefOid: HEAD_A,
+          mergeable: 'MERGEABLE',
+          files: ['docs/adr/0020-new.md'],
+          fileChangeTypes: { 'docs/adr/0020-new.md': 'RENAMED' },
+          body: '',
+          comments: [],
+        },
+        prNumber: 111,
+        baseBranch: 'integration/m2',
+        coordinator: false,
+        confirmNeedsResolved: false,
+        fileExistsOnBase: (p) => p !== 'docs/adr/0020-new.md',
+      })
+      assert.ok(renamedOnlyDest, `${branch} should refuse RENAMED ADR`)
+      assert.match(renamedOnlyDest.message, /lane ownership violation/)
+
+      const renamedWithNoRenamesDiff = checkStaticGuards({
+        pr: {
+          state: 'OPEN',
+          baseRefName: 'integration/m2',
+          headRefName: branch,
+          headRefOid: HEAD_A,
+          mergeable: 'MERGEABLE',
+          files: ['docs/adr/0020-new.md'],
+          body: '',
+          comments: [],
+        },
+        prNumber: 111,
+        baseBranch: 'integration/m2',
+        coordinator: false,
+        confirmNeedsResolved: false,
+        fileExistsOnBase: (p) => p === 'docs/adr/0005-storage.md',
+        listChangedFilesNoRenames: () => ({
+          ok: true,
+          entries: [
+            { status: 'D', path: 'docs/adr/0005-storage.md' },
+            { status: 'A', path: 'docs/adr/0020-new.md' },
+          ],
+        }),
+      })
+      assert.ok(renamedWithNoRenamesDiff, `${branch} should refuse rename source D docs/adr/0005-storage.md`)
+      assert.match(renamedWithNoRenamesDiff.message, /docs\/adr\/0005-storage\.md/)
+    }
+
+    // Cross-directory rename out of docs/adr/ into owned docs/delivery/ MUST ALSO be refused via listChangedFilesNoRenames
+    const crossDirRename = checkStaticGuards({
+      pr: {
+        state: 'OPEN',
+        baseRefName: 'integration/m2',
+        headRefName: 'lane/L10-docs',
+        headRefOid: HEAD_A,
+        mergeable: 'MERGEABLE',
+        files: ['docs/delivery/storage.md'],
+        fileChangeTypes: { 'docs/delivery/storage.md': 'RENAMED' },
+        body: '',
+        comments: [],
+      },
+      prNumber: 111,
+      baseBranch: 'integration/m2',
+      coordinator: false,
+      confirmNeedsResolved: false,
+      fileExistsOnBase: (p) => p === 'docs/adr/0005-storage.md',
+      listChangedFilesNoRenames: () => ({
+        ok: true,
+        entries: [
+          { status: 'D', path: 'docs/adr/0005-storage.md' },
+          { status: 'A', path: 'docs/delivery/storage.md' },
+        ],
+      }),
+    })
+    assert.ok(crossDirRename, 'L10 must refuse cross-directory rename out of docs/adr/')
+    assert.match(crossDirRename.message, /docs\/adr\/0005-storage\.md/)
+
+    // Major 1: Both live adapters MUST fail closed (fileExistsOnBase -> true) when git ls-tree exits 128
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-lstree-fail-'))
+    const binDir = join(tmp, 'bin')
+    const fakeRepo = join(tmp, 'repo')
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(join(fakeRepo, '.git'), { recursive: true })
+    const stubGit = join(binDir, 'git')
+    writeFileSync(
+      stubGit,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args.includes('ls-tree')) {
+  process.stderr.write('fatal: bad object\\n')
+  process.exit(128)
+}
+process.exit(0)
+`,
+    )
+    chmodSync(stubGit, 0o755)
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`
+    try {
+      const liveAdapter = createLiveAdapter({ repo: 'windingwind/conductable', baseBranch: 'integration/m2' })
+      const liveBatchAdapter = createLiveBatchAdapter({
+        repo: 'windingwind/conductable',
+        baseBranch: 'integration/m2',
+        repoRoot: fakeRepo,
+        trainDir: tmp,
+      })
+      assert.equal(liveAdapter.fileExistsOnBase('docs/adr/0005-storage.md'), true)
+      assert.equal(liveBatchAdapter.fileExistsOnBase('docs/adr/0005-storage.md'), true)
+      assert.equal(
+        checkLaneOwnership('lane/L2-test', ['docs/adr/0005-storage.md'], {
+          fileExistsOnBase: liveAdapter.fileExistsOnBase,
+        }).ok,
+        false,
+      )
+      assert.equal(
+        checkLaneOwnership('lane/L2-test', ['docs/adr/0005-storage.md'], {
+          fileExistsOnBase: liveBatchAdapter.fileExistsOnBase,
+        }).ok,
+        false,
+      )
+    } finally {
+      process.env.PATH = prevPath
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('deduplicates statusCheckRollup by check name using the latest run so earlier draft verify:SKIPPED does not poison newer verify:SUCCESS', () => {
+    // Repro of PR #92: draft-PR verify:SKIPPED followed by ready-for-review verify:SUCCESS
+    const draftThenReady = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:00:00Z', completedAt: '2027-01-01T16:00:05Z' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T16:10:00Z', completedAt: '2027-01-01T16:11:30Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:00:00Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:11:31Z' },
+    ]
+    assert.equal(evaluateChecks(draftThenReady, { allowSkippedHost: true }).ok, true)
+
+    // Reverse order in array (newer timestamp appears earlier) must still pick the newer SUCCESS
+    const outOfOrder = [draftThenReady[1], draftThenReady[0], draftThenReady[3], draftThenReady[2]]
+    assert.equal(evaluateChecks(outOfOrder, { allowSkippedHost: true }).ok, true)
+
+    // Newer FAILURE must override older SUCCESS
+    const successThenFail = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T16:00:00Z' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2027-01-01T16:10:00Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:10:01Z' },
+    ]
+    const rFail = evaluateChecks(successThenFail, { allowSkippedHost: true })
+    assert.equal(rFail.ok, false)
+    assert.match(rFail.failed.join(','), /verify:FAILURE/)
+
+    // Newer IN_PROGRESS (completedAt sentinel 0001-01-01) must override older SUCCESS
+    const successThenPending = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T16:00:00Z', completedAt: '2027-01-01T16:01:00Z' },
+      { name: 'verify', status: 'IN_PROGRESS', conclusion: '', startedAt: '2027-01-01T16:10:00Z', completedAt: '0001-01-01T00:00:00Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:01:01Z' },
+    ]
+    const rPend = evaluateChecks(successThenPending, { allowSkippedHost: true })
+    assert.equal(rPend.ok, false)
+    assert.match(rPend.pending.join(','), /verify:IN_PROGRESS/)
+
+    // Tied startedAt: later completedAt FAILURE must beat earlier completedAt SUCCESS in BOTH input orders
+    const tiedStartFail = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'FAILURE',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:02:00Z',
+    }
+    const tiedStartOk = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SUCCESS',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    const hostSkip = { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T10:02:01Z' }
+    for (const pair of [
+      [tiedStartFail, tiedStartOk, hostSkip],
+      [tiedStartOk, tiedStartFail, hostSkip],
+    ]) {
+      const rTied = evaluateChecks(pair, { allowSkippedHost: true })
+      assert.equal(rTied.ok, false)
+      assert.match(rTied.failed.join(','), /verify:FAILURE/)
+    }
+
+    // Untimestamped QUEUED check (zero timestamps) must NOT be discarded in ANY permutation
+    // (including all 6 permutations of [QUEUED, older FAILURE, newer SUCCESS])
+    const queuedZero = {
+      name: 'verify',
+      status: 'QUEUED',
+      conclusion: '',
+      startedAt: '0001-01-01T00:00:00Z',
+      completedAt: '0001-01-01T00:00:00Z',
+    }
+    const olderFail = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'FAILURE',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    const newerOk = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SUCCESS',
+      startedAt: '2027-01-01T10:02:00Z',
+      completedAt: '2027-01-01T10:03:00Z',
+    }
+    const permutations = [
+      [queuedZero, olderFail, newerOk],
+      [queuedZero, newerOk, olderFail],
+      [olderFail, queuedZero, newerOk],
+      [olderFail, newerOk, queuedZero],
+      [newerOk, queuedZero, olderFail],
+      [newerOk, olderFail, queuedZero],
+    ]
+    for (const triple of permutations) {
+      const rQueued = evaluateChecks([...triple, hostSkip], { allowSkippedHost: true })
+      assert.equal(rQueued.ok, false)
+      assert.match(rQueued.pending.join(','), /verify:QUEUED/)
+    }
+
+    // Identical start and completion timestamps: SUCCESS deterministically beats SKIPPED in BOTH orders
+    const sameTsOk = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SUCCESS',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    const sameTsSkip = {
+      name: 'verify',
+      status: 'COMPLETED',
+      conclusion: 'SKIPPED',
+      startedAt: '2027-01-01T10:00:00Z',
+      completedAt: '2027-01-01T10:01:00Z',
+    }
+    for (const pair of [
+      [sameTsOk, sameTsSkip, hostSkip],
+      [sameTsSkip, sameTsOk, hostSkip],
+    ]) {
+      assert.equal(evaluateChecks(pair, { allowSkippedHost: true }).ok, true)
+    }
   })
 })

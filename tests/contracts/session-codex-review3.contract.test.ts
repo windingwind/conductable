@@ -115,7 +115,7 @@ describe('PR #15 dsh-codex-review3 Majors 1-5 regressions', () => {
       expect(createCalls).toBe(1)
       expect(r1.ok && r2.ok).toBe(true)
       if (!r1.ok || !r2.ok) throw new TypeError('expected ok')
-      expect([r1.value.replayed, r2.value.replayed].sort()).toEqual([false, true])
+      expect([r1.value.replayed, r2.value.replayed].toSorted()).toEqual([false, true])
 
       // Case B: Two different-payload create calls with same requestId held at authorize() -> one succeeds, one CONFLICT.
       createCalls = 0
