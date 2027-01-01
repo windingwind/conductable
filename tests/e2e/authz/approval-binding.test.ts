@@ -14,6 +14,7 @@ import type { BoundClientV1 } from '../../../packages/api-v1/src/access/index.js
 import { asRequestId, toIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
 import type { SessionCommandReceiptV1 } from '../../../packages/api-v1/src/session/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../packages/organization/src/index.js'
+import { computeActionDigest } from '../../../packages/provider-dsh/src/domain/action-digest.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   composeM2Stack,
@@ -114,12 +115,27 @@ describe('E2E Authz A.2: approval expiry and parameter binding', () => {
       }),
     )
 
-    // Open a pending approval request on s1 with explicit actionDigest and 30s expiry window
+    // Derive real action digests via provider-dsh's canonical action-digest mapping for a concrete
+    // action with arguments and a one-argument change (directive §7/§10 parameter binding).
+    const originalActionPayload = {
+      toolName: 'bash',
+      arguments: { command: 'ls -la /workspace', cwd: '/workspace' },
+    }
+    const modifiedActionPayload = {
+      toolName: 'bash',
+      arguments: { command: 'rm -rf /workspace', cwd: '/workspace' },
+    }
+    const exactActionDigest = computeActionDigest('approval', originalActionPayload)
+    const modifiedActionDigest = computeActionDigest('approval', modifiedActionPayload)
+    expect(modifiedActionDigest).not.toBe(exactActionDigest)
+
+    // Open a pending approval request on s1 with the derived actionDigest and 30s expiry window
     const req1 = fakeProvider.triggerPendingRequest(s1Ref, {
       nativeRequestId: 'req-shell-rm',
-      actionDigest: 'sha256:exact-command-digest-v1',
+      actionDigest: exactActionDigest,
       summary: 'Run shell command',
       expiresAt: toIsoTimestamp(stack.clock.nowMs() + 30_000),
+      detail: originalActionPayload,
     })
 
     // 1. Unauthorized requester -> FORBIDDEN (never reaches provider)
@@ -146,12 +162,12 @@ describe('E2E Authz A.2: approval expiry and parameter binding', () => {
     expect(unwrapErr(wrongSessionRes).code).toBe('EXPIRED')
     expect(fakeProvider.resolveRequestCalls).toBe(0)
 
-    // 3. Wrong actionDigest (parameter tampering) -> CONFLICT, request stays open
+    // 3. One-argument parameter change -> derived digest differs -> CONFLICT, request stays open
     const wrongDigestRes = await approver.session.command('resolveRequest', {
       sessionId: s1Ref.id,
       requestId: asRequestId('resolve-wrong-digest'),
       nativeRequestId: req1.nativeRequestId,
-      actionDigest: 'sha256:tampered-command-digest',
+      actionDigest: modifiedActionDigest,
       generation: req1.generation,
       decision: { action: 'approve' },
     })
