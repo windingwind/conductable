@@ -8,6 +8,7 @@
 import { dirname, relative, resolve, sep } from 'node:path'
 import type { ModuleRef } from './import-scanner.js'
 
+/** Minimal subset of `package.json` fields inspected by the architecture boundary gate. */
 export interface PackageJsonLike {
   readonly name: string
   readonly private?: boolean
@@ -21,6 +22,7 @@ export interface PackageJsonLike {
   readonly optionalDependencies?: Record<string, string>
 }
 
+/** Normalized `package.json` dependency entry with alias-to-target resolution. */
 export interface ResolvedDependency {
   /** Key in package.json (the name imported in source code). */
   readonly alias: string
@@ -98,6 +100,7 @@ export function resolveDependencyTarget(
   return { alias, specifier, target: alias, isAlias: false }
 }
 
+/** Resolves every entry in a single dependency record (`dependencies`, `peerDependencies`, etc.). */
 export function resolveDependencyRecord(
   deps: Record<string, string> | undefined,
   pkgDir?: string,
@@ -109,6 +112,7 @@ export function resolveDependencyRecord(
   )
 }
 
+/** Resolves runtime dependency records (`dependencies`, `peerDependencies`, `optionalDependencies`). */
 export function resolveRuntimeDependencies(
   json: PackageJsonLike,
   pkgDir?: string,
@@ -121,6 +125,7 @@ export function resolveRuntimeDependencies(
   ]
 }
 
+/** Resolves all dependency records including `devDependencies`. */
 export function resolveAllDependencies(
   json: PackageJsonLike,
   pkgDir?: string,
@@ -145,6 +150,7 @@ export function buildAliasMap(
   return map
 }
 
+/** Rewrites an imported specifier (exact package or subpath) through the package's alias map. */
 export function rewriteAliasedSpecifier(
   specifier: string,
   aliasMap: ReadonlyMap<string, ResolvedDependency>,
@@ -159,6 +165,7 @@ export function rewriteAliasedSpecifier(
   return { resolved: specifier }
 }
 
+/** Context passed to `checkFileModuleRefs` for one workspace package. */
 export interface SourceImportCheckContext {
   readonly rootDir: string
   readonly pkgDir: string
