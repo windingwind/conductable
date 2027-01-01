@@ -418,13 +418,16 @@ export function snapshotProfileState({ profileDir, snapshotDir, workDir }, deps 
     return { path: relPath, sha256: sha256File(dst) }
   })
   const manifest = { createdAt: new Date().toISOString(), files: entries }
-  writeFileSync(join(snapshotDir, SNAPSHOT_MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  const manifestPath = join(snapshotDir, SNAPSHOT_MANIFEST)
+  const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`
+  if (workDir) writeIsolatedFile(manifestPath, manifestJson, workDir, SNAPSHOT_MANIFEST, deps)
+  else writeFileSync(manifestPath, manifestJson, 'utf8')
   return manifest
 }
 
 /**
- * Restores a pre-upgrade profile snapshot, removing any post-upgrade SQLite `-wal`/`-shm` sidecars
- * before copying back base DB files, and verifies restored SHA-256 digests match.
+ * Restores a pre-upgrade profile snapshot, validating manifest/source containment and source
+ * SHA-256 digests BEFORE deleting SQLite `-wal`/`-shm` sidecars or overwriting any destination.
  * @param {{ profileDir: string, snapshotDir: string, workDir?: string }} params
  * @param {{ homeDir?: string }} [deps]
  */
@@ -433,11 +436,29 @@ export function restoreProfileSnapshot({ profileDir, snapshotDir, workDir }, dep
     assertPathContainedIn(profileDir, workDir, 'profileDir', deps)
     assertPathContainedIn(snapshotDir, workDir, 'snapshotDir', deps)
   }
-  const manifest = JSON.parse(readFileSync(join(snapshotDir, SNAPSHOT_MANIFEST), 'utf8'))
-  for (const entry of manifest.files) {
+  const manifestPath = join(snapshotDir, SNAPSHOT_MANIFEST)
+  const manifestRaw = workDir
+    ? readIsolatedFile(manifestPath, workDir, SNAPSHOT_MANIFEST, deps)
+    : readFileSync(manifestPath, 'utf8')
+  const manifest = JSON.parse(manifestRaw)
+
+  // Phase 1: validate every restore source, destination, and source SHA-256 before any mutation
+  const planned = manifest.files.map((entry) => {
     const src = join(snapshotDir, 'files', entry.path)
     const dst = join(profileDir, entry.path)
-    if (workDir) assertPathContainedIn(dst, workDir, `restore target ${entry.path}`, deps)
+    if (workDir) {
+      assertPathContainedIn(src, workDir, `restore source ${entry.path}`, deps)
+      assertPathContainedIn(dirname(dst), workDir, `restore target parent ${entry.path}`, deps)
+      assertPathContainedIn(dst, workDir, `restore target ${entry.path}`, deps)
+    }
+    if (sha256File(src) !== entry.sha256) {
+      throw new Error(`Snapshot source SHA-256 mismatch for ${entry.path}`)
+    }
+    return { entry, src, dst }
+  })
+
+  // Phase 2: apply validated restores atomically per file
+  for (const { entry, src, dst } of planned) {
     if (/\.(?:sqlite|db)$/i.test(dst)) {
       rmSync(`${dst}-wal`, { force: true })
       rmSync(`${dst}-shm`, { force: true })

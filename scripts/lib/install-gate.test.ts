@@ -249,6 +249,34 @@ describe('fresh per-boot activity, plugin-ID verification, WAL rollback, and san
     expect(readFileSync(outsideFile, 'utf8')).toBe('ORIGINAL_OWNER_BYTES')
   })
 
+  it('rejects symlinked snapshot-manifest.json and symlinked restore source without mutating outside or profile bytes', () => {
+    const outsideDir = makeTempDir('install-gate-snap-outside-')
+    const outsideManifest = join(outsideDir, 'outside-manifest.json')
+    writeFileSync(outsideManifest, 'OUTSIDE_MANIFEST_ORIGINAL', 'utf8')
+    writeFileSync(join(outsideDir, 'cordis.patch.yml'), '# TAMPERED_OUTSIDE\n', 'utf8')
+
+    const workDir = makeTempDir('install-gate-snap-work-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const badSnapDir = join(workDir, 'bad-snap')
+    mkdirSync(profileDir, { recursive: true })
+    mkdirSync(badSnapDir, { recursive: true })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# ORIGINAL_PROFILE\n', 'utf8')
+
+    // 1. Symlinked snapshot-manifest.json must fail before overwriting outside bytes
+    symlinkSync(outsideManifest, join(badSnapDir, 'snapshot-manifest.json'))
+    expect(() => snapshotProfileState({ profileDir, snapshotDir: badSnapDir, workDir })).toThrow(/must be inside workDir/i)
+    expect(readFileSync(outsideManifest, 'utf8')).toBe('OUTSIDE_MANIFEST_ORIGINAL')
+
+    // 2. Clean snapshot, then replace snapshotDir/files with symlink to outside dir: restore must reject before mutating profile
+    const goodSnapDir = join(workDir, 'good-snap')
+    snapshotProfileState({ profileDir, snapshotDir: goodSnapDir, workDir })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# PROFILE_BEFORE_RESTORE\n', 'utf8')
+    rmSync(join(goodSnapDir, 'files'), { recursive: true, force: true })
+    symlinkSync(outsideDir, join(goodSnapDir, 'files'))
+    expect(() => restoreProfileSnapshot({ profileDir, snapshotDir: goodSnapDir, workDir })).toThrow(/must be inside workDir/i)
+    expect(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')).toBe('# PROFILE_BEFORE_RESTORE\n')
+  })
+
   it('treats a stale preexisting profile lock with userData-only writes as no fresh DSH_HOME activity', () => {
     const workDir = makeTempDir('install-gate-stale-lock-')
     const dshHome = join(workDir, 'dsh-home')
