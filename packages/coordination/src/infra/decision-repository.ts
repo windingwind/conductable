@@ -135,7 +135,12 @@ export interface DecisionRepository {
     decisionId: DecisionId,
     applyState: DecisionApplyState,
     updatedAt: IsoTimestamp,
-    options?: { readonly status?: DecisionStatus; readonly fenceDispatch?: boolean },
+    options?: {
+      readonly status?: DecisionStatus
+      readonly fenceDispatch?: boolean
+      readonly expectedRevision?: Revision
+      readonly allowedStatuses?: readonly DecisionStatus[]
+    },
   ): DecisionV1 | undefined
   /** Lists all currently dispatchable apply outbox rows in insertion order. */
   listPendingOutbox(): readonly DecisionOutboxEntry[]
@@ -280,8 +285,8 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     if (hit !== undefined) return hit
     const current = this.decisions.get(input.decisionId)
     if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${input.decisionId}`))
-    if (current.status !== 'pending') {
-      return fail(conductableError('CONFLICT', `Decision '${input.decisionId}' is already '${current.status}'`))
+    if (current.status !== 'pending' || current.applyState === 'in-doubt') {
+      return fail(conductableError('CONFLICT', `Decision '${input.decisionId}' cannot transition from ${current.status}/${current.applyState}`))
     }
     if (current.revision !== input.expectedRevision) {
       return fail(conductableError('CONFLICT', `Decision revision mismatch (expected ${input.expectedRevision}, actual ${current.revision})`))
@@ -299,10 +304,17 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     decisionId: DecisionId,
     applyState: DecisionApplyState,
     updatedAt: IsoTimestamp,
-    options?: { readonly status?: DecisionStatus; readonly fenceDispatch?: boolean },
+    options?: {
+      readonly status?: DecisionStatus
+      readonly fenceDispatch?: boolean
+      readonly expectedRevision?: Revision
+      readonly allowedStatuses?: readonly DecisionStatus[]
+    },
   ): DecisionV1 | undefined {
     const current = this.decisions.get(decisionId)
     if (!current) return undefined
+    if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) return undefined
+    if (options?.allowedStatuses !== undefined && !options.allowedStatuses.includes(current.status)) return undefined
     const statusChanged = options?.status !== undefined && options.status !== current.status
     const nextRev = (statusChanged ? current.revision + 1 : current.revision) as Revision
     const next: DecisionV1 = {

@@ -259,6 +259,7 @@ describe('Decision apply & reconciliation (DEC-03)', () => {
         scopeId: SCOPE,
         expiresAt: EXP,
       })
+      expect(d1.ok).toBe(true)
       if (!d1.ok) return
       await lView.command('respondDecision', {
         requestId: asRequestId('resp-e1'),
@@ -283,6 +284,7 @@ describe('Decision apply & reconciliation (DEC-03)', () => {
         scopeId: SCOPE,
         expiresAt: EXP,
       })
+      expect(d2.ok).toBe(true)
       if (!d2.ok) return
       await lView.command('respondDecision', {
         requestId: asRequestId('resp-e2'),
@@ -351,6 +353,7 @@ describe('Decision apply & reconciliation (DEC-03)', () => {
         scopeId: SCOPE,
         expiresAt: EXP,
       })
+      expect(opened.ok && other.ok).toBe(true)
       if (!opened.ok || !other.ok) return
       const resp = await lView.command('respondDecision', {
         requestId: asRequestId('resp-rec'),
@@ -359,6 +362,7 @@ describe('Decision apply & reconciliation (DEC-03)', () => {
         expectedActionDigest: 'sha256:rec',
         decision: { action: 'approve' },
       })
+      expect(resp.ok).toBe(true)
       if (!resp.ok) return
 
       // Dispatch enters in-doubt; correlation is retained.
@@ -417,6 +421,154 @@ describe('Decision apply & reconciliation (DEC-03)', () => {
       })
       expect(conflict.ok).toBe(false)
       if (!conflict.ok) expect(conflict.error.code).toBe('CONFLICT')
+    } finally {
+      dPol()
+      repo.close()
+    }
+  })
+
+  it.each([
+    ['InMemoryDecisionRepository', () => new InMemoryDecisionRepository()],
+    ['SqliteDecisionRepository', () => new SqliteDecisionRepository({ dbPath: ':memory:' })],
+  ])('fences in-doubt responses, preserves pre-drain reconcile, deduplicates dispatched apply, and rejects late completed after expired (%s)', async (_label, makeRepo: () => DecisionRepository) => {
+    const repo = makeRepo()
+    const svc = createDecisionService({ repository: repo, verifyNativeRequest: ALLOW_NATIVE, clock: () => T0 })
+    const dPol = svc.registerPolicy(makeLeadPolicy())
+    const worker = makePrincipal(WORKER_P, 'ns_w')
+    const lead = makePrincipal(LEAD_P, 'ns_l')
+    const wView = svc.openView(worker.principal)
+    const lView = svc.openView(lead.principal)
+
+    try {
+      // M1: request.closed(in-doubt) on pending decision blocks respondDecision with CONFLICT and 0 outbox rows.
+      const d1 = await wView.command('requestDecision', {
+        requestId: asRequestId('open-m1'),
+        target: TARGET,
+        nativeRequestId: 'nr-m1',
+        actionDigest: 'sha256:m1',
+        sessionGeneration: 1,
+        scopeId: SCOPE,
+        expiresAt: EXP,
+      })
+      expect(d1.ok).toBe(true)
+      if (!d1.ok) return
+      await svc.handleSessionEvent({
+        kind: 'request.closed',
+        providerInstanceId: PID,
+        generation: 1,
+        sequence: 1,
+        occurredAt: T0,
+        source: 'native-event',
+        confidence: 'authoritative',
+        sessionRef: TARGET,
+        nativeRequestId: 'nr-m1',
+        status: 'in-doubt',
+        requestGeneration: 1,
+      })
+      const rM1 = await lView.command('respondDecision', {
+        requestId: asRequestId('resp-m1'),
+        decisionId: d1.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:m1',
+        decision: { action: 'approve' },
+      })
+      expect(rM1.ok).toBe(false)
+      if (!rM1.ok) expect(rM1.error.code).toBe('CONFLICT')
+      expect(repo.listPendingOutbox()).toHaveLength(0)
+
+      // M2 + M3: premature reconcile before drain preserves queued work; dispatched receipt disables second dispatch.
+      const d2 = await wView.command('requestDecision', {
+        requestId: asRequestId('open-m2'),
+        target: TARGET,
+        nativeRequestId: 'nr-m2',
+        actionDigest: 'sha256:m2',
+        sessionGeneration: 1,
+        scopeId: SCOPE,
+        expiresAt: EXP,
+      })
+      expect(d2.ok).toBe(true)
+      if (!d2.ok) return
+      const resp2 = await lView.command('respondDecision', {
+        requestId: asRequestId('resp-m2'),
+        decisionId: d2.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:m2',
+        decision: { action: 'approve' },
+      })
+      expect(resp2.ok).toBe(true)
+      if (!resp2.ok) return
+
+      let dispatchCount = 0
+      const applyReqId2 = deterministicApplyRequestId(d2.value.decision.id, resp2.value.decision.revision)
+      const digest2 = await computeResolveRequestDigest(resp2.value.decision, applyReqId2)
+      let releaseStatus!: () => void
+      const statusGate = new Promise<void>(r => { releaseStatus = r })
+      let holdStatus = false
+      const session2 = {
+        command: async (): Promise<ResultV1<SessionCommandReceiptV1>> => {
+          dispatchCount += 1
+          return ok({
+            requestId: applyReqId2,
+            operation: 'resolveRequest',
+            payloadDigest: digest2,
+            state: 'dispatched',
+            sessionId: TARGET.id,
+            createdAt: T0,
+            updatedAt: T0,
+            replayed: false,
+          })
+        },
+        query: async (): Promise<ResultV1<SessionCommandRecordV1>> => {
+          if (!holdStatus) return fail(conductableError('NOT_FOUND', 'not dispatched yet'))
+          await statusGate
+          return ok({
+            requestId: applyReqId2,
+            operation: 'resolveRequest',
+            payloadDigest: digest2,
+            state: 'completed',
+            sessionId: TARGET.id,
+            createdAt: T0,
+            updatedAt: T0,
+          })
+        },
+      } as unknown as SessionClientV1
+
+      // M2: premature reconcile sees NOT_FOUND but preserves dispatchable outbox and pending state.
+      await svc.reconcileApplyWithSession(d2.value.decision.id, { principal: lead.principal, session: session2 })
+      expect(repo.getDecision(d2.value.decision.id)?.applyState).toBe('pending')
+      expect(repo.listPendingOutbox()).toHaveLength(1)
+
+      // M3: calling dispatchApply twice issues ONLY ONE resolveRequest while keeping applyState='pending'.
+      await svc.dispatchApply(d2.value.decision.id, { principal: lead.principal, session: session2 })
+      await svc.dispatchApply(d2.value.decision.id, { principal: lead.principal, session: session2 })
+      expect(dispatchCount).toBe(1)
+      expect(repo.getDecision(d2.value.decision.id)?.applyState).toBe('pending')
+
+      // M4: hold commandStatus, commit request.closed(expired), release completed -> stays expired/not-applied, 0 applied events.
+      const appliedEvents: string[] = []
+      lView.subscribeDecisions({ decisionId: d2.value.decision.id, kinds: ['decision.applyUpdated'] }, ev => {
+        if (ev.kind === 'decision.applyUpdated') appliedEvents.push(ev.applyState)
+      })
+      holdStatus = true
+      const lateReconcile = svc.reconcileApplyWithSession(d2.value.decision.id, { principal: lead.principal, session: session2 })
+      await svc.handleSessionEvent({
+        kind: 'request.closed',
+        providerInstanceId: PID,
+        generation: 1,
+        sequence: 2,
+        occurredAt: T0,
+        source: 'native-event',
+        confidence: 'authoritative',
+        sessionRef: TARGET,
+        nativeRequestId: 'nr-m2',
+        status: 'expired',
+        requestGeneration: 1,
+      })
+      releaseStatus()
+      await lateReconcile
+      expect(repo.getDecision(d2.value.decision.id)?.status).toBe('expired')
+      expect(repo.getDecision(d2.value.decision.id)?.applyState).toBe('not-applied')
+      expect(appliedEvents).not.toContain('applied')
     } finally {
       dPol()
       repo.close()

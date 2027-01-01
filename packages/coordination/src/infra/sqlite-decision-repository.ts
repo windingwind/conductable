@@ -379,14 +379,14 @@ export class SqliteDecisionRepository implements DecisionRepository {
       if (hit !== undefined) return hit
       const current = this.getDecision(input.decisionId)
       if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${input.decisionId}`))
-      if (current.status !== 'pending') {
-        return fail(conductableError('CONFLICT', `Decision '${input.decisionId}' is already '${current.status}'`))
+      if (current.status !== 'pending' || current.applyState === 'in-doubt') {
+        return fail(conductableError('CONFLICT', `Decision '${input.decisionId}' cannot transition from ${current.status}/${current.applyState}`))
       }
       const updated = this.db
         .prepare(
           `UPDATE decisions
              SET status = ?, apply_state = ?, revision = ?, payload_json = ?, updated_at = ?
-           WHERE decision_id = ? AND revision = ? AND status = 'pending'`,
+           WHERE decision_id = ? AND revision = ? AND status = 'pending' AND apply_state != 'in-doubt'`,
         )
         .run(
           input.next.status,
@@ -412,11 +412,18 @@ export class SqliteDecisionRepository implements DecisionRepository {
     decisionId: DecisionId,
     applyState: DecisionApplyState,
     updatedAt: IsoTimestamp,
-    options?: { readonly status?: DecisionStatus; readonly fenceDispatch?: boolean },
+    options?: {
+      readonly status?: DecisionStatus
+      readonly fenceDispatch?: boolean
+      readonly expectedRevision?: Revision
+      readonly allowedStatuses?: readonly DecisionStatus[]
+    },
   ): DecisionV1 | undefined {
     return this.runTx('updateApplyStateAtomic', () => {
       const current = this.getDecision(decisionId)
       if (!current) return undefined
+      if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) return undefined
+      if (options?.allowedStatuses !== undefined && !options.allowedStatuses.includes(current.status)) return undefined
       const statusChanged = options?.status !== undefined && options.status !== current.status
       const nextRev = (statusChanged ? current.revision + 1 : current.revision) as Revision
       const next: DecisionV1 = {

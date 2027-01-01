@@ -409,8 +409,8 @@ class DecisionRuntime {
     // Re-read after awaits so concurrent terminal transitions (e.g. request.closed) are observed before CAS.
     const current = this.repo.getDecision(v.decisionId)
     if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
-    if (current.status !== 'pending') {
-      return fail(conductableError('CONFLICT', `Decision '${current.id}' is already '${current.status}'`))
+    if (current.status !== 'pending' || current.applyState === 'in-doubt') {
+      return fail(conductableError('CONFLICT', `Decision '${current.id}' cannot be decided (${current.status}/${current.applyState})`))
     }
     const now = this.clock()
     if (Date.parse(current.expiresAt) <= Date.parse(now)) {
@@ -525,8 +525,8 @@ class DecisionRuntime {
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
-    if (current.status !== 'pending') {
-      return fail(conductableError('CONFLICT', `Decision '${current.id}' is already '${current.status}'`))
+    if (current.status !== 'pending' || current.applyState === 'in-doubt') {
+      return fail(conductableError('CONFLICT', `Decision '${current.id}' cannot be decided (${current.status}/${current.applyState})`))
     }
     const nextRev = (current.revision + 1) as Revision
     const next: DecisionV1 = { ...current, status: 'cancelled', applyState: 'not-applied', revision: nextRev, updatedAt: this.clock() }
