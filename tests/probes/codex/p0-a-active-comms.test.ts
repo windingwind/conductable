@@ -13,6 +13,7 @@ import {
   spawnCodexAppServer,
   type TraceFrame,
 } from '../../../packages/provider-codex/src/infra/app-server-client.js'
+import { buildIsolatedCodexEnv, checkL3CodexPreflight } from './l3-codex-harness.js'
 import { P0AProbeBroker, type ConductableProbeMessage } from './p0-a-broker.js'
 import { projectTraceFrame } from '../../integration/codex/trace-redactor.js'
 
@@ -121,10 +122,11 @@ async function runTextTurn(
 
 function createProbeClient(
   generation: number,
+  childEnv: NodeJS.ProcessEnv,
   rawTraces: TraceFrame[],
   approvals: ApprovalRecord[],
 ): CodexAppServerClient {
-  const transport = spawnCodexAppServer({ cwd: WORK_DIR, args: ['--log-dir', LOG_DIR] })
+  const transport = spawnCodexAppServer({ cwd: WORK_DIR, env: childEnv, args: ['--log-dir', LOG_DIR] })
   const client = new CodexAppServerClient({
     transport,
     generation,
@@ -205,8 +207,14 @@ async function runPhaseRevokedTurn(
 describe('P0-A: Codex App Server active communication via scoped MCP', () => {
   it(
     'isolates per-thread MCP bindings on a single App Server: A sends -> B reads & replies -> revoked A rejected live and after restart',
-    async () => {
-      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()
+    async (ctx) => {
+      const preflight = checkL3CodexPreflight()
+      if (!preflight.ready) {
+        ctx.skip(`NOT_VERIFIED: ${preflight.reason}`)
+        return
+      }
+      const childEnv = buildIsolatedCodexEnv(preflight.testCodexHome)
+      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8', env: childEnv }).trim()
       expect(actualVersion).toBe(PINNED_CODEX_VERSION)
 
       mkdirSync(LOG_DIR, { recursive: true })
@@ -217,7 +225,7 @@ describe('P0-A: Codex App Server active communication via scoped MCP', () => {
 
       const rawTraces: TraceFrame[] = []
       const approvals: ApprovalRecord[] = []
-      const client = createProbeClient(1, rawTraces, approvals)
+      const client = createProbeClient(1, childEnv, rawTraces, approvals)
       let passed = false
 
       try {
@@ -246,7 +254,7 @@ describe('P0-A: Codex App Server active communication via scoped MCP', () => {
         expect((await client.threadRead({ threadId: threadBId, includeTurns: false })).thread.id).toBe(threadBId)
 
         await client.dispose()
-        const client2 = createProbeClient(2, rawTraces, approvals)
+        const client2 = createProbeClient(2, childEnv, rawTraces, approvals)
         try {
           await client2.initialize({
             clientInfo: CLIENT_INFO,

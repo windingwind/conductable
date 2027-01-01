@@ -1,6 +1,6 @@
 /**
  * Bound messaging view provider and `MessagingRegistryV1` for `@conductable/messaging`
- * (ADR-0007 §2, §8, §10; directive §3, §6, §8).
+ * (ADR-0007 §2, §8, §10; R03, R08).
  *
  * No request carries sender, reader, causation, or hop fields: `from` comes from
  * the bound `AccessPrincipalV1`, hop/causation come from the host's turn-scoped
@@ -28,6 +28,8 @@ import type {
   AckRequestV1,
   DeliveryQueryV1,
   EndpointAddressV1,
+  EndpointCandidateV1,
+  EndpointRoutingPolicyV1,
   EndpointTransportV1,
   HopTriggerV1,
   InboxEventV1,
@@ -41,11 +43,23 @@ import type {
   SendRequestV1,
   WakeupPolicyV1,
 } from '@conductable/api-v1/messaging'
-import type { BindingRecordV1, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import {
+  isChannelEndpointRef,
+  parseChannelEndpointRef,
+  type BindingRecordV1,
+  type ParticipantId,
+  type ScopeId,
+} from '@conductable/api-v1/organization'
 import { MessagingError } from '../domain/errors.js'
 import type { MessagingRepository, RecordedInboxEvent } from '../domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY } from '../domain/wakeup.js'
-import { DeliveryWorker, type EndpointAddressResolver, type TargetRunningProbe } from '../domain/worker.js'
+import {
+  DeliveryWorker,
+  encodeEndpointKey,
+  type EndpointAddressResolver,
+  type SenderRevalidator,
+  type TargetRunningProbe,
+} from '../domain/worker.js'
 import { mapSqliteError } from '../infra/sqlite.js'
 
 /** Optional active-binding lookup used by the default address resolver when organization is present. */
@@ -63,6 +77,7 @@ export interface MessagingRuntimeOptions {
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly standaloneOwnerId?: ParticipantId
   readonly resolveAddress?: EndpointAddressResolver
+  readonly revalidateSender?: SenderRevalidator
   readonly isTargetRunning?: TargetRunningProbe
   readonly onWorkQueued?: () => void
   readonly clock?: () => number
@@ -102,10 +117,12 @@ interface RuntimeState {
   readonly standaloneOwnerId: ParticipantId
   readonly transports: Map<string, EndpointTransportV1>
   readonly wakeupPolicies: Map<string, WakeupPolicyV1>
+  readonly endpointPolicies: Map<string, EndpointRoutingPolicyV1>
   readonly turnTriggers: Map<ParticipantId, HopTriggerV1>
   readonly subscribers: Set<InboxSubscriber>
   readonly onWorkQueued?: () => void
   activeWakeupPolicy: WakeupPolicyV1
+  activeEndpointPolicy?: EndpointRoutingPolicyV1
 }
 
 function toBoundaryError(err: unknown): ConductableErrorV1 {
@@ -144,7 +161,21 @@ function paginate<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
   }
 }
 
-function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undefined {
+/**
+ * Parse a bound `endpointRef` into an outbound `EndpointAddressV1`.
+ *
+ * Canonical channel endpoints (`telegram:<botId>:<userId>`, `discord:<appId>:<userId>`)
+ * are validated strictly via `parseChannelEndpointRef` and mapped to
+ * `{ providerId: platform, accountId: platformUserId }` (ADR-0013 §1); malformed channel
+ * refs return `undefined` (fail closed). Non-channel endpoints preserve colon-delimited
+ * `providerId:accountId[:conversationId[:threadId]]` parsing.
+ */
+export function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undefined {
+  if (isChannelEndpointRef(endpointRef)) {
+    const parsed = parseChannelEndpointRef(endpointRef)
+    if (!parsed) return undefined
+    return { providerId: parsed.platform, accountId: parsed.platformUserId }
+  }
   const parts = endpointRef.split(':')
   const providerId = parts[0]
   const accountId = parts[1]
@@ -157,24 +188,69 @@ function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undef
   }
 }
 
-async function resolveDefaultAddress(state: RuntimeState, participantId: ParticipantId): Promise<EndpointAddressV1 | undefined> {
+async function resolveDefaultCandidates(
+  state: RuntimeState,
+  participantId: ParticipantId,
+): Promise<readonly EndpointCandidateV1[]> {
   if (state.lookupActiveBindings) {
     const bindings = await state.lookupActiveBindings(participantId)
     const sorted = bindings.toSorted((a, b) => Number(b.primary) - Number(a.primary) || b.epoch - a.epoch)
-    let fallbackUnregistered: EndpointAddressV1 | undefined
+    const candidates: EndpointCandidateV1[] = []
+    const seenAddresses = new Set<string>()
     for (const binding of sorted) {
-      const parsed = parseBindingEndpointRef(binding.endpointRef)
-      if (!parsed) continue
-      if (state.transports.has(parsed.providerId)) return parsed
-      if (!fallbackUnregistered) fallbackUnregistered = parsed
+      const address = parseBindingEndpointRef(binding.endpointRef)
+      if (!address) continue
+      const key = encodeEndpointKey(address)
+      if (seenAddresses.has(key)) continue
+      seenAddresses.add(key)
+      candidates.push({ endpointRef: binding.endpointRef, address })
     }
-    return fallbackUnregistered
+    return candidates
   }
   if (state.transports.size === 1) {
     const onlyId = state.transports.keys().next().value
-    if (typeof onlyId === 'string') return { providerId: onlyId, accountId: participantId }
+    if (typeof onlyId === 'string' && !isChannelEndpointRef(`${onlyId}:`)) {
+      const address: EndpointAddressV1 = { providerId: onlyId, accountId: participantId }
+      return [{ endpointRef: `${onlyId}:${participantId}`, address }]
+    }
   }
-  return undefined
+  return []
+}
+
+function filterPolicyCandidatesByActiveBindings(
+  selected: readonly EndpointCandidateV1[],
+  activeBindings: readonly BindingRecordV1[],
+): readonly EndpointCandidateV1[] {
+  const activeChannelRefs = new Map<string, EndpointAddressV1>()
+  for (const binding of activeBindings) {
+    if (!isChannelEndpointRef(binding.endpointRef)) continue
+    const parsed = parseChannelEndpointRef(binding.endpointRef)
+    if (!parsed) continue
+    activeChannelRefs.set(binding.endpointRef, {
+      providerId: parsed.platform,
+      accountId: parsed.platformUserId,
+    })
+  }
+  const valid: EndpointCandidateV1[] = []
+  for (const candidate of selected) {
+    const isChannel =
+      isChannelEndpointRef(candidate.endpointRef) ||
+      isChannelEndpointRef(`${candidate.address.providerId}:`)
+    if (!isChannel) {
+      valid.push(candidate)
+      continue
+    }
+    const expected = activeChannelRefs.get(candidate.endpointRef)
+    if (!expected) continue
+    if (
+      candidate.address.providerId !== expected.providerId ||
+      candidate.address.accountId !== expected.accountId
+    ) {
+      continue
+    }
+    valid.push(candidate)
+  }
+  return valid
 }
 
 async function runQuery<K extends keyof MessagingQueriesV1>(
@@ -283,6 +359,24 @@ function parseSeqCursor(cursor: string | undefined): number {
   return match ? Number(match[1]) : 0
 }
 
+function enqueueForSubscriber(sub: InboxSubscriber, recorded: RecordedInboxEvent): void {
+  if (sub.disposed) return
+  if (sub.participantId !== recorded.participantId) return
+  if (sub.scopeId !== undefined && sub.scopeId !== recorded.scopeId) return
+  if (recorded.seq <= sub.lastDeliveredSeq) return
+  sub.lastDeliveredSeq = recorded.seq
+  sub.queue = sub.queue.then(async () => {
+    if (sub.disposed || !sub.principal.check().ok) return
+    const auth = await sub.principal.authorize({ action: 'messaging.read', scopeId: recorded.scopeId })
+    if (!auth.ok || sub.disposed) return
+    try {
+      sub.listener(recorded.event)
+    } catch {
+      // Isolate throwing subscriber so one failing listener never breaks others (T-L5-06).
+    }
+  })
+}
+
 /** Create the `@conductable/messaging` registry, bound view provider, and delivery worker. */
 export function createMessagingRuntime(options: MessagingRuntimeOptions): MessagingRuntime {
   const state: RuntimeState = {
@@ -292,28 +386,11 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     standaloneOwnerId: options.standaloneOwnerId ?? 'owner',
     transports: new Map(),
     wakeupPolicies: new Map(),
+    endpointPolicies: new Map(),
     turnTriggers: new Map(),
     subscribers: new Set(),
     ...(options.onWorkQueued !== undefined ? { onWorkQueued: options.onWorkQueued } : {}),
     activeWakeupPolicy: DEFAULT_WAKEUP_POLICY,
-  }
-
-  const enqueueForSubscriber = (sub: InboxSubscriber, recorded: RecordedInboxEvent): void => {
-    if (sub.disposed) return
-    if (sub.participantId !== recorded.participantId) return
-    if (sub.scopeId !== undefined && sub.scopeId !== recorded.scopeId) return
-    if (recorded.seq <= sub.lastDeliveredSeq) return
-    sub.lastDeliveredSeq = recorded.seq
-    sub.queue = sub.queue.then(async () => {
-      if (sub.disposed || !sub.principal.check().ok) return
-      const auth = await sub.principal.authorize({ action: 'messaging.read', scopeId: recorded.scopeId })
-      if (!auth.ok || sub.disposed) return
-      try {
-        sub.listener(recorded.event)
-      } catch {
-        // Isolate throwing subscriber (directive §4, §8).
-      }
-    })
   }
 
   const notifyInboxEvents = (events: readonly RecordedInboxEvent[]): void => {
@@ -328,7 +405,27 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     repository: state.repository,
     getTransport: id => state.transports.get(id),
     getWakeupPolicy: () => state.activeWakeupPolicy,
-    resolveAddress: options.resolveAddress ?? (id => resolveDefaultAddress(state, id)),
+    ...(options.resolveAddress !== undefined
+      ? { resolveAddress: options.resolveAddress }
+      : { resolveDefaultCandidates: (id: ParticipantId) => resolveDefaultCandidates(state, id) }),
+    resolveCandidates: async message => {
+      const policy = state.activeEndpointPolicy
+      if (!policy) return undefined
+      const activeBindings = state.lookupActiveBindings ? await state.lookupActiveBindings(message.to) : undefined
+      const selected = await policy.select({
+        participantId: message.to,
+        scopeId: message.scopeId,
+        activeBindings: activeBindings ?? [],
+        urgency: message.delivery,
+      })
+      // When organization active-binding lookup is absent (standalone mode), a registered
+      // endpointPolicy is host-trusted and its selected candidates are used directly;
+      // when lookupActiveBindings is present, policy-selected channel candidates are
+      // validated against the recipient's authoritative active bindings.
+      if (!activeBindings) return selected
+      return filterPolicyCandidatesByActiveBindings(selected, activeBindings)
+    },
+    ...(options.revalidateSender !== undefined ? { revalidateSender: options.revalidateSender } : {}),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
@@ -406,6 +503,26 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
             disposed = true
             state.wakeupPolicies.delete(policy.id)
             if (state.activeWakeupPolicy === policy) state.activeWakeupPolicy = previous
+          }
+        }
+      }
+      if (kind === 'endpointPolicy') {
+        const policy = item as EndpointRoutingPolicyV1
+        if (state.endpointPolicies.has(policy.id)) {
+          throw conductableError('CONFLICT', `endpoint policy already registered: ${policy.id}`)
+        }
+        state.endpointPolicies.set(policy.id, policy)
+        state.activeEndpointPolicy = policy
+        let disposed = false
+        return () => {
+          if (!disposed) {
+            disposed = true
+            state.endpointPolicies.delete(policy.id)
+            if (state.activeEndpointPolicy === policy) {
+              const remaining = Array.from(state.endpointPolicies.values()).at(-1)
+              if (remaining !== undefined) state.activeEndpointPolicy = remaining
+              else delete state.activeEndpointPolicy
+            }
           }
         }
       }

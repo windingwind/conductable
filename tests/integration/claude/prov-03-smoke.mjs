@@ -21,6 +21,7 @@ import {
   PROBE_MODEL,
   REPO_ROOT,
   TMP_ROOT,
+  applyIsolatedClaudeProcessEnv,
   loadPinnedSdk,
   prepareProbeEnv,
   writeLine,
@@ -216,6 +217,7 @@ function extractMessageText(message) {
 
 async function runRestartChild(ws, expectedNativeId, expectedSessionId, beforeCount) {
   const env = prepareProbeEnv()
+  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
   const { sdk } = await loadPinnedSdk()
   const provider = createClaudeProvider({
     model: PROBE_MODEL,
@@ -258,6 +260,7 @@ async function runRestartChild(ws, expectedNativeId, expectedSessionId, beforeCo
     )
   } finally {
     provider.dispose()
+    restoreEnv()
   }
 }
 
@@ -286,6 +289,15 @@ function spawnRestartChild(entryPath, ws, nativeId, sessionId, beforeCount, env)
 export async function runProv03Smoke(options = {}) {
   const promoteTraces = options.promoteTraces === true
   const env = prepareProbeEnv()
+  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  try {
+    return await executeProv03Smoke(env, promoteTraces)
+  } finally {
+    restoreEnv()
+  }
+}
+
+async function executeProv03Smoke(env, promoteTraces) {
   const { sdk } = await loadPinnedSdk()
   const ws = createSmokeWorkspace()
   const allowFile = resolve(ws, 'smoke-approved.txt')

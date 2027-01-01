@@ -1,5 +1,5 @@
 /**
- * M2 Integration Candidate joint gate for audit m1 (`tests/e2e/runtime/boundaries/`):
+ * M2 Integration Candidate runtime joint gate (`tests/e2e/runtime/boundaries/`):
  * Subscription isolation across `@conductable/organization`, `@conductable/messaging`,
  * and `@conductable/session`.
  *
@@ -98,7 +98,7 @@ async function setupTwoScopedPrincipals(stack: ComposedM2Stack) {
   return { owner, alice, bob, aliceBindingId: aliceBinding.bindingId, bobBindingId: bobBinding.bindingId }
 }
 
-describe('M2 runtime joint gate: audit m1 subscription isolation', () => {
+describe('M2 runtime joint gate: subscription isolation', () => {
   it('isolates organization throwing listeners and cuts off subscription delivery immediately on binding revocation', async () => {
     const stack = await composeM2Stack({ dirPrefix: 'l8-m1-org-sub' })
     try {

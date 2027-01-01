@@ -9,7 +9,10 @@ import { describe, it } from 'node:test'
 import {
   CONTINUE_MESSAGE,
   DEFAULT_COOLDOWN_MS,
+  applyReviewerOverrides,
   collectAcceptedHeads,
+  enqueuePrForTrain,
+  readReviewerOverrides,
   resolveCiHeld,
   evaluatePrLoop,
   mapBranchToLaneSession,
@@ -171,7 +174,7 @@ describe('tools/pr-loop', () => {
     assert.equal(byKey.get('review:pr#38:dsh-codex-review4:65c8647')?.target, 'dsh-codex-review4')
     assert.match(byKey.get('review:pr#38:dsh-codex-review4:65c8647')?.message ?? '', /^New task, ignore earlier task context\./)
     assert.equal(byKey.get('findings:pr#31:dsh-gem-2:2027-01-01T00:45:00.000Z')?.target, 'dsh-gem-2')
-    assert.equal(byKey.get('merge:pr#32:dsh-gem-4:13f473e')?.target, 'dsh-gem-4')
+    assert.equal(byKey.get('merge:integration/m2:pr#32:dsh-gem-4:13f473e')?.target, 'dsh-gem-4')
 
     // (3a) Red non-host check on idle lane -> continue prompt
     assert.equal(byKey.get('continue:pr#60:dsh-gem-6:9999999')?.target, 'dsh-gem-6')
@@ -1674,14 +1677,14 @@ describe('tools/pr-loop CI-held mode and stall alarm', () => {
       baseState,
       Date.parse('2027-01-01T00:41:00Z'),
     )
-    assert.equal(s1.nextMergeReadySinceByPr[`90:${head}`], Date.parse('2027-01-01T00:40:00Z'))
+    assert.equal(s1.nextMergeReadySinceByPr[`integration/m2:90:${head}`], Date.parse('2027-01-01T00:40:00Z'))
 
     const s2 = evaluatePrLoop(
       { prs: [pr({ reviews: [approved], checks: transChecks, mergeable: 'CONFLICTING' })], sessions: [], coordinatorSession: coord, basePushCi: base },
       { ...baseState, mergeReadySinceByPr: s1.nextMergeReadySinceByPr },
       Date.parse('2027-01-01T00:42:00Z'),
     )
-    assert.equal(s2.nextMergeReadySinceByPr[`90:${head}`], null)
+    assert.equal(s2.nextMergeReadySinceByPr[`integration/m2:90:${head}`], null)
 
     // Re-entry at 01:00Z -> starts fresh at 01:00Z, NO alarm!
     const s3 = evaluatePrLoop(
@@ -1690,7 +1693,7 @@ describe('tools/pr-loop CI-held mode and stall alarm', () => {
       Date.parse('2027-01-01T01:00:00Z'),
     )
     assert.equal(keys(s3).includes('stall-merge:pr#90:c0ffee0'), false)
-    assert.equal(s3.nextMergeReadySinceByPr[`90:${head}`], Date.parse('2027-01-01T01:00:00Z'))
+    assert.equal(s3.nextMergeReadySinceByPr[`integration/m2:90:${head}`], Date.parse('2027-01-01T01:00:00Z'))
 
     // At 01:19:59Z -> still NO alarm; at 01:20:00Z -> alarm fires!
     const s4 = evaluatePrLoop(
@@ -2010,11 +2013,11 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
         fetchBasePushCi: () => null,
         sendPing: (target, message) => sent.push({ target, message }),
       })
-      assert.equal(dry.records.some((r) => r.action === 'enqueue-pr' && r.key === 'enqueue:pr#88:a111111' && r.status === 'dry-run'), true)
+      assert.equal(dry.records.some((r) => r.action === 'enqueue-pr' && r.key === 'enqueue:integration/m2:pr#88:a111111' && r.status === 'dry-run'), true)
       assert.equal(dry.records.some((r) => r.key.includes('pr#89') && r.action === 'enqueue-pr'), false)
-      assert.equal(existsSync(join(trainDir, 'queue', 'pr-88.json')), false)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json')), false)
 
-      // 2. Live run writes pr-88.json (never pr-89.json) and ping-lane-merge says `enqueue 88`, never `gh pr merge`
+      // 2. Live run writes queue/integration-m2/pr-88.json (never pr-89.json) and ping-lane-merge says `enqueue 88`, never `gh pr merge`
       const live1 = runPrLoop({
         dryRun: false,
         stateFile,
@@ -2030,11 +2033,12 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
         sendPing: (target, message) => sent.push({ target, message }),
       })
       assert.equal(live1.records.some((r) => r.action === 'enqueue-pr' && r.status === 'enqueued'), true)
-      assert.equal(existsSync(join(trainDir, 'queue', 'pr-88.json')), true)
-      assert.equal(existsSync(join(trainDir, 'queue', 'pr-89.json')), false)
-      const qEntry = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json')), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-89.json')), false)
+      const qEntry = JSON.parse(readFileSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json'), 'utf8'))
       assert.equal(qEntry.kind, 'conductable-merge-train-entry/v1')
       assert.equal(qEntry.prNumber, 88)
+      assert.equal(qEntry.baseBranch, 'integration/m2')
       assert.equal(qEntry.coordinator, false)
       assert.equal(qEntry.enqueuedAtMs, T0)
 
@@ -2058,7 +2062,7 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
         sendPing: (target, message) => sent.push({ target, message }),
       })
       assert.equal(live2.records.some((r) => r.action === 'enqueue-pr' && r.status === 'already-queued'), true)
-      const qEntry2 = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
+      const qEntry2 = JSON.parse(readFileSync(join(trainDir, 'queue', 'integration-m2', 'pr-88.json'), 'utf8'))
       assert.equal(qEntry2.enqueuedAtMs, T0)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
@@ -2423,6 +2427,286 @@ process.exit(1)
       assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 1)
     } finally {
       process.env.PATH = prevPath
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('covers both integration/m2 and integration/w2 for idle, stall, and per-base auto-enqueue while refusing main (D310)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-twobase-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const trainDir = join(tmp, 'train')
+    const T0 = Date.parse('2027-01-01T18:00:00Z')
+    try {
+      // Refuses main
+      assert.throws(
+        () =>
+          runPrLoop({
+            baseBranch: 'main',
+            stateFile,
+            logFile,
+            offFile,
+            trainDir,
+            nowMs: T0,
+            fetchPrsForBase: () => [],
+            fetchSessions: () => [],
+            fetchBasePushCiForBase: () => null,
+            sendPing: () => {},
+          }),
+        /Unauthorized base branch/,
+      )
+
+      const m2Pr = {
+        number: 120,
+        headRefName: 'lane/L10-m2-fix',
+        headRefOid: '120aaaa000000000000000000000000000000000',
+        mergeable: 'MERGEABLE',
+        files: ['tools/pr-loop/index.mjs'],
+        commits: [{ oid: '120aaaa000000000000000000000000000000000', committedDate: '2027-01-01T17:50:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T17:55:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T17:55:00Z' },
+        ],
+        comments: [],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review4 at 120aaaa',
+            commit: { oid: '120aaaa000000000000000000000000000000000' },
+            submittedAt: '2027-01-01T17:56:00Z',
+          },
+        ],
+      }
+      const w2Pr = {
+        number: 121,
+        headRefName: 'lane/L8-w2-e2e',
+        headRefOid: '121bbbb000000000000000000000000000000000',
+        mergeable: 'MERGEABLE',
+        files: ['tests/e2e/w2.test.ts'],
+        commits: [{ oid: '121bbbb000000000000000000000000000000000', committedDate: '2027-01-01T17:50:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T17:55:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T17:55:00Z' },
+        ],
+        comments: [],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review4 at 121bbbb',
+            commit: { oid: '121bbbb000000000000000000000000000000000' },
+            submittedAt: '2027-01-01T17:56:00Z',
+          },
+        ],
+      }
+      // dsh-gem-8 has an open PR on integration/w2 ONLY -> MUST NOT be marked idle!
+      // dsh-gem-9 has NO open PR on either base -> MUST be marked idle!
+      const sessions = [
+        { title: 'dsh-gem-8', status: 'waiting', lastOutput: 'waiting on PR #121' },
+        { title: 'dsh-gem-9', status: 'waiting', lastOutput: 'done with previous task' },
+        { title: 'dsh-gem-10', status: 'running', lastOutput: 'working' },
+      ]
+
+      const sent = []
+      const runAt = (nowMs, w2Sha = 'w2base0000000000000000000000000000000000') =>
+        runPrLoop({
+          dryRun: false,
+          baseBranches: ['integration/m2', 'integration/w2'],
+          stateFile,
+          logFile,
+          offFile,
+          trainDir,
+          nowMs,
+          coordinatorSession: 'coord-session',
+          ciHeld: false,
+          fetchPrsForBase: (base) => (base === 'integration/m2' ? [m2Pr] : [w2Pr]),
+          fetchSessions: () => sessions,
+          fetchBasePushCiForBase: (base) =>
+            base === 'integration/m2'
+              ? { headSha: 'm2base0000000000000000000000000000000000', status: 'completed', conclusion: 'SUCCESS' }
+              : { headSha: w2Sha, status: 'completed', conclusion: 'SUCCESS' },
+          sendPing: (target, message) => sent.push({ target, message }),
+        })
+
+      // Tick 1 at T0: auto-enqueues #120 into integration-m2 and #121 into integration-w2; only dsh-gem-9 is idle
+      const r1 = runAt(T0)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-120.json')), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-w2', 'pr-121.json')), true)
+      assert.equal(sent.some((s) => s.message.includes('dsh-gem-8 is idle')), false)
+      assert.equal(sent.some((s) => s.message.includes('dsh-gem-9 is idle (no open PR to integration/m2 or integration/w2)')), true)
+      assert.equal(r1.prCount, 2)
+
+      // Tick 2 at T0 + 46 min: both bases stalled -> stall-base fires for BOTH integration/m2 and integration/w2
+      // Also advance w2Sha on tick 3 and verify NO M2 audit-refresh reminder is emitted for integration/w2
+      sent.length = 0
+      runAt(T0 + 46 * 60_000)
+      assert.equal(sent.some((s) => s.target === 'coord-session' && s.message.includes('Stall: integration/m2')), true)
+      assert.equal(sent.some((s) => s.target === 'coord-session' && s.message.includes('Stall: integration/w2')), true)
+
+      sent.length = 0
+      runAt(T0 + 47 * 60_000, 'w2base1111111111111111111111111111111111')
+      assert.equal(sent.some((s) => s.message.includes('tools/audit-matrix')), false)
+
+      // Retargeting an unchanged head from integration/m2 -> integration/w2 1 min later must NOT be deduped
+      // by the integration/m2 enqueue cooldown (Codex4 Major 2)
+      const retargetPr = {
+        ...w2Pr,
+        number: 122,
+        headRefName: 'lane/L8-retarget',
+        headRefOid: '122cccc000000000000000000000000000000000',
+        commits: [{ oid: '122cccc000000000000000000000000000000000', committedDate: '2027-01-01T17:50:00Z' }],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE\nReviewer: dsh-codex-review4 at 122cccc',
+            commit: { oid: '122cccc000000000000000000000000000000000' },
+            submittedAt: '2027-01-01T17:56:00Z',
+          },
+        ],
+      }
+      runPrLoop({
+        dryRun: false,
+        baseBranch: 'integration/m2',
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0 + 50 * 60_000,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [retargetPr],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => null,
+        sendPing: () => {},
+      })
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-122.json')), true)
+      const retargetRes = runPrLoop({
+        dryRun: false,
+        baseBranch: 'integration/w2',
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0 + 51 * 60_000,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [retargetPr],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => null,
+        sendPing: () => {},
+      })
+      assert.equal(retargetRes.records.some((r) => r.action === 'enqueue-pr' && r.status === 'enqueued'), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-w2', 'pr-122.json')), true)
+
+      // Legacy flat M2 entry (queue/pr-3.json) with coordinator=true must NOT be shadowed by enqueuePrForTrain (Codex3 Minor)
+      mkdirSync(join(trainDir, 'queue'), { recursive: true })
+      const legacyEntry = {
+        kind: 'conductable-merge-train-entry/v1',
+        prNumber: 3,
+        coordinator: true,
+        confirmNeedsResolved: true,
+        enqueuedAt: new Date(1).toISOString(),
+        enqueuedAtMs: 1,
+        enqueuedSeq: 1,
+      }
+      writeFileSync(join(trainDir, 'queue', 'pr-3.json'), `${JSON.stringify(legacyEntry, null, 2)}\n`)
+      const legacyRes = enqueuePrForTrain({ prNumber: 3, baseBranch: 'integration/m2', trainDir, nowMs: 9000 })
+      assert.equal(legacyRes.status, 'already-queued')
+      assert.equal(existsSync(join(trainDir, 'queue', 'integration-m2', 'pr-3.json')), false)
+      const preserved = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-3.json'), 'utf8'))
+      assert.equal(preserved.coordinator, true)
+      assert.equal(preserved.confirmNeedsResolved, true)
+      assert.equal(preserved.enqueuedAtMs, 1)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('applies coordinator reviewer-overrides.txt in pr-loop, rejects malformed/unknown/dropping entries, and logs applied overrides', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-rev-ov-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const trainDir = join(tmp, 'train')
+    mkdirSync(trainDir, { recursive: true })
+    const overridesFile = join(trainDir, 'reviewer-overrides.txt')
+    const T0 = Date.parse('2027-01-01T19:00:00Z')
+    try {
+      writeFileSync(
+        overridesFile,
+        [
+          '# load-balancing override for #130 and #135',
+          '130 replace=dsh-codex-review3 with=dsh-codex-review4',
+          '135 replace=dsh-codex-review3 with=dsh-codex-review2',
+          'not-valid',
+          '131 replace=dsh-codex-review3 with=fake-bot',
+        ].join('\n'),
+      )
+
+      const parsed = readReviewerOverrides(overridesFile)
+      assert.equal(parsed.warnings.length, 2)
+      assert.equal(parsed.overrides.has(130), true)
+      assert.equal(parsed.overrides.has(135), true)
+      assert.equal(parsed.overrides.has(131), false)
+
+      // Substitution-only guard
+      const dropAttempt = applyReviewerOverrides(
+        130,
+        ['dsh-codex-review3', 'dsh-codex-review4'],
+        parsed.overrides,
+      )
+      assert.deepEqual(dropAttempt.reviewers, ['dsh-codex-review3', 'dsh-codex-review4'])
+      assert.equal(dropAttempt.applied.length, 0)
+      assert.equal(dropAttempt.warnings.length, 1)
+
+      // PR #130 touches examples/ (normally Codex3); with override it pings Codex4 and logs reviewer-override
+      const pr130 = {
+        number: 130,
+        headRefName: 'lane/L10-w2-examples',
+        headRefOid: '130aaaa000000000000000000000000000000000',
+        mergeable: 'MERGEABLE',
+        files: ['examples/provider/src/index.ts'],
+        commits: [{ oid: '130aaaa000000000000000000000000000000000', committedDate: '2027-01-01T18:55:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T18:56:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T18:56:00Z' },
+        ],
+        comments: [],
+        reviews: [],
+      }
+
+      const sent = []
+      const res = runPrLoop({
+        dryRun: false,
+        baseBranch: 'integration/w2',
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [pr130],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => null,
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+
+      assert.equal(sent.some((s) => s.target === 'dsh-codex-review4'), true)
+      assert.equal(sent.some((s) => s.target === 'dsh-codex-review3'), false)
+      assert.equal(
+        res.records.some(
+          (r) =>
+            r.action === 'reviewer-override' &&
+            r.status === 'applied' &&
+            r.reason.includes('dsh-codex-review3 -> dsh-codex-review4'),
+        ),
+        true,
+      )
+    } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })

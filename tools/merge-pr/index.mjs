@@ -19,11 +19,28 @@
  * Zero external dependencies; git/gh are injectable for deterministic unit testing.
  */
 import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { applyReviewerOverrides, DEFAULT_TRAIN_DATA_DIR, readReviewerOverrides } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
 
 export { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR }
 
-const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
+/** Allowlisted merge-train target bases in batch priority order (owner decision D310; never `main`). */
+export const M2_BASE = 'integration/m2'
+export const W2_BASE = 'integration/w2'
+export const AUTHORIZED_BASES = [M2_BASE, W2_BASE]
+export const AUTHORIZED_BASE_SET = new Set(AUTHORIZED_BASES)
+const AUTHORIZED_SELF_MERGE_BASE = M2_BASE
+
+/** @param {string} base @returns {boolean} */
+export function isAuthorizedBase(base) {
+  return AUTHORIZED_BASE_SET.has(base)
+}
+
+/** @param {string} base @returns {string} */
+export function baseSlug(base) {
+  return String(base).replace(/\//g, '-')
+}
 const DEFAULT_CI_TIMEOUT_MS = 45 * 60_000
 const DEFAULT_CI_POLL_MS = 15_000
 const DEFAULT_LOCK_TIMEOUT_MS = 90 * 60_000
@@ -43,7 +60,7 @@ const GATE_PREFIXES = ['.github/', 'tests/architecture/', 'scripts/architecture/
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
 const SIGNED_REVIEWER_LINE_RE = /^Reviewer:\s*(dsh-[a-z0-9-]+)\s+at\s+([0-9a-f]{7,40})\b/i
 const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
-const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
+const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|agent-tools|coordination|conductor|channel-[^/]+|ui|bundle|provider-[^/]+)\/|examples\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
@@ -51,24 +68,26 @@ const NEED_LINE_RE = /^\s*NEED:/m
 const EXEC_TIMEOUT_MS = 30_000
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
-const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLES = ['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
-/** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
+/** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0014). */
 const LANE_OWNERSHIP = {
-  1: ['packages/session/', 'tests/contracts/session', 'tests/contracts/provider/'],
-  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/'],
-  3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/'],
-  4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
-  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts'],
-  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/'],
-  7: ['tests/e2e/', 'tests/security/'],
-  8: ['tests/e2e/'],
+  1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
+  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'docs/upstream-matrix.md'],
+  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'docs/upstream-matrix.md'],
+  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'scripts/test-install.mjs', 'scripts/lib/install-gate.mjs', 'scripts/lib/install-gate.test.ts', 'scripts/pack-all.mjs', 'tests/install/'],
+  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
+  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
+  7: ['packages/channel-telegram/', 'packages/channel-discord/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
+  8: ['tests/e2e/', 'tests/host/e2e/', 'tests/scenarios/'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
-  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
+  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/', 'packages/ui/', 'examples/provider/', 'examples/policy/', 'examples/custom-client/', 'tests/contracts/ui', 'tests/contracts/examples', 'tests/host/ui/'],
 }
+const ADR_INDEX_PATH = 'docs/adr/README.md'
+const NEW_ADR_PATH_RE = /^docs\/adr\/\d{4}-[a-z0-9][a-z0-9-]*\.md$/i
 
 /**
  * Returns coordinator-only files touched by the PR (empty array if none).
@@ -115,20 +134,40 @@ function findUnnamedGateFiles(body, gateFiles) {
 /**
  * Checks lane branch recognition and file ownership for `lane/L<n>-*` branches.
  * Refuses unrecognized branch formats and unknown lane numbers (owner decision D303).
+ * Any known lane (L1–L10) may edit its own `docs/assumptions/L<n>.md`, edit `docs/adr/README.md`,
+ * and add a brand-new `docs/adr/NNNN-*.md` file (when `fileExistsOnBase(file) === false` and,
+ * if `fileChangeTypes` is provided, its change type is `A`/`ADDED`); editing, renaming, or
+ * deleting an existing ADR stays out of scope (fails closed if `fileExistsOnBase` is absent).
  * @param {string} branchName
  * @param {readonly string[]} files
+ * @param {{
+ *   fileExistsOnBase?: (relPath: string) => boolean,
+ *   fileChangeTypes?: ReadonlyMap<string, string> | Record<string, string>,
+ * }} [opts]
  * @returns {{ ok: boolean, unknownLane?: boolean, outOfScope: string[] }}
  */
-export function checkLaneOwnership(branchName, files) {
+export function checkLaneOwnership(branchName, files, { fileExistsOnBase, fileChangeTypes } = {}) {
   const match = LANE_BRANCH_RE.exec(branchName)
   if (!match) return { ok: false, unknownLane: true, outOfScope: [] }
   const laneNum = Number(match[1])
   const allowed = LANE_OWNERSHIP[laneNum]
   if (!allowed) return { ok: false, unknownLane: true, outOfScope: [] }
   const laneAssumptions = `docs/assumptions/L${laneNum}.md`
-  const outOfScope = files.filter(
-    (file) => file !== laneAssumptions && !allowed.some((prefix) => file === prefix || file.startsWith(prefix)),
-  )
+  const getChangeType = (file) => {
+    if (!fileChangeTypes) return null
+    const raw = fileChangeTypes instanceof Map ? fileChangeTypes.get(file) : fileChangeTypes[file]
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim().toUpperCase() : null
+  }
+  const outOfScope = files.filter((file) => {
+    if (file === laneAssumptions || file === ADR_INDEX_PATH) return false
+    if (NEW_ADR_PATH_RE.test(file)) {
+      if (typeof fileExistsOnBase !== 'function' || fileExistsOnBase(file) !== false) return true
+      const changeType = getChangeType(file)
+      if (changeType !== null && changeType !== 'A' && changeType !== 'ADDED') return true
+      return false
+    }
+    return !allowed.some((prefix) => file === prefix || file.startsWith(prefix))
+  })
   return { ok: outOfScope.length === 0, outOfScope }
 }
 
@@ -143,13 +182,110 @@ export function hasUnresolvedNeed(pr) {
 }
 
 /**
+ * Parses a check-run timestamp, returning NaN for empty or zero-value sentinel timestamps.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseCheckTimestamp(value) {
+  const s = String(value ?? '').trim()
+  if (!s || s.startsWith('0001-01-01')) return Number.NaN
+  return Date.parse(s)
+}
+
+/** @param {{ conclusion?: string | null, status?: string | null }} check @returns {boolean} */
+function isBlockingCheck(check) {
+  const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
+  const status = String(check.status ?? '').trim().toUpperCase()
+  const outcome = conclusion || status || 'PENDING'
+  return outcome !== 'SUCCESS' && outcome !== 'SKIPPED'
+}
+
+/**
+ * Compares two check runs with the same name to decide whether `next` supersedes `prev`.
+ * - When both have valid timestamps: higher `startedAt` wins; on tied `startedAt`, higher valid
+ *   `completedAt` wins (and an in-progress run without `completedAt` beats a completed one); on
+ *   exact tie, a blocking (pending/failed) run is retained over `SUCCESS`/`SKIPPED`.
+ * - When recency cannot be established (either entry lacks timestamps, e.g. a `QUEUED` run with
+ *   zero timestamps): retain blocking checks rather than letting array order discard them.
+ * @param {{ check: any, rankMs: number, completedMs: number, blocking: boolean, idx: number }} prev
+ * @param {{ check: any, rankMs: number, completedMs: number, blocking: boolean, idx: number }} next
+ * @returns {boolean}
+ */
+function checkSupersedes(prev, next) {
+  if (Number.isFinite(next.rankMs) && Number.isFinite(prev.rankMs)) {
+    if (next.rankMs !== prev.rankMs) return next.rankMs > prev.rankMs
+    if (Number.isFinite(next.completedMs) && Number.isFinite(prev.completedMs)) {
+      if (next.completedMs !== prev.completedMs) return next.completedMs > prev.completedMs
+    } else if (!Number.isFinite(next.completedMs) && Number.isFinite(prev.completedMs)) {
+      // Tied start time: an unfinished/in-progress run is not beaten by an already-completed one.
+      return true
+    } else if (Number.isFinite(next.completedMs) && !Number.isFinite(prev.completedMs)) {
+      return false
+    }
+    if (next.blocking !== prev.blocking) return next.blocking
+    const nextIsSuccess = String(next.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+    const prevIsSuccess = String(prev.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+    if (nextIsSuccess !== prevIsSuccess) return nextIsSuccess
+    return next.idx > prev.idx
+  }
+  // Recency cannot be established: always retain blocking (pending/failed) runs over non-blocking ones,
+  // and deterministically prefer SUCCESS over SKIPPED on untimestamped non-blocking ties.
+  if (next.blocking !== prev.blocking) return next.blocking
+  const nextIsSuccess = String(next.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+  const prevIsSuccess = String(prev.check?.conclusion ?? '').trim().toUpperCase() === 'SUCCESS'
+  if (nextIsSuccess !== prevIsSuccess) return nextIsSuccess
+  return next.idx > prev.idx
+}
+
+/**
+ * Deduplicates `statusCheckRollup` entries by check name in an order-independent way:
+ * - Tracks untimestamped blocking checks (e.g. `QUEUED` with zero timestamps) independently
+ *   of timestamped runs so no combination of older/newer timestamped runs can erase them.
+ * - For timestamped runs of the same name, keeps the latest by `(startedAt, completedAt)`
+ *   (unfinished beats completed on tied `startedAt`; blocking beats non-blocking on exact tie).
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
+ */
+function latestChecksByName(checks) {
+  const byName = new Map()
+  const list = checks ?? []
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const check = list[idx]
+    const name = String(check.name || check.context || 'unknown')
+    const startedMs = parseCheckTimestamp(check.startedAt)
+    const completedMs = parseCheckTimestamp(check.completedAt)
+    const rankMs = Number.isFinite(startedMs) ? startedMs : completedMs
+    const blocking = isBlockingCheck(check)
+    const candidate = { check, rankMs, completedMs, blocking, idx }
+
+    let bucket = byName.get(name)
+    if (!bucket) {
+      bucket = { untimestampedBlocker: null, latest: null }
+      byName.set(name, bucket)
+    }
+    if (!Number.isFinite(rankMs) && blocking) {
+      if (!bucket.untimestampedBlocker) bucket.untimestampedBlocker = candidate
+      continue
+    }
+    if (!bucket.latest || checkSupersedes(bucket.latest, candidate)) {
+      bucket.latest = candidate
+    }
+  }
+  const result = []
+  for (const bucket of byName.values()) {
+    if (bucket.untimestampedBlocker) result.push(bucket.untimestampedBlocker.check)
+    if (bucket.latest) result.push(bucket.latest.check)
+  }
+  return result
+}
+
+/**
  * Evaluates PR or train-push check runs for the consolidated `#81` workflow:
  * - Every check run on the head must be `SUCCESS` or `SKIPPED` (no failed or pending checks).
  * - PR level (`allowSkippedHost: true`, default): requires `verify=SUCCESS`; `host` may be
  *   `SUCCESS` or `SKIPPED` (a red or pending `host` still fails/waits).
  * - `train/**` push runs (`allowSkippedHost: false`): requires `verify=SUCCESS` AND `host=SUCCESS`.
  *
- * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
  * @param {{ allowSkippedHost?: boolean }} [opts]
  * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
@@ -158,7 +294,7 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const skipped = new Set()
   const failed = []
   const pending = []
-  for (const check of checks ?? []) {
+  for (const check of latestChecksByName(checks)) {
     const name = String(check.name || check.context || 'unknown')
     const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
     const status = String(check.status ?? '').trim().toUpperCase()
@@ -387,8 +523,13 @@ function verdictCoversAcceptedHead(entry, acceptedHeads) {
  * @param {ReadonlySet<string>} acceptedHeads
  * @returns {{ ok: boolean, reason?: string, approvedReviewers: string[] }}
  */
-export function evaluateVerdicts(pr, acceptedHeads) {
-  const requiredReviewers = selectRequiredReviewers(pr.files)
+export function evaluateVerdicts(pr, acceptedHeads, opts = {}) {
+  const baseRequired = selectRequiredReviewers(pr.files)
+  const overrideRes =
+    opts.reviewerOverrides && Number.isInteger(pr.number)
+      ? applyReviewerOverrides(pr.number, baseRequired, opts.reviewerOverrides)
+      : { reviewers: baseRequired, applied: [], warnings: [] }
+  const requiredReviewers = overrideRes.reviewers
   const entries = [
     ...(pr.reviews ?? [])
       .filter((r) => classifyReviewVerdict(r) !== 'comment')
@@ -412,7 +553,10 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       })),
   ]
 
-  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated
+  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated.
+  // A reviewer explicitly substituted out by a coordinator override is NOT re-added for historical/stale
+  // verdicts, unless they have an unresolved REQUEST-CHANGES on an accepted (current) head.
+  const replacedReviewers = new Set(overrideRes.applied.map((o) => o.replace))
   const askedSet = new Set(requiredReviewers)
   const byReviewer = new Map()
   const unattributedCurrent = []
@@ -420,12 +564,25 @@ export function evaluateVerdicts(pr, acceptedHeads) {
   for (const entry of entries) {
     const attribution = attributeReviewer(entry, requiredReviewers)
     if (attribution) {
-      askedSet.add(attribution.reviewer)
       const list = byReviewer.get(attribution.reviewer) ?? []
       list.push({ ...entry, explicit: attribution.explicit })
       byReviewer.set(attribution.reviewer, list)
+      if (!replacedReviewers.has(attribution.reviewer)) {
+        askedSet.add(attribution.reviewer)
+      }
     } else if (verdictCoversAcceptedHead(entry, acceptedHeads)) {
       unattributedCurrent.push(entry)
+    }
+  }
+
+  for (const replaced of replacedReviewers) {
+    const currentList = (byReviewer.get(replaced) ?? [])
+      .filter((e) => verdictCoversAcceptedHead(e, acceptedHeads))
+      .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
+    const latestCurrent = currentList.at(-1)
+    if (latestCurrent && latestCurrent.verdict === 'request-changes') {
+      byReviewer.set(replaced, currentList)
+      askedSet.add(replaced)
     }
   }
 
@@ -475,7 +632,13 @@ export function evaluateVerdicts(pr, acceptedHeads) {
         return Boolean(latest?.explicit) && Date.parse(latest.submittedAt) > latestUnattributedReqChangesAt
       })
     if (!allExplicitlyCleared) {
-      return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
+      return {
+        ok: false,
+        reason: 'open unattributed REQUEST-CHANGES on current head',
+        approvedReviewers: [],
+        appliedOverrides: overrideRes.applied,
+        overrideWarnings: overrideRes.warnings,
+      }
     }
   }
 
@@ -484,6 +647,8 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       ok: false,
       reason: `unmet reviewer gates: ${missingOrBlocked.join(', ')}`,
       approvedReviewers,
+      appliedOverrides: overrideRes.applied,
+      overrideWarnings: overrideRes.warnings,
     }
   }
 
@@ -492,6 +657,8 @@ export function evaluateVerdicts(pr, acceptedHeads) {
       ok: false,
       reason: 'no APPROVE verdict covering current head (or conflict-free sync-merge parent)',
       approvedReviewers,
+      appliedOverrides: overrideRes.applied,
+      overrideWarnings: overrideRes.warnings,
     }
   }
 
@@ -508,22 +675,83 @@ export function evaluateVerdicts(pr, acceptedHeads) {
         ok: false,
         reason: `gate change approval must explicitly name affected gate files (${gateFiles.join(', ')})`,
         approvedReviewers,
+        appliedOverrides: overrideRes.applied,
+        overrideWarnings: overrideRes.warnings,
       }
     }
   }
 
-  return { ok: true, approvedReviewers }
+  return {
+    ok: true,
+    approvedReviewers,
+    appliedOverrides: overrideRes.applied,
+    overrideWarnings: overrideRes.warnings,
+  }
 }
 
 /** Creates the real `git` + `gh` adapter backed by `execFileSync`. */
-export function createLiveAdapter({ repo, baseBranch }) {
+export function createLiveAdapter({ repo, baseBranch, cwd }) {
+  const execOpts = {
+    ...(cwd ? { cwd } : {}),
+    encoding: /** @type {const} */ ('utf8'),
+    stdio: /** @type {const} */ (['ignore', 'pipe', 'pipe']),
+    timeout: EXEC_TIMEOUT_MS,
+  }
+  let w2FetchOk = false
   return {
     fetch(prNumber) {
-      execFileSync('git', ['fetch', 'origin', baseBranch, `pull/${prNumber}/head`], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: EXEC_TIMEOUT_MS,
-      })
+      w2FetchOk = false
+      execFileSync(
+        'git',
+        ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`, `pull/${prNumber}/head`],
+        execOpts,
+      )
+      if (baseBranch === M2_BASE) {
+        try {
+          execFileSync(
+            'git',
+            ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${W2_BASE}:refs/remotes/origin/${W2_BASE}`],
+            execOpts,
+          )
+          w2FetchOk = true
+        } catch {
+          // Fail closed: findW2BackflowCommits will return null when W2 could not be refreshed.
+          w2FetchOk = false
+        }
+      }
+    },
+    findW2BackflowCommits(headRefOid) {
+      if (!w2FetchOk) return null
+      try {
+        execFileSync('git', ['rev-parse', '--verify', `refs/remotes/origin/${W2_BASE}`], execOpts)
+      } catch {
+        return null
+      }
+      try {
+        const out = execFileSync(
+          'git',
+          ['merge-base', '--all', headRefOid, `refs/remotes/origin/${W2_BASE}`],
+          execOpts,
+        )
+        const bases = out
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+        const backflow = []
+        for (const mb of bases) {
+          let inM2 = false
+          try {
+            execFileSync('git', ['merge-base', '--is-ancestor', mb, `refs/remotes/origin/${M2_BASE}`], execOpts)
+            inM2 = true
+          } catch {
+            inM2 = false
+          }
+          if (!inM2) backflow.push(mb)
+        }
+        return backflow
+      } catch {
+        return null
+      }
     },
     isAncestor(ancestor, descendant) {
       try {
@@ -552,6 +780,35 @@ export function createLiveAdapter({ repo, baseBranch }) {
         timeout: EXEC_TIMEOUT_MS,
       })
     },
+    fileExistsOnBase(relPath) {
+      try {
+        const out = execFileSync('git', ['ls-tree', '--name-only', `origin/${baseBranch}`, '--', relPath], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+        })
+        return out.trim().length > 0
+      } catch {
+        // Fail closed on git errors or timeouts: never treat lookup failure as absence.
+        return true
+      }
+    },
+    listChangedFilesNoRenames(headRefOid) {
+      try {
+        const out = execFileSync(
+          'git',
+          ['diff', '--name-status', '--no-renames', `origin/${baseBranch}...${headRefOid}`],
+          {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: EXEC_TIMEOUT_MS,
+          },
+        )
+        return { ok: true, entries: parseNameStatusDiff(out) }
+      } catch {
+        return { ok: false, entries: [] }
+      }
+    },
     viewPr(prNumber) {
       const raw = execFileSync(
         'gh',
@@ -567,9 +824,21 @@ export function createLiveAdapter({ repo, baseBranch }) {
         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
       )
       const parsed = JSON.parse(raw)
+      const rawFiles = Array.isArray(parsed.files) ? parsed.files : []
+      const files = []
+      /** @type {Record<string, string>} */
+      const fileChangeTypes = {}
+      for (const f of rawFiles) {
+        const p = String(f?.path ?? '')
+        if (!p) continue
+        files.push(p)
+        const ct = String(f?.changeType ?? f?.status ?? '').trim().toUpperCase()
+        if (ct) fileChangeTypes[p] = ct
+      }
       return {
         ...parsed,
-        files: Array.isArray(parsed.files) ? parsed.files.map((f) => String(f.path ?? '')).filter(Boolean) : [],
+        files,
+        fileChangeTypes,
         reviews: Array.isArray(parsed.reviews) ? parsed.reviews : [],
         comments: Array.isArray(parsed.comments) ? parsed.comments : [],
         checks: Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [],
@@ -593,6 +862,25 @@ export function createLiveAdapter({ repo, baseBranch }) {
 }
 
 /**
+ * Parses `git diff --name-status --no-renames` output into `{ status, path }` entries.
+ * @param {string} raw
+ * @returns {Array<{ status: string, path: string }>}
+ */
+export function parseNameStatusDiff(raw) {
+  const entries = []
+  for (const line of String(raw ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const tabIdx = trimmed.indexOf('\t')
+    if (tabIdx <= 0) continue
+    const status = trimmed.slice(0, tabIdx).trim().toUpperCase()
+    const path = trimmed.slice(tabIdx + 1).trim()
+    if (status && path) entries.push({ status, path })
+  }
+  return entries
+}
+
+/**
  * Validates static PR guards (state, base branch, merge conflicts, ownership unless `--coordinator`,
  * unresolved `NEED:`). Returns a refusal result or null when all static guards pass.
  * @param {{
@@ -601,9 +889,28 @@ export function createLiveAdapter({ repo, baseBranch }) {
  *   baseBranch: string,
  *   coordinator: boolean,
  *   confirmNeedsResolved: boolean,
+ *   fileExistsOnBase?: (relPath: string) => boolean,
+ *   listChangedFilesNoRenames?: (headRefOid: string) => { ok: boolean, entries: Array<{ status: string, path: string }> },
  * }} ctx
  */
-export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved }) {
+export function checkStaticGuards({
+  pr,
+  prNumber,
+  baseBranch,
+  coordinator,
+  confirmNeedsResolved,
+  fileExistsOnBase,
+  listChangedFilesNoRenames,
+  findW2BackflowCommits,
+}) {
+  if (!isAuthorizedBase(baseBranch)) {
+    return {
+      ok: false,
+      action: /** @type {const} */ ('refused'),
+      message: `merge-pr train only targets ${AUTHORIZED_BASES.join(', ')} (got ${baseBranch})`,
+      headRefOid: pr.headRefOid,
+    }
+  }
   if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
     return { ok: false, action: /** @type {const} */ ('refused'), message: `PR #${prNumber} is ${pr.state}, not OPEN` }
   }
@@ -613,6 +920,25 @@ export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confi
       action: /** @type {const} */ ('refused'),
       message: `PR #${prNumber} targets ${pr.baseRefName}, not ${baseBranch}`,
       headRefOid: pr.headRefOid,
+    }
+  }
+  if (baseBranch === M2_BASE && typeof findW2BackflowCommits === 'function') {
+    const backflow = findW2BackflowCommits(pr.headRefOid)
+    if (backflow === null) {
+      return {
+        ok: false,
+        action: /** @type {const} */ ('refused'),
+        message: `cannot verify ${W2_BASE} backflow guard on PR #${prNumber}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+    if (backflow.length > 0) {
+      return {
+        ok: false,
+        action: /** @type {const} */ ('refused'),
+        message: `backflow refused: PR #${prNumber} targets ${M2_BASE} but head ${String(pr.headRefOid ?? '').slice(0, 7)} contains ${W2_BASE}-only commit(s): ${backflow.map((s) => s.slice(0, 7)).join(', ')}`,
+        headRefOid: pr.headRefOid,
+      }
     }
   }
   if (pr.mergeable === 'CONFLICTING') {
@@ -635,7 +961,34 @@ export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confi
       }
     }
 
-    const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), pr.files)
+    let effectiveFiles = [...pr.files]
+    const fileChangeTypes = new Map(
+      pr.fileChangeTypes instanceof Map
+        ? pr.fileChangeTypes.entries()
+        : Object.entries(pr.fileChangeTypes ?? {}),
+    )
+    if (typeof listChangedFilesNoRenames === 'function') {
+      const diffRes = listChangedFilesNoRenames(pr.headRefOid)
+      if (!diffRes.ok) {
+        return {
+          ok: false,
+          action: /** @type {const} */ ('refused'),
+          message: `cannot verify file changes without renames on PR #${prNumber}`,
+          headRefOid: pr.headRefOid,
+        }
+      }
+      const fileSet = new Set(effectiveFiles)
+      for (const entry of diffRes.entries) {
+        fileSet.add(entry.path)
+        fileChangeTypes.set(entry.path, entry.status)
+      }
+      effectiveFiles = [...fileSet]
+    }
+
+    const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), effectiveFiles, {
+      fileExistsOnBase,
+      fileChangeTypes,
+    })
     if (!ownership.ok) {
       const reason = ownership.unknownLane
         ? `unknown lane branch "${pr.headRefName}" (cannot verify lane ownership for self-merge)`
@@ -712,13 +1065,20 @@ export async function runMergePr(options) {
     acquireLock = acquireTrainLock,
   } = options
 
-  if (baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
+  if (!isAuthorizedBase(baseBranch)) {
     return {
       ok: false,
       action: 'refused',
-      message: `merge-pr train only targets ${AUTHORIZED_SELF_MERGE_BASE} (got ${baseBranch})`,
+      message: `merge-pr train only targets ${AUTHORIZED_BASES.join(', ')} (got ${baseBranch})`,
     }
   }
+
+  const trainDir = options.trainDir ?? (process.env.CONDUCTABLE_MERGE_TRAIN_DIR || DEFAULT_TRAIN_DATA_DIR)
+  const overridesData = options.reviewerOverrides
+    ? { overrides: options.reviewerOverrides, warnings: [] }
+    : readReviewerOverrides(options.reviewerOverridesFile ?? join(trainDir, 'reviewer-overrides.txt'))
+  for (const w of overridesData.warnings) log(`[merge-pr] warning: ${w}`)
+  const reviewerOverrides = overridesData.overrides
 
   const adapter = options.adapter ?? createLiveAdapter({ repo, baseBranch })
   const baseRef = `origin/${baseBranch}`
@@ -726,7 +1086,7 @@ export async function runMergePr(options) {
   if (dryRun) {
     adapter.fetch(prNumber)
     const pr = adapter.viewPr(prNumber)
-    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
     if (staticFailure) return staticFailure
 
     if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
@@ -753,7 +1113,7 @@ export async function runMergePr(options) {
     }
 
     const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-    const verdictResult = evaluateVerdicts(pr, acceptedHeads)
+    const verdictResult = evaluateVerdicts(pr, acceptedHeads, { reviewerOverrides })
     if (!verdictResult.ok) {
       return {
         ok: false,
@@ -787,11 +1147,11 @@ export async function runMergePr(options) {
     let pr = adapter.viewPr(prNumber)
 
     // Pre-check static guards and verdicts before updating or waiting for CI
-    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
     if (initialStaticFailure) return initialStaticFailure
 
     const initialAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-    const initialVerdicts = evaluateVerdicts(pr, initialAccepted)
+    const initialVerdicts = evaluateVerdicts(pr, initialAccepted, { reviewerOverrides })
     if (!initialVerdicts.ok) {
       return {
         ok: false,
@@ -834,12 +1194,12 @@ export async function runMergePr(options) {
       }
 
       adapter.fetch(prNumber)
-      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
       if (postUpdateStatic) return postUpdateStatic
 
       // Verify the update-branch merge carried over verdicts (conflict-free); fail fast if not
       const postUpdateAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-      const postUpdateVerdicts = evaluateVerdicts(pr, postUpdateAccepted)
+      const postUpdateVerdicts = evaluateVerdicts(pr, postUpdateAccepted, { reviewerOverrides })
       if (!postUpdateVerdicts.ok) {
         return {
           ok: false,
@@ -903,7 +1263,7 @@ export async function runMergePr(options) {
     // (3) Final re-check of up-to-date, static guards, CI, and verdicts before merging
     adapter.fetch(prNumber)
     pr = adapter.viewPr(prNumber)
-    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved, fileExistsOnBase: adapter.fileExistsOnBase, listChangedFilesNoRenames: adapter.listChangedFilesNoRenames, findW2BackflowCommits: adapter.findW2BackflowCommits })
     if (finalStaticFailure) return finalStaticFailure
 
     if (pr.headRefOid !== targetHead) {
@@ -937,7 +1297,7 @@ export async function runMergePr(options) {
     }
 
     const finalAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-    const finalVerdicts = evaluateVerdicts(pr, finalAccepted)
+    const finalVerdicts = evaluateVerdicts(pr, finalAccepted, { reviewerOverrides })
     if (!finalVerdicts.ok) {
       return {
         ok: false,

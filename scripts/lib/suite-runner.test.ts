@@ -3,7 +3,7 @@
  * count as evidence. Vitest is never spawned; all I/O is faked.
  */
 import { describe, expect, it } from 'vitest'
-import { EXIT, discover, pendingMarkerPath, runSuite, validateReport } from './suite-runner.mjs'
+import { EXIT, discover, pendingMarkerPath, resolvePnpmCandidates, runSuite, spawnPnpm, validateReport } from './suite-runner.mjs'
 
 const passingReport = { numTotalTests: 3, numPassedTests: 3, numFailedTests: 0, numPendingTests: 0, numTodoTests: 0 }
 
@@ -93,5 +93,96 @@ describe('runSuite', () => {
     const { deps, removed } = fakeDeps({ files: ['a.test.ts'] })
     runSuite('contract', deps)
     expect(removed).toContain('artifacts/tmp/vitest-contract.json')
+  })
+})
+
+describe('resolvePnpmCandidates and spawnPnpm', () => {
+  const pnpmArgs = ['exec', 'vitest', 'run', '--project', 'compat']
+
+  it('prefers node + npm_execpath for JS entrypoints and falls back to corepack pnpm', () => {
+    const { candidates, skipped } = resolvePnpmCandidates(pnpmArgs, {
+      env: { npm_execpath: '/fake/corepack/pnpm/11.28.5/bin/pnpm.mjs' },
+      nodeExecPath: '/fake/node',
+      fileExists: () => true,
+    })
+    expect(skipped).toEqual([])
+    expect(candidates.map(c => [c.command, c.args])).toEqual([
+      ['/fake/node', ['/fake/corepack/pnpm/11.28.5/bin/pnpm.mjs', ...pnpmArgs]],
+      ['corepack', ['pnpm', ...pnpmArgs]],
+    ])
+  })
+
+  it('invokes non-JS npm_execpath directly without node wrapper', () => {
+    const { candidates } = resolvePnpmCandidates(pnpmArgs, {
+      env: { npm_execpath: '/fake/bin/pnpm' },
+      nodeExecPath: '/fake/node',
+      fileExists: () => true,
+    })
+    expect(candidates[0]).toMatchObject({ command: '/fake/bin/pnpm', args: pnpmArgs })
+  })
+
+  it('uses corepack pnpm when npm_execpath is unset and never bare pnpm', () => {
+    const calls: Array<[string, string[]]> = []
+    const status = spawnPnpm(pnpmArgs, {
+      env: {},
+      nodeExecPath: '/fake/node',
+      fileExists: () => false,
+      spawnSync: (command, args) => {
+        calls.push([command, args])
+        return { status: 0 }
+      },
+      log: () => {},
+    })
+    expect(status).toBe(EXIT.PASS)
+    expect(calls).toEqual([['corepack', ['pnpm', ...pnpmArgs]]])
+  })
+
+  it('propagates vitest non-zero exit from npm_execpath without double-running corepack', () => {
+    const calls: Array<[string, string[]]> = []
+    const status = spawnPnpm(pnpmArgs, {
+      env: { npm_execpath: '/fake/pnpm.mjs' },
+      nodeExecPath: '/fake/node',
+      fileExists: () => true,
+      spawnSync: (command, args) => {
+        calls.push([command, args])
+        return { status: 1 }
+      },
+      log: () => {},
+    })
+    expect(status).toBe(EXIT.FAIL)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.[0]).toBe('/fake/node')
+  })
+
+  it('falls back to corepack pnpm when npm_execpath is missing or fails to spawn', () => {
+    const calls: Array<[string, string[]]> = []
+    const status = spawnPnpm(pnpmArgs, {
+      env: { npm_execpath: '/fake/missing/pnpm.mjs' },
+      nodeExecPath: '/fake/node',
+      fileExists: () => false,
+      spawnSync: (command, args) => {
+        calls.push([command, args])
+        return { status: 0 }
+      },
+      log: () => {},
+    })
+    expect(status).toBe(EXIT.PASS)
+    expect(calls).toEqual([['corepack', ['pnpm', ...pnpmArgs]]])
+  })
+
+  it('fails with a clear diagnostic when neither npm_execpath nor corepack pnpm can launch', () => {
+    const logs: string[] = []
+    const status = spawnPnpm(pnpmArgs, {
+      env: { npm_execpath: '/fake/bin/pnpm' },
+      nodeExecPath: '/fake/node',
+      fileExists: () => true,
+      spawnSync: command => ({ status: null, error: new Error(`spawn ${command} ENOENT`) }),
+      log: message => void logs.push(message),
+    })
+    expect(status).toBe(EXIT.FAIL)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toMatch(/unable to launch pnpm/)
+    expect(logs[0]).toMatch(/npm_execpath/)
+    expect(logs[0]).toMatch(/corepack pnpm/)
   })
 })
