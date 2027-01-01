@@ -20,6 +20,9 @@ CONDUCTABLE_COORDINATOR_SESSION="${CONDUCTABLE_COORDINATOR_SESSION:-}"
 if [[ -z "${CONDUCTABLE_COORDINATOR_SESSION}" ]]; then
   echo "warning: CONDUCTABLE_COORDINATOR_SESSION is unset; pr-loop will not ping the coordinator" >&2
 fi
+# CONDUCTABLE_PRLOOP_CI_HELD=1 while cloud CI is deliberately unavailable: reviewers are pinged on
+# every new head regardless of checks. Reinstall without it once CI runs again.
+CONDUCTABLE_PRLOOP_CI_HELD="${CONDUCTABLE_PRLOOP_CI_HELD:-}"
 
 mkdir -p "${INSTALL_DIR}" "${PLIST_DIR}"
 cp "${SCRIPT_DIR}/index.mjs" "${INSTALL_DIR}/index.mjs"
@@ -50,6 +53,8 @@ cat > "${PLIST_PATH}" <<EOF
     <string>${HOME}</string>
     <key>CONDUCTABLE_COORDINATOR_SESSION</key>
     <string>${CONDUCTABLE_COORDINATOR_SESSION}</string>
+    <key>CONDUCTABLE_PRLOOP_CI_HELD</key>
+    <string>${CONDUCTABLE_PRLOOP_CI_HELD}</string>
   </dict>
   <key>StandardOutPath</key>
   <string>${INSTALL_DIR}/launchd.out.log</string>
