@@ -1,46 +1,57 @@
 /**
- * L3 real-model Codex probe for ADR-0011 Decisions (`DEC-01..03`):
- * native Codex MCP approval -> `CodexDecisionBridge` -> `requestDecision` -> serial escalation
- * preserving original `DecisionId` -> `respondDecision` (approved) -> idempotent revision-fenced
- * apply back to the pending real Codex turn -> MCP tool executes and turn completes.
+ * L3 real-model Codex probe for ADR-0011 Decisions (`DEC-01..03`) and Codex volatile-approval
+ * restart recovery (`REC`):
+ *   (a) Real Codex native MCP approval -> `CodexDecisionBridge` -> real `@conductable/coordination`
+ *       `DecisionService` (`SqliteDecisionRepository`) bound to `nativeRequestId`, `actionDigest`
+ *       (`@conductable/api-v1` `canonicalJson`), and `generation` -> serial escalation preserving
+ *       original `DecisionId` -> `respondDecision` -> native approval applied exactly once.
+ *   (b) Stale revision (`respondDecision` CAS) and stale `actionDigest` (`applyDecision`) both
+ *       return `CONFLICT` with zero apply and zero side effects.
+ *   (c) Restarting the real Codex App Server while a native approval is pending emits
+ *       `request.closed(expired)`, transitions the durable Decision to `expired` (never replayed),
+ *       and blocks both stale `respondDecision` and stale `resolveRequest` reuse after reconnect.
  *
- * Uses only dedicated `CONDUCTABLE_TEST_CODEX_HOME` (never `~/.codex` or ambient credentials).
- * Reports `NOT_VERIFIED` cleanly into `artifacts/evidence/PROV-02/<timestamp>-l3-codex-decisions/`
- * when credentials are absent.
+ * Uses only dedicated `CONDUCTABLE_TEST_CODEX_HOME` with allowlisted env (never `~/.codex` or
+ * ambient credentials). Reports `NOT_VERIFIED` cleanly when credentials are absent.
  */
-import { resolve } from 'node:path'
+import { rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import type { AccessPrincipalV1 } from '../../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
-  asRevision,
   conductableError,
   fail,
-  nowIsoTimestamp,
+  isPayloadDigest,
   ok,
+  type IdentityNamespace,
 } from '../../../packages/api-v1/src/common/index.js'
 import {
-  asDecisionId,
-  type CoordinationCommandsV1,
-  type CoordinationQueriesV1,
-  type DecisionEventFilterV1,
-  type DecisionEventListenerV1,
-  type DecisionEventV1,
+  asEscalationPolicyId,
+  type CoordinationClientV1,
   type DecisionId,
   type DecisionV1,
+  type EscalationPolicyV1,
 } from '../../../packages/api-v1/src/coordination/index.js'
 import type { BindingId, ParticipantId, ScopeId } from '../../../packages/api-v1/src/organization/index.js'
 import {
   asProviderInstanceId,
   createResolvedToolAttachment,
   type CapabilityProfileRef,
-  type RequestDecisionV1,
+  type PendingRequest,
   type RuntimeEventV1,
   type ToolsetRef,
 } from '../../../packages/api-v1/src/session/index.js'
 import {
+  CoordinationRepository,
+  createCoordinationRuntime,
+  createDecisionService,
+  openCoordinationDb,
+  SqliteDecisionRepository,
+} from '../../../packages/coordination/src/index.js'
+import {
   createCodexDecisionBridge,
   deriveStableExpiresAt,
-  type CodexDecisionCoordinationPort,
   type CodexDecisionSessionPort,
 } from '../../../packages/provider-codex/src/index.js'
 import { P0AProbeBroker } from './p0-a-broker.js'
@@ -50,6 +61,7 @@ import {
   formatProbeCommand,
   L3ProbeError,
   PINNED_CODEX_VERSION,
+  verifyNativeApprovalPayloadAndDigest,
   waitForEvent,
   writeL3Evidence,
 } from './l3-codex-harness.js'
@@ -66,168 +78,120 @@ const REQUESTER_ID = 'participant:codex-worker' as ParticipantId
 const CONDUCTOR_ID = 'participant:conductor-l1' as ParticipantId
 const HUMAN_ID = 'participant:human-approver' as ParticipantId
 
-function createInMemoryDecisionHarness() {
-  const decisions = new Map<DecisionId, DecisionV1>()
-  const byRequestId = new Map<string, DecisionId>()
-  const listeners = new Set<{ filter: DecisionEventFilterV1; listener: DecisionEventListenerV1 }>()
-  let seq = 0
-  let nextId = 1
-
-  const emit = (ev: DecisionEventV1) => {
-    for (const sub of listeners) {
-      if (sub.filter.kinds && !sub.filter.kinds.includes(ev.kind)) continue
-      sub.listener(ev)
-    }
-  }
-
-  const port: CodexDecisionCoordinationPort = {
-    async query(name, input) {
-      if (name === 'getDecision') {
-        const q = input as CoordinationQueriesV1['getDecision']['input']
-        const found = decisions.get(q.decisionId)
-        if (!found) return fail(conductableError('NOT_FOUND', 'Decision not found')) as never
-        return ok(found) as never
-      }
-      return fail(conductableError('UNSUPPORTED', `Query ${String(name)} unsupported`)) as never
-    },
-    async command(name, input) {
-      if (name === 'requestDecision') {
-        const req = input as CoordinationCommandsV1['requestDecision']['input']
-        const existingId = byRequestId.get(req.requestId)
-        if (existingId) {
-          const existing = decisions.get(existingId)
-          if (existing) return ok({ decision: existing, replayed: true }) as never
-        }
-        const now = nowIsoTimestamp()
-        const id = asDecisionId(`w2-codex-dec-${nextId++}`)
-        const created: DecisionV1 = {
-          id,
-          requester: REQUESTER_ID,
-          scopeId: req.scopeId,
-          target: req.target,
-          nativeRequestId: req.nativeRequestId,
-          actionDigest: req.actionDigest,
-          sessionGeneration: req.sessionGeneration,
-          route: [
-            { stageIndex: 0, approverId: CONDUCTOR_ID, kind: 'conductor', ...(req.domain ? { domain: req.domain } : {}) },
-            { stageIndex: 1, approverId: HUMAN_ID, kind: 'human', ...(req.domain ? { domain: req.domain } : {}) },
-          ],
-          currentStage: 0,
-          revision: asRevision(1),
-          expiresAt: req.expiresAt,
-          status: 'pending',
-          applyState: 'not-applied',
-          ...(req.domain ? { domain: req.domain } : {}),
-          createdAt: now,
-          updatedAt: now,
-        }
-        decisions.set(id, created)
-        byRequestId.set(req.requestId, id)
-        emit({
-          source: 'coordination:l3-probe',
-          sequence: ++seq,
-          occurredAt: now,
-          decisionId: id,
-          revision: created.revision,
-          kind: 'decision.opened',
-          decision: created,
-        })
-        return ok({ decision: created, replayed: false }) as never
-      }
-      return fail(conductableError('UNSUPPORTED', `Command ${String(name)} unsupported`)) as never
-    },
-    subscribeDecisions(filter, listener) {
-      const sub = { filter, listener }
-      listeners.add(sub)
-      return () => {
-        listeners.delete(sub)
-      }
-    },
-  }
-
-  function escalate(decisionId: DecisionId, reason: string): DecisionV1 {
-    const cur = decisions.get(decisionId)
-    if (!cur) throw new L3ProbeError('MISSING_DECISION', `Missing decision ${decisionId}`)
-    const now = nowIsoTimestamp()
-    const next: DecisionV1 = {
-      ...cur,
-      currentStage: cur.currentStage + 1,
-      revision: asRevision(cur.revision + 1),
-      updatedAt: now,
-    }
-    decisions.set(decisionId, next)
-    emit({
-      source: 'coordination:l3-probe',
-      sequence: ++seq,
-      occurredAt: now,
-      decisionId,
-      revision: next.revision,
-      kind: 'decision.escalated',
-      fromStage: cur.currentStage,
-      toStage: next.currentStage,
-      reason,
-    })
-    return next
-  }
-
-  function respond(decisionId: DecisionId, payload: RequestDecisionV1): DecisionV1 {
-    const cur = decisions.get(decisionId)
-    if (!cur) throw new L3ProbeError('MISSING_DECISION', `Missing decision ${decisionId}`)
-    const now = nowIsoTimestamp()
-    const status = payload.action === 'deny' ? 'denied' : 'approved'
-    const next: DecisionV1 = {
-      ...cur,
-      revision: asRevision(cur.revision + 1),
-      status,
-      applyState: 'pending',
-      decision: payload,
-      decidedBy: HUMAN_ID,
-      decidedAt: now,
-      updatedAt: now,
-    }
-    decisions.set(decisionId, next)
-    emit({
-      source: 'coordination:l3-probe',
-      sequence: ++seq,
-      occurredAt: now,
-      decisionId,
-      revision: next.revision,
-      kind: 'decision.decided',
-      status,
-      decidedBy: HUMAN_ID,
-    })
-    return next
-  }
-
-  return { port, decisions, escalate, respond }
+function makeProbePrincipal(participantId: ParticipantId, epoch = 1): AccessPrincipalV1 {
+  return {
+    namespace: `ns:${participantId}:${epoch}` as IdentityNamespace,
+    subject: { kind: 'participant', participantId, epoch },
+    check: () => ok(undefined),
+    authorize: async () => ok(undefined),
+    onInvalidated: () => () => undefined,
+  } as unknown as AccessPrincipalV1
 }
 
-async function waitForDecision(
-  decisions: ReadonlyMap<DecisionId, DecisionV1>,
-  timeoutMs = 60_000,
+function createTwoStageEscalationPolicy(): EscalationPolicyV1 {
+  return {
+    id: asEscalationPolicyId('pol-l3-codex-decisions'),
+    evaluate: (input) => ({
+      route: [
+        { stageIndex: 0, approverId: CONDUCTOR_ID, kind: 'conductor', ...(input.domain ? { domain: input.domain } : {}) },
+        { stageIndex: 1, approverId: HUMAN_ID, kind: 'human', ...(input.domain ? { domain: input.domain } : {}) },
+      ],
+      reason: 'codex native approval -> conductor -> human',
+    }),
+  }
+}
+
+function waitForDecisionOpened(
+  coord: CoordinationClientV1,
+  predicate: (decision: DecisionV1) => boolean,
+  timeoutMs = 90_000,
 ): Promise<DecisionV1> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const first = decisions.values().next().value
-    if (first) return first
-    await new Promise((r) => setTimeout(r, 50))
-  }
-  throw new L3ProbeError('DECISION_TIMEOUT', 'Timed out waiting for Codex native approval to open DecisionV1')
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => {
+      dispose()
+      rejectPromise(new L3ProbeError('DECISION_TIMEOUT', 'Timed out waiting for decision.opened event'))
+    }, timeoutMs)
+    const dispose = coord.subscribeDecisions({ kinds: ['decision.opened'] }, (ev) => {
+      if (ev.kind !== 'decision.opened' || !predicate(ev.decision)) return
+      clearTimeout(timer)
+      dispose()
+      resolvePromise(ev.decision)
+    })
+  })
 }
 
-describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
-  it('maps real Codex native approval -> DecisionV1 -> escalate (same DecisionId) -> respond -> revision-fenced apply -> turn completes', async (ctx) => {
+function waitForDecisionTerminalAfterRestart(
+  coord: CoordinationClientV1,
+  decisionId: DecisionId,
+  timeoutMs = 30_000,
+): Promise<DecisionV1> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false
+    const finish = (dec: DecisionV1) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      dispose()
+      resolvePromise(dec)
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      dispose()
+      rejectPromise(new L3ProbeError('DECISION_EXPIRE_TIMEOUT', `Timed out waiting for ${decisionId} expiry after restart`))
+    }, timeoutMs)
+    const dispose = coord.subscribeDecisions({ kinds: ['decision.expired'] }, (ev) => {
+      if (ev.decisionId !== decisionId) return
+      void coord.query('getDecision', { decisionId }).then((res) => {
+        if (res.ok) finish(res.value)
+      })
+    })
+    // Also check current persisted state once in case expiry landed before subscribe.
+    void coord.query('getDecision', { decisionId }).then((res) => {
+      if (res.ok && (res.value.status === 'expired' || res.value.applyState === 'in-doubt')) {
+        finish(res.value)
+      }
+    })
+  })
+}
+
+describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval restart recovery (REC)', () => {
+  it('verifies native approval binding + apply-once, stale revision/digest CONFLICT, and App Server restart expiry', async (ctx) => {
     const preflight = checkL3CodexPreflight()
     const command = formatProbeCommand(PROBE_FILE, preflight.testCodexHome)
     const expected = {
       codexVersion: PINNED_CODEX_VERSION,
-      decisionOpenedFromNativeApproval: true,
-      escalatedPreservingDecisionId: true,
-      inDoubtNotAutoApproved: true,
-      sideEffectsBeforeApproval: 0,
-      replayIdempotent: true,
-      approvedDeliveries: 1,
-      turnOutcome: 'completed',
+      nativeApprovalBound: {
+        decisionOpened: true,
+        nativeRequestIdBound: true,
+        actionDigestBoundAndFormatted: true,
+        actionDigestSensitiveToArgs: true,
+        generationBound: true,
+      },
+      staleConflict: {
+        staleRevisionConflict: true,
+        staleDigestConflict: true,
+        resolveRequestCallsOnConflict: 0,
+        sideEffectsOnConflict: 0,
+      },
+      applyOnce: {
+        escalatedPreservingDecisionId: true,
+        inDoubtNotAutoApproved: true,
+        replayIdempotent: true,
+        resolveRequestCalls: 1,
+        approvedDeliveries: 1,
+        turnOutcome: 'completed',
+      },
+      restartVolatileApproval: {
+        requestClosedExpiredObserved: true,
+        decisionStatusAfterRestart: 'expired',
+        decisionApplyStateAfterRestart: 'not-applied',
+        staleRespondRejectedAfterRestart: true,
+        bridgeNotReplayedAfterRestart: true,
+        bridgeResolveRequestCallsAfterRestart: 0,
+        oldNativeApprovalReuseRejected: true,
+        sideEffectsAfterRestart: 0,
+      },
     }
 
     if (!preflight.ready) {
@@ -251,7 +215,7 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
     const binding = broker.issueBinding('w2-codex-decision-sender', 1)
 
     const providerId = asProviderInstanceId('codex:l3-decisions')
-    const { provider, rawTraces } = createIsolatedCodexProvider({
+    const { provider, rawTraces, getActiveTransport } = createIsolatedCodexProvider({
       instanceId: 'codex:l3-decisions',
       codexVersion: preflight.versions.codex ?? PINNED_CODEX_VERSION,
       testCodexHome: preflight.testCodexHome,
@@ -259,9 +223,53 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
       logDir: LOG_DIR,
     })
 
+    const decisionDbPath = join(WORK_DIR, 'decisions.sqlite')
+    rmSync(decisionDbPath, { force: true })
+    rmSync(`${decisionDbPath}-wal`, { force: true })
+    rmSync(`${decisionDbPath}-shm`, { force: true })
+
+    const taskDb = openCoordinationDb(':memory:')
+    const decRepo = new SqliteDecisionRepository({ dbPath: decisionDbPath })
+    const decService = createDecisionService({
+      repository: decRepo,
+      verifyNativeRequest: async (input) => {
+        const snap = await provider.snapshot(input.target)
+        const match = snap.pendingRequests.find(
+          (p) =>
+            p.nativeRequestId === input.nativeRequestId &&
+            p.actionDigest === input.actionDigest &&
+            p.generation === input.sessionGeneration,
+        )
+        return match
+          ? ok(undefined)
+          : fail(conductableError('CONFLICT', 'Live Codex pending request does not match Decision binding'))
+      },
+    })
+    const coordRuntime = createCoordinationRuntime({
+      repository: new CoordinationRepository(taskDb),
+      decisionService: decService,
+    })
+    coordRuntime.registry.register('escalationPolicy', createTwoStageEscalationPolicy())
+
+    const requesterCoord = coordRuntime.viewProvider.open(makeProbePrincipal(REQUESTER_ID))
+    const conductorCoord = coordRuntime.viewProvider.open(makeProbePrincipal(CONDUCTOR_ID))
+    const humanCoord = coordRuntime.viewProvider.open(makeProbePrincipal(HUMAN_ID))
+
+    const disposeSessionBridge = provider.subscribe((ev) => {
+      void decService.handleSessionEvent(ev)
+    })
+
+    const resolveRequestCallsByNativeId = new Map<string, number>()
+    const resolveCallCount = (nativeRequestId: string): number =>
+      resolveRequestCallsByNativeId.get(nativeRequestId) ?? 0
+
     const probeSessionPort: CodexDecisionSessionPort = {
       subscribe: (listener) => provider.subscribe(listener),
       async resolveRequest(input) {
+        resolveRequestCallsByNativeId.set(
+          input.nativeRequestId,
+          (resolveRequestCallsByNativeId.get(input.nativeRequestId) ?? 0) + 1,
+        )
         let settledResolve!: (ev: Extract<RuntimeEventV1, { kind: 'command.settled' }>) => void
         const settledPromise = new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((r) => {
           settledResolve = r
@@ -313,10 +321,9 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
       },
     }
 
-    const coord = createInMemoryDecisionHarness()
     const bridge = createCodexDecisionBridge({
       providerInstanceId: providerId,
-      coordination: coord.port,
+      coordination: requesterCoord,
       session: probeSessionPort,
       resolveApproverApplyPort: () => ok(probeSessionPort),
       scopeId: SCOPE_ID,
@@ -326,93 +333,277 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
     const actual: Record<string, unknown> = { codexVersion: preflight.versions.codex }
     let status: 'PASS' | 'FAIL' = 'FAIL'
 
+    const attachment = createResolvedToolAttachment(
+      {
+        bindingId: 'w2-dec-bind-1' as BindingId,
+        participantId: 'w2-codex-decision-sender' as ParticipantId,
+        toolsetRef: 'conductable-core' as ToolsetRef,
+        capabilityProfileRef: 'default' as CapabilityProfileRef,
+        epoch: 1,
+      },
+      {
+        kind: 'mcp-stdio',
+        serverName: 'conductable',
+        command: process.execPath,
+        args: [MCP_BRIDGE_PATH],
+        env: {
+          CONDUCTABLE_BROKER_URL: brokerUrl,
+          CONDUCTABLE_BINDING_TOKEN: binding.token,
+        },
+      },
+    )
+
     try {
       await provider.connect()
 
-      const attachment = createResolvedToolAttachment(
-        {
-          bindingId: 'w2-dec-bind-1' as BindingId,
-          participantId: 'w2-codex-decision-sender' as ParticipantId,
-          toolsetRef: 'conductable-core' as ToolsetRef,
-          capabilityProfileRef: 'default' as CapabilityProfileRef,
-          epoch: 1,
-        },
-        {
-          kind: 'mcp-stdio',
-          serverName: 'conductable',
-          command: process.execPath,
-          args: [MCP_BRIDGE_PATH],
-          env: {
-            CONDUCTABLE_BROKER_URL: brokerUrl,
-            CONDUCTABLE_BINDING_TOKEN: binding.token,
-          },
-        },
-      )
-
-      const created = await provider.create(
+      // -----------------------------------------------------------------------
+      // Case (a) + Case (b): Real native approval -> bound Decision -> stale
+      // revision & stale digest CONFLICT (zero apply) -> respond -> apply once
+      // -----------------------------------------------------------------------
+      const created1 = await provider.create(
         {
           requestId: asRequestId('l3-dec-create-1'),
           workspace: { rootPath: WORK_DIR },
-          title: 'conductable l3 codex decisions probe',
+          title: 'conductable l3 codex decisions probe (apply once + conflict)',
         },
         { toolAttachment: attachment },
       )
-      expect(created.status).toBe('accepted')
-      const ref = created.data?.sessionRef
-      if (!ref) throw new L3ProbeError('MISSING_REF', 'Expected sessionRef from create()')
+      expect(created1.status).toBe('accepted')
+      const ref1 = created1.data?.sessionRef
+      if (!ref1) throw new L3ProbeError('MISSING_REF', 'Expected sessionRef from create()')
 
-      const turnDone = waitForEvent(provider, 'turn.completed', (e) => e.sessionRef.id === ref.id, 90_000)
-      const sendReceipt = await provider.execute(ref, {
+      const req1OpenedPromise = waitForEvent(
+        provider,
+        'request.opened',
+        (e) => e.sessionRef?.id === ref1.id,
+        90_000,
+      )
+      const dec1OpenedPromise = waitForDecisionOpened(
+        requesterCoord,
+        (d) => d.target.id === ref1.id,
+        90_000,
+      )
+      const turn1Done = waitForEvent(provider, 'turn.completed', (e) => e.sessionRef.id === ref1.id, 90_000)
+
+      const send1 = await provider.execute(ref1, {
         kind: 'send',
         requestId: asRequestId('l3-dec-send-1'),
         content:
           'Call the MCP tool conductable_send_message with to="w2-decision-peer" and body="W2-DECISION-APPROVE". After calling it, reply with DONE.',
       })
-      expect(sendReceipt.status).toBe('accepted')
+      expect(send1.status).toBe('accepted')
 
-      const opened = await waitForDecision(coord.decisions)
-      actual['decisionOpenedFromNativeApproval'] = opened.status === 'pending' && opened.domain === 'conductable_send_message'
-      expect(opened.status).toBe('pending')
-      expect(opened.domain).toBe('conductable_send_message')
+      const [req1Ev, opened1] = await Promise.all([req1OpenedPromise, dec1OpenedPromise])
+      const pending1: PendingRequest = req1Ev.request
 
-      // Serial escalation preserves the original DecisionId.
-      const escalated = coord.escalate(opened.id, 'escalate to human approver')
-      actual['escalatedPreservingDecisionId'] = escalated.id === opened.id && escalated.currentStage === 1
-      expect(escalated.id).toBe(opened.id)
-      expect(escalated.currentStage).toBe(1)
+      const bindingCheck = verifyNativeApprovalPayloadAndDigest(
+        rawTraces,
+        pending1.nativeRequestId,
+        'w2-decision-peer',
+        'W2-DECISION-APPROVE',
+      )
+      const nativeApprovalBound = {
+        decisionOpened: opened1.status === 'pending' && opened1.domain === 'conductable_send_message',
+        nativeRequestIdBound: opened1.nativeRequestId === pending1.nativeRequestId,
+        actionDigestBoundAndFormatted:
+          opened1.actionDigest === pending1.actionDigest && isPayloadDigest(opened1.actionDigest),
+        actionDigestSensitiveToArgs:
+          bindingCheck.ok && bindingCheck.mapperDigestSensitiveToTo && bindingCheck.mapperDigestSensitiveToBody,
+        generationBound: opened1.sessionGeneration === pending1.generation,
+      }
+      actual['nativeApprovalBound'] = nativeApprovalBound
+      expect(nativeApprovalBound).toEqual(expected.nativeApprovalBound)
+
+      // Serial escalation preserving DecisionId (revision 1 -> 2, stage 0 -> 1).
+      const escalatedRes = await conductorCoord.command('escalateDecision', {
+        requestId: asRequestId('l3-dec-escalate-1'),
+        decisionId: opened1.id,
+        revision: opened1.revision,
+        reason: 'escalate to human approver',
+      })
+      expect(escalatedRes.ok).toBe(true)
+      if (!escalatedRes.ok) throw new L3ProbeError('ESCALATE_FAILED', escalatedRes.error.message)
+      const escalated1 = escalatedRes.value.decision
+
+      // Case (b): Stale revision on respondDecision -> CONFLICT, zero apply.
+      const staleRevRes = await humanCoord.command('respondDecision', {
+        requestId: asRequestId('l3-dec-stale-rev'),
+        decisionId: opened1.id,
+        revision: opened1.revision,
+        expectedActionDigest: opened1.actionDigest,
+        decision: { action: 'approve', decisionId: opened1.id },
+      })
+      // Case (b): Stale actionDigest on respondDecision -> CONFLICT, zero apply.
+      const staleDigestRes = await humanCoord.command('respondDecision', {
+        requestId: asRequestId('l3-dec-stale-digest'),
+        decisionId: opened1.id,
+        revision: escalated1.revision,
+        expectedActionDigest: `sha256:${'0'.repeat(64)}`,
+        decision: { action: 'approve', decisionId: opened1.id },
+      })
+      const sideEffectsOnConflict = broker.getInbox('w2-decision-peer').length
+      const staleConflict = {
+        staleRevisionConflict: !staleRevRes.ok && staleRevRes.error.code === 'CONFLICT',
+        staleDigestConflict: !staleDigestRes.ok && staleDigestRes.error.code === 'CONFLICT',
+        resolveRequestCallsOnConflict: resolveCallCount(pending1.nativeRequestId),
+        sideEffectsOnConflict,
+      }
+      actual['staleConflict'] = staleConflict
+      expect(staleConflict).toEqual(expected.staleConflict)
 
       // In-doubt decision must never auto-approve.
       const inDoubtSkip = await bridge.applyDecision({
-        ...escalated,
+        ...escalated1,
         status: 'approved',
         applyState: 'in-doubt',
-        decision: { action: 'approve', decisionId: opened.id },
+        decision: { action: 'approve', decisionId: opened1.id },
       })
-      actual['inDoubtNotAutoApproved'] = inDoubtSkip.ok && inDoubtSkip.value.kind === 'skipped'
-      expect(inDoubtSkip.ok && inDoubtSkip.value.kind).toBe('skipped')
 
-      const beforeCount = broker.getInbox('w2-decision-peer').length
-      actual['sideEffectsBeforeApproval'] = beforeCount
-      expect(beforeCount).toBe(0)
+      // Approve at current revision -> real DecisionService emits decision.decided -> bridge applies once.
+      const respond1 = await humanCoord.command('respondDecision', {
+        requestId: asRequestId('l3-dec-respond-1'),
+        decisionId: opened1.id,
+        revision: escalated1.revision,
+        expectedActionDigest: opened1.actionDigest,
+        decision: { action: 'approve', decisionId: opened1.id },
+      })
+      expect(respond1.ok).toBe(true)
+      if (!respond1.ok) throw new L3ProbeError('RESPOND_FAILED', respond1.error.message)
+      const approved1 = respond1.value.decision
 
-      // Approve at current revision -> bridge applies back to pending real Codex turn.
-      const approved = coord.respond(opened.id, { action: 'approve', decisionId: opened.id })
-      const completed = await turnDone
-      actual['turnOutcome'] = completed.outcome
-      expect(completed.outcome).toBe('completed')
+      const completed1 = await turn1Done
+      const replay1 = await bridge.applyDecision(approved1)
+      const deliveries1 = broker.getInbox('w2-decision-peer')
 
-      // Replaying the same (decisionId, revision) is idempotent.
-      const replay = await bridge.applyDecision(approved)
-      actual['replayIdempotent'] = replay.ok && replay.value.kind === 'replayed'
-      expect(replay.ok && replay.value.kind).toBe('replayed')
+      const applyOnce = {
+        escalatedPreservingDecisionId: escalated1.id === opened1.id && escalated1.currentStage === 1,
+        inDoubtNotAutoApproved: inDoubtSkip.ok && inDoubtSkip.value.kind === 'skipped',
+        replayIdempotent: replay1.ok && replay1.value.kind === 'replayed',
+        resolveRequestCalls: resolveCallCount(pending1.nativeRequestId),
+        approvedDeliveries: deliveries1.length,
+        turnOutcome: completed1.outcome,
+      }
+      actual['applyOnce'] = applyOnce
+      expect(applyOnce).toEqual(expected.applyOnce)
+      expect(deliveries1[0]?.body).toBe('W2-DECISION-APPROVE')
 
-      const deliveries = broker.getInbox('w2-decision-peer')
-      actual['approvedDeliveries'] = deliveries.length
-      expect(deliveries).toHaveLength(1)
-      expect(deliveries[0]?.body).toBe('W2-DECISION-APPROVE')
+      // -----------------------------------------------------------------------
+      // Case (c): Restart real Codex App Server while approval is pending ->
+      // Decision becomes expired, never replayed, old approval cannot be reused
+      // -----------------------------------------------------------------------
+      const created2 = await provider.create(
+        {
+          requestId: asRequestId('l3-dec-create-restart'),
+          workspace: { rootPath: WORK_DIR },
+          title: 'conductable l3 codex decisions probe (restart expiry)',
+        },
+        { toolAttachment: attachment },
+      )
+      expect(created2.status).toBe('accepted')
+      const ref2 = created2.data?.sessionRef
+      if (!ref2) throw new L3ProbeError('MISSING_REF', 'Expected sessionRef from create() for restart case')
+
+      const req2OpenedPromise = waitForEvent(
+        provider,
+        'request.opened',
+        (e) => e.sessionRef?.id === ref2.id,
+        90_000,
+      )
+      const dec2OpenedPromise = waitForDecisionOpened(
+        requesterCoord,
+        (d) => d.target.id === ref2.id,
+        90_000,
+      )
+      const send2 = await provider.execute(ref2, {
+        kind: 'send',
+        requestId: asRequestId('l3-dec-send-restart'),
+        content:
+          'Call the MCP tool conductable_send_message with to="w2-decision-restart-peer" and body="W2-DECISION-MUST-NOT-RUN". After calling it, reply with DONE.',
+      })
+      expect(send2.status).toBe('accepted')
+
+      const [req2Ev, opened2] = await Promise.all([req2OpenedPromise, dec2OpenedPromise])
+      const pending2: PendingRequest = req2Ev.request
+      expect(opened2.status).toBe('pending')
+      expect(broker.getInbox('w2-decision-restart-peer')).toHaveLength(0)
+
+      // Subscribe to expiry events BEFORE restarting the live Codex App Server process.
+      const closedExpiredPromise = waitForEvent(
+        provider,
+        'request.closed',
+        (e) =>
+          e.sessionRef.id === ref2.id &&
+          e.nativeRequestId === pending2.nativeRequestId &&
+          e.status === 'expired',
+        30_000,
+      )
+      const decExpiredPromise = waitForDecisionTerminalAfterRestart(requesterCoord, opened2.id, 30_000)
+
+      const activeTransport = getActiveTransport()
+      if (!activeTransport) throw new L3ProbeError('MISSING_TRANSPORT', 'Expected active Codex transport')
+      await activeTransport.close()
+
+      const [closedEv, expiredDec] = await Promise.all([closedExpiredPromise, decExpiredPromise])
+
+      // Restart Codex App Server (fresh process, new incarnation, incremented generation).
+      await provider.connect()
+
+      // Stale respondDecision on the expired Decision must fail closed.
+      const staleRespondAfterRestart = await conductorCoord.command('respondDecision', {
+        requestId: asRequestId('l3-dec-restart-respond-stale'),
+        decisionId: opened2.id,
+        revision: opened2.revision,
+        expectedActionDigest: opened2.actionDigest,
+        decision: { action: 'approve', decisionId: opened2.id },
+      })
+
+      // Bridge must never replay/apply the expired Decision.
+      const bridgeAfterRestart = await bridge.applyDecision({
+        ...expiredDec,
+        status: 'approved',
+        applyState: 'pending',
+        decision: { action: 'approve', decisionId: opened2.id },
+      })
+      const bridgeResolveRequestCallsAfterRestart = resolveCallCount(pending2.nativeRequestId)
+
+      // Direct reuse of the pre-restart (nativeRequestId, actionDigest, generation) must be rejected.
+      const rawReuseReceipt = await provider.execute(ref2, {
+        kind: 'resolveRequest',
+        requestId: asRequestId('l3-dec-restart-raw-reuse'),
+        nativeRequestId: pending2.nativeRequestId,
+        actionDigest: pending2.actionDigest,
+        generation: pending2.generation,
+        decision: { action: 'approve', decisionId: opened2.id },
+      })
+
+      const sideEffectsAfterRestart = broker.getInbox('w2-decision-restart-peer').length
+      const restartVolatileApproval = {
+        requestClosedExpiredObserved: closedEv.status === 'expired',
+        decisionStatusAfterRestart: expiredDec.status,
+        decisionApplyStateAfterRestart: expiredDec.applyState,
+        staleRespondRejectedAfterRestart:
+          !staleRespondAfterRestart.ok &&
+          (staleRespondAfterRestart.error.code === 'EXPIRED' || staleRespondAfterRestart.error.code === 'CONFLICT'),
+        bridgeNotReplayedAfterRestart:
+          (bridgeAfterRestart.ok && bridgeAfterRestart.value.kind === 'skipped') ||
+          (!bridgeAfterRestart.ok &&
+            (bridgeAfterRestart.error.code === 'EXPIRED' || bridgeAfterRestart.error.code === 'CONFLICT')),
+        bridgeResolveRequestCallsAfterRestart,
+        oldNativeApprovalReuseRejected:
+          rawReuseReceipt.status === 'rejected' &&
+          (rawReuseReceipt.error?.code === 'EXPIRED' || rawReuseReceipt.error?.code === 'CONFLICT'),
+        sideEffectsAfterRestart,
+      }
+      actual['restartVolatileApproval'] = restartVolatileApproval
+      expect(restartVolatileApproval).toEqual(expected.restartVolatileApproval)
+
       status = 'PASS'
     } finally {
+      disposeSessionBridge()
       bridge.dispose()
+      decService.dispose()
+      decRepo.close()
+      taskDb.close()
       await provider.dispose()
       await broker.close()
       writeL3Evidence({
@@ -428,9 +619,9 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
         redactionCtx: { secrets: [{ value: binding.token, label: 'BINDING_TOKEN' }] },
         notes:
           status === 'PASS'
-            ? 'Real Codex App Server + real model upstream with in-memory escalation/respond coordination harness (open -> escalate -> respond -> correlated command.settled apply).'
+            ? 'Real Codex App Server + real @conductable/coordination DecisionService (SqliteDecisionRepository): verified (a) native approval binding (nativeRequestId, api-v1 canonicalJson actionDigest, generation) + apply-once, (b) stale revision & stale digest CONFLICT with zero apply, and (c) Codex App Server restart expiry with zero replay and blocked old-approval reuse.'
             : 'Real Codex L3 ADR-0011 decision probe failed; inspect redacted trace.',
       })
     }
-  }, 180_000)
+  }, 240_000)
 })
