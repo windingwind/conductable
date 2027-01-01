@@ -1,0 +1,17 @@
+name: retarget-to-main
+# A PR whose base is changed to main without a new commit fires no synchronize event, so ci.yml would
+# not run for main. This re-runs the full ci.yml (verify and the mandatory host job, A-16) when, and
+# only when, a PR is retargeted to main. Other edits (title, body) start no CI work: this job is
+# skipped and its name differs from the verify and host checks that lanes and the merge train read.
+# pull_request (not pull_request_target): fork PRs keep the read-only token and no secrets.
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    if: ${{ github.event.changes.base != null && github.base_ref == 'main' }}
+    uses: ./.github/workflows/ci.yml

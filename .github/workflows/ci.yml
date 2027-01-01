@@ -1,7 +1,9 @@
 name: ci
-# Triggers: pull_request and push only. Never pull_request_target: fork PRs must run with the
-# read-only token and without secrets (the repo is public; outside-contributor workflows need approval).
+# Triggers: pull_request and push, plus workflow_call from retarget-to-main.yml (a PR retargeted to
+# main without a new commit). Never pull_request_target: fork PRs must run with the read-only token and
+# without secrets (the repo is public; outside-contributor workflows need approval).
 on:
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
