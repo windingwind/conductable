@@ -38,11 +38,14 @@ export function createClaudeProvider(
 
 /** Activates `@conductable/provider-claude` inside a Cordis host and registers with `conductableSessionV1`. */
 export function apply(ctx: Context, config?: ClaudeProviderConfig): void {
+  const logger = createCordisLogger(ctx)
   const services = ctx as unknown as Partial<Record<typeof SESSION_SERVICE_KEY, SessionRegistryV1>>
   const sessionRegistry = services[SESSION_SERVICE_KEY]
-  if (!sessionRegistry) return
+  if (!sessionRegistry) {
+    logger.warn('conductable-provider-claude activation skipped: session registry unavailable')
+    return
+  }
 
-  const logger = createCordisLogger(ctx)
   const provider = createClaudeProvider(config, undefined, logger)
   const desc = provider.describe()
   const unregister = sessionRegistry.register('provider', {
