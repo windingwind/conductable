@@ -322,6 +322,9 @@ export function evaluatePrLoop(
   return { decisions }
 }
 
+const EXEC_TIMEOUT_MS = 15_000
+const AGENT_DECK_TIMEOUT_MS = 10_000
+
 /**
  * Fetches live open PRs targeting `baseBranch` via `gh`.
  * @param {{ repo: string, baseBranch: string }} opts
@@ -330,7 +333,7 @@ export function fetchLivePrs({ repo, baseBranch }) {
   const listRaw = execFileSync(
     'gh',
     ['pr', 'list', '--repo', repo, '--base', baseBranch, '--state', 'open', '--limit', '50', '--json', 'number'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
   )
   const prNumbers = JSON.parse(listRaw)
     .map((p) => Number(p.number))
@@ -348,7 +351,7 @@ export function fetchLivePrs({ repo, baseBranch }) {
         '--json',
         'number,title,headRefName,headRefOid,mergeable,commits,files,reviews,statusCheckRollup',
       ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
     )
     const pr = JSON.parse(viewRaw)
     const commits = Array.isArray(pr.commits) ? pr.commits : []
@@ -371,38 +374,32 @@ export function fetchLivePrs({ repo, baseBranch }) {
 
 /**
  * Fetches live `dsh-gem-*` lane sessions via `agent-deck`.
+ * Uses live `status` from `agent-deck list --json` directly (avoiding per-session `show`
+ * calls that can hang under macOS launchd TCC on external `/Volumes` worktree paths)
+ * and applies bounded timeouts to all subprocess calls.
  */
 export function fetchLiveLaneSessions() {
   const raw = execFileSync('agent-deck', ['list', '--json'], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: AGENT_DECK_TIMEOUT_MS,
   })
   const sessions = JSON.parse(raw)
   const laneSessions = []
   for (const s of sessions) {
     const title = String(s.title ?? '')
     if (!LANE_TITLE_RE.test(title)) continue
-    let status = String(s.status ?? 'unknown')
+    const status = String(s.status ?? 'unknown')
     let lastOutput = ''
-    try {
-      const shown = JSON.parse(
-        execFileSync('agent-deck', ['session', 'show', title, '--json'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }),
-      )
-      status = String(shown.status ?? status)
-    } catch {
-      // Fall back to list status if show fails for a transient session.
-    }
     if (status === 'waiting') {
       try {
         lastOutput = execFileSync('agent-deck', ['session', 'output', title], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: AGENT_DECK_TIMEOUT_MS,
         })
       } catch {
-        // Output unavailable; treat as empty.
+        // Output unavailable or timed out; treat as empty.
       }
     }
     laneSessions.push({ id: String(s.id ?? title), title, status, lastOutput })
@@ -419,6 +416,7 @@ export function sendAgentDeckPing(target, message) {
   execFileSync('agent-deck', ['session', 'send', target, '--no-tag', '--no-wait', message], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: AGENT_DECK_TIMEOUT_MS,
   })
 }
 
