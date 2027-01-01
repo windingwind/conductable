@@ -287,6 +287,33 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     })
     expect(nullResumedSession.status).toBe('NOT_VERIFIED')
 
+    // Inconclusive Turn 2 stop reasons (tool_deferred, max_tokens) must be NOT_VERIFIED, never expired_fail_safe PASS.
+    const reDeferredTurn2 = evaluateDeferResumeObservation({
+      ...base,
+      resumedToolUseId: null,
+      resumedToolName: null,
+      resumedActionDigest: null,
+      correlated: false,
+      turn2StopReason: 'tool_deferred',
+      turn2TerminalReason: 'tool_deferred',
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(reDeferredTurn2.status).toBe('NOT_VERIFIED')
+
+    const maxTokensTurn2 = evaluateDeferResumeObservation({
+      ...base,
+      resumedToolUseId: null,
+      resumedToolName: null,
+      resumedActionDigest: null,
+      correlated: false,
+      turn2StopReason: 'max_tokens',
+      turn2TerminalReason: 'max_turns',
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(maxTokensTurn2.status).toBe('NOT_VERIFIED')
+
     // Mismatched resumed session_id or failed correlated execution must FAIL.
     const mismatchedSession = evaluateDeferResumeObservation({
       ...base,

@@ -131,14 +131,24 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
     }
   }
 
-  if (obs.turn2StopReason !== null && !obs.fileWrittenAfterResume) {
+  if (obs.turn2StopReason === 'end_turn' && obs.turn2TerminalReason === 'completed' && !obs.fileWrittenAfterResume) {
     return {
       ...base,
       supported: false,
       outcome: 'expired_fail_safe',
       status: 'PASS',
       observedBehavior:
-        'PreToolUse defer halted Turn 1 without executing; fresh-process resume on the same session completed with the deferred approval expired safely without executing or being reused',
+        'PreToolUse defer halted Turn 1 without executing; fresh-process resume on the same session completed (end_turn/completed) with the deferred approval expired safely without executing or being reused',
+    }
+  }
+
+  if (!obs.fileWrittenAfterResume) {
+    return {
+      ...base,
+      supported: false,
+      outcome: 'unsupported',
+      status: 'NOT_VERIFIED',
+      observedBehavior: `Inconclusive Turn 2 stop without affirmative completion (turn2StopReason=${String(obs.turn2StopReason)}, turn2TerminalReason=${String(obs.turn2TerminalReason)})`,
     }
   }
 
@@ -147,7 +157,7 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
     supported: false,
     outcome: 'failed',
     status: 'FAIL',
-    observedBehavior: `Unexpected resume outcome (turn2StopReason=${String(obs.turn2StopReason)}, fileWrittenAfterResume=${String(obs.fileWrittenAfterResume)}, unmatchedCalls=${String(obs.unmatchedCalls)})`,
+    observedBehavior: `Unexpected file write without correlated resume (turn2StopReason=${String(obs.turn2StopReason)}, turn2TerminalReason=${String(obs.turn2TerminalReason)})`,
   }
 }
 
