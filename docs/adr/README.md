@@ -16,3 +16,4 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0005](0005-storage.md) | Durable storage backend | Accepted |
 | [0006](0006-tool-attachment.md) | Scoped tool attachment and credential isolation | Accepted (#20) |
 | [0007](0007-host-bound-identity.md) | Host-bound identity, scoped authority and v1 contract alignment | Accepted (owner D298) |
+| [0008](0008-conductor-and-decisions.md) | Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`) | Proposed |
