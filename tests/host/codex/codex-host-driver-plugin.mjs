@@ -156,22 +156,41 @@ async function runScenarios(access, tracePath) {
     await client.session.query('get', { sessionId: sessionRef.id }),
     'get after approval',
   )
+  const historyPage = unwrapOk(
+    await client.session.query('history', { sessionId: sessionRef.id }),
+    'history after approval',
+  )
+  const completedTurnId = completedEv.execution?.turnId ?? completedEv.execution?.nativeExecutionId
+  const turnItems = historyPage.items.filter((item) => item.turnId === completedTurnId)
+
+  const pickStableReceipt = (r) => ({
+    requestId: r.requestId,
+    operation: r.operation,
+    payloadDigest: r.payloadDigest,
+    sessionId: r.sessionId ?? null,
+    createdAt: r.createdAt,
+    ...(r.created !== undefined ? { created: r.created } : {}),
+  })
 
   emit(tracePath, 'codex-host/approval-flow', {
     sessionId: sessionRef.id,
     nativeId: sessionRef.nativeId,
     createReplayedFirst: create1.replayed,
     createReplayedSecond: createRetry.replayed,
-    createSameRef: createRetry.created?.sessionRef?.id === sessionRef.id,
-    createNativeState: create1.created?.nativeState,
+    createStableFirst: pickStableReceipt(create1),
+    createStableRetry: pickStableReceipt(createRetry),
     sendReplayedFirst: send1.replayed,
     sendReplayedSecond: sendRetry.replayed,
+    sendStableFirst: pickStableReceipt(send1),
+    sendStableRetry: pickStableReceipt(sendRetry),
     approveLedgerState: approve1.state,
     closedStatus: closedEv.status,
     turnOutcome: completedEv.outcome,
     ownership: afterApproval.ownership,
     activity: afterApproval.activity,
     pendingCount: afterApproval.pendingRequests.length,
+    approvedAssistantReply: turnItems.find((i) => i.role === 'assistant')?.content ?? null,
+    approvedToolEntry: turnItems.find((i) => i.role === 'tool')?.content ?? null,
   })
 
   // (4a) Upstream RPC error carrying raw secret sentinel maps to structured v1 error without raw text.
@@ -181,18 +200,61 @@ async function runScenarios(access, tracePath) {
     content: 'RPC_ERROR_WITH_SENTINEL',
   })
 
-  // (4b) Scripted fake server crashes mid-turn (exit 1 + stderr sentinel) -> structured error, no raw text.
-  const disconnected = waitForEvent(
+  // (4b) Crash AFTER turn acceptance while turn is observed running: verifies disconnect handling
+  // clears active execution and marks activity unknown with zero raw upstream sentinel leaked.
+  const midTurnEvents = []
+  const disposeMidSub = client.session.subscribe({ providerInstanceId: PROVIDER_ID }, (ev) => {
+    midTurnEvents.push(ev)
+  })
+  const runningObserved = waitForEvent(
+    client,
+    { providerInstanceId: PROVIDER_ID, sessionId: sessionRef.id, kinds: ['session.observed'] },
+    (ev) => ev.kind === 'session.observed' && ev.observation.activity === 'running',
+  )
+  const midTurnDisconnected = waitForEvent(
+    client,
+    { providerInstanceId: PROVIDER_ID, kinds: ['provider.connectivity'] },
+    (ev) => ev.kind === 'provider.connectivity' && ev.connectivity === 'disconnected',
+  )
+  const midTurnSendRes = unwrapOk(
+    await client.session.command('send', {
+      sessionId: sessionRef.id,
+      requestId: 'codex-host-crash-after-start',
+      content: 'CRASH_AFTER_TURN_START',
+    }),
+    'send crash after turn start',
+  )
+  const runningEv = await runningObserved
+  await midTurnDisconnected
+  disposeMidSub()
+  const afterMidCrash = unwrapOk(
+    await client.session.query('get', { sessionId: sessionRef.id }),
+    'get after mid-turn crash',
+  )
+
+  // (4c) Reconnect on a fresh session and crash BEFORE RPC reply -> IN_DOUBT ledger state, no raw sentinel.
+  const create2 = unwrapOk(
+    await client.session.command('create', {
+      providerInstanceId: PROVIDER_ID,
+      requestId: 'codex-host-create-2',
+      title: 'codex-host-l2-session-2',
+    }),
+    'create 2 after reconnect',
+  )
+  const sessionRef2 = create2.created?.sessionRef
+  if (!sessionRef2) throw new Error('Expected created.sessionRef from create 2')
+
+  const preReplyDisconnected = waitForEvent(
     client,
     { providerInstanceId: PROVIDER_ID, kinds: ['provider.connectivity'] },
     (ev) => ev.kind === 'provider.connectivity' && ev.connectivity === 'disconnected',
   )
   const crashRes = await client.session.command('send', {
-    sessionId: sessionRef.id,
+    sessionId: sessionRef2.id,
     requestId: 'codex-host-crash-mid-turn',
     content: 'CRASH_BEFORE_REPLY',
   })
-  await disconnected
+  await preReplyDisconnected
   const crashStatus = unwrapOk(
     await client.session.query('commandStatus', { requestId: 'codex-host-crash-mid-turn' }),
     'commandStatus after crash',
@@ -200,10 +262,22 @@ async function runScenarios(access, tracePath) {
 
   emit(tracePath, 'codex-host/crash-and-errors', {
     rpcErrRes,
+    midTurnObservedActivity: runningEv.observation.activity,
+    midTurnSendState: midTurnSendRes.state,
+    afterMidCrashConnectivity: afterMidCrash.connectivity,
+    afterMidCrashActivity: afterMidCrash.activity,
+    afterMidCrashHasExecution: afterMidCrash.execution !== undefined,
     crashRes,
     crashLedgerState: crashStatus.state,
     crashLedgerError: crashStatus.error ?? null,
-    serialized: JSON.stringify({ rpcErrRes, crashRes, crashStatus }),
+    serialized: JSON.stringify({
+      rpcErrRes,
+      midTurnSendRes,
+      afterMidCrash,
+      midTurnEvents,
+      crashRes,
+      crashStatus,
+    }),
   })
   emit(tracePath, 'codex-host/done', { ok: true })
 }

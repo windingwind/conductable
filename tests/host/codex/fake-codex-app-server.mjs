@@ -83,13 +83,21 @@ function handleRequest(msg) {
     }
 
     if (text.includes('CRASH_BEFORE_REPLY')) {
-      process.stderr.write('RAW_UPSTREAM_CRASH_SENTINEL: simulated mid-turn app-server crash\n')
+      process.stderr.write('RAW_UPSTREAM_CRASH_SENTINEL: simulated pre-reply app-server crash\n')
       process.exit(1)
     }
 
     const turnId = `turn-scripted-${nextTurnSeq++}`
     thread.status = { type: 'active', activeFlags: [] }
     send({ id, result: { turn: { id: turnId, items: [], status: 'inProgress', error: null } } })
+
+    if (text.includes('CRASH_AFTER_TURN_START')) {
+      setTimeout(() => {
+        process.stderr.write('RAW_UPSTREAM_MID_TURN_CRASH_SENTINEL: simulated mid-turn app-server crash\n')
+        process.exit(1)
+      }, 150)
+      return
+    }
 
     if (text.includes('APPROVAL_FLOW')) {
       const serverReqId = nextServerReqId++

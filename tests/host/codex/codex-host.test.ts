@@ -132,8 +132,6 @@ describe('L2(codex): @conductable/provider-codex inside real DSH host (scripted 
       expect(approvalRec).toMatchObject({
         createReplayedFirst: false,
         createReplayedSecond: true,
-        createSameRef: true,
-        createNativeState: 'created',
         sendReplayedFirst: false,
         sendReplayedSecond: true,
         closedStatus: 'resolved',
@@ -141,19 +139,38 @@ describe('L2(codex): @conductable/provider-codex inside real DSH host (scripted 
         ownership: 'managed',
         activity: 'idle',
         pendingCount: 0,
+        approvedAssistantReply: 'APPROVED-DONE',
+        approvedToolEntry: 'conductable.conductable_send_message (completed)',
       })
+      expect(approvalRec?.['createStableFirst']).toMatchObject({
+        requestId: 'codex-host-create-1',
+        operation: 'create',
+        created: { nativeState: 'created' },
+      })
+      expect(approvalRec?.['createStableRetry']).toEqual(approvalRec?.['createStableFirst'])
+      expect(approvalRec?.['sendStableFirst']).toMatchObject({
+        requestId: 'codex-host-send-1',
+        operation: 'send',
+      })
+      expect(approvalRec?.['sendStableRetry']).toEqual(approvalRec?.['sendStableFirst'])
       expect(['dispatched', 'completed']).toContain(approvalRec?.['approveLedgerState'])
 
-      // (4) Fake server RPC error and mid-turn crash map to structured errors without raw upstream text.
+      // (4) Fake server RPC error, crash after turn acceptance, and crash before reply map cleanly without raw text.
       const errFlow = records.find((r) => r.event === 'codex-host/crash-and-errors')
       const serialized = String(errFlow?.['serialized'] ?? '')
       expect(serialized).not.toContain('RAW_UPSTREAM_RPC_SENTINEL_SECRET')
+      expect(serialized).not.toContain('RAW_UPSTREAM_MID_TURN_CRASH_SENTINEL')
       expect(serialized).not.toContain('RAW_UPSTREAM_CRASH_SENTINEL')
       expect(serialized).not.toContain('RAW_UPSTREAM_NOT_FOUND_SENTINEL')
       expect(errFlow?.['rpcErrRes']).toMatchObject({
         ok: true,
         value: { state: 'failed', error: { code: 'UNAVAILABLE' } },
       })
+      expect(errFlow?.['midTurnObservedActivity']).toBe('running')
+      expect(['dispatched', 'completed']).toContain(errFlow?.['midTurnSendState'])
+      expect(errFlow?.['afterMidCrashConnectivity']).toBe('disconnected')
+      expect(errFlow?.['afterMidCrashActivity']).toBe('unknown')
+      expect(errFlow?.['afterMidCrashHasExecution']).toBe(false)
       expect(errFlow?.['crashLedgerState']).toBe('in-doubt')
       expect(errFlow?.['crashLedgerError']).toMatchObject({ code: 'IN_DOUBT' })
     } finally {
