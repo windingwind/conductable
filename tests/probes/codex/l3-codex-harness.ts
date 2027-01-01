@@ -1,15 +1,15 @@
 /**
- * Local L3 Codex probe harness (directive §9).
+ * Local L3 Codex probe helpers backed by the shared `tests/probes/support` isolation and
+ * evidence writer (directive §9).
  *
- * Kept local under `tests/probes/codex/` until lane L9 publishes `tests/probes/support`.
  * Enforces isolated `CONDUCTABLE_TEST_CODEX_HOME` (never `~/.codex`), checks the pinned
- * `codex-cli 0.180.0` binary and login status, writes structured evidence + redacted traces
- * to `artifacts/evidence/PROV-02/<timestamp>/`, and spawns isolated Codex App Server processes.
+ * `codex-cli 0.180.0` binary and login status, writes uniform redacted evidence bundles via
+ * `writeProbeEvidence` to `artifacts/evidence/PROV-02/<timestamp>-<caseId>/`, and spawns
+ * isolated Codex App Server processes.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { relative, resolve } from 'node:path'
+import { existsSync, mkdirSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { nowIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
 import {
   asProviderInstanceId,
@@ -27,6 +27,12 @@ import {
   type TraceFrame,
 } from '../../../packages/provider-codex/src/index.js'
 import { projectTraceFrame, type RedactionContext } from '../../integration/codex/trace-redactor.js'
+import {
+  HarnessIsolationError,
+  resolveIsolatedHarnessHome,
+  writeProbeEvidence,
+  type WrittenProbeEvidence,
+} from '../support/index.js'
 
 /** Expected dedicated test Codex home path (never `~/.codex`). */
 export const DEFAULT_TEST_CODEX_HOME = '/Volumes/xyw/deepseek-harness/test-homes/codex'
@@ -35,7 +41,6 @@ export const DEFAULT_TEST_CODEX_HOME = '/Volumes/xyw/deepseek-harness/test-homes
 export const PINNED_CODEX_VERSION = 'codex-cli 0.180.0'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
-const EVIDENCE_BASE_DIR = resolve(REPO_ROOT, 'artifacts/evidence/PROV-02')
 
 /** Typed error thrown by L3 Codex probes on timeouts or missing invariants. */
 export class L3ProbeError extends Error {
@@ -82,7 +87,7 @@ export interface L3EvidenceInput {
   readonly notes: string
   readonly rawTraces?: readonly TraceFrame[]
   readonly redactionCtx?: RedactionContext
-  readonly baseDir?: string
+  readonly rootDir?: string
 }
 
 function readGitCommit(): string {
@@ -101,14 +106,6 @@ function readCodexVersion(): string | null {
   }
 }
 
-function safeRealpath(path: string): string {
-  try {
-    return realpathSync(path)
-  } catch {
-    return resolve(path)
-  }
-}
-
 /** Builds an isolated child environment pinned to `testCodexHome` without ambient API keys. */
 export function buildIsolatedCodexEnv(testCodexHome: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: testCodexHome }
@@ -124,19 +121,20 @@ export function formatProbeCommand(probeFile: string, testCodexHome: string | nu
     : `pnpm test:probes ${probeFile}`
 }
 
-/** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME`, rejecting unset, `null`, or `~/.codex` (including symlinks). */
+/** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME` via shared `tests/probes/support` isolation guards. */
 export function resolveDedicatedCodexHome(
   rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
 ): string | null {
   if (rawEnv === null || rawEnv === undefined) return null
-  const trimmed = rawEnv.trim()
-  if (!trimmed) return null
-  const resolved = resolve(trimmed)
-  const userCodexHome = resolve(homedir(), '.codex')
-  if (resolved === userCodexHome || safeRealpath(resolved) === safeRealpath(userCodexHome)) {
-    return null
+  try {
+    const res = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', {
+      CONDUCTABLE_TEST_CODEX_HOME: rawEnv,
+    })
+    return res.ok ? res.homeDir : null
+  } catch (err) {
+    if (err instanceof HarnessIsolationError) return null
+    throw err
   }
-  return resolved
 }
 
 /** Verifies dedicated `CONDUCTABLE_TEST_CODEX_HOME`, pinned Codex CLI version, and login state. */
@@ -276,59 +274,52 @@ export function verifyNativeApprovalPayloadAndDigest(
   }
 }
 
-/** Writes `manifest.json` and optional redacted `<caseId>.trace.jsonl` under `artifacts/evidence/PROV-02/<ts>/`. */
-export function writeL3Evidence(input: L3EvidenceInput): { readonly dir: string; readonly manifestPath: string } {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const baseDir = input.baseDir ?? EVIDENCE_BASE_DIR
-  const dir = resolve(baseDir, `${stamp}-${input.caseId}`)
-  mkdirSync(dir, { recursive: true })
-
-  const traceFiles: string[] = []
+/** Writes `manifest.json` and optional redacted `trace.jsonl` via shared `writeProbeEvidence`. */
+export function writeL3Evidence(input: L3EvidenceInput): WrittenProbeEvidence {
+  const redactionCtx: RedactionContext = input.redactionCtx ?? { secrets: [] }
+  const projectedTrace: Record<string, unknown>[] = []
   if (input.rawTraces && input.rawTraces.length > 0) {
-    const tracePath = resolve(dir, `${input.caseId}.trace.jsonl`)
-    const redactionCtx: RedactionContext = input.redactionCtx ?? { secrets: [] }
-    const projected = input.rawTraces
-      .map((frame) => projectTraceFrame(frame, redactionCtx))
-      .filter((frame): frame is Record<string, unknown> => frame !== null)
-    const lines = [
-      JSON.stringify({
-        meta: {
-          caseId: input.caseId,
-          codexVersion: input.versions.codex,
-          status: input.status,
-          recordedAt: new Date().toISOString(),
-        },
-      }),
-      ...projected.map((frame) => JSON.stringify(frame)),
-    ]
-    writeFileSync(tracePath, `${lines.join('\n')}\n`, 'utf8')
-    traceFiles.push(relative(REPO_ROOT, tracePath))
+    projectedTrace.push({
+      meta: {
+        caseId: input.caseId,
+        codexVersion: input.versions.codex,
+        status: input.status,
+      },
+    })
+    for (const frame of input.rawTraces) {
+      const projected = projectTraceFrame(frame, redactionCtx)
+      if (projected !== null) projectedTrace.push(projected)
+    }
   }
 
-  const manifestPath = resolve(dir, 'manifest.json')
-  const manifest = {
+  const credentialsPresent = input.status !== 'NOT_VERIFIED'
+  return writeProbeEvidence({
     requirement: 'R01',
-    test: 'PROV-02',
-    caseId: input.caseId,
+    testId: 'PROV-02',
+    caseSlug: input.caseId,
     status: input.status,
-    mode: 'real-l3',
-    conductableCommit: input.versions.conductableCommit,
-    versions: input.versions,
+    mode: 'real',
+    credentialsPresent,
+    models: credentialsPresent
+      ? [{ provider: 'codex', modelId: 'codex-app-server', kind: 'real' }]
+      : [],
+    command: input.command,
+    versions: {
+      node: input.versions.node,
+      codex: input.versions.codex,
+    },
+    gitCommit: input.versions.conductableCommit,
     environment: {
-      os: process.platform,
-      arch: process.arch,
-      node: process.version,
+      caseId: input.caseId,
       testCodexHome: input.testCodexHome,
     },
-    command: input.command,
     expected: input.expected,
     actual: input.actual,
-    trace: traceFiles,
     notes: input.notes,
-    recordedAt: new Date().toISOString(),
-  }
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
-  return { dir, manifestPath }
+    ...(projectedTrace.length > 0 ? { trace: projectedTrace } : {}),
+    redaction: { secrets: redactionCtx.secrets },
+    ...(input.rootDir !== undefined ? { rootDir: input.rootDir } : {}),
+  })
 }
 
 /** Awaits the first `RuntimeEventV1` of `kind` satisfying `predicate` within `timeoutMs`. */

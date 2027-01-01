@@ -103,7 +103,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
     const tmp = mkdtempSync(join(tmpdir(), 'conductable-l3-evidence-'))
     const secret = 'SENTINEL_L3_EVIDENCE_SECRET'
     try {
-      const { dir, manifestPath } = writeL3Evidence({
+      const { manifestPath, tracePath } = writeL3Evidence({
         caseId: 'l3-unit-check',
         status: 'NOT_VERIFIED',
         command: 'pnpm test:probes',
@@ -121,16 +121,21 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
           },
         ],
         redactionCtx: { secrets: [{ value: secret, label: 'L3_SECRET' }] },
-        baseDir: tmp,
+        rootDir: tmp,
       })
 
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
       expect(manifest['status']).toBe('NOT_VERIFIED')
       expect(manifest['test']).toBe('PROV-02')
+      expect(manifest['mode']).toBe('real')
+      expect(manifest['credentialsPresent']).toBe(false)
       expect(manifest['command']).toBe('pnpm test:probes')
-      expect(manifest['versions']).toMatchObject({ codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' })
+      expect(manifest['conductableCommit']).toBe('abc1234')
+      expect(manifest['versions']).toMatchObject({ codex: 'codex-cli 0.180.0' })
 
-      const traceRaw = readFileSync(join(dir, 'l3-unit-check.trace.jsonl'), 'utf8')
+      expect(tracePath).not.toBeNull()
+      if (!tracePath) throw new Error('expected tracePath')
+      const traceRaw = readFileSync(tracePath, 'utf8')
       expect(traceRaw).not.toContain(secret)
       expect(traceRaw).toContain('<REDACTED_L3_SECRET>')
     } finally {
