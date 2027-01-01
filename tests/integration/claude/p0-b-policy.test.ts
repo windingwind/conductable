@@ -2,6 +2,9 @@
  * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
  * CLI argument validation, and sentinel-secret redaction.
  */
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
 import type { RuntimeEventV1 } from '../../../packages/api-v1/src/session/index.js'
@@ -21,8 +24,12 @@ import {
   isPathInsideWorkspace,
   parseScenarioArg,
 } from './p0-b-policy.mjs'
-import { redactValue, summarizeMessage } from './p0-b-support.mjs'
+import { prepareProbeEnv, redactValue, summarizeMessage } from './p0-b-support.mjs'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
+import {
+  resolveClaudeProbeAuth,
+  writeClaudeMissingCredentialsEvidence,
+} from '../../probes/claude/evidence.js'
 
 async function runAdapterInterruptCase(mode: 'aborted_streaming' | 'max_tokens' | 'pipe_error') {
   let releaseTurn: (() => void) | null = null
@@ -331,5 +338,69 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
 
     const pipeError = await runAdapterInterruptCase('pipe_error')
     expect(pipeError).toEqual({ evidencePass: false, turnOutcome: 'failed', settledOutcome: 'in-doubt' })
+  })
+
+  it('credential isolation: empty HOME plus no explicit env yields NOT_VERIFIED and derives no CLAUDE_CONFIG_DIR', async () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'claude-empty-home-'))
+    const authDir = mkdtempSync(join(tmpdir(), 'claude-explicit-home-'))
+    const tmpEvidenceRoot = mkdtempSync(join(tmpdir(), 'claude-not-verified-'))
+    const saved = {
+      HOME: process.env['HOME'],
+      ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+      CLAUDE_CONFIG_DIR: process.env['CLAUDE_CONFIG_DIR'],
+      CONDUCTABLE_TEST_CLAUDE_HOME: process.env['CONDUCTABLE_TEST_CLAUDE_HOME'],
+    }
+    try {
+      // 1. resolveClaudeProbeAuth never derives a path under HOME.
+      expect(resolveClaudeProbeAuth({ HOME: emptyHome })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+      expect(resolveClaudeProbeAuth({ HOME: '' })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+
+      // 2. Missing credentials evidence records NOT_VERIFIED.
+      const written = writeClaudeMissingCredentialsEvidence('empty-home-guard', tmpEvidenceRoot)
+      const manifest = JSON.parse(readFileSync(written.manifestPath, 'utf8')) as { status?: string }
+      expect(manifest.status).toBe('NOT_VERIFIED')
+
+      // 3. prepareProbeEnv fails closed when no explicit env var is provided.
+      expect(() => prepareProbeEnv({ HOME: emptyHome })).toThrow(/ANTHROPIC_API_KEY/)
+
+      // 4. tests/smoke/claude.mjs returns NOT_VERIFIED and leaves CLAUDE_CONFIG_DIR unset.
+      process.env['HOME'] = emptyHome
+      delete process.env['ANTHROPIC_API_KEY']
+      delete process.env['CLAUDE_CONFIG_DIR']
+      delete process.env['CONDUCTABLE_TEST_CLAUDE_HOME']
+      const smokeDriver = (await import('../../smoke/claude.mjs')) as {
+        run: () => Promise<{ status: string; notes?: string }>
+      }
+      const smokeRes = await smokeDriver.run()
+      expect(smokeRes.status).toBe('NOT_VERIFIED')
+      expect(process.env['CLAUDE_CONFIG_DIR']).toBeUndefined()
+
+      // 5. Explicit CONDUCTABLE_TEST_CLAUDE_HOME is honored when authenticated.
+      writeFileSync(join(authDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+      expect(resolveClaudeProbeAuth({ HOME: emptyHome, CONDUCTABLE_TEST_CLAUDE_HOME: authDir })).toEqual({
+        hasCredentials: true,
+        configDir: authDir,
+        authMode: 'config-dir',
+      })
+      expect(prepareProbeEnv({ HOME: emptyHome, CONDUCTABLE_TEST_CLAUDE_HOME: authDir })['CLAUDE_CONFIG_DIR']).toBe(
+        authDir,
+      )
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      rmSync(emptyHome, { recursive: true, force: true })
+      rmSync(authDir, { recursive: true, force: true })
+      rmSync(tmpEvidenceRoot, { recursive: true, force: true })
+    }
   })
 })

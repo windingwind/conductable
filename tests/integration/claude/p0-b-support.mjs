@@ -22,7 +22,6 @@ export const TMP_ROOT = join(REPO_ROOT, 'artifacts/tmp/p0-b-claude')
 export const STAGED_TRACE_DIR = join(TMP_ROOT, 'traces')
 
 const HOME = homedir()
-const DEFAULT_CONFIG_DIR = join(HOME, '.claude-rai')
 /** Model used for real P0-B probe turns (overridable via CONDUCTABLE_CLAUDE_PROBE_MODEL). */
 export const PROBE_MODEL = process.env.CONDUCTABLE_CLAUDE_PROBE_MODEL || 'claude-haiku-4-5-20251001'
 
@@ -34,14 +33,27 @@ export async function loadPinnedSdk() {
   return { sdk, z }
 }
 
-/** Build subprocess env and align process.env.CLAUDE_CONFIG_DIR for in-process history APIs. */
-export function prepareProbeEnv() {
-  const configDir = process.env.CLAUDE_CONFIG_DIR || DEFAULT_CONFIG_DIR
-  if (!process.env.ANTHROPIC_API_KEY && !process.env.CLAUDE_CONFIG_DIR) {
-    process.env.CLAUDE_CONFIG_DIR = configDir
+/**
+ * Build subprocess env from explicit Claude auth env vars only (`ANTHROPIC_API_KEY`,
+ * `CLAUDE_CONFIG_DIR`, or `CONDUCTABLE_TEST_CLAUDE_HOME`). Never derives a default path under HOME.
+ */
+export function prepareProbeEnv(baseEnv = process.env) {
+  const apiKey = typeof baseEnv.ANTHROPIC_API_KEY === 'string' ? baseEnv.ANTHROPIC_API_KEY.trim() : ''
+  const configDir =
+    (typeof baseEnv.CLAUDE_CONFIG_DIR === 'string' ? baseEnv.CLAUDE_CONFIG_DIR.trim() : '') ||
+    (typeof baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME === 'string' ? baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME.trim() : '')
+  if (!apiKey && !configDir) {
+    throw new Error(
+      'Missing Claude credentials: set ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME (a dedicated Claude config dir).',
+    )
   }
-  const env = { ...process.env }
-  if (!env.ANTHROPIC_API_KEY) env.CLAUDE_CONFIG_DIR = configDir
+  const env = { ...baseEnv }
+  if (configDir) {
+    env.CLAUDE_CONFIG_DIR = configDir
+    if (baseEnv === process.env && !process.env.CLAUDE_CONFIG_DIR) {
+      process.env.CLAUDE_CONFIG_DIR = configDir
+    }
+  }
   return env
 }
 

@@ -3,7 +3,6 @@
  * evidence writers (`artifacts/evidence/PROV-03/<timestamp>-<probe>/manifest.json`).
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../../packages/provider-claude/src/index.js'
 import {
@@ -101,15 +100,24 @@ export function hasClaudeConfigAuth(configDir: string): boolean {
   return false
 }
 
-/** Resolves Claude credentials from `ANTHROPIC_API_KEY`, `CLAUDE_CONFIG_DIR`, or `~/.claude-rai`. */
+function readTrimmedEnv(baseEnv: Readonly<Record<string, string | undefined>>, key: string): string {
+  const raw = baseEnv[key]
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+/**
+ * Resolves Claude credentials strictly from explicit `ANTHROPIC_API_KEY`, `CLAUDE_CONFIG_DIR`,
+ * or `CONDUCTABLE_TEST_CLAUDE_HOME`. Never derives a default path under `HOME`.
+ */
 export function resolveClaudeProbeAuth(
   baseEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): ClaudeProbeAuth {
-  const configuredDir = baseEnv['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude-rai')
-  if (hasClaudeConfigAuth(configuredDir)) {
+  const configuredDir =
+    readTrimmedEnv(baseEnv, 'CLAUDE_CONFIG_DIR') || readTrimmedEnv(baseEnv, 'CONDUCTABLE_TEST_CLAUDE_HOME')
+  if (configuredDir.length > 0 && hasClaudeConfigAuth(configuredDir)) {
     return { hasCredentials: true, configDir: configuredDir, authMode: 'config-dir' }
   }
-  if (hasNonEmptyString(baseEnv['ANTHROPIC_API_KEY'])) {
+  if (readTrimmedEnv(baseEnv, 'ANTHROPIC_API_KEY').length > 0) {
     return { hasCredentials: true, configDir: null, authMode: 'api-key' }
   }
   return { hasCredentials: false, configDir: null, authMode: 'none' }
@@ -145,7 +153,7 @@ export function writeClaudeProbeEvidence(
 }
 
 /** Records a `NOT_VERIFIED` PROV-03 evidence bundle via shared `tests/probes/support` when credentials are absent. */
-export function writeClaudeMissingCredentialsEvidence(probeName: string): WrittenProbeEvidence {
+export function writeClaudeMissingCredentialsEvidence(probeName: string, rootDir?: string): WrittenProbeEvidence {
   return writeMissingCredentialsEvidence({
     requirement: 'R01',
     testId: 'PROV-03',
@@ -154,8 +162,9 @@ export function writeClaudeMissingCredentialsEvidence(probeName: string): Writte
     versions: CLAUDE_PROBE_VERSIONS,
     models: [{ provider: 'claude', modelId: CLAUDE_PROBE_MODEL, kind: 'real' }],
     expected: `Real Claude Code L3 probe "${probeName}" passes`,
-    actual: 'No ANTHROPIC_API_KEY or authenticated CLAUDE_CONFIG_DIR (~/.claude-rai) available on this runner',
+    actual: 'No ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME (a dedicated Claude config dir) available on this runner',
     environment: { authMode: 'none', probe: probeName },
-    reason: 'Directive §9: missing credentials must record NOT_VERIFIED, never PASS.',
+    reason: 'Missing credentials: set ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME (NOT_VERIFIED, never PASS).',
+    ...(rootDir ? { rootDir } : {}),
   })
 }

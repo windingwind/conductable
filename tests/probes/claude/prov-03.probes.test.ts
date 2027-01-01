@@ -114,6 +114,29 @@ function recordMissingCredentials(probeName: string): void {
 }
 
 describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
+  it('returns NOT_VERIFIED and derives no CLAUDE_CONFIG_DIR when HOME is empty and no explicit env is set', () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'claude-empty-home-'))
+    const tmpEvidenceRoot = mkdtempSync(join(tmpdir(), 'claude-no-env-evidence-'))
+    try {
+      expect(resolveClaudeProbeAuth({ HOME: emptyHome })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+      expect(resolveClaudeProbeAuth({ HOME: '' })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+      const written = writeClaudeMissingCredentialsEvidence('no-env-guard', tmpEvidenceRoot)
+      const manifest = JSON.parse(readFileSync(written.manifestPath, 'utf8')) as { status?: string }
+      expect(manifest.status).toBe('NOT_VERIFIED')
+    } finally {
+      rmSync(emptyHome, { recursive: true, force: true })
+      rmSync(tmpEvidenceRoot, { recursive: true, force: true })
+    }
+  })
+
   it('treats a fresh empty CLAUDE_CONFIG_DIR and empty JSON .credentials.json without API key as unauthenticated (NOT_VERIFIED, never PASS)', () => {
     const emptyDir = mkdtempSync(join(tmpdir(), 'claude-empty-config-'))
     try {

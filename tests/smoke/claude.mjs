@@ -6,8 +6,6 @@
  * separate-process restart with non-trivial recall. Never touches `~/.dsh`.
  */
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../packages/provider-claude/lib/index.js'
 import { runProv03Smoke } from '../integration/claude/prov-03-smoke.mjs'
 
@@ -19,15 +17,17 @@ export const test = 'PROV-03'
 
 /** Executes the real PROV-03 smoke flow and returns a structured smoke result. */
 export async function run() {
-  const configDir = process.env['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude-rai')
-  const hasCreds = Boolean(process.env['ANTHROPIC_API_KEY']) || existsSync(configDir)
+  const apiKey = process.env['ANTHROPIC_API_KEY']?.trim() ?? ''
+  const configDir =
+    process.env['CLAUDE_CONFIG_DIR']?.trim() || process.env['CONDUCTABLE_TEST_CLAUDE_HOME']?.trim() || ''
+  const hasCreds = apiKey.length > 0 || (configDir.length > 0 && existsSync(configDir))
   if (!hasCreds) {
     return {
       status: 'NOT_VERIFIED',
       expected: 'Real Claude Code session executes preset, MCP, approval, interrupt, and real process restart recall',
-      actual: 'No ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR slot available on this runner',
+      actual: 'No ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME available on this runner',
       versions: { claudeRuntime: CLAUDE_RUNTIME_VERSION },
-      notes: 'Provide ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR (e.g. agent-deck claude-rai) to run PROV-03.',
+      notes: 'Provide ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME (a dedicated Claude config dir) to run PROV-03.',
     }
   }
 
