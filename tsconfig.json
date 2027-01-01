@@ -11,6 +11,9 @@
       "path": "./packages/channel-discord"
     },
     {
+      "path": "./packages/channel-feishu"
+    },
+    {
       "path": "./packages/channel-telegram"
     },
     {
