@@ -49,6 +49,33 @@ class SimulatedTransportDropError extends Error {
 }
 
 const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
+const SQLITE_VERSION = process.versions['sqlite'] ?? 'unknown'
+
+async function withMessagingEvidence(
+  spec: { readonly testId: string; readonly expected: string; readonly notes: string },
+  run: () => Promise<Record<string, unknown>>,
+): Promise<void> {
+  let actual: Record<string, unknown> = {}
+  let failure: string | null = null
+  try {
+    actual = await run()
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err)
+    throw err
+  } finally {
+    writeProbeEvidence({
+      requirement: 'R03',
+      testId: spec.testId,
+      status: failure === null ? 'PASS' : 'FAIL',
+      mode: 'deterministic',
+      command: 'corepack pnpm@11.28.5 test:contract',
+      versions: { node: process.version, sqlite: SQLITE_VERSION },
+      expected: spec.expected,
+      actual: failure === null ? actual : { error: failure },
+      notes: spec.notes,
+    })
+  }
+}
 
 function setupStandaloneMessaging(options?: {
   clock?: () => number
@@ -78,7 +105,14 @@ function setupStandaloneMessaging(options?: {
 
 describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
   it('MSG-01: validates strict inputs, creates 0600 DB files, canonicalizes JSON idempotency, enforces explicit ack, and streams inbox subscriptions', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-mode-'))
+    await withMessagingEvidence(
+      {
+        testId: 'MSG-01',
+        expected: 'strict input validation, 0600 DBs, canonical JSON idempotency, explicit ack processed transition, cursor-paged inbox and replay subscriptions',
+        notes: 'Deterministic contract suite for @conductable/messaging (MSG-01).',
+      },
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-mode-'))
     const filePath = join(dir, 'msg.sqlite')
     const fileDb = openMessagingDb(filePath)
     try {
@@ -244,24 +278,23 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       expect(page1.items).toHaveLength(1)
       expect(page1.nextCursor).toBeDefined()
 
-      writeProbeEvidence({
-        requirement: 'R03',
-        testId: 'MSG-01',
-        status: 'PASS',
-        mode: 'deterministic',
-        command: 'corepack pnpm@11.28.5 test:contract',
-        versions: { node: process.version, sqlite: 'node:sqlite' },
-        expected: 'strict input validation, 0600 DBs, canonical JSON idempotency, explicit ack processed transition, cursor-paged inbox and replay subscriptions',
-        actual: { liveEvents: liveEvents.length, replayedEvents: replayedEvents.length, cursorPaged: true },
-        notes: 'Deterministic contract suite for @conductable/messaging (MSG-01).',
-      })
+      return { liveEvents: liveEvents.length, replayedEvents: replayedEvents.length, cursorPaged: true }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('MSG-02 & M5: parks lost-receipt exceptions in IN_DOUBT, settles per-member batches atomically, reconciles independently with timeout/isolation', async () => {
-    let now = 1_000
+    await withMessagingEvidence(
+      {
+        testId: 'MSG-02',
+        expected: 'lost-receipt exceptions park IN_DOUBT, atomic per-member batch settlement, independent bounded reconciliation with failure isolation',
+        notes: 'Deterministic contract suite for @conductable/messaging (MSG-02).',
+      },
+      async () => {
+        let now = 1_000
     const deliveredLog: OutboundDeliveryV1[] = []
     let mode: 'throw_after_effect' | 'retryable_fail' | 'ok' | 'partial' | 'omit_peer' = 'throw_after_effect'
     let externalEffects = 0
@@ -527,20 +560,12 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         iso.db.close()
       }
 
-      writeProbeEvidence({
-        requirement: 'R03',
-        testId: 'MSG-02',
-        status: 'PASS',
-        mode: 'deterministic',
-        command: 'corepack pnpm@11.28.5 test:contract',
-        versions: { node: process.version, sqlite: 'node:sqlite' },
-        expected: 'lost-receipt exceptions park IN_DOUBT, atomic per-member batch settlement, independent bounded reconciliation with failure isolation',
-        actual: { reconciledIsolatedCount: 1, inDoubtPreserved: true, batchSettledPerMember: true },
-        notes: 'Deterministic contract suite for @conductable/messaging (MSG-02).',
-      })
+      return { reconciledIsolatedCount: 1, inDoubtPreserved: true, batchSettledPerMember: true }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('M6 (default resolver) & plugin apply(): defers missing transport until registration, and plugin drives live reconcile', async () => {
