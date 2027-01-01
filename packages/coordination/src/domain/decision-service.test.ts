@@ -434,4 +434,68 @@ describe('DecisionService (DEC-01..03)', () => {
       repo.close()
     }
   })
+
+  it('rejects fabricated requestDecision via verifyNativeRequest and gates policy autoDecision by authority', async () => {
+    const repo = new InMemoryDecisionRepository()
+    const svc = createDecisionService({
+      repository: repo,
+      clock: () => T0,
+      verifyNativeRequest: async input =>
+        input.nativeRequestId === 'nr-real'
+          ? ok(undefined)
+          : fail(conductableError('NOT_FOUND', 'No matching open native request')),
+    })
+    const autoPolId = asEscalationPolicyId('pol-auto')
+    const disposePol = svc.registerPolicy({
+      id: autoPolId,
+      evaluate: () => ({
+        route: [{ stageIndex: 0, approverId: LEAD_P, kind: 'conductor', policyRef: autoPolId }],
+        autoDecision: { action: 'approve', reason: 'low-risk read' },
+        reason: 'low-risk auto-approve',
+      }),
+    })
+    const deniedAutoPrincipal: AccessPrincipalV1 = {
+      ...makePrincipal(WORKER_P, 'ns_w_no_auto').principal,
+      authorize: async req =>
+        req.action === 'coordination.decision.autoApprove'
+          ? fail(conductableError('FORBIDDEN', 'auto-approve not granted'))
+          : ok(undefined),
+    }
+
+    try {
+      const view = svc.openView(deniedAutoPrincipal)
+      // Fabricated nativeRequestId rejected before creating any Decision.
+      const fakeRes = await view.command('requestDecision', {
+        requestId: asRequestId('req-fake'),
+        target: TARGET,
+        nativeRequestId: 'nr-fabricated',
+        actionDigest: 'sha256:x',
+        sessionGeneration: 1,
+        scopeId: SCOPE,
+        expiresAt: EXP,
+      })
+      expect(fakeRes.ok).toBe(false)
+      if (!fakeRes.ok) expect(fakeRes.error.code).toBe('NOT_FOUND')
+
+      // Real native request with unauthorized autoDecision fails closed to 'pending' (no outbox).
+      const realRes = await view.command('requestDecision', {
+        requestId: asRequestId('req-real'),
+        target: TARGET,
+        nativeRequestId: 'nr-real',
+        actionDigest: 'sha256:x',
+        sessionGeneration: 1,
+        scopeId: SCOPE,
+        expiresAt: EXP,
+      })
+      expect(realRes.ok).toBe(true)
+      if (realRes.ok) {
+        expect(realRes.value.decision.status).toBe('pending')
+        expect(realRes.value.decision.applyState).toBe('not-applied')
+        expect(repo.listPendingOutbox()).toHaveLength(0)
+      }
+    } finally {
+      disposePol()
+      repo.close()
+    }
+  })
 })

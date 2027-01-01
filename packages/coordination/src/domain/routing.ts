@@ -30,6 +30,8 @@ export function deterministicApplyRequestId(decisionId: DecisionId, revision: Re
 export interface EvaluatedRoute {
   /** Ordered escalation stages. */
   readonly route: readonly DecisionRouteStageV1[]
+  /** Optional deterministic low-risk auto-decision returned by the policy. */
+  readonly autoDecision?: import('@conductable/api-v1/session').RequestDecisionV1
   /** Deterministic explanation stored alongside the Decision. */
   readonly explanation: DecisionRouteExplanationV1
 }
@@ -70,7 +72,11 @@ export class EscalationPolicyRegistry {
       ...(input.domain !== undefined ? { domain: input.domain } : {}),
       reason: result.reason,
     }
-    return { route: result.route, explanation }
+    return {
+      route: result.route,
+      ...(result.autoDecision !== undefined ? { autoDecision: result.autoDecision } : {}),
+      explanation,
+    }
   }
 
   /** Clears all registered policies on service disposal. */

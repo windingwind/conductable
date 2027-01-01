@@ -278,6 +278,14 @@ export class SqliteDecisionRepository implements DecisionRepository {
       this.db
         .prepare('INSERT INTO decision_ledger (namespace, request_id, payload_digest, decision_id) VALUES (?, ?, ?, ?)')
         .run(input.ledger.namespace, input.ledger.requestId, input.ledger.payloadDigest, input.decision.id)
+      if (input.outbox) {
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO decision_outbox (decision_id, apply_request_id, approver_namespace, created_at)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(input.outbox.decisionId, input.outbox.applyRequestId, input.outbox.approverNamespace, input.outbox.createdAt)
+      }
       return ok({ decision: input.decision, replayed: false })
     })
   }

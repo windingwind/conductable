@@ -42,10 +42,20 @@ import type { RuntimeEventV1, SessionClientV1 } from '@conductable/api-v1/sessio
 import type { DecisionRepository } from '../infra/decision-repository.js'
 import { deterministicApplyRequestId, EscalationPolicyRegistry } from './routing.js'
 
+/** Live native-request verifier port preventing fabricated Decisions for absent/other-session requests. */
+export type NativeRequestVerifier = (input: {
+  readonly target: DecisionV1['target']
+  readonly nativeRequestId: string
+  readonly actionDigest: string
+  readonly sessionGeneration: number
+}) => Promise<ResultV1<void>>
+
 /** Configuration options for `createDecisionService`. */
 export interface DecisionServiceOptions {
   /** Durable Decision repository (`SqliteDecisionRepository` in production, `InMemoryDecisionRepository` in tests). */
   readonly repository: DecisionRepository
+  /** Optional live native-request verifier (recommended in production host wiring). */
+  readonly verifyNativeRequest?: NativeRequestVerifier
   /** Optional injected wall-clock ISO timestamp source. */
   readonly clock?: () => IsoTimestamp
   /** Optional injected DecisionId generator. */
@@ -131,6 +141,7 @@ async function computeDigest(op: string, input: { readonly requestId: string }):
 
 class DecisionRuntime {
   private readonly repo: DecisionRepository
+  private readonly verifyNativeRequest: NativeRequestVerifier | undefined
   private readonly clock: () => IsoTimestamp
   private readonly idGen: () => DecisionId
   private readonly warn: (msg: string) => void
@@ -140,6 +151,7 @@ class DecisionRuntime {
 
   constructor(options: DecisionServiceOptions) {
     this.repo = options.repository
+    this.verifyNativeRequest = options.verifyNativeRequest
     this.clock = options.clock ?? (() => new Date().toISOString() as IsoTimestamp)
     this.idGen = options.idGenerator ?? (() => asDecisionId(`dec_${randomUUID()}`))
     this.warn = options.warn ?? (() => {})
@@ -273,6 +285,15 @@ class DecisionRuntime {
 
     const auth = await principal.authorize({ action: 'coordination.decision.request', scopeId: v.scopeId, resourceRef: v.target.id })
     if (!auth.ok) return auth
+    if (this.verifyNativeRequest) {
+      const verified = await this.verifyNativeRequest({
+        target: v.target,
+        nativeRequestId: v.nativeRequestId,
+        actionDigest: v.actionDigest,
+        sessionGeneration: v.sessionGeneration,
+      })
+      if (!verified.ok) return verified
+    }
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
@@ -292,7 +313,18 @@ class DecisionRuntime {
       return fail(toConductableError(err))
     }
 
+    let autoDecision = evaluated.autoDecision
+    if (autoDecision !== undefined) {
+      const autoAuth = await principal.authorize({
+        action: 'coordination.decision.autoApprove',
+        scopeId: v.scopeId,
+        resourceRef: v.target.id,
+      })
+      if (!autoAuth.ok) autoDecision = undefined
+    }
+
     const now = this.clock()
+    const autoStatus = autoDecision ? (autoDecision.action === 'deny' ? 'denied' : 'approved') : 'pending'
     const decision: DecisionV1 = {
       id,
       requester,
@@ -305,8 +337,8 @@ class DecisionRuntime {
       currentStage: 0,
       revision: 0 as Revision,
       expiresAt: v.expiresAt,
-      status: 'pending',
-      applyState: 'not-applied',
+      status: autoStatus,
+      applyState: autoDecision ? 'pending' : 'not-applied',
       ...(v.domain !== undefined ? { domain: v.domain } : {}),
       ...(v.taskId !== undefined ? { taskId: v.taskId } : {}),
       ...(v.assignmentId !== undefined ? { assignmentId: v.assignmentId } : {}),
@@ -314,12 +346,23 @@ class DecisionRuntime {
       ...(v.attemptId !== undefined ? { attemptId: v.attemptId } : {}),
       createdAt: now,
       updatedAt: now,
+      ...(autoDecision ? { decidedBy: requester, decidedAt: now, decision: autoDecision } : {}),
     }
 
     const res = this.repo.createDecisionAtomic({
       decision,
       explanation: evaluated.explanation,
       ledger: { namespace: principal.namespace, requestId: v.requestId, payloadDigest: digest.value },
+      ...(autoDecision
+        ? {
+            outbox: {
+              decisionId: id,
+              applyRequestId: deterministicApplyRequestId(id, 0 as Revision),
+              approverNamespace: principal.namespace,
+              createdAt: now,
+            },
+          }
+        : {}),
     })
     if (res.ok && !res.value.replayed && res.value.decision.id === id) {
       this.emit({ ...this.nextBase(res.value.decision), kind: 'decision.opened', decision: res.value.decision }, decision.scopeId)

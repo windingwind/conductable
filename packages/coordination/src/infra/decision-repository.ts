@@ -57,6 +57,8 @@ export interface CreateDecisionAtomicInput {
   readonly explanation: DecisionRouteExplanationV1
   /** Caller-scoped idempotency ledger write. */
   readonly ledger: DecisionLedgerWrite
+  /** Optional apply outbox row when a deterministic policy auto-decides on creation. */
+  readonly outbox?: DecisionOutboxEntry
 }
 
 /** Input for atomically updating a Decision under `revision` CAS + optional outbox enqueue. */
@@ -220,6 +222,7 @@ export class InMemoryDecisionRepository implements DecisionRepository {
       payloadDigest: input.ledger.payloadDigest,
       decisionId: input.decision.id,
     })
+    if (input.outbox) this.outbox.set(input.decision.id, input.outbox)
     return ok({ decision: input.decision, replayed: false })
   }
 
