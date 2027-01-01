@@ -597,6 +597,11 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         session.activity = 'unknown'
         delete session.execution
       }
+      this.emit({
+        kind: 'session.observed',
+        sessionRef: session.ref,
+        observation: this.observe(session, 'native-event', 'authoritative'),
+      })
     }
     this.emit({ kind: 'provider.connectivity', connectivity: 'disconnected', reason })
   }
