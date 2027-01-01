@@ -53,7 +53,7 @@ import {
   type RevokeInputV1,
   type ScopeId,
 } from '@conductable/api-v1/organization'
-import { evaluateAuthority } from '../domain/authority.js'
+import { evaluateAuthority, grantMatches } from '../domain/authority.js'
 import { OrganizationError } from '../domain/errors.js'
 import { resolveReportRecipients, scopeLineage } from '../domain/graph.js'
 import {
@@ -216,6 +216,7 @@ async function authorizeGrantRevoke(
 ): Promise<ResultV1<void>> {
   const grant = state.repository.getGrant(grantId)
   if (!grant) return fail(conductableError('FORBIDDEN', 'not authorized to revoke grant'))
+  if (grant.effect === 'deny') return fail(conductableError('FORBIDDEN', 'only the owner may revoke deny grants'))
   const revokeAuth = await principal.authorize({
     action: 'organization.grant.revoke',
     scopeId: grant.scopeId,
@@ -226,6 +227,27 @@ async function authorizeGrantRevoke(
     return principal.authorize({ action: 'organization.delegateGrant', scopeId: grant.scopeId })
   }
   return revokeAuth
+}
+
+function maxCoveringGrantExpiry(
+  grants: readonly ReturnType<OrganizationRepository['listGrants']>[number][],
+  actorId: ParticipantId,
+  action: string,
+  lineage: readonly ScopeId[],
+  resourceRef: string,
+  now: number,
+): { readonly covered: false } | { readonly covered: true; readonly maxExpiryMs: number } {
+  const covering = grants.filter(
+    g => g.effect === 'allow' && grantMatches(g, actorId, action, lineage, resourceRef, now),
+  )
+  if (covering.length === 0) return { covered: false }
+  let maxExpiryMs = -Infinity
+  for (const g of covering) {
+    if (g.expiresAt === undefined) return { covered: true, maxExpiryMs: Infinity }
+    const exp = Date.parse(g.expiresAt)
+    if (exp > maxExpiryMs) maxExpiryMs = exp
+  }
+  return { covered: true, maxExpiryMs }
 }
 
 async function authorizeNonOwnerGrantEdit(
@@ -243,13 +265,30 @@ async function authorizeNonOwnerGrantEdit(
   if (!ref || ref.includes('*')) {
     return fail(conductableError('FORBIDDEN', 'non-owner delegation requires a concrete non-wildcard resourceRef'))
   }
+  const now = state.now()
   const expMs = edit.expiresAt ? Date.parse(edit.expiresAt) : Number.NaN
-  if (!Number.isFinite(expMs) || expMs <= state.now()) {
+  if (!Number.isFinite(expMs) || expMs <= now) {
     return fail(conductableError('FORBIDDEN', 'non-owner delegation requires a future expiresAt'))
   }
   const delAuth = await principal.authorize({ action: 'organization.delegateGrant', scopeId, resourceRef: ref })
   if (!delAuth.ok) return delAuth
-  return principal.authorize({ action: edit.capability, scopeId, resourceRef: ref })
+  const capAuth = await principal.authorize({ action: edit.capability, scopeId, resourceRef: ref })
+  if (!capAuth.ok) return capAuth
+
+  const actorId = actorIdOf(principal.subject)
+  const scopes = new Map(state.repository.listScopes().map(s => [s.id, s]))
+  const lineage = scopeLineage(scopes, scopeId)
+  const actorGrants = state.repository.listGrants({ principalId: actorId })
+
+  const delBound = maxCoveringGrantExpiry(actorGrants, actorId, 'organization.delegateGrant', lineage, ref, now)
+  if (!delBound.covered || expMs > delBound.maxExpiryMs) {
+    return fail(conductableError('FORBIDDEN', 'delegated grant cannot exceed delegator delegateGrant expiry'))
+  }
+  const capBound = maxCoveringGrantExpiry(actorGrants, actorId, edit.capability, lineage, ref, now)
+  if (!capBound.covered || expMs > capBound.maxExpiryMs) {
+    return fail(conductableError('FORBIDDEN', 'delegated grant cannot exceed delegator capability expiry'))
+  }
+  return ok(undefined)
 }
 
 async function authorizeCommit(state: RuntimeState, principal: AccessPrincipalV1, input: CommitInputV1): Promise<ResultV1<void>> {

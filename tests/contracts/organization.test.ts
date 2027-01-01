@@ -600,6 +600,119 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(
         unwrapOk(await worker.query('explainAuthority', { action: 'coordination.task.read', scopeId: 's_proj', resourceRef: 'task:t_1' })).allowed,
       ).toBe(false)
+
+      // Non-owner CANNOT revoke an owner-issued deny grant
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('w2-owner-deny-grant'),
+          changes: [{ kind: 'grantCapability', id: 'g_owner_deny', principalId: 'p_cleaner', capability: 'messaging.send', scopeId: 's_proj', effect: 'deny' }],
+        }),
+      )
+      const revokeDeny = await cleaner.command('revoke', {
+        requestId: asRequestId('w2-cleaner-rev-deny'),
+        target: { kind: 'grant', grantId: 'g_owner_deny' },
+      })
+      expect(revokeDeny.ok).toBe(false)
+      if (!revokeDeny.ok) expect(revokeDeny.error.code).toBe('FORBIDDEN')
+
+      // Delegation expiry cap (ADR-0007 §6): cannot outlive delegator's covering capability or delegateGrant expiry
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('w2-temp-cap-setup'),
+          changes: [
+            { kind: 'createParticipant', id: 'p_temp_del', participantKind: 'agent', name: 'Temp Delegator' },
+            { kind: 'grantCapability', principalId: 'p_temp_del', capability: 'organization.commit', scopeId: 's_proj' },
+            { kind: 'grantCapability', principalId: 'p_temp_del', capability: 'organization.delegateGrant', scopeId: 's_proj', expiresAt: toIsoTimestamp(now + 20_000) },
+            { kind: 'grantCapability', principalId: 'p_temp_del', capability: 'deploy', scopeId: 's_proj', resourceRef: 'repo:x', expiresAt: toIsoTimestamp(now + 30_000) },
+          ],
+        }),
+      )
+      const tempBind = unwrapOk(await owner.command('bindEndpoint', { requestId: asRequestId('w2-bind-temp'), participantId: 'p_temp_del', endpointRef: 'dsh:temp-del-1' }))
+      tokens.set('tok-temp', { endpointRef: 'dsh:temp-del-1', epoch: tempBind.epoch })
+      const tempDel = unwrapOk(await access.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-temp' })).organization
+
+      const exceedDelExp = await tempDel.command('commit', {
+        requestId: asRequestId('w2-exceed-del-exp'),
+        changes: [{
+          kind: 'grantCapability',
+          principalId: 'p_worker',
+          capability: 'deploy',
+          scopeId: 's_proj',
+          resourceRef: 'repo:x',
+          expiresAt: toIsoTimestamp(now + 25_000),
+        }],
+      })
+      expect(exceedDelExp.ok).toBe(false)
+      if (!exceedDelExp.ok) expect(exceedDelExp.error.code).toBe('FORBIDDEN')
+
+      const withinBothExp = unwrapOk(
+        await tempDel.command('commit', {
+          requestId: asRequestId('w2-within-both-exp'),
+          changes: [{
+            kind: 'grantCapability',
+            principalId: 'p_worker',
+            capability: 'deploy',
+            scopeId: 's_proj',
+            resourceRef: 'repo:x',
+            expiresAt: toIsoTimestamp(now + 20_000),
+          }],
+        }),
+      )
+      expect(withinBothExp.appliedCount).toBe(1)
+
+      // Policy-only authority with no covering allow grant cannot delegate (fail closed)
+      const { db: db2, access: access2, runtime: rt2 } = setupOrg(() => now)
+      try {
+        const toks2 = new Map<string, { endpointRef: string; epoch: number }>()
+        access2.register('ingress', {
+          id: TEST_INGRESS,
+          accepts: ['endpointBinding'],
+          async verify(cred) {
+            return cred.kind === 'endpointBinding' ? toks2.get(cred.token) : undefined
+          },
+        })
+        const owner2 = unwrapOk(await access2.authenticate(OWNER_CRED)).organization
+        unwrapOk(
+          await owner2.command('commit', {
+            requestId: asRequestId('w2-pol-setup'),
+            changes: [
+              { kind: 'createParticipant', id: 'p_pol', participantKind: 'agent', name: 'Policy Only' },
+              { kind: 'createParticipant', id: 'p_dst', participantKind: 'agent', name: 'Dest' },
+              { kind: 'grantCapability', principalId: 'p_pol', capability: 'organization.commit', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+              { kind: 'grantCapability', principalId: 'p_pol', capability: 'organization.delegateGrant', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+            ],
+          }),
+        )
+        const polBind = unwrapOk(await owner2.command('bindEndpoint', { requestId: asRequestId('w2-bind-pol'), participantId: 'p_pol', endpointRef: 'dsh:pol-1' }))
+        toks2.set('tok-pol', { endpointRef: 'dsh:pol-1', epoch: polBind.epoch })
+        const disposePol = rt2.registry.register('policy', {
+          id: 'allow-deploy-policy',
+          name: 'Allow Deploy',
+          evaluate(req) {
+            return req.action === 'deploy' ? { effect: 'allow', reason: 'policy-allow' } : undefined
+          },
+        })
+        try {
+          const polClient = unwrapOk(await access2.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-pol' })).organization
+          const polDel = await polClient.command('commit', {
+            requestId: asRequestId('w2-pol-del'),
+            changes: [{
+              kind: 'grantCapability',
+              principalId: 'p_dst',
+              capability: 'deploy',
+              scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+              resourceRef: 'repo:x',
+              expiresAt: toIsoTimestamp(now + 10_000),
+            }],
+          })
+          expect(polDel.ok).toBe(false)
+          if (!polDel.ok) expect(polDel.error.code).toBe('FORBIDDEN')
+        } finally {
+          disposePol()
+        }
+      } finally {
+        db2.close()
+      }
     } finally {
       db.close()
     }
