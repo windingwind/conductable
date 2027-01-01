@@ -410,20 +410,9 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     }
   }
 
-  const principalIds = new WeakMap<AccessPrincipalV1, number>()
-  let nextPrincipalId = 0
   const getSenderAuthorityKey = (message: MessageRecordV1): string => {
-    const tracked = state.senderPrincipals.get(message.id)
-    if (!tracked) {
-      return `restored\0${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
-    }
-    let id = principalIds.get(tracked.principal)
-    if (id === undefined) {
-      nextPrincipalId += 1
-      id = nextPrincipalId
-      principalIds.set(tracked.principal, id)
-    }
-    return `tracked:${id}\0${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
+    const kind = state.senderPrincipals.has(message.id) ? 'tracked' : 'restored'
+    return `${kind}\0${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
   }
 
   const worker = new DeliveryWorker({
@@ -458,34 +447,36 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
       : {
           getSenderAuthorityKey,
           revalidateSenderAsync: async messages => {
-            // Deduplicate identical `(principalIdentity, from, fromBindingEpoch, scopeId)` tuples
-            // within a single homogeneous batch so distinct principal instances and restored
-            // messages are never conflated.
-            const tupleResults = new Map<string, Promise<SenderRevalidationDecision>>()
-            const evaluate = (message: MessageRecordV1): Promise<SenderRevalidationDecision> => {
+            // Check EVERY tracked message's own principal synchronously before and after async
+            // authorization so separate AccessPrincipalV1 instances sharing the same binding/scope
+            // are never conflated, while homogeneous valid batches still share one authorize() call.
+            const tupleAuth = new Map<string, Promise<SenderRevalidationDecision>>()
+            const evaluate = async (message: MessageRecordV1): Promise<SenderRevalidationDecision> => {
+              const tracked = state.senderPrincipals.get(message.id)
+              if (tracked && !tracked.principal.check().ok) return 'revoke'
               const key = getSenderAuthorityKey(message)
-              const existing = tupleResults.get(key)
-              if (existing) return existing
-              const task = (async (): Promise<SenderRevalidationDecision> => {
-                const tracked = state.senderPrincipals.get(message.id)
-                if (tracked) {
-                  const valid = tracked.principal.check()
-                  if (!valid.ok) return 'revoke'
-                  const auth = await tracked.principal.authorize({
-                    action: 'messaging.send',
-                    scopeId: tracked.scopeId,
-                  })
-                  return auth.ok ? 'allow' : 'revoke'
-                }
-                if (message.from === state.standaloneOwnerId) return 'allow'
-                if (options.authorizeRestoredSender) {
-                  return await options.authorizeRestoredSender(message)
-                }
-                if (options.requireSenderRevalidation) return 'defer'
-                return 'allow'
-              })()
-              tupleResults.set(key, task)
-              return task
+              let authTask = tupleAuth.get(key)
+              if (!authTask) {
+                authTask = (async (): Promise<SenderRevalidationDecision> => {
+                  if (tracked) {
+                    const auth = await tracked.principal.authorize({
+                      action: 'messaging.send',
+                      scopeId: tracked.scopeId,
+                    })
+                    return auth.ok ? 'allow' : 'revoke'
+                  }
+                  if (message.from === state.standaloneOwnerId) return 'allow'
+                  if (options.authorizeRestoredSender) {
+                    return await options.authorizeRestoredSender(message)
+                  }
+                  if (options.requireSenderRevalidation) return 'defer'
+                  return 'allow'
+                })()
+                tupleAuth.set(key, authTask)
+              }
+              const decision = await authTask
+              if (decision === 'allow' && tracked && !tracked.principal.check().ok) return 'revoke'
+              return decision
             }
             const entries = await Promise.all(
               messages.map(async (message): Promise<readonly [MessageId, SenderRevalidationDecision]> => [
