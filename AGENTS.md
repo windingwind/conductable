@@ -1,6 +1,6 @@
 # conductable — implementation mandate (R1, internal)
 
-**Normative source:** `Fleet_DSH_架构与实施规划_v0.4.pdf`. The spec uses the working name *Fleet*; the project name is **conductable**. This file summarizes the execution constraints; it does not replace the PDF's detailed contracts and gates. Place this file at the repository root as `AGENTS.md`. Treat the release context as internal until the project owner authorizes public disclosure.
+**Normative source:** the internal spec v0.4 (*Fleet DSH architecture and implementation plan*; not published). Page references such as `spec p.32` refer to it. The spec uses the working name *Fleet*; the project name is **conductable**. This file summarizes the execution constraints; it does not replace the spec's detailed contracts and gates.
 
 ## Mission
 
