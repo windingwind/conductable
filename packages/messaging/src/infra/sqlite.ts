@@ -178,7 +178,8 @@ export function openMessagingDb(
     if (row.user_version > targetVersion) {
       throw new MessagingError('UNSUPPORTED', `unsupported messaging schema version ${row.user_version}`)
     }
-    if (row.user_version === 0) {
+    let currentVersion = row.user_version
+    if (currentVersion === 0) {
       db.exec('BEGIN IMMEDIATE')
       try {
         applySchemaV1(db)
@@ -188,12 +189,10 @@ export function openMessagingDb(
         if (db.isTransaction) db.exec('ROLLBACK')
         throw err
       }
-      if (targetVersion > SCHEMA_VERSION && options?.migrations) {
-        const backup = runMessagingMigrations(db, dbPath, SCHEMA_VERSION, targetVersion, options.migrations)
-        if (backup) options.onBackupCreated?.(backup)
-      }
-    } else if (row.user_version < targetVersion) {
-      const backup = runMessagingMigrations(db, dbPath, row.user_version, targetVersion, options?.migrations ?? [])
+      currentVersion = SCHEMA_VERSION
+    }
+    if (currentVersion < targetVersion) {
+      const backup = runMessagingMigrations(db, dbPath, currentVersion, targetVersion, options?.migrations ?? [])
       if (backup) options?.onBackupCreated?.(backup)
     }
     return db

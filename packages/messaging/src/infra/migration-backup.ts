@@ -4,7 +4,9 @@
  *
  * Takes a consistent `VACUUM INTO` backup before any schema upgrade, verifies
  * restore readiness (`PRAGMA integrity_check` + `user_version` + per-table row
- * counts), and rolls back atomically if any migration step fails.
+ * counts), checkpoints offline targets before replacement so failed restores
+ * never discard committed WAL rows, validates the contiguous migration plan
+ * before advancing `user_version`, and rolls back atomically on failure.
  */
 import { randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, renameSync, unlinkSync } from 'node:fs'
@@ -22,6 +24,12 @@ export interface MessagingBackupSummary {
   readonly backupPath: string
   readonly schemaVersion: number
   readonly rowCounts: Readonly<Record<string, number>>
+}
+
+/** Optional hooks for `restoreMessagingBackup` (e.g. injected replacement faults in tests). */
+export interface RestoreMessagingBackupOptions {
+  readonly expectedCounts?: Readonly<Record<string, number>>
+  readonly renameFile?: (from: string, to: string) => void
 }
 
 const SAFE_TABLE_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -82,6 +90,47 @@ function verifySqliteFile(
   }
 }
 
+function checkpointOfflineTarget(targetDbPath: string): void {
+  if (!existsSync(targetDbPath)) return
+  const targetDb = new DatabaseSync(targetDbPath)
+  try {
+    targetDb.exec('PRAGMA busy_timeout = 5000')
+    const cp = targetDb.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy?: number } | undefined
+    if (cp && cp.busy !== 0) {
+      throw new MessagingError('UNAVAILABLE', `cannot safely checkpoint target database before restore: ${targetDbPath}`)
+    }
+  } finally {
+    targetDb.close()
+  }
+}
+
+function validateMigrationPlan(
+  fromVersion: number,
+  targetVersion: number,
+  steps: readonly MessagingMigrationStep[],
+): readonly MessagingMigrationStep[] {
+  const ordered = steps
+    .filter(s => s.toVersion > fromVersion && s.toVersion <= targetVersion)
+    .toSorted((a, b) => a.toVersion - b.toVersion)
+  let expected = fromVersion + 1
+  for (const step of ordered) {
+    if (step.toVersion !== expected) {
+      throw new MessagingError(
+        'INVALID',
+        `invalid messaging migration plan from v${fromVersion} to v${targetVersion}: expected step v${expected}, got v${step.toVersion}`,
+      )
+    }
+    expected += 1
+  }
+  if (expected - 1 !== targetVersion) {
+    throw new MessagingError(
+      'INVALID',
+      `incomplete messaging migration plan from v${fromVersion} to v${targetVersion}: missing step v${expected}`,
+    )
+  }
+  return ordered
+}
+
 /**
  * Create a consistent `VACUUM INTO` backup of `db` before migration, enforce `0o600`
  * permissions, and verify that the backup opens cleanly with `PRAGMA integrity_check`
@@ -102,31 +151,55 @@ export function createVerifiedMessagingBackup(
 }
 
 /**
- * Verify `backupPath`, atomically restore it to `targetDbPath` (clearing stale WAL/SHM
- * sidecars and enforcing `0o600`), and verify the restored database's integrity and row counts.
+ * Verify `backupPath`, stage and verify a `0o600` copy, checkpoint any existing offline
+ * target through SQLite before replacement so a failed rename never loses committed WAL
+ * rows, atomically replace `targetDbPath`, clean up sidecars, and verify the restored file.
  */
 export function restoreMessagingBackup(
   backupPath: string,
   targetDbPath: string,
-  expectedCounts?: Readonly<Record<string, number>>,
+  expectedCountsOrOptions?: Readonly<Record<string, number>> | RestoreMessagingBackupOptions,
 ): MessagingBackupSummary {
+  const isOptions =
+    expectedCountsOrOptions !== undefined &&
+    ('expectedCounts' in expectedCountsOrOptions || 'renameFile' in expectedCountsOrOptions)
+  const expectedCounts = isOptions
+    ? (expectedCountsOrOptions as RestoreMessagingBackupOptions).expectedCounts
+    : (expectedCountsOrOptions as Readonly<Record<string, number>> | undefined)
+  const renameFile = isOptions
+    ? ((expectedCountsOrOptions as RestoreMessagingBackupOptions).renameFile ?? renameSync)
+    : renameSync
+
   const source = verifySqliteFile(backupPath, undefined, expectedCounts)
   const tmpPath = `${targetDbPath}.restore-${randomUUID().slice(0, 8)}.tmp`
-  copyFileSync(backupPath, tmpPath)
-  chmodSync(tmpPath, 0o600)
+  try {
+    copyFileSync(backupPath, tmpPath)
+    chmodSync(tmpPath, 0o600)
+    verifySqliteFile(tmpPath, source.schemaVersion, source.rowCounts)
+    checkpointOfflineTarget(targetDbPath)
+    renameFile(tmpPath, targetDbPath)
+  } catch (err) {
+    if (existsSync(tmpPath)) {
+      try {
+        unlinkSync(tmpPath)
+      } catch {
+        // Ignore cleanup failure when propagating original restore error.
+      }
+    }
+    throw err
+  }
   for (const suffix of ['-wal', '-shm']) {
     const sidecar = `${targetDbPath}${suffix}`
     if (existsSync(sidecar)) unlinkSync(sidecar)
   }
-  renameSync(tmpPath, targetDbPath)
   const restored = verifySqliteFile(targetDbPath, source.schemaVersion, source.rowCounts)
   return { backupPath: targetDbPath, schemaVersion: restored.schemaVersion, rowCounts: restored.rowCounts }
 }
 
 /**
- * Execute forward migration steps from `fromVersion` to `targetVersion` inside one
- * `BEGIN IMMEDIATE ... COMMIT` transaction, taking and verifying a backup first for
- * file-backed databases and rolling back cleanly on any failure.
+ * Validate the contiguous migration plan from `fromVersion` to `targetVersion`, take and
+ * verify a backup for file-backed databases, and execute all steps inside one
+ * `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back cleanly on any failure.
  */
 export function runMessagingMigrations(
   db: DatabaseSync,
@@ -135,13 +208,11 @@ export function runMessagingMigrations(
   targetVersion: number,
   steps: readonly MessagingMigrationStep[],
 ): MessagingBackupSummary | undefined {
+  const ordered = validateMigrationPlan(fromVersion, targetVersion, steps)
   let backup: MessagingBackupSummary | undefined
   if (dbPath !== ':memory:') {
     backup = createVerifiedMessagingBackup(db, dbPath, fromVersion)
   }
-  const ordered = steps
-    .filter(s => s.toVersion > fromVersion && s.toVersion <= targetVersion)
-    .toSorted((a, b) => a.toVersion - b.toVersion)
 
   let began = false
   try {

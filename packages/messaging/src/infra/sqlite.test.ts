@@ -3,13 +3,14 @@
  * backup, verified restore (`PRAGMA integrity_check` + row counts), and rollback
  * on injected migration failure (directive §8).
  */
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { MessagingError } from '../domain/errors.js'
 import { MessagingRepository } from '../domain/repository.js'
+import { createVerifiedMessagingBackup } from './migration-backup.js'
 import {
   collectMessagingRowCounts,
   openMessagingDb,
@@ -140,6 +141,91 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       const corruptPath = join(dir, 'corrupt.bak')
       writeFileSync(corruptPath, 'not a sqlite file')
       expect(() => restoreMessagingBackup(corruptPath, join(dir, 'never-written.sqlite'))).toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves WAL-committed rows on failed restore replacement (Codex Major 1)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-wal-restore-'))
+    const livePath = join(dir, 'live.sqlite')
+    const targetPath = join(dir, 'offline-target.sqlite')
+    try {
+      const db = openMessagingDb(livePath, 'WAL')
+      let backupPath: string
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+        backupPath = createVerifiedMessagingBackup(db, livePath, 1).backupPath
+        db.exec('PRAGMA wal_autocheckpoint = 0')
+        db.exec("INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES ('wk_wal_row', 'owner', 3000)")
+        copyFileSync(livePath, targetPath)
+        if (existsSync(`${livePath}-wal`)) copyFileSync(`${livePath}-wal`, `${targetPath}-wal`)
+      } finally {
+        db.close()
+      }
+
+      expect(() =>
+        restoreMessagingBackup(backupPath, targetPath, {
+          renameFile: () => {
+            throw new Error('injected-rename-failure')
+          },
+        }),
+      ).toThrow('injected-rename-failure')
+
+      const verify = new DatabaseSync(targetPath, { readOnly: true })
+      try {
+        const row = verify.prepare("SELECT id FROM wakeup_events WHERE id = 'wk_wal_row'").get() as { id: string } | undefined
+        expect(row?.id).toBe('wk_wal_row')
+      } finally {
+        verify.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects missing migration steps without advancing user_version and runs subsequent valid migration (Codex Major 2)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-plan-'))
+    const dbPath = join(dir, 'messaging.sqlite')
+    try {
+      expect(() => openMessagingDb(dbPath, 'WAL', { targetVersion: 2 })).toThrowError(MessagingError)
+      const check1 = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect((check1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+      } finally {
+        check1.close()
+      }
+
+      expect(() => openMessagingDb(dbPath, 'WAL', { targetVersion: 2 })).toThrowError(MessagingError)
+      const check2 = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect((check2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+      } finally {
+        check2.close()
+      }
+
+      let applied = false
+      const migrated = openMessagingDb(dbPath, 'WAL', {
+        targetVersion: 2,
+        migrations: [
+          {
+            toVersion: 2,
+            apply(db) {
+              applied = true
+              db.exec('CREATE TABLE IF NOT EXISTS msg_plan_marker (id TEXT PRIMARY KEY) STRICT')
+            },
+          },
+        ],
+      })
+      try {
+        expect(applied).toBe(true)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+        expect(
+          migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'msg_plan_marker'").get(),
+        ).toBeTruthy()
+      } finally {
+        migrated.close()
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

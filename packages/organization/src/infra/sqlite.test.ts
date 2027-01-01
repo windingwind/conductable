@@ -3,13 +3,14 @@
  * backup, verified restore (`PRAGMA integrity_check` + row counts), and rollback
  * on injected migration failure (directive §8).
  */
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { OrganizationError } from '../domain/errors.js'
 import { OrganizationRepository } from '../domain/repository.js'
+import { createVerifiedOrganizationBackup } from './migration-backup.js'
 import {
   collectOrganizationRowCounts,
   openOrganizationDb,
@@ -121,6 +122,97 @@ describe('organization SQLite backup before migration, verified restore, and rol
       const corruptPath = join(dir, 'corrupt.bak')
       writeFileSync(corruptPath, 'not a sqlite file')
       expect(() => restoreOrganizationBackup(corruptPath, join(dir, 'never-written.sqlite'))).toThrow()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves WAL-committed rows on failed restore replacement (Codex Major 1)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-org-wal-restore-'))
+    const livePath = join(dir, 'live.sqlite')
+    const targetPath = join(dir, 'offline-target.sqlite')
+    try {
+      // Seed an empty v1 DB, checkpoint it, create a valid backup, then commit a WAL-only row
+      const db = openOrganizationDb(livePath, 'WAL')
+      let backupPath: string
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+        backupPath = createVerifiedOrganizationBackup(db, livePath, 1).backupPath
+        db.exec('PRAGMA wal_autocheckpoint = 0')
+        db.exec("INSERT INTO participants (id, kind, name, rev, created_at, updated_at) VALUES ('p_wal_row', 'agent', 'WAL Row', 1, 3000, 3000)")
+        // Copy main file + WAL sidecar to an offline target while the committed row lives only in WAL
+        copyFileSync(livePath, targetPath)
+        if (existsSync(`${livePath}-wal`)) copyFileSync(`${livePath}-wal`, `${targetPath}-wal`)
+      } finally {
+        db.close()
+      }
+
+      // Inject rename failure during restore -> target must NOT lose the WAL-committed row
+      expect(() =>
+        restoreOrganizationBackup(backupPath, targetPath, {
+          renameFile: () => {
+            throw new Error('injected-rename-failure')
+          },
+        }),
+      ).toThrow('injected-rename-failure')
+
+      const verify = new DatabaseSync(targetPath, { readOnly: true })
+      try {
+        const row = verify.prepare("SELECT id FROM participants WHERE id = 'p_wal_row'").get() as { id: string } | undefined
+        expect(row?.id).toBe('p_wal_row')
+      } finally {
+        verify.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects missing migration steps without advancing user_version and runs subsequent valid migration (Codex Major 2)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-org-plan-'))
+    const dbPath = join(dir, 'organization.sqlite')
+    try {
+      // Fresh open with targetVersion: 2 and no migrations rejects and leaves v1
+      expect(() => openOrganizationDb(dbPath, 'WAL', { targetVersion: 2 })).toThrowError(OrganizationError)
+      const check1 = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect((check1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+      } finally {
+        check1.close()
+      }
+
+      // Reopen with targetVersion: 2 and no migrations STILL rejects and leaves v1
+      expect(() => openOrganizationDb(dbPath, 'WAL', { targetVersion: 2 })).toThrowError(OrganizationError)
+      const check2 = new DatabaseSync(dbPath, { readOnly: true })
+      try {
+        expect((check2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+      } finally {
+        check2.close()
+      }
+
+      // Subsequent reopen with actual v2 migration runs apply() and advances to v2
+      let applied = false
+      const migrated = openOrganizationDb(dbPath, 'WAL', {
+        targetVersion: 2,
+        migrations: [
+          {
+            toVersion: 2,
+            apply(db) {
+              applied = true
+              db.exec('CREATE TABLE IF NOT EXISTS org_plan_marker (id TEXT PRIMARY KEY) STRICT')
+            },
+          },
+        ],
+      })
+      try {
+        expect(applied).toBe(true)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+        expect(
+          migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'org_plan_marker'").get(),
+        ).toBeTruthy()
+      } finally {
+        migrated.close()
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
