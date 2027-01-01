@@ -4,13 +4,13 @@
  *
  * Enforces R03 isolation and verification rules:
  * - Never reads or copies `~/.dsh`, `~/.codex`, or `~/.claude`.
- * - Rejects empty/unusable credential fixtures (0-byte DSH `.credentials.yaml`, empty Claude home).
- * - Verifies the real `@conductable/session` AccessService, `@conductable/agent-tools` loopback
- *   broker, spawned `mcp-stdio-bridge` processes, DSH native tool dispatch, host-bound identity,
- *   per-hop `replyTo` linkage, and `accepted -> delivered -> processed` ack transitions.
- * - Live runner verifies every expected hop against the real `@conductable/messaging` ledger and
- *   records `NOT_VERIFIED` for missing credentials, `FAIL` for missing/unacked hops, and `PASS`
- *   only when all three harnesses complete with real models.
+ * - Rejects empty/unusable credential fixtures and API-key-only Claude configs without an isolated
+ *   `CONDUCTABLE_TEST_CLAUDE_HOME`.
+ * - Verifies `ToolExecution.agent.id` caller enforcement in DSH native tool handlers (ADR-0006).
+ * - Verifies forward and reverse rings, per-hop `replyTo` linkage, and `accepted -> delivered ->
+ *   processed` ack transitions against the real `@conductable/messaging` ledger.
+ * - Scripted/injected sessions ALWAYS write `mode: 'deterministic'` and `kind: 'scripted'` (never
+ *   `mode: 'real'`).
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -22,6 +22,7 @@ import {
   HarnessIsolationError,
   writeProbeEvidence,
 } from '../support/index.js'
+import { createDshNativeToolExecute } from './dsh-live-session.js'
 import { runLiveMsg03Ring, type LiveSessionFactory } from './live-ring-runner.js'
 import {
   runDeterministicThreeHarnessRing,
@@ -48,8 +49,14 @@ afterEach(() => {
   }
 })
 
-/** Creates an injected session factory that drives real `@conductable/agent-tools` (DSH native + MCP bridges). */
-function createToolBackedLiveSessionFactory(opts: { readonly dropAllCalls?: boolean } = {}): LiveSessionFactory {
+/**
+ * Creates an injected session factory that drives real `@conductable/agent-tools` (DSH native +
+ * spawned MCP bridges) by parsing the structured tool instructions in `prompt`.
+ */
+function createToolBackedLiveSessionFactory(opts: {
+  readonly dropAllCalls?: boolean
+  readonly forwardSendsOnly?: boolean
+} = {}): LiveSessionFactory {
   return async ({ harness, env, attachment }) => {
     const mcp = harness !== 'dsh' && attachment ? spawnRingMcpBridge(attachment) : null
     const dshCtx = { agent: { id: env.dshSessionRef.nativeId } }
@@ -61,90 +68,51 @@ function createToolBackedLiveSessionFactory(opts: { readonly dropAllCalls?: bool
     return {
       harness,
       nativeId: `${harness}-injected-1`,
-      modelId:
-        harness === 'dsh'
-          ? 'deepseek-flash'
-          : harness === 'claude'
-            ? 'claude-haiku-4-5-20251001'
-            : 'codex-app-server',
-      async runPrompt(_prompt: string, requestId: string) {
+      modelId: `scripted-${harness}`,
+      async runPrompt(prompt: string, requestId: string) {
         if (opts.dropAllCalls) return
+        if (
+          opts.forwardSendsOnly &&
+          (requestId.includes('reply') || requestId.startsWith('live-rev-'))
+        ) {
+          return
+        }
         const scopeId = DEFAULT_PERSONAL_SCOPE_ID
-        if (requestId === 'live-partial-1') {
+        const sendMatch = /conductable_send to="([^"]+)"/.exec(prompt)
+        if (sendMatch) {
           await callTool('conductable_send', {
-            requestId: 'req-p1',
-            to: 'p_claude',
-            scopeId,
-            kind: 'direct',
-            delivery: 'inbox',
-            content: [{ kind: 'text', text: 'live-ring-dsh-to-claude' }],
-          })
-          return
-        }
-        if (requestId === 'live-partial-2') {
-          const inboxRes = (await callTool('conductable_inbox', { scopeId })) as {
-            ok: boolean
-            value?: { items: InboxEntryV1[] }
-          }
-          const latest = inboxRes.value?.items.at(-1)
-          if (!latest) return
-          await callTool('conductable_reply', {
-            requestId: 'req-p2-reply',
-            replyTo: latest.message.id,
-            delivery: 'inbox',
-            content: [{ kind: 'text', text: 'live-ring-claude-reply' }],
-          })
-          await callTool('conductable_ack', {
-            requestId: 'req-p2-ack',
-            deliveryId: latest.delivery.id,
-          })
-          return
-        }
-        if (requestId === 'live-partial-3' || requestId === 'live-fwd-4') {
-          const inboxRes = (await callTool('conductable_inbox', { scopeId })) as {
-            ok: boolean
-            value?: { items: InboxEntryV1[] }
-          }
-          const latest = inboxRes.value?.items.at(-1)
-          if (latest) {
-            await callTool('conductable_ack', {
-              requestId: `req-ack-${requestId}`,
-              deliveryId: latest.delivery.id,
-            })
-          }
-          return
-        }
-        if (requestId === 'live-fwd-1') {
-          await callTool('conductable_send', {
-            requestId: 'req-f1',
-            to: 'p_codex',
-            scopeId,
-            kind: 'direct',
-            delivery: 'inbox',
-            content: [{ kind: 'text', text: 'live-ring-fwd-1' }],
-          })
-          return
-        }
-        if (requestId === 'live-fwd-2' || requestId === 'live-fwd-3') {
-          const inboxRes = (await callTool('conductable_inbox', { scopeId })) as {
-            ok: boolean
-            value?: { items: InboxEntryV1[] }
-          }
-          const latest = inboxRes.value?.items.at(-1)
-          if (latest) {
-            await callTool('conductable_ack', {
-              requestId: `req-ack-${requestId}`,
-              deliveryId: latest.delivery.id,
-            })
-          }
-          await callTool('conductable_send', {
-            requestId: `req-send-${requestId}`,
-            to: requestId === 'live-fwd-2' ? 'p_claude' : 'p_dsh',
+            requestId: `req-${requestId}`,
+            to: sendMatch[1],
             scopeId,
             kind: 'direct',
             delivery: 'inbox',
             content: [{ kind: 'text', text: requestId }],
           })
+          return
+        }
+        const replyMatch = /conductable_reply replyTo="([^"]+)"/.exec(prompt)
+        if (replyMatch) {
+          await callTool('conductable_reply', {
+            requestId: `req-${requestId}`,
+            replyTo: replyMatch[1],
+            delivery: 'inbox',
+            content: [{ kind: 'text', text: requestId }],
+          })
+          return
+        }
+        const ackMatch = /delivery "([^"]+)" via conductable_ack/.exec(prompt)
+        if (ackMatch) {
+          const inboxRes = (await callTool('conductable_inbox', { scopeId })) as {
+            ok: boolean
+            value?: { items: InboxEntryV1[] }
+          }
+          const target = inboxRes.value?.items.find((i) => i.delivery.id === ackMatch[1])
+          if (target) {
+            await callTool('conductable_ack', {
+              requestId: `req-${requestId}`,
+              deliveryId: target.delivery.id,
+            })
+          }
         }
       },
       async dispose() {
@@ -180,7 +148,6 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       writeFileSync(join(dshHome, '.credentials.yaml'), content, 'utf8')
       const report = await checkRingPreflight({
         CONDUCTABLE_TEST_DSH_HOME: dshHome,
-        CONDUCTABLE_TEST_ANTHROPIC_API_KEY: 'sk-ant-placeholder-for-preflight-check',
       })
       const dsh = report.harnesses.find((h) => h.harness === 'dsh')
       expect(dsh?.ready).toBe(false)
@@ -201,16 +168,26 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     )
     const positive = await checkRingPreflight({
       CONDUCTABLE_TEST_DSH_HOME: validDshHome,
-      CONDUCTABLE_TEST_ANTHROPIC_API_KEY: 'sk-ant-placeholder-for-preflight-check',
     })
     const dshPositive = positive.harnesses.find((h) => h.harness === 'dsh')
     expect(dshPositive?.ready).toBe(Boolean(dshPositive?.cliVersion))
   })
 
-  it('rejects empty, {"claudeAiOauth":{}}, and metadata-only Claude fixtures while accepting recognized Claude OAuth', async () => {
+  it('rejects API-key-only Claude config without isolated CONDUCTABLE_TEST_CLAUDE_HOME and empty/metadata-only Claude fixtures', async () => {
     const root = makeTempDir('conductable-empty-claude-ev-')
     const dshHome = makeTempDir('conductable-valid-dsh-')
     writeFileSync(join(dshHome, '.credentials.yaml'), 'deepseek-account:\n  accessToken: tok-valid-fixture\n', 'utf8')
+
+    // API-key-only without isolated CONDUCTABLE_TEST_CLAUDE_HOME must never resolve to ~/.claude.
+    const apiKeyOnlyReport = await checkRingPreflight({
+      CONDUCTABLE_TEST_DSH_HOME: dshHome,
+      CONDUCTABLE_TEST_ANTHROPIC_API_KEY: 'sk-ant-placeholder-for-preflight-check',
+    })
+    const claudeApiKeyOnly = apiKeyOnlyReport.harnesses.find((h) => h.harness === 'claude')
+    expect(claudeApiKeyOnly?.ready).toBe(false)
+    expect(claudeApiKeyOnly?.homeDir).toBeNull()
+    expect(claudeApiKeyOnly?.reason).toContain('CONDUCTABLE_TEST_CLAUDE_HOME')
+    expect(apiKeyOnlyReport.dshClaudeReady).toBe(false)
 
     const negativeFixtures = [
       null,
@@ -249,6 +226,29 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     })
     const claudePositive = positive.harnesses.find((h) => h.harness === 'claude')
     expect(claudePositive?.ready).toBe(Boolean(claudePositive?.cliVersion))
+  })
+
+  it('refuses missing or mismatched ToolExecution.agent.id in DSH native tool handler before forwarding', async () => {
+    const forwarded: Array<{ caller: string; tool: string }> = []
+    const execute = createDshNativeToolExecute({
+      expectedAgentId: 'dsh-agent-1',
+      toolName: 'conductable_send',
+      forward: async (caller, tool) => {
+        forwarded.push({ caller, tool })
+        return { ok: true }
+      },
+    })
+
+    await expect(execute({ to: 'p_claude' }, {})).rejects.toThrow('MISSING_AGENT_CALLER')
+    await expect(execute({ to: 'p_claude' }, { agent: { id: 'other-agent' } })).rejects.toThrow(
+      'CALLER_MISMATCH',
+    )
+    expect(forwarded).toHaveLength(0)
+
+    await expect(
+      execute({ to: 'p_claude' }, { agent: { id: 'dsh-agent-1' } }),
+    ).resolves.toEqual({ ok: true })
+    expect(forwarded).toEqual([{ caller: 'dsh-agent-1', tool: 'conductable_send' }])
   })
 
   it('records BLOCKED (not throw/PASS) when all preconditions are ready before live wiring', () => {
@@ -347,7 +347,7 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     expect(outcome.evidence.manifest.credentialsPresent).toBe(false)
   })
 
-  it('verifies live runner partial NOT_VERIFIED, full 3-harness PASS, and missing-hop FAIL against the real ledger', async () => {
+  it('verifies runner partial NOT_VERIFIED, full 12-hop forward+reverse PASS (scripted mode), and forward-only/empty FAIL negative controls', async () => {
     const root = makeTempDir('conductable-live-runner-ev-')
     const partialReport: RingPreflightReport = {
       ready: false,
@@ -370,9 +370,12 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     expect(partialRes.executedHarnesses).toEqual(['dsh', 'claude'])
     expect(partialRes.harnessStatus).toEqual({ dsh: 'PASS', codex: 'NOT_VERIFIED', claude: 'PASS' })
     expect(partialRes.verifiedHops).toHaveLength(2)
+    expect(partialRes.verifiedHops[0]?.observedStates).toEqual(['accepted', 'delivered', 'processed'])
+    expect(partialRes.verifiedHops[1]?.observedStates).toEqual(['accepted', 'delivered', 'processed'])
     expect(partialRes.verifiedHops[1]?.replyTo).toBe(partialRes.verifiedHops[0]?.messageId)
     expect(partialRes.evidence.manifest.status).toBe('NOT_VERIFIED')
-    expect(partialRes.evidence.manifest.notes).toContain('Codex test-home login pending')
+    expect(partialRes.evidence.manifest.mode).toBe('deterministic')
+    expect(partialRes.models.every((m) => m.kind === 'scripted')).toBe(true)
 
     const fullReport: RingPreflightReport = {
       ...partialReport,
@@ -391,12 +394,29 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     })
     expect(fullRes.status).toBe('PASS')
     expect(fullRes.executedHarnesses).toEqual(['dsh', 'codex', 'claude'])
-    expect(fullRes.verifiedHops).toHaveLength(3)
-    expect(fullRes.evidence.manifest.status).toBe('PASS')
-    expect(fullRes.evidence.manifest.credentialsPresent).toBe(true)
-    expect(fullRes.models.map((m) => m.provider)).toEqual(['dsh', 'codex', 'claude'])
+    expect(fullRes.verifiedHops).toHaveLength(12)
+    for (const hop of fullRes.verifiedHops) {
+      expect(hop.observedStates).toEqual(['accepted', 'delivered', 'processed'])
+    }
+    const replies = fullRes.verifiedHops.filter((h) => h.kind === 'reply')
+    expect(replies).toHaveLength(6)
+    expect(replies.every((r) => Boolean(r.replyTo))).toBe(true)
+    // Injected/scripted sessions MUST NEVER write mode='real' or kind='real'.
+    expect(fullRes.evidence.manifest.mode).toBe('deterministic')
+    expect(fullRes.evidence.manifest.credentialsPresent).toBeNull()
+    expect(fullRes.models.every((m) => m.kind === 'scripted')).toBe(true)
 
-    // If a live model omits required tool calls, ledger verification MUST record FAIL (never PASS).
+    // Negative control 1: forward-only 3 sends without linked replies or reverse ring -> FAIL.
+    const forwardOnlyRes = await runLiveMsg03Ring({
+      report: fullReport,
+      createSession: createToolBackedLiveSessionFactory({ forwardSendsOnly: true }),
+      rootDir: root,
+    })
+    expect(forwardOnlyRes.status).toBe('FAIL')
+    expect(forwardOnlyRes.verifiedHops).toHaveLength(3)
+    expect(forwardOnlyRes.evidence.manifest.status).toBe('FAIL')
+
+    // Negative control 2: zero tool calls -> FAIL.
     const failedRes = await runLiveMsg03Ring({
       report: fullReport,
       createSession: createToolBackedLiveSessionFactory({ dropAllCalls: true }),
@@ -419,6 +439,7 @@ describe('MSG-03 (R03): live three-harness ring (DSH <-> Codex <-> Claude)', () 
     }
     expect(result.status).toBe('PASS')
     expect(result.conductorTurns).toBe(0)
+    expect(result.verifiedHops).toHaveLength(12)
     expect(result.harnessStatus).toEqual({ dsh: 'PASS', codex: 'PASS', claude: 'PASS' })
   }, 180_000)
 })

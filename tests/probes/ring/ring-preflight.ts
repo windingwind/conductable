@@ -219,26 +219,18 @@ function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 }
 
 function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const apiKey = env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim()
-  if (apiKey) {
-    const version = runVersion('claude', ['--version'])
-    return {
-      harness: 'claude',
-      ready: Boolean(version),
-      homeDir: null,
-      cliVersion: version,
-      reason: version ? null : 'claude CLI not found',
-    }
-  }
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
   const version = runVersion('claude', ['--version'])
   if (!home.ok) {
+    const apiKeyOnly = Boolean(env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim())
     return {
       harness: 'claude',
       ready: false,
       homeDir: null,
       cliVersion: version,
-      reason: 'Neither CONDUCTABLE_TEST_ANTHROPIC_API_KEY nor CONDUCTABLE_TEST_CLAUDE_HOME is set (never ~/.claude).',
+      reason: apiKeyOnly
+        ? 'CONDUCTABLE_TEST_ANTHROPIC_API_KEY alone is not supported for isolated live Claude runs; set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated isolated Claude profile (never ~/.claude).'
+        : 'CONDUCTABLE_TEST_CLAUDE_HOME is not set (never ~/.claude).',
     }
   }
   if (!hasUsableClaudeHomeAuth(home.homeDir)) {

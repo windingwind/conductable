@@ -59,6 +59,33 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload)
 }
 
+/** Execution context supplied by DSH `ctx.tools.register` (`ToolExecution.agent`). */
+export interface DshToolExecutionContext {
+  readonly agent?: { readonly id?: string } | null
+}
+
+/**
+ * Builds the `execute(args, exec)` handler for a registered DSH native tool.
+ * Requires `exec.agent.id` from the DSH execution context (ADR-0006), refuses missing or
+ * mismatched callers before forwarding, and never reads caller identity from tool `args`.
+ */
+export function createDshNativeToolExecute(params: {
+  readonly expectedAgentId: string
+  readonly toolName: string
+  readonly forward: (callerAgentId: string, toolName: string, args: Record<string, unknown>) => Promise<unknown>
+}): (args: Record<string, unknown> | undefined, exec?: DshToolExecutionContext) => Promise<unknown> {
+  return async (args, exec) => {
+    const callerId = exec?.agent?.id?.trim()
+    if (!callerId) {
+      throw new Error('MISSING_AGENT_CALLER: identity-sensitive tool call requires ToolExecution.agent.id')
+    }
+    if (callerId !== params.expectedAgentId) {
+      throw new Error(`CALLER_MISMATCH: unexpected ToolExecution.agent.id "${callerId}"`)
+    }
+    return await params.forward(callerId, params.toolName, args ?? {})
+  }
+}
+
 function buildDshRingDriverPlugin(dshVersion: string): string {
   return `
 import { createServer } from 'node:http'
@@ -143,8 +170,15 @@ export function apply(ctx) {
               schema: { type: 'object', additionalProperties: true },
               render(_a, v) { return [{ type: 'text', text: JSON.stringify(v) }] },
             },
-            async execute(args) {
-              return await callBridgeTool(bridgeUrl, bridgeToken, ref.nativeId, toolName, args ?? {})
+            async execute(args, exec) {
+              const callerId = typeof exec?.agent?.id === 'string' ? exec.agent.id.trim() : ''
+              if (!callerId) {
+                throw new Error('MISSING_AGENT_CALLER: identity-sensitive tool call requires ToolExecution.agent.id')
+              }
+              if (callerId !== ref.nativeId) {
+                throw new Error('CALLER_MISMATCH: unexpected ToolExecution.agent.id')
+              }
+              return await callBridgeTool(bridgeUrl, bridgeToken, callerId, toolName, args ?? {})
             },
           }),
         )
