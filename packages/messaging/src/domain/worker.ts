@@ -100,7 +100,7 @@ export function parseEndpointKey(raw: string | undefined): EndpointAddressV1 | u
 }
 
 function routeKeyOf(candidates: readonly EndpointCandidateV1[]): string {
-  return JSON.stringify(candidates.map(c => c.address))
+  return JSON.stringify(candidates.map(c => ({ endpointRef: c.endpointRef, address: c.address })))
 }
 
 function indexMemberReceipts(receipts: readonly MemberReceiptV1[]): Map<DeliveryId, DeliveryReceiptV1> {
@@ -246,6 +246,22 @@ export class DeliveryWorker {
         compatiblePeers.push(peer)
       } else {
         this.repository.deferOutbox(peer.delivery.id, peer.outboxId, ts, ts)
+      }
+    }
+
+    // If we awaited batch peer route resolution, refresh the primary route before external I/O so a
+    // binding revoked while awaiting peers cannot still receive the initial attempt (ADR-0013).
+    if (peers.length > 0) {
+      const refreshedPrimary = await this.resolveOrderedCandidates(primary.message)
+      if (
+        refreshedPrimary.fromPolicy !== fromPolicy ||
+        routeKeyOf(refreshedPrimary.candidates) !== primaryRouteKey
+      ) {
+        this.repository.deferOutbox(primary.delivery.id, primary.outboxId, ts, ts)
+        for (const peer of compatiblePeers) {
+          this.repository.deferOutbox(peer.delivery.id, peer.outboxId, ts, ts)
+        }
+        return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'route-changed' }
       }
     }
 

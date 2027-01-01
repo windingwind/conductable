@@ -687,4 +687,136 @@ describe('W2 (ADR-0013): messaging <-> fake-channel E2E (inbound auth, webhook i
       orgDb.close()
     }
   })
+
+  it('refreshes the primary route after awaiting batch peers so a primary revoked during peer lookup never receives external I/O', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    try {
+      const orgRepo = new OrganizationRepository(orgDb)
+      orgRepo.ensureDefaultPersonalOrg()
+      const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+
+      const access = createTestAccessService()
+      access.register('authority', orgRuntime.authority)
+      access.register('view', orgRuntime.viewProvider)
+
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('batch-rev-init'),
+          changes: [{ kind: 'createParticipant', id: 'p_human', participantKind: 'human', name: 'Alice' }],
+        }),
+      )
+      const tgBind = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('batch-rev-tg'),
+          participantId: 'p_human',
+          endpointRef: 'telegram:bot42:100123456',
+          primary: true,
+        }),
+      )
+      unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('batch-rev-dc'),
+          participantId: 'p_human',
+          endpointRef: 'discord:app99:8877665544',
+          primary: false,
+        }),
+      )
+
+      let lookupCalls = 0
+      const msgRepo = new MessagingRepository(msgDb)
+      const msgRuntime = createMessagingRuntime({
+        repository: msgRepo,
+        lookupActiveBindings: async participantId => {
+          lookupCalls += 1
+          // On the second lookup (peer route resolution), revoke primary Telegram before returning active bindings
+          if (lookupCalls === 2) {
+            unwrapOk(
+              await owner.command('revoke', {
+                requestId: asRequestId('batch-rev-revoke-tg'),
+                target: { kind: 'binding', bindingId: tgBind.bindingId },
+              }),
+            )
+          }
+          return orgRepo.listBindings({ participantId, status: 'active' })
+        },
+      })
+      access.register('view', msgRuntime.viewProvider)
+      const ownerMsg = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+      const telegramCalls: string[] = []
+      const discordDelivered: string[] = []
+      const dW = msgRuntime.registry.register('wakeupPolicy', {
+        id: 'batch-rev-wakeup',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dTg = msgRuntime.registry.register('endpoint', {
+        id: 'telegram',
+        async deliver(_addr, out) {
+          telegramCalls.push(...out.members.map(m => m.deliveryId))
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const dDc = msgRuntime.registry.register('endpoint', {
+        id: 'discord',
+        async deliver(_addr, out) {
+          discordDelivered.push(...out.members.map(m => m.deliveryId))
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+
+      try {
+        const b1 = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('batch-rev-m1'),
+            to: 'p_human',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'batch 1' }],
+            delivery: 'batch',
+          }),
+        )
+        const b2 = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('batch-rev-m2'),
+            to: 'p_human',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'batch 2' }],
+            delivery: 'batch',
+          }),
+        )
+
+        // First processOnce detects primary route changed during peer lookup and defers without calling Telegram
+        expect(await msgRuntime.worker.processOnce()).toMatchObject({
+          kind: 'deferred',
+          reason: 'route-changed',
+        })
+        expect(telegramCalls).toEqual([])
+
+        // Subsequent processOnce drains both messages cleanly to active Discord backup
+        const second = await msgRuntime.worker.processOnce()
+        expect(second.kind).toBe('delivered')
+        if (discordDelivered.length < 2) {
+          const third = await msgRuntime.worker.processOnce()
+          expect(third.kind).toBe('delivered')
+        }
+        expect(telegramCalls).toEqual([])
+        expect(new Set(discordDelivered)).toEqual(new Set([b1.deliveryId, b2.deliveryId]))
+      } finally {
+        dDc()
+        dTg()
+        dW()
+      }
+    } finally {
+      msgDb.close()
+      orgDb.close()
+    }
+  })
 })

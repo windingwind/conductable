@@ -418,6 +418,10 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
         activeBindings: activeBindings ?? [],
         urgency: message.delivery,
       })
+      // When organization active-binding lookup is absent (standalone mode), a registered
+      // endpointPolicy is host-trusted and its selected candidates are used directly;
+      // when lookupActiveBindings is present, policy-selected channel candidates are
+      // validated against the recipient's authoritative active bindings.
       if (!activeBindings) return selected
       return filterPolicyCandidatesByActiveBindings(selected, activeBindings)
     },
