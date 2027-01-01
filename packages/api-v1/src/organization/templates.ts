@@ -271,4 +271,3 @@ export interface TemplateListResultV1 {
   readonly builtin: readonly TemplateSummaryV1[]
   readonly applied: readonly AppliedTemplateRecordV1[]
 }
-
