@@ -23,6 +23,9 @@
  *    - Compatible `apiRange` (`^1.0.0`, `1.0.0`, `>=1.0.0 <2.0.0`) registers cleanly, enforces its
  *      restrictive deny rule on `OrganizationRuntime.authority.evaluate`, and unloads cleanly.
  */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { isConductableErrorV1, type ConductableErrorV1 } from '../../packages/api-v1/src/common/index.js'
 import type { AccessSubjectV1, IngressId } from '../../packages/api-v1/src/access/index.js'
 import { asProviderInstanceId, type ProviderRegistrationV1 } from '../../packages/api-v1/src/session/index.js'
@@ -41,6 +44,7 @@ import {
 } from '../../examples/provider/src/index.js'
 import { apply as applyExamplePolicy } from '../../examples/policy/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
+import { scanEvidenceDir } from '../../tools/evidence-index/index.mjs'
 import { emitCompatEvidence } from './compat-evidence.js'
 
 const TOO_OLD_RANGES = ['^0.9.0', '<1.0.0'] as const
@@ -455,6 +459,57 @@ describe('COMP-03: incompatible apiRange negotiation refusal and clean registrat
       passedCases += 1
     } finally {
       db.close()
+    }
+  })
+
+  it('COMP-03 evidence isolation: a passing COMP-HOST run cannot supersede a failing COMP-03 negotiation run in either order', () => {
+    const baseManifest = {
+      requirement: 'R07',
+      mode: 'deterministic',
+      conductableCommit: '1d35cedab1ec8e8b6ecdd24e77e3eaa5a5ac1b5f',
+      versions: { node: process.versions.node, pnpm: '11.28.5' },
+      environment: { os: process.platform, arch: process.arch, node: process.version },
+      command: 'corepack pnpm test:compat',
+    }
+
+    for (const order of ['comp03-then-host', 'host-then-comp03'] as const) {
+      const evidenceDir = mkdtempSync(join(tmpdir(), `comp03-order-${order}-`))
+      try {
+        const comp03RunId = order === 'comp03-then-host' ? '2027-01-01T22-00-01-000Z' : '2027-01-01T22-00-02-000Z'
+        const hostRunId = order === 'comp03-then-host' ? '2027-01-01T22-00-02-000Z' : '2027-01-01T22-00-01-000Z'
+
+        mkdirSync(join(evidenceDir, 'COMP-03', comp03RunId), { recursive: true })
+        writeFileSync(
+          join(evidenceDir, 'COMP-03', comp03RunId, 'manifest.json'),
+          JSON.stringify({
+            ...baseManifest,
+            test: 'COMP-03',
+            status: 'FAIL',
+            actual: { apiRangeRefused: false, policyTooNewRejected: false },
+          }),
+          'utf8',
+        )
+
+        mkdirSync(join(evidenceDir, 'COMP-HOST', hostRunId), { recursive: true })
+        writeFileSync(
+          join(evidenceDir, 'COMP-HOST', hostRunId, 'manifest.json'),
+          JSON.stringify({
+            ...baseManifest,
+            test: 'COMP-HOST',
+            status: 'PASS',
+            actual: { passedCases: 15, dshCliChecked: true },
+          }),
+          'utf8',
+        )
+
+        const { entries, violations } = scanEvidenceDir(evidenceDir)
+        expect(violations).toEqual([])
+        const byId = new Map(entries.map(e => [e['testId'], e]))
+        expect(byId.get('COMP-03')?.['status']).toBe('FAIL')
+        expect(byId.get('COMP-HOST')?.['status']).toBe('PASS')
+      } finally {
+        rmSync(evidenceDir, { recursive: true, force: true })
+      }
     }
   })
 })

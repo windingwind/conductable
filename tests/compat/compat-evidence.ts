@@ -1,5 +1,5 @@
 /**
- * Evidence manifest emitter for R07/R08 compatibility gates (`COMP-01`, `COMP-02`, `COMP-03`).
+ * Evidence manifest emitter for R07/R08 compatibility gates (`COMP-01`, `COMP-02`, `COMP-03`, `COMP-HOST`).
  *
  * Writes manifests under `artifacts/evidence/<COMP-ID>/<timestamp>/manifest.json` via the shared
  * `scripts/lib/evidence.mjs` writer and validates each emitted manifest with `tools/evidence-index`
@@ -13,7 +13,7 @@ import { parseAndValidateManifest } from '../../tools/evidence-index/index.mjs'
 
 const ROOT = resolve(import.meta.dirname, '../..')
 
-export type CompatTestId = 'COMP-01' | 'COMP-02' | 'COMP-03'
+export type CompatTestId = 'COMP-01' | 'COMP-02' | 'COMP-03' | 'COMP-HOST'
 
 export interface EmitCompatEvidenceInput {
   readonly requirement: 'R07' | 'R08'
