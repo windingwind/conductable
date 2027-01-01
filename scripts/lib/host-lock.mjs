@@ -14,6 +14,7 @@
  *   unlinks that specific owner file; only one unlink can succeed, and only that waiter removes the now
  *   empty directory. A waiter that loses the unlink simply retries.
  * - Release: unlink our own owner file, then remove the directory if it is empty.
+ * Owner files carry `kind: conductable-host-suite-lock/v1`; a matching file name with other content is foreign.
  * Trade-offs (docs/assumptions.md A-15): pid/pgid reuse can keep a stale lock until the timeout; the
  * command's process group is recorded right after spawn, so a wrapper killed in that instant leaves
  * the lock to the wrapper pid check alone; same-UID processes are trusted (AGENTS.md).
@@ -24,7 +25,9 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 export const DEFAULT_LOCK_DIR = join(homedir(), '.local', 'share', 'conductable', 'host-suite.lock')
-const OWNER_PATTERN = /^owner-[0-9a-f]+\.json$/
+const OWNER_PATTERN = /^owner-[0-9a-f]{16}\.json$/
+/** Marks owner files written by this module; anything else in the lock path is foreign. */
+const OWNER_KIND = 'conductable-host-suite-lock/v1'
 
 /** True when `kill(target, 0)` reaches a process (target < 0 addresses a process group). */
 export function isProcessAlive(target) {
@@ -37,15 +40,15 @@ export function isProcessAlive(target) {
 }
 
 /**
- * @typedef {{ pid: number, pgid?: number, label: string, startedAt: string }} Owner
- * @typedef {{ file: string, owner: Owner | undefined }} OwnerEntry
+ * @typedef {{ kind: string, pid: number, pgid?: number, label: string, startedAt: string }} Owner
  */
 
 /**
- * Reads the lock directory. Returns undefined when it does not exist, the owner entry (owner undefined
- * while unreadable) or null for an empty directory; throws for any foreign content.
+ * Reads the lock directory. Returns undefined when it does not exist, null for an empty directory, or
+ * the owner entry; throws for any foreign content (extra entries, or a file that is not a valid owner).
+ * Owner files are only ever written complete (staged, then renamed), so a partial read is foreign.
  * @param {string} lockDir
- * @returns {OwnerEntry | null | undefined}
+ * @returns {{ file: string, owner: Owner } | null | undefined}
  */
 function inspect(lockDir) {
   let entries
@@ -65,7 +68,18 @@ function inspect(lockDir) {
   } catch {
     owner = undefined
   }
+  if (!isOwner(owner)) {
+    throw new Error(`[host-lock] ${join(lockDir, entries[0])} is not an owner file written by this lock; refusing to touch it`)
+  }
   return { file: entries[0], owner }
+}
+
+/** @param {unknown} value @returns {value is Owner} */
+function isOwner(value) {
+  if (typeof value !== 'object' || value === null) return false
+  const o = /** @type {Record<string, unknown>} */ (value)
+  return o.kind === OWNER_KIND && Number.isInteger(o.pid) && typeof o.label === 'string' && typeof o.startedAt === 'string' &&
+    (o.pgid === undefined || Number.isInteger(o.pgid))
 }
 
 /** @param {string} path */
@@ -122,7 +136,7 @@ export async function acquireHostLock({
   const ownerFile = `owner-${id}.json`
   const staging = `${lockDir}.acquire-${id}`
   /** @type {Owner} */
-  const owner = { pid, label, startedAt: new Date(now()).toISOString() }
+  const owner = { kind: OWNER_KIND, pid, label, startedAt: new Date(now()).toISOString() }
   const deadline = now() + timeoutMs
   let lastHolder = ''
   for (;;) {
@@ -140,7 +154,7 @@ export async function acquireHostLock({
     const current = inspect(lockDir)
     if (current === undefined || current === null) continue // freed meanwhile, or an empty leftover that rename replaces
     const holderOwner = current.owner
-    if (holderOwner && !isAlive(holderOwner.pid) && !(holderOwner.pgid && isAlive(-holderOwner.pgid))) {
+    if (!isAlive(holderOwner.pid) && !(holderOwner.pgid && isAlive(-holderOwner.pgid))) {
       await beforeTakeover()
       // Only the waiter whose unlink succeeds removes the directory; losers retry.
       if (unlinkIfPresent(join(lockDir, current.file))) {
@@ -149,7 +163,7 @@ export async function acquireHostLock({
       }
       continue
     }
-    const holder = holderOwner ? `pid ${holderOwner.pid} (${holderOwner.label}, since ${holderOwner.startedAt})` : 'an unreadable owner'
+    const holder = `pid ${holderOwner.pid} (${holderOwner.label}, since ${holderOwner.startedAt})`
     if (now() >= deadline) throw new Error(`[host-lock] timed out after ${timeoutMs} ms waiting for ${lockDir}, held by ${holder}`)
     if (holder !== lastHolder) log(`[host-lock] ${label} waiting for ${holder}`)
     lastHolder = holder
@@ -166,7 +180,10 @@ function handle(lockDir, ownerFile, owner) {
     setCommandGroup(pgid) {
       if (released) return
       owner.pgid = pgid
-      writeFileSync(path, JSON.stringify(owner))
+      // Staged outside the lock directory and renamed over the owner file: readers never see a partial file.
+      const staged = `${lockDir}.${ownerFile}.tmp`
+      writeFileSync(staged, JSON.stringify(owner))
+      renameSync(staged, path)
     },
     release() {
       if (released) return

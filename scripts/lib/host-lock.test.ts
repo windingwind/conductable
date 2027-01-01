@@ -18,7 +18,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }))
 const owners = () => readdirSync(lockDir).map(file => JSON.parse(readFileSync(join(lockDir, file), 'utf8')))
 const seedOwner = (pid: number, label = 'other', pgid?: number) => {
   mkdirSync(lockDir, { recursive: true })
-  writeFileSync(join(lockDir, 'owner-0000000000000000.json'), JSON.stringify({ pid, pgid, label, startedAt: '2027-01-01T00:00:00.000Z' }))
+  writeFileSync(join(lockDir, 'owner-0000000000000000.json'), JSON.stringify({ kind: 'conductable-host-suite-lock/v1', pid, pgid, label, startedAt: '2027-01-01T00:00:00.000Z' }))
 }
 
 describe('acquireHostLock', () => {
@@ -89,6 +89,14 @@ describe('acquireHostLock', () => {
     writeFileSync(join(lockDir, 'sentinel.txt'), 'keep me')
     await expect(acquireHostLock({ label: 'host', lockDir, pid: 5555, log: quiet })).rejects.toThrow(/unexpected entries \(sentinel\.txt\)/)
     expect(readFileSync(join(lockDir, 'sentinel.txt'), 'utf8')).toBe('keep me')
+  })
+
+  it('refuses a foreign file that matches the owner file name and leaves it untouched', async () => {
+    mkdirSync(lockDir, { recursive: true })
+    const foreign = join(lockDir, 'owner-0123456789abcdef.json')
+    writeFileSync(foreign, JSON.stringify({ pid: 999_999, note: 'not a lock owner' }))
+    await expect(acquireHostLock({ label: 'host', lockDir, pid: 5556, isAlive: () => false, log: quiet })).rejects.toThrow(/not an owner file/)
+    expect(JSON.parse(readFileSync(foreign, 'utf8')).note).toBe('not a lock owner')
   })
 
   it('lets only one of two waiters take over the same stale owner', async () => {
@@ -170,6 +178,31 @@ describe('with-host-lock.mjs', () => {
     const aEnd = Number(readFileSync(join(markers, 'a-end'), 'utf8'))
     const bStart = Number(readFileSync(join(markers, 'b-start'), 'utf8'))
     expect(bStart).toBeGreaterThanOrEqual(aEnd)
+  }, 20_000)
+
+  it('holds the lock until descendants of an exited command have exited', async () => {
+    const markers = join(root, 'markers2')
+    mkdirSync(markers)
+    const grandchild = `setTimeout(()=>require('fs').writeFileSync(${JSON.stringify(join(markers, 'gc-end'))},String(Date.now())),1500)`
+    const first = run('parent', `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{stdio:'ignore'}).unref();require('fs').writeFileSync(${JSON.stringify(join(markers, 'p-start'))},'1')`)
+    while (!existsSync(join(markers, 'p-start'))) await new Promise(r => setTimeout(r, 20))
+    const second = run('second', `require('fs').writeFileSync(${JSON.stringify(join(markers, 'b-start'))},String(Date.now()))`)
+    expect(await exited(first)).toBe(0)
+    expect(await exited(second)).toBe(0)
+    expect(Number(readFileSync(join(markers, 'b-start'), 'utf8'))).toBeGreaterThanOrEqual(Number(readFileSync(join(markers, 'gc-end'), 'utf8')))
+  }, 20_000)
+
+  it('stops leftover processes after the grace period and then releases', async () => {
+    const leftover = `setTimeout(()=>{},60000)`
+    const child = spawn(process.execPath, [wrapper, 'leaky', process.execPath, '-e', `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(leftover)}],{stdio:'ignore'}).unref()`], {
+      env: { ...process.env, CONDUCTABLE_HOST_LOCK: lockDir, CONDUCTABLE_HOST_LOCK_GRACE_MS: '300' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr?.on('data', chunk => (stderr += chunk))
+    expect(await exited(child)).toBe(0)
+    expect(stderr).toContain('sending SIGTERM')
+    expect(existsSync(lockDir)).toBe(false)
   }, 20_000)
 
   it('passes the command exit code through and releases the lock', async () => {
