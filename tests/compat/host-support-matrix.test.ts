@@ -13,7 +13,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { isConductableErrorV1 } from '../../packages/api-v1/src/common/index.js'
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
+import { emitCompatEvidence } from './compat-evidence.js'
 import { checkHostCompatibility, parseUpstreamMatrixDoc, satisfiesHostRange } from './host-compat.js'
 
 const ROOT = resolve(import.meta.dirname, '../..')
@@ -62,6 +63,33 @@ const installedCordis = readJson<PackageManifest>(join(ROOT, 'node_modules/@deep
 const dotNodeVersion = readFileSync(join(ROOT, '.node-version'), 'utf8').trim()
 const installables = loadInstallablePackages()
 
+let comp03Passed = 0
+const COMP03_EXPECTED = 15
+
+afterAll(() => {
+  const status = comp03Passed === COMP03_EXPECTED ? 'PASS' : 'FAIL'
+  emitCompatEvidence({
+    requirement: 'R08',
+    test: 'COMP-03',
+    status,
+    command: 'corepack pnpm test:compat',
+    expected: {
+      alignedInstallablePackages: installables.length,
+      unsupportedCasesRefused: 12,
+      totalCases: COMP03_EXPECTED,
+    },
+    actual: {
+      passedCases: comp03Passed,
+      dshCliVersion: matrix.dshCliVersion,
+      dshRange: matrix.dshRange,
+      cordisVersion: installedCordis.version,
+      nodeVersion: process.versions.node,
+      platform: process.platform,
+    },
+    notes: 'Host support matrix alignment against docs/upstream-matrix.md and structured UNSUPPORTED refusal checks in tests/compat/host-compat.ts.',
+  })
+})
+
 describe('R08 host support matrix alignment', () => {
   it('aligns .node-version, root package.json, installed cordis, and invoking runtime with docs/upstream-matrix.md', () => {
     expect(dotNodeVersion).toBe(matrix.nodeVersion)
@@ -77,6 +105,7 @@ describe('R08 host support matrix alignment', () => {
     expect(satisfiesHostRange(process.versions.node, nodeRange!)).toBe(true)
     expect(SUPPORTED_TEST_PLATFORMS).toContain(process.platform)
     expect(matrix.desktopPlatform).toContain('macOS')
+    comp03Passed += 1
   })
 
   it('aligns every installable package engines.dsh and @deepseek-ai/cordis peer/dev pins with docs', () => {
@@ -91,6 +120,7 @@ describe('R08 host support matrix alignment', () => {
         expect(satisfiesHostRange(installedCordis.version!, pkg.json.peerDependencies['@deepseek-ai/cordis'])).toBe(true)
       }
     }
+    comp03Passed += 1
   })
 
   it('accepts the pinned host matrix and matches local DSH CLI when installed', () => {
@@ -116,6 +146,7 @@ describe('R08 host support matrix alignment', () => {
       expect(versionMatch?.[1], `dsh --version output: ${cliOut}`).toBe(matrix.dshCliVersion)
       expect(satisfiesHostRange(versionMatch![1]!, matrix.dshRange)).toBe(true)
     }
+    comp03Passed += 1
   })
 })
 
@@ -162,6 +193,7 @@ describe('R08 host-compat validator: unsupported version refusal (structured err
         expect(res.error.code).toBe('UNSUPPORTED')
         expect(res.error.detail?.['component']).toBe(tc.expectedComponent)
       }
+      comp03Passed += 1
     })
   }
 })
