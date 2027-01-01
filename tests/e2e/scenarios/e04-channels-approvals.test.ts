@@ -184,10 +184,12 @@ describe('Wave-2 scenario E04 (fake tier): two-human Telegram/Discord domain-rou
         ],
       ])
 
+      let callbackInvocations = 0
       const handleDecisionCallback = async (
         client: BoundClientV1,
         cb: { readonly requestId: string; readonly decisionId: string; readonly actionDigest: string; readonly action: 'approve' | 'deny' | 'answer' },
       ) => {
+        callbackInvocations += 1
         const entry = approvals.get(cb.decisionId)
         if (!entry) return fail(conductableError('NOT_FOUND', 'unknown decision'))
         if (entry.resolved) return fail(conductableError('CONFLICT', 'decision already resolved'))
@@ -320,6 +322,7 @@ describe('Wave-2 scenario E04 (fake tier): two-human Telegram/Discord domain-rou
         },
       })
       expect(dupTg.kind).toBe('rejected')
+      if (dupTg.kind === 'rejected') expect(dupTg.code).toBe('CONFLICT')
       expect(codex.resolveRequestCalls).toBe(1)
 
       // 8. Unbound Discord user impersonating in same channel is rejected (NOT_FOUND).
@@ -356,26 +359,45 @@ describe('Wave-2 scenario E04 (fake tier): two-human Telegram/Discord domain-rou
       expect(okDc.kind).toBe('dispatched')
       expect(claude.resolveRequestCalls).toBe(1)
 
-      // 10. Revoking Operations Human's Discord binding cuts off subsequent callbacks immediately.
+      // 10. Revoking Operations Human's Discord binding cuts off callbacks against a FRESH pending decision (FORBIDDEN, 0 callback/provider calls).
+      const opsPending2 = claude.triggerPendingRequest(claudeRef, {
+        nativeRequestId: 'e04-claude-ops-2',
+        kind: 'approval',
+        actionDigest: 'sha256:e04-ops-digest-2',
+        summary: 'Fresh ops-domain request opened before binding revocation',
+      })
+      approvals.set('dec_e04_ops_2', {
+        decisionId: 'dec_e04_ops_2',
+        scopeId: 'scope_ops',
+        sessionRef: claudeRef,
+        nativeRequestId: opsPending2.nativeRequestId,
+        actionDigest: opsPending2.actionDigest,
+        generation: opsPending2.generation,
+        resolved: false,
+      })
+
       unwrapOk(
         await owner.organization.command('revoke', {
           requestId: asRequestId('e04-revoke-ops-dc'),
           target: { kind: 'binding', bindingId: opsDcBinding.bindingId },
         }),
       )
+      const callbacksBeforeRevokedAttempt = callbackInvocations
       const revokedDc = await dcRuntime.handleInboundEvent({
         kind: 'interaction',
         interactionId: 'int_ops_after_revoke',
         channelId: '880000000000000002',
         user: { id: '880000000000000002', bot: false },
         customId: JSON.stringify({
-          decisionId: 'dec_e04_ops',
+          decisionId: 'dec_e04_ops_2',
           revision: 1,
-          actionDigest: opsPending.actionDigest,
+          actionDigest: opsPending2.actionDigest,
           action: 'approve',
         }),
       })
       expect(revokedDc.kind).toBe('rejected')
+      if (revokedDc.kind === 'rejected') expect(revokedDc.code).toBe('FORBIDDEN')
+      expect(callbackInvocations).toBe(callbacksBeforeRevokedAttempt)
       expect(claude.resolveRequestCalls).toBe(1)
 
       // Zero secret leakage across all captured traces/payloads.

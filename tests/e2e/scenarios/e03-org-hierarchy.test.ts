@@ -2,12 +2,12 @@
  * Wave-2 scenario driver E03 (`R02`, `R04`, `R08`; spec pp.19, 27, 36–37; ADR-0008):
  * Exercises the 4-level acyclic hierarchy (`Root -> Lead -> Sublead -> Worker`), cross-group
  * membership, independent reporting route to a human auditor (and unroutable dead-letter),
- * bounded grant expiry and scoped revocation, and read-only native session lineage over the
+ * bounded grant expiry and scoped revocation, and unauthorized org-mutation refusal over the
  * composed real M2/W2 packages (`organization`, `session`, `messaging`, `agent-tools`).
  *
  * Emits an honest `NOT_VERIFIED` manifest for full R1 `E03` (validated through
  * `tools/evidence-index`) until `@conductable/coordination` (R04 tasks, exclusive/collaborative
- * assignments, explicit completion) lands on `integration/w2`.
+ * assignments, explicit completion) and native parent/child session lineage metadata land.
  */
 import { rmSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
@@ -25,8 +25,8 @@ import { emitAndValidateScenarioEvidence } from './scenario-evidence.js'
 
 const E03_COMMAND = 'corepack pnpm@11.28.5 exec vitest run tests/e2e/scenarios/e03-org-hierarchy.test.ts'
 
-describe('Wave-2 scenario E03 (fake tier): 4-level hierarchy, independent reporting, delegation, and read-only lineage', () => {
-  it('enforces Root->Lead->Sublead->Worker hierarchy, independent human report route, bounded grant expiry/revoke, and read-only lineage', async () => {
+describe('Wave-2 scenario E03 (fake tier): 4-level hierarchy, cross-group membership, independent reporting, and grant lifecycle', () => {
+  it('enforces Root->Lead->Sublead->Worker hierarchy, cross-group membership, independent human report route, and bounded grant expiry/revoke', async () => {
     const stack = await composeM2Stack({ dirPrefix: 'l8-w2-e03' })
     const evidenceRoot = makeE2eTempDir('l8-w2-e03-evidence')
     const trace: Record<string, unknown>[] = []
@@ -65,6 +65,17 @@ describe('Wave-2 scenario E03 (fake tier): 4-level hierarchy, independent report
           ],
         }),
       )
+
+      // 1b. Assert cross-group membership: p_worker is present in both scope_alpha and scope_beta.
+      const alphaMembers = unwrapOk(await owner.organization.query('participants', { scopeId: 'scope_alpha' }))
+      const betaMembers = unwrapOk(await owner.organization.query('participants', { scopeId: 'scope_beta' }))
+      expect(alphaMembers.items.some(p => p.id === 'p_worker')).toBe(true)
+      expect(betaMembers.items.some(p => p.id === 'p_worker')).toBe(true)
+      trace.push({
+        step: 'cross-group-membership',
+        inAlpha: alphaMembers.items.some(p => p.id === 'p_worker'),
+        inBeta: betaMembers.items.some(p => p.id === 'p_worker'),
+      })
 
       // 2. Cycle attempt (Worker manages Root) MUST be rejected with CONFLICT.
       const cycleErr = unwrapErr(
@@ -163,7 +174,15 @@ describe('Wave-2 scenario E03 (fake tier): 4-level hierarchy, independent report
       )
       expect(afterExpiry.allowed).toBe(false)
 
-      // Scoped revocation cuts off scope_beta immediately.
+      // Verify scope_beta grant is active BEFORE revokeGrant, then cut off immediately AFTER.
+      const beforeRevoke = unwrapOk(
+        await worker.organization.query('explainAuthority', {
+          action: 'organization.read',
+          scopeId: 'scope_beta',
+        }),
+      )
+      expect(beforeRevoke.allowed).toBe(true)
+
       unwrapOk(
         await owner.organization.command('commit', {
           requestId: asRequestId('e03-revoke-beta'),
@@ -181,31 +200,24 @@ describe('Wave-2 scenario E03 (fake tier): 4-level hierarchy, independent report
         step: 'grant-lifecycle',
         beforeExpiry: beforeExpiry.allowed,
         afterExpiry: afterExpiry.allowed,
+        beforeRevoke: beforeRevoke.allowed,
         afterRevoke: afterRevoke.allowed,
       })
 
-      // 5. Native runtime session lineage is read-only and NEVER grants organization authority.
-      const created = unwrapOk(
-        await owner.session.command('create', {
-          providerInstanceId: dsh.providerId,
-          requestId: asRequestId('e03-create-session'),
-          title: 'Worker Session',
-        }),
-      )
-      expect(created.created?.sessionRef).toBeDefined()
+      // 5. Ordinary unauthorized organization mutation by Worker is refused (FORBIDDEN).
       const workerMutateErr = unwrapErr(
         await worker.organization.command('commit', {
-          requestId: asRequestId('e03-worker-escalate'),
+          requestId: asRequestId('e03-worker-unauthorized-commit'),
           changes: [{ kind: 'createParticipant', id: 'p_rogue', participantKind: 'agent', name: 'Rogue' }],
         }),
       )
       expect(workerMutateErr.code).toBe('FORBIDDEN')
-      trace.push({ step: 'lineage-readonly', workerMutateCode: workerMutateErr.code })
-      logs.push('[E03] 4-level hierarchy, independent reporting, grant expiry/revocation, and read-only lineage verified')
+      trace.push({ step: 'unauthorized-commit-refused', workerMutateCode: workerMutateErr.code })
+      logs.push('[E03] 4-level hierarchy, cross-group membership, independent reporting, grant expiry/revocation, and unauthorized commit refusal verified')
 
       disposeDsh()
 
-      // Emit honest NOT_VERIFIED manifest for full R1 E03 (R04 @conductable/coordination tasks pending).
+      // Emit honest NOT_VERIFIED manifest for full R1 E03 (R04 @conductable/coordination + native lineage check pending).
       const evidence = await emitAndValidateScenarioEvidence({
         requirement: 'R02',
         testId: 'E03',
@@ -217,18 +229,22 @@ describe('Wave-2 scenario E03 (fake tier): 4-level hierarchy, independent report
         },
         actual: {
           r02LayerPassed: true,
+          crossGroupMembershipVerified: true,
           cycleRejectedCode: cycleErr.code,
           independentReportRecipients: route.recipients,
           unroutedDeadLetter: unrouted.deadLetter,
           grantExpiredDenied: !afterExpiry.allowed,
-          grantRevokedDenied: !afterRevoke.allowed,
-          lineageEscalationCode: workerMutateErr.code,
-          missingWave2Domains: ['@conductable/coordination (R04 tasks, exclusive/collaborative assignments, explicit completion)'],
+          grantRevokedDenied: beforeRevoke.allowed && !afterRevoke.allowed,
+          unauthorizedCommitCode: workerMutateErr.code,
+          missingWave2Domains: [
+            '@conductable/coordination (R04 tasks, exclusive/collaborative assignments, explicit completion)',
+            'native runtime parent/child session lineage non-escalation fixture',
+          ],
         },
-        sideEffects: { hierarchyDepth: 4, independentReportsResolved: 1, deniedEscalations: 1 },
+        sideEffects: { hierarchyDepth: 4, independentReportsResolved: 1, deniedCommits: 1 },
         logs,
         trace,
-        notes: 'R02 hierarchy, independent reporting, grant expiry/revocation, and read-only lineage passed in fake mode; full R1 E03 remains NOT_VERIFIED pending @conductable/coordination (R04).',
+        notes: 'R02 hierarchy, cross-group membership, independent reporting, grant expiry/revocation, and unauthorized commit refusal passed in fake mode; full R1 E03 remains NOT_VERIFIED pending @conductable/coordination (R04) and native session-lineage fixture.',
         evidenceRoot,
         caseSlug: 'e03-r02-fake',
       })
