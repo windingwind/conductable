@@ -3,7 +3,7 @@
  * CLI entrypoint for `tools/ic-dryrun`.
  *
  * Usage:
- *   node tools/ic-dryrun/cli.mjs [--base origin/integration/m2] [--out docs/delivery/ic-dryrun.md]
+ *   node tools/ic-dryrun/cli.mjs [--base origin/integration/m2] [--out docs/delivery/ic-dryrun.md] [--gates]
  */
 import { resolve } from 'node:path'
 import { runIcDryRun } from './index.mjs'
@@ -16,6 +16,7 @@ function parseArgs(argv) {
   let outputPath = 'docs/delivery/ic-dryrun.md'
   let skipFetch = false
   let skipInstall = false
+  let gates = false
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -29,12 +30,14 @@ function parseArgs(argv) {
       skipFetch = true
     } else if (arg === '--skip-install') {
       skipInstall = true
+    } else if (arg === '--gates') {
+      gates = true
     } else {
       throw new RangeError(`Unknown argument: ${arg}`)
     }
   }
 
-  return { repoRoot: resolve('.'), baseRef, outputPath, skipFetch, skipInstall }
+  return { repoRoot: resolve('.'), baseRef, outputPath, skipFetch, skipInstall, gates }
 }
 
 try {
