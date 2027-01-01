@@ -1857,4 +1857,73 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     }
     await new Promise(resolve => setTimeout(resolve, 10))
   })
+
+  it('W2 (ADR-0013): maps canonical channel bindings to { providerId, accountId: platformUserId }, fails over primary->backup from active bindings, and ignores malformed channel refs', async () => {
+    const delivered: Array<{ providerId: string; accountId: string; conversationId?: string }> = []
+    let failPrimary = false
+    const db = openMessagingDb(':memory:')
+    try {
+      const repo = new MessagingRepository(db, () => 110_000)
+      const runtime = createMessagingRuntime({
+        repository: repo,
+        clock: () => 110_000,
+        lookupActiveBindings: () => [
+          { id: 'b_bad', participantId: 'owner', endpointRef: 'telegram:bot42:-100123456', primary: true, epoch: 3, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never },
+          { id: 'b_tg', participantId: 'owner', endpointRef: 'telegram:bot42:100123456', primary: true, epoch: 2, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never },
+          { id: 'b_dc', participantId: 'owner', endpointRef: 'discord:app99:8877665544', primary: false, epoch: 1, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never },
+        ],
+      })
+      const access = createTestAccessService()
+      access.register('view', runtime.viewProvider)
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+      const dW = runtime.registry.register('wakeupPolicy', {
+        id: 'ch-default-failover',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dTg = runtime.registry.register('endpoint', {
+        id: 'telegram',
+        async deliver(addr, out) {
+          delivered.push({ providerId: addr.providerId, accountId: addr.accountId, ...(addr.conversationId !== undefined ? { conversationId: addr.conversationId } : {}) })
+          if (failPrimary) {
+            return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: false, errorCode: 'BOT_BLOCKED' } }))
+          }
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const, externalReceiptId: `tg-${m.deliveryId}` } }))
+        },
+      })
+      const dDc = runtime.registry.register('endpoint', {
+        id: 'discord',
+        async deliver(addr, out) {
+          delivered.push({ providerId: addr.providerId, accountId: addr.accountId, ...(addr.conversationId !== undefined ? { conversationId: addr.conversationId } : {}) })
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const, externalReceiptId: `dc-${m.deliveryId}` } }))
+        },
+      })
+      try {
+        // 1. Malformed negative-chat binding b_bad is skipped; primary b_tg receives accountId === platformUserId ('100123456'), not 'bot42'
+        const m1 = unwrapOk(await owner.command('send', { requestId: asRequestId('w2-ch-map-1'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'hi tg' }], delivery: 'wake' }))
+        expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m1.deliveryId })
+        expect(delivered).toEqual([{ providerId: 'telegram', accountId: '100123456' }])
+
+        // 2. Confirmed non-retryable failure on primary b_tg fails over to backup b_dc using default active-binding ordering
+        failPrimary = true
+        const m2 = unwrapOk(await owner.command('send', { requestId: asRequestId('w2-ch-map-2'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'failover dc' }], delivery: 'wake' }))
+        expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m2.deliveryId })
+        expect(delivered).toEqual([
+          { providerId: 'telegram', accountId: '100123456' },
+          { providerId: 'telegram', accountId: '100123456' },
+          { providerId: 'discord', accountId: '8877665544' },
+        ])
+      } finally {
+        dDc()
+        dTg()
+        dW()
+      }
+    } finally {
+      db.close()
+    }
+  })
 })
