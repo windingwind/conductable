@@ -158,19 +158,47 @@ export function apply(ctx) {
       })
 
       // 2. Real-model live turn interrupt -> command.settled(failed, aborted).
+      // Event-driven wait for running + turn/start (fails loudly on timeout; no fixed sleep).
       const liveAgent = ctx.agents.get(managedRef.nativeId)
       const preIntSeq = liveAgent.session.seq
-      const sendInt = await provider.execute(managedRef, {
-        kind: 'send',
-        requestId: 'l3-interrupt-send',
-        content: 'Write a 600-word essay listing every prime number from 1 to 200 with a full paragraph for each.',
+      let intSendReadyResolve
+      let intSendReadyReject
+      const intSendRunning = new Promise((res, rej) => {
+        intSendReadyResolve = res
+        intSendReadyReject = rej
       })
-      for (let i = 0; i < 100; i++) {
+      const checkRunningTurn = () => {
         const started = liveAgent.session.snapshotEvents().some((e) => e.seq > preIntSeq && e.type === 'turn/start')
-        if (started && liveAgent.status === 'running') break
-        await new Promise((r) => setTimeout(r, 25))
+        if (started && liveAgent.status === 'running') intSendReadyResolve()
       }
-      await new Promise((r) => setTimeout(r, 200))
+      const offStatus = ctx.on('agent/status', (payload) => {
+        if (payload?.agent?.id === managedRef.nativeId) checkRunningTurn()
+      })
+      const offProv = provider.subscribe((ev) => {
+        if (ev.kind === 'session.observed' && ev.sessionRef.nativeId === managedRef.nativeId) checkRunningTurn()
+        if (ev.kind === 'command.settled' && ev.requestId === 'l3-interrupt-send') {
+          intSendReadyReject(new Error('Real model turn settled before interrupt could be issued'))
+        }
+      })
+      const intPoll = setInterval(checkRunningTurn, 25)
+      const intTimer = setTimeout(() => {
+        intSendReadyReject(new Error('Timed out waiting for running turn/start before interrupt'))
+      }, 15_000)
+      let sendInt
+      try {
+        sendInt = await provider.execute(managedRef, {
+          kind: 'send',
+          requestId: 'l3-interrupt-send',
+          content: 'Write a 600-word essay listing every prime number from 1 to 200 with a full paragraph for each.',
+        })
+        checkRunningTurn()
+        await intSendRunning
+      } finally {
+        clearInterval(intPoll)
+        clearTimeout(intTimer)
+        offStatus()
+        offProv()
+      }
       const intReceipt = await provider.execute(managedRef, { kind: 'interrupt', requestId: 'l3-interrupt-cmd' })
       const settledInt = await waitForSettled(events, 'l3-interrupt-send', 30_000)
       const postIntSnap = await provider.snapshot(managedRef)

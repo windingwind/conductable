@@ -12,8 +12,12 @@ a Conductor relay:
   `sessionRef` lookup) on `conductableSessionV1`, keeping ephemeral bearer tokens memory-only and
   excluded from DTOs, schemas, and `toJSON()`.
 - Runs a loopback-only (`127.0.0.1`) HTTP broker backed by a stdio MCP bridge (`mcp-stdio-bridge`)
-  for Codex/Claude and registers the four collaboration tools (`conductable_send`,
-  `conductable_reply`, `conductable_ack`, `conductable_inbox`) on DSH's `tools` service.
+  for Codex/Claude and registers the collaboration tools (`conductable_send`, `conductable_reply`,
+  `conductable_ack`, `conductable_inbox`) plus ADR-0011 §2 conductor decision & session read tools
+  (`conductable_decision_get`, `conductable_decision_explain_route`, `conductable_decision_respond`,
+  `conductable_decision_escalate`, `conductable_session_get`, `conductable_session_history`) on
+  DSH's `tools` service. Decision tools fail closed with `UNAVAILABLE` when `@conductable/coordination`
+  is absent.
 - Registers `createAgentEndpointTransport` (`EndpointTransportV1`) on `conductableMessagingV1`
   with durable profile-scoped SQLite `WakeCorrelationStore` for reload-safe batch reconciliation,
   fresh attempt IDs after conclusive retryable `CONFLICT`, and post-commit cleanup.

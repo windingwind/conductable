@@ -218,20 +218,47 @@ export function apply(ctx) {
         repliedStored: Boolean(lastAssistant1 && lastAssistant1.content.includes('STORED')),
       })
 
-      // 3. Real model interrupt during active turn
+      // 3. Real model interrupt during active turn (event-driven wait for running + turn/start; fail loudly on timeout)
       const liveAgent = ctx.agents.get(ref.nativeId)
       const preIntSeq = liveAgent.session.seq
-      const sendInt = await provider.execute(ref, {
-        kind: 'send',
-        requestId: 'real-send-interrupt',
-        content: 'Write a detailed 500-word essay about prime numbers from 1 to 200, listing each prime on its own line with a full sentence.',
+      let intSendReadyResolve
+      let intSendReadyReject
+      const intSendRunning = new Promise((res, rej) => {
+        intSendReadyResolve = res
+        intSendReadyReject = rej
       })
-      for (let i = 0; i < 100; i++) {
+      const checkRunningTurn = () => {
         const started = liveAgent.session.snapshotEvents().some((e) => e.seq > preIntSeq && e.type === 'turn/start')
-        if (started && liveAgent.status === 'running') break
-        await new Promise((r) => setTimeout(r, 25))
+        if (started && liveAgent.status === 'running') intSendReadyResolve()
       }
-      await new Promise((r) => setTimeout(r, 200))
+      const offStatus = ctx.on('agent/status', (payload) => {
+        if (payload?.agent?.id === ref.nativeId) checkRunningTurn()
+      })
+      const offProv = provider.subscribe((ev) => {
+        if (ev.kind === 'session.observed' && ev.sessionRef.nativeId === ref.nativeId) checkRunningTurn()
+        if (ev.kind === 'command.settled' && ev.requestId === 'real-send-interrupt') {
+          intSendReadyReject(new Error('Real model turn settled before interrupt could be issued'))
+        }
+      })
+      const intPoll = setInterval(checkRunningTurn, 25)
+      const intTimer = setTimeout(() => {
+        intSendReadyReject(new Error('Timed out waiting for running turn/start before interrupt'))
+      }, 15_000)
+      let sendInt
+      try {
+        sendInt = await provider.execute(ref, {
+          kind: 'send',
+          requestId: 'real-send-interrupt',
+          content: 'Write a detailed 500-word essay about prime numbers from 1 to 200, listing each prime on its own line with a full sentence.',
+        })
+        checkRunningTurn()
+        await intSendRunning
+      } finally {
+        clearInterval(intPoll)
+        clearTimeout(intTimer)
+        offStatus()
+        offProv()
+      }
       const intReceipt = await provider.execute(ref, { kind: 'interrupt', requestId: 'real-int-1' })
       const settledInt = await waitForSettled(events, 'real-send-interrupt', 30_000)
       record(tracePath, 'prov-01/real-interrupt', {
