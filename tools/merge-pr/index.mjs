@@ -1,5 +1,5 @@
 /**
- * Deterministic guarded self-merge CLI engine (`tools/merge-pr`, PROCESS.md §§4–6).
+ * Deterministic guarded self-merge CLI engine (`tools/merge-pr`, owner decision D303).
  *
  * Mechanically enforces all D303 self-merge rules before running
  * `gh pr merge <N> --squash --match-head-commit <head>`:
@@ -82,7 +82,7 @@ export function findCoordinatorOnlyFiles(files) {
 }
 
 /**
- * Returns gate files touched by the PR (PROCESS.md §5 requires a Codex approval
+ * Returns gate files touched by the PR (owner decision D300b/D303 requires a Codex approval
  * explicitly naming the gate change).
  * @param {readonly string[]} files
  * @returns {string[]}
@@ -114,7 +114,7 @@ function findUnnamedGateFiles(body, gateFiles) {
 
 /**
  * Checks lane branch recognition and file ownership for `lane/L<n>-*` branches.
- * Refuses unrecognized branch formats and unknown lane numbers (PROCESS.md §4).
+ * Refuses unrecognized branch formats and unknown lane numbers (owner decision D303).
  * @param {string} branchName
  * @param {readonly string[]} files
  * @returns {{ ok: boolean, unknownLane?: boolean, outOfScope: string[] }}
@@ -219,7 +219,7 @@ export function selectRequiredReviewers(files) {
 }
 
 /**
- * Resolves the set of SHAs accepted as equivalent to `headRefOid` under PROCESS.md §4:
+ * Resolves the set of SHAs accepted as equivalent to `headRefOid` under owner decision D303:
  * always includes `headRefOid`, and walks back across any conflict-free sync merges of
  * `origin/<baseBranch>` where `git show --format= --remerge-diff <sha>` prints nothing.
  * @param {string} headRefOid
@@ -442,7 +442,7 @@ export function evaluateVerdicts(pr, acceptedHeads) {
     }
   }
 
-  // PROCESS.md §5: gate file changes require a Codex approval explicitly naming the gate change.
+  // Owner decision D300b/D303: gate file changes require a Codex approval explicitly naming the gate change.
   const gateFiles = findGateFiles(pr.files)
   if (gateFiles.length > 0) {
     const codexApprovals = approvedReviewers
@@ -748,7 +748,7 @@ export async function runMergePr(options) {
       }
     }
 
-    // Never blindly retry a red CI/host run via update-branch (PROCESS.md §4)
+    // Never blindly retry a red CI/host run via update-branch (owner decision D303)
     const initialChecks = evaluateChecks(pr.checks)
     if (initialChecks.failed.length > 0) {
       return {

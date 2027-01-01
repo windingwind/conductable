@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * CLI entrypoint for `tools/merge-pr` (PROCESS.md §§4–6 guarded merge train).
+ * CLI entrypoint for `tools/merge-pr` (owner decision D303 guarded merge train).
  *
  * Usage:
  *   node tools/merge-pr/cli.mjs <N> [--dry-run] [--coordinator] [--confirm-needs-resolved] [--base integration/m2] [--repo windingwind/conductable] [--ci-timeout-min 45] [--lock-dir <path>]
