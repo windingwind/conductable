@@ -48,9 +48,11 @@ function runFront() {
 }
 
 async function runHolder() {
-  // Signals reach the whole group (forwarded by the front, or sent by a terminal/CI): the command
-  // handles them; the holder must stay alive to drain the group and release the lock.
-  for (const signal of /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP'])) process.on(signal, () => {})
+  const SIGNALS = /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP'])
+  // While waiting for the lock, a signal cancels the run: nothing was started, so just exit.
+  /** @param {NodeJS.Signals} signal */
+  const cancel = signal => process.exit(128 + constants.signals[signal])
+  for (const signal of SIGNALS) process.on(signal, cancel)
   let lock
   try {
     lock = await acquireHostLock({ label, pgid: process.pid })
@@ -59,6 +61,12 @@ async function runHolder() {
     process.exit(2)
   }
   process.on('exit', () => lock.release())
+  // From here the signals reach the whole group (forwarded by the front, or sent by a terminal/CI):
+  // the command handles them, and the holder stays alive to drain the group and release the lock.
+  for (const signal of SIGNALS) {
+    process.off(signal, cancel)
+    process.on(signal, () => {})
+  }
   const child = spawn(command, args, { stdio: 'inherit' })
   child.on('error', error => {
     console.error(`[host-lock] could not start ${command}: ${error.message}`)

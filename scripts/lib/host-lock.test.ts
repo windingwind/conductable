@@ -229,6 +229,24 @@ describe('with-host-lock.mjs', () => {
     expect(existsSync(lockDir)).toBe(false)
   }, 20_000)
 
+  it('cancels a waiting run on SIGTERM without starting its command or disturbing the holder', async () => {
+    const markers = join(root, 'markers3')
+    mkdirSync(markers)
+    const a = run('A', `setTimeout(()=>require('fs').writeFileSync(${JSON.stringify(join(markers, 'a-end'))},'1'),1500)`)
+    while (!existsSync(lockDir)) await new Promise(r => setTimeout(r, 20))
+    const b = run('B', `require('fs').writeFileSync(${JSON.stringify(join(markers, 'b-ran'))},'1')`)
+    let bErr = ''
+    b.stderr?.on('data', chunk => (bErr += chunk))
+    while (!bErr.includes('waiting for pid')) await new Promise(r => setTimeout(r, 20))
+    b.kill('SIGTERM')
+    expect(await exited(b)).toBe(143)
+    expect(await exited(a)).toBe(0)
+    expect(existsSync(join(markers, 'a-end'))).toBe(true)
+    await new Promise(r => setTimeout(r, 300))
+    expect(existsSync(join(markers, 'b-ran'))).toBe(false)
+    expect(existsSync(lockDir)).toBe(false)
+  }, 20_000)
+
   it('passes the command exit code through and releases the lock', async () => {
     expect(await exited(run('exit', 'process.exit(7)'))).toBe(7)
     expect(existsSync(lockDir)).toBe(false)
