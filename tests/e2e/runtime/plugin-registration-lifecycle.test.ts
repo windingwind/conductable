@@ -204,16 +204,31 @@ describe('M2 runtime joint gate: plugin registration order and unload/reload', (
         // Unload agent-tools again before tearing down messaging/organization/session.
         await host.unload('agent-tools')
 
-        // 2. Unload messaging -> messaging view returns UNAVAILABLE.
+        // 2. Unload messaging -> messaging view returns UNAVAILABLE; reload restores it for fresh clients.
         await host.unload('messaging')
         expect(host.ctx.get(MESSAGING_SERVICE_KEY)).toBeUndefined()
         expect(unwrapErr(await owner.messaging.query('inbox', {})).code).toBe('UNAVAILABLE')
+        await host.load('messaging')
+        expect(host.ctx.get(MESSAGING_SERVICE_KEY)).toBeDefined()
+        const ownerAfterMsgReload = unwrapOk(
+          await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+        )
+        expect(unwrapOk(await ownerAfterMsgReload.messaging.query('inbox', {})).items).toEqual([])
+        await host.unload('messaging')
 
-        // 3. Unload organization -> org view returns UNAVAILABLE and participant-bound client is invalidated.
+        // 3. Unload organization -> org view returns UNAVAILABLE and participant-bound client is invalidated;
+        //    reloading organization restores org queries for fresh clients cleanly.
         await host.unload('organization')
         expect(host.ctx.get(ORGANIZATION_SERVICE_KEY)).toBeUndefined()
         expect(unwrapErr(await owner.organization.query('participants', {})).code).toBe('UNAVAILABLE')
         expect(unwrapErr(await workerClient.session.query('list', {})).code).toBe('FORBIDDEN')
+        await host.load('organization')
+        expect(host.ctx.get(ORGANIZATION_SERVICE_KEY)).toBeDefined()
+        const ownerAfterOrgReload = unwrapOk(
+          await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+        )
+        expect(unwrapOk(await ownerAfterOrgReload.organization.query('participants', {})).items.length).toBeGreaterThanOrEqual(2)
+        await host.unload('organization')
 
         // 4. Unload session -> services removed, owner client invalidated, and provider subscriptions disposed.
         const eventCountBeforeUnload = events.length
@@ -343,7 +358,7 @@ describe('M2 runtime joint gate: plugin registration order and unload/reload', (
       expect(unwrapOk(await owner.session.query('get', { sessionId: adoptedRef.id })).ownership).toBe('adopted')
       expect(unwrapOk(await owner.session.query('get', { sessionId: observedRef.id })).ownership).toBe('observed')
 
-      // Managed and adopted accept writes; observed remains read-only.
+      // Managed and adopted accept writes (with tool attachment re-resolved on prov2); observed remains read-only.
       expect(
         unwrapOk(
           await owner.session.command('send', {
@@ -353,6 +368,9 @@ describe('M2 runtime joint gate: plugin registration order and unload/reload', (
           }),
         ).state,
       ).toBe('completed')
+      const prov2ManagedSend = prov2.dispatches.find(d => d.op === 'send' && d.sessionRef?.id === managedRef.id)
+      expect(prov2ManagedSend?.toolAttachment).toBeDefined()
+      expect(prov2ManagedSend?.toolAttachment?.launch.serverName).toBe('conductable')
       expect(
         unwrapOk(
           await owner.session.command('send', {

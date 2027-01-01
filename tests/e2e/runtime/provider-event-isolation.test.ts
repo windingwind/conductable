@@ -348,14 +348,28 @@ describe('M2 runtime joint gate: provider event isolation', () => {
     }
   })
 
-  it('fences stale-epoch events from an unloaded provider instance after reload', async () => {
+  it('fences stale-epoch callbacks retained after unload/reload while allowing current-epoch updates', async () => {
     const stack: ComposedM2Stack = await composeM2Stack({ dirPrefix: 'l8-iso-epoch' })
     const provA1 = createE2eFakeProvider({ id: 'fake:prov-a', harness: 'fake-a', clock: stack.clock })
     const provA2 = createE2eFakeProvider({ id: 'fake:prov-a', harness: 'fake-a', clock: stack.clock })
 
+    // Retain the raw callback passed by ProviderRegistry to provA1.subscribe so we can invoke it
+    // directly after disposeA1() — simulating an already-queued async callback from the old epoch.
+    const retainedStaleCallbacks: Array<(event: RuntimeEventV1) => void> = []
+    const wrappedA1: RuntimeProviderV1 = {
+      ...provA1.provider,
+      subscribe(listener) {
+        retainedStaleCallbacks.push(listener)
+        return provA1.provider.subscribe(listener)
+      },
+    }
+
     try {
-      const disposeA1 = await stack.registerProvider(provA1.provider)
+      const disposeA1 = await stack.registerProvider(wrappedA1)
       const owner = await stack.authenticateOwner()
+      expect(retainedStaleCallbacks).toHaveLength(1)
+      const staleCallback = retainedStaleCallbacks[0]
+      if (!staleCallback) throw new Error('expected retained stale subscribe callback')
 
       // Unload epoch-1 instance and register a fresh epoch-2 instance under the same providerId.
       disposeA1()
@@ -372,8 +386,8 @@ describe('M2 runtime joint gate: provider event isolation', () => {
 
       const current = unwrapOk(await owner.session.query('get', { sessionId: refA2.id }))
 
-      // Stale epoch-1 instance emits a forged session.observed + session.removed for the epoch-2 session.
-      provA1.emitRaw({
+      // Invoke the retained epoch-1 registry callback directly with forged observed + removed events.
+      staleCallback({
         kind: 'session.observed',
         providerInstanceId: provA1.providerId,
         generation: 1,
@@ -384,7 +398,7 @@ describe('M2 runtime joint gate: provider event isolation', () => {
         sessionRef: refA2,
         observation: { ...current, title: 'STALE-EPOCH-OVERWRITE', lifecycle: 'archived' },
       })
-      provA1.emitRaw({
+      staleCallback({
         kind: 'session.removed',
         providerInstanceId: provA1.providerId,
         generation: 1,
@@ -399,6 +413,23 @@ describe('M2 runtime joint gate: provider event isolation', () => {
       const afterStale = unwrapOk(await owner.session.query('get', { sessionId: refA2.id }))
       expect(afterStale.title).toBe('Epoch 2 session')
       expect(afterStale.lifecycle).toBe('live')
+
+      // Confirm the active epoch-2 callback CAN update the same projection (next sequence = 2, no gap).
+      provA2.emitRaw({
+        kind: 'session.observed',
+        providerInstanceId: provA2.providerId,
+        generation: provA2.currentGeneration(),
+        sequence: 2,
+        occurredAt: stack.clock.nowIso(),
+        source: 'native-event',
+        confidence: 'authoritative',
+        sessionRef: refA2,
+        observation: { ...current, title: 'Epoch 2 updated' },
+      })
+      await flushMicrotasks()
+
+      const afterCurrent = unwrapOk(await owner.session.query('get', { sessionId: refA2.id }))
+      expect(afterCurrent.title).toBe('Epoch 2 updated')
     } finally {
       provA1.dispose()
       provA2.dispose()

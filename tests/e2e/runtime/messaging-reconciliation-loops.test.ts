@@ -91,6 +91,7 @@ describe('M2 runtime joint gate: message batch reconciliation and loop suppressi
       const disposePolicy = stack.msgRuntime.registry.register('wakeupPolicy', policy)
 
       const deliveries: RecordedDelivery[] = []
+      const statesAtDeliverEntry: Array<ReadonlyArray<{ readonly deliveryId: DeliveryId; readonly state: string | undefined }>> = []
       const reconcileOutcomes = new Map<DeliveryId, DeliveryReceiptV1>()
       let throwNextDeliver = false
       let deliveredTargetId: DeliveryId | undefined
@@ -99,6 +100,14 @@ describe('M2 runtime joint gate: message batch reconciliation and loop suppressi
       const transport: EndpointTransportV1 = {
         id: 'dsh',
         async deliver(address, batch): Promise<readonly MemberReceiptV1[]> {
+          // Capture each member's persisted durable state BEFORE any remote effect or throw,
+          // then assert outside this callback so assertions never interfere with transport error handling.
+          statesAtDeliverEntry.push(
+            batch.members.map(m => ({
+              deliveryId: m.deliveryId,
+              state: stack.msgRepo.deliveryStatus(m.deliveryId)?.state,
+            })),
+          )
           deliveries.push({ address, batch })
           if (throwNextDeliver) {
             throwNextDeliver = false
@@ -173,6 +182,10 @@ describe('M2 runtime joint gate: message batch reconciliation and loop suppressi
         )
         expect(firstDelivery.batch.wake).toBe(true)
 
+        // Prove every batch member was already persisted IN_DOUBT BEFORE external transport I/O.
+        expect(statesAtDeliverEntry).toHaveLength(1)
+        expect(statesAtDeliverEntry[0]?.map(s => s.state)).toEqual(['IN_DOUBT', 'IN_DOUBT', 'IN_DOUBT'])
+
         // Verify per-member states: m1 delivered, m2 (missing receipt) IN_DOUBT, m3 IN_DOUBT.
         expect(unwrapOk(await alpha.messaging.query('delivery', { deliveryId: s1.deliveryId })).state).toBe('delivered')
         expect(unwrapOk(await alpha.messaging.query('delivery', { deliveryId: s2.deliveryId })).state).toBe('IN_DOUBT')
@@ -231,6 +244,8 @@ describe('M2 runtime joint gate: message batch reconciliation and loop suppressi
         const threwOutcome = await stack.msgRuntime.worker.processOnce()
         expect(threwOutcome.kind).toBe('in_doubt')
         expect(deliveries).toHaveLength(2)
+        expect(statesAtDeliverEntry).toHaveLength(2)
+        expect(statesAtDeliverEntry[1]?.map(s => s.state)).toEqual(['IN_DOUBT', 'IN_DOUBT'])
         expect(unwrapOk(await alpha.messaging.query('delivery', { deliveryId: s4.deliveryId })).state).toBe('IN_DOUBT')
         expect(unwrapOk(await alpha.messaging.query('delivery', { deliveryId: s5.deliveryId })).state).toBe('IN_DOUBT')
 

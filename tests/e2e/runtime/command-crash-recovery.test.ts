@@ -1,19 +1,26 @@
 /**
  * M2 Integration Candidate joint gate (directive §10, L8):
- * (2) Command crash recovery at every ledger step over the composed real packages
- * (`session`, `organization`, `messaging`, `agent-tools`) with contract fake providers.
+ * (2) Simulated in-process command crash recovery at every ledger step over the composed real
+ * packages (`session`, `organization`, `messaging`, `agent-tools`) with contract fake providers.
  *
- * Proves that a host crash and restart after reservation, after dispatch (pre-effect),
- * after provider effect (pre-settlement), or after settlement yields `in-doubt` or the
- * exact settled replay on retry — and NEVER causes a duplicate provider side effect.
+ * Snapshots the persisted `SessionRepository` at each fault boundary BEFORE disposing the crashed
+ * stack, boots a fresh stack from that independent snapshot, and asserts startup ledger recovery
+ * (`in-doubt` or settled state) BEFORE re-registering the provider — proving recovery comes from
+ * `CommandLedger.recoverUnresolved()` rather than provider disposal/re-registration, and never
+ * triggers a duplicate provider side effect on replay.
  */
 import { describe, expect, it } from 'vitest'
 import { asRequestId, conductableError, type CommandReceiptV1 } from '../../../packages/api-v1/src/common/index.js'
 import type {
+  ProviderInstanceId,
   ResolvedToolAttachmentV1,
   RuntimeProviderV1,
   ToolAttachmentResolverV1,
 } from '../../../packages/api-v1/src/session/index.js'
+import {
+  InMemorySessionRepository,
+  type SessionRepository,
+} from '../../../packages/session/src/infra/repository.js'
 import {
   composeM2Stack,
   createE2eFakeProvider,
@@ -28,6 +35,47 @@ function makeDeferred<T = void>() {
     resolve = r
   })
   return { promise, resolve }
+}
+
+/**
+ * Snapshot `source` into an independent `InMemorySessionRepository` at the exact fault boundary
+ * so subsequent disposal of the old stack cannot mutate the crashed storage state.
+ */
+function snapshotCrashRepository(
+  source: SessionRepository,
+  providerIds: readonly ProviderInstanceId[],
+): InMemorySessionRepository {
+  const snapshot = new InMemorySessionRepository()
+  for (const session of source.listSessions()) {
+    snapshot.putSession(structuredClone(session))
+  }
+  for (const ledger of source.listLedger()) {
+    snapshot.putLedger(structuredClone(ledger))
+  }
+  for (const pid of providerIds) {
+    const gen = source.getProviderGeneration(pid)
+    if (gen > 0) snapshot.setProviderGeneration(pid, gen)
+  }
+  return snapshot
+}
+
+/**
+ * Simulate an abrupt host crash at the current boundary: freeze a repository snapshot first,
+ * tear down the old stack (keeping `dataDir`), and boot a new stack directly from the snapshot.
+ */
+async function restartFromCrashSnapshot(
+  crashed: ComposedM2Stack,
+  providerIds: readonly ProviderInstanceId[],
+  options?: { readonly includeAgentTools?: boolean },
+): Promise<ComposedM2Stack> {
+  const snapshot = snapshotCrashRepository(crashed.sessionRepo, providerIds)
+  await crashed.dispose({ removeDataDir: false })
+  return composeM2Stack({
+    dataDir: crashed.dataDir,
+    clock: crashed.clock,
+    sessionRepository: snapshot,
+    ...(options?.includeAgentTools !== undefined ? { includeAgentTools: options.includeAgentTools } : {}),
+  })
 }
 
 describe('M2 runtime joint gate: command crash recovery', () => {
@@ -90,18 +138,19 @@ describe('M2 runtime joint gate: command crash recovery', () => {
       expect(reservedRecords[0]?.record.state).toBe('reserved')
       expect(prov.dispatches.filter(d => d.op === 'send')).toHaveLength(0)
 
-      // Simulate process crash and restart over the same persisted SessionRepository.
+      // Simulate abrupt crash: snapshot repository BEFORE cleanup, boot fresh stack from snapshot,
+      // and verify startup recovery marks the reserved entry `in-doubt` BEFORE provider registration.
+      restarted = await restartFromCrashSnapshot(stack, [prov.providerId], { includeAgentTools: false })
       disposeResolver()
-      restarted = await stack.restart({ preserveSessionRepo: true })
-      await restarted.registerProvider(prov.provider)
       const restartedOwner = await restarted.authenticateOwner()
 
-      // Recovered ledger entry must be `in-doubt`.
       const recovered = unwrapOk(
         await restartedOwner.session.query('commandStatus', { requestId: asRequestId('crash-after-reserve-1') }),
       )
       expect(recovered.state).toBe('in-doubt')
       expect(recovered.error?.code).toBe('IN_DOUBT')
+
+      await restarted.registerProvider(prov.provider)
 
       // Replaying the exact same request returns the `in-doubt` replay and NEVER dispatches to the provider.
       const replayed = unwrapOk(
@@ -189,14 +238,16 @@ describe('M2 runtime joint gate: command crash recovery', () => {
       expect(dispatchCount).toBe(1)
       expect(effectCount).toBe(0)
 
-      restarted = await stack.restart({ preserveSessionRepo: true })
-      await restarted.registerProvider(hangingProvider)
+      // Snapshot at fault boundary before disposing crashed stack; assert recovery BEFORE provider registration.
+      restarted = await restartFromCrashSnapshot(stack, [prov.providerId])
       const restartedOwner = await restarted.authenticateOwner()
 
       const status = unwrapOk(
         await restartedOwner.session.query('commandStatus', { requestId: asRequestId('crash-after-dispatch-1') }),
       )
       expect(status.state).toBe('in-doubt')
+
+      await restarted.registerProvider(hangingProvider)
 
       const replay = unwrapOk(
         await restartedOwner.session.command('send', {
@@ -264,10 +315,16 @@ describe('M2 runtime joint gate: command crash recovery', () => {
       expect(sendReceipt.state).toBe('dispatched')
       expect(effectCount).toBe(1)
 
-      // Host crashes and restarts before command.settled is received.
-      restarted = await stack.restart({ preserveSessionRepo: true })
-      await restarted.registerProvider(effectWithoutSettleProvider)
+      // Snapshot at fault boundary before disposing crashed stack; assert recovery BEFORE provider registration.
+      restarted = await restartFromCrashSnapshot(stack, [prov.providerId])
       const restartedOwner = await restarted.authenticateOwner()
+
+      const recoveredBeforeReg = unwrapOk(
+        await restartedOwner.session.query('commandStatus', { requestId: asRequestId('crash-after-effect-1') }),
+      )
+      expect(recoveredBeforeReg.state).toBe('in-doubt')
+
+      await restarted.registerProvider(effectWithoutSettleProvider)
 
       // Persisted ownership is restored via restoreOwnership before reconcile.
       const obs = unwrapOk(await restartedOwner.session.query('get', { sessionId }))
@@ -354,10 +411,18 @@ describe('M2 runtime joint gate: command crash recovery', () => {
       expect(failed.state).toBe('failed')
       expect(effectCount).toBe(2)
 
-      // Restart host over the same persisted ledger.
-      restarted = await stack.restart({ preserveSessionRepo: true })
-      await restarted.registerProvider(trackedProvider)
+      // Snapshot settled ledger before cleanup; assert settled states BEFORE provider registration.
+      restarted = await restartFromCrashSnapshot(stack, [prov.providerId])
       const restartedOwner = await restarted.authenticateOwner()
+
+      expect(
+        unwrapOk(await restartedOwner.session.query('commandStatus', { requestId: asRequestId('crash-settled-ok') })).state,
+      ).toBe('completed')
+      expect(
+        unwrapOk(await restartedOwner.session.query('commandStatus', { requestId: asRequestId('crash-settled-fail') })).state,
+      ).toBe('failed')
+
+      await restarted.registerProvider(trackedProvider)
 
       const replayedOk = unwrapOk(
         await restartedOwner.session.command('send', {
