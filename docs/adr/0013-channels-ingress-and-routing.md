@@ -201,27 +201,38 @@ independent human channel plugin alongside `@conductable/channel-telegram` and
 - **App model**: Feishu custom app (企业自建应用) with the **Bot** capability enabled.
 - **Single adapter for Feishu & Lark**: one package serves both Feishu (`https://open.feishu.cn`)
   and Lark (`https://open.larksuite.com`) via a configurable `domain: 'feishu' | 'lark'` option
-  (default `'feishu'`). Only allowlisted official API base URLs are permitted unless an explicit
-  test override is injected into the HTTP/WS client.
+  (default `'feishu'`). Only allowlisted official API base URLs are permitted via user/plugin
+  config; any test base-URL override is strictly programmatic-only (injected into the HTTP/WS
+  client in tests, never accepted from user config or environment variables) so `App Secret` and
+  `tenant_access_token` can never be redirected to a non-official host.
 
 ### A.2 Event intake, verification, and minimal app scopes
 
 - **Default transport — Long-connection (WebSocket) mode**: outbound-only persistent connection
   from the local host to the Feishu/Lark event gateway so no public HTTP URL or tunnel is required
   for normal operation (`spec p.29`).
-- **Optional transport — HTTP event subscription (webhook) mode**: behind TLS, enforcing all of:
-  1. **Request signature verification**: validate `X-Lark-Signature` against
+- **Optional transport — HTTP event subscription (webhook) mode**: behind TLS, requiring **both**
+  `Encrypt Key` and `Verification Token` as mandatory configuration — if HTTP mode is enabled
+  without either secret, the adapter refuses to start (and rejects any HTTP request with
+  `FORBIDDEN`). Both `im.message.receive_v1` and `card.action.trigger` HTTP deliveries MUST traverse
+  this single authenticated path (never a separate unsigned callback URL):
+  1. **Mandatory encrypted envelope**: reject every unencrypted HTTP body lacking `{ encrypt }`
+     with `FORBIDDEN`.
+  2. **Request signature verification**: validate `X-Lark-Signature` against
      `SHA-256(X-Lark-Request-Timestamp + X-Lark-Request-Nonce + encryptKey + rawBody)` using
      constant-time comparison (`timingSafeEqual`), with a timestamp freshness window (`±300s` /
-     ±5 minutes) and bounded nonce replay rejection.
-  2. **Verification Token check**: constant-time comparison of the event payload's `header.token`
-     (v2) / `token` (v1) against the configured `Verification Token`.
-  3. **Payload decryption (`Encrypt Key`)**: when encrypted payloads are enabled (`{ encrypt }`),
-     decrypt using AES-256-CBC (`key = SHA-256(encryptKey)`, `iv = ciphertext[0..16]`) before
-     parsing event fields.
-  4. **Fail-closed parsing**: unsigned, expired, replayed, or mismatched requests are rejected with
-     `FORBIDDEN` before dedupe or cursor updates; identity and callback fields are extracted
-     exclusively from the verified/decrypted raw body.
+     ±5 minutes).
+  3. **Nonce replay rejection over the full freshness window**: retain every accepted nonce until
+     `timestamp + 300s` (time-based expiration only); if the bounded nonce cache reaches capacity,
+     fail closed by rejecting new requests (`FORBIDDEN` / HTTP 503) rather than evicting live
+     unexpired nonces.
+  4. **Payload decryption (`Encrypt Key`)**: decrypt `{ encrypt }` using AES-256-CBC
+     (`key = SHA-256(encryptKey)`, `iv = ciphertext[0..16]`) before parsing event fields.
+  5. **Verification Token check**: constant-time comparison (`timingSafeEqual`) of the decrypted
+     payload's `header.token` (v2) / `token` (v1) against the configured `Verification Token`.
+  6. **Fail-closed parsing**: unsigned, unencrypted, expired, replayed, or mismatched requests are
+     rejected with `FORBIDDEN` before dedupe or cursor updates; identity and callback fields are
+     extracted exclusively from the verified, decrypted raw body.
 - **Bot-author filtering**: messages where `sender.sender_type` is `'app'` or `'bot'` (or where
   `sender.sender_id.open_id` is absent) are dropped with `FORBIDDEN` before authentication.
 - **Subscribed events**:
@@ -238,8 +249,9 @@ independent human channel plugin alongside `@conductable/channel-telegram` and
 
 - **Identity (`open_id` only; `chat_id` never identity)**:
   - Canonical `EndpointRef`: `feishu:<appId>:<openId>`, where `appId` is the custom app ID
-    (e.g. `cli_...`) and `openId` is the app-scoped user `open_id` matching
-    `/^ou_[A-Za-z0-9_-]{8,128}$/`.
+    (e.g. `cli_...`, which is app- and tenant-scoped across Feishu and Lark and therefore isolates
+    identities per app/domain under the shared `feishu:` prefix) and `openId` is the app-scoped
+    user `open_id` matching `/^ou_[A-Za-z0-9_-]{8,128}$/`.
   - `chat_id` (`oc_...`), `message_id` (`om_...`), and `union_id` (`on_...`) are NEVER bound as
     identity and are rejected both syntactically (`INVALID`) and at ingress.
   - Bound as `ChannelIdentityCredentialV1` (`{ kind: 'channelIdentity', ingressId: 'channel-feishu', assertion }`)
@@ -339,7 +351,7 @@ following additive diff is proposed for `packages/api-v1/src/organization/endpoi
 
 | Layer | Suite / File | Coverage | Requirements / IDs |
 | --- | --- | --- | --- |
-| Contract (`test:contract`) | `tests/contracts/channel-feishu.test.ts` | Canonical `feishu:<appId>:<openId>` validation (rejecting `oc_*`, `om_*`, `on_*`); Feishu vs Lark domain selection; WebSocket + signed/encrypted HTTP webhook verification (SHA-256 signature, ±5 min freshness, nonce replay, Verification Token, AES-256-CBC decrypt); bot-author drop; `tenant_access_token` in-memory refresh & dispose clear; per-member `MemberReceiptV1[]` mixed `delivered` + `in_doubt` + rate-limit `retryable: true` + strict `om_*` validation; cross-account `reconcile`; concurrent dedupe & unresolved-cursor watermark; 4-secret redaction | `R06`, `AUTH-02` |
+| Contract (`test:contract`) | `tests/contracts/channel-feishu.test.ts` | Canonical `feishu:<appId>:<openId>` validation (rejecting `oc_*`, `om_*`, `on_*`); Feishu vs Lark domain selection; WebSocket + mandatory-encrypted HTTP webhook verification (startup refused / `FORBIDDEN` without `Encrypt Key` + `Verification Token`, unencrypted HTTP body rejected, `card.action.trigger` over same signed+encrypted path, SHA-256 signature, ±5 min freshness, full-window nonce replay + full-cache fail-closed rejection, Verification Token, AES-256-CBC decrypt); bot-author drop; `tenant_access_token` in-memory refresh & dispose clear; per-member `MemberReceiptV1[]` mixed `delivered` + `in_doubt` + rate-limit `retryable: true` + strict `om_*` validation; cross-account `reconcile`; concurrent dedupe & unresolved-cursor watermark; 4-secret redaction | `R06`, `AUTH-02` |
 | E2E (`test:e2e:fake`) | `tests/e2e/authz/scenarios/channel-group-impersonation.test.ts` | Extends `P30-04` / `AUTH-02` to Feishu over real `session` + `organization` + `messaging` + `channel-feishu`: `oc_*` `chat_id` rejected at `bindEndpoint` and never authenticates; unbound user in admin group → `NOT_FOUND` + generic `'Access denied.'`; bound non-admin → `FORBIDDEN` + durable `deny` audit row; plain text `"APPROVE dec_1"` contained as untrusted text; interactive card callback bound to `operator.open_id`; per-endpoint revocation; primary-to-backup failover across Feishu ↔ Telegram/Discord | `R06`, `R08`, `AUTH-02`, `P30-04`; channel contribution to `R05` (`DEC-01..03`) |
 | Real host (`test:host`) | `tests/host/channels/` | Pinned DSH host activation of `@conductable/channel-feishu` (`disabled: true` default in bundle); restart SQLite correlation/cursor/dedupe continuity; full `DSH_HOME` + trace canary scan covering `appSecret`, `verificationToken`, `encryptKey`, and `tenantAccessToken` | `R06`, `R08`; channel contribution to `E06` |
 | Live smoke (`test:smoke:channels`) | `tests/smoke/channels.mjs` | Dedicated owner-provided Feishu/Lark test app + two human test accounts sending notifications, receiving p2p & group `@` messages, and completing an interactive card decision callback; missing credentials report `NOT_VERIFIED` (never `PASS`) | `R06`, `E04-feishu` |
