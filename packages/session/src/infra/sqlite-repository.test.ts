@@ -354,26 +354,46 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
   it('prevents two-handle reservation overwrite (Major 1), preserves WAL on failed restore (Major 2), and rejects zero-byte/unrelated backups (Major 3)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'conductable-session-m123-'))
     try {
-      // Major 1: Two repositories on one SQLite file; B completes before A reserves -> A replays instead of overwriting.
+      // Major 1: Two repositories on one SQLite file; A's internal getLedger observes a miss, then B completes
+      // BEFORE A calls reserveLedger() -> exercises the actual SQLite INSERT OR IGNORE conflict branch.
       const dbPath = join(dir, 'two-handle.sqlite')
       const repoA = new SqliteSessionRepository({ dbPath })
       const repoB = new SqliteSessionRepository({ dbPath })
-      const ledgerA = new CommandLedger(repoA, () => NOW)
       const ledgerB = new CommandLedger(repoB, () => NOW)
       const digest = await commandPayloadDigest('send', { requestId: 'race-1', content: 'hi' })
       const diffDigest = await commandPayloadDigest('send', { requestId: 'race-1', content: 'other' })
       const obs = makeObs('m1-s1')
 
-      // Simulate A seeing missing key in getLedger, then B reserving + dispatching + settling completed.
-      expect(repoA.getLedger(NS_A, asRequestId('race-1'))).toBeUndefined()
-      const claimB = ledgerB.reserve({ namespace: NS_A, requestId: asRequestId('race-1'), operation: 'send', providerInstanceId: PID, dispatchEpoch: 1, payloadDigest: digest, sessionId: obs.ref.id })
-      if (claimB.kind !== 'reserved') throw new TypeError('expected B reserved')
-      expect(claimB.handle.markDispatched()).toBe(true)
-      claimB.handle.finishAccepted({ sessionId: obs.ref.id })
-      ledgerB.settle(claimB.handle.correlationId, PID, 1, obs.ref.id, 'completed')
+      let interleavedOnce = false
+      const origGetLedger = repoA.getLedger.bind(repoA)
+      const interleavedRepoA: SessionRepository = {
+        getSession: id => repoA.getSession(id),
+        listSessions: () => repoA.listSessions(),
+        putSession: o => repoA.putSession(o),
+        deleteSession: id => repoA.deleteSession(id),
+        listLedger: () => repoA.listLedger(),
+        reserveLedger: rec => repoA.reserveLedger(rec),
+        putLedger: rec => repoA.putLedger(rec),
+        getProviderGeneration: id => repoA.getProviderGeneration(id),
+        setProviderGeneration: (id, g) => repoA.setProviderGeneration(id, g),
+        getLedger: (ns, reqId) => {
+          const miss = origGetLedger(ns, reqId)
+          if (!interleavedOnce && miss === undefined) {
+            interleavedOnce = true
+            const claimB = ledgerB.reserve({ namespace: NS_A, requestId: asRequestId('race-1'), operation: 'send', providerInstanceId: PID, dispatchEpoch: 1, payloadDigest: digest, sessionId: obs.ref.id })
+            if (claimB.kind !== 'reserved') throw new TypeError('expected B reserved')
+            expect(claimB.handle.markDispatched()).toBe(true)
+            claimB.handle.finishAccepted({ sessionId: obs.ref.id })
+            ledgerB.settle(claimB.handle.correlationId, PID, 1, obs.ref.id, 'completed')
+          }
+          return miss
+        },
+      }
+      const ledgerA = new CommandLedger(interleavedRepoA, () => NOW)
 
-      // A now calls reserve with same digest -> replayed completed, NOT overwritten!
+      // A's getLedger returns the stale miss, so A enters repoA.reserveLedger() against B's completed row -> replayed!
       const claimA = ledgerA.reserve({ namespace: NS_A, requestId: asRequestId('race-1'), operation: 'send', providerInstanceId: PID, dispatchEpoch: 1, payloadDigest: digest, sessionId: obs.ref.id })
+      expect(interleavedOnce).toBe(true)
       expect(claimA.kind).toBe('replayed')
       if (claimA.kind === 'replayed') expect(claimA.receipt.ok && claimA.receipt.value.state === 'completed').toBe(true)
       // A with mismatched digest -> conflict!
@@ -430,7 +450,38 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
       }
       const stillIntact = new SqliteSessionRepository({ dbPath: offlineTarget })
       expect(stillIntact.getProviderGeneration(PID)).toBe(7)
+      // Incompatible column schema backup (e.g. renamed record_json) is rejected and original ledger stays readable.
+      const renamedColBackup = stillIntact.backupTo(join(dir, 'renamed-col.sqlite'))
+      stillIntact.putLedger({
+        namespace: NS_A,
+        correlationId: deriveCorrelationId(NS_A, asRequestId('keep-1')),
+        providerInstanceId: PID,
+        dispatchEpoch: 1,
+        record: {
+          requestId: asRequestId('keep-1'),
+          operation: 'send',
+          payloadDigest: digest,
+          state: 'completed',
+          sessionId: obs.ref.id,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      })
       stillIntact.close()
+
+      const tamperDb = new DatabaseSync(renamedColBackup)
+      tamperDb.exec('ALTER TABLE command_ledger RENAME COLUMN record_json TO old_record')
+      tamperDb.close()
+      try {
+        restoreSessionBackup(offlineTarget, renamedColBackup)
+        expect.unreachable('should reject backup with missing/renamed column')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+      const afterSchemaReject = new SqliteSessionRepository({ dbPath: offlineTarget })
+      expect(afterSchemaReject.listLedger()).toHaveLength(1)
+      expect(afterSchemaReject.getProviderGeneration(PID)).toBe(7)
+      afterSchemaReject.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

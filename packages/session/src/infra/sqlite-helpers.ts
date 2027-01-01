@@ -128,7 +128,11 @@ export function ensureOwnerOnlyDbFile(dbPath: string): void {
   }
 }
 
-const REQUIRED_SESSION_TABLES = ['sessions', 'command_ledger', 'provider_generations'] as const
+const REQUIRED_SESSION_PROJECTIONS = [
+  'SELECT session_id, provider_instance_id, native_id, ownership, native_state, observation_json, updated_at FROM sessions LIMIT 0',
+  'SELECT namespace, request_id, correlation_id, provider_instance_id, dispatch_epoch, state, record_json, updated_at FROM command_ledger LIMIT 0',
+  'SELECT provider_instance_id, generation FROM provider_generations LIMIT 0',
+] as const
 
 /** Options for `restoreSessionBackup`. */
 export interface RestoreSessionBackupOptions {
@@ -140,7 +144,7 @@ export interface RestoreSessionBackupOptions {
 
 /**
  * Verifies that `sqliteFile` passes `PRAGMA integrity_check` (`'ok'`), has a supported session
- * `PRAGMA user_version` (`1..maxSupportedVersion`), and contains all required session tables.
+ * `PRAGMA user_version` (`1..maxSupportedVersion`), and exposes all required session tables and columns.
  */
 export function verifySqliteIntegrity(sqliteFile: string, maxSupportedVersion = 1): void {
   let checkDb: DatabaseSync | undefined
@@ -155,14 +159,8 @@ export function verifySqliteIntegrity(sqliteFile: string, maxSupportedVersion = 
     if (version < 1 || version > maxSupportedVersion) {
       throw conductableError('UNAVAILABLE', 'Session SQLite backup has an unsupported or uninitialized schema version')
     }
-    const tableRows = checkDb
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name?: unknown }>
-    const tableNames = new Set(tableRows.map(r => (typeof r.name === 'string' ? r.name : '')))
-    for (const reqTable of REQUIRED_SESSION_TABLES) {
-      if (!tableNames.has(reqTable)) {
-        throw conductableError('UNAVAILABLE', 'Session SQLite backup is missing required schema tables')
-      }
+    for (const sql of REQUIRED_SESSION_PROJECTIONS) {
+      checkDb.prepare(sql).all()
     }
   } catch (err) {
     throw mapSqliteError(err, 'integrity check')
