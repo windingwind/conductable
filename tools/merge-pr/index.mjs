@@ -58,14 +58,14 @@ const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
 /** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
 const LANE_OWNERSHIP = {
-  1: ['packages/session/', 'tests/contracts/session', 'tests/contracts/provider/'],
-  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/'],
-  3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/'],
-  4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
-  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts'],
+  1: ['packages/session/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/host/session-restart/'],
+  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/'],
+  3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/'],
+  4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
+  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/'],
-  7: ['tests/e2e/', 'tests/security/'],
-  8: ['tests/e2e/'],
+  7: ['tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
+  8: ['tests/e2e/', 'tests/host/e2e/'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
   10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
 }
