@@ -1,16 +1,20 @@
 /**
- * Minimal local L3 evidence writer and credential resolver for `tests/probes/claude/**`
- * (directive §9). Writes `artifacts/evidence/PROV-03/<timestamp>/manifest.json` and redacted
- * `trace.jsonl`. Temporary local helper until L9's shared `tests/probes/support` lands.
+ * Claude-specific credential resolution and thin wrappers over shared `tests/probes/support`
+ * evidence writers (`artifacts/evidence/PROV-03/<timestamp>-<probe>/manifest.json`).
  */
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../../packages/provider-claude/src/index.js'
+import {
+  EvidenceValidationError,
+  writeMissingCredentialsEvidence,
+  writeProbeEvidence,
+  type EvidenceStatus,
+  type WrittenProbeEvidence,
+} from '../support/index.js'
 
-/** Fixed probe status vocabulary (AGENTS.md, directive §9). */
-export type ProbeStatus = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT_VERIFIED' | 'NOT_APPLICABLE'
+export { EvidenceValidationError }
 
 /** Default pinned Claude model used by L3 probes. */
 export const CLAUDE_PROBE_MODEL = 'claude-haiku-4-5-20251001' as const
@@ -23,6 +27,8 @@ export const CLAUDE_PROBE_VERSIONS = Object.freeze({
   model: CLAUDE_PROBE_MODEL,
 })
 
+const PROBE_COMMAND = 'corepack pnpm@11.28.5 test:probes tests/probes/claude/prov-03.probes.test.ts'
+
 /** Resolved authentication availability for L3 Claude probes (never copies credentials). */
 export interface ClaudeProbeAuth {
   readonly hasCredentials: boolean
@@ -30,27 +36,16 @@ export interface ClaudeProbeAuth {
   readonly authMode: 'api-key' | 'config-dir' | 'none'
 }
 
-/** Input payload for `writeProbeEvidence`. */
-export interface ProbeEvidenceInput {
+/** Input payload for `writeClaudeProbeEvidence`. */
+export interface ClaudeProbeEvidenceInput {
   readonly probeName: string
-  readonly status: ProbeStatus
+  readonly status: EvidenceStatus
   readonly expected: unknown
   readonly actual: unknown
   readonly traceEvents?: readonly Readonly<Record<string, unknown>>[]
   readonly notes?: string
   readonly authMode: ClaudeProbeAuth['authMode']
 }
-
-/** Typed error thrown when a probe attempts to record PASS without credentials. */
-export class ProbeEvidenceError extends Error {
-  readonly code = 'INVALID_EVIDENCE'
-  constructor(message: string) {
-    super(message)
-    this.name = 'ProbeEvidenceError'
-  }
-}
-
-const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
 function hasNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0
@@ -107,91 +102,51 @@ export function resolveClaudeProbeAuth(
   if (hasClaudeConfigAuth(configuredDir)) {
     return { hasCredentials: true, configDir: configuredDir, authMode: 'config-dir' }
   }
-  if (baseEnv['ANTHROPIC_API_KEY'] && baseEnv['ANTHROPIC_API_KEY'].trim().length > 0) {
+  if (hasNonEmptyString(baseEnv['ANTHROPIC_API_KEY'])) {
     return { hasCredentials: true, configDir: null, authMode: 'api-key' }
   }
   return { hasCredentials: false, configDir: null, authMode: 'none' }
 }
 
-/** Redacts bearer tokens, Anthropic keys, and emails from strings and nested plain objects. */
-export function redactProbeValue(value: unknown, secretTokens: readonly string[] = []): unknown {
-  if (typeof value === 'string') {
-    let out = value
-      .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer <REDACTED>')
-      .replace(/sk-ant-[A-Za-z0-9_-]+/g, 'sk-ant-<REDACTED>')
-      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<REDACTED_EMAIL>')
-    for (const secret of secretTokens) {
-      if (secret.length > 0) out = out.replaceAll(secret, '<REDACTED_SECRET>')
-    }
-    return out
-  }
-  if (Array.isArray(value)) return value.map((item) => redactProbeValue(item, secretTokens))
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactProbeValue(v, secretTokens)
-    }
-    return out
-  }
-  return value
-}
-
-/** Writes `artifacts/evidence/PROV-03/<timestamp>-<probeName>/manifest.json` + optional `trace.jsonl`. */
-export function writeProbeEvidence(
-  input: ProbeEvidenceInput,
+/** Writes a redacted PROV-03 L3 evidence bundle via shared `tests/probes/support`. */
+export function writeClaudeProbeEvidence(
+  input: ClaudeProbeEvidenceInput,
   secretTokens: readonly string[] = [],
-): { readonly dir: string; readonly manifestPath: string } {
-  if (input.status === 'PASS' && input.authMode === 'none') {
-    throw new ProbeEvidenceError('Cannot record PASS for an L3 probe without real credentials.')
-  }
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const runId = `${stamp}-${input.probeName}`
-  const dir = join(REPO_ROOT, 'artifacts', 'evidence', 'PROV-03', runId)
-  mkdirSync(dir, { recursive: true })
-
-  const tracePaths: string[] = []
-  if (input.traceEvents && input.traceEvents.length > 0) {
-    const tracePath = join(dir, 'trace.jsonl')
-    const lines = input.traceEvents.map((ev) => JSON.stringify(redactProbeValue(ev, secretTokens)))
-    writeFileSync(tracePath, `${lines.join('\n')}\n`, 'utf8')
-    tracePaths.push(tracePath)
-  }
-
-  const manifest = {
+): WrittenProbeEvidence {
+  return writeProbeEvidence({
     requirement: 'R01',
-    test: 'PROV-03',
-    probe: input.probeName,
+    testId: 'PROV-03',
+    caseSlug: input.probeName,
     status: input.status,
     mode: 'real',
-    conductableCommit: readGitHead(),
+    command: PROBE_COMMAND,
     versions: CLAUDE_PROBE_VERSIONS,
-    environment: {
-      os: process.platform,
-      arch: process.arch,
-      node: process.version,
-      authMode: input.authMode,
-    },
-    command: 'corepack pnpm@11.28.5 test:probes tests/probes/claude/prov-03.probes.test.ts',
-    expected: redactProbeValue(input.expected, secretTokens),
-    actual: redactProbeValue(input.actual, secretTokens),
-    trace: tracePaths,
+    models: [{ provider: 'claude', modelId: CLAUDE_PROBE_MODEL, kind: 'real' }],
+    credentialsPresent: input.authMode !== 'none',
+    expected: input.expected,
+    actual: input.actual,
+    ...(input.traceEvents && input.traceEvents.length > 0 ? { trace: input.traceEvents } : {}),
     sideEffects: 'isolated artifacts/tmp workspace only; ~/.dsh untouched',
-    notes: input.notes ?? 'Local evidence helper pending L9 tests/probes/support.',
-    recordedAt: new Date().toISOString(),
-  }
-  const manifestPath = join(dir, 'manifest.json')
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
-  return { dir, manifestPath }
+    environment: { authMode: input.authMode, probe: input.probeName },
+    ...(input.notes ? { notes: input.notes } : {}),
+    redaction: {
+      secrets: secretTokens.map((value, idx) => ({ value, label: `SECRET_${idx + 1}` })),
+    },
+  })
 }
 
-function readGitHead(): string | null {
-  try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
-  } catch {
-    return null
-  }
+/** Records a `NOT_VERIFIED` PROV-03 evidence bundle via shared `tests/probes/support` when credentials are absent. */
+export function writeClaudeMissingCredentialsEvidence(probeName: string): WrittenProbeEvidence {
+  return writeMissingCredentialsEvidence({
+    requirement: 'R01',
+    testId: 'PROV-03',
+    caseSlug: probeName,
+    command: PROBE_COMMAND,
+    versions: CLAUDE_PROBE_VERSIONS,
+    models: [{ provider: 'claude', modelId: CLAUDE_PROBE_MODEL, kind: 'real' }],
+    expected: `Real Claude Code L3 probe "${probeName}" passes`,
+    actual: 'No ANTHROPIC_API_KEY or authenticated CLAUDE_CONFIG_DIR (~/.claude-rai) available on this runner',
+    environment: { authMode: 'none', probe: probeName },
+    reason: 'Directive §9: missing credentials must record NOT_VERIFIED, never PASS.',
+  })
 }

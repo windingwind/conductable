@@ -21,9 +21,10 @@ import {
 } from '../../../packages/provider-claude/src/index.js'
 import {
   CLAUDE_PROBE_MODEL,
-  ProbeEvidenceError,
+  EvidenceValidationError,
   resolveClaudeProbeAuth,
-  writeProbeEvidence,
+  writeClaudeMissingCredentialsEvidence,
+  writeClaudeProbeEvidence,
 } from './evidence.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -109,14 +110,7 @@ function runRestartChild(payload: Readonly<Record<string, unknown>>): Promise<Re
 }
 
 function recordMissingCredentials(probeName: string): void {
-  writeProbeEvidence({
-    probeName,
-    status: 'NOT_VERIFIED',
-    authMode: 'none',
-    expected: `Real Claude Code L3 probe "${probeName}" passes`,
-    actual: 'No ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR (~/.claude-rai) available on this runner',
-    notes: 'Directive §9: missing credentials must record NOT_VERIFIED, never PASS.',
-  })
+  writeClaudeMissingCredentialsEvidence(probeName)
 }
 
 describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
@@ -131,14 +125,14 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
       expect(emptyJsonAuth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
 
       expect(() =>
-        writeProbeEvidence({
+        writeClaudeProbeEvidence({
           probeName: 'empty-dir-guard',
           status: 'PASS',
           authMode: emptyJsonAuth.authMode,
           expected: 'should fail',
           actual: 'should fail',
         }),
-      ).toThrow(ProbeEvidenceError)
+      ).toThrow(EvidenceValidationError)
     } finally {
       rmSync(emptyDir, { recursive: true, force: true })
     }
@@ -222,7 +216,7 @@ describe('PROV-03 L3 real Claude probes', () => {
         actual.interruptReceiptStatus === 'accepted' &&
         actual.turnCompletedExecutionId === actual.liveExecutionId &&
         actual.turnCompletedOutcome === 'interrupted'
-      writeProbeEvidence({
+      writeClaudeProbeEvidence({
         probeName: 'interrupt',
         status: passed ? 'PASS' : 'FAIL',
         authMode: auth.authMode,
@@ -283,7 +277,7 @@ describe('PROV-03 L3 real Claude probes', () => {
         afterHistory.items.length > beforeHistory.items.length &&
         turn1Survived &&
         sameNativeSession
-      writeProbeEvidence({
+      writeClaudeProbeEvidence({
         probeName: 'resume',
         status: passed ? 'PASS' : 'FAIL',
         authMode: auth.authMode,
@@ -395,7 +389,7 @@ describe('PROV-03 L3 real Claude probes', () => {
         deniedCount >= 1 &&
         allowContent === 'L3_ALLOW_OK' &&
         !denyExists
-      writeProbeEvidence({
+      writeClaudeProbeEvidence({
         probeName: 'native-approval',
         status: passed ? 'PASS' : 'FAIL',
         authMode: auth.authMode,
@@ -440,7 +434,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       const actual = { initialState, ...childResult }
       const passed = initialState === 'reserved' && childResult['ok'] === true
-      writeProbeEvidence({
+      writeClaudeProbeEvidence({
         probeName: 'restart-reserved-to-created',
         status: passed ? 'PASS' : 'FAIL',
         authMode: auth.authMode,
@@ -493,7 +487,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       const { newAssistantReplies: _omitted, ...safeChildResult } = childResult
       const actual = { turn1CompletedWithoutSecret, exactNewReplyMatch, newReplyCount: newReplies.length, ...safeChildResult }
       const passed = turn1CompletedWithoutSecret && childResult['ok'] === true && exactNewReplyMatch
-      writeProbeEvidence(
+      writeClaudeProbeEvidence(
         {
           probeName: 'memory-after-restart',
           status: passed ? 'PASS' : 'FAIL',
