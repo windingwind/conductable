@@ -90,10 +90,10 @@ function checkCodexLoggedIn(codexHome: string): boolean {
 }
 
 function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
+  const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
   const dshCli =
     env.DSH_CLI ?? '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
   const version = existsSync(dshCli) ? runVersion(dshCli, ['--version']) : null
-  const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
   if (!home.ok) {
     return { harness: 'dsh', ready: false, homeDir: null, cliVersion: version, reason: home.reason }
   }
@@ -111,8 +111,8 @@ function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 }
 
 function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const version = runVersion('codex', ['--version'])
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', env)
+  const version = runVersion('codex', ['--version'])
   if (!home.ok) {
     return { harness: 'codex', ready: false, homeDir: null, cliVersion: version, reason: home.reason }
   }
@@ -129,12 +129,13 @@ function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 }
 
 function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const version = runVersion('claude', ['--version'])
   const apiKey = env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim()
   if (apiKey) {
+    const version = runVersion('claude', ['--version'])
     return { harness: 'claude', ready: Boolean(version), homeDir: null, cliVersion: version, reason: version ? null : 'claude CLI not found' }
   }
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
+  const version = runVersion('claude', ['--version'])
   if (!home.ok) {
     return {
       harness: 'claude',
@@ -151,6 +152,11 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 export async function checkRingPreflight(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<RingPreflightReport> {
+  // Validate all configured harness home paths before spawning any version probe subprocess.
+  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
+  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', env)
+  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
+
   const agentToolsMod = (await import('../../../packages/agent-tools/src/index.js')) as Record<
     string,
     unknown

@@ -21,14 +21,17 @@ export interface RedactionOptions {
   readonly extraPatterns?: readonly RegExp[]
 }
 
-const BEARER_RE = /Bearer\s+[A-Za-z0-9._\-+/=]+/g
+const BEARER_RE = /Bearer\s+(?!<REDACTED_)[A-Za-z0-9._\-+/=]+/g
+const AUTH_HEADER_RE = /(\bauthorization\s*[:=]\s*)(?:(?:Bearer|Basic|Digest|Token)\s+(?!<REDACTED_)\S+|(?!Bearer\b|Basic\b|Digest\b|Token\b|<REDACTED_)\S+)/gi
+const ENV_OR_JSON_SECRET_RE =
+  /(["']?[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?)(?!<REDACTED_)([^\s"'&,}\]]+)/gi
 const QUERY_TOKEN_RE = /([?&](?:token|access_token|api_key|key)=)[^&\s"'\\]+/gi
 const KNOWN_KEY_PREFIX_RE = /\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})/g
 const ABS_PATH_RE = /\/(?:Users|Volumes|private|var\/folders|home|tmp)\/[^\s"',}\]\\]+/g
 const SENSITIVE_KEY_RE =
   /token|secret|password|passwd|authorization|cookie|api_?key|credential|private_?key|auth_?header|installationId/i
 
-/** Scrubs known secrets, bearer tokens, API key prefixes, and local paths from a string. */
+/** Scrubs known secrets, bearer/basic auth headers, env/JSON secrets, API key prefixes, and local paths. */
 export function redactText(input: string, options: RedactionOptions = {}): string {
   let out = input
   for (const entry of options.secrets ?? []) {
@@ -37,7 +40,9 @@ export function redactText(input: string, options: RedactionOptions = {}): strin
     }
   }
   out = out
+    .replace(AUTH_HEADER_RE, '$1<REDACTED_AUTH>')
     .replace(BEARER_RE, 'Bearer <REDACTED_TOKEN>')
+    .replace(ENV_OR_JSON_SECRET_RE, '$1<REDACTED_SECRET>')
     .replace(QUERY_TOKEN_RE, '$1<REDACTED_TOKEN>')
     .replace(KNOWN_KEY_PREFIX_RE, '<REDACTED_API_KEY>')
     .replace(ABS_PATH_RE, '<REDACTED_PATH>')

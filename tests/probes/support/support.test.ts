@@ -116,6 +116,65 @@ describe('tests/probes/support evidence writer', () => {
         rootDir: root,
       }),
     ).toThrow(EvidenceValidationError)
+
+    expect(() =>
+      writeProbeEvidence({
+        requirement: 'R08',
+        testId: 'REC-01',
+        status: 'PASS',
+        mode: 'real',
+        credentialsPresent: true,
+        command: 'pnpm test:host',
+        versions: { dsh: '0.4.1-alpha.1' },
+        models: [{ provider: 'dsh', modelId: 'rec-scripted-1', kind: 'real' }],
+        rootDir: root,
+      }),
+    ).toThrow(EvidenceValidationError)
+  })
+
+  it('requires affirmative credentialsPresent=true for real-mode PASS (rejects omitted credentialsPresent)', () => {
+    const root = makeTempDir('conductable-ev-omit-creds-')
+    expect(() =>
+      writeProbeEvidence({
+        requirement: 'R01',
+        testId: 'PROV-01',
+        status: 'PASS',
+        mode: 'real',
+        command: 'pnpm test:probes',
+        versions: { dsh: '0.4.1-alpha.1' },
+        models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+        rootDir: root,
+      }),
+    ).toThrow(EvidenceValidationError)
+  })
+
+  it('redacts env-style KEY=value, JSON-in-log secrets, and Basic/Bearer authorization headers in text logs', () => {
+    const root = makeTempDir('conductable-ev-text-redact-')
+    const hex64 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
+    const res = writeProbeEvidence({
+      requirement: 'R01',
+      testId: 'PROV-01',
+      status: 'PASS',
+      mode: 'real',
+      credentialsPresent: true,
+      command: 'pnpm test:probes',
+      versions: { dsh: '0.4.1-alpha.1' },
+      models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+      logs: [
+        `CONDUCTABLE_BINDING_TOKEN=${hex64}`,
+        `env: {"CONDUCTABLE_BINDING_TOKEN":"${hex64}"}`,
+        'ANTHROPIC_AUTH_TOKEN=plainvalue123456',
+        'authorization: Basic dXNlcjpwYXNz',
+      ],
+      rootDir: root,
+      gitCommit: 'abc1234',
+    })
+    const logRaw = readFileSync(res.logPath ?? '', 'utf8')
+    expect(logRaw).not.toContain(hex64)
+    expect(logRaw).not.toContain('plainvalue123456')
+    expect(logRaw).not.toContain('dXNlcjpwYXNz')
+    expect(logRaw).toContain('<REDACTED_SECRET>')
+    expect(logRaw).toContain('<REDACTED_AUTH>')
   })
 
   it('allows scripted models when mode="scripted" is explicitly declared', () => {
