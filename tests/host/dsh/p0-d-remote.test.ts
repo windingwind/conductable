@@ -1,5 +1,5 @@
 /**
- * P0-D (remote) real-host probe (spec pp.23, 29; docs/lanes/L4-provider-dsh.md).
+ * P0-D (remote) real-host probe (spec pp.23, 29; lane L4).
  *
  * Runs inside the unmodified pinned DSH 0.4.1-alpha.1 host to verify:
  * - default loopback binding and unauthenticated HTTP rejection (401)
