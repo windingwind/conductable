@@ -153,7 +153,11 @@ function seedMessagingV3Database(dbPath: string): void {
 function inspectMessagingDb(dbPath: string): {
   readonly integrityOk: boolean
   readonly schemaVersion: number
-  readonly hasV4Columns: boolean
+  readonly v4Columns: {
+    readonly deliveriesWakeRequested: boolean
+    readonly deliveriesWakeBatchId: boolean
+    readonly wakeupEventsBatchId: boolean
+  }
   readonly seededRowsIntact: boolean
   readonly messageCount: number
   readonly deliveryCount: number
@@ -169,10 +173,11 @@ function inspectMessagingDb(dbPath: string): {
     const schemaVersion = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
     const deliveryCols = (db.prepare('PRAGMA table_info(deliveries)').all() as Array<{ name: string }>).map((c) => c.name)
     const wakeupCols = (db.prepare('PRAGMA table_info(wakeup_events)').all() as Array<{ name: string }>).map((c) => c.name)
-    const hasV4Columns =
-      deliveryCols.includes('wake_requested') &&
-      deliveryCols.includes('wake_batch_id') &&
-      wakeupCols.includes('batch_id')
+    const v4Columns = {
+      deliveriesWakeRequested: deliveryCols.includes('wake_requested'),
+      deliveriesWakeBatchId: deliveryCols.includes('wake_batch_id'),
+      wakeupEventsBatchId: wakeupCols.includes('batch_id'),
+    }
     const seededMsg = db.prepare("SELECT id FROM messages WHERE id = 'msg_pre_mig_1'").get() as { id?: string } | undefined
     const seededDel = db.prepare("SELECT id, state FROM deliveries WHERE id = 'del_pre_mig_1'").get() as { id?: string; state?: string } | undefined
     const seededRowsIntact = seededMsg?.id === 'msg_pre_mig_1' && seededDel?.id === 'del_pre_mig_1' && seededDel?.state === 'delivered'
@@ -185,7 +190,7 @@ function inspectMessagingDb(dbPath: string): {
     return {
       integrityOk,
       schemaVersion,
-      hasV4Columns,
+      v4Columns,
       seededRowsIntact,
       messageCount,
       deliveryCount,
@@ -275,11 +280,19 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
     expect(backupModeOctal).toBe('0600')
     expect(backupCheck.integrityOk).toBe(true)
     expect(backupCheck.schemaVersion).toBe(3)
-    expect(backupCheck.hasV4Columns).toBe(false)
+    expect(backupCheck.v4Columns).toEqual({
+      deliveriesWakeRequested: false,
+      deliveriesWakeBatchId: false,
+      wakeupEventsBatchId: false,
+    })
     expect(backupCheck.seededRowsIntact).toBe(true)
     expect(liveCheck.integrityOk).toBe(true)
     expect(liveCheck.schemaVersion).toBe(4)
-    expect(liveCheck.hasV4Columns).toBe(true)
+    expect(liveCheck.v4Columns).toEqual({
+      deliveriesWakeRequested: true,
+      deliveriesWakeBatchId: true,
+      wakeupEventsBatchId: true,
+    })
     expect(liveCheck.seededRowsIntact).toBe(true)
 
     const preMigrationBackupActual = {
@@ -287,11 +300,11 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
       backupFileMode: backupModeOctal,
       backupIntegrityOk: backupCheck.integrityOk,
       backupSchemaVersion: backupCheck.schemaVersion,
-      backupHasV4Columns: backupCheck.hasV4Columns,
+      backupV4Columns: backupCheck.v4Columns,
       backupSeededRowsIntact: backupCheck.seededRowsIntact,
       liveIntegrityOk: liveCheck.integrityOk,
       liveSchemaVersion: liveCheck.schemaVersion,
-      liveHasV4Columns: liveCheck.hasV4Columns,
+      liveV4Columns: liveCheck.v4Columns,
       liveSeededRowsIntact: liveCheck.seededRowsIntact,
     }
 
@@ -300,13 +313,19 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
     // -------------------------------------------------------------------------
     const cp1Host = await createIsolatedDshHost({ prefix: 'rec-02-cp1', profile: 'web' })
     hosts.push(cp1Host)
-    const cp1Patch = writeRecoveryPatchFile(cp1Host.homeDir)
+    const cp1Boot1Patch = writeRecoveryPatchFile(cp1Host.homeDir, {
+      filename: 'recovery-patch-cp1-boot1.yml',
+      messagingPluginPath: RECOVERY_PLUGIN_PATHS.cp1MessagingWrapper,
+    })
+    const cp1Boot2Patch = writeRecoveryPatchFile(cp1Host.homeDir, {
+      filename: 'recovery-patch-cp1-boot2.yml',
+    })
     const cp1StatePath = join(cp1Host.homeDir, 'rec02-cp1-state.json')
     const cp1Trace1Path = join(cp1Host.homeDir, 'rec02-cp1-boot1.jsonl')
     const cp1Trace2Path = join(cp1Host.homeDir, 'rec02-cp1-boot2.jsonl')
 
     const cp1Boot1 = await cp1Host.boot({
-      patches: [cp1Patch],
+      patches: [cp1Boot1Patch],
       timeoutMs: 45_000,
       extraEnv: {
         CONDUCTABLE_REC_SCENARIO: 'rec02-cp1',
@@ -316,8 +335,10 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
         CONDUCTABLE_PROVIDER_DSH_MODULE: RECOVERY_PLUGIN_PATHS.providerDsh,
       },
     })
-    const cp1Boot1Events = await waitForRecoveryEvent(cp1Trace1Path, 'rec02/cp1-ready-before-outbox-write', 25_000)
+    const cp1Boot1Events = await waitForRecoveryEvent(cp1Trace1Path, 'rec02/cp1-before-outbox-insert', 25_000)
     expect(cp1Boot1Events.find((e) => e.event === 'probe/error')).toBeUndefined()
+    expect(cp1Boot1Events.find((e) => e.event === 'rec02/cp1-send-invoked')?.requestId).toBe('rec02-cp1-msg')
+    expect(cp1Boot1Events.find((e) => e.event === 'rec02/cp1-before-outbox-insert')?.outboxCommitted).toBe(false)
     await cp1Boot1.shutdown({ signal: 'SIGKILL' })
     allTrace.push(...cp1Boot1Events)
 
@@ -332,7 +353,7 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
     expect(cp1PostCrash.outboxCount).toBe(0)
 
     const cp1Boot2 = await cp1Host.boot({
-      patches: [cp1Patch],
+      patches: [cp1Boot2Patch],
       timeoutMs: 45_000,
       extraEnv: {
         CONDUCTABLE_REC_SCENARIO: 'rec02-cp1',
@@ -354,6 +375,8 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
     expect(cp1Summary?.externalDeliveriesAfterRetry).toBe(1)
 
     const crashBeforeOutboxWriteActual = {
+      boot1SendInvoked: cp1Boot1Events.some((e) => e.event === 'rec02/cp1-send-invoked'),
+      boot1BarrierHitBeforeOutboxInsert: cp1Boot1Events.some((e) => e.event === 'rec02/cp1-before-outbox-insert'),
       sqliteIntegrityOk: cp1PostCrash.integrityOk,
       sqliteMessagesBeforeRetry: cp1PostCrash.messageCount,
       sqliteDeliveriesBeforeRetry: cp1PostCrash.deliveryCount,
@@ -528,14 +551,24 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
           backupFileMode: '0600',
           backupIntegrityOk: true,
           backupSchemaVersion: 3,
-          backupHasV4Columns: false,
+          backupV4Columns: {
+            deliveriesWakeRequested: false,
+            deliveriesWakeBatchId: false,
+            wakeupEventsBatchId: false,
+          },
           backupSeededRowsIntact: true,
           liveIntegrityOk: true,
           liveSchemaVersion: 4,
-          liveHasV4Columns: true,
+          liveV4Columns: {
+            deliveriesWakeRequested: true,
+            deliveriesWakeBatchId: true,
+            wakeupEventsBatchId: true,
+          },
           liveSeededRowsIntact: true,
         },
         crashBeforeOutboxWrite: {
+          boot1SendInvoked: true,
+          boot1BarrierHitBeforeOutboxInsert: true,
           sqliteIntegrityOk: true,
           sqliteMessagesBeforeRetry: 0,
           sqliteDeliveriesBeforeRetry: 0,

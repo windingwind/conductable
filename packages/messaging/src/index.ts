@@ -41,6 +41,7 @@ export interface MessagingPluginConfig {
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly isTargetRunning?: TargetRunningProbe
   readonly revalidateSender?: SenderRevalidator
+  readonly onBeforeOutboxInsert?: () => void
 }
 
 export {
@@ -75,7 +76,12 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     let stopped = false
     let draining: Promise<void> | undefined
     let notifyEvents: ((events: readonly RecordedInboxEvent[]) => void) | undefined
-    const repository = new MessagingRepository(db, undefined, events => notifyEvents?.(events))
+    const repository = new MessagingRepository(
+      db,
+      undefined,
+      events => notifyEvents?.(events),
+      config?.onBeforeOutboxInsert,
+    )
 
     const kickDrain = () => {
       if (stopped || draining) return

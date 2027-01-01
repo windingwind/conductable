@@ -491,10 +491,21 @@ async function runRec02MigrationBoot(svc, tracePath) {
   emit(tracePath, 'probe/done', { ok: true })
 }
 
+const REC02_CP1_SEND_PAYLOAD = {
+  requestId: 'rec02-cp1-msg',
+  to: 'p_target',
+  scopeId: 's_rec2',
+  kind: 'direct',
+  content: [{ kind: 'text', text: 'clean send after pre-write crash' }],
+  delivery: 'wake',
+}
+
 /**
  * REC-02 Crash Point 1 (Boot 1): crash with SIGKILL BEFORE the SQLite outbox write.
- * Holds inside an async ingress verification hook during send initiation so messaging.command('send')
- * has not yet committed any message/delivery/outbox rows when the harness sends SIGKILL.
+ * Authenticates `p_agent` first and invokes the exact same `send` request that Boot 2 will retry.
+ * `rec-cp1-messaging-wrapper.mjs` intercepts inside `insertMessageAndOutbox`'s SQLite transaction
+ * AFTER `INSERT INTO messages` and `INSERT INTO deliveries`, strictly BEFORE `INSERT INTO outbox`,
+ * emitting `rec02/cp1-before-outbox-insert` and blocking until SIGKILL terminates the host.
  */
 async function runRec02Cp1Boot1(provider, svc, statePath, tracePath) {
   const { access, tokens, registry } = svc
@@ -518,26 +529,14 @@ async function runRec02Cp1Boot1(provider, svc, statePath, tracePath) {
     return { kind: 'delivered', externalReceiptId: 'unexpected-cp1-boot1' }
   }))
 
-  const preWriteIngressId = 'rec-recovery:cp1-prewrite'
-  access.register('ingress', {
-    id: preWriteIngressId,
-    accepts: ['endpointBinding'],
-    async verify(cred) {
-      if (cred.kind === 'endpointBinding' && cred.token === 'tok-rec02-cp1-prewrite') {
-        emit(tracePath, 'rec02/cp1-ready-before-outbox-write', {
-          nativeId,
-          outboxCommitted: false,
-          externalDeliveries: readState(statePath).cp1ExternalDeliveries ?? 0,
-        })
-        await new Promise(() => {})
-      }
-      return undefined
-    },
-  })
-
-  // Initiate authenticated send flow; SIGKILL lands inside ingress verify before outbox write.
   tokens.set('tok-rec02-cp1-agent', { endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch })
-  await access.authenticate({ kind: 'endpointBinding', ingressId: preWriteIngressId, token: 'tok-rec02-cp1-prewrite' })
+  const agent = await authenticateEndpoint(access, 'tok-rec02-cp1-agent', 'authenticate cp1 boot1 p_agent')
+  emit(tracePath, 'rec02/cp1-send-invoked', {
+    nativeId,
+    requestId: REC02_CP1_SEND_PAYLOAD.requestId,
+  })
+  // Enters MessagingRepository.insertMessageAndOutbox; SIGKILL fires right before INSERT INTO outbox.
+  await agent.messaging.command('send', REC02_CP1_SEND_PAYLOAD)
 }
 
 async function runRec02Cp1Boot2(svc, statePath, tracePath) {
@@ -557,14 +556,7 @@ async function runRec02Cp1Boot2(svc, statePath, tracePath) {
 
   tokens.set('tok-rec02-cp1-agent', { endpointRef: `dsh:${st.nativeId}`, epoch: st.epoch })
   const agent = await authenticateEndpoint(access, 'tok-rec02-cp1-agent', 'authenticate cp1 p_agent')
-  const sent = unwrapOk(await agent.messaging.command('send', {
-    requestId: 'rec02-cp1-msg',
-    to: 'p_target',
-    scopeId: 's_rec2',
-    kind: 'direct',
-    content: [{ kind: 'text', text: 'clean send after pre-write crash' }],
-    delivery: 'wake',
-  }), 'rec02 cp1 retry send')
+  const sent = unwrapOk(await agent.messaging.command('send', REC02_CP1_SEND_PAYLOAD), 'rec02 cp1 retry send')
 
   await deliveredPromise
   await waitForCondition(async () => (await deliveryState(agent, sent.deliveryId, 'rec02 cp1 delivery')) === 'delivered')
