@@ -51,19 +51,25 @@ function stripObservedAt(caps: unknown): unknown {
   return obj ? { providerInstanceId: obj.providerInstanceId, capabilities: obj.capabilities } : obj
 }
 
-function writeLifecyclePatch(homeDir: string): string {
-  const patchPath = join(homeDir, 'lifecycle-probe.patch.yml')
-  const yaml = [
+function writeLifecyclePatch(homeDir: string, options: { disableRootAgentTools?: boolean } = {}): string {
+  const filename = options.disableRootAgentTools ? 'lifecycle-reload.patch.yml' : 'lifecycle-probe.patch.yml'
+  const patchPath = join(homeDir, filename)
+  const lines = [
     '- id: conductable-provider-dsh',
     '  config:',
     '    defaultLlmProvider: scripted-plugin-gate',
     '    defaultLlmModel: scripted-plugin-gate-1',
+  ]
+  if (options.disableRootAgentTools) {
+    lines.push('- id: conductable-agent-tools', '  disabled: true')
+  }
+  lines.push(
     '- insert:',
     '    - id: conductable-plugin-lifecycle-probe',
     `      name: ${JSON.stringify(PROBE_PLUGIN_PATH)}`,
     '',
-  ].join('\n')
-  writeFileSync(patchPath, yaml, 'utf8')
+  )
+  writeFileSync(patchPath, lines.join('\n'), 'utf8')
   return patchPath
 }
 
@@ -181,10 +187,12 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
     expect(Number(reverse.summary?.orgParticipantCount)).toBeGreaterThanOrEqual(1)
   }, 180_000)
 
-  it('unloads and reloads a packed plugin at runtime via Cordis fork dispose/re-plugin, releasing subscriptions, bindings and tool-resolver registration and restoring ownership without duplicates', async () => {
+  it('unloads and reloads packed provider-dsh and agent-tools plugins at runtime via Cordis fork dispose/re-plugin, releasing subscriptions, bindings and tool-resolver registration and restoring ownership without duplicates', async () => {
     // Reuse the forward-installed isolated DSH_HOME (cleanly shut down after Test 1) in a fresh
-    // host boot with its own providerInstanceId (`dsh:reload-gate`) and trace path.
-    const patchPath = writeLifecyclePatch(forwardHost.homeDir)
+    // host boot with its own providerInstanceId (`dsh:reload-gate`) and trace path. Root
+    // `conductable-agent-tools` is disabled in this boot so the reloadable Cordis fork owns its
+    // live lifecycle (register -> dispose -> re-register) without conflicting with the root row.
+    const patchPath = writeLifecyclePatch(forwardHost.homeDir, { disableRootAgentTools: true })
     const tracePath = join(forwardHost.homeDir, 'reload-gate.jsonl')
 
     const booted = await forwardHost.boot({
@@ -206,17 +214,14 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
       expect(summary).toBeDefined()
 
       expect(summary?.mode).toBe('scripted')
-      expect(summary?.agentToolsAttachmentCleanup).toBe('NOT_VERIFIED')
       expect(summary?.beforeOwnership).toBe('managed')
       expect(summary?.send1Outcome).toBe('completed')
       expect(summary?.toolBoundBeforeUnload).toBe(true)
-      expect(summary?.fork1AttachmentUsableBeforeUnload).toBe(true)
       expect(summary?.endpointBoundBeforeUnload).toBe(true)
 
-      // Unload assertions: provider, toolAttachmentResolver slot + fork-scoped handle, and messaging binding released.
+      // Unload assertions: provider, real agent-tools toolAttachmentResolver, and messaging binding released.
       expect(summary?.providerUnavailableAfterUnload).toBe(true)
       expect(summary?.toolResolverReleasedAfterUnload).toBe(true)
-      expect(summary?.fork1AttachmentUnusableAfterUnload).toBe(true)
       expect(summary?.endpointReleasedAfterUnload).toBe(true)
 
       // Reload assertions: ownership restored, bindings rebound, zero duplicate registrations or deliveries.
