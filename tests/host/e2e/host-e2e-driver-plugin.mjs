@@ -6,6 +6,7 @@
  */
 import { createScriptedAdapter, emit } from './driver-common.mjs'
 import { runCrashBoot1, runCrashBoot2 } from './scenario-crash.mjs'
+import { runE01HostScenario, runE02HostScenario } from './scenario-e01-e02.mjs'
 import { runIsolationScenario } from './scenario-isolation.mjs'
 import { runMessagingLoopsScenario } from './scenario-messaging-loops.mjs'
 
@@ -44,6 +45,8 @@ export function apply(ctx) {
         providerDsh: await import(process.env.CONDUCTABLE_MOD_PROVIDER_DSH),
       }
       if (scenario === 'isolation') await runIsolationScenario(ctx, mods, tracePath, script)
+      else if (scenario === 'e01-host') await runE01HostScenario(ctx, mods, tracePath, script)
+      else if (scenario === 'e02-host') await runE02HostScenario(ctx, mods, tracePath)
       else if (scenario === 'crash-boot1') await runCrashBoot1(ctx, mods, tracePath, statePath)
       else if (scenario === 'crash-boot2') await runCrashBoot2(ctx, mods, tracePath, statePath)
       else if (scenario === 'messaging-loops') await runMessagingLoopsScenario(ctx, mods, tracePath)
