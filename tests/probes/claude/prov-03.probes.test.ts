@@ -8,7 +8,7 @@
  */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -120,16 +120,21 @@ function recordMissingCredentials(probeName: string): void {
 }
 
 describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
-  it('treats a fresh empty CLAUDE_CONFIG_DIR without API key as unauthenticated (NOT_VERIFIED, never PASS)', () => {
+  it('treats a fresh empty CLAUDE_CONFIG_DIR and empty JSON .credentials.json without API key as unauthenticated (NOT_VERIFIED, never PASS)', () => {
     const emptyDir = mkdtempSync(join(tmpdir(), 'claude-empty-config-'))
     try {
       const auth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
       expect(auth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
+
+      writeFileSync(join(emptyDir, '.credentials.json'), '{}\n', 'utf8')
+      const emptyJsonAuth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
+      expect(emptyJsonAuth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
+
       expect(() =>
         writeProbeEvidence({
           probeName: 'empty-dir-guard',
           status: 'PASS',
-          authMode: auth.authMode,
+          authMode: emptyJsonAuth.authMode,
           expected: 'should fail',
           actual: 'should fail',
         }),

@@ -4,7 +4,7 @@
  * `trace.jsonl`. Temporary local helper until L9's shared `tests/probes/support` lands.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../../packages/provider-claude/src/index.js'
@@ -52,23 +52,46 @@ export class ProbeEvidenceError extends Error {
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
-/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir). */
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function hasValidCredentialsJson(filePath: string): boolean {
+  if (!existsSync(filePath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    for (const key of ['accessToken', 'apiKey', 'token', 'oauthToken']) {
+      if (hasNonEmptyString(parsed[key])) return true
+    }
+    const oauth = parsed['claudeAiOauth']
+    if (oauth !== null && typeof oauth === 'object' && !Array.isArray(oauth)) {
+      const oauthObj = oauth as Record<string, unknown>
+      if (hasNonEmptyString(oauthObj['accessToken']) || hasNonEmptyString(oauthObj['refreshToken'])) return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir or `{}`). */
 export function hasClaudeConfigAuth(configDir: string): boolean {
   if (!existsSync(configDir)) return false
   for (const credFile of ['.credentials.json', 'credentials.json']) {
-    const p = join(configDir, credFile)
-    if (existsSync(p) && statSync(p).size > 2) return true
+    if (hasValidCredentialsJson(join(configDir, credFile))) return true
   }
   const settingsPath = join(configDir, 'settings.json')
   if (!existsSync(settingsPath)) return false
   try {
     const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>
-    if (typeof parsed['apiKeyHelper'] === 'string' && parsed['apiKeyHelper'].trim().length > 0) return true
+    if (hasNonEmptyString(parsed['apiKeyHelper'])) return true
     const env = parsed['env']
     if (env !== null && typeof env === 'object') {
       const envObj = env as Record<string, unknown>
-      if (typeof envObj['ANTHROPIC_API_KEY'] === 'string' && envObj['ANTHROPIC_API_KEY'].trim().length > 0) return true
-      if (typeof envObj['ANTHROPIC_AUTH_TOKEN'] === 'string' && envObj['ANTHROPIC_AUTH_TOKEN'].trim().length > 0) return true
+      if (hasNonEmptyString(envObj['ANTHROPIC_API_KEY']) || hasNonEmptyString(envObj['ANTHROPIC_AUTH_TOKEN'])) {
+        return true
+      }
     }
   } catch {
     return false
