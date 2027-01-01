@@ -1,0 +1,6 @@
+{"ts":"2026-12-31T16:46:20.337Z","event":"p0-d/http-auth","loopbackOnly":true,"unauthStatus":401,"badTokenStatus":401,"goodTokenStatus":303,"issuedCookie":true}
+{"ts":"2026-12-31T16:46:19.108Z","event":"p0-d/in-scope-rpc","aWrote":"v-from-a","aRead":"v-from-a","bWrote":"v-from-b","bRead":"v-from-b"}
+{"ts":"2026-12-31T16:46:19.109Z","event":"p0-d/cross-scope-denied","aWriteBCode":"remote-access/denied","bWriteACode":"remote-access/denied","scopeBAfterDenied":"v-from-b","scopeAAfterDenied":"v-from-a"}
+{"ts":"2026-12-31T16:46:19.110Z","event":"p0-d/revocation","aReadAfterRevokeCode":"remote-access/denied","disposedPeerCode":"gateway/peer-disposed"}
+{"ts":"2026-12-31T16:46:19.111Z","event":"p0-d/reconnect-rpc","a2Wrote":"v-after-reconnect","a2Read":"v-after-reconnect"}
+{"ts":"2026-12-31T16:46:19.111Z","event":"probe/done","ok":true}
