@@ -327,6 +327,69 @@ describe.each([
       expect(repo.listPendingOutbox()).toHaveLength(0)
       await svc.dispatchApply(dB.value.decision.id, { principal: lead, session: sessionB })
       expect(callsB).toBe(0)
+
+      // Case C: synchronous reentrant dispatchApply inside session.command -> 1 call;
+      // wrong-namespace follower joining an in-flight dispatch -> FORBIDDEN without disturbing leader.
+      const dC = await wView.command('requestDecision', {
+        requestId: asRequestId('open-reent'),
+        target: TARGET,
+        nativeRequestId: 'nr-reent',
+        actionDigest: 'sha256:reent',
+        sessionGeneration: 1,
+        scopeId: SCOPE,
+        expiresAt: EXP,
+      })
+      expect(dC.ok).toBe(true)
+      if (!dC.ok) return
+      const respC = await lView.command('respondDecision', {
+        requestId: asRequestId('resp-reent'),
+        decisionId: dC.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:reent',
+        decision: { action: 'approve' },
+      })
+      expect(respC.ok).toBe(true)
+      if (!respC.ok) return
+      const applyReqC = deterministicApplyRequestId(dC.value.decision.id, respC.value.decision.revision)
+      const digestC = await computeResolveRequestDigest(respC.value.decision, applyReqC)
+      let callsC = 0
+      let reentrantPromise: Promise<ResultV1<unknown>> | undefined
+      let releaseC!: () => void
+      const gateC = new Promise<void>(r => { releaseC = r })
+      const sessionC = {
+        command: async (): Promise<ResultV1<SessionCommandReceiptV1>> => {
+          callsC += 1
+          if (callsC === 1) {
+            reentrantPromise = svc.dispatchApply(dC.value.decision.id, { principal: lead, session: sessionC })
+          }
+          await gateC
+          return ok({
+            requestId: applyReqC,
+            operation: 'resolveRequest',
+            payloadDigest: digestC,
+            state: 'completed',
+            sessionId: TARGET.id,
+            createdAt: T0,
+            updatedAt: T0,
+            replayed: false,
+          })
+        },
+      } as unknown as SessionClientV1
+
+      const leaderFlight = svc.dispatchApply(dC.value.decision.id, { principal: lead, session: sessionC })
+      // Wrong-namespace worker attempts to join the in-flight dispatch -> FORBIDDEN immediately.
+      const wrongJoin = await svc.dispatchApply(dC.value.decision.id, {
+        principal: makePrincipal(WORKER_P, 'ns_w'),
+        session: sessionC,
+      })
+      expect(wrongJoin.ok).toBe(false)
+      if (!wrongJoin.ok) expect(wrongJoin.error.code).toBe('FORBIDDEN')
+      releaseC()
+      const leaderRes = await leaderFlight
+      expect(leaderRes.ok).toBe(true)
+      if (leaderRes.ok) expect(leaderRes.value.applyState).toBe('applied')
+      await reentrantPromise
+      expect(callsC).toBe(1)
     } finally {
       dPol()
       repo.close()

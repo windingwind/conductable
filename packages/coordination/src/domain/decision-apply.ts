@@ -134,10 +134,23 @@ export function dispatchApplyForDecision(
   approver: BoundApplyContext,
 ): Promise<ResultV1<DecisionV1>> {
   const existing = ctx.inFlightDispatches.get(decisionId)
-  if (existing) return existing
-  const promise = runDispatchApply(ctx, decisionId, approver).finally(() => {
-    if (ctx.inFlightDispatches.get(decisionId) === promise) ctx.inFlightDispatches.delete(decisionId)
-  })
+  if (existing) {
+    const corr = ctx.repo.getApplyCorrelation(decisionId)
+    if (corr && approver.principal.namespace !== corr.approverNamespace) {
+      return Promise.resolve(
+        fail(conductableError('FORBIDDEN', 'Apply session binding does not match approving principal namespace')),
+      )
+    }
+    const bindingCheck = approver.principal.check()
+    if (!bindingCheck.ok) return Promise.resolve(bindingCheck)
+    return existing
+  }
+  // Schedule via microtask so the in-flight map entry is installed before any synchronous reentrant callback.
+  const promise = Promise.resolve()
+    .then(() => runDispatchApply(ctx, decisionId, approver))
+    .finally(() => {
+      if (ctx.inFlightDispatches.get(decisionId) === promise) ctx.inFlightDispatches.delete(decisionId)
+    })
   ctx.inFlightDispatches.set(decisionId, promise)
   return promise
 }
