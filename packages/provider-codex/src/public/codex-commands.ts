@@ -297,27 +297,19 @@ function executeResolveRequest(
   const mapped = mapDecisionToCodexResponse(tracked, cmd.decision)
   if (!mapped.ok) return ctx.rejected(cmd.requestId, mapped.error)
 
-  ctx.pendingRequests.delete(cmd.nativeRequestId)
-  const resolution: UnconfirmedApprovalResolution = {
-    requestId: cmd.requestId,
-    tracked,
-    decision: cmd.decision,
-  }
-  ctx.onApprovalDispatched?.(resolution)
-
   try {
     client.respondToServerRequest(tracked.wireId, tracked.pending.generation, mapped.response)
   } catch (err) {
     return handleCommandError(ctx, session, cmd.requestId, 'resolveRequest', err)
   }
 
-  ctx.emit({
-    kind: 'request.closed',
-    sessionRef: session.ref,
-    nativeRequestId: cmd.nativeRequestId,
-    status: 'resolved',
-    requestGeneration: tracked.pending.generation,
+  // Only remove pending and record unconfirmed resolution after wire dispatch succeeds.
+  // Terminal request.closed / command.settled is emitted once on native confirmation or restart reconcile.
+  ctx.pendingRequests.delete(cmd.nativeRequestId)
+  ctx.onApprovalDispatched?.({
+    requestId: cmd.requestId,
+    tracked,
+    decision: cmd.decision,
   })
-  ctx.emit({ kind: 'command.settled', sessionRef: session.ref, requestId: cmd.requestId, outcome: 'completed' })
   return { requestId: cmd.requestId, status: 'accepted' }
 }

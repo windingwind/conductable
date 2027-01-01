@@ -1,7 +1,8 @@
 /**
  * Deterministic R08 (spec p.32) Codex App Server restart reconciliation tests over a scripted
  * in-memory App Server: register/fence -> native thread snapshot -> pending native request
- * reconcile (approvals continue only with native evidence, otherwise IN_DOUBT).
+ * reconcile (single settlement, unique itemId evidence only, IN_DOUBT for absent/ambiguous
+ * correlation, and command gating until reconciliation finishes).
  */
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
@@ -22,9 +23,11 @@ interface ScriptedThread {
   turns: Array<{ id: string; status: string; items: Array<Record<string, unknown>> }>
 }
 
-function createScriptedAppServer() {
+function createScriptedAppServer(opts: { readonly holdThreadRead?: boolean } = {}) {
   let activeS2c: PassThrough | null = null
   const threads = new Map<string, ScriptedThread>()
+  const receivedMethods: string[] = []
+  const heldThreadReads: Array<() => void> = []
   let nextThread = 1
 
   const createTransport = (): CodexTransport => {
@@ -46,6 +49,7 @@ function createScriptedAppServer() {
 
         const id = msg['id']
         const method = String(msg['method'])
+        receivedMethods.push(method)
         const params = (msg['params'] ?? {}) as Record<string, unknown>
 
         if (method === 'initialize') {
@@ -60,8 +64,12 @@ function createScriptedAppServer() {
           send({ id, result: { thread } })
         } else if (method === 'thread/read') {
           const thread = threads.get(String(params['threadId']))
-          if (thread) send({ id, result: { thread: { ...thread } } })
-          else send({ id, error: { code: -32004, message: 'thread not found' } })
+          const reply = () => {
+            if (thread) send({ id, result: { thread: { ...thread } } })
+            else send({ id, error: { code: -32004, message: 'thread not found' } })
+          }
+          if (opts.holdThreadRead) heldThreadReads.push(reply)
+          else reply()
         } else {
           send({ id, result: {} })
         }
@@ -80,6 +88,7 @@ function createScriptedAppServer() {
 
   return {
     createTransport,
+    receivedMethods,
     setThread(thread: ScriptedThread) {
       threads.set(thread.id, thread)
     },
@@ -89,11 +98,14 @@ function createScriptedAppServer() {
     crash() {
       activeS2c?.end()
     },
+    releaseHeldThreadReads() {
+      while (heldThreadReads.length > 0) heldThreadReads.shift()?.()
+    },
   }
 }
 
 describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> pending requests)', () => {
-  it('reconciles in strict spec p.32 order and confirms pre-crash approval only when native thread evidence exists', async () => {
+  it('settles pre-crash approval exactly once on reconnect when unique itemId evidence exists in native snapshot', async () => {
     const server = createScriptedAppServer()
     const provider = new CodexRuntimeProvider({
       providerInstanceId: asProviderInstanceId('codex:r08-evidenced'),
@@ -115,7 +127,7 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
     const pending = (await provider.snapshot(ref)).pendingRequests[0]
     if (!pending) throw new Error('expected pending approval')
 
-    // Dispatch approval, then crash App Server before serverRequest/resolved or turn/completed arrives.
+    // Dispatch approval: accepted receipt only, no premature settlement before confirmation.
     const resolveReqId = asRequestId('r08-approve-1')
     const receipt = await provider.execute(ref, {
       kind: 'resolveRequest',
@@ -126,11 +138,12 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
       decision: { action: 'approve', decisionId: 'dec-evidenced-1' },
     })
     expect(receipt.status).toBe('accepted')
+    expect(events.filter((e) => e.kind === 'command.settled' && e.requestId === resolveReqId)).toHaveLength(0)
 
     server.crash()
     await new Promise((r) => setTimeout(r, 15))
 
-    // Seed positive native thread evidence showing cmd-1 completed on turn-1.
+    // Seed turn-1 with both cmd-1 (completed) and cmd-2 (declined) to prove exact itemId matching.
     server.setThread({
       id: ref.nativeId,
       cwd: '/tmp',
@@ -140,7 +153,10 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
         {
           id: 'turn-1',
           status: 'completed',
-          items: [{ type: 'commandExecution', id: 'cmd-1', status: 'completed', command: 'pnpm test' }],
+          items: [
+            { type: 'commandExecution', id: 'cmd-2', status: 'declined', command: 'rm -rf /tmp/x' },
+            { type: 'commandExecution', id: 'cmd-1', status: 'completed', command: 'pnpm test' },
+          ],
         },
       ],
     })
@@ -148,28 +164,29 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
     const countBeforeReconnect = events.length
     await provider.connect()
     const reconnectEvents = events.slice(countBeforeReconnect)
-    const kinds = reconnectEvents.map((e) => e.kind)
 
-    // Verify strict spec p.32 ordering: connectivity -> resyncRequired -> session.observed -> request.closed -> command.settled.
-    expect(kinds).toEqual([
+    expect(reconnectEvents.map((e) => e.kind)).toEqual([
       'provider.connectivity',
       'provider.resyncRequired',
       'session.observed',
       'request.closed',
       'command.settled',
     ])
-    const closed = reconnectEvents.find((e) => e.kind === 'request.closed')
-    const settled = reconnectEvents.find((e) => e.kind === 'command.settled')
-    expect(closed?.kind === 'request.closed' && closed.status).toBe('resolved')
-    expect(settled?.kind === 'command.settled' && settled.outcome).toBe('completed')
-    expect(settled?.kind === 'command.settled' && settled.requestId).toBe(resolveReqId)
+
+    // Full event stream check: resolveReqId settled exactly once as completed.
+    const allSettlements = events.filter((e) => e.kind === 'command.settled' && e.requestId === resolveReqId)
+    expect(allSettlements.map((e) => (e.kind === 'command.settled' ? e.outcome : ''))).toEqual(['completed'])
+    const allCloses = events.filter(
+      (e) => e.kind === 'request.closed' && e.nativeRequestId === pending.nativeRequestId,
+    )
+    expect(allCloses.map((e) => (e.kind === 'request.closed' ? e.status : ''))).toEqual(['resolved'])
     await provider.dispose()
   })
 
-  it('settles pre-crash approval as IN_DOUBT when post-restart native thread snapshot lacks terminal evidence', async () => {
+  it('settles MCP elicitation approvals as IN_DOUBT exactly once even when prior or repeated completed calls to the same tool exist', async () => {
     const server = createScriptedAppServer()
     const provider = new CodexRuntimeProvider({
-      providerInstanceId: asProviderInstanceId('codex:r08-indoubt'),
+      providerInstanceId: asProviderInstanceId('codex:r08-indoubt-mcp'),
       createTransport: server.createTransport,
     })
     const events: RuntimeEventV1[] = []
@@ -179,32 +196,49 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
     const ref = (await provider.create({ requestId: asRequestId('r08-c2') })).data?.sessionRef
     if (!ref) throw new Error('expected sessionRef')
 
+    // Case A: null turnId + prior completed call to the same server/tool;
+    // Case B: repeated calls to the same tool within turn-2 (one completed, one inProgress).
     server.emit({
       id: 88,
       method: 'mcpServer/elicitation/request',
       params: {
         threadId: ref.nativeId,
+        turnId: null,
+        serverName: 'conductable',
+        message: 'Approve send A',
+        _meta: { tool_name: 'conductable_send_message' },
+      },
+    })
+    server.emit({
+      id: 89,
+      method: 'mcpServer/elicitation/request',
+      params: {
+        threadId: ref.nativeId,
         turnId: 'turn-2',
         serverName: 'conductable',
-        message: 'Approve send',
+        message: 'Approve send B',
         _meta: { tool_name: 'conductable_send_message' },
       },
     })
     await new Promise((r) => setTimeout(r, 15))
-    const pending = (await provider.snapshot(ref)).pendingRequests[0]
-    if (!pending) throw new Error('expected pending MCP approval')
+    const pendings = (await provider.snapshot(ref)).pendingRequests
+    expect(pendings).toHaveLength(2)
 
-    const resolveReqId = asRequestId('r08-approve-2')
-    await provider.execute(ref, {
-      kind: 'resolveRequest',
-      requestId: resolveReqId,
-      nativeRequestId: pending.nativeRequestId,
-      actionDigest: pending.actionDigest,
-      generation: pending.generation,
-      decision: { action: 'approve', decisionId: 'dec-indoubt-1' },
-    })
+    const reqA = asRequestId('r08-mcp-null-turn')
+    const reqB = asRequestId('r08-mcp-repeated')
+    for (const [reqId, p] of [[reqA, pendings[0]], [reqB, pendings[1]]] as const) {
+      if (!p) throw new Error('expected pending')
+      const r = await provider.execute(ref, {
+        kind: 'resolveRequest',
+        requestId: reqId,
+        nativeRequestId: p.nativeRequestId,
+        actionDigest: p.actionDigest,
+        generation: p.generation,
+        decision: { action: 'approve', decisionId: `dec-${reqId}` },
+      })
+      expect(r.status).toBe('accepted')
+    }
 
-    // Crash without wire confirmation; post-restart thread has no completed mcpToolCall item.
     server.crash()
     await new Promise((r) => setTimeout(r, 15))
     server.setThread({
@@ -214,23 +248,77 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
       name: null,
       turns: [
         {
+          id: 'turn-1',
+          status: 'completed',
+          items: [{ type: 'mcpToolCall', id: 'mcp-prior', server: 'conductable', tool: 'conductable_send_message', status: 'completed' }],
+        },
+        {
           id: 'turn-2',
           status: 'interrupted',
-          items: [{ type: 'mcpToolCall', id: 'mcp-1', server: 'conductable', tool: 'conductable_send_message', status: 'inProgress' }],
+          items: [
+            { type: 'mcpToolCall', id: 'mcp-0', server: 'conductable', tool: 'conductable_send_message', status: 'completed' },
+            { type: 'mcpToolCall', id: 'mcp-1', server: 'conductable', tool: 'conductable_send_message', status: 'inProgress' },
+          ],
         },
       ],
     })
 
-    const countBeforeReconnect = events.length
     await provider.connect()
-    const reconnectEvents = events.slice(countBeforeReconnect)
 
-    const closed = reconnectEvents.find((e) => e.kind === 'request.closed')
-    const settled = reconnectEvents.find((e) => e.kind === 'command.settled')
-    expect(closed?.kind === 'request.closed' && closed.status).toBe('in-doubt')
-    expect(settled?.kind === 'command.settled' && settled.outcome).toBe('in-doubt')
-    expect(settled?.kind === 'command.settled' && settled.error?.code).toBe('IN_DOUBT')
-    expect(settled?.kind === 'command.settled' && settled.requestId).toBe(resolveReqId)
+    // Full event stream check: both settle exactly once as IN_DOUBT (never [completed, in-doubt] or resolved).
+    for (const reqId of [reqA, reqB]) {
+      const settlements = events.filter((e) => e.kind === 'command.settled' && e.requestId === reqId)
+      expect(settlements.map((e) => (e.kind === 'command.settled' ? e.outcome : ''))).toEqual(['in-doubt'])
+      expect(settlements[0]?.kind === 'command.settled' && settlements[0].error?.code).toBe('IN_DOUBT')
+    }
+    await provider.dispose()
+  })
+
+  it('gates concurrent connect() and external commands until restart thread/read reconciliation finishes', async () => {
+    const server = createScriptedAppServer({ holdThreadRead: true })
+    server.setThread({
+      id: 't-restored',
+      cwd: '/tmp/ws',
+      status: { type: 'idle' },
+      name: 'restored',
+      turns: [],
+    })
+
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:r08-gate'),
+      createTransport: server.createTransport,
+    })
+    await provider.restoreOwnership([
+      { nativeId: asNativeSessionId('t-restored'), ownership: 'managed', nativeState: 'created' },
+    ])
+
+    let connect1Done = false
+    let connect2Done = false
+    let createDone = false
+
+    const c1 = provider.connect().then(() => { connect1Done = true })
+    await new Promise((r) => setTimeout(r, 20))
+
+    // thread/read is still held: a second connect() and create() must both wait without sending thread/start.
+    const c2 = provider.connect().then(() => { connect2Done = true })
+    const cr = provider.create({ requestId: asRequestId('r08-gated-create') }).then((res) => {
+      createDone = true
+      return res
+    })
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(connect1Done).toBe(false)
+    expect(connect2Done).toBe(false)
+    expect(createDone).toBe(false)
+    expect(server.receivedMethods).not.toContain('thread/start')
+
+    // Releasing thread/read lets reconciliation finish, then connect() and create() proceed.
+    server.releaseHeldThreadReads()
+    const [, , receipt] = await Promise.all([c1, c2, cr])
+    expect(connect1Done).toBe(true)
+    expect(connect2Done).toBe(true)
+    expect(receipt.status).toBe('accepted')
+    expect(server.receivedMethods).toContain('thread/start')
     await provider.dispose()
   })
 
@@ -273,13 +361,11 @@ describe('R08(codex): ordered restart reconcile (register/fence -> snapshot -> p
     expect(presentObs?.kind === 'session.observed' && presentObs.observation.lifecycle).toBe('live')
     expect(presentObs?.kind === 'session.observed' && presentObs.observation.ownership).toBe('managed')
 
-    // Missing thread is marked unknown with low confidence rather than silently deleted.
     expect(missingObs?.kind === 'session.observed' && missingObs.observation.lifecycle).toBe('unknown')
     expect(missingObs?.kind === 'session.observed' && missingObs.observation.activity).toBe('unknown')
     expect(missingObs?.kind === 'session.observed' && missingObs.observation.ownership).toBe('adopted')
     expect(missingObs?.kind === 'session.observed' && missingObs.observation.confidence).toBe('low')
 
-    // Reserved thread stays cold/reserved without error.
     expect(reservedObs?.kind === 'session.observed' && reservedObs.observation.lifecycle).toBe('cold')
     expect(reservedObs?.kind === 'session.observed' && reservedObs.observation.nativeState).toBe('reserved')
     await provider.dispose()

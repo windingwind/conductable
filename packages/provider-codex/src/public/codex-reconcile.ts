@@ -33,16 +33,16 @@ function itemMatchesApprovalEvidence(item: ThreadItem, decision: RequestDecision
     if (decision.action === 'approve') return item.status === 'completed'
     if (decision.action === 'deny') return item.status === 'declined'
   }
-  if (item.type === 'mcpToolCall') {
-    if (decision.action === 'approve') return item.status === 'completed'
-    if (decision.action === 'deny') return item.status === 'failed'
-  }
   return false
 }
 
 /**
- * Checks whether a native `Thread` snapshot provides positive evidence that an unconfirmed
- * pre-crash approval actually reached a terminal native state matching `resolution.decision`.
+ * Checks whether a native `Thread` snapshot provides unique, unambiguous positive evidence
+ * that an unconfirmed pre-crash approval reached a terminal native state matching `decision`.
+ *
+ * Requires an item-level native `itemId` (e.g. `commandExecution` / `fileChange`) scoped to
+ * `turnId` when known. Requests without a unique `itemId` (such as `mcpServer/elicitation/request`)
+ * cannot be uniquely correlated across prior or repeated calls and therefore return `false` (`in-doubt`).
  */
 export function hasNativeApprovalEvidence(
   thread: Thread | undefined,
@@ -50,33 +50,16 @@ export function hasNativeApprovalEvidence(
 ): boolean {
   if (!thread || thread.turns.length === 0) return false
   const { tracked, decision } = resolution
+  if (!tracked.itemId) return false
+
   const candidateTurns = tracked.turnId
     ? thread.turns.filter((t) => t.id === tracked.turnId)
     : thread.turns
 
-  if (tracked.itemId) {
-    for (const turn of candidateTurns) {
-      const item = turn.items.find((i) => i.id === tracked.itemId)
-      if (item) return itemMatchesApprovalEvidence(item, decision)
-    }
-    return false
+  for (const turn of candidateTurns) {
+    const item = turn.items.find((i) => i.id === tracked.itemId)
+    if (item) return itemMatchesApprovalEvidence(item, decision)
   }
-
-  if (tracked.method === 'mcpServer/elicitation/request') {
-    const serverName = tracked.pending.detail?.['serverName']
-    const toolName = tracked.pending.detail?.['toolName']
-    for (const turn of candidateTurns) {
-      const matched = turn.items.find(
-        (i) =>
-          i.type === 'mcpToolCall' &&
-          (typeof serverName !== 'string' || i.server === serverName) &&
-          (typeof toolName !== 'string' || i.tool === toolName),
-      )
-      if (matched) return itemMatchesApprovalEvidence(matched, decision)
-    }
-    return false
-  }
-
   return false
 }
 

@@ -165,10 +165,10 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
   }
 
-  /** Connects or reconnects to the App Server, serializing concurrent callers until initialized. */
+  /** Connects or reconnects to the App Server, serializing concurrent callers until reconciled. */
   connect(): Promise<void> {
-    if (this.client && !this.client.isClosed && this.initialized) return Promise.resolve()
     if (this.connectPromise) return this.connectPromise
+    if (this.client && !this.client.isClosed && this.initialized) return Promise.resolve()
 
     const promise = this.runConnect().finally(() => {
       this.connectPromise = null
@@ -213,7 +213,6 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
 
     this.client = client
-    this.initialized = true
     this.connectivity = 'connected'
     this.emit({
       kind: 'provider.connectivity',
@@ -237,6 +236,12 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         (partial) => this.emit(partial),
       )
     }
+
+    if (this.disposeEpoch !== startDisposeEpoch || client.isClosed) {
+      await client.dispose()
+      throw conductableError('UNAVAILABLE', 'Codex provider closed during restart reconciliation')
+    }
+    this.initialized = true
   }
 
   /** Lists discoverable sessions across all native pages without waking cold threads. */
@@ -468,7 +473,24 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     const n = ev.notification
     if (n.method === 'serverRequest/resolved') {
       const nativeRequestId = encodeWireRequestId(n.params.requestId)
-      this.unconfirmedApprovals.delete(nativeRequestId)
+      const unconfirmed = this.unconfirmedApprovals.get(nativeRequestId)
+      if (unconfirmed) {
+        this.unconfirmedApprovals.delete(nativeRequestId)
+        this.emit({
+          kind: 'request.closed',
+          sessionRef: unconfirmed.tracked.pending.sessionRef,
+          nativeRequestId,
+          status: 'resolved',
+          requestGeneration: unconfirmed.tracked.pending.generation,
+        })
+        this.emit({
+          kind: 'command.settled',
+          sessionRef: unconfirmed.tracked.pending.sessionRef,
+          requestId: unconfirmed.requestId,
+          outcome: 'completed',
+        })
+        return
+      }
       const tracked = this.pendingRequests.get(nativeRequestId)
       if (!tracked) return
       this.pendingRequests.delete(nativeRequestId)
@@ -489,6 +511,19 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         res.tracked.turnId === n.params.turn.id
       ) {
         this.unconfirmedApprovals.delete(reqId)
+        this.emit({
+          kind: 'request.closed',
+          sessionRef: res.tracked.pending.sessionRef,
+          nativeRequestId: reqId,
+          status: 'resolved',
+          requestGeneration: res.tracked.pending.generation,
+        })
+        this.emit({
+          kind: 'command.settled',
+          sessionRef: res.tracked.pending.sessionRef,
+          requestId: res.requestId,
+          outcome: 'completed',
+        })
       }
     }
 
@@ -567,6 +602,10 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   }
 
   private async ensureConnected(): Promise<void> {
+    if (this.connectPromise) {
+      try { await this.connectPromise } catch { /* Callers surface UNAVAILABLE cleanly. */ }
+      return
+    }
     if (this.client && !this.client.isClosed && this.initialized) return
     try { await this.connect() } catch { /* Callers surface UNAVAILABLE cleanly. */ }
   }
