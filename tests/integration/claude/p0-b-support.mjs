@@ -171,6 +171,22 @@ export function prepareProbeEnv(baseEnv = process.env) {
   return env
 }
 
+/**
+ * Runs an async P0-B probe entry point under an isolated `process.env` scoped to
+ * `CONDUCTABLE_TEST_CLAUDE_HOME` (stripping every ambient `ANTHROPIC_*` variable), restoring
+ * `process.env` in `finally`. Ensures parent-side SDK reads (`getSessionMessages`, `getSessionInfo`)
+ * and child processes all read strictly from the designated test home.
+ */
+export async function withIsolatedP0bEnv(fn) {
+  const env = prepareProbeEnv()
+  const restore = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  try {
+    return await fn(env)
+  } finally {
+    restore()
+  }
+}
+
 /** Recursively redact paths, emails, Bearer tokens, API keys, and secret fields. */
 export function redactValue(value, extraPaths = []) {
   if (typeof value === 'string') return redactString(value, extraPaths)

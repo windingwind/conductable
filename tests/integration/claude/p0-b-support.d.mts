@@ -14,5 +14,16 @@ export declare function resolveClaudeLiveCredentials(
 export declare function prepareProbeEnv(
   baseEnv?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string | undefined>
+export declare function withIsolatedP0bEnv<T>(
+  fn: (env: Record<string, string | undefined>) => Promise<T> | T,
+): Promise<T>
+export declare function loadPinnedSdk(): Promise<{
+  readonly sdk: {
+    readonly getSessionMessages: (
+      sessionId: string,
+      options?: { readonly dir?: string },
+    ) => Promise<ReadonlyArray<{ readonly uuid: string; readonly type: string; readonly message: unknown }>>
+  }
+}>
 export declare function redactValue<T>(value: T, extraPaths?: readonly string[]): T
 export declare function summarizeMessage(msg: Readonly<Record<string, unknown>>): Record<string, unknown>

@@ -2,7 +2,7 @@
  * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
  * CLI argument validation, and sentinel-secret redaction.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -29,9 +29,11 @@ import { buildSubprocessEnv } from '../../../packages/provider-claude/src/infra/
 import {
   applyIsolatedClaudeProcessEnv,
   createEphemeralClaudeConfigDir,
+  loadPinnedSdk,
   prepareProbeEnv,
   redactValue,
   summarizeMessage,
+  withIsolatedP0bEnv,
 } from './p0-b-support.mjs'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 import {
@@ -521,6 +523,64 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
       rmSync(emptyHome, { recursive: true, force: true })
       rmSync(authDir, { recursive: true, force: true })
       rmSync(tmpEvidenceRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('P0-B parent-side SDK history read uses designated CONDUCTABLE_TEST_CLAUDE_HOME over ambient CLAUDE_CONFIG_DIR', async () => {
+    const ambientDir = mkdtempSync(join(tmpdir(), 'claude-p0b-ambient-'))
+    const designatedDir = mkdtempSync(join(tmpdir(), 'claude-p0b-designated-'))
+    const wsDir = mkdtempSync(join(tmpdir(), 'claude-p0b-ws-'))
+    const saved = {
+      CLAUDE_CONFIG_DIR: process.env['CLAUDE_CONFIG_DIR'],
+      CONDUCTABLE_TEST_CLAUDE_HOME: process.env['CONDUCTABLE_TEST_CLAUDE_HOME'],
+      ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+    }
+    try {
+      const canonicalWs = realpathSync(wsDir)
+      const encodedProjectDir = canonicalWs.replace(/[^A-Za-z0-9]/g, '-')
+      const sessionId = '33333333-3333-4333-8333-333333333333'
+
+      const writeFixtureTranscript = (rootDir: string, marker: string): void => {
+        writeFileSync(join(rootDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+        const projectDir = join(rootDir, 'projects', encodedProjectDir)
+        mkdirSync(projectDir, { recursive: true })
+        const entry = {
+          type: 'assistant',
+          uuid: '44444444-4444-4444-8444-444444444444',
+          parentUuid: null,
+          sessionId,
+          cwd: canonicalWs,
+          message: { role: 'assistant', content: [{ type: 'text', text: marker }] },
+        }
+        writeFileSync(join(projectDir, `${sessionId}.jsonl`), `${JSON.stringify(entry)}\n`, 'utf8')
+      }
+
+      writeFixtureTranscript(ambientDir, 'AMBIENT_TRANSCRIPT_MARKER')
+      writeFixtureTranscript(designatedDir, 'DESIGNATED_TRANSCRIPT_MARKER')
+
+      process.env['CLAUDE_CONFIG_DIR'] = ambientDir
+      process.env['CONDUCTABLE_TEST_CLAUDE_HOME'] = designatedDir
+      process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+
+      const messages = await withIsolatedP0bEnv(async () => {
+        const { sdk } = await loadPinnedSdk()
+        return sdk.getSessionMessages(sessionId, { dir: canonicalWs })
+      })
+
+      const serialized = JSON.stringify(messages)
+      expect(serialized).toContain('DESIGNATED_TRANSCRIPT_MARKER')
+      expect(serialized).not.toContain('AMBIENT_TRANSCRIPT_MARKER')
+      // Parent env is restored after withIsolatedP0bEnv exits.
+      expect(process.env['CLAUDE_CONFIG_DIR']).toBe(ambientDir)
+      expect(process.env['ANTHROPIC_API_KEY']).toBe('synthetic-ambient-key-for-test')
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      rmSync(ambientDir, { recursive: true, force: true })
+      rmSync(designatedDir, { recursive: true, force: true })
+      rmSync(wsDir, { recursive: true, force: true })
     }
   })
 })
