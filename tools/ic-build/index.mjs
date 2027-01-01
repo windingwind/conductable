@@ -901,7 +901,13 @@ function runGit(args, cwd) {
 export function createLiveIcAdapter({ repo, repoRoot }) {
   return {
     fetchBranches(mainBranch, integrationBranch) {
-      const res = runGit(['fetch', '--no-tags', '--quiet', 'origin', mainBranch, integrationBranch], repoRoot)
+      const refspecs = [
+        ...new Set([
+          `+refs/heads/${mainBranch}:refs/remotes/origin/${mainBranch}`,
+          `+refs/heads/${integrationBranch}:refs/remotes/origin/${integrationBranch}`,
+        ]),
+      ]
+      const res = runGit(['fetch', '--no-tags', '--quiet', 'origin', ...refspecs], repoRoot)
       if (res.status !== 0) {
         throw new Error(`git fetch origin ${mainBranch} ${integrationBranch} failed: ${res.stderr.trim()}`)
       }
@@ -1136,10 +1142,22 @@ export function runIcBuild(options = {}) {
   const icBranch = `ic/m2-${dateStamp}`
 
   const adapter = options.adapter ?? createLiveIcAdapter({ repo, repoRoot })
-  adapter.fetchBranches(mainBranch, integrationBranch)
+  try {
+    adapter.fetchBranches(mainBranch, integrationBranch)
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    return {
+      ok: false,
+      dryRun,
+      icBranch,
+      mainSha: null,
+      integrationSha: null,
+      message: `refusing IC assembly: ${reason}`,
+    }
+  }
 
-  const mainSha = adapter.revParse(`origin/${mainBranch}`)
-  const integrationSha = adapter.revParse(`origin/${integrationBranch}`)
+  const mainSha = adapter.revParse(`refs/remotes/origin/${mainBranch}`)
+  const integrationSha = adapter.revParse(`refs/remotes/origin/${integrationBranch}`)
   const integrationTreeSha = adapter.revParse(`${integrationSha}^{tree}`)
 
   const ci = adapter.verifyIntegrationPushCi({ integrationBranch, integrationSha })
