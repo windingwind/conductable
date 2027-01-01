@@ -45,7 +45,14 @@ export interface ClaudeProbeEvidenceInput {
   readonly traceEvents?: readonly Readonly<Record<string, unknown>>[]
   readonly notes?: string
   readonly authMode: ClaudeProbeAuth['authMode']
+  /** Optional override for `artifacts/evidence` root (used by deterministic tests). */
+  readonly rootDir?: string
 }
+
+const CLAUDE_EXTRA_REDACTION_PATTERNS: readonly RegExp[] = [
+  /Bearer\s+(?!<REDACTED_)[A-Za-z0-9._\-+/=]+/gi,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+]
 
 function hasNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0
@@ -129,8 +136,10 @@ export function writeClaudeProbeEvidence(
     sideEffects: 'isolated artifacts/tmp workspace only; ~/.dsh untouched',
     environment: { authMode: input.authMode, probe: input.probeName },
     ...(input.notes ? { notes: input.notes } : {}),
+    ...(input.rootDir ? { rootDir: input.rootDir } : {}),
     redaction: {
       secrets: secretTokens.map((value, idx) => ({ value, label: `SECRET_${idx + 1}` })),
+      extraPatterns: CLAUDE_EXTRA_REDACTION_PATTERNS,
     },
   })
 }

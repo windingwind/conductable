@@ -137,6 +137,35 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
       rmSync(emptyDir, { recursive: true, force: true })
     }
   })
+
+  it('redacts emails, case-insensitive bearer tokens, and registered secrets in both manifest.json and trace.jsonl', () => {
+    const tmpEvidenceRoot = mkdtempSync(join(tmpdir(), 'claude-evidence-redact-'))
+    try {
+      const sample = 'person@example.test bearer EXAMPLE_SENTINEL_TOKEN registered-sentinel'
+      const written = writeClaudeProbeEvidence(
+        {
+          probeName: 'redaction-regression',
+          status: 'PASS',
+          authMode: 'config-dir',
+          expected: 'redacted',
+          actual: { note: sample },
+          traceEvents: [{ phase: 'redact', note: sample }],
+          rootDir: tmpEvidenceRoot,
+        },
+        ['registered-sentinel'],
+      )
+      const manifestRaw = readFileSync(written.manifestPath, 'utf8')
+      const traceRaw = written.tracePath ? readFileSync(written.tracePath, 'utf8') : ''
+      for (const content of [manifestRaw, traceRaw]) {
+        expect(content).not.toContain('person@example.test')
+        expect(content).not.toContain('EXAMPLE_SENTINEL_TOKEN')
+        expect(content).not.toContain('registered-sentinel')
+      }
+      expect(written.tracePath).not.toBeNull()
+    } finally {
+      rmSync(tmpEvidenceRoot, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('PROV-03 L3 real Claude probes', () => {
