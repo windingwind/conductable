@@ -1,12 +1,13 @@
 /**
  * @conductable/organization — DSH (Cordis) plugin entry.
  *
- * Provides `conductableOrganizationV1` backed by a profile-scoped SQLite database
- * (ADR-0005), creating the default personal organization on first start and closing
- * the database cleanly on disposal without deleting persisted data.
+ * Provides `OrganizationRegistryV1` under `conductableOrganizationV1`, registers
+ * `AuthorityAdapterV1` and the bound organization view provider on `conductableAccessV1`
+ * when present, and owns a profile-scoped SQLite database (ADR-0005, ADR-0007).
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { ORGANIZATION_SERVICE_KEY, type OrganizationServiceV1 } from '@conductable/api-v1/organization'
+import { ACCESS_SERVICE_KEY, type AccessServiceV1 } from '@conductable/api-v1/access'
+import { ORGANIZATION_SERVICE_KEY, type OrganizationRegistryV1 } from '@conductable/api-v1/organization'
 import {
   DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
@@ -14,10 +15,19 @@ import {
   OrganizationRepository,
 } from './domain/repository.js'
 import { openOrganizationDb, resolveOrganizationDbPath, type JournalMode } from './infra/sqlite.js'
-import { createOrganizationService } from './public/service.js'
+import {
+  createOrganizationRuntime,
+  type OrganizationRuntime,
+  type OrganizationRuntimeOptions,
+} from './public/service.js'
 
 /** Cordis plugin name. */
 export const name = 'conductable-organization'
+
+/** Optional access service injection for registering authority adapter and bound view provider. */
+export const inject = {
+  [ACCESS_SERVICE_KEY]: { required: false },
+} as const
 
 /** Optional plugin configuration (explicit `dbPath` overrides the profile-scoped default). */
 export interface OrganizationPluginConfig {
@@ -30,27 +40,36 @@ export {
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
   OrganizationRepository,
-  createOrganizationService,
+  createOrganizationRuntime,
   openOrganizationDb,
   resolveOrganizationDbPath,
+  type OrganizationRuntime,
+  type OrganizationRuntimeOptions,
 }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    conductableOrganizationV1: OrganizationServiceV1
+    conductableOrganizationV1: OrganizationRegistryV1
   }
 }
 
-/** Activate `@conductable/organization` and register `conductableOrganizationV1` on `ctx`. */
+/** Activate `@conductable/organization`, provide registry, and register authority/view on access. */
 export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   const dbPath = resolveOrganizationDbPath(ctx, config?.dbPath)
   const db = openOrganizationDb(dbPath, config?.journalMode ?? 'WAL')
   try {
     const repository = new OrganizationRepository(db)
     repository.ensureDefaultPersonalOrg()
-    const service = createOrganizationService({ repository })
-    ctx.provide(ORGANIZATION_SERVICE_KEY, service)
+    const runtime = createOrganizationRuntime({ repository })
+    ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
+    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
+    const disposers: Array<() => void> = []
+    if (access) {
+      disposers.push(access.register('authority', runtime.authority))
+      disposers.push(access.register('view', runtime.viewProvider))
+    }
     ctx.effect(() => () => {
+      for (const dispose of disposers) dispose()
       db.close()
     })
   } catch (err) {
