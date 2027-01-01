@@ -181,6 +181,11 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 export async function checkRingPreflight(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<RingPreflightReport> {
+  // Validate all configured harness home paths before spawning any version probe subprocess.
+  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
+  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', env)
+  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
+
   const agentToolsMod = (await import('../../../packages/agent-tools/src/index.js')) as Record<
     string,
     unknown

@@ -41,6 +41,7 @@ describe('REC-02 (R08): stale approval rejection, epoch rotation, and IN_DOUBT n
 
     const boot1 = await host.boot({
       patches: [patchFile],
+      timeoutMs: 45_000,
       extraEnv: {
         CONDUCTABLE_REC_SCENARIO: 'rec02',
         CONDUCTABLE_REC_PHASE: 'boot1',
@@ -51,10 +52,12 @@ describe('REC-02 (R08): stale approval rejection, epoch rotation, and IN_DOUBT n
     })
     const boot1Events = await waitForRecoveryEvent(trace1Path, 'rec02/boot1-ready-for-stop', 25_000)
     expect(boot1Events.find((e) => e.event === 'probe/error')).toBeUndefined()
-    await boot1.shutdown()
+    // Force an abrupt crash stop (SIGKILL) while approval is pending and delivery is IN_DOUBT.
+    await boot1.shutdown({ signal: 'SIGKILL' })
 
     const boot2 = await host.boot({
       patches: [patchFile],
+      timeoutMs: 45_000,
       extraEnv: {
         CONDUCTABLE_REC_SCENARIO: 'rec02',
         CONDUCTABLE_REC_PHASE: 'boot2',
@@ -99,7 +102,7 @@ describe('REC-02 (R08): stale approval rejection, epoch rotation, and IN_DOUBT n
         gatedSideEffects: summary?.gatedSideEffects,
       },
       trace: [...boot1Events, ...boot2Events],
-      notes: 'Real pinned DSH host crash/restart with scripted model rec-scripted-1.',
+      notes: 'Real pinned DSH host abrupt crash (SIGKILL) and restart with scripted model rec-scripted-1.',
     })
     expect(evidence.manifest.mode).toBe('scripted')
   }, 90_000)

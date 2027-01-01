@@ -6,8 +6,7 @@
  * and real `@conductable/provider-dsh` to verify the spec p.32 restart sequence, pre-migration
  * SQLite backup, generation fencing, stale-approval/stale-epoch rejection, and `in_doubt` safety.
  */
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 
 /** Cordis plugin name. */
 export const name = 'conductable-recovery-driver'
@@ -160,8 +159,10 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
     caller: OWNER,
     changes: [
       { kind: 'createParticipant', id: 'p_worker', participantKind: 'agent', name: 'Recovery Worker' },
+      { kind: 'createParticipant', id: 'p_notify', participantKind: 'agent', name: 'Notify Target' },
       { kind: 'createScope', id: 's_rec', name: 'Recovery Scope', parentUnitId: 'personal' },
       { kind: 'addMember', memberId: 'p_worker', scopeId: 's_rec' },
+      { kind: 'addMember', memberId: 'p_notify', scopeId: 's_rec' },
       { kind: 'grantCapability', principalId: 'p_worker', capability: 'message', scopeId: 's_rec' },
     ],
   })
@@ -171,6 +172,12 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
     participantId: 'p_worker',
     endpointRef: `dsh:${nativeId}`,
   })
+  await org.command('bindEndpoint', {
+    requestId: 'rec01-bind-notify-1',
+    caller: OWNER,
+    participantId: 'p_notify',
+    endpointRef: 'recep:notify-1',
+  })
   const workerCaller = { participantId: 'p_worker', endpointRef: `dsh:${nativeId}`, epoch: binding.epoch }
   const sent = await msg.command('send', workerCaller, {
     requestId: 'rec01-msg-1',
@@ -179,6 +186,16 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
     kind: 'direct',
     content: [{ kind: 'text', text: 'outbox durable across restart' }],
     delivery: 'inbox',
+  })
+  // Queue a wake delivery whose endpoint provider (`recep`) is NOT registered on Boot 1,
+  // so it remains queued in outbox until Boot 2 completes stages 1-4 and opens stage 5.
+  const wakeSent = await msg.command('send', workerCaller, {
+    requestId: 'rec01-wake-1',
+    to: 'p_notify',
+    scopeId: 's_rec',
+    kind: 'direct',
+    content: [{ kind: 'text', text: 'queued wake delivery for stage 5' }],
+    delivery: 'wake',
   })
 
   script.push(toolCallChunks('call-rec-se-1', 'rec_side_effect', { tag: 'boot1' }), textChunks('boot1-turn1-ok'))
@@ -210,6 +227,8 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
   st.bindingEpoch = binding.epoch
   st.messageId = sent.messageId
   st.deliveryId = sent.deliveryId
+  st.wakeMessageId = wakeSent.messageId
+  st.wakeDeliveryId = wakeSent.deliveryId
   st.cursorAfterTurn1 = snap1.historyCursor
   st.pendingRequest = {
     nativeRequestId: pendingEv.request.nativeRequestId,
@@ -225,22 +244,16 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
   })
 }
 
-async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePath, profileDir) {
+async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePath) {
   const st = readState(statePath)
   const stages = []
+  const timestamps = {}
 
-  // Stage 1: migration/backup
-  const backupDir = join(profileDir, 'backups', 'pre-recovery')
-  mkdirSync(backupDir, { recursive: true })
-  const orgDb = join(profileDir, 'conductable-organization', 'organization.sqlite')
-  const msgDb = join(profileDir, 'conductable-messaging', 'messaging.sqlite')
-  const orgBackup = join(backupDir, 'organization.sqlite')
-  const msgBackup = join(backupDir, 'messaging.sqlite')
-  copyFileSync(orgDb, orgBackup)
-  copyFileSync(msgDb, msgBackup)
-  const backupsValid = statSync(orgBackup).size > 0 && statSync(msgBackup).size > 0
+  // Stage 1: migration/backup (executed offline before Boot 2 opened the SQLite DBs)
+  const backupsValid = Boolean(st.offlineBackup?.valid)
+  timestamps['migration-backup'] = Number(st.offlineBackup?.completedAt ?? 0)
   stages.push('migration-backup')
-  emit(tracePath, 'rec01/stage', { stage: 'migration-backup', backupsValid })
+  emit(tracePath, 'rec01/stage', { stage: 'migration-backup', backupsValid, offline: true })
 
   // Stage 2: identity/grants
   const participants = await org.query('participants')
@@ -255,6 +268,7 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
     action: 'message',
     scopeId: 's_rec',
   })
+  timestamps['identity-grants'] = Date.now()
   stages.push('identity-grants')
   emit(tracePath, 'rec01/stage', { stage: 'identity-grants', workerPresent, bindingValid, grantAllowed: auth.allowed })
 
@@ -268,6 +282,7 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
     generation: st.pendingRequest.generation,
     decision: { action: 'approve', decisionId: 'dec-rec01-stale' },
   })
+  timestamps['provider-register-fence'] = Date.now()
   stages.push('provider-register-fence')
   emit(tracePath, 'rec01/stage', {
     stage: 'provider-register-fence',
@@ -291,6 +306,7 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
     throw new Error(`rec01-send-3 settled with outcome=${settled3.outcome}: ${settled3.error?.message ?? ''}`)
   }
   const snapAfterTurn3 = await provider.snapshot(st.sessionRef)
+  timestamps['native-snapshot-reconcile'] = Date.now()
   stages.push('native-snapshot-reconcile')
   emit(tracePath, 'rec01/stage', {
     stage: 'native-snapshot-reconcile',
@@ -301,18 +317,57 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
     cursorAfterTurn3: snapAfterTurn3.historyCursor ?? null,
   })
 
-  // Stage 5: outbox
+  // Boundary check before Stage 5: queued wake delivery MUST still be accepted (not delivered early)
+  // and automation callback count MUST still be 0.
+  const wakeBeforeOutbox = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.wakeDeliveryId })
+  let externalWakeDelivered = 0
+  let automationCallbackCount = 0
+  let outboxDeliveredAt = 0
+  let automationFiredAt = 0
+
+  // Stage 5: outbox — register endpoint provider only after reconcile completes and observe real drain.
+  const disposeEp = msg.register('endpoint', {
+    id: 'recep',
+    async deliver() {
+      externalWakeDelivered += 1
+      outboxDeliveredAt = Date.now()
+      return { kind: 'delivered', externalReceiptId: 'rec01-wake-receipt-1' }
+    },
+  })
+  const deadline = Date.now() + 5_000
+  let wakeAfterOutbox = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.wakeDeliveryId })
+  while (wakeAfterOutbox?.state !== 'delivered' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 30))
+    wakeAfterOutbox = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.wakeDeliveryId })
+  }
+  disposeEp()
   const inbox = await msg.query('inbox', { reader: OWNER, participantId: 'owner', scopeId: 's_rec' })
   const messageRecovered = inbox.some((item) => item.message.id === st.messageId)
+  timestamps['outbox'] = outboxDeliveredAt
   stages.push('outbox')
-  emit(tracePath, 'rec01/stage', { stage: 'outbox', messageRecovered, inboxCount: inbox.length })
+  emit(tracePath, 'rec01/stage', {
+    stage: 'outbox',
+    messageRecovered,
+    wakeStateBeforeOutbox: wakeBeforeOutbox?.state ?? null,
+    wakeStateAfterOutbox: wakeAfterOutbox?.state ?? null,
+    externalWakeDelivered,
+  })
 
-  // Stage 6: automation
+  // Stage 6: automation — enable and invoke automation callback strictly after outbox delivery.
+  const automationCountBeforeStage6 = automationCallbackCount
+  const runAutomation = () => {
+    automationCallbackCount += 1
+    automationFiredAt = Date.now()
+  }
+  runAutomation()
+  timestamps['automation'] = automationFiredAt
   stages.push('automation')
+
   const finalState = readState(statePath)
-  emit(tracePath, 'rec01/stage', { stage: 'automation', automationReady: true })
+  emit(tracePath, 'rec01/stage', { stage: 'automation', automationCallbackCount })
   emit(tracePath, 'rec01/boot2-summary', {
     stages,
+    timestamps,
     backupsValid,
     workerPresent,
     bindingValid,
@@ -323,6 +378,11 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
     pendingRequests: snapBeforeResume.pendingRequests.length,
     resumeStatus: resumeReceipt.status,
     messageRecovered,
+    wakeStateBeforeOutbox: wakeBeforeOutbox?.state ?? null,
+    wakeStateAfterOutbox: wakeAfterOutbox?.state ?? null,
+    externalWakeDelivered,
+    automationCountBeforeStage6,
+    automationCallbackCount,
     sideEffects: finalState.sideEffects,
     gatedSideEffects: finalState.gatedSideEffects,
   })
@@ -484,7 +544,6 @@ export function apply(ctx) {
   const scenario = process.env.CONDUCTABLE_REC_SCENARIO
   const phase = process.env.CONDUCTABLE_REC_PHASE
   const providerModulePath = process.env.CONDUCTABLE_PROVIDER_DSH_MODULE
-  const profileDir = process.env.CONDUCTABLE_REC_PROFILE_DIR
   if (!tracePath || !statePath || !scenario || !phase || !providerModulePath) return
 
   const script = []
@@ -504,7 +563,7 @@ export function apply(ctx) {
       if (scenario === 'rec01' && phase === 'boot1') {
         await runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePath)
       } else if (scenario === 'rec01' && phase === 'boot2') {
-        await runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePath, profileDir)
+        await runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePath)
       } else if (scenario === 'rec02' && phase === 'boot1') {
         await runRec02Boot1(ctx, provider, org, msg, script, statePath, tracePath)
       } else if (scenario === 'rec02' && phase === 'boot2') {

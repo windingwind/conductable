@@ -136,7 +136,7 @@ export class EvidenceValidationError extends Error {
   }
 }
 
-const SCRIPTED_MODEL_ID_RE = /^(?:probe(?:[-_]\w+)?|scripted(?:[-_]\w+)?|fake(?:[-_]\w+)?|mock(?:[-_]\w+)?)$/i
+const SCRIPTED_MODEL_ID_RE = /(?:^|[-_./])(?:probe|scripted|fake|mock)(?:$|[-_./\d])/i
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
 
 function readGitCommit(): string | null {
@@ -179,6 +179,12 @@ function validateEvidenceInput(input: WriteProbeEvidenceInput): void {
 
   const models = input.models ?? []
   if (input.mode === 'real') {
+    if (input.status === 'PASS' && input.credentialsPresent !== true) {
+      throw new EvidenceValidationError(
+        'MISSING_CREDENTIALS_PASS',
+        'A PASS in mode="real" requires affirmative credentialsPresent=true; record NOT_VERIFIED otherwise.',
+      )
+    }
     for (const model of models) {
       if (model.kind !== 'real' || SCRIPTED_MODEL_ID_RE.test(model.modelId.trim())) {
         throw new EvidenceValidationError(
@@ -211,7 +217,8 @@ function normalizeVersions(
  * Validates, redacts, and writes an evidence bundle to `<rootDir>/<testId>/<timestamp>/`.
  *
  * Writes `manifest.json`, plus `redacted.log` (when `logs` is non-empty) and `trace.jsonl`
- * (when `trace` is non-empty).
+ * (when `trace` is non-empty). Callers that mint prefixless runtime secrets (such as owner
+ * secrets or binding tokens) MUST register them in `input.redaction.secrets`.
  */
 export function writeProbeEvidence(input: WriteProbeEvidenceInput): WrittenProbeEvidence {
   validateEvidenceInput(input)

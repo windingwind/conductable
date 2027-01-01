@@ -285,6 +285,9 @@ async function main() {
     }
     const baseBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const baseExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
+    if (baseBundleVer !== BASE_VERSION || baseExVer !== BASE_VERSION) {
+      throw new Error(`Base install version mismatch: bundle=${baseBundleVer}, example=${baseExVer}`)
+    }
     trace.push({ step: 'install', bundleVersion: baseBundleVer, exampleVersion: baseExVer, bootHttpStatus: bootBase.httpStatus, pendingWarnings: bootBase.pendingWarnings })
 
     // 2. Upgrade 0.0.0 -> 0.0.1
