@@ -54,6 +54,17 @@ export {
   type OwnerSecretStore,
 } from './access/owner-secret.js'
 export {
+  SESSION_STARTUP_PHASES,
+  SessionStartupGate,
+  checkRecoverySideEffect,
+  runSessionStartup,
+  type RecoveryGuardContext,
+  type RecoverySideEffectCheckInput,
+  type SessionStartupHooks,
+  type SessionStartupPhase,
+  type SessionStartupReport,
+} from './domain/startup.js'
+export {
   createSessionRegistry,
   type SessionLogger,
   type SessionRegistryHandle,

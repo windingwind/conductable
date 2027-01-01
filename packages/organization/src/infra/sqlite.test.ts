@@ -39,10 +39,10 @@ describe('organization SQLite backup before migration, verified restore, and rol
 
       let backupSummary: OrganizationBackupSummary | undefined
       const migrated = openOrganizationDb(dbPath, 'WAL', {
-        targetVersion: 2,
+        targetVersion: 3,
         migrations: [
           {
-            toVersion: 2,
+            toVersion: 3,
             apply(db) {
               db.exec('ALTER TABLE participants ADD COLUMN migrated_note TEXT')
             },
@@ -53,7 +53,7 @@ describe('organization SQLite backup before migration, verified restore, and rol
         },
       })
       try {
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
         expect(collectOrganizationRowCounts(migrated)).toEqual(expectedCounts)
       } finally {
         migrated.close()
@@ -62,13 +62,13 @@ describe('organization SQLite backup before migration, verified restore, and rol
       expect(backupSummary).toBeDefined()
       if (!backupSummary) throw new Error('expected backupSummary')
       expect(statSync(backupSummary.backupPath).mode & 0o777).toBe(0o600)
-      expect(backupSummary.schemaVersion).toBe(1)
+      expect(backupSummary.schemaVersion).toBe(2)
       expect(backupSummary.rowCounts).toEqual(expectedCounts)
 
-      // Verified restore to a fresh path preserves integrity_check, version 1, and exact row counts
+      // Verified restore to a fresh path preserves integrity_check, version 2, and exact row counts
       const restored = restoreOrganizationBackup(backupSummary.backupPath, restorePath, expectedCounts)
       expect(statSync(restorePath).mode & 0o777).toBe(0o600)
-      expect(restored.schemaVersion).toBe(1)
+      expect(restored.schemaVersion).toBe(2)
       expect(restored.rowCounts).toEqual(expectedCounts)
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -91,10 +91,10 @@ describe('organization SQLite backup before migration, verified restore, and rol
 
       expect(() =>
         openOrganizationDb(dbPath, 'WAL', {
-          targetVersion: 2,
+          targetVersion: 3,
           migrations: [
             {
-              toVersion: 2,
+              toVersion: 3,
               apply(db) {
                 db.exec("INSERT INTO participants (id, kind, name, rev, created_at, updated_at) VALUES ('p_partial', 'agent', 'Partial', 1, 2000, 2000)")
                 throw new Error('injected-migration-failure')
@@ -104,10 +104,10 @@ describe('organization SQLite backup before migration, verified restore, and rol
         }),
       ).toThrowError(OrganizationError)
 
-      // Reopen original DB: still user_version=1, partial row rolled back, original rows intact
+      // Reopen original DB: still user_version=2, partial row rolled back, original rows intact
       const reopened = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+        expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
         expect(collectOrganizationRowCounts(reopened)).toEqual(expectedCounts)
         expect(reopened.prepare("SELECT id FROM participants WHERE id = 'p_partial'").get()).toBeUndefined()
       } finally {
@@ -115,7 +115,7 @@ describe('organization SQLite backup before migration, verified restore, and rol
       }
 
       // Backup file exists and is valid
-      const backups = readdirSync(dir).filter(f => f.startsWith('organization.sqlite.v1-') && f.endsWith('.bak'))
+      const backups = readdirSync(dir).filter(f => f.startsWith('organization.sqlite.v2-') && f.endsWith('.bak'))
       expect(backups).toHaveLength(1)
 
       // Corrupted backup file fails closed on restore
@@ -137,7 +137,7 @@ describe('organization SQLite backup before migration, verified restore, and rol
       let backupPath: string
       try {
         db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-        backupPath = createVerifiedOrganizationBackup(db, livePath, 1).backupPath
+        backupPath = createVerifiedOrganizationBackup(db, livePath, 2).backupPath
         db.exec('PRAGMA wal_autocheckpoint = 0')
         db.exec("INSERT INTO participants (id, kind, name, rev, created_at, updated_at) VALUES ('p_wal_row', 'agent', 'WAL Row', 1, 3000, 3000)")
         // Copy main file + WAL sidecar to an offline target while the committed row lives only in WAL
@@ -172,31 +172,31 @@ describe('organization SQLite backup before migration, verified restore, and rol
     const dir = mkdtempSync(join(tmpdir(), 'conductable-org-plan-'))
     const dbPath = join(dir, 'organization.sqlite')
     try {
-      // Fresh open with targetVersion: 2 and no migrations rejects and leaves v1
-      expect(() => openOrganizationDb(dbPath, 'WAL', { targetVersion: 2 })).toThrowError(OrganizationError)
+      // Fresh open with targetVersion: 3 and no migrations rejects and leaves v2
+      expect(() => openOrganizationDb(dbPath, 'WAL', { targetVersion: 3 })).toThrowError(OrganizationError)
       const check1 = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        expect((check1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+        expect((check1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
       } finally {
         check1.close()
       }
 
-      // Reopen with targetVersion: 2 and no migrations STILL rejects and leaves v1
-      expect(() => openOrganizationDb(dbPath, 'WAL', { targetVersion: 2 })).toThrowError(OrganizationError)
+      // Reopen with targetVersion: 3 and no migrations STILL rejects and leaves v2
+      expect(() => openOrganizationDb(dbPath, 'WAL', { targetVersion: 3 })).toThrowError(OrganizationError)
       const check2 = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        expect((check2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(1)
+        expect((check2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
       } finally {
         check2.close()
       }
 
-      // Subsequent reopen with actual v2 migration runs apply() and advances to v2
+      // Subsequent reopen with actual v3 migration runs apply() and advances to v3
       let applied = false
       const migrated = openOrganizationDb(dbPath, 'WAL', {
-        targetVersion: 2,
+        targetVersion: 3,
         migrations: [
           {
-            toVersion: 2,
+            toVersion: 3,
             apply(db) {
               applied = true
               db.exec('CREATE TABLE IF NOT EXISTS org_plan_marker (id TEXT PRIMARY KEY) STRICT')
@@ -206,7 +206,7 @@ describe('organization SQLite backup before migration, verified restore, and rol
       })
       try {
         expect(applied).toBe(true)
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
         expect(
           migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'org_plan_marker'").get(),
         ).toBeTruthy()
