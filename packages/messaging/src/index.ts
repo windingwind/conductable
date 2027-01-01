@@ -77,7 +77,8 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       if (stopped || draining) return
       draining = (async () => {
         try {
-          while (!stopped) {
+          for (;;) {
+            if (stopped) break
             const outcome = await runtime.worker.processOnce()
             if (outcome.kind === 'idle' || outcome.kind === 'deferred') break
           }

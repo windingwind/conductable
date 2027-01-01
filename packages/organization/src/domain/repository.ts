@@ -39,9 +39,11 @@ import { withTransaction } from '../infra/sqlite.js'
 import { applyOrganizationChange } from './change-applier.js'
 import { OrganizationError } from './errors.js'
 
-/** Default personal organization constants created idempotently on first start (spec p.31). */
+/** Default personal scope ID created idempotently on first start (spec p.31). */
 export const DEFAULT_PERSONAL_SCOPE_ID = 'personal'
+/** Default local owner participant ID seeded in the personal organization (spec p.31). */
 export const DEFAULT_OWNER_PARTICIPANT_ID = 'owner'
+/** Default local owner endpoint reference seeded in the personal organization (spec p.31). */
 export const DEFAULT_OWNER_ENDPOINT_REF = 'local:owner'
 
 function stripUndefined(value: unknown): JsonValue {

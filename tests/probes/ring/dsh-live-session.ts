@@ -1,10 +1,12 @@
 /**
  * Isolated real-DSH live session driver for `MSG-03` (R03).
  *
- * Boots an unmodified pinned DSH CLI in a disposable `DSH_HOME` under `artifacts/tmp/` using only
- * the validated isolated `CONDUCTABLE_TEST_DSH_HOME/.credentials.yaml` (never `~/.dsh`), registers
- * the four `conductable_*` native tools forwarding caller-bound `agent.id` over a bearer-protected
- * loopback bridge to `@conductable/agent-tools`, and executes real DeepSeek model prompts.
+ * Boots an unmodified pinned DSH CLI in a disposable `DSH_HOME` under `artifacts/tmp/` (guarded by
+ * `assertNotOwnerHarnessHome`, never booting in `~/.dsh`), reading `.credentials.yaml` from
+ * `CONDUCTABLE_TEST_DSH_HOME` as a read-only credential source (`0600` copy deleted in `finally`;
+ * see `docs/assumptions/L9.md` `A-L9-06`), registers the four `conductable_*` native tools
+ * forwarding caller-bound `agent.id` over a bearer-protected loopback bridge to
+ * `@conductable/agent-tools`, and executes real DeepSeek model prompts.
  */
 import { randomBytes } from 'node:crypto'
 import {
@@ -26,6 +28,7 @@ import {
   type BootedDshProcess,
   type IsolatedDshHost,
 } from '../../integration/support/index.js'
+import { assertNotOwnerHarnessHome } from '../support/index.js'
 import type { RingEnvironment } from './ring-orchestrator.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -245,8 +248,9 @@ export function apply(ctx) {
     }
   }
 
-  ctx.on('ready', () => { void start() })
+  const startTimer = setTimeout(() => { void start() }, 250)
   ctx.effect(() => () => {
+    clearTimeout(startTimer)
     for (const d of disposers) d()
     if (server) server.close()
   })
@@ -319,6 +323,8 @@ export async function createRealDshLiveSession(params: {
   let proc: BootedDshProcess | null = null
   try {
     host = await createIsolatedDshHost({ prefix: 'ring-dsh-live-' })
+    // Guarantee the booted DSH_HOME is never ~/.dsh (read-only credential copy only).
+    assertNotOwnerHarnessHome(host.homeDir, 'dsh')
     const destCreds = join(host.homeDir, '.credentials.yaml')
     copyFileSync(join(params.homeDir, '.credentials.yaml'), destCreds)
     chmodSync(destCreds, 0o600)

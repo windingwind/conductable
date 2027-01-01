@@ -201,7 +201,7 @@ export function toSessionObservation(
   }
 }
 
-/** Slices an array into a cursor-paginated `PageV1<T>` using numeric offset cursors. */
+/** Slices an array into a cursor-paginated `PageV1<T>` using base-10 `parseInt` prefix offsets (negative or unparseable cursors fall back to 0). */
 export function paginateItems<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
   const offset = query?.cursor ? parseCursorOffset(query.cursor) : 0
   const limit = query?.limit && query.limit > 0 ? Math.floor(query.limit) : items.length || 50
