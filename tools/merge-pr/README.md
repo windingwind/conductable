@@ -1,6 +1,6 @@
 # `tools/merge-pr` — Local Guarded Merge Train
 
-Mechanical enforcement of PROCESS.md §§4–6 and a local FIFO/batched merge train for `integration/m2` (compensating for unavailable GitHub merge queues on private repos).
+Mechanical enforcement of owner decision D303 and a local FIFO/batched merge train for `integration/m2`.
 
 ## Modes
 

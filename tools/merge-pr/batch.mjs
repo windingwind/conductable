@@ -509,7 +509,7 @@ export async function runBatchMergeTrain(options = {}) {
         const prefixTrees = Array.isArray(combined.prefixTrees) ? combined.prefixTrees : []
         for (let i = 0; i < activeBatch.length; i += 1) {
           const pr = activeBatch[i]
-          // Re-fetch and re-verify eligibility (latest verdict, head SHA, checks, guards) before each merge (PROCESS §4)
+          // Re-fetch and re-verify eligibility (latest verdict, head SHA, checks, guards) before each merge (owner decision D303)
           adapter.fetch(pr.number)
           const freshPr = adapter.viewPr(pr.number)
           const headChanged = freshPr.headRefOid !== pr.headRefOid
