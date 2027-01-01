@@ -76,6 +76,11 @@ export function parseEndpointKey(raw: string | undefined): EndpointAddressV1 | u
   }
 }
 
+/** Optional post-commit cleanup hook implemented by stateful transports (e.g. `@conductable/agent-tools`). */
+interface PostCommitCleanupTransport extends EndpointTransportV1 {
+  confirmSettled?(deliveryIds: readonly DeliveryId[]): void
+}
+
 /** Outbox delivery worker that persists uncertain state before external I/O. */
 export class DeliveryWorker {
   private readonly repository: MessagingRepository
@@ -206,11 +211,12 @@ export class DeliveryWorker {
       return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: 'transport-exception' }
     }
 
-    return this.settleMemberReceipts(activeItems, epKey, shouldWake, wakeBatchId, memberReceipts)
+    return this.settleMemberReceipts(activeItems, transport, epKey, shouldWake, wakeBatchId, memberReceipts)
   }
 
   private settleMemberReceipts(
     items: readonly ClaimedOutboxItem[],
+    transport: EndpointTransportV1,
     epKey: string,
     shouldWake: boolean,
     wakeBatchId: string | undefined,
@@ -262,6 +268,18 @@ export class DeliveryWorker {
         : undefined
     this.repository.settleBatch(entries, wakeRecord, afterTs, this.onBeforeBatchPeerSettle)
 
+    // Notify transport ONLY after SQLite COMMIT so crash/rollback before commit preserves correlation rows.
+    const settledIds = entries
+      .filter(
+        e =>
+          e.kind === 'delivered'
+          || (e.kind === 'failed' && (!e.retryable || e.attempts >= e.maxAttempts)),
+      )
+      .map(e => e.deliveryId)
+    if (settledIds.length > 0) {
+      ;(transport as PostCommitCleanupTransport).confirmSettled?.(settledIds)
+    }
+
     const primaryReceipt = byId.get(primary.delivery.id) ?? { kind: 'in_doubt', reason: 'missing-member-receipt' }
     if (primaryReceipt.kind === 'delivered') {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: shouldWake }
@@ -287,6 +305,7 @@ export class DeliveryWorker {
         if (!outcome) continue
         const ts = this.now()
         if (this.repository.resolveInDoubtOutcome(delivery.id, outcome, ts)) {
+          ;(transport as PostCommitCleanupTransport).confirmSettled?.([delivery.id])
           resolved++
         }
       } catch {
