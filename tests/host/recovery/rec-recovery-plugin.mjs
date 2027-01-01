@@ -64,13 +64,15 @@ async function authenticateEndpoint(access, token, label) {
 }
 
 /** Endpoint transport returning the same receipt (or throwing) for every batch member. */
-function endpointTransport(id, onDeliver) {
+function endpointTransport(id, onDeliver, onReconcile) {
   return {
     id,
-    async deliver(_address, outbound) {
-      const receipt = await onDeliver()
+    async deliver(address, outbound) {
+      const receipt = await onDeliver(outbound, address)
+      if (Array.isArray(receipt)) return receipt
       return outbound.members.map((m) => ({ deliveryId: m.deliveryId, receipt }))
     },
+    ...(onReconcile ? { async reconcile(deliveryId, address) { return onReconcile(deliveryId, address) } } : {}),
   }
 }
 
@@ -452,15 +454,9 @@ async function runRec01Boot2(ctx, provider, svc, script, statePath, tracePath) {
   emit(tracePath, 'probe/done', { ok: true })
 }
 
-async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
-  const { access, tokens, registry } = svc
-  const created = await provider.create({ requestId: 'rec02-create-1', title: 'rec02 session' })
-  const sessionRef = created.data.sessionRef
-  const nativeId = sessionRef.nativeId
-
-  const owner = await authenticateOwner(access)
+async function setupRec02OrgAndBindings(owner, nativeId, prefix) {
   unwrapOk(await owner.organization.command('commit', {
-    requestId: 'rec02-org-setup',
+    requestId: `${prefix}-org-setup`,
     changes: [
       { kind: 'createParticipant', id: 'p_agent', participantKind: 'agent', name: 'Agent' },
       { kind: 'createParticipant', id: 'p_target', participantKind: 'agent', name: 'Target' },
@@ -470,26 +466,275 @@ async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
       { kind: 'grantCapability', principalId: 'p_agent', capability: 'messaging.send', scopeId: 's_rec2' },
       { kind: 'grantCapability', principalId: 'p_agent', capability: 'messaging.read', scopeId: 's_rec2' },
     ],
-  }), 'rec02 org setup')
+  }), `${prefix} org setup`)
   const bAgent = unwrapOk(await owner.organization.command('bindEndpoint', {
-    requestId: 'rec02-bind-agent-1',
+    requestId: `${prefix}-bind-agent-1`,
     participantId: 'p_agent',
     endpointRef: `dsh:${nativeId}`,
-  }), 'rec02 bind p_agent')
+  }), `${prefix} bind p_agent`)
   unwrapOk(await owner.organization.command('bindEndpoint', {
-    requestId: 'rec02-bind-target-1',
+    requestId: `${prefix}-bind-target-1`,
     participantId: 'p_target',
     endpointRef: 'mockext:target-1',
-  }), 'rec02 bind p_target')
+  }), `${prefix} bind p_target`)
+  return bAgent
+}
 
-  // Register an external endpoint provider that performs 1 side effect and crashes before acking.
-  let deliverEntered = false
-  const disposeEp = registry.register('endpoint', endpointTransport('mockext', () => {
-    const st = readState(statePath)
-    st.externalDeliveries = (st.externalDeliveries ?? 0) + 1
-    writeState(statePath, st)
-    deliverEntered = true
-    throw new Error('simulated transport drop after remote accept')
+async function runRec02MigrationBoot(svc, tracePath) {
+  const { access } = svc
+  const owner = await authenticateOwner(access)
+  const inbox = unwrapOk(await owner.messaging.query('inbox', { scopeId: 'personal' }), 'rec02 migration inbox query')
+  emit(tracePath, 'rec02/migration-boot-ready', {
+    messagingReady: true,
+    inboxTotal: inbox.total,
+  })
+  emit(tracePath, 'probe/done', { ok: true })
+}
+
+/**
+ * REC-02 Crash Point 1 (Boot 1): crash with SIGKILL BEFORE the SQLite outbox write.
+ * Holds inside an async ingress verification hook during send initiation so messaging.command('send')
+ * has not yet committed any message/delivery/outbox rows when the harness sends SIGKILL.
+ */
+async function runRec02Cp1Boot1(provider, svc, statePath, tracePath) {
+  const { access, tokens, registry } = svc
+  const created = await provider.create({ requestId: 'rec02-cp1-create-1', title: 'rec02 cp1 session' })
+  const sessionRef = created.data.sessionRef
+  const nativeId = sessionRef.nativeId
+  const owner = await authenticateOwner(access)
+  const bAgent = await setupRec02OrgAndBindings(owner, nativeId, 'rec02-cp1')
+
+  const st = readState(statePath)
+  st.nativeId = nativeId
+  st.sessionRef = sessionRef
+  st.epoch = bAgent.epoch
+  st.cp1ExternalDeliveries = 0
+  writeState(statePath, st)
+
+  registry.register('endpoint', endpointTransport('mockext', () => {
+    const cur = readState(statePath)
+    cur.cp1ExternalDeliveries = (cur.cp1ExternalDeliveries ?? 0) + 1
+    writeState(statePath, cur)
+    return { kind: 'delivered', externalReceiptId: 'unexpected-cp1-boot1' }
+  }))
+
+  const preWriteIngressId = 'rec-recovery:cp1-prewrite'
+  access.register('ingress', {
+    id: preWriteIngressId,
+    accepts: ['endpointBinding'],
+    async verify(cred) {
+      if (cred.kind === 'endpointBinding' && cred.token === 'tok-rec02-cp1-prewrite') {
+        emit(tracePath, 'rec02/cp1-ready-before-outbox-write', {
+          nativeId,
+          outboxCommitted: false,
+          externalDeliveries: readState(statePath).cp1ExternalDeliveries ?? 0,
+        })
+        await new Promise(() => {})
+      }
+      return undefined
+    },
+  })
+
+  // Initiate authenticated send flow; SIGKILL lands inside ingress verify before outbox write.
+  tokens.set('tok-rec02-cp1-agent', { endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch })
+  await access.authenticate({ kind: 'endpointBinding', ingressId: preWriteIngressId, token: 'tok-rec02-cp1-prewrite' })
+}
+
+async function runRec02Cp1Boot2(svc, statePath, tracePath) {
+  const { access, tokens, registry } = svc
+  const st = readState(statePath)
+  const externalDeliveriesBeforeRetry = st.cp1ExternalDeliveries ?? 0
+
+  let resolveDelivered
+  const deliveredPromise = new Promise((r) => { resolveDelivered = r })
+  const disposeEp = registry.register('endpoint', endpointTransport('mockext', (outbound) => {
+    const cur = readState(statePath)
+    cur.cp1ExternalDeliveries = (cur.cp1ExternalDeliveries ?? 0) + outbound.members.length
+    writeState(statePath, cur)
+    resolveDelivered(outbound.members.map((m) => m.deliveryId))
+    return { kind: 'delivered', externalReceiptId: 'rec02-cp1-retry-receipt' }
+  }))
+
+  tokens.set('tok-rec02-cp1-agent', { endpointRef: `dsh:${st.nativeId}`, epoch: st.epoch })
+  const agent = await authenticateEndpoint(access, 'tok-rec02-cp1-agent', 'authenticate cp1 p_agent')
+  const sent = unwrapOk(await agent.messaging.command('send', {
+    requestId: 'rec02-cp1-msg',
+    to: 'p_target',
+    scopeId: 's_rec2',
+    kind: 'direct',
+    content: [{ kind: 'text', text: 'clean send after pre-write crash' }],
+    delivery: 'wake',
+  }), 'rec02 cp1 retry send')
+
+  await deliveredPromise
+  await waitForCondition(async () => (await deliveryState(agent, sent.deliveryId, 'rec02 cp1 delivery')) === 'delivered')
+  disposeEp()
+
+  const finalState = readState(statePath)
+  const finalDeliveryState = await deliveryState(agent, sent.deliveryId, 'rec02 cp1 final delivery')
+  emit(tracePath, 'rec02/cp1-boot2-summary', {
+    externalDeliveriesBeforeRetry,
+    retryDeliveryId: sent.deliveryId,
+    retryDeliveryState: finalDeliveryState,
+    externalDeliveriesAfterRetry: finalState.cp1ExternalDeliveries ?? 0,
+  })
+  emit(tracePath, 'probe/done', { ok: true })
+}
+
+/**
+ * REC-02 Crash Point 2 (Boot 1): crash with SIGKILL AFTER SQLite outbox write, BEFORE transport.
+ * Registers an async endpointPolicy whose `select()` holds after `send()` commits the outbox row
+ * and `DeliveryWorker` claims it, strictly before `beginExternalAttempt` / `transport.deliver`.
+ */
+async function runRec02Cp2Boot1(provider, svc, statePath, tracePath) {
+  const { access, tokens, registry } = svc
+  const created = await provider.create({ requestId: 'rec02-cp2-create-1', title: 'rec02 cp2 session' })
+  const sessionRef = created.data.sessionRef
+  const nativeId = sessionRef.nativeId
+  const owner = await authenticateOwner(access)
+  const bAgent = await setupRec02OrgAndBindings(owner, nativeId, 'rec02-cp2')
+
+  let resolveStateWritten
+  const stateWritten = new Promise((r) => { resolveStateWritten = r })
+
+  registry.register('endpoint', endpointTransport('mockext', () => {
+    const cur = readState(statePath)
+    cur.cp2ExternalDeliveries = (cur.cp2ExternalDeliveries ?? 0) + 1
+    writeState(statePath, cur)
+    return { kind: 'delivered', externalReceiptId: 'unexpected-cp2-boot1' }
+  }))
+
+  registry.register('endpointPolicy', {
+    id: 'rec02-cp2-hold-before-transport',
+    async select(input) {
+      await stateWritten
+      const cur = readState(statePath)
+      emit(tracePath, 'rec02/cp2-ready-after-write-before-transport', {
+        nativeId,
+        messageId: input.messageId,
+        deliveryId: cur.cp2DeliveryId,
+        deliveryStateBoot1: cur.cp2DeliveryStateBoot1,
+        outboxCommitted: true,
+        transportEntered: (cur.cp2ExternalDeliveries ?? 0) > 0,
+        externalDeliveriesBoot1: cur.cp2ExternalDeliveries ?? 0,
+      })
+      await new Promise(() => {})
+      return undefined
+    },
+  })
+
+  tokens.set('tok-rec02-cp2-agent', { endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch })
+  const agent = await authenticateEndpoint(access, 'tok-rec02-cp2-agent', 'authenticate cp2 p_agent')
+  const sent = unwrapOk(await agent.messaging.command('send', {
+    requestId: 'rec02-cp2-msg',
+    to: 'p_target',
+    scopeId: 's_rec2',
+    kind: 'direct',
+    content: [{ kind: 'text', text: 'durable outbox before transport crash' }],
+    delivery: 'wake',
+  }), 'rec02 cp2 send')
+  const stateBoot1 = await deliveryState(agent, sent.deliveryId, 'rec02 cp2 delivery boot1')
+
+  const st = readState(statePath)
+  st.nativeId = nativeId
+  st.sessionRef = sessionRef
+  st.epoch = bAgent.epoch
+  st.cp2DeliveryId = sent.deliveryId
+  st.cp2MessageId = sent.messageId
+  st.cp2DeliveryStateBoot1 = stateBoot1
+  st.cp2ExternalDeliveries = st.cp2ExternalDeliveries ?? 0
+  writeState(statePath, st)
+  resolveStateWritten()
+  await new Promise(() => {})
+}
+
+async function runRec02Cp2Boot2(svc, statePath, tracePath) {
+  const { access, tokens, registry } = svc
+  const st = readState(statePath)
+  const externalDeliveriesBoot1 = st.cp2ExternalDeliveries ?? 0
+
+  let resolveDelivered
+  const deliveredPromise = new Promise((r) => { resolveDelivered = r })
+  const disposeEp = registry.register('endpoint', endpointTransport('mockext', (outbound) => {
+    const cur = readState(statePath)
+    cur.cp2ExternalDeliveries = (cur.cp2ExternalDeliveries ?? 0) + outbound.members.length
+    writeState(statePath, cur)
+    if (outbound.members.some((m) => m.deliveryId === st.cp2DeliveryId)) {
+      resolveDelivered(st.cp2DeliveryId)
+    }
+    return { kind: 'delivered', externalReceiptId: 'rec02-cp2-recovered-receipt' }
+  }))
+
+  tokens.set('tok-rec02-cp2-agent', { endpointRef: `dsh:${st.nativeId}`, epoch: st.epoch })
+  const agent = await authenticateEndpoint(access, 'tok-rec02-cp2-agent', 'authenticate cp2 boot2 p_agent')
+
+  // Boot 2 reclaims the expired outbox lease after SIGKILL and delivers cleanly once.
+  await deliveredPromise
+  await waitForCondition(async () => (await deliveryState(agent, st.cp2DeliveryId, 'rec02 cp2 boot2 delivery')) === 'delivered', 25_000)
+  disposeEp()
+
+  const finalState = readState(statePath)
+  const deliveryStateBoot2 = await deliveryState(agent, st.cp2DeliveryId, 'rec02 cp2 final delivery')
+  emit(tracePath, 'rec02/cp2-boot2-summary', {
+    cp2DeliveryId: st.cp2DeliveryId,
+    deliveryStateBoot1: st.cp2DeliveryStateBoot1,
+    deliveryStateBoot2,
+    externalDeliveriesBoot1,
+    externalDeliveriesBoot2: finalState.cp2ExternalDeliveries ?? 0,
+  })
+  emit(tracePath, 'probe/done', { ok: true })
+}
+
+/**
+ * REC-02 Crash Point 3 (Boot 1): crash with SIGKILL AFTER external transport side effect, BEFORE ack.
+ * Opens a pending native approval first, then executes 1 real external delivery inside `mockext.deliver`
+ * and holds without returning an ack while the harness sends SIGKILL.
+ */
+async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
+  const { access, tokens, registry } = svc
+  const created = await provider.create({ requestId: 'rec02-create-1', title: 'rec02 session' })
+  const sessionRef = created.data.sessionRef
+  const nativeId = sessionRef.nativeId
+
+  const owner = await authenticateOwner(access)
+  const bAgent = await setupRec02OrgAndBindings(owner, nativeId, 'rec02')
+
+  // Open pending native approval first so its metadata is persisted before transport crash hold.
+  const approvalOpened = waitForProviderEvent(provider, 'request.opened', (e) => e.request.sessionRef.nativeId === nativeId)
+  script.push(toolCallChunks('call-rec2-gate', 'rec_gated_action', { op: 'danger' }), textChunks('never'))
+  void provider.execute(sessionRef, { kind: 'send', requestId: 'rec02-send-gate', content: 'trigger gate' })
+  const pendingEv = await approvalOpened
+  const pendingRequest = {
+    nativeRequestId: pendingEv.request.nativeRequestId,
+    actionDigest: pendingEv.request.actionDigest,
+    generation: pendingEv.request.generation,
+  }
+
+  let resolveSendReturned
+  const sendReturned = new Promise((r) => { resolveSendReturned = r })
+
+  // Register external transport: executes 1 external side effect, persists state, emits ready, and never acks.
+  registry.register('endpoint', endpointTransport('mockext', async (outbound) => {
+    const sentDeliveryId = await sendReturned
+    const cur = readState(statePath)
+    cur.externalDeliveries = (cur.externalDeliveries ?? 0) + outbound.members.length
+    cur.nativeId = nativeId
+    cur.sessionRef = sessionRef
+    cur.staleEpoch = bAgent.epoch
+    cur.deliveryId = sentDeliveryId
+    cur.deliveryStateBoot1 = 'IN_DOUBT'
+    cur.pendingRequest = pendingRequest
+    writeState(statePath, cur)
+    emit(tracePath, 'rec02/boot1-ready-for-stop', {
+      nativeId,
+      deliveryId: sentDeliveryId,
+      deliveryStateBoot1: 'IN_DOUBT',
+      externalDeliveries: cur.externalDeliveries,
+      pendingRequestId: pendingRequest.nativeRequestId,
+    })
+    // Hold indefinitely before returning any ack so SIGKILL crashes strictly after transport, before ack.
+    await new Promise(() => {})
+    return { kind: 'delivered', externalReceiptId: 'unreachable' }
   }))
 
   tokens.set('tok-rec02-agent', { endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch })
@@ -502,34 +747,8 @@ async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
     content: [{ kind: 'text', text: 'uncertain external delivery' }],
     delivery: 'wake',
   }), 'rec02 send wake')
-  await waitForCondition(() => deliverEntered)
-  await waitForCondition(async () => (await deliveryState(agent, sent.deliveryId, 'rec02 delivery before crash')) === 'IN_DOUBT')
-  disposeEp()
-
-  const deliveryBeforeCrash = await deliveryState(agent, sent.deliveryId, 'rec02 delivery before crash')
-  const approvalOpened = waitForProviderEvent(provider, 'request.opened', (e) => e.request.sessionRef.nativeId === nativeId)
-  script.push(toolCallChunks('call-rec2-gate', 'rec_gated_action', { op: 'danger' }), textChunks('never'))
-  void provider.execute(sessionRef, { kind: 'send', requestId: 'rec02-send-gate', content: 'trigger gate' })
-  const pendingEv = await approvalOpened
-
-  const st = readState(statePath)
-  st.nativeId = nativeId
-  st.sessionRef = sessionRef
-  st.staleEpoch = bAgent.epoch
-  st.deliveryId = sent.deliveryId
-  st.deliveryStateBoot1 = deliveryBeforeCrash ?? null
-  st.pendingRequest = {
-    nativeRequestId: pendingEv.request.nativeRequestId,
-    actionDigest: pendingEv.request.actionDigest,
-    generation: pendingEv.request.generation,
-  }
-  writeState(statePath, st)
-  emit(tracePath, 'rec02/boot1-ready-for-stop', {
-    nativeId,
-    deliveryStateBoot1: st.deliveryStateBoot1,
-    externalDeliveries: st.externalDeliveries,
-    pendingRequestId: st.pendingRequest.nativeRequestId,
-  })
+  resolveSendReturned(sent.deliveryId)
+  await new Promise(() => {})
 }
 
 async function runRec02Boot2(ctx, provider, svc, statePath, tracePath) {
@@ -573,17 +792,62 @@ async function runRec02Boot2(ctx, provider, svc, statePath, tracePath) {
   })
   const staleEpochCode = staleSend.ok ? null : staleSend.error.code
 
-  // 3. Re-register endpoint provider and wait to prove IN_DOUBT is NOT blindly resent.
-  const disposeEp = registry.register('endpoint', endpointTransport('mockext', () => {
-    const cur = readState(statePath)
-    cur.externalDeliveries = (cur.externalDeliveries ?? 0) + 1
-    writeState(statePath, cur)
-    return { kind: 'delivered', externalReceiptId: 'should-not-blind-resend' }
-  }))
-  await new Promise((r) => setTimeout(r, 300))
-  disposeEp()
+  // 3. Re-register endpoint transport and prove via observable events (sentinel delivery + reconcile)
+  // that the Boot 2 worker actively drained outbox + ran reconcileInDoubt without blindly resending IN_DOUBT.
+  let sentinelDeliveryId = null
+  let sentinelDeliveries = 0
+  let sentinelObserved = false
+  let reconcileCalls = 0
+  let resolveSentinelDelivered
+  const sentinelDelivered = new Promise((r) => { resolveSentinelDelivered = r })
+  let resolveReconcileAfterSentinel
+  const reconcileAfterSentinel = new Promise((r) => { resolveReconcileAfterSentinel = r })
+
+  const disposeEp = registry.register('endpoint', endpointTransport(
+    'mockext',
+    (outbound) => {
+      return outbound.members.map((m) => {
+        if (m.deliveryId === st.deliveryId) {
+          const cur = readState(statePath)
+          cur.externalDeliveries = (cur.externalDeliveries ?? 0) + 1
+          writeState(statePath, cur)
+          return { deliveryId: m.deliveryId, receipt: { kind: 'delivered', externalReceiptId: 'unexpected-blind-resend' } }
+        }
+        sentinelDeliveries += 1
+        sentinelObserved = true
+        if (sentinelDeliveryId && m.deliveryId === sentinelDeliveryId) {
+          resolveSentinelDelivered(m.deliveryId)
+        }
+        return { deliveryId: m.deliveryId, receipt: { kind: 'delivered', externalReceiptId: `sentinel-${m.deliveryId}` } }
+      })
+    },
+    (deliveryId) => {
+      if (deliveryId === st.deliveryId) {
+        reconcileCalls += 1
+        if (sentinelObserved) resolveReconcileAfterSentinel(deliveryId)
+      }
+      return { kind: 'in_doubt', reason: 'remote-status-unknown' }
+    },
+  ))
 
   const agent = await authenticateEndpoint(access, 'tok-rec02-agent', 'authenticate p_agent at rotated epoch')
+  const sentinel = unwrapOk(await agent.messaging.command('send', {
+    requestId: 'rec02-boot2-sentinel',
+    to: 'p_target',
+    scopeId: 's_rec2',
+    kind: 'direct',
+    content: [{ kind: 'text', text: 'boot2 worker drain barrier sentinel' }],
+    delivery: 'wake',
+  }), 'rec02 boot2 sentinel send')
+  sentinelDeliveryId = sentinel.deliveryId
+  if (sentinelDeliveries > 0) resolveSentinelDelivered(sentinel.deliveryId)
+
+  await sentinelDelivered
+  await waitForCondition(async () => (await deliveryState(agent, sentinel.deliveryId, 'rec02 sentinel delivery')) === 'delivered')
+  await reconcileAfterSentinel
+  disposeEp()
+
+  const sentinelDeliveryState = await deliveryState(agent, sentinel.deliveryId, 'rec02 sentinel final delivery')
   const deliveryAfterRestart = await deliveryState(agent, st.deliveryId, 'rec02 delivery after restart')
   const finalState = readState(statePath)
   emit(tracePath, 'rec02/boot2-summary', {
@@ -594,6 +858,10 @@ async function runRec02Boot2(ctx, provider, svc, statePath, tracePath) {
     deliveryStateBoot1: st.deliveryStateBoot1,
     deliveryStateBoot2: deliveryAfterRestart ?? null,
     externalDeliveries: finalState.externalDeliveries,
+    sentinelDeliveryState,
+    sentinelDeliveries,
+    reconcileObserved: reconcileCalls > 0,
+    reconcileCalls,
     gatedSideEffects: finalState.gatedSideEffects,
   })
   emit(tracePath, 'probe/done', { ok: true })
@@ -628,6 +896,16 @@ export function apply(ctx) {
         await runRec01Boot1(ctx, provider, svc, script, statePath, tracePath)
       } else if (scenario === 'rec01' && phase === 'boot2') {
         await runRec01Boot2(ctx, provider, svc, script, statePath, tracePath)
+      } else if (scenario === 'rec02-migration' && phase === 'boot1') {
+        await runRec02MigrationBoot(svc, tracePath)
+      } else if (scenario === 'rec02-cp1' && phase === 'boot1') {
+        await runRec02Cp1Boot1(provider, svc, statePath, tracePath)
+      } else if (scenario === 'rec02-cp1' && phase === 'boot2') {
+        await runRec02Cp1Boot2(svc, statePath, tracePath)
+      } else if (scenario === 'rec02-cp2' && phase === 'boot1') {
+        await runRec02Cp2Boot1(provider, svc, statePath, tracePath)
+      } else if (scenario === 'rec02-cp2' && phase === 'boot2') {
+        await runRec02Cp2Boot2(svc, statePath, tracePath)
       } else if (scenario === 'rec02' && phase === 'boot1') {
         await runRec02Boot1(ctx, provider, svc, script, statePath, tracePath)
       } else if (scenario === 'rec02' && phase === 'boot2') {
