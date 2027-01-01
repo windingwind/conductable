@@ -13,6 +13,7 @@
  *   revoked binding rejects with `FORBIDDEN` and cannot call tools, zero orphaned grants,
  *   durable messages preserved.
  */
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { join, resolve } from 'node:path'
@@ -72,20 +73,53 @@ async function waitForTraceEvent(tracePath: string, targetEvent: string, timeout
 
 interface InMemoryTokenHandoff {
   readonly url: string
-  readonly getCapturedTokens: () => { readonly boot1McpToken?: string; readonly boot1RevokedToken?: string }
+  readonly secret: string
+  enableBoot2Probe(): void
+  readonly getCapturedTokens: () => {
+    readonly boot1McpToken?: string
+    readonly boot1RevokedToken?: string
+    readonly boot2McpToken?: string
+  }
   close(): Promise<void>
 }
 
+function isExpectedLoopbackBrokerUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1' && parsed.pathname === '/rpc'
+  } catch {
+    return false
+  }
+}
+
+function matchesSecret(actual: string | string[] | undefined, expected: string): boolean {
+  if (typeof actual !== 'string') return false
+  const a = Buffer.from(actual, 'utf8')
+  const b = Buffer.from(expected, 'utf8')
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
 async function startInMemoryTokenHandoff(): Promise<InMemoryTokenHandoff> {
+  const secret = randomBytes(24).toString('hex')
   let boot1McpToken: string | undefined
   let boot1RevokedToken: string | undefined
+  let boot2McpToken: string | undefined
+  let boot2ProbeAllowed = false
   const server: Server = createServer((req, res) => {
+    if (!matchesSecret(req.headers['x-handoff-secret'], secret)) {
+      res.writeHead(403).end()
+      return
+    }
     const chunks: Buffer[] = []
     req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
     req.on('end', async () => {
       try {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>
         if (req.method === 'POST' && req.url === '/boot1-tokens') {
+          if (boot2ProbeAllowed) {
+            res.writeHead(403).end()
+            return
+          }
           boot1McpToken = typeof body['boot1McpToken'] === 'string' ? body['boot1McpToken'] : undefined
           boot1RevokedToken = typeof body['boot1RevokedToken'] === 'string' ? body['boot1RevokedToken'] : undefined
           res.writeHead(200, { 'content-type': 'application/json' })
@@ -93,17 +127,27 @@ async function startInMemoryTokenHandoff(): Promise<InMemoryTokenHandoff> {
           return
         }
         if (req.method === 'POST' && req.url === '/probe-boot2') {
+          if (!boot2ProbeAllowed) {
+            res.writeHead(403).end()
+            return
+          }
           const brokerUrl = typeof body['brokerUrl'] === 'string' ? body['brokerUrl'] : ''
-          const boot2McpToken = typeof body['boot2McpToken'] === 'string' ? body['boot2McpToken'] : ''
+          if (!isExpectedLoopbackBrokerUrl(brokerUrl)) {
+            res.writeHead(400).end()
+            return
+          }
+          boot2McpToken = typeof body['boot2McpToken'] === 'string' ? body['boot2McpToken'] : undefined
           const staleRes = await fetch(brokerUrl, {
             method: 'POST',
             headers: { authorization: `Bearer ${boot1McpToken ?? ''}`, 'content-type': 'application/json' },
             body: JSON.stringify({ tool: 'conductable_inbox', args: { scopeId: 's_host' } }),
+            redirect: 'error',
           })
           const revokedRes = await fetch(brokerUrl, {
             method: 'POST',
             headers: { authorization: `Bearer ${boot1RevokedToken ?? ''}`, 'content-type': 'application/json' },
             body: JSON.stringify({ tool: 'conductable_inbox', args: { scopeId: 's_host' } }),
+            redirect: 'error',
           })
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(
@@ -135,9 +179,14 @@ async function startInMemoryTokenHandoff(): Promise<InMemoryTokenHandoff> {
   }
   return {
     url: `http://127.0.0.1:${addr.port}`,
+    secret,
+    enableBoot2Probe() {
+      boot2ProbeAllowed = true
+    },
     getCapturedTokens: () => ({
       ...(boot1McpToken !== undefined ? { boot1McpToken } : {}),
       ...(boot1RevokedToken !== undefined ? { boot1RevokedToken } : {}),
+      ...(boot2McpToken !== undefined ? { boot2McpToken } : {}),
     }),
     close: () => new Promise<void>((resolveClose, rejectClose) => server.close((e) => (e ? rejectClose(e) : resolveClose()))),
   }
@@ -170,6 +219,7 @@ describe('Real-DSH-host agent-tools lifecycle & restart (ADR-0006, D300c)', () =
       CONDUCTABLE_PROVIDER_DSH_MODULE: PROVIDER_DSH_MODULE,
       CONDUCTABLE_AT_HOST_STATE: statePath,
       CONDUCTABLE_AT_HANDOFF_URL: handoff.url,
+      CONDUCTABLE_AT_HANDOFF_SECRET: handoff.secret,
     }
 
     try {
@@ -201,7 +251,8 @@ describe('Real-DSH-host agent-tools lifecycle & restart (ADR-0006, D300c)', () =
       // 1 default personal owner '*' grant + 4 explicit host-scope grants
       expect(boot1Summary?.grantCount).toBe(5)
 
-      // Boot 2: fresh host process verifies token expiry, binding restoration, revoked FORBIDDEN, no orphaned grants
+      // Boot 2: enable probe route ONLY after Boot 1 has exited cleanly
+      handoff.enableBoot2Probe()
       const boot2 = await host.boot({
         patches: [patchFile],
         timeoutMs: 45_000,
@@ -228,16 +279,25 @@ describe('Real-DSH-host agent-tools lifecycle & restart (ADR-0006, D300c)', () =
       expect(boot2Summary?.boot2MsgPresent).toBe(true)
 
       // ADR-0006 §5: raw bearer tokens must NEVER appear in on-disk state or trace files
-      const { boot1McpToken, boot1RevokedToken } = handoff.getCapturedTokens()
-      expect(boot1McpToken).toBeTruthy()
-      expect(boot1RevokedToken).toBeTruthy()
+      // Use boolean checks with fixed diagnostics so assertion failures never log raw tokens.
+      const { boot1McpToken, boot1RevokedToken, boot2McpToken } = handoff.getCapturedTokens()
+      expect(typeof boot1McpToken === 'string' && boot1McpToken.length > 0, 'boot1 MCP token captured').toBe(true)
+      expect(typeof boot1RevokedToken === 'string' && boot1RevokedToken.length > 0, 'boot1 revoked token captured').toBe(true)
+      expect(typeof boot2McpToken === 'string' && boot2McpToken.length > 0, 'boot2 MCP token captured').toBe(true)
       const diskContents = [
         readFileSync(statePath, 'utf8'),
         readFileSync(trace1Path, 'utf8'),
         readFileSync(trace2Path, 'utf8'),
       ].join('\n')
-      if (boot1McpToken) expect(diskContents).not.toContain(boot1McpToken)
-      if (boot1RevokedToken) expect(diskContents).not.toContain(boot1RevokedToken)
+      if (boot1McpToken) {
+        expect(diskContents.includes(boot1McpToken), 'boot1 MCP token must not appear on disk').toBe(false)
+      }
+      if (boot1RevokedToken) {
+        expect(diskContents.includes(boot1RevokedToken), 'boot1 revoked token must not appear on disk').toBe(false)
+      }
+      if (boot2McpToken) {
+        expect(diskContents.includes(boot2McpToken), 'boot2 MCP token must not appear on disk').toBe(false)
+      }
     } finally {
       await handoff.close()
     }

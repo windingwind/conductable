@@ -13,10 +13,9 @@
  *   released attachment absent (`undefined`), revoked binding throws `FORBIDDEN`
  *   and cannot call tools, zero orphaned grants, durable messages preserved.
  */
-import { spawn } from 'node:child_process'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
-import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
+import { callMcpBridge } from './mcp-bridge-client.mjs'
 
 /** Cordis plugin name. */
 export const name = 'conductable-agent-tools-host-driver'
@@ -53,56 +52,6 @@ function textChunks(text) {
     { type: 'usage', usage: { inputTokens: 4, outputTokens: text.length } },
     { type: 'finish', reason: { kind: 'stop' } },
   ]
-}
-
-async function callMcpBridge(resolvedAttachment, toolName, args) {
-  const { command, args: launchArgs, env } = resolvedAttachment.launch
-  const child = spawn(command, [...launchArgs], {
-    env: { ...process.env, ...env },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-  const rl = createInterface({ input: child.stdout })
-  const pending = new Map()
-  rl.on('line', (line) => {
-    const trimmed = line.trim()
-    if (!trimmed) return
-    try {
-      const msg = JSON.parse(trimmed)
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const resolve = pending.get(msg.id)
-        pending.delete(msg.id)
-        resolve(msg)
-      }
-    } catch {
-      // Ignore non-JSON lines on stdout.
-    }
-  })
-
-  const rpc = (id, method, params) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id)
-        reject(new Error(`MCP bridge timeout on ${method}`))
-      }, 15_000)
-      pending.set(id, (msg) => {
-        clearTimeout(timer)
-        resolve(msg)
-      })
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
-    })
-
-  try {
-    await rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'host-test', version: '0.0.0' } })
-    const res = await rpc(2, 'tools/call', { name: toolName, arguments: args })
-    const text = res?.result?.content?.[0]?.text
-    if (typeof text !== 'string') {
-      throw new Error(`unexpected MCP response: ${JSON.stringify(res)}`)
-    }
-    return JSON.parse(text)
-  } finally {
-    rl.close()
-    child.kill('SIGTERM')
-  }
 }
 
 async function runScenario(ctx, tracePath, statePath, phase) {
@@ -376,11 +325,13 @@ async function runScenario(ctx, tracePath, statePath, phase) {
 
       // Hand off Boot 1 bearer tokens strictly in-memory to parent test process (never written to disk)
       const handoffUrl = process.env.CONDUCTABLE_AT_HANDOFF_URL
-      if (!handoffUrl) throw new Error('missing CONDUCTABLE_AT_HANDOFF_URL')
+      const handoffSecret = process.env.CONDUCTABLE_AT_HANDOFF_SECRET
+      if (!handoffUrl || !handoffSecret) throw new Error('missing CONDUCTABLE_AT_HANDOFF_URL or SECRET')
       const handoffRes = await fetch(`${handoffUrl}/boot1-tokens`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-handoff-secret': handoffSecret },
         body: JSON.stringify({ boot1McpToken, boot1RevokedToken }),
+        redirect: 'error',
       })
       if (!handoffRes.ok) throw new Error(`boot1 token handoff failed: ${handoffRes.status}`)
 
@@ -438,11 +389,13 @@ async function runScenario(ctx, tracePath, statePath, phase) {
 
     // 2. Ask parent test process (which holds Boot 1 tokens strictly in memory) to probe Boot 2's broker
     const handoffUrl = process.env.CONDUCTABLE_AT_HANDOFF_URL
-    if (!handoffUrl) throw new Error('missing CONDUCTABLE_AT_HANDOFF_URL')
+    const handoffSecret = process.env.CONDUCTABLE_AT_HANDOFF_SECRET
+    if (!handoffUrl || !handoffSecret) throw new Error('missing CONDUCTABLE_AT_HANDOFF_URL or SECRET')
     const probeRes = await fetch(`${handoffUrl}/probe-boot2`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-handoff-secret': handoffSecret },
       body: JSON.stringify({ brokerUrl: agentTools.broker.url, boot2McpToken }),
+      redirect: 'error',
     })
     if (!probeRes.ok) throw new Error(`boot2 probe handoff failed: ${probeRes.status}`)
     const { staleTokenStatus, revokedTokenStatus, tokenRotatedAcrossRestart } = await probeRes.json()
