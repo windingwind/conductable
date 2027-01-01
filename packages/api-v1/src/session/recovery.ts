@@ -11,14 +11,14 @@ import type { IsoTimestamp } from '../common/index.js'
 export const RECOVERY_GATE_SERVICE_KEY = 'conductableRecoveryGateV1' as const
 
 /** Ordered restart recovery stages mandated by spec p.32 and ADR-0012. */
-export const RESTART_RECOVERY_STAGES = [
+export const RESTART_RECOVERY_STAGES = Object.freeze([
   'migration-backup',
   'identity-grants',
   'provider-register-fence',
   'native-snapshot-reconcile',
   'outbox',
   'automation',
-] as const
+] as const)
 
 /** Union of valid spec p.32 restart recovery stage names. */
 export type RestartRecoveryStageV1 = (typeof RESTART_RECOVERY_STAGES)[number]
@@ -93,6 +93,10 @@ export interface RecoveryGateObserverV1 {
 }
 
 const STAGE_SET: ReadonlySet<string> = new Set(RESTART_RECOVERY_STAGES)
+const DEGRADABLE_STAGES: ReadonlySet<RestartRecoveryStageV1> = new Set([
+  'provider-register-fence',
+  'native-snapshot-reconcile',
+])
 
 /** Type guard checking whether `value` is a valid `RestartRecoveryStageV1`. */
 export function isRestartRecoveryStage(value: unknown): value is RestartRecoveryStageV1 {
@@ -101,19 +105,32 @@ export function isRestartRecoveryStage(value: unknown): value is RestartRecovery
 
 /**
  * Checks whether `snapshot` proves strict, non-overlapping spec p.32 stage ordering:
- * all six stages present in order, every stage completed (`ready` or `degraded`),
- * `startSeq < completeSeq` for every stage, and `stage[i].completeSeq < stage[i + 1].startSeq`.
+ * all six stages present in order, stages 1/2/5/6 `ready` and stages 3/4 `ready` or `degraded`
+ * (ADR-0012 §§1, 3), finite safe-integer sequences with `startSeq > prevCompleteSeq` and
+ * `completeSeq > startSeq`.
  */
 export function hasStrictStageOrdering(snapshot: RecoveryGateSnapshotV1): boolean {
   if (snapshot.stages.length !== RESTART_RECOVERY_STAGES.length) return false
   let prevCompleteSeq = -1
   for (let i = 0; i < RESTART_RECOVERY_STAGES.length; i += 1) {
+    const expectedStage = RESTART_RECOVERY_STAGES[i]
     const record = snapshot.stages[i]
-    if (!record || record.stage !== RESTART_RECOVERY_STAGES[i]) return false
-    if (record.status !== 'ready' && record.status !== 'degraded') return false
-    if (record.startSeq === null || record.completeSeq === null) return false
-    if (record.startSeq <= prevCompleteSeq) return false
-    if (record.completeSeq <= record.startSeq) return false
+    if (!record || !expectedStage || record.stage !== expectedStage) return false
+    const statusOk =
+      record.status === 'ready' ||
+      (record.status === 'degraded' && DEGRADABLE_STAGES.has(expectedStage))
+    if (!statusOk) return false
+    if (
+      !Number.isSafeInteger(record.startSeq) ||
+      !Number.isSafeInteger(record.completeSeq) ||
+      record.startSeq === null ||
+      record.completeSeq === null
+    ) {
+      return false
+    }
+    if (!(record.startSeq > prevCompleteSeq && record.completeSeq > record.startSeq)) {
+      return false
+    }
     prevCompleteSeq = record.completeSeq
   }
   return true

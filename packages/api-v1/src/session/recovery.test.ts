@@ -41,23 +41,59 @@ describe('@conductable/api-v1/recovery', () => {
     ])
     expect(isRestartRecoveryStage('outbox')).toBe(true)
     expect(isRestartRecoveryStage('unknown-stage')).toBe(false)
+    expect(Object.isFrozen(RESTART_RECOVERY_STAGES)).toBe(true)
   })
 
-  it('accepts strictly non-overlapping ordered snapshots (including degraded providers)', () => {
+  it('allows degraded only for provider stages 3 and 4 and requires ready for stages 1, 2, 5, and 6', () => {
     const ordered = makeOrderedSnapshot()
     expect(hasStrictStageOrdering(ordered)).toBe(true)
 
-    const withDegraded: RecoveryGateSnapshotV1 = {
-      ...ordered,
-      stages: ordered.stages.map((s) =>
-        s.stage === 'native-snapshot-reconcile' ? { ...s, status: 'degraded' } : s,
-      ),
+    for (const stage of RESTART_RECOVERY_STAGES) {
+      const candidate: RecoveryGateSnapshotV1 = {
+        ...ordered,
+        stages: ordered.stages.map((s) => (s.stage === stage ? { ...s, status: 'degraded' } : s)),
+      }
+      const allowed = stage === 'provider-register-fence' || stage === 'native-snapshot-reconcile'
+      expect(hasStrictStageOrdering(candidate), `degraded at ${stage}`).toBe(allowed)
     }
-    expect(hasStrictStageOrdering(withDegraded)).toBe(true)
   })
 
-  it('rejects overlapping, out-of-order, failed, or incomplete snapshots', () => {
+  it('rejects NaN, non-finite, non-integer, overlapping, failed, or incomplete snapshots', () => {
     const ordered = makeOrderedSnapshot()
+
+    // NaN completeSeq + same-seq next stage must be rejected.
+    const nanComplete: RecoveryGateSnapshotV1 = {
+      ...ordered,
+      stages: ordered.stages.map((s) =>
+        s.stage === 'native-snapshot-reconcile'
+          ? { ...s, completeSeq: Number.NaN }
+          : s.stage === 'outbox'
+            ? { ...s, startSeq: 7 }
+            : s,
+      ),
+    }
+    expect(hasStrictStageOrdering(nanComplete)).toBe(false)
+
+    // Non-finite / non-integer startSeq or completeSeq must be rejected.
+    const nanStart: RecoveryGateSnapshotV1 = {
+      ...ordered,
+      stages: ordered.stages.map((s) => (s.stage === 'outbox' ? { ...s, startSeq: Number.NaN } : s)),
+    }
+    expect(hasStrictStageOrdering(nanStart)).toBe(false)
+
+    const infComplete: RecoveryGateSnapshotV1 = {
+      ...ordered,
+      stages: ordered.stages.map((s) =>
+        s.stage === 'automation' ? { ...s, completeSeq: Number.POSITIVE_INFINITY } : s,
+      ),
+    }
+    expect(hasStrictStageOrdering(infComplete)).toBe(false)
+
+    const floatSeq: RecoveryGateSnapshotV1 = {
+      ...ordered,
+      stages: ordered.stages.map((s) => (s.stage === 'outbox' ? { ...s, startSeq: 9.5 } : s)),
+    }
+    expect(hasStrictStageOrdering(floatSeq)).toBe(false)
 
     // Overlapping stages: outbox starts before native-snapshot-reconcile completes.
     const overlapping: RecoveryGateSnapshotV1 = {
