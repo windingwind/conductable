@@ -1,9 +1,9 @@
 /**
  * Behaviour tests for ADR-0014 §2 (`INSTALL-01`) two-axis negative version-negotiation fixtures:
- * 1. Host support matrix (`engines.dsh` + `@deepseek-ai/cordis` peer range) with SemVer prerelease
- *    eligibility matching `tests/compat/host-compat.ts`.
- * 2. Installable negative fixture whose real Cordis `apply(ctx)` attempts `apiRange: '^2.0.0'`
- *    registration on `conductableSessionV1`, observing `UNSUPPORTED` while healthy v1 providers stay active.
+ * 1. Host support matrix (`engines.dsh` + `@deepseek-ai/cordis` peer range) with SemVer parity.
+ * 2. Host `dsh plugin add` refusal probe separating add cause from cleanup failures.
+ * 3. Installable negative fixture whose real Cordis `apply(ctx)` attempts `apiRange: '^2.0.0'`
+ *    registration on `conductableSessionV1`, plus strict Desktop probe report validation.
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -16,6 +16,7 @@ import {
   checkPackageHostEngine,
   createIncompatibleApiRangeTarball,
   createIncompatibleHostTarball,
+  probeIncompatibleHostInstall,
   readHostApiRangeProbeReport,
   satisfiesSemverRange,
   verifyPluginApplyApiRangeRefusal,
@@ -46,10 +47,12 @@ describe('checkPackageHostEngine and satisfiesSemverRange (ADR-0014 §2 Axis 1)'
     )).toEqual({ ok: true })
   })
 
-  it('rejects next-minor prerelease 0.5.0-alpha.1 against >=0.4.1-alpha.1 <0.5.0 (SemVer prerelease eligibility)', () => {
+  it('matches tests/compat/host-compat.ts on prerelease eligibility, ^0.0.x, ~ upper prerelease, and +build metadata', () => {
     expect(satisfiesSemverRange('0.5.0-alpha.1', '>=0.4.1-alpha.1 <0.5.0')).toBe(false)
-    expect(checkPackageHostEngine({ engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' } }, '0.5.0-alpha.1'))
-      .toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', component: 'dsh' } })
+    expect(satisfiesSemverRange('0.0.4', '^0.0.3')).toBe(false)
+    expect(satisfiesSemverRange('0.0.3', '^0.0.3')).toBe(true)
+    expect(satisfiesSemverRange('0.5.0-alpha.1', '~0.4.1 >=0.5.0-alpha.1')).toBe(false)
+    expect(satisfiesSemverRange('0.4.1-alpha.1+build', '>=0.4.1-alpha.1 <0.5.0')).toBe(true)
   })
 
   it('refuses incompatible engines.dsh >=0.5.0 and incompatible @deepseek-ai/cordis peer with UNSUPPORTED', () => {
@@ -70,6 +73,32 @@ describe('checkPackageHostEngine and satisfiesSemverRange (ADR-0014 §2 Axis 1)'
   it('refuses missing or malformed engines.dsh / host version deterministically', () => {
     expect(checkPackageHostEngine({ engines: {} }, '0.4.1-alpha.1')).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', component: 'dsh' } })
     expect(checkPackageHostEngine({ engines: { dsh: '>=0.4.1-alpha.1' } }, 'not-a-semver')).toMatchObject({ ok: false, error: { code: 'UNSUPPORTED', component: 'dsh' } })
+  })
+})
+
+describe('probeIncompatibleHostInstall', () => {
+  it('counts refusal only when add fails with an engine-incompatibility diagnostic', async () => {
+    const res = await probeIncompatibleHostInstall({
+      addNegHost: async () => ({ ok: false, output: 'ERR_PNPM_UNSUPPORTED_ENGINE engines.dsh >=0.5.0' }),
+      removeNegHost: async () => { throw new Error('should not be called') },
+    })
+    expect(res).toEqual({ refusedByHost: true, reason: 'engine-incompatible', cleanupOk: true })
+  })
+
+  it('does not count an unrelated add error (e.g. registry timeout) as a host engine refusal', async () => {
+    const res = await probeIncompatibleHostInstall({
+      addNegHost: async () => ({ ok: false, output: 'ECONNREFUSED 127.0.0.1' }),
+      removeNegHost: async () => {},
+    })
+    expect(res).toEqual({ refusedByHost: false, reason: 'unrelated-add-error', cleanupOk: true })
+  })
+
+  it('does not count a successful add followed by a failed remove as a host engine refusal', async () => {
+    const res = await probeIncompatibleHostInstall({
+      addNegHost: async () => ({ ok: true, output: 'added' }),
+      removeNegHost: async () => { throw new Error('remove failed') },
+    })
+    expect(res).toEqual({ refusedByHost: false, reason: 'accepted-by-host', cleanupOk: false })
   })
 })
 
@@ -111,7 +140,7 @@ describe('negative fixture tarballs and plugin apply(ctx) runtime refusal (ADR-0
     })
   })
 
-  it('reads and validates the host probe report inside workDir and rejects escaping symlinks', async () => {
+  it('enforces dshProviderActive=true and prevents spoofed ok=true in readHostApiRangeProbeReport', async () => {
     const outsideDir = makeTempDir('install-neg-outside-')
     const workDir = makeTempDir('install-neg-work-')
     const profileDir = join(workDir, 'profile')
@@ -125,18 +154,36 @@ describe('negative fixture tarballs and plugin apply(ctx) runtime refusal (ADR-0
       sessionModulePath: join(REPO_ROOT, 'packages', 'session', 'lib', 'index.js'),
     })).rejects.toThrow(/must be inside workDir/i)
 
-    const reportPath = join(workDir, 'probe.json')
-    writeFileSync(reportPath, JSON.stringify({
+    const validPath = join(workDir, 'valid.json')
+    writeFileSync(validPath, JSON.stringify({
       activatedInHost: true,
       errorCode: 'UNSUPPORTED',
       healthyProviderRegistered: true,
       negProviderAbsent: true,
       dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.1',
     }))
-    expect(readHostApiRangeProbeReport(reportPath, workDir)).toMatchObject({
+    expect(readHostApiRangeProbeReport(validPath, workDir)).toMatchObject({
       ok: true,
       errorCode: 'UNSUPPORTED',
       dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.1',
     })
+
+    // Inactive real provider must fail ok
+    const inactiveDshPath = join(workDir, 'inactive-dsh.json')
+    writeFileSync(inactiveDshPath, JSON.stringify({
+      activatedInHost: true,
+      errorCode: 'UNSUPPORTED',
+      healthyProviderRegistered: true,
+      negProviderAbsent: true,
+      dshProviderActive: false,
+    }))
+    expect(readHostApiRangeProbeReport(inactiveDshPath, workDir).ok).toBe(false)
+
+    // Spoofed ok=true with wrong errorCode must fail ok
+    const spoofedPath = join(workDir, 'spoofed.json')
+    writeFileSync(spoofedPath, JSON.stringify({ ok: true, errorCode: 'OTHER' }))
+    expect(readHostApiRangeProbeReport(spoofedPath, workDir).ok).toBe(false)
   })
 })

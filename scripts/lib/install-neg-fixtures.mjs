@@ -1,10 +1,11 @@
 /**
  * ADR-0014 §2 (`INSTALL-01`) two-axis negative version-negotiation fixtures and verifiers:
  * 1. Host support matrix (`engines.dsh` and `@deepseek-ai/cordis` peer range) comparator with
- *    SemVer prerelease eligibility matching `tests/compat/host-compat.ts`.
- * 2. Installable negative tarball fixture whose Cordis `apply(ctx)` attempts runtime
+ *    SemVer prerelease eligibility and build-metadata parity with `tests/compat/host-compat.ts`.
+ * 2. Host `dsh plugin add` refusal probe separating add failure cause from cleanup errors.
+ * 3. Installable negative tarball fixture whose Cordis `apply(ctx)` attempts runtime
  *    `ProviderRegistrationV1.apiRange` (`^2.0.0`) registration on the profile's running
- *    `conductableSessionV1` registry, observing `UNSUPPORTED` while healthy v1 providers stay active.
+ *    `conductableSessionV1` registry, observing `UNSUPPORTED` while `dsh:local` stays active.
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -19,7 +20,8 @@ export const NEG_HOST_PKG_NAME = '@conductable/install-neg-host'
 /** Package name for the installable incompatible runtime `apiRange` negative fixture. */
 export const NEG_APIRANGE_PKG_NAME = '@conductable/install-neg-apirange'
 
-const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+const ENGINE_REFUSAL_RE = /ERR_PNPM_UNSUPPORTED_ENGINE|Unsupported engine|engines\.dsh|incompatible.*dsh|>=0\.5\.0/i
 
 function parseSemver(raw) {
   const m = SEMVER_RE.exec(String(raw ?? '').trim())
@@ -61,15 +63,17 @@ function parseComparator(token) {
   if (trimmed.startsWith('~')) {
     const base = parseSemver(trimmed.slice(1))
     if (!base) return null
-    const upper = { major: base.major, minor: base.minor + 1, patch: 0, prerelease: [] }
+    const upper = { major: base.major, minor: base.minor + 1, patch: 0, prerelease: ['0'] }
     return { base, test: (ver) => compareSemver(ver, base) >= 0 && compareSemver(ver, upper) < 0 }
   }
   if (trimmed.startsWith('^')) {
     const base = parseSemver(trimmed.slice(1))
     if (!base) return null
     const upper = base.major > 0
-      ? { major: base.major + 1, minor: 0, patch: 0, prerelease: [] }
-      : { major: 0, minor: base.minor + 1, patch: 0, prerelease: [] }
+      ? { major: base.major + 1, minor: 0, patch: 0, prerelease: ['0'] }
+      : base.minor > 0
+        ? { major: 0, minor: base.minor + 1, patch: 0, prerelease: ['0'] }
+        : { major: 0, minor: 0, patch: base.patch + 1, prerelease: ['0'] }
     return { base, test: (ver) => compareSemver(ver, base) >= 0 && compareSemver(ver, upper) < 0 }
   }
   const ops = [
@@ -91,7 +95,7 @@ function parseComparator(token) {
 
 /**
  * Checks whether `version` satisfies all whitespace-separated comparators in `range`, enforcing
- * SemVer prerelease eligibility matching `tests/compat/host-compat.ts`.
+ * SemVer prerelease eligibility and build-metadata parity with `tests/compat/host-compat.ts`.
  * @param {string} version
  * @param {string} range
  */
@@ -147,6 +151,38 @@ export function checkPackageHostEngine(pkgJson, hostDshVersion, cordisVersion) {
   return { ok: true }
 }
 
+/**
+ * Probes whether the host's `dsh plugin add` specifically refuses an incompatible `engines.dsh`
+ * package. Keeps add failure classification separate from cleanup (`remove`) so a failed remove
+ * or an unrelated registry/network add error can never masquerade as a host engine refusal.
+ * @param {{
+ *   addNegHost: () => Promise<{ ok: boolean, output?: string }>,
+ *   removeNegHost: () => Promise<void>,
+ * }} deps
+ */
+export async function probeIncompatibleHostInstall({ addNegHost, removeNegHost }) {
+  const addRes = await addNegHost()
+  if (!addRes.ok) {
+    const matchedEngine = ENGINE_REFUSAL_RE.test(addRes.output ?? '')
+    return {
+      refusedByHost: matchedEngine,
+      reason: matchedEngine ? 'engine-incompatible' : 'unrelated-add-error',
+      cleanupOk: true,
+    }
+  }
+  let cleanupOk = true
+  try {
+    await removeNegHost()
+  } catch {
+    cleanupOk = false
+  }
+  return {
+    refusedByHost: false,
+    reason: 'accepted-by-host',
+    cleanupOk,
+  }
+}
+
 function packSyntheticFixture(destTarball, scratchDir, files) {
   const stageDir = mkdtempSync(join(scratchDir, 'neg-fixture-'))
   const pkgRoot = join(stageDir, 'package')
@@ -191,8 +227,9 @@ export function createIncompatibleHostTarball(destTarball, scratchDir) {
 /**
  * Packs an **installable** negative fixture tarball (`@conductable/install-neg-apirange@0.0.0`)
  * with valid `engines.dsh` (`>=0.4.1-alpha.1 <0.5.0`) whose Cordis `apply(ctx)` attempts to
- * register `apiRange: "^2.0.0"` on the running host's `conductableSessionV1` registry and writes
- * the observed refusal + healthy-provider query result to `process.env.CONDUCTABLE_NEG_APIRANGE_OUT`.
+ * register `apiRange: "^2.0.0"` on the running host's `conductableSessionV1` registry, resolves
+ * the live host's `@deepseek-ai/cordis` version, and writes the probe report to
+ * `process.env.CONDUCTABLE_NEG_APIRANGE_OUT`.
  * @param {string} destTarball
  * @param {string} scratchDir
  */
@@ -209,8 +246,20 @@ export function createIncompatibleApiRangeTarball(destTarball, scratchDir) {
   }
   const entrySource = [
     'import { writeFileSync } from "node:fs";',
+    'import { createRequire } from "node:module";',
     'export const name = "conductable-install-neg-apirange";',
     'export const inject = ["conductableSessionV1"];',
+    'function resolveHostCordisVersion() {',
+    '  for (const base of [import.meta.url, process.argv[1]]) {',
+    '    if (!base) continue;',
+    '    try {',
+    '      const req = createRequire(base);',
+    '      const pkg = req("@deepseek-ai/cordis/package.json");',
+    '      if (typeof pkg?.version === "string") return pkg.version;',
+    '    } catch { /* try next resolution base */ }',
+    '  }',
+    '  return null;',
+    '}',
     'function makeStubImpl(id) {',
     '  return {',
     '    describe: () => ({ id, kind: "fixture" }),',
@@ -252,6 +301,7 @@ export function createIncompatibleApiRangeTarball(destTarball, scratchDir) {
     '      healthyProviderRegistered: healthyCaps.ok === true,',
     '      negProviderAbsent: negCaps.ok === false,',
     '      dshProviderActive: dshCaps.ok === true,',
+    '      cordisVersion: resolveHostCordisVersion(),',
     '    };',
     '    const outPath = process.env.CONDUCTABLE_NEG_APIRANGE_OUT;',
     '    if (outPath) writeFileSync(outPath, `${JSON.stringify(report)}\\n`, "utf8");',
@@ -271,8 +321,7 @@ export function createIncompatibleApiRangeTarball(destTarball, scratchDir) {
 
 /**
  * Activates the installed `@conductable/install-neg-apirange` plugin's real `apply(ctx)` against
- * a `@conductable/session` registry and verifies it emits `UNSUPPORTED` while healthy v1 providers
- * remain registered and queryable.
+ * a standalone `@conductable/session` registry (unit-level check, without a real DSH provider).
  * @param {{ profileDir: string, workDir: string, sessionModulePath?: string }} params
  * @param {{ homeDir?: string }} [deps]
  */
@@ -292,13 +341,22 @@ export async function verifyPluginApplyApiRangeRefusal({ profileDir, workDir, se
   const registry = sessionMod.createSessionRegistry({ repository: new sessionMod.InMemorySessionRepository() })
   const disposers = []
   try {
-    const report = await negMod.apply({
+    const raw = await negMod.apply({
       conductableSessionV1: registry,
       effect: (fn) => { disposers.push(fn()) },
     })
+    const activatedInHost = raw?.activatedInHost === true
+    const errorCode = typeof raw?.errorCode === 'string' ? raw.errorCode : null
+    const healthyProviderRegistered = raw?.healthyProviderRegistered === true
+    const negProviderAbsent = raw?.negProviderAbsent === true
+    const dshProviderActive = raw?.dshProviderActive === true
     return {
-      ok: report.activatedInHost === true && report.errorCode === 'UNSUPPORTED' && report.healthyProviderRegistered === true && report.negProviderAbsent === true,
-      ...report,
+      activatedInHost,
+      errorCode,
+      healthyProviderRegistered,
+      negProviderAbsent,
+      dshProviderActive,
+      ok: activatedInHost && errorCode === 'UNSUPPORTED' && healthyProviderRegistered && negProviderAbsent,
     }
   } finally {
     for (const d of disposers) d()
@@ -308,16 +366,34 @@ export async function verifyPluginApplyApiRangeRefusal({ profileDir, workDir, se
 
 /**
  * Reads and validates the runtime probe report written by `@conductable/install-neg-apirange`
- * inside the running packaged Desktop host.
+ * inside the running packaged Desktop host. Explicitly picks allowlisted fields and computes `ok`
+ * last, requiring `dshProviderActive === true` so an inactive real provider or spoofed `ok: true`
+ * can never pass.
  * @param {string} reportPath
  * @param {string} workDir
  * @param {{ homeDir?: string }} [deps]
  */
 export function readHostApiRangeProbeReport(reportPath, workDir, deps = {}) {
-  const raw = readIsolatedFile(reportPath, workDir, 'neg-apirange-probe.json', deps)
-  const report = JSON.parse(raw)
+  const raw = JSON.parse(readIsolatedFile(reportPath, workDir, 'neg-apirange-probe.json', deps))
+  const activatedInHost = raw?.activatedInHost === true
+  const errorCode = typeof raw?.errorCode === 'string' ? raw.errorCode : null
+  const healthyProviderRegistered = raw?.healthyProviderRegistered === true
+  const negProviderAbsent = raw?.negProviderAbsent === true
+  const dshProviderActive = raw?.dshProviderActive === true
+  const cordisVersion = typeof raw?.cordisVersion === 'string' ? raw.cordisVersion : null
+  const ok =
+    activatedInHost &&
+    errorCode === 'UNSUPPORTED' &&
+    healthyProviderRegistered &&
+    negProviderAbsent &&
+    dshProviderActive
   return {
-    ok: report.activatedInHost === true && report.errorCode === 'UNSUPPORTED' && report.healthyProviderRegistered === true && report.negProviderAbsent === true,
-    ...report,
+    activatedInHost,
+    errorCode,
+    healthyProviderRegistered,
+    negProviderAbsent,
+    dshProviderActive,
+    cordisVersion,
+    ok,
   }
 }
