@@ -5,6 +5,9 @@
  * Pure types and constants only — no implementation logic.
  */
 
+import type { BindingRecordV1 } from '../organization/records.js'
+import type { EndpointRef, ParticipantId, ScopeId } from '../organization/types.js'
+
 /** Stable message identifier. */
 export type MessageId = string
 
@@ -25,6 +28,9 @@ export type EndpointProviderId = string
 
 /** Stable registered wakeup policy identifier. */
 export type WakeupPolicyId = string
+
+/** Stable registered endpoint routing policy identifier. */
+export type EndpointRoutingPolicyId = string
 
 /** Semantic kind of a direct message (spec p.26). */
 export type MessageKind = 'direct' | 'reply' | 'report' | 'request' | 'system'
@@ -63,4 +69,34 @@ export interface WakeupPolicyV1 {
   readonly perParticipantBudget: number
   readonly budgetWindowMs: number
   readonly queueWhenRunning: boolean
+}
+
+/** One ordered candidate endpoint selected by an `EndpointRoutingPolicyV1` (spec p.29, ADR-0013 §1). */
+export interface EndpointCandidateV1 {
+  /** Bound endpoint reference for audit/dedupe correlation. */
+  readonly endpointRef: EndpointRef
+  /** Target transport address to deliver to. */
+  readonly address: EndpointAddressV1
+}
+
+/** Inputs passed to `EndpointRoutingPolicyV1.select` when choosing primary and backup endpoints. */
+export interface EndpointRoutingContextV1 {
+  /** Recipient participant being routed to. */
+  readonly participantId: ParticipantId
+  /** Message scope. */
+  readonly scopeId: ScopeId
+  /** Currently active bindings for `participantId`. */
+  readonly activeBindings: readonly BindingRecordV1[]
+  /** Optional report/event category for domain-specific routing. */
+  readonly eventCategory?: string
+  /** Delivery urgency/batching mode requested on the message. */
+  readonly urgency: DeliveryMode
+}
+
+/** Pure selector returning ordered primary and backup delivery candidates for a participant (spec p.29, ADR-0013 §1). */
+export interface EndpointRoutingPolicyV1 {
+  /** Unique policy identifier. */
+  readonly id: EndpointRoutingPolicyId
+  /** Returns ordered candidates (primary first, then failover backups); empty array defers delivery. */
+  select(context: EndpointRoutingContextV1): readonly EndpointCandidateV1[]
 }
