@@ -1,7 +1,8 @@
 /**
  * Package-private persistence boundary for `@conductable/session` (ADR-0005).
  * Ledger records are keyed by `(namespace, requestId)` so each authenticated identity namespace is
- * isolated (ADR-0007 §7). Only the in-memory adapter ships in M2; production SQLite follows ADR-0005.
+ * isolated (ADR-0007 §7). Production runs use `SqliteSessionRepository`; unit tests may use either
+ * `InMemorySessionRepository` or `SqliteSessionRepository`.
  */
 import type { IdentityNamespace, RequestId } from '@conductable/api-v1/common'
 import type {
@@ -45,6 +46,8 @@ export interface SessionRepository {
   getProviderGeneration(providerId: ProviderInstanceId): number
   /** Persists the latest monotonic registration epoch assigned to `providerId`. */
   setProviderGeneration(providerId: ProviderInstanceId, generation: number): void
+  /** Releases underlying storage handles without deleting persisted data (ADR-0005). */
+  close?(): void
 }
 
 /** Collision-free composite key for `(namespace, requestId)` isolation. */
