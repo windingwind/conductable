@@ -322,6 +322,19 @@ export class DeliveryWorker {
       if (attemptsMade === 0) {
         transport = firstTransport
       } else {
+        // Refresh active candidates after the primary returns so a backup revoked mid-flight is never called (ADR-0013).
+        let stillActive = false
+        try {
+          const refreshed = await this.resolveOrderedCandidates(primaryItem.message)
+          const candKey = encodeEndpointKey(candidate.address)
+          stillActive = refreshed.candidates.some(
+            c => c.endpointRef === candidate.endpointRef && encodeEndpointKey(c.address) === candKey,
+          )
+        } catch {
+          stillActive = false
+        }
+        if (!stillActive) continue
+
         const failoverTs = this.now()
         // Revalidate synchronously BEFORE reading current backup transport registration.
         activeItems = this.filterAuthorizedItems(activeItems, failoverTs)

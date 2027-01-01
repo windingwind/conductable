@@ -280,12 +280,21 @@ describe('W2 (ADR-0013): messaging <-> fake-channel E2E (inbound auth, webhook i
           }),
         )
         expect(await msgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: reply2.deliveryId })
-        expect(outboundLog.at(-1)).toEqual({
-          providerId: 'discord',
-          accountId: '8877665544',
-          text: 'reply failover to discord',
-          deliveryId: reply2.deliveryId,
-        })
+        const reply2Attempts = outboundLog.filter(entry => entry.deliveryId === reply2.deliveryId)
+        expect(reply2Attempts).toEqual([
+          {
+            providerId: 'telegram',
+            accountId: '100123456',
+            text: 'reply failover to discord',
+            deliveryId: reply2.deliveryId,
+          },
+          {
+            providerId: 'discord',
+            accountId: '8877665544',
+            text: 'reply failover to discord',
+            deliveryId: reply2.deliveryId,
+          },
+        ])
 
         // 7. Per-endpoint revocation: revoking Telegram invalidates aliceTg immediately while Discord stays active
         unwrapOk(await owner.command('revoke', { requestId: asRequestId('e2e-rev-tg'), target: { kind: 'binding', bindingId: tgBind.bindingId } }))
@@ -302,6 +311,142 @@ describe('W2 (ADR-0013): messaging <-> fake-channel E2E (inbound auth, webhook i
         dTg()
         dDsh()
         dPolicy()
+        dW()
+      }
+    } finally {
+      msgDb.close()
+      orgDb.close()
+    }
+  })
+
+  it('refreshes active candidates before failover so a backup revoked during primary delivery is skipped under default routing', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    try {
+      const orgRepo = new OrganizationRepository(orgDb)
+      orgRepo.ensureDefaultPersonalOrg()
+      const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+      const msgRepo = new MessagingRepository(msgDb)
+      const msgRuntime = createMessagingRuntime({
+        repository: msgRepo,
+        lookupActiveBindings: participantId => orgRepo.listBindings({ participantId, status: 'active' }),
+      })
+
+      const access = createTestAccessService()
+      access.register('authority', orgRuntime.authority)
+      access.register('view', orgRuntime.viewProvider)
+      access.register('view', msgRuntime.viewProvider)
+
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      const ownerMsg = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('rev-failover-init'),
+          changes: [{ kind: 'createParticipant', id: 'p_human', participantKind: 'human', name: 'Alice' }],
+        }),
+      )
+      unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('rev-failover-tg'),
+          participantId: 'p_human',
+          endpointRef: 'telegram:bot42:100123456',
+          primary: true,
+        }),
+      )
+      const dcBind = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('rev-failover-dc'),
+          participantId: 'p_human',
+          endpointRef: 'discord:app99:8877665544',
+          primary: false,
+        }),
+      )
+
+      const attempts: Array<{ providerId: string; accountId: string; deliveryId: string }> = []
+      let revokeDiscordInPrimary = false
+      const dW = msgRuntime.registry.register('wakeupPolicy', {
+        id: 'rev-failover-wakeup',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dTg = msgRuntime.registry.register('endpoint', {
+        id: 'telegram',
+        async deliver(addr, out) {
+          for (const m of out.members) {
+            attempts.push({ providerId: addr.providerId, accountId: addr.accountId, deliveryId: m.deliveryId })
+          }
+          if (revokeDiscordInPrimary) {
+            unwrapOk(
+              await owner.command('revoke', {
+                requestId: asRequestId('rev-failover-revoke-dc'),
+                target: { kind: 'binding', bindingId: dcBind.bindingId },
+              }),
+            )
+          }
+          return out.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'failed' as const, retryable: false, errorCode: 'USER_BLOCKED' },
+          }))
+        },
+      })
+      const dDc = msgRuntime.registry.register('endpoint', {
+        id: 'discord',
+        async deliver(addr, out) {
+          for (const m of out.members) {
+            attempts.push({ providerId: addr.providerId, accountId: addr.accountId, deliveryId: m.deliveryId })
+          }
+          return out.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `dc-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      try {
+        // Control: default routing (no endpointPolicy) fails over from Telegram to active Discord backup
+        const control = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('rev-failover-control'),
+            to: 'p_human',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'control failover' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await msgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: control.deliveryId })
+        expect(attempts.filter(a => a.deliveryId === control.deliveryId)).toEqual([
+          { providerId: 'telegram', accountId: '100123456', deliveryId: control.deliveryId },
+          { providerId: 'discord', accountId: '8877665544', deliveryId: control.deliveryId },
+        ])
+
+        // Regression: Discord backup revoked inside the failing Telegram deliver callback is skipped on failover
+        revokeDiscordInPrimary = true
+        const revoked = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('rev-failover-revoked'),
+            to: 'p_human',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'backup revoked mid-flight' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await msgRuntime.worker.processOnce()).toMatchObject({
+          kind: 'dead_letter',
+          deliveryId: revoked.deliveryId,
+          errorCode: 'USER_BLOCKED',
+        })
+        expect(attempts.filter(a => a.deliveryId === revoked.deliveryId)).toEqual([
+          { providerId: 'telegram', accountId: '100123456', deliveryId: revoked.deliveryId },
+        ])
+      } finally {
+        dDc()
+        dTg()
         dW()
       }
     } finally {
