@@ -952,4 +952,121 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
       for (const d of disposers) await d()
     }
   })
+
+  it('reruns async bound-principal revalidation before backup failover dispatch when grant is revoked mid-flight', async () => {
+    let openFn: ((principal: AccessPrincipalV1) => MessagingClientV1) | undefined
+    const access = {
+      register(kind: string, provider: unknown) {
+        const p = provider as { kind?: string; open?: (principal: AccessPrincipalV1) => MessagingClientV1 }
+        if (kind === 'view' && p?.kind === 'messaging' && typeof p.open === 'function') {
+          openFn = p.open
+        }
+        return () => {}
+      },
+    } as unknown as AccessServiceV1
+
+    const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+    const provided = new Map<string, unknown>([
+      [ACCESS_SERVICE_KEY, access],
+      [RECOVERY_GATE_SERVICE_KEY, observer],
+    ])
+    const disposers: Array<() => Promise<void> | void> = []
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        disposers.push(fn())
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    applyMessaging(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      lookupActiveBindings: () => [
+        {
+          id: 'b_primary',
+          participantId: 'p_target',
+          endpointRef: 'ep-primary:1' as never,
+          primary: true,
+          epoch: 1,
+          status: 'active',
+          createdAt: '2027-01-01T00:00:00.000Z' as never,
+        },
+        {
+          id: 'b_backup',
+          participantId: 'p_target',
+          endpointRef: 'ep-backup:1' as never,
+          primary: false,
+          epoch: 1,
+          status: 'active',
+          createdAt: '2027-01-01T00:00:00.000Z' as never,
+        },
+      ],
+      recoveryReporter: {
+        startOutbox: () => {},
+        completeOutbox: () => releaseStage5('ready'),
+      },
+    })
+
+    let grantActive = true
+    let primaryCalls = 0
+    let backupCalls = 0
+    const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+    registry.register('endpoint', {
+      id: 'ep-primary',
+      async deliver(_addr, outbound) {
+        primaryCalls += 1
+        // Revoke grant mid-flight before returning confirmed non-retryable failure.
+        grantActive = false
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'failed' as const, retryable: false, errorCode: 'primary-down' },
+        }))
+      },
+    })
+    registry.register('endpoint', {
+      id: 'ep-backup',
+      async deliver(_addr, outbound) {
+        backupCalls += 1
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered' as const, externalReceiptId: `bk-${m.deliveryId}` },
+        }))
+      },
+    })
+
+    try {
+      const principal = {
+        namespace: 'ns_p_failover',
+        subject: { kind: 'participant', participantId: 'p_failover', endpointRef: 'fake:1', bindingId: 'b1', epoch: 1 },
+        check: () => ({ ok: true as const, value: undefined }),
+        authorize: async () =>
+          grantActive
+            ? { ok: true as const, value: undefined }
+            : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 'grant revoked mid-flight' } },
+        onInvalidated: () => () => {},
+      } as unknown as AccessPrincipalV1
+
+      const client = openFn!(principal)
+      const sent = await client.command('send', {
+        requestId: asRequestId('failover-reval-1'),
+        to: 'p_target',
+        scopeId: 'personal',
+        kind: 'direct',
+        delivery: 'wake',
+        content: [{ kind: 'text', text: 'must not fail over after mid-flight revocation' }],
+      })
+      expect(sent.ok).toBe(true)
+
+      releaseStage4('ready')
+      await new Promise((r) => setTimeout(r, 100))
+      expect(primaryCalls).toBe(1)
+      expect(backupCalls).toBe(0)
+    } finally {
+      for (const d of disposers) await d()
+    }
+  })
 })

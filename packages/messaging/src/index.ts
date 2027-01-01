@@ -92,6 +92,7 @@ interface InternalRecoveryReporterRegistry {
 }
 
 interface AccessWithSubjectAuthorizer extends AccessServiceV1 {
+  getOwnerSecret?(): string
   authorizeSubject?(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>>
 }
 
@@ -219,34 +220,86 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       ctx as unknown as { get(key: string): InternalRecoveryReporterRegistry | undefined }
     ).get(RECOVERY_GATE_REPORTER_REGISTRY_KEY)
 
+    let ownerOrgClientPromise:
+      | Promise<
+          | {
+              query(
+                name: 'bindings',
+                input: { participantId: string; status: 'active' },
+              ): Promise<
+                ResultV1<{
+                  readonly items: readonly {
+                    readonly id: string
+                    readonly endpointRef: string
+                    readonly epoch: number
+                  }[]
+                }>
+              >
+            }
+          | undefined
+        >
+      | undefined
+
+    const resolveActiveBindingsForSender = async (
+      participantId: string,
+    ): Promise<
+      | { readonly ok: true; readonly bindings: readonly { readonly id: string; readonly endpointRef: string; readonly epoch: number }[] }
+      | { readonly ok: false }
+    > => {
+      if (config?.lookupActiveBindings) {
+        return { ok: true, bindings: await config.lookupActiveBindings(participantId) }
+      }
+      if (typeof access?.getOwnerSecret === 'function') {
+        if (!ownerOrgClientPromise) {
+          ownerOrgClientPromise = (async () => {
+            const auth = await access.authenticate({
+              kind: 'localOwner',
+              secret: access.getOwnerSecret!(),
+            })
+            if (!auth.ok) return undefined
+            return auth.value.organization as unknown as {
+              query(
+                name: 'bindings',
+                input: { participantId: string; status: 'active' },
+              ): Promise<
+                ResultV1<{
+                  readonly items: readonly {
+                    readonly id: string
+                    readonly endpointRef: string
+                    readonly epoch: number
+                  }[]
+                }>
+              >
+            }
+          })()
+        }
+        const orgClient = await ownerOrgClientPromise
+        if (!orgClient) return { ok: false }
+        const page = await orgClient.query('bindings', { participantId, status: 'active' })
+        if (!page.ok) {
+          if (page.error.code === 'UNAVAILABLE') return { ok: false }
+          return { ok: false }
+        }
+        return { ok: true, bindings: page.value.items }
+      }
+      return { ok: false }
+    }
+
     const authorizeRestoredSender =
       typeof access?.authorizeSubject === 'function'
         ? async (message: MessageRecordV1): Promise<'allow' | 'revoke' | 'defer'> => {
             const authFn = access.authorizeSubject!
-            if (config?.lookupActiveBindings) {
-              const bindings = await config.lookupActiveBindings(message.from)
-              const matching = bindings.find(b => b.epoch === message.fromBindingEpoch)
-              if (!matching) return 'revoke'
-              const res = await authFn(
-                {
-                  kind: 'participant',
-                  participantId: message.from,
-                  endpointRef: matching.endpointRef,
-                  bindingId: matching.id,
-                  epoch: matching.epoch,
-                  ingressId: 'recovery-revalidation' as IngressId,
-                },
-                { action: 'messaging.send', scopeId: message.scopeId },
-              )
-              return res.ok ? 'allow' : res.error.code === 'UNAVAILABLE' ? 'defer' : 'revoke'
-            }
+            const resolved = await resolveActiveBindingsForSender(message.from)
+            if (!resolved.ok) return 'defer'
+            const matching = resolved.bindings.find(b => b.epoch === message.fromBindingEpoch)
+            if (!matching) return 'revoke'
             const res = await authFn(
               {
                 kind: 'participant',
                 participantId: message.from,
-                endpointRef: `restored:${message.from}`,
-                bindingId: `restored:${message.from}:${message.fromBindingEpoch}`,
-                epoch: message.fromBindingEpoch,
+                endpointRef: matching.endpointRef,
+                bindingId: matching.id,
+                epoch: matching.epoch,
                 ingressId: 'recovery-revalidation' as IngressId,
               },
               { action: 'messaging.send', scopeId: message.scopeId },

@@ -127,11 +127,20 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
             if (disposed || stage2.status !== 'ready') return
             providerStageOwner.start('provider-register-fence')
             providerStageOwner.complete('provider-register-fence', 'ready')
-            if (disposed) return
+            // Await aggregate Stage 3 readiness across all registered provider owners
+            // (ready or degraded) before entering Stage 4 (ADR-0012 §1 rows 3–4).
+            const stage3 = await recoveryGate.observer.waitFor('provider-register-fence', {
+              signal: abortController.signal,
+            })
+            if (disposed || (stage3.status !== 'ready' && stage3.status !== 'degraded')) return
             providerStageOwner.start('native-snapshot-reconcile')
             providerStageOwner.complete('native-snapshot-reconcile', 'ready')
-          } catch {
-            // Cleanly absorb abort/disposal without unhandled rejections.
+          } catch (err) {
+            if (!disposed && !abortController.signal.aborted) {
+              logger?.warn(
+                `conductable-session recovery startup aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+              )
+            }
           }
         })()
       })

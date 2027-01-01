@@ -414,10 +414,17 @@ export class DeliveryWorker {
         if (!stillActive) continue
 
         const failoverTs = this.now()
-        // Revalidate synchronously BEFORE reading current backup transport registration.
+        // Revalidate sender authority (sync + async) BEFORE reading current backup transport registration.
         activeItems = this.filterAuthorizedItems(activeItems, failoverTs)
         if (activeItems.length === 0) {
           return { kind: 'dead_letter', deliveryId: primaryItem.delivery.id, errorCode: 'sender-authority-revoked' }
+        }
+        const asyncFailover = await this.filterAuthorizedItemsAsync(activeItems, failoverTs)
+        activeItems = asyncFailover.survivors
+        if (activeItems.length === 0) {
+          return asyncFailover.deferredCount > 0
+            ? { kind: 'deferred', deliveryId: primaryItem.delivery.id, reason: 'sender-revalidation-unavailable' }
+            : { kind: 'dead_letter', deliveryId: primaryItem.delivery.id, errorCode: 'sender-authority-revoked' }
         }
         transport = this.getTransport(candidate.address.providerId)
         if (!transport) continue

@@ -2051,4 +2051,223 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       for (const d of sessionOrgDisposers) await d()
     }
   })
+
+  it('awaits aggregate Stage 3 provider owners before entering Stage 4 and resolves real active bindings for restored senders without lookupActiveBindings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-default-restart-'))
+    const orgDbPath = join(dir, 'org.sqlite')
+    const msgDbPath = join(dir, 'msg.sqlite')
+    try {
+      // Boot 1: register a second Stage 3 owner (held open), verify Stages 4-5 stay pending until
+      // it releases, then seed two participant wakes (one active, one whose grant will be revoked).
+      let activeDeliveryId = ''
+      let revokedDeliveryId = ''
+      {
+        const provided = new Map<string, unknown>()
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+        const reporterReg = provided.get('__conductableRecoveryGateReporterRegistry') as {
+          registerOwner: (
+            id: string,
+            stages: readonly string[],
+          ) => { start(s: string): void; complete(s: string, o: 'ready' | 'degraded' | 'failed'): void }
+        }
+        const extraProviderOwner = reporterReg.registerOwner('extra-provider', ['provider-register-fence'])
+        applyOrganizationPlugin(fakeCtx, { dbPath: orgDbPath })
+        applyMessagingPlugin(fakeCtx, { dbPath: msgDbPath, pollIntervalMs: 10, retryDelayMs: 60_000 })
+
+        try {
+          const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+          const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
+
+          await gate.waitFor('identity-grants')
+          await new Promise(r => setTimeout(r, 30))
+          // Stage 3 is still held by extra-provider -> Stages 4 and 5 MUST remain pending.
+          expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+            'ready',
+            'ready',
+            'running',
+            'pending',
+            'pending',
+            'pending',
+          ])
+
+          // Release extra-provider -> aggregate Stage 3 completes -> Stages 4 and 5 complete.
+          extraProviderOwner.start('provider-register-fence')
+          extraProviderOwner.complete('provider-register-fence', 'ready')
+          const stage5 = await gate.waitFor('outbox')
+          expect(stage5.status).toBe('ready')
+          expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+            'ready',
+            'ready',
+            'ready',
+            'ready',
+            'ready',
+            'pending',
+          ])
+
+          const owner = unwrapOk(
+            await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+          )
+          unwrapOk(
+            await owner.organization.command('commit', {
+              requestId: asRequestId('w2-restore-org-setup'),
+              changes: [
+                { kind: 'createParticipant', id: 'p_keep', participantKind: 'agent', name: 'Keep' },
+                { kind: 'createParticipant', id: 'p_drop', participantKind: 'agent', name: 'Drop' },
+                {
+                  kind: 'grantCapability',
+                  id: 'g_keep',
+                  principalId: 'p_keep',
+                  capability: 'messaging.send',
+                  scopeId: 'personal',
+                },
+                {
+                  kind: 'grantCapability',
+                  id: 'g_drop',
+                  principalId: 'p_drop',
+                  capability: 'messaging.send',
+                  scopeId: 'personal',
+                },
+              ],
+            }),
+          )
+          const bKeep = unwrapOk(
+            await owner.organization.command('bindEndpoint', {
+              requestId: asRequestId('w2-restore-bind-keep'),
+              participantId: 'p_keep',
+              endpointRef: 'demo:keep-1',
+            }),
+          )
+          const bDrop = unwrapOk(
+            await owner.organization.command('bindEndpoint', {
+              requestId: asRequestId('w2-restore-bind-drop'),
+              participantId: 'p_drop',
+              endpointRef: 'demo:drop-1',
+            }),
+          )
+
+          access.register('ingress', {
+            id: 'test-ingress' as never,
+            accepts: ['endpointBinding'],
+            async verify(cred) {
+              if (cred.kind !== 'endpointBinding') return undefined
+              if (cred.token === 'tok-keep') return { endpointRef: 'demo:keep-1', epoch: bKeep.epoch }
+              if (cred.token === 'tok-drop') return { endpointRef: 'demo:drop-1', epoch: bDrop.epoch }
+              return undefined
+            },
+          })
+
+          const keepClient = unwrapOk(
+            await access.authenticate({ kind: 'endpointBinding', ingressId: 'test-ingress' as never, token: 'tok-keep' }),
+          ).messaging
+          const dropClient = unwrapOk(
+            await access.authenticate({ kind: 'endpointBinding', ingressId: 'test-ingress' as never, token: 'tok-drop' }),
+          ).messaging
+
+          // No transport is registered in Boot 1, so both wakes persist in SQLite.
+          activeDeliveryId = unwrapOk(
+            await keepClient.command('send', {
+              requestId: asRequestId('w2-restore-wake-keep'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              delivery: 'wake',
+              content: [{ kind: 'text', text: 'unchanged active sender across restart' }],
+            }),
+          ).deliveryId
+          revokedDeliveryId = unwrapOk(
+            await dropClient.command('send', {
+              requestId: asRequestId('w2-restore-wake-drop'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              delivery: 'wake',
+              content: [{ kind: 'text', text: 'revoked sender across restart' }],
+            }),
+          ).deliveryId
+
+          // Revoke p_drop's grant WITHOUT rotating its binding epoch before restart.
+          unwrapOk(
+            await owner.organization.command('commit', {
+              requestId: asRequestId('w2-restore-revoke-drop'),
+              changes: [{ kind: 'revokeGrant', grantId: 'g_drop' }],
+            }),
+          )
+        } finally {
+          for (const d of disposers) await d()
+        }
+      }
+
+      // Reset next_attempt_at so both persisted wakes are immediately due on Boot 2.
+      const patchDb = openMessagingDb(msgDbPath, 'WAL')
+      patchDb.prepare(`UPDATE outbox SET next_attempt_at = 0`).run()
+      patchDb.close()
+
+      // Boot 2: reopen same SQLite files with ALL DEFAULTS (no lookupActiveBindings!) and a single transport.
+      {
+        const provided = new Map<string, unknown>()
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+        applyOrganizationPlugin(fakeCtx, { dbPath: orgDbPath })
+        applyMessagingPlugin(fakeCtx, { dbPath: msgDbPath, pollIntervalMs: 10 })
+
+        const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+        const deliveredIds: string[] = []
+        registry.register('endpoint', {
+          id: 'demo',
+          async deliver(_addr, outbound) {
+            for (const m of outbound.members) deliveredIds.push(m.deliveryId)
+            return outbound.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'delivered' as const, externalReceiptId: `boot2-${m.deliveryId}` },
+            }))
+          },
+        })
+
+        try {
+          const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+          const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
+          await gate.waitFor('outbox')
+          await new Promise(r => setTimeout(r, 80))
+
+          const owner = unwrapOk(
+            await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+          ).messaging
+          // Unchanged active sender (p_keep) is delivered via real bind_<UUID> resolution!
+          expect(deliveredIds).toEqual([activeDeliveryId])
+          expect(unwrapOk(await owner.query('delivery', { deliveryId: activeDeliveryId })).state).toBe('delivered')
+          // Revoked sender (p_drop, unchanged epoch) is dead_lettered with 0 transport calls!
+          const dropped = unwrapOk(await owner.query('delivery', { deliveryId: revokedDeliveryId }))
+          expect(dropped.state).toBe('dead_letter')
+          expect(dropped.lastError?.message).toContain('sender-authority-revoked')
+        } finally {
+          for (const d of disposers) await d()
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
