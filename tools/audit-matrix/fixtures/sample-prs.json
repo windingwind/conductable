@@ -1,0 +1,33 @@
+[
+  {
+    "number": 12,
+    "state": "MERGED",
+    "baseRefName": "integration/m2",
+    "mergeCommit": { "oid": "6c03e26918da98015249eb30faf200413edd66b4" },
+    "headRefOid": "ec55264738514d803405827cdb854eb2e311edf2",
+    "body": "Initial PR body without §11 table.",
+    "comments": [
+      {
+        "body": "### Evidence\n\n| Finding | Commit | Regression Test ID | Result |\n| --- | --- | --- | --- |\n| M10 (listener isolation) | `f077ed9` | `app-server-client.test.ts (M10)` | PASS (162/162) |\n"
+      }
+    ]
+  },
+  {
+    "number": 25,
+    "state": "OPEN",
+    "baseRefName": "integration/m2",
+    "mergeCommit": null,
+    "headRefOid": "7c7af5ccdf07135a66ef2a657cdbcc0bd69e128f",
+    "body": "## Evidence\n\n| Finding | Status | Commit | Regression Test ID | Command | Result |\n| --- | --- | --- | --- | --- | --- |\n| B1 (bindEndpoint guard) | PASS | `e6565b6` | `AUTH-01/02, B1 & M8` | `scripts/ci-gate.sh test:security` | PASS (2/2) |\n",
+    "comments": []
+  },
+  {
+    "number": 15,
+    "state": "OPEN",
+    "baseRefName": "integration/m2",
+    "mergeCommit": null,
+    "headRefOid": "02616bcebb84c41f72d761a5d17e60a29350ed0a",
+    "body": "## Evidence\n\n| Finding | Commit | Regression Test ID | Result |\n| --- | --- | --- | --- |\n| M1 (ledger order) | `02616bc` | `session.contract.test.ts (M1)` | PASS (19/19) |\n| m1 (subscriber isolation) | `02616bc` | `session.contract.test.ts (m1)` | PASS (19/19) |\n",
+    "comments": []
+  }
+]

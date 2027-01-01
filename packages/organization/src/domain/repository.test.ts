@@ -2,20 +2,16 @@
  * Colocated unit tests for `OrganizationRepository` transactions, rollback, CAS,
  * idempotency, binding epochs, and fail-closed profile-scoped DB path resolution.
  */
+import { asRequestId, type IdentityNamespace } from '@conductable/api-v1/common'
 import { describe, expect, it } from 'vitest'
 import { openOrganizationDb, resolveOrganizationDbPath } from '../infra/sqlite.js'
 import { OrganizationError } from './errors.js'
 import {
-  DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
   OrganizationRepository,
 } from './repository.js'
 
-const OWNER_CALLER = {
-  participantId: DEFAULT_OWNER_PARTICIPANT_ID,
-  endpointRef: DEFAULT_OWNER_ENDPOINT_REF,
-  epoch: 1,
-}
+const OWNER_NS = 'ns:owner' as IdentityNamespace
 
 describe('OrganizationRepository', () => {
   it('fails closed when profileContext or dshPath is missing and no explicit dbPath override is set', () => {
@@ -33,9 +29,10 @@ describe('OrganizationRepository', () => {
 
       expect(() =>
         repo.commit(
+          OWNER_NS,
+          DEFAULT_OWNER_PARTICIPANT_ID,
           {
-            requestId: 'req-rollback',
-            caller: OWNER_CALLER,
+            requestId: asRequestId('req-rollback'),
             changes: [{ kind: 'createParticipant', id: 'p_fail', participantKind: 'agent', name: 'WillRollback' }],
           },
           () => {
@@ -57,28 +54,25 @@ describe('OrganizationRepository', () => {
       const repo = new OrganizationRepository(db, () => 2000)
       repo.ensureDefaultPersonalOrg()
 
-      const r1 = repo.commit({
-        requestId: 'req-1',
-        caller: OWNER_CALLER,
+      const r1 = repo.commit(OWNER_NS, DEFAULT_OWNER_PARTICIPANT_ID, {
+        requestId: asRequestId('req-1'),
         expectedRevision: 1,
         changes: [{ kind: 'createParticipant', id: 'p_a', participantKind: 'agent', name: 'Agent A' }],
       })
-      expect(r1.organizationRevision).toBe(2)
-      expect(r1.deduplicated).toBe(false)
+      expect(r1.receipt.organizationRevision).toBe(2)
+      expect(r1.receipt.replayed).toBe(false)
 
-      const dup = repo.commit({
-        requestId: 'req-1',
-        caller: OWNER_CALLER,
+      const dup = repo.commit(OWNER_NS, DEFAULT_OWNER_PARTICIPANT_ID, {
+        requestId: asRequestId('req-1'),
         expectedRevision: 1,
         changes: [{ kind: 'createParticipant', id: 'p_a', participantKind: 'agent', name: 'Agent A' }],
       })
-      expect(dup.deduplicated).toBe(true)
-      expect(dup.organizationRevision).toBe(2)
+      expect(dup.receipt.replayed).toBe(true)
+      expect(dup.receipt.organizationRevision).toBe(2)
 
       expect(() =>
-        repo.commit({
-          requestId: 'req-stale',
-          caller: OWNER_CALLER,
+        repo.commit(OWNER_NS, DEFAULT_OWNER_PARTICIPANT_ID, {
+          requestId: asRequestId('req-stale'),
           expectedRevision: 1,
           changes: [{ kind: 'createParticipant', id: 'p_b', participantKind: 'agent', name: 'Agent B' }],
         }),

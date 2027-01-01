@@ -229,7 +229,12 @@ async function executeCreateDispatched(
     ? { toolAttachment: resolvedAttachment }
     : undefined
 
-  // Re-check registration currency and reservation transition immediately before provider I/O.
+  // Re-check binding validity, registration currency, and reservation transition immediately before provider I/O.
+  const preDispatchAuth = principal.check()
+  if (!preDispatchAuth.ok) {
+    if (value.toolAttachmentRef && resolver) await safeRelease(ctx, resolver, value.toolAttachmentRef)
+    return reservation.finishFailed(preDispatchAuth.error)
+  }
   const current = ctx.registry.get(provider.id)
   if (!current || current.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id) || !reservation.markDispatched()) {
     if (value.toolAttachmentRef && resolver) await safeRelease(ctx, resolver, value.toolAttachmentRef)
@@ -274,6 +279,8 @@ async function executeCreateDispatched(
   await ctx.onSessionCreated(provider.id, normalizedCreated)
 
   if (heldPrompt !== undefined) {
+    const prePromptAuth = principal.check()
+    if (!prePromptAuth.ok) return reservation.finishFailed(prePromptAuth.error)
     const currentForPrompt = ctx.registry.get(provider.id)
     if (!currentForPrompt || currentForPrompt.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id)) {
       return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration changed before held initialPrompt dispatch'))
@@ -412,9 +419,25 @@ async function executeSessionDispatched(
     ? { toolAttachment: resolvedAttachment }
     : undefined
 
-  // Re-check registration currency, session confirmation, and reservation transition immediately before provider I/O.
+  // Re-check binding validity, request expiry, registration currency, session confirmation, and reservation transition immediately before provider I/O.
+  const preDispatchAuth = principal.check()
+  if (!preDispatchAuth.ok) {
+    if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
+    return reservation.finishFailed(preDispatchAuth.error)
+  }
+  const latestState = ctx.getState()
+  const latestObs = latestState.sessions.get(obs.ref.id)
+  if (cmd.kind === 'resolveRequest') {
+    const expiryErr = latestObs
+      ? checkResolveRequestBinding(latestObs, cmd, ctx.clock())
+      : conductableError('EXPIRED', `Session '${obs.ref.id}' no longer present for pending request`)
+    if (expiryErr) {
+      if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
+      return reservation.finishFailed(expiryErr)
+    }
+  }
   const current = ctx.registry.get(provider.id)
-  const confirmed = ctx.getState().confirmedEpochs.get(obs.ref.id) === provider.epoch
+  const confirmed = latestState.confirmedEpochs.get(obs.ref.id) === provider.epoch
   if (!current || current.epoch !== provider.epoch || !ctx.isProviderReconciled(provider.id) || !confirmed || !reservation.markDispatched()) {
     if (toolAttachmentRef && resolver) await safeRelease(ctx, resolver, toolAttachmentRef)
     return reservation.finishInDoubt(conductableError('IN_DOUBT', 'Provider registration or session confirmation changed before dispatch'))
