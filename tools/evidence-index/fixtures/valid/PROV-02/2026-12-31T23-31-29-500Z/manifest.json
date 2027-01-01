@@ -1,0 +1,17 @@
+{
+  "requirement": "R01",
+  "test": "PROV-02",
+  "status": "NOT_VERIFIED",
+  "mode": "real",
+  "conductableCommit": "6c03e26918da98015249eb30faf200413edd66b4",
+  "versions": {
+    "codex": "0.180.0",
+    "node": "v24.21.0"
+  },
+  "environment": {
+    "os": "darwin",
+    "arch": "arm64",
+    "node": "v24.21.0"
+  },
+  "recordedAt": "2026-12-31T23:31:29.500Z"
+}

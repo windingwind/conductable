@@ -368,4 +368,27 @@ describe('Session security, reload, and audit regressions (M3, M4, m1)', () => {
       env.dispose()
     }
   })
+
+  it('rejects non-array and invalid list query filters with INVALID from JS callers (P9)', async () => {
+    const env = createHarness()
+    const client = await env.ownerClient()
+    try {
+      const scalarLifecycle = await client.query('list', { lifecycle: 'live' } as unknown as Record<string, never>)
+      expect(!scalarLifecycle.ok && scalarLifecycle.error.code === 'INVALID').toBe(true)
+
+      const scalarOwnership = await client.query('list', { ownership: 'managed' } as unknown as Record<string, never>)
+      expect(!scalarOwnership.ok && scalarOwnership.error.code === 'INVALID').toBe(true)
+
+      const badLifecycleVal = await client.query('list', { lifecycle: ['not-a-lifecycle'] } as unknown as Record<string, never>)
+      expect(!badLifecycleVal.ok && badLifecycleVal.error.code === 'INVALID').toBe(true)
+
+      const emptyProvider = await client.query('list', { providerInstanceId: '' } as unknown as Record<string, never>)
+      expect(!emptyProvider.ok && emptyProvider.error.code === 'INVALID').toBe(true)
+
+      const valid = await client.query('list', { lifecycle: ['live'], ownership: ['managed'] })
+      expect(valid.ok && valid.value.total === 0).toBe(true)
+    } finally {
+      env.dispose()
+    }
+  })
 })
