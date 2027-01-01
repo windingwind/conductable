@@ -421,4 +421,91 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
     }
     expect(sessionListeners.size).toBe(0)
   })
+
+  it('drains two approved decisions to idle when resolveRequest returns IN_DOUBT without starving the second or spinning', async () => {
+    const db = openCoordinationDb(':memory:')
+    const decisionRepo = new SqliteDecisionRepository({ dbPath: ':memory:' })
+    const dispatchedNativeIds: string[] = []
+    const fakeSession: SessionClientV1 = {
+      command: async (name: string, input: { readonly nativeRequestId?: string }) => {
+        if (name === 'resolveRequest' && input.nativeRequestId) {
+          dispatchedNativeIds.push(input.nativeRequestId)
+          return fail(conductableError('IN_DOUBT', 'uncertain dispatch'))
+        }
+        return fail(conductableError('UNSUPPORTED', 'unsupported'))
+      },
+      query: async () => fail(conductableError('NOT_FOUND', 'not found')),
+      subscribe: () => () => undefined,
+    } as unknown as SessionClientV1
+
+    const decisionService = createDecisionService({
+      repository: decisionRepo,
+      verifyNativeRequest: async () => ok(undefined),
+      resolveSessionClient: () => fakeSession,
+      clock: () => T0,
+    })
+    const runtime = createCoordinationRuntime({
+      repository: new CoordinationRepository(db),
+      decisionService,
+      resolveSessionClient: () => fakeSession,
+      autoDispatchDecisionApply: false,
+    })
+
+    try {
+      runtime.registry.register('escalationPolicy', makePolicy('pol-two-indoubt'))
+      const worker = runtime.viewProvider.open(makePrincipal(WORKER_P))
+      const lead = runtime.viewProvider.open(makePrincipal(LEAD_P))
+
+      const open1 = await worker.command('requestDecision', {
+        requestId: asRequestId('req-id-open-1'),
+        scopeId: SCOPE,
+        target: TARGET,
+        nativeRequestId: 'nr-indoubt-1',
+        actionDigest: 'sha256:indoubt-1',
+        sessionGeneration: 1,
+        expiresAt: EXP,
+      })
+      const open2 = await worker.command('requestDecision', {
+        requestId: asRequestId('req-id-open-2'),
+        scopeId: SCOPE,
+        target: TARGET,
+        nativeRequestId: 'nr-indoubt-2',
+        actionDigest: 'sha256:indoubt-2',
+        sessionGeneration: 1,
+        expiresAt: EXP,
+      })
+      if (!open1.ok || !open2.ok) throw new Error('expected both opens ok')
+
+      const app1 = await lead.command('respondDecision', {
+        requestId: asRequestId('req-id-resp-1'),
+        decisionId: open1.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:indoubt-1',
+        decision: { action: 'approve' },
+      })
+      const app2 = await lead.command('respondDecision', {
+        requestId: asRequestId('req-id-resp-2'),
+        decisionId: open2.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:indoubt-2',
+        decision: { action: 'approve' },
+      })
+      expect(app1.ok && app2.ok).toBe(true)
+
+      expect(await runtime.processOutboxOnce()).toBe('processed')
+      expect(await runtime.processOutboxOnce()).toBe('processed')
+      expect(await runtime.processOutboxOnce()).toBe('idle')
+      expect(dispatchedNativeIds).toEqual(['nr-indoubt-1', 'nr-indoubt-2'])
+
+      const d1 = await lead.query('getDecision', { decisionId: open1.value.decision.id })
+      const d2 = await lead.query('getDecision', { decisionId: open2.value.decision.id })
+      expect(d1.ok && d1.value.applyState === 'in-doubt').toBe(true)
+      expect(d2.ok && d2.value.applyState === 'in-doubt').toBe(true)
+    } finally {
+      runtime.dispose()
+      decisionService.dispose()
+      decisionRepo.close()
+      db.close()
+    }
+  })
 })

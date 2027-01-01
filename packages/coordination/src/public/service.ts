@@ -178,9 +178,11 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
     { readonly ctx: BoundApplyContext; readonly reqKey: string; readonly unwatch: Disposer }
   >()
   const approverByRequest = new Map<string, BoundApplyContext>()
+  const pendingDecisionDispatch = new Set<DecisionId>()
   const terminalFencePolicy = createTerminalTaskFencePolicy((taskId) => repository.isTaskTerminal(taskId))
 
   const removeApproverContext = (decisionId: DecisionId): void => {
+    pendingDecisionDispatch.delete(decisionId)
     const entry = approverByDecision.get(decisionId)
     if (!entry) return
     approverByDecision.delete(decisionId)
@@ -194,11 +196,13 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
     decisionId: DecisionId,
     reqKey: string,
     ctx: BoundApplyContext,
+    enqueueDispatch: boolean,
   ): void => {
     removeApproverContext(decisionId)
     const unwatch = ctx.principal.onInvalidated(() => removeApproverContext(decisionId))
     approverByDecision.set(decisionId, { ctx, reqKey, unwatch })
     approverByRequest.set(reqKey, ctx)
+    if (enqueueDispatch) pendingDecisionDispatch.add(decisionId)
   }
 
   const unsubSessionEvents: Disposer | undefined =
@@ -207,6 +211,9 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
           if (event.kind !== 'request.closed' || !options.decisionService) return
           const reqKey = decisionRequestKey(event.sessionRef.id, event.nativeRequestId, event.requestGeneration)
           const approver = approverByRequest.get(reqKey)
+          for (const [decId, entry] of approverByDecision.entries()) {
+            if (entry.reqKey === reqKey) pendingDecisionDispatch.delete(decId)
+          }
           void options.decisionService.handleSessionEvent(event, approver).catch(() => undefined)
         })
       : undefined
@@ -335,8 +342,9 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
               if (session) {
                 const ctx: BoundApplyContext = { principal, session }
                 const reqKey = decisionRequestKey(dec.target.id, dec.nativeRequestId, dec.sessionGeneration)
-                recordApproverContext(dec.id, reqKey, ctx)
-                if (options.autoDispatchDecisionApply !== false && !receipt.replayed) {
+                const autoDispatch = options.autoDispatchDecisionApply !== false && !receipt.replayed
+                recordApproverContext(dec.id, reqKey, ctx, !autoDispatch && !receipt.replayed)
+                if (autoDispatch) {
                   const applied = await options.decisionService.dispatchApply(dec.id, ctx)
                   if (applied.ok) {
                     if (applied.value.applyState === 'applied' || applied.value.applyState === 'not-applied') {
@@ -449,8 +457,11 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       }
     }
     if (options.decisionService) {
-      for (const [decisionId, entry] of Array.from(approverByDecision.entries())) {
+      for (const decisionId of Array.from(pendingDecisionDispatch)) {
         if (claimedOutboxIds.has(decisionId)) continue
+        pendingDecisionDispatch.delete(decisionId)
+        const entry = approverByDecision.get(decisionId)
+        if (!entry) continue
         claimedOutboxIds.add(decisionId)
         try {
           const applied = await options.decisionService.dispatchApply(decisionId, entry.ctx)
@@ -475,6 +486,7 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
     reconcileAfterRestart: (opts) => repository.reconcileAfterRestart(opts),
     dispose: () => {
       unsubSessionEvents?.()
+      pendingDecisionDispatch.clear()
       for (const id of Array.from(approverByDecision.keys())) removeApproverContext(id)
       approverByRequest.clear()
       for (const sub of subscribers) sub.disposed = true
