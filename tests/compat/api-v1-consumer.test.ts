@@ -58,13 +58,15 @@ function makeTempConsumerDir(prefix: string): string {
       {
         compilerOptions: {
           target: 'ES2023',
+          lib: ['ES2023', 'DOM'],
+          types: [],
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
           strict: true,
           noUncheckedIndexedAccess: true,
           exactOptionalPropertyTypes: true,
           verbatimModuleSyntax: true,
-          skipLibCheck: true,
+          skipLibCheck: false,
           rootDir: './src',
           outDir: './dist',
         },
@@ -167,6 +169,7 @@ describe('R08 api-v1 public consumer compatibility', () => {
 
     const tscRes = spawnSync(TSC_BIN, ['-p', join(dir, 'tsconfig.json'), '--noEmit'], { encoding: 'utf8' })
     expect(tscRes.status).not.toBe(0)
+    expect(`${tscRes.stdout}\n${tscRes.stderr}`).toMatch(/TS2307|Cannot find module '@conductable\/api-v1\/lib\/common\/errors\.js'/)
 
     const nodeRes = spawnSync(
       process.execPath,
@@ -175,6 +178,17 @@ describe('R08 api-v1 public consumer compatibility', () => {
     )
     expect(nodeRes.status).not.toBe(0)
     expect(nodeRes.stderr).toContain('ERR_PACKAGE_PATH_NOT_EXPORTED')
+  })
+
+  it('fails compilation with skipLibCheck=false and types=[] if a declaration references Node-only Buffer', () => {
+    const dir = makeTempConsumerDir('compat-node-only-dts-')
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'src/leak.d.ts'), 'export type BrowserFixture = Buffer\n')
+    writeFileSync(join(dir, 'src/use.ts'), `import type { BrowserFixture } from './leak.js'\nexport type T = BrowserFixture\n`)
+
+    const tscRes = spawnSync(TSC_BIN, ['-p', join(dir, 'tsconfig.json'), '--noEmit'], { encoding: 'utf8' })
+    expect(tscRes.status).not.toBe(0)
+    expect(`${tscRes.stdout}\n${tscRes.stderr}`).toMatch(/TS2580|TS2591|Cannot find name 'Buffer'/)
   })
 
   it('loads and exercises every public api-v1 entry point in a browser-like environment (no Node built-ins or globals)', () => {
