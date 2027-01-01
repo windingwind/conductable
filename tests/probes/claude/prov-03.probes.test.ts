@@ -275,7 +275,6 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       expect(sendReceipt.status).toBe('accepted')
       await runningReady
-      await new Promise((r) => setTimeout(r, 350))
       const intReceipt = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('l3-int-cmd') })
       await settledDone
 

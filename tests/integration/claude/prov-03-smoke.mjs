@@ -121,15 +121,39 @@ async function runInterruptStep(provider, ref, trace) {
   const reqId = asRequestId('prov03-turn-3-interrupt')
   let liveExecution = null
   let turnCompleted = null
+  let resolveRunning = null
   let resolveDone = null
+  let runningTimer = null
+  const runningPromise = new Promise((r) => {
+    resolveRunning = r
+  })
   const donePromise = new Promise((r) => {
     resolveDone = r
   })
   const dispose = provider.subscribe((ev) => {
-    if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution && !liveExecution) {
+    if (
+      ev.kind === 'session.observed' &&
+      ev.sessionRef?.nativeId === ref.nativeId &&
+      ev.observation.activity === 'running' &&
+      ev.observation.execution &&
+      !liveExecution
+    ) {
       liveExecution = ev.observation.execution
+      if (runningTimer) {
+        clearTimeout(runningTimer)
+        runningTimer = null
+      }
+      if (resolveRunning) {
+        resolveRunning(true)
+        resolveRunning = null
+      }
     }
-    if (ev.kind === 'turn.completed' && liveExecution && ev.execution.nativeExecutionId === liveExecution.nativeExecutionId) {
+    if (
+      ev.kind === 'turn.completed' &&
+      ev.sessionRef?.nativeId === ref.nativeId &&
+      liveExecution &&
+      ev.execution.nativeExecutionId === liveExecution.nativeExecutionId
+    ) {
       turnCompleted = ev
       if (resolveDone) {
         resolveDone()
@@ -143,17 +167,35 @@ async function runInterruptStep(provider, ref, trace) {
       requestId: reqId,
       content: 'Write a 500-line numbered list from 1 to 500, one number per line. Do not use tools.',
     })
-    await new Promise((r) => setTimeout(r, 900))
+    const runningObserved = await new Promise((resolve) => {
+      runningTimer = setTimeout(() => {
+        runningTimer = null
+        resolve(false)
+      }, 15_000)
+      runningPromise.then(() => resolve(true))
+    })
+    if (!runningObserved || !liveExecution) {
+      const evidence = {
+        sendAccepted: sendReceipt.status === 'accepted',
+        liveExecutionId: null,
+        interruptReceiptStatus: 'not_sent_running_timeout',
+        turnCompletedExecutionId: null,
+        turnCompletedOutcome: null,
+      }
+      trace.push({ phase: 'prov03_interrupt', ...evidence })
+      writeLine(`[PROV-03] Interrupt evidence: ${JSON.stringify(evidence)}`)
+      return evidence
+    }
     const intReceipt = await provider.execute(ref, {
       kind: 'interrupt',
       requestId: asRequestId('prov03-interrupt'),
-      ...(liveExecution ? { execution: liveExecution } : {}),
+      execution: liveExecution,
       reason: 'PROV-03 interrupt verification',
     })
     await Promise.race([donePromise, new Promise((r) => setTimeout(r, 30_000))])
     const evidence = {
       sendAccepted: sendReceipt.status === 'accepted',
-      liveExecutionId: liveExecution?.nativeExecutionId ?? null,
+      liveExecutionId: liveExecution.nativeExecutionId,
       interruptReceiptStatus: intReceipt.status,
       turnCompletedExecutionId: turnCompleted?.execution?.nativeExecutionId ?? null,
       turnCompletedOutcome: turnCompleted?.outcome ?? null,
@@ -162,6 +204,7 @@ async function runInterruptStep(provider, ref, trace) {
     writeLine(`[PROV-03] Interrupt evidence: ${JSON.stringify(evidence)}`)
     return evidence
   } finally {
+    if (runningTimer) clearTimeout(runningTimer)
     dispose()
   }
 }

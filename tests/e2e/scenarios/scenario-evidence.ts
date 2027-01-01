@@ -15,10 +15,10 @@ import {
   type WrittenProbeEvidence,
 } from '../../probes/support/evidence.js'
 
-/** Input descriptor for emitting and index-validating an E01/E02/E05 fake scenario manifest. */
+/** Input descriptor for emitting and index-validating an E01–E05 fake scenario manifest. */
 export interface ScenarioEvidenceInput {
-  readonly requirement: 'R01' | 'R03' | 'R08'
-  readonly testId: 'E01' | 'E02' | 'E05'
+  readonly requirement: 'R01' | 'R02' | 'R03' | 'R04' | 'R05' | 'R06' | 'R08'
+  readonly testId: 'E01' | 'E02' | 'E03' | 'E04' | 'E05'
   readonly status: EvidenceStatus
   readonly command: string
   readonly expected: Record<string, unknown>

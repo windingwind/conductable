@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { AuthorityAdapterV1, IngressId } from '@conductable/api-v1/access'
 import { ok } from '@conductable/api-v1/common'
+import { asDecisionId, type CoordinationClientV1 } from '@conductable/api-v1/coordination'
 import type { BindingId, EndpointRef, ParticipantId } from '@conductable/api-v1/organization'
 import { createAccessService } from './access-service.js'
 import { FileOwnerSecretStore } from './owner-secret.js'
@@ -164,6 +165,53 @@ describe('AccessServiceV1', () => {
     } finally {
       chmodSync(dir, 0o700)
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('wires BoundClientV1.coordination view slot with UNAVAILABLE fallback, FORBIDDEN on invalidation, and registration lifecycle', async () => {
+    const access = createAccessService()
+    const secret = access.getOwnerSecret()
+    try {
+      const c1 = await access.authenticate({ kind: 'localOwner', secret })
+      expect(c1.ok).toBe(true)
+      if (!c1.ok) return
+      expect(c1.value.coordination).toBeDefined()
+      const unavail = await c1.value.coordination?.query('getDecision', { decisionId: asDecisionId('d1') })
+      expect(unavail?.ok).toBe(false)
+      if (unavail && !unavail.ok) expect(unavail.error.code).toBe('UNAVAILABLE')
+      const unsub = c1.value.coordination?.subscribeDecisions({}, () => {})
+      expect(typeof unsub).toBe('function')
+      unsub?.()
+
+      let openedCount = 0
+      const disposeCoord = access.register('view', {
+        kind: 'coordination',
+        open: () => {
+          openedCount += 1
+          return {
+            query: async () => ok({ items: [], total: 0 }),
+            command: async () => ok({ replayed: false }),
+            subscribe: () => () => {},
+            subscribeDecisions: () => () => {},
+          } as unknown as CoordinationClientV1
+        },
+      })
+      const c2 = await access.authenticate({ kind: 'localOwner', secret })
+      expect(c2.ok).toBe(true)
+      expect(openedCount).toBe(1)
+      if (c2.ok) {
+        const res = await c2.value.coordination?.query('listPendingDecisions', {})
+        expect(res?.ok).toBe(true)
+      }
+      disposeCoord()
+
+      // After dispose(), client.coordination falls back to UNAVAILABLE for new clients and FORBIDDEN once invalidated.
+      access.dispose()
+      const afterDispose = await c1.value.coordination?.query('getDecision', { decisionId: asDecisionId('d1') })
+      expect(afterDispose?.ok).toBe(false)
+      if (afterDispose && !afterDispose.ok) expect(afterDispose.error.code).toBe('FORBIDDEN')
+    } finally {
+      access.dispose()
     }
   })
 })

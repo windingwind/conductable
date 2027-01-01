@@ -58,6 +58,12 @@ export interface ClaudeSessionRecord {
   activeRequestId: RequestId | null
   /** Active transport handle when a turn is in flight (never exposed in DTOs). */
   activeTurn: ClaudeTurnHandle | null
+  /** True once the active turn has yielded a matching SDK `init` event. */
+  activeTurnInitialized: boolean
+  /** Resolves `true` on matching SDK `init` or `false` if the turn ends/detaches before init. */
+  activeTurnInitPromise: Promise<boolean> | null
+  /** Resolver paired with `activeTurnInitPromise` (cleared once settled). */
+  resolveActiveTurnInit: ((initialized: boolean) => void) | null
   /** Monotonic local turn counter for execution IDs. */
   turnCounter: number
   /** Local fallback transcript entries captured during managed turns. */
@@ -135,6 +141,9 @@ export function makeSessionRecord(params: {
     execution: null,
     activeRequestId: null,
     activeTurn: null,
+    activeTurnInitialized: false,
+    activeTurnInitPromise: null,
+    resolveActiveTurnInit: null,
     turnCounter: 0,
     localHistory: [],
   }

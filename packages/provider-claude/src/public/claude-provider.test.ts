@@ -842,4 +842,274 @@ describe('ClaudeRuntimeProvider', () => {
     expect(report.transcripts[0]?.transcriptReadable).toBe(false)
     expect(report.pendingRequests[0]?.resolution).toBe('in-doubt')
   })
+
+  it('race: subscriber-triggered interrupt on first running observation waits for SDK init, then interrupts once', async () => {
+    let releaseInit!: () => void
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve
+    })
+    let interruptCalls = 0
+    let resolveInterrupted!: () => void
+    const interruptedGate = new Promise<void>((resolve) => {
+      resolveInterrupted = resolve
+    })
+
+    const fake = makeFakeTransport()
+    const delayedTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      startTurn: (params) => {
+        const nativeSessionId = params.sessionId ?? params.resumeNativeId ?? 'unknown'
+        const events = (async function* () {
+          await initGate
+          yield { kind: 'init' as const, nativeSessionId }
+          await interruptedGate
+          yield {
+            kind: 'result' as const,
+            isError: true,
+            stopReason: null,
+            terminalReason: 'aborted_tools',
+          }
+        })()
+        return {
+          events,
+          interrupt: async () => {
+            interruptCalls += 1
+            resolveInterrupted()
+          },
+          close: () => {
+            resolveInterrupted()
+          },
+        }
+      },
+    }
+
+    const provider = new ClaudeRuntimeProvider(delayedTransport)
+    const ref = await createManaged(provider, 'race-int-create')
+
+    let interruptPromise: Promise<Awaited<ReturnType<typeof provider.execute>>> | null = null
+    let completedOutcome: string | null = null
+    let resolveCompleted!: () => void
+    const completedReady = new Promise<void>((resolve) => {
+      resolveCompleted = resolve
+    })
+    const dispose = provider.subscribe((ev) => {
+      if (
+        ev.kind === 'session.observed' &&
+        ev.observation.activity === 'running' &&
+        ev.observation.execution &&
+        !interruptPromise
+      ) {
+        // Trigger interrupt synchronously inside the very first `running` observation callback.
+        interruptPromise = provider.execute(ref, {
+          kind: 'interrupt',
+          requestId: asRequestId('race-int-cmd'),
+          execution: ev.observation.execution,
+        })
+      }
+      if (ev.kind === 'turn.completed') {
+        completedOutcome = ev.outcome
+        resolveCompleted()
+      }
+    })
+
+    try {
+      const sendReceipt = await provider.execute(ref, {
+        kind: 'send',
+        requestId: asRequestId('race-int-send'),
+        content: 'long running task',
+      })
+      expect(sendReceipt.status).toBe('accepted')
+      expect(interruptPromise).not.toBeNull()
+
+      // Before SDK init arrives, transport.interrupt() must not have been called.
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(interruptCalls).toBe(0)
+
+      // Release SDK init -> held subscriber-triggered interrupt forwards exactly once.
+      releaseInit()
+      const intReceipt = await interruptPromise!
+      expect(intReceipt.status).toBe('accepted')
+      expect(interruptCalls).toBe(1)
+      await completedReady
+      expect(completedOutcome).toBe('interrupted')
+    } finally {
+      dispose()
+      provider.dispose()
+    }
+  })
+
+  it('race: held stream without SDK init times out interrupt with UNAVAILABLE and never forwards stale interrupt later', async () => {
+    let releaseInit!: () => void
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve
+    })
+    let releaseDone!: () => void
+    const doneGate = new Promise<void>((resolve) => {
+      releaseDone = resolve
+    })
+    let interruptCalls = 0
+    const fake = makeFakeTransport()
+    const heldTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      startTurn: (params) => {
+        const nativeSessionId = params.sessionId ?? params.resumeNativeId ?? 'unknown'
+        const events = (async function* () {
+          await initGate
+          yield { kind: 'init' as const, nativeSessionId }
+          await doneGate
+          yield { kind: 'result' as const, isError: false, stopReason: 'end_turn' }
+        })()
+        return {
+          events,
+          interrupt: async () => {
+            interruptCalls += 1
+          },
+          close: () => {
+            releaseInit()
+            releaseDone()
+          },
+        }
+      },
+    }
+
+    const provider = new ClaudeRuntimeProvider(heldTransport, { initTimeoutMs: 25 })
+    const ref = await createManaged(provider, 'race-timeout-create')
+    let resolveRunning!: () => void
+    const runningReady = new Promise<void>((resolve) => {
+      resolveRunning = resolve
+    })
+    const dispose = provider.subscribe((ev) => {
+      if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution) {
+        resolveRunning()
+      }
+    })
+
+    try {
+      await provider.execute(ref, {
+        kind: 'send',
+        requestId: asRequestId('race-timeout-send'),
+        content: 'stalled before init',
+      })
+      await runningReady
+
+      const intReceipt = await provider.execute(ref, {
+        kind: 'interrupt',
+        requestId: asRequestId('race-timeout-int'),
+      })
+      expect(intReceipt.status).toBe('rejected')
+      expect(intReceipt.error?.code).toBe('UNAVAILABLE')
+      expect(interruptCalls).toBe(0)
+
+      // Release late init AFTER timeout: must NOT trigger a stale transport.interrupt() call.
+      releaseInit()
+      releaseDone()
+      await waitForIdle(provider, ref)
+      expect(interruptCalls).toBe(0)
+    } finally {
+      dispose()
+      provider.dispose()
+    }
+  })
+
+  it('race: pre-init detach or stream failure rejects held interrupt with UNAVAILABLE and zero transport calls', async () => {
+    let releaseFail!: () => void
+    const failGate = new Promise<void>((resolve) => {
+      releaseFail = resolve
+    })
+    let interruptCalls = 0
+    const fake = makeFakeTransport()
+    const failingBeforeInitTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      startTurn: () => {
+        const events = {
+          [Symbol.asyncIterator]: () => ({
+            next: async () => {
+              await failGate
+              throw new Error('subprocess exited before init')
+            },
+          }),
+        }
+        return {
+          events,
+          interrupt: async () => {
+            interruptCalls += 1
+          },
+          close: () => undefined,
+        }
+      },
+    }
+
+    const provider = new ClaudeRuntimeProvider(failingBeforeInitTransport)
+    const ref = await createManaged(provider, 'race-fail-create')
+    let resolveRunning!: () => void
+    const runningReady = new Promise<void>((resolve) => {
+      resolveRunning = resolve
+    })
+    const dispose = provider.subscribe((ev) => {
+      if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution) {
+        resolveRunning()
+      }
+    })
+
+    try {
+      await provider.execute(ref, {
+        kind: 'send',
+        requestId: asRequestId('race-fail-send'),
+        content: 'will fail before init',
+      })
+      await runningReady
+
+      const interruptPromise = provider.execute(ref, {
+        kind: 'interrupt',
+        requestId: asRequestId('race-fail-int'),
+      })
+      await Promise.resolve()
+      expect(interruptCalls).toBe(0)
+
+      releaseFail()
+      const intReceipt = await interruptPromise
+      expect(intReceipt.status).toBe('rejected')
+      expect(intReceipt.error?.code).toBe('UNAVAILABLE')
+      expect(interruptCalls).toBe(0)
+
+      // Also verify pre-init detach releases held interrupt cleanly with UNAVAILABLE.
+      const ref2 = await createManaged(provider, 'race-detach-create')
+      let resolveRunning2!: () => void
+      const runningReady2 = new Promise<void>((resolve) => {
+        resolveRunning2 = resolve
+      })
+      const dispose2 = provider.subscribe((ev) => {
+        if (
+          ev.kind === 'session.observed' &&
+          ev.sessionRef?.nativeId === ref2.nativeId &&
+          ev.observation.activity === 'running'
+        ) {
+          resolveRunning2()
+        }
+      })
+      try {
+        await provider.execute(ref2, {
+          kind: 'send',
+          requestId: asRequestId('race-detach-send'),
+          content: 'will detach before init',
+        })
+        await runningReady2
+        const heldInt = provider.execute(ref2, {
+          kind: 'interrupt',
+          requestId: asRequestId('race-detach-int'),
+        })
+        await provider.execute(ref2, { kind: 'detach', requestId: asRequestId('race-detach-cmd') })
+        const detachIntReceipt = await heldInt
+        expect(detachIntReceipt.status).toBe('rejected')
+        expect(detachIntReceipt.error?.code).toBe('UNAVAILABLE')
+        expect(interruptCalls).toBe(0)
+      } finally {
+        dispose2()
+      }
+    } finally {
+      dispose()
+      provider.dispose()
+    }
+  })
 })
