@@ -163,14 +163,23 @@ jobs:
       ran: ${{ steps.dsh.outputs.ready }}
     env:
       DSH_VERSION: 0.4.1-alpha.1
-      # Owner to supply: the vendor URL of deepseek-harness-0.4.1-alpha.1-mac-arm64.dmg and its SHA-256.
-      # Empty values make the job skip with a reason instead of running unpinned.
-      DSH_DMG_URL: ''
-      DSH_DMG_SHA256: ''
+      # Owner-provided source (decision D305): a third-party GitHub mirror of the vendor DMG, because the
+      # vendor host (download.deepseek.com) was unreachable. Trust comes from the pinned SHA-256 plus the
+      # Developer ID signature check below (TeamIdentifier of Hangzhou DeepSeek Artificial Intelligence
+      # Co., Ltd), not from the mirror. The DMG is never committed, cached or re-hosted.
+      DSH_DMG_URL: https://github.com/LinJianKun/deepseek-harness-desktop-mirror/releases/download/v0.4.1-alpha.1/deepseek-harness-0.4.1-alpha.1-mac-arm64.dmg
+      DSH_DMG_SHA256: a0307cf95b6ab72a0208fa65fe472fd594ba5fa4acc2ca76b8b2fc2c4952f750
+      DSH_TEAM_ID: NAN929V4UM
     steps:
       - id: dsh
-        name: install pinned DSH from the vendor (skip with reason on any failure)
+        # Unreachable source -> skip with reason (NOT_VERIFIED). Integrity or signature mismatch -> fail.
+        name: install pinned, signature-checked DSH (skip if unreachable, fail on mismatch)
         run: |
+          fail() {
+            echo "::error title=host DSH integrity::$1"
+            echo "host: FAILED ($1)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
           skip() {
             echo "::warning title=host skipped::$1"
             echo "host: SKIPPED ($1)" >> "$GITHUB_STEP_SUMMARY"
@@ -181,20 +190,27 @@ jobs:
           dmg="$RUNNER_TEMP/dsh.dmg"
           curl -sSfL --retry 2 --connect-timeout 20 --max-time 900 -o "$dmg" "$DSH_DMG_URL" \
             || skip "vendor download failed: $DSH_DMG_URL"
-          echo "${DSH_DMG_SHA256}  $dmg" | shasum -a 256 -c - >/dev/null 2>&1 \
-            || skip "SHA-256 mismatch for DSH ${DSH_VERSION} (expected $DSH_DMG_SHA256)"
+          [ "${#DSH_DMG_SHA256}" = 64 ] || fail "pinned SHA-256 is malformed"
+          actual="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+          [ "$actual" = "$DSH_DMG_SHA256" ] || fail "SHA-256 mismatch for DSH ${DSH_VERSION}: got $actual"
           # A DMG fetched with curl carries no com.apple.quarantine attribute, so Gatekeeper does not
           # block the CLI inside the copied bundle.
           mnt="$RUNNER_TEMP/dsh-mnt"; app_dir="$RUNNER_TEMP/dsh-app"
           mkdir -p "$mnt" "$app_dir"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || skip "hdiutil attach failed"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || fail "hdiutil attach failed"
           app="$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)"
-          [ -n "$app" ] || { hdiutil detach "$mnt" >/dev/null; skip "no .app bundle in the DMG"; }
+          [ -n "$app" ] || { hdiutil detach "$mnt" >/dev/null; fail "no .app bundle in the DMG"; }
           ditto "$app" "$app_dir/DeepSeek Harness.app"
           hdiutil detach "$mnt" >/dev/null
+          app="$app_dir/DeepSeek Harness.app"
+          # Signature: a valid deep Developer ID signature from the expected team, accepted by Gatekeeper.
+          codesign --verify --deep --strict "$app" || fail "codesign verification failed"
+          team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+          [ "$team" = "$DSH_TEAM_ID" ] || fail "TeamIdentifier is '$team', expected $DSH_TEAM_ID"
+          spctl --assess --type execute "$app" || fail "Gatekeeper (spctl) rejected the app"
           rm -f "$dmg"
           cli="$app_dir/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-          [ -x "$cli" ] || skip "dsh CLI missing in the bundle at $cli"
+          [ -x "$cli" ] || fail "dsh CLI missing in the bundle at $cli"
           {
             echo "DSH_APP=$app_dir/DeepSeek Harness.app"
             echo "DSH_CLI=$cli"
