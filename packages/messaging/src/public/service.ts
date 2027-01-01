@@ -209,12 +209,48 @@ async function resolveDefaultCandidates(
   }
   if (state.transports.size === 1) {
     const onlyId = state.transports.keys().next().value
-    if (typeof onlyId === 'string') {
+    if (typeof onlyId === 'string' && !isChannelEndpointRef(`${onlyId}:`)) {
       const address: EndpointAddressV1 = { providerId: onlyId, accountId: participantId }
       return [{ endpointRef: `${onlyId}:${participantId}`, address }]
     }
   }
   return []
+}
+
+function filterPolicyCandidatesByActiveBindings(
+  selected: readonly EndpointCandidateV1[],
+  activeBindings: readonly BindingRecordV1[],
+): readonly EndpointCandidateV1[] {
+  const activeChannelRefs = new Map<string, EndpointAddressV1>()
+  for (const binding of activeBindings) {
+    if (!isChannelEndpointRef(binding.endpointRef)) continue
+    const parsed = parseChannelEndpointRef(binding.endpointRef)
+    if (!parsed) continue
+    activeChannelRefs.set(binding.endpointRef, {
+      providerId: parsed.platform,
+      accountId: parsed.platformUserId,
+    })
+  }
+  const valid: EndpointCandidateV1[] = []
+  for (const candidate of selected) {
+    const isChannel =
+      isChannelEndpointRef(candidate.endpointRef) ||
+      isChannelEndpointRef(`${candidate.address.providerId}:`)
+    if (!isChannel) {
+      valid.push(candidate)
+      continue
+    }
+    const expected = activeChannelRefs.get(candidate.endpointRef)
+    if (!expected) continue
+    if (
+      candidate.address.providerId !== expected.providerId ||
+      candidate.address.accountId !== expected.accountId
+    ) {
+      continue
+    }
+    valid.push(candidate)
+  }
+  return valid
 }
 
 async function runQuery<K extends keyof MessagingQueriesV1>(
@@ -375,13 +411,15 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     resolveCandidates: async message => {
       const policy = state.activeEndpointPolicy
       if (!policy) return undefined
-      const activeBindings = state.lookupActiveBindings ? await state.lookupActiveBindings(message.to) : []
-      return policy.select({
+      const activeBindings = state.lookupActiveBindings ? await state.lookupActiveBindings(message.to) : undefined
+      const selected = await policy.select({
         participantId: message.to,
         scopeId: message.scopeId,
-        activeBindings,
+        activeBindings: activeBindings ?? [],
         urgency: message.delivery,
       })
+      if (!activeBindings) return selected
+      return filterPolicyCandidatesByActiveBindings(selected, activeBindings)
     },
     ...(options.revalidateSender !== undefined ? { revalidateSender: options.revalidateSender } : {}),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),

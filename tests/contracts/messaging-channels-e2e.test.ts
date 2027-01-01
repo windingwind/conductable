@@ -204,9 +204,11 @@ describe('W2 (ADR-0013): messaging <-> fake-channel E2E (inbound auth, webhook i
         expect(inbound.state).toBe('accepted')
         expect(await msgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: inbound.deliveryId })
 
-        // 3. Redelivered webhook with same channel event ID is an idempotent no-op; payload mismatch is CONFLICT
+        // 3. Redelivered webhook with same channel event ID is an idempotent no-op (including across a fresh single-use assertion / new bound client); payload mismatch is CONFLICT
+        tgAssertions.set('assert-alice-replay', 'telegram:bot42:100123456')
+        const aliceTgReplay = unwrapOk(await access.authenticate({ kind: 'channelIdentity', ingressId: TG_INGRESS, assertion: 'assert-alice-replay' }))
         const redelivered = unwrapOk(
-          await aliceTg.messaging.command('send', {
+          await aliceTgReplay.messaging.command('send', {
             requestId: asRequestId('ch:tg:upd_100'),
             to: 'p_agent',
             scopeId: DEFAULT_PERSONAL_SCOPE_ID,
@@ -447,6 +449,237 @@ describe('W2 (ADR-0013): messaging <-> fake-channel E2E (inbound auth, webhook i
       } finally {
         dDc()
         dTg()
+        dW()
+      }
+    } finally {
+      msgDb.close()
+      orgDb.close()
+    }
+  })
+
+  it('excludes channel transports from standalone single-provider fallback (defers without calling telegram or discord)', async () => {
+    for (const platform of ['telegram', 'discord'] as const) {
+      const msgDb = openMessagingDb(':memory:')
+      try {
+        const msgRepo = new MessagingRepository(msgDb)
+        // Intentionally omit lookupActiveBindings (standalone mode)
+        const msgRuntime = createMessagingRuntime({ repository: msgRepo })
+        const access = createTestAccessService()
+        access.register('view', msgRuntime.viewProvider)
+        const ownerMsg = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+        let calls = 0
+        const dW = msgRuntime.registry.register('wakeupPolicy', {
+          id: `standalone-no-fallback-${platform}`,
+          maxHops: 4,
+          cooldownMs: 0,
+          batchWindowMs: 0,
+          perParticipantBudget: 10,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: false,
+        })
+        const dCh = msgRuntime.registry.register('endpoint', {
+          id: platform,
+          async deliver(_addr, out) {
+            calls += 1
+            return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+          },
+        })
+        try {
+          const sent = unwrapOk(
+            await ownerMsg.command('send', {
+              requestId: asRequestId(`standalone-no-ch-${platform}`),
+              to: '123456789',
+              scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'must not route to unbound numeric participant id' }],
+              delivery: 'wake',
+            }),
+          )
+          expect(await msgRuntime.worker.processOnce()).toMatchObject({
+            kind: 'deferred',
+            deliveryId: sent.deliveryId,
+            reason: 'endpoint-provider-missing',
+          })
+          expect(calls).toBe(0)
+        } finally {
+          dCh()
+          dW()
+        }
+      } finally {
+        msgDb.close()
+      }
+    }
+  })
+
+  it('validates fixed endpointPolicy channel candidates against active bindings on initial dispatch and failover while preserving conversation/thread routing', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    try {
+      const orgRepo = new OrganizationRepository(orgDb)
+      orgRepo.ensureDefaultPersonalOrg()
+      const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+      const msgRepo = new MessagingRepository(msgDb)
+      const msgRuntime = createMessagingRuntime({
+        repository: msgRepo,
+        lookupActiveBindings: participantId => orgRepo.listBindings({ participantId, status: 'active' }),
+      })
+
+      const access = createTestAccessService()
+      access.register('authority', orgRuntime.authority)
+      access.register('view', orgRuntime.viewProvider)
+      access.register('view', msgRuntime.viewProvider)
+
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      const ownerMsg = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('fixed-pol-init'),
+          changes: [{ kind: 'createParticipant', id: 'p_human', participantKind: 'human', name: 'Alice' }],
+        }),
+      )
+      unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('fixed-pol-tg'),
+          participantId: 'p_human',
+          endpointRef: 'telegram:bot42:100123456',
+          primary: true,
+        }),
+      )
+      const dcBind = unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('fixed-pol-dc'),
+          participantId: 'p_human',
+          endpointRef: 'discord:app99:8877665544',
+          primary: false,
+        }),
+      )
+
+      const attempts: Array<{ providerId: string; accountId: string; conversationId?: string; threadId?: string; deliveryId: string }> = []
+      let failTelegram = false
+      let revokeDiscordInPrimary = false
+      const dW = msgRuntime.registry.register('wakeupPolicy', {
+        id: 'fixed-pol-wakeup',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      // Fixed policy ignoring ctx.activeBindings (including a mismatched account candidate that must be filtered out)
+      const dPolicy = msgRuntime.registry.register('endpointPolicy', {
+        id: 'fixed-channel-policy',
+        select() {
+          return [
+            {
+              endpointRef: 'telegram:bot42:100123456',
+              address: { providerId: 'telegram', accountId: '999999999' }, // mismatched accountId -> must be dropped
+            },
+            {
+              endpointRef: 'telegram:bot42:100123456',
+              address: { providerId: 'telegram', accountId: '100123456', conversationId: 'dm-100', threadId: 't-7' },
+            },
+            {
+              endpointRef: 'discord:app99:8877665544',
+              address: { providerId: 'discord', accountId: '8877665544', conversationId: 'dm-dc', threadId: 'th-9' },
+            },
+          ]
+        },
+      })
+      const dTg = msgRuntime.registry.register('endpoint', {
+        id: 'telegram',
+        async deliver(addr, out) {
+          for (const m of out.members) {
+            attempts.push({
+              providerId: addr.providerId,
+              accountId: addr.accountId,
+              ...(addr.conversationId !== undefined ? { conversationId: addr.conversationId } : {}),
+              ...(addr.threadId !== undefined ? { threadId: addr.threadId } : {}),
+              deliveryId: m.deliveryId,
+            })
+          }
+          if (revokeDiscordInPrimary) {
+            unwrapOk(
+              await owner.command('revoke', {
+                requestId: asRequestId('fixed-pol-revoke-dc'),
+                target: { kind: 'binding', bindingId: dcBind.bindingId },
+              }),
+            )
+          }
+          if (failTelegram) {
+            return out.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'failed' as const, retryable: false, errorCode: 'USER_BLOCKED' },
+            }))
+          }
+          return out.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `tg-${m.deliveryId}` },
+          }))
+        },
+      })
+      const dDc = msgRuntime.registry.register('endpoint', {
+        id: 'discord',
+        async deliver(addr, out) {
+          for (const m of out.members) {
+            attempts.push({
+              providerId: addr.providerId,
+              accountId: addr.accountId,
+              ...(addr.conversationId !== undefined ? { conversationId: addr.conversationId } : {}),
+              ...(addr.threadId !== undefined ? { threadId: addr.threadId } : {}),
+              deliveryId: m.deliveryId,
+            })
+          }
+          return out.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `dc-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      try {
+        // 1. Mismatched account candidate is dropped; valid active Telegram candidate keeps conversationId + threadId
+        const m1 = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('fixed-pol-m1'),
+            to: 'p_human',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'preserve routing' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await msgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m1.deliveryId })
+        expect(attempts.filter(a => a.deliveryId === m1.deliveryId)).toEqual([
+          { providerId: 'telegram', accountId: '100123456', conversationId: 'dm-100', threadId: 't-7', deliveryId: m1.deliveryId },
+        ])
+
+        // 2. Fixed policy failover: Telegram revokes Discord mid-flight and returns USER_BLOCKED -> 0 Discord calls, dead_letter USER_BLOCKED
+        failTelegram = true
+        revokeDiscordInPrimary = true
+        const m2 = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('fixed-pol-m2'),
+            to: 'p_human',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'fixed policy revoked backup' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await msgRuntime.worker.processOnce()).toMatchObject({
+          kind: 'dead_letter',
+          deliveryId: m2.deliveryId,
+          errorCode: 'USER_BLOCKED',
+        })
+        expect(attempts.filter(a => a.deliveryId === m2.deliveryId)).toEqual([
+          { providerId: 'telegram', accountId: '100123456', conversationId: 'dm-100', threadId: 't-7', deliveryId: m2.deliveryId },
+        ])
+      } finally {
+        dDc()
+        dTg()
+        dPolicy()
         dW()
       }
     } finally {
