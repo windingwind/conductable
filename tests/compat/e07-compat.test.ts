@@ -645,6 +645,25 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
       const disposeLiveV1 = sessionV1.register('provider', liveV1.spec)
       const disposeLiveV2 = v2.sessionV2.register('provider', liveV2.spec)
 
+      const assertAcceptedCreateAndReadBack = async (
+        res: Awaited<ReturnType<typeof sessionClientV2.createSession>>,
+        expectedProviderId: ProviderRegistrationV1['id'],
+        readViaV2: boolean,
+      ): Promise<void> => {
+        expect(res.ok).toBe(true)
+        if (!res.ok) throw new Error(res.error.message)
+        expect(res.value.state).toBe('dispatched')
+        expect(res.value.sessionId).toBeDefined()
+        const sessionId = res.value.sessionId!
+        const readBack = readViaV2
+          ? await sessionClientV2.getSession(sessionId)
+          : await boundClient.session.query('get', { sessionId })
+        expect(readBack.ok).toBe(true)
+        if (!readBack.ok) throw new Error(readBack.error.message)
+        expect(readBack.value.ref.id).toBe(sessionId)
+        expect(readBack.value.ref.providerInstanceId).toBe(expectedProviderId)
+      }
+
       // V1 incompatible ranges (too old + too new) fail closed with UNSUPPORTED naming the range.
       for (const badV1Range of ['^0.9.0', '<1.0.0', '^2.0.0', '>=2.0.0'] as const) {
         const bad = makeTrackedProviderSpec('example:v1-refused', badV1Range)
@@ -653,7 +672,7 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         expect(err.message).toContain(badV1Range)
         expect(bad.subscribeCalls()).toBe(0)
       }
-      // Prove BOTH original providers remain live and usable after v1 refusals.
+      // Prove BOTH original providers remain live and usable after v1 refusals (dispatched + readable).
       const v1StillLiveA = await boundClient.session.command('create', {
         requestId: asRequestId('e07-refusal-live-v1-after-v1'),
         providerInstanceId: liveV1.spec.id,
@@ -662,8 +681,8 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         requestId: asRequestId('e07-refusal-live-v2-after-v1'),
         providerInstanceId: liveV2.spec.id,
       })
-      expect(v1StillLiveA.ok).toBe(true)
-      expect(v2StillLiveA.ok).toBe(true)
+      await assertAcceptedCreateAndReadBack(v1StillLiveA, liveV1.spec.id, false)
+      await assertAcceptedCreateAndReadBack(v2StillLiveA, liveV2.spec.id, true)
 
       // Re-using the refused ID with a compatible v1 range succeeds cleanly (zero partial registration).
       const okV1AfterRefusal = makeTrackedProviderSpec('example:v1-refused', '^1.0.0')
@@ -690,7 +709,7 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         expect(polErr.code).toBe('UNSUPPORTED')
         expect(polErr.message).toContain(badV2Range)
       }
-      // Prove BOTH original providers remain live and usable after v2 refusals.
+      // Prove BOTH original providers remain live and usable after v2 refusals (dispatched + readable).
       const v1StillLiveB = await boundClient.session.command('create', {
         requestId: asRequestId('e07-refusal-live-v1-after-v2'),
         providerInstanceId: liveV1.spec.id,
@@ -699,8 +718,8 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
         requestId: asRequestId('e07-refusal-live-v2-after-v2'),
         providerInstanceId: liveV2.spec.id,
       })
-      expect(v1StillLiveB.ok).toBe(true)
-      expect(v2StillLiveB.ok).toBe(true)
+      await assertAcceptedCreateAndReadBack(v1StillLiveB, liveV1.spec.id, false)
+      await assertAcceptedCreateAndReadBack(v2StillLiveB, liveV2.spec.id, true)
 
       // Re-using both refused IDs with compatible v2 ranges succeeds cleanly (zero partial registration).
       const okV2Prov = makeTrackedProviderSpec('example:v2-refused', '^2.0.0')
