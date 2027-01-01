@@ -319,33 +319,35 @@ describe('tools/merge-pr', () => {
     assert.equal(rExact.action, 'dry-run-merge')
 
     // 1b. Single-reviewer PR with REQUEST-CHANGES from dsh-codex-review4 followed by a windingwind
-    //     comment naming unrecognized reviewer token dsh-codex-review4-copy must NOT fall back to
+    //     comment naming unrecognized reviewer tokens (suffix or prefix) must NOT fall back to
     //     the single-reviewer default; exact handle dsh-codex-review4 DOES clear it.
-    const singleCopyStub = makeStubAdapter({
-      pr: {
-        headRefName: 'lane/L10-tool',
-        files: ['tools/foo.ts'],
-        reviews: [
-          {
-            author: { login: 'dsh-codex-review4' },
-            state: 'COMMENTED',
-            body: 'VERDICT: REQUEST-CHANGES',
-            commit: { oid: HEAD_A },
-            submittedAt: '2027-01-01T02:00:00Z',
-          },
-        ],
-        comments: [
-          {
-            author: { login: 'windingwind' },
-            body: `VERDICT: APPROVE\ndsh-codex-review4-copy head ${HEAD_A.slice(0, 7)}`,
-            createdAt: '2027-01-01T02:01:00Z',
-          },
-        ],
-      },
-    })
-    const rSingleCopy = runMergePr({ prNumber: 57, dryRun: true, adapter: singleCopyStub.adapter })
-    assert.equal(rSingleCopy.ok, false)
-    assert.match(rSingleCopy.message, /REQUEST-CHANGES/)
+    for (const fakeHandle of ['dsh-codex-review4-copy', 'copy-dsh-codex-review4']) {
+      const singleCopyStub = makeStubAdapter({
+        pr: {
+          headRefName: 'lane/L10-tool',
+          files: ['tools/foo.ts'],
+          reviews: [
+            {
+              author: { login: 'dsh-codex-review4' },
+              state: 'COMMENTED',
+              body: 'VERDICT: REQUEST-CHANGES',
+              commit: { oid: HEAD_A },
+              submittedAt: '2027-01-01T02:00:00Z',
+            },
+          ],
+          comments: [
+            {
+              author: { login: 'windingwind' },
+              body: `VERDICT: APPROVE\n${fakeHandle} head ${HEAD_A.slice(0, 7)}`,
+              createdAt: '2027-01-01T02:01:00Z',
+            },
+          ],
+        },
+      })
+      const rSingleCopy = runMergePr({ prNumber: 57, dryRun: true, adapter: singleCopyStub.adapter })
+      assert.equal(rSingleCopy.ok, false, fakeHandle)
+      assert.match(rSingleCopy.message, /REQUEST-CHANGES/, fakeHandle)
+    }
 
     const singleExactStub = makeStubAdapter({
       pr: {

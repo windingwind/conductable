@@ -41,7 +41,8 @@ const EXEC_TIMEOUT_MS = 30_000
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
 const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
-const REVIEWER_TOKEN_RE = /(?<![a-z0-9_-])dsh-[a-z0-9_-]*review[a-z0-9_-]*(?![a-z0-9_-])/gi
+const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
+const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
 /** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
 const LANE_OWNERSHIP = {
@@ -212,7 +213,9 @@ function attributeReviewer(entry, requiredReviewers) {
   }
 
   const mentionedTokens = new Set(
-    Array.from(body.matchAll(REVIEWER_TOKEN_RE), (m) => m[0].toLowerCase()),
+    Array.from(body.matchAll(WORD_TOKEN_RE), (m) => m[0].toLowerCase()).filter((word) =>
+      REVIEWER_SUBSTRING_RE.test(word),
+    ),
   )
   if (mentionedTokens.size > 0) {
     if (mentionedTokens.size === 1) {
