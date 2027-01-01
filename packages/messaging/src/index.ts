@@ -11,10 +11,11 @@ import { ACCESS_SERVICE_KEY, type AccessServiceV1 } from '@conductable/api-v1/ac
 import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
 import { MessagingRepository, type RecordedInboxEvent } from './domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY, decideWakeup } from './domain/wakeup.js'
-import { DeliveryWorker, type TargetRunningProbe } from './domain/worker.js'
+import { DeliveryWorker, type SenderRevalidator, type TargetRunningProbe } from './domain/worker.js'
 import { openMessagingDb, resolveMessagingDbPath, type JournalMode } from './infra/sqlite.js'
 import {
   createMessagingRuntime,
+  parseBindingEndpointRef,
   type ActiveBindingsLookup,
   type MessagingRuntime,
   type MessagingRuntimeOptions,
@@ -39,6 +40,7 @@ export interface MessagingPluginConfig {
   readonly lookupActiveBindings?: ActiveBindingsLookup
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly isTargetRunning?: TargetRunningProbe
+  readonly revalidateSender?: SenderRevalidator
 }
 
 export {
@@ -48,11 +50,13 @@ export {
   createMessagingRuntime,
   decideWakeup,
   openMessagingDb,
+  parseBindingEndpointRef,
   resolveMessagingDbPath,
   type ActiveBindingsLookup,
   type MessagingRuntime,
   type MessagingRuntimeOptions,
   type RecordedInboxEvent,
+  type SenderRevalidator,
   type TargetRunningProbe,
   type TurnTriggerLookup,
 }
@@ -77,7 +81,8 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       if (stopped || draining) return
       draining = (async () => {
         try {
-          while (!stopped) {
+          for (;;) {
+            if (stopped) break
             const outcome = await runtime.worker.processOnce()
             if (outcome.kind === 'idle' || outcome.kind === 'deferred') break
           }
@@ -97,6 +102,7 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       ...(config?.lookupActiveBindings !== undefined ? { lookupActiveBindings: config.lookupActiveBindings } : {}),
       ...(config?.getTurnTrigger !== undefined ? { getTurnTrigger: config.getTurnTrigger } : {}),
       ...(config?.isTargetRunning !== undefined ? { isTargetRunning: config.isTargetRunning } : {}),
+      ...(config?.revalidateSender !== undefined ? { revalidateSender: config.revalidateSender } : {}),
       ...(config?.retryDelayMs !== undefined ? { retryDelayMs: config.retryDelayMs } : {}),
     })
     notifyEvents = runtime.notifyInboxEvents

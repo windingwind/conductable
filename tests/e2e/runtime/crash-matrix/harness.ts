@@ -16,6 +16,11 @@ import {
   type LedgerRecord,
   type SessionRepository,
 } from '../../../../packages/session/src/infra/repository.js'
+import {
+  composeM2Stack,
+  unwrapOk,
+  type ComposedM2Stack,
+} from '../../support/compose.js'
 
 /** Sentinel error thrown by fault injectors to simulate an abrupt host crash. */
 export class SimulatedCrashError extends Error {
@@ -57,12 +62,6 @@ export class FaultInjectingSessionRepository extends InMemorySessionRepository {
     super.putLedger(record)
   }
 }
-
-import {
-  composeM2Stack,
-  unwrapOk,
-  type ComposedM2Stack,
-} from '../../support/compose.js'
 
 /** Immediate zero-cooldown wakeup policy used by deterministic crash-matrix messaging rows. */
 export const IMMEDIATE_POLICY: WakeupPolicyV1 = {

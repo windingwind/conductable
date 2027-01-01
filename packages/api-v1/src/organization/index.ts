@@ -9,6 +9,7 @@
 export const ORGANIZATION_SERVICE_KEY = 'conductableOrganizationV1' as const
 
 export * from './types.js'
+export * from './endpoint-ref.js'
 export * from './records.js'
 export * from './requests.js'
 export * from './client.js'

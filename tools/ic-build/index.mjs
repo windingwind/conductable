@@ -1,0 +1,1296 @@
+/**
+ * M2 Integration Candidate assembly tool (`tools/ic-build`).
+ *
+ * 1. Verifies `origin/integration/m2`'s latest push CI concluded `verify=SUCCESS` and
+ *    `host=SUCCESS` with NO `host skipped` warning annotation across all annotation pages
+ *    (refuses on missing/pending/failed runs, missing host job ID, or unreadable annotations).
+ * 2. Computes diffstat, removed-from-main list, gate changes, suites, and candidate evidence
+ *    strictly from the pinned `mainSha` and `integrationSha` commits (never from mutable refs
+ *    or local working-tree state).
+ * 3. Generates public-safe `docs/delivery/M2-evidence.md` from `requirements/R01.yaml`..`R08.yaml`,
+ *    `tools/evidence-index` (`artifacts/evidence/`), and trade-off rows from `docs/assumptions*.md`,
+ *    enforcing candidate-commit provenance, required evidence mode (`real` for live-harness tests),
+ *    and redaction/rejection of local paths, emails, and secrets.
+ * 4. Drafts the `ic/m2-<yyyymmdd>` -> `main` PR body (scope summary, gates table, evidence link,
+ *    and D300b gate-change list since `mainSha`).
+ * 5. In live mode, refuses if `docs/delivery/M2-evidence.md` is missing or stale at `integrationSha`,
+ *    then creates a single squash commit on `ic/m2-<yyyymmdd>` from `mainSha` with `integrationSha`'s
+ *    exact tree and pushes it (never opens the PR itself).
+ *    In `--dry-run`, writes all outputs under `artifacts/tmp/ic/` and pushes nothing.
+ *
+ * Zero external dependencies; git/gh are injectable for deterministic unit testing.
+ */
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { scanEvidenceDir } from '../evidence-index/index.mjs'
+import { findHostSkippedReason } from '../merge-pr/batch.mjs'
+
+const EXEC_TIMEOUT_MS = 30_000
+const REAL_MODES = new Set(['real', 'real-l3'])
+const GATE_PATHS = [
+  '.github/',
+  'tests/pending-gates.json',
+  'tests/suites.json',
+  'tests/architecture/',
+  'scripts/architecture/',
+]
+
+/** Patterns forbidden in public-safe delivery docs (`docs/delivery/M2-evidence.md`, PR body). */
+const PUBLIC_LEAK_PATTERNS = [
+  { label: 'macOS external volume path', re: /\/Volumes\/[^\s)`"',;]+/ },
+  { label: 'macOS home path', re: /\/Users\/[^\s)`"',;]+/ },
+  { label: 'macOS private temp path', re: /(?:^|[\s(`"'=:,])\/private\/(?:tmp|var)\/[^\s)`"',;]+/ },
+  { label: 'POSIX temp path', re: /(?:^|[\s(`"'=:,])\/tmp\/[^\s)`"',;]+/ },
+  { label: 'Linux home path', re: /(?:^|[\s(`"'=:,])\/home\/[a-z0-9._-]+\/[^\s)`"',;]*/i },
+  { label: 'email address', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
+  { label: 'bearer authorization value', re: /\b(?:Authorization:\s*)?Bearer\s+[A-Za-z0-9._~+/-]{4,}/i },
+  { label: 'token/key-like value', re: /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16})\b/ },
+  { label: 'internal session id', re: /\b[0-9a-f]{8}-\d{10}\b/ },
+  { label: 'internal owner-directives reference', re: /owner-directives\//i },
+  { label: 'internal directive section reference', re: /\bdirective\s*§\s*\d+/i },
+  { label: 'internal PROCESS.md reference', re: /\bPROCESS\.md\b/ },
+  { label: 'internal AUDIT file reference', re: /\bAUDIT-\d{8}\.md\b/ },
+]
+
+/**
+ * Deterministic metadata for each R01–R08 acceptance test ID:
+ * acceptance criterion summary, reproducible command, M2 vs wave-2 scope (`m2` | `wave2`),
+ * required evidence mode (`real` vs `any`), and default public-safe NOT_VERIFIED/wave-2 reason.
+ */
+export const ACCEPTANCE_TEST_META = {
+  'PROV-01': {
+    criterion: 'Real DSH provider session lifecycle, history, send/resume/interrupt, and approval round trip',
+    command: 'pnpm test:smoke:dsh',
+    scope: 'm2',
+    requiredMode: 'real',
+    defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-01/',
+  },
+  'PROV-02': {
+    criterion: 'Real Codex provider active tool comms, session lifecycle, and approval round trip',
+    command: 'pnpm test:smoke:codex',
+    scope: 'm2',
+    requiredMode: 'real',
+    defaultReason: 'isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME)',
+  },
+  'PROV-03': {
+    criterion: 'Real Claude Code provider native config, tools, approvals, defer/resume, and restart',
+    command: 'pnpm test:smoke:claude',
+    scope: 'm2',
+    requiredMode: 'real',
+    defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-03/',
+  },
+  'ORG-01': {
+    criterion: 'Participant identity, binding epochs, and acyclic scope management',
+    command: 'pnpm test:contract',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'ORG-02': {
+    criterion: 'Independent reporting routes, deterministic resolution order, and dead-letter handling',
+    command: 'pnpm test:contract',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'ORG-03': {
+    criterion: 'Default personal organization creation and cross-group membership',
+    command: 'pnpm test:contract',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'AUTH-01': {
+    criterion: 'Default-deny grants, explicit delegation, and temporary grant expiry',
+    command: 'pnpm test:security',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'AUTH-02': {
+    criterion: 'Group/endpoint impersonation and revoked-binding rejection',
+    command: 'pnpm test:security',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5); channel ingress in wave 2',
+  },
+  'AUTH-03': {
+    criterion: 'Standalone owner-only fail-closed policy when organization authority is absent',
+    command: 'pnpm test:security',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'MSG-01': {
+    criterion: 'Authenticated direct messaging with durable inbox/outbox and delivery states',
+    command: 'pnpm test:contract',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'MSG-02': {
+    criterion: 'Wakeup batching, cooldown, hop limit, budget, and IN_DOUBT reconciliation',
+    command: 'pnpm test:contract',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L5)',
+  },
+  'MSG-03': {
+    criterion: 'Three-harness active communication ring (DSH <-> Codex <-> Claude) without conductor relay',
+    command: 'pnpm test:probes',
+    scope: 'm2',
+    requiredMode: 'real',
+    defaultReason: 'isolated test-home login pending (Codex/Claude live credentials)',
+  },
+  'TASK-01': {
+    criterion: 'Distinct Task, Assignment, Run, Attempt, and Turn lifecycle',
+    command: 'pnpm test:contract',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'packages/coordination stubbed in M2',
+  },
+  'TASK-02': {
+    criterion: 'Exclusive atomic CAS claim and collaborative assignments with active lease',
+    command: 'pnpm test:contract',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'packages/coordination stubbed in M2',
+  },
+  'TASK-03': {
+    criterion: 'Explicit task completion with evidence and scoped cross-team task grants',
+    command: 'pnpm test:contract',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'packages/coordination stubbed in M2',
+  },
+  'DEC-01': {
+    criterion: 'Nested ordinary DSH session conductors with serial escalation keeping original Decision ID',
+    command: 'pnpm test:contract',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'packages/conductor stubbed in M2',
+  },
+  'DEC-02': {
+    criterion: 'Multiple human decision makers routed by domain with revision CAS',
+    command: 'pnpm test:contract',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'packages/coordination and packages/conductor stubbed in M2',
+  },
+  'DEC-03': {
+    criterion: 'Decision bound to live native request ID, action digest, and session generation',
+    command: 'pnpm test:contract',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'packages/coordination stubbed in M2',
+  },
+  'EXT-01': {
+    criterion: 'Independent external provider and policy example packages over api-v1',
+    command: 'pnpm test:compat',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'examples/provider and examples/policy scaffolds in M2',
+  },
+  'EXT-02': {
+    criterion: 'Independent external custom client example over authorized remote surface',
+    command: 'pnpm test:compat',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'examples/custom-client scaffold in M2',
+  },
+  'COMP-01': {
+    criterion: 'Host support matrix and api-v1 public/browser consumer compatibility gate',
+    command: 'pnpm test:compat',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L6)',
+  },
+  'COMP-02': {
+    criterion: 'Frozen RC tarball compatibility without recompilation',
+    command: 'pnpm test:compat',
+    scope: 'wave2',
+    requiredMode: 'any',
+    defaultReason: 'awaiting first frozen RC candidate tarballs (R1 gate)',
+  },
+  'COMP-03': {
+    criterion: 'API-range negotiation rejects incompatible versions cleanly',
+    command: 'pnpm test:compat',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'pending evidence manifest (L6)',
+  },
+  'REC-01': {
+    criterion: 'Real DSH host restart recovery order, generation fencing, and stale-approval expiration',
+    command: 'pnpm test:host',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-01/',
+  },
+  'REC-02': {
+    criterion: 'Pre-migration SQLite backup, crash injection, and IN_DOUBT no-blind-resend',
+    command: 'pnpm test:host',
+    scope: 'm2',
+    requiredMode: 'any',
+    defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-02/',
+  },
+  'INSTALL-01': {
+    criterion: 'Clean-profile pack, install, activation, upgrade, and rollback on packaged Desktop host',
+    command: 'pnpm test:install',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'packaged Desktop acceptance in wave 2/R1 (M2 runs CLI staging-registry install smoke)',
+  },
+  'E01': {
+    criterion: 'Provider install/reload/uninstall isolation without stopping other owners sessions',
+    command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'real three-provider E01 scenario in wave 2/R1',
+  },
+  'E02': {
+    criterion: 'End-to-end active multi-harness communication without conductor relay',
+    command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'real three-provider E02 scenario in wave 2/R1',
+  },
+  'E03': {
+    criterion: 'End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting',
+    command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'E03 scenario pending packages/coordination in wave 2',
+  },
+  'E04': {
+    criterion: 'End-to-end nested conductor escalation and two-human approval routing',
+    command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'E04 scenario pending conductor and channels in wave 2',
+  },
+  'E04-channels': {
+    criterion: 'Real Telegram and Discord channel adapters with two distinct human identities',
+    command: 'pnpm test:smoke:channels',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'channel adapters stubbed; dedicated test bots pending wave 2',
+  },
+  'E05': {
+    criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
+    command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'real-host E05 acceptance scenario in wave 2/R1',
+  },
+  'E06': {
+    criterion: 'Personal and team organization templates with preserved user configuration',
+    command: 'pnpm test:e2e:fake',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'templates and UI stubbed in M2',
+  },
+  'E07': {
+    criterion: 'Independent extension compatibility and API-range rejection across upgrades',
+    command: 'pnpm test:compat',
+    scope: 'wave2',
+    requiredMode: 'real',
+    defaultReason: 'awaiting first frozen RC candidate tarballs in wave 2/R1',
+  },
+}
+
+/**
+ * Formats a UTC date as `YYYYMMDD`.
+ * @param {Date} [date]
+ * @returns {string}
+ */
+export function formatUtcDateStamp(date = new Date()) {
+  const y = String(date.getUTCFullYear())
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(date.getUTCDate()).padStart(2, '0')
+  return `${y}${m}${d}`
+}
+
+/**
+ * Scans public-facing text for forbidden local paths, emails, secrets, session IDs,
+ * or internal doc citations.
+ * @param {string} text
+ * @returns {string[]} list of violation descriptions (empty if clean)
+ */
+export function findPublicSafetyViolations(text) {
+  const violations = []
+  for (const { label, re } of PUBLIC_LEAK_PATTERNS) {
+    const match = re.exec(text)
+    if (match) {
+      violations.push(`${label}: "${match[0]}"`)
+    }
+  }
+  return violations
+}
+
+/**
+ * Neutralizes internal-only parenthetical references from assumption/trade-off text.
+ * @param {string} text
+ * @returns {string}
+ */
+export function sanitizePublicText(text) {
+  return String(text ?? '')
+    .replace(/\(\s*directive\s*§\s*\d+[^)]*\)/gi, '(project policy)')
+    .replace(/\bforbidden by directive\s*§\s*\d+/gi, 'forbidden by project evidence policy')
+    .replace(/\bdirective\s*§\s*\d+/gi, 'project policy')
+    .replace(/\bPROCESS\.md\s*§?\s*\d*/g, 'owner decision D303')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Redacts local filesystem paths, emails, session IDs, and token-like values from
+ * free-form manifest reason/notes strings before placing them in a public matrix.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function redactManifestReason(raw) {
+  return sanitizePublicText(raw)
+    .replace(/\/Volumes\/[^\s)`"',;]+/g, '<redacted-path>')
+    .replace(/\/Users\/[^\s)`"',;]+/g, '<redacted-path>')
+    .replace(/(^|[\s(`"'=:,])\/private\/(?:tmp|var)\/[^\s)`"',;]+/g, '$1<redacted-path>')
+    .replace(/(^|[\s(`"'=:,])\/tmp\/[^\s)`"',;]+/g, '$1<redacted-path>')
+    .replace(/(^|[\s(`"'=:,])\/home\/[a-z0-9._-]+\/[^\s)`"',;]*/gi, '$1<redacted-path>')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '<redacted-email>')
+    .replace(/\b(?:Authorization:\s*)?Bearer\s+[A-Za-z0-9._~+/-]{4,}/gi, '<redacted-bearer>')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16})\b/g, '<redacted-token>')
+    .replace(/\b[0-9a-f]{8}-\d{10}\b/g, '<redacted-id>')
+}
+
+/**
+ * Parses a single requirement YAML string (`requirements/R01.yaml`..`R08.yaml`).
+ * @param {string} raw
+ * @param {string} fallbackId
+ * @returns {{ id: string, title: string, acceptanceTests: string[] }}
+ */
+export function parseRequirementYaml(raw, fallbackId) {
+  const idMatch = /^id:\s*([A-Za-z0-9_-]+)/m.exec(raw)
+  const titleMatch = /^title:\s*"?([^"\n]+)"?/m.exec(raw)
+  const testsMatch = /^acceptance_tests:\s*\[([^\]]*)\]/m.exec(raw)
+  const id = idMatch?.[1]?.trim() ?? fallbackId
+  const title = titleMatch?.[1]?.trim() ?? id
+  const acceptanceTests = testsMatch?.[1]
+    ? testsMatch[1]
+        .split(',')
+        .map((s) => s.trim().replace(/^["']|["']$/g, ''))
+        .filter(Boolean)
+    : []
+  return { id, title, acceptanceTests }
+}
+
+/**
+ * Parses `requirements/R01.yaml`..`R08.yaml` from the filesystem.
+ * @param {string} requirementsDir
+ * @returns {Array<{ id: string, title: string, acceptanceTests: string[] }>}
+ */
+export function parseRequirementsDir(requirementsDir) {
+  if (!existsSync(requirementsDir)) return []
+  const files = readdirSync(requirementsDir)
+    .filter((f) => /^R\d+\.ya?ml$/i.test(f))
+    .toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  return files.map((file) =>
+    parseRequirementYaml(readFileSync(join(requirementsDir, file), 'utf8'), file.replace(/\.ya?ml$/i, '')),
+  )
+}
+
+/**
+ * Splits a Markdown table row into cells while ignoring `|` inside backtick code spans
+ * or escaped as `\|`.
+ * @param {string} line
+ * @returns {string[]}
+ */
+function splitMarkdownTableRow(line) {
+  const inner = line.slice(1, line.endsWith('|') ? -1 : undefined)
+  const cells = []
+  let current = ''
+  let inCode = false
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]
+    if (ch === '\\' && inner[i + 1] === '|') {
+      current += '|'
+      i += 1
+      continue
+    }
+    if (ch === '`') {
+      inCode = !inCode
+      current += ch
+      continue
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(current.trim())
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+/**
+ * Parses `## Trade-offs` / `## Trade-offs taken` rows from an array of `{ rel, content }` docs.
+ * @param {readonly { rel: string, content: string }[]} docs
+ * @returns {Array<{ id: string, tradeOff: string, alternativeRejected: string, source: string }>}
+ */
+export function parseTradeOffsFromDocs(docs) {
+  const rows = []
+  for (const { rel, content } of docs) {
+    const lines = String(content ?? '').split(/\r?\n/)
+    let inTradeOffs = false
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (/^##\s+/.test(line)) {
+        inTradeOffs = /^##\s+Trade-offs\b/i.test(line)
+        continue
+      }
+      if (!inTradeOffs) continue
+      if (!line.startsWith('|')) continue
+      const cells = splitMarkdownTableRow(line)
+      if (cells.length < 3) continue
+      const [id, tradeOff, alternativeRejected] = cells
+      if (!id || id.toLowerCase() === 'id' || /^-+$/.test(id)) continue
+      rows.push({
+        id: sanitizePublicText(id),
+        tradeOff: sanitizePublicText(tradeOff ?? ''),
+        alternativeRejected: sanitizePublicText(alternativeRejected ?? ''),
+        source: rel,
+      })
+    }
+  }
+  return rows
+}
+
+/**
+ * Extracts all rows from `## Trade-offs` / `## Trade-offs taken` tables across
+ * `docs/assumptions.md` and `docs/assumptions/*.md` on disk.
+ * @param {string} repoRoot
+ * @returns {Array<{ id: string, tradeOff: string, alternativeRejected: string, source: string }>}
+ */
+export function parseTradeOffsFromAssumptions(repoRoot) {
+  const docs = []
+  const mainFile = join(repoRoot, 'docs/assumptions.md')
+  if (existsSync(mainFile)) docs.push({ rel: 'docs/assumptions.md', content: readFileSync(mainFile, 'utf8') })
+
+  const laneDir = join(repoRoot, 'docs/assumptions')
+  if (existsSync(laneDir)) {
+    const laneFiles = readdirSync(laneDir)
+      .filter((f) => f.endsWith('.md'))
+      .toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    for (const f of laneFiles) {
+      docs.push({ rel: `docs/assumptions/${f}`, content: readFileSync(join(laneDir, f), 'utf8') })
+    }
+  }
+  return parseTradeOffsFromDocs(docs)
+}
+
+/**
+ * Reads structured provenance details (`mode`, `commit`, `command`, `reason`) from an evidence manifest.
+ * @param {string} repoRoot
+ * @param {string} manifestRelPath
+ * @returns {{ mode: string, commit: string, command: string | null, reason: string | null } | null}
+ */
+function readManifestDetails(repoRoot, manifestRelPath) {
+  const abs = resolve(repoRoot, manifestRelPath)
+  if (!existsSync(abs)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(abs, 'utf8'))
+    const mode = typeof parsed?.mode === 'string' ? parsed.mode.trim() : ''
+    const commit = typeof parsed?.conductableCommit === 'string' ? parsed.conductableCommit.trim() : ''
+    let command = null
+    if (typeof parsed?.command === 'string' && parsed.command.trim().length > 0) {
+      command = redactManifestReason(parsed.command.trim())
+    }
+    let reason = null
+    for (const candidate of [
+      parsed?.reason,
+      parsed?.actual?.reason,
+      parsed?.actual?.note,
+      parsed?.notes,
+      parsed?.blocker,
+    ]) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        reason = redactManifestReason(candidate)
+        break
+      }
+    }
+    return { mode, commit, command, reason }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Checks whether a manifest commit SHA matches any accepted candidate SHA
+ * (>= 7 hex chars prefix match).
+ * @param {string} manifestCommit
+ * @param {readonly string[]} acceptedCandidateShas
+ * @returns {boolean}
+ */
+function commitsMatchAnyCandidate(manifestCommit, acceptedCandidateShas) {
+  const m = String(manifestCommit ?? '').trim().toLowerCase()
+  if (!/^[0-9a-f]{7,40}$/.test(m)) return false
+  for (const candidateSha of acceptedCandidateShas) {
+    const c = String(candidateSha ?? '').trim().toLowerCase()
+    if (!/^[0-9a-f]{7,40}$/.test(c)) continue
+    if (c.startsWith(m) || m.startsWith(c)) return true
+  }
+  return false
+}
+
+/**
+ * Counts the three row states (`M2: PASS`, `M2: NOT_VERIFIED`, `Out of M2 scope (wave 2)`)
+ * in a rendered `M2-evidence.md` document.
+ * @param {string} markdown
+ * @returns {{ PASS: number, NOT_VERIFIED: number, OUT_OF_M2_SCOPE: number }}
+ */
+export function countEvidenceStatusesInMarkdown(markdown) {
+  const counts = { PASS: 0, NOT_VERIFIED: 0, OUT_OF_M2_SCOPE: 0 }
+  for (const rawLine of String(markdown ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line.startsWith('|')) continue
+    const cells = splitMarkdownTableRow(line)
+    if (cells.length < 6) continue
+    const statusCell = (cells[4] ?? '').replace(/^`|`$/g, '').trim()
+    if (statusCell === 'Out of M2 scope (wave 2)') {
+      counts.OUT_OF_M2_SCOPE += 1
+    } else if (statusCell === 'M2: PASS') {
+      counts.PASS += 1
+    } else if (statusCell === 'M2: NOT_VERIFIED') {
+      counts.NOT_VERIFIED += 1
+    }
+  }
+  return counts
+}
+
+/**
+ * Resolves the candidate SHA plus any single-parent evidence-only publication ancestors
+ * (commits whose diff vs their parent touches ONLY `docs/delivery/M2-evidence.md` / `evidence-index.md`).
+ * Used identically by `--evidence-only` and `runIcBuild`.
+ * @param {{ getParents?: (sha: string) => string[], listChangedFiles?: (fromSha: string, toSha: string) => string[] | null }} adapter
+ * @param {string} candidateSha
+ * @returns {string[]}
+ */
+export function collectAcceptedCandidateShas(adapter, candidateSha) {
+  const accepted = [candidateSha]
+  if (!candidateSha || candidateSha === 'unknown') return accepted
+  const EVIDENCE_ONLY_FILES = new Set(['docs/delivery/M2-evidence.md', 'docs/delivery/evidence-index.md'])
+  if (typeof adapter?.getParents === 'function' && typeof adapter?.listChangedFiles === 'function') {
+    let cursor = candidateSha
+    for (let depth = 0; depth < 3; depth += 1) {
+      const parents = adapter.getParents(cursor)
+      if (parents.length !== 1 || !parents[0]) break
+      const parentSha = parents[0]
+      const changed = adapter.listChangedFiles(parentSha, cursor)
+      if (!changed || changed.length === 0 || !changed.every((f) => EVIDENCE_ONLY_FILES.has(f))) break
+      accepted.push(parentSha)
+      cursor = parentSha
+    }
+  }
+  return accepted
+}
+
+/**
+ * Generates public-safe `docs/delivery/M2-evidence.md` from requirements, evidence-index,
+ * and trade-offs from `docs/assumptions*.md`.
+ * Each criterion is placed in one of three states:
+ *   - `M2: PASS` / `M2: NOT_VERIFIED` (or `M2: FAIL` / `M2: BLOCKED`)
+ *   - `Out of M2 scope (wave 2)` (never omitted and never counted as a pass)
+ * Enforces candidate-commit provenance (including evidence-only publication parents) and
+ * required evidence mode before awarding `M2: PASS`.
+ * @param {{
+ *   repoRoot: string,
+ *   evidenceDir?: string,
+ *   candidateSha?: string,
+ *   acceptedCandidateShas?: readonly string[],
+ *   candidateBranch?: string,
+ *   requirements?: Array<{ id: string, title: string, acceptanceTests: string[] }>,
+ *   tradeOffs?: Array<{ id: string, tradeOff: string, alternativeRejected: string, source: string }>,
+ * }} opts
+ * @returns {{ markdown: string, counts: Record<string, number>, rowCount: number, tradeOffCount: number }}
+ */
+export function generateM2Evidence({
+  repoRoot,
+  evidenceDir = join(repoRoot, 'artifacts/evidence'),
+  candidateSha = 'unknown',
+  acceptedCandidateShas: acceptedShasOverride,
+  candidateBranch = 'integration/m2',
+  requirements: requirementsOverride,
+  tradeOffs: tradeOffsOverride,
+}) {
+  const requirements = requirementsOverride ?? parseRequirementsDir(join(repoRoot, 'requirements'))
+  const { entries, violations } = scanEvidenceDir(evidenceDir, 'artifacts/evidence')
+  if (violations.length > 0) {
+    throw new Error(`Evidence validation failed (${violations.length} violation(s)):\n- ${violations.join('\n- ')}`)
+  }
+  const byTestId = new Map(entries.map((e) => [e.testId, e]))
+  const tradeOffs = tradeOffsOverride ?? parseTradeOffsFromAssumptions(repoRoot)
+  const acceptedShas =
+    Array.isArray(acceptedShasOverride) && acceptedShasOverride.length > 0
+      ? [...acceptedShasOverride]
+      : [candidateSha]
+
+  const counts = { PASS: 0, NOT_VERIFIED: 0, OUT_OF_M2_SCOPE: 0 }
+  let rowCount = 0
+
+  const lines = [
+    '# M2 Integration Candidate — Acceptance Evidence',
+    '',
+    `Generated deterministically by \`node tools/ic-build/cli.mjs\` for \`${escapeCell(candidateBranch)}\`.`,
+    '',
+    '- Evidence index: [evidence-index.md](evidence-index.md)',
+    '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `Out of M2 scope (wave 2)`',
+    '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, stale commit, non-real mode, or missing manifest) is rendered as `M2: NOT_VERIFIED` with the original status and reason in Notes.',
+    '',
+  ]
+
+  for (const req of requirements) {
+    lines.push(`## ${req.id}: ${req.title}`)
+    lines.push('')
+    lines.push('| Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |')
+    lines.push('| --- | --- | --- | --- | --- | --- |')
+    for (const testId of req.acceptanceTests) {
+      const meta = ACCEPTANCE_TEST_META[testId] ?? {
+        criterion: `${req.id} acceptance check (${testId})`,
+        command: 'pnpm test',
+        scope: 'm2',
+        requiredMode: 'any',
+        defaultReason: `no release-candidate manifest under artifacts/evidence/${testId}/`,
+      }
+
+      if (meta.scope === 'wave2') {
+        counts.OUT_OF_M2_SCOPE += 1
+        rowCount += 1
+        lines.push(
+          `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(meta.command)}\` | — | \`Out of M2 scope (wave 2)\` | ${escapeCell(meta.defaultReason)} |`,
+        )
+        continue
+      }
+
+      const evidence = byTestId.get(testId)
+      const details = evidence ? readManifestDetails(repoRoot, evidence.path) : null
+      const commandCell = details?.command || meta.command
+      const artifactCell = evidence ? `\`${escapeCell(evidence.path)}\`` : '—'
+
+      let rowStatus = 'M2: NOT_VERIFIED'
+      let note = ''
+
+      if (evidence && evidence.status === 'PASS') {
+        const manifestCommit = details?.commit || evidence.commit
+        const manifestMode = details?.mode || 'unknown'
+        if (!commitsMatchAnyCandidate(manifestCommit, acceptedShas)) {
+          note = `evidence commit ${manifestCommit.slice(0, 7) || 'unknown'} does not match candidate (mode=${manifestMode})`
+        } else if (meta.requiredMode === 'real' && !REAL_MODES.has(manifestMode)) {
+          note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} does not satisfy real-harness requirement`
+        } else {
+          rowStatus = 'M2: PASS'
+          note = `run \`${escapeCell(evidence.latestRun)}\` (${escapeCell(manifestCommit.slice(0, 7))}, mode=${escapeCell(manifestMode)})`
+        }
+      } else if (evidence) {
+        const reasonText = details?.reason ?? meta.defaultReason
+        note =
+          evidence.status === 'NOT_VERIFIED'
+            ? reasonText
+            : `manifest status=${evidence.status}: ${reasonText}`
+      } else {
+        note = meta.defaultReason
+      }
+
+      if (rowStatus === 'M2: PASS') {
+        counts.PASS += 1
+      } else {
+        counts.NOT_VERIFIED += 1
+      }
+      rowCount += 1
+
+      lines.push(
+        `| ${escapeCell(meta.criterion)} | \`${escapeCell(testId)}\` | \`${escapeCell(commandCell)}\` | ${artifactCell} | \`${escapeCell(rowStatus)}\` | ${escapeCell(note)} |`,
+      )
+    }
+    lines.push('')
+  }
+
+  lines.push('## Known limits')
+  lines.push('')
+  lines.push('Trade-offs recorded in `docs/assumptions.md` and `docs/assumptions/L*.md`:')
+  lines.push('')
+  lines.push('| ID | Trade-off / Known Limit | Alternative Rejected | Source |')
+  lines.push('| --- | --- | --- | --- |')
+  if (tradeOffs.length === 0) {
+    lines.push('| _none_ | — | — | — |')
+  } else {
+    for (const t of tradeOffs) {
+      lines.push(
+        `| \`${escapeCell(t.id)}\` | ${escapeCell(t.tradeOff)} | ${escapeCell(t.alternativeRejected)} | \`${escapeCell(t.source)}\` |`,
+      )
+    }
+  }
+  lines.push('')
+
+  const markdown = lines.join('\n')
+  const leakViolations = findPublicSafetyViolations(markdown)
+  if (leakViolations.length > 0) {
+    throw new Error(
+      `Public-safety check failed for docs/delivery/M2-evidence.md:\n- ${leakViolations.join('\n- ')}`,
+    )
+  }
+
+  return { markdown, counts, rowCount, tradeOffCount: tradeOffs.length }
+}
+
+/**
+ * Renders the draft PR body for `ic/m2-<yyyymmdd>` -> `main`.
+ * @param {{
+ *   icBranch: string,
+ *   mainBranch: string,
+ *   integrationBranch: string,
+ *   mainSha: string,
+ *   integrationSha: string,
+ *   ciRunId: number | string,
+ *   diffstat: string,
+ *   removedFromMain: readonly string[],
+ *   suites: Record<string, readonly string[]>,
+ *   pendingGates: readonly string[],
+ *   evidenceCounts: Record<string, number>,
+ *   committedEvidenceStatus?: 'up-to-date' | 'stale' | 'missing',
+ *   gateChanges: readonly { sha: string, prNumber: string | null, subject: string }[],
+ * }} data
+ * @returns {string}
+ */
+export function renderIcPrBody(data) {
+  const shortMain = data.mainSha.slice(0, 7)
+  const shortInt = data.integrationSha.slice(0, 7)
+  const pendingSet = new Set(data.pendingGates)
+  const evidenceStatus = data.committedEvidenceStatus ?? 'up-to-date'
+
+  const lines = [
+    `# M2 Integration Candidate (\`${data.icBranch}\` -> \`${data.mainBranch}\`)`,
+    '',
+    '## Scope summary',
+    '',
+    `- **Base:** \`${data.mainBranch}\` (\`${shortMain}\`)`,
+    `- **Source tree:** \`${data.integrationBranch}\` (\`${shortInt}\`) assembled as a single squash commit on \`${data.icBranch}\``,
+    `- **Verified integration push CI:** run \`${data.ciRunId}\` — \`verify=SUCCESS\`, \`host=SUCCESS\` (real DSH host ran; no \`host skipped\` annotation)`,
+    `- **Files removed from \`${data.mainBranch}\`:** ${data.removedFromMain.length === 0 ? 'none' : `${data.removedFromMain.length} file(s)`}`,
+    '',
+  ]
+
+  if (data.removedFromMain.length > 0) {
+    lines.push('<details>')
+    lines.push(`<summary>Files present on <code>${data.mainBranch}</code> but absent on <code>${data.integrationBranch}</code> (${data.removedFromMain.length})</summary>`)
+    lines.push('')
+    for (const file of data.removedFromMain) {
+      lines.push(`- \`${file}\``)
+    }
+    lines.push('')
+    lines.push('</details>')
+    lines.push('')
+  }
+
+  lines.push('## Gates table')
+  lines.push('')
+  lines.push('| Gate / Suite | Patterns | Pending (`tests/pending-gates.json`) | Integration CI Status |')
+  lines.push('| --- | --- | --- | --- |')
+  lines.push(
+    `| \`verify\` (cloud push CI) | lint, typecheck, build, architecture, unit, contract, integration, security, e2e, compat, pack, secret-scan | no | \`PASS\` (run \`${data.ciRunId}\`) |`,
+  )
+  lines.push(
+    `| \`api-diff\` (PR-only step in \`verify\`) | \`packages/api-v1/**\` public surface diff | no | \`PENDING\` (runs on IC PR to \`${data.mainBranch}\`) |`,
+  )
+  lines.push(`| \`host\` (GitHub macOS, real DSH) | \`tests/host/**/*.test.ts\` | no | \`PASS\` (run \`${data.ciRunId}\`, real DSH) |`)
+  for (const suiteName of Object.keys(data.suites).toSorted()) {
+    const patterns = (data.suites[suiteName] ?? []).map((p) => `\`${p}\``).join(', ')
+    const isPending = pendingSet.has(suiteName)
+    lines.push(
+      `| \`${suiteName}\` | ${patterns || '—'} | ${isPending ? 'YES' : 'no'} | ${isPending ? '`NOT_VERIFIED`' : '`ACTIVE`'} |`,
+    )
+  }
+  lines.push('')
+
+  lines.push('## Evidence')
+  lines.push('')
+  if (evidenceStatus === 'missing') {
+    lines.push(
+      `- Acceptance matrix: \`docs/delivery/M2-evidence.md\` (**NOT YET COMMITTED** on \`${data.integrationBranch}@${shortInt}\`; publish via an integration PR before live IC assembly)`,
+    )
+  } else if (evidenceStatus === 'stale') {
+    lines.push(
+      `- Acceptance matrix: [\`docs/delivery/M2-evidence.md\`](docs/delivery/M2-evidence.md) (**STALE** vs freshly generated matrix on \`${data.integrationBranch}@${shortInt}\`; refresh before live IC assembly)`,
+    )
+  } else {
+    lines.push('- Acceptance matrix: [`docs/delivery/M2-evidence.md`](docs/delivery/M2-evidence.md)')
+  }
+  lines.push('- Evidence index: [`docs/delivery/evidence-index.md`](docs/delivery/evidence-index.md)')
+  lines.push(
+    `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`M2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`M2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`Out of M2 scope (wave 2)=${data.evidenceCounts.OUT_OF_M2_SCOPE ?? 0}\``,
+  )
+  lines.push('')
+
+  lines.push('## Gate changes since `main` (owner decision D300b audit list)')
+  lines.push('')
+  lines.push(
+    'Every commit touching `.github/`, `tests/pending-gates.json`, `tests/suites.json`, `tests/architecture/`, or `scripts/architecture/` between `origin/main` and `origin/integration/m2` for post-merge audit:',
+  )
+  lines.push('')
+  lines.push('| PR | Commit | Summary |')
+  lines.push('| --- | --- | --- |')
+  if (data.gateChanges.length === 0) {
+    lines.push('| _none_ | — | No gate files changed since `main` |')
+  } else {
+    for (const change of data.gateChanges) {
+      const prCell = change.prNumber ? `#${change.prNumber}` : '—'
+      lines.push(`| ${prCell} | \`${change.sha.slice(0, 7)}\` | ${escapeCell(change.subject)} |`)
+    }
+  }
+  lines.push('')
+
+  const markdown = lines.join('\n')
+  const leakViolations = findPublicSafetyViolations(markdown)
+  if (leakViolations.length > 0) {
+    throw new Error(`Public-safety check failed for IC PR body:\n- ${leakViolations.join('\n- ')}`)
+  }
+  return markdown
+}
+
+/**
+ * Parses `git log --format=%H%x09%s` lines into structured gate-change entries.
+ * @param {string} rawLog
+ * @returns {Array<{ sha: string, prNumber: string | null, subject: string }>}
+ */
+export function parseGateChangeLog(rawLog) {
+  const out = []
+  const seen = new Set()
+  for (const rawLine of String(rawLog ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const tabIdx = line.indexOf('\t')
+    if (tabIdx <= 0) continue
+    const sha = line.slice(0, tabIdx).trim()
+    const subject = sanitizePublicText(line.slice(tabIdx + 1).trim())
+    if (!sha || seen.has(sha)) continue
+    seen.add(sha)
+    const prMatch = /\(#(\d+)\)/.exec(subject) ?? /#(\d+)\b/.exec(subject)
+    out.push({ sha, prNumber: prMatch?.[1] ?? null, subject })
+  }
+  return out
+}
+
+/** @param {readonly string[]} args @param {string} cwd */
+function runGit(args, cwd) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: EXEC_TIMEOUT_MS,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  })
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+  }
+}
+
+/**
+ * Creates the live git/gh adapter for `tools/ic-build`.
+ * @param {{ repo: string, repoRoot: string }} opts
+ */
+export function createLiveIcAdapter({ repo, repoRoot }) {
+  return {
+    fetchBranches(mainBranch, integrationBranch) {
+      const refspecs = [
+        ...new Set([
+          `+refs/heads/${mainBranch}:refs/remotes/origin/${mainBranch}`,
+          `+refs/heads/${integrationBranch}:refs/remotes/origin/${integrationBranch}`,
+        ]),
+      ]
+      const res = runGit(['fetch', '--no-tags', '--quiet', 'origin', ...refspecs], repoRoot)
+      if (res.status !== 0) {
+        throw new Error(`git fetch origin ${mainBranch} ${integrationBranch} failed: ${res.stderr.trim()}`)
+      }
+    },
+    revParse(ref) {
+      const res = runGit(['rev-parse', ref], repoRoot)
+      if (res.status !== 0) throw new Error(`git rev-parse ${ref} failed: ${res.stderr.trim()}`)
+      return res.stdout.trim()
+    },
+    readFileAtRef(sha, relPath) {
+      const res = runGit(['show', `${sha}:${relPath}`], repoRoot)
+      return res.status === 0 ? res.stdout : null
+    },
+    listDirAtRef(sha, dirRelPath) {
+      const res = runGit(['ls-tree', '--name-only', sha, `${dirRelPath}/`], repoRoot)
+      if (res.status !== 0) return []
+      return res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .toSorted()
+    },
+    getParents(sha) {
+      const res = runGit(['rev-list', '--parents', '-n', '1', sha], repoRoot)
+      return res.status === 0 ? res.stdout.trim().split(/\s+/).slice(1) : []
+    },
+    listChangedFiles(fromSha, toSha) {
+      const res = runGit(['diff', '--name-only', fromSha, toSha], repoRoot)
+      if (res.status !== 0) return null
+      return res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+    },
+    diffStat(fromSha, toSha) {
+      const res = runGit(['diff', '--stat', `${fromSha}..${toSha}`], repoRoot)
+      if (res.status !== 0) throw new Error(`git diff --stat ${fromSha}..${toSha} failed: ${res.stderr.trim()}`)
+      return res.stdout.trimEnd()
+    },
+    listRemovedFromBase(fromSha, toSha) {
+      const res = runGit(['diff', '--name-only', '--diff-filter=D', `${fromSha}..${toSha}`], repoRoot)
+      if (res.status !== 0) {
+        throw new Error(`git diff --diff-filter=D ${fromSha}..${toSha} failed: ${res.stderr.trim()}`)
+      }
+      return res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .toSorted()
+    },
+    listGateChangeCommits(fromSha, toSha) {
+      const res = runGit(['log', '--format=%H\t%s', `${fromSha}..${toSha}`, '--', ...GATE_PATHS], repoRoot)
+      if (res.status !== 0) throw new Error(`git log gate changes failed: ${res.stderr.trim()}`)
+      return parseGateChangeLog(res.stdout)
+    },
+    /**
+     * Verifies `integrationBranch`'s latest push CI at `integrationSha` concluded with
+     * `verify=SUCCESS` and `host=SUCCESS` and NO `host skipped` warning annotation.
+     * Fails closed on missing run, non-SUCCESS job, missing `host` databaseId, or API errors.
+     */
+    verifyIntegrationPushCi({ integrationBranch, integrationSha }) {
+      const listRaw = execFileSync(
+        'gh',
+        [
+          'run',
+          'list',
+          '--repo',
+          repo,
+          '--branch',
+          integrationBranch,
+          '--event',
+          'push',
+          '--limit',
+          '10',
+          '--json',
+          'databaseId,headSha,status,conclusion',
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+      )
+      const runs = JSON.parse(listRaw)
+      const run = Array.isArray(runs) ? runs.find((r) => r.headSha === integrationSha) : null
+      if (!run) {
+        return {
+          ok: false,
+          reason: `no push CI workflow run found on ${integrationBranch} for ${integrationSha.slice(0, 7)}`,
+        }
+      }
+      const viewRaw = execFileSync(
+        'gh',
+        ['run', 'view', String(run.databaseId), '--repo', repo, '--json', 'status,conclusion,jobs'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+      )
+      const details = JSON.parse(viewRaw)
+      const runStatus = String(details.status ?? '').toLowerCase()
+      const runConclusion = String(details.conclusion ?? '').toUpperCase()
+      if (runStatus !== 'completed' || runConclusion !== 'SUCCESS') {
+        return {
+          ok: false,
+          reason: `latest push CI run ${run.databaseId} on ${integrationSha.slice(0, 7)} is ${runStatus}/${runConclusion || 'PENDING'} (requires completed/SUCCESS)`,
+        }
+      }
+      const jobs = Array.isArray(details.jobs) ? details.jobs : []
+      const verifyJob = jobs.find((j) => String(j.name ?? '') === 'verify')
+      const hostJob = jobs.find((j) => String(j.name ?? '') === 'host')
+      if (!verifyJob || String(verifyJob.conclusion ?? '').toUpperCase() !== 'SUCCESS') {
+        return {
+          ok: false,
+          reason: `verify job on run ${run.databaseId} is ${verifyJob?.conclusion ?? 'MISSING'} (requires SUCCESS)`,
+        }
+      }
+      if (!hostJob || String(hostJob.conclusion ?? '').toUpperCase() !== 'SUCCESS') {
+        return {
+          ok: false,
+          reason: `host job on run ${run.databaseId} is ${hostJob?.conclusion ?? 'MISSING'} (requires SUCCESS)`,
+        }
+      }
+      const hostJobId = Number(hostJob.databaseId ?? 0)
+      if (!Number.isInteger(hostJobId) || hostJobId <= 0) {
+        return {
+          ok: false,
+          reason: `host job databaseId missing on run ${run.databaseId} (cannot verify host annotations; NOT_VERIFIED)`,
+        }
+      }
+      let annotations = []
+      try {
+        const annRaw = execFileSync(
+          'gh',
+          ['api', '--paginate', '--slurp', `repos/${repo}/check-runs/${hostJobId}/annotations`],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+        )
+        const parsed = JSON.parse(annRaw)
+        annotations = Array.isArray(parsed) ? parsed.flat(Infinity) : []
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          ok: false,
+          reason: `unable to read host check-run annotations on run ${run.databaseId} (NOT_VERIFIED): ${msg}`,
+        }
+      }
+      const skippedReason = findHostSkippedReason(annotations)
+      if (skippedReason) {
+        return {
+          ok: false,
+          reason: `host job on run ${run.databaseId} was SKIPPED (NOT_VERIFIED): ${skippedReason}`,
+        }
+      }
+      return { ok: true, runId: run.databaseId }
+    },
+    /**
+     * Creates a single squash commit on top of `mainSha` with `integrationTreeSha`
+     * and updates local branch `icBranch`, then pushes `origin <icBranch>`.
+     */
+    createAndPushSquashBranch({ icBranch, mainSha, integrationTreeSha, commitMessage }) {
+      const commitRes = runGit(['commit-tree', integrationTreeSha, '-p', mainSha, '-m', commitMessage], repoRoot)
+      if (commitRes.status !== 0) {
+        throw new Error(`git commit-tree failed: ${commitRes.stderr.trim()}`)
+      }
+      const squashSha = commitRes.stdout.trim()
+      const refRes = runGit(['update-ref', `refs/heads/${icBranch}`, squashSha], repoRoot)
+      if (refRes.status !== 0) {
+        throw new Error(`git update-ref refs/heads/${icBranch} failed: ${refRes.stderr.trim()}`)
+      }
+      const pushRes = runGit(['push', 'origin', `${squashSha}:refs/heads/${icBranch}`], repoRoot)
+      if (pushRes.status !== 0) {
+        throw new Error(`git push origin ${icBranch} failed: ${pushRes.stderr.trim()}`)
+      }
+      return squashSha
+    },
+  }
+}
+
+/**
+ * Loads requirements and assumption trade-offs from a pinned git commit `sha`.
+ * @param {ReturnType<typeof createLiveIcAdapter>} adapter
+ * @param {string} sha
+ */
+function loadCandidateInputsFromCommit(adapter, sha) {
+  const reqPaths = adapter.listDirAtRef(sha, 'requirements').filter((p) => /\/R\d+\.ya?ml$/i.test(p))
+  const requirements = reqPaths.map((p) => {
+    const raw = adapter.readFileAtRef(sha, p) ?? ''
+    const base = p.split('/').at(-1) ?? p
+    return parseRequirementYaml(raw, base.replace(/\.ya?ml$/i, ''))
+  })
+
+  const assumptionDocs = []
+  const rootAssumptions = adapter.readFileAtRef(sha, 'docs/assumptions.md')
+  if (rootAssumptions !== null) assumptionDocs.push({ rel: 'docs/assumptions.md', content: rootAssumptions })
+  const lanePaths = adapter.listDirAtRef(sha, 'docs/assumptions').filter((p) => p.endsWith('.md'))
+  for (const p of lanePaths) {
+    const content = adapter.readFileAtRef(sha, p)
+    if (content !== null) assumptionDocs.push({ rel: p, content })
+  }
+  const tradeOffs = parseTradeOffsFromDocs(assumptionDocs)
+
+  const suitesRaw = adapter.readFileAtRef(sha, 'tests/suites.json')
+  const pendingRaw = adapter.readFileAtRef(sha, 'tests/pending-gates.json')
+  const suites = suitesRaw ? JSON.parse(suitesRaw) : {}
+  const pendingGates = pendingRaw ? JSON.parse(pendingRaw) : []
+  const committedEvidence = adapter.readFileAtRef(sha, 'docs/delivery/M2-evidence.md')
+
+  return { requirements, tradeOffs, suites, pendingGates, committedEvidence }
+}
+
+/**
+ * Runs the M2 Integration Candidate assembly workflow.
+ * All candidate inputs, diffs, trees, and gate lists are resolved strictly from the
+ * pinned `mainSha` and `integrationSha` commits.
+ * @param {{
+ *   repo?: string,
+ *   repoRoot?: string,
+ *   mainBranch?: string,
+ *   integrationBranch?: string,
+ *   dateStamp?: string,
+ *   dryRun?: boolean,
+ *   outDir?: string,
+ *   evidenceDir?: string,
+ *   adapter?: ReturnType<typeof createLiveIcAdapter>,
+ * }} [options]
+ */
+export function runIcBuild(options = {}) {
+  const repo = options.repo ?? 'windingwind/conductable'
+  const repoRoot = resolve(options.repoRoot ?? process.cwd())
+  const mainBranch = options.mainBranch ?? 'main'
+  const integrationBranch = options.integrationBranch ?? 'integration/m2'
+  const dateStamp = options.dateStamp ?? formatUtcDateStamp()
+  if (!/^\d{8}$/.test(dateStamp)) {
+    throw new RangeError(`Invalid dateStamp "${dateStamp}" (expected YYYYMMDD)`)
+  }
+  const dryRun = options.dryRun === true
+  const outDir = resolve(options.outDir ?? join(repoRoot, 'artifacts/tmp/ic'))
+  const evidenceDir = resolve(options.evidenceDir ?? join(repoRoot, 'artifacts/evidence'))
+  const icBranch = `ic/m2-${dateStamp}`
+
+  const adapter = options.adapter ?? createLiveIcAdapter({ repo, repoRoot })
+  try {
+    adapter.fetchBranches(mainBranch, integrationBranch)
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    return {
+      ok: false,
+      dryRun,
+      icBranch,
+      mainSha: null,
+      integrationSha: null,
+      message: `refusing IC assembly: ${reason}`,
+    }
+  }
+
+  const mainSha = adapter.revParse(`refs/remotes/origin/${mainBranch}`)
+  const integrationSha = adapter.revParse(`refs/remotes/origin/${integrationBranch}`)
+  const integrationTreeSha = adapter.revParse(`${integrationSha}^{tree}`)
+
+  const ci = adapter.verifyIntegrationPushCi({ integrationBranch, integrationSha })
+  if (!ci.ok) {
+    return {
+      ok: false,
+      dryRun,
+      icBranch,
+      mainSha,
+      integrationSha,
+      message: `refusing IC assembly: ${ci.reason}`,
+    }
+  }
+
+  const diffstat = adapter.diffStat(mainSha, integrationSha)
+  const removedFromMain = adapter.listRemovedFromBase(mainSha, integrationSha)
+  const gateChanges = adapter.listGateChangeCommits(mainSha, integrationSha)
+
+  const { requirements, tradeOffs, suites, pendingGates, committedEvidence } = loadCandidateInputsFromCommit(
+    adapter,
+    integrationSha,
+  )
+
+  const acceptedCandidateShas = collectAcceptedCandidateShas(adapter, integrationSha)
+
+  const generatedEvidence = generateM2Evidence({
+    repoRoot,
+    evidenceDir,
+    candidateSha: integrationSha,
+    acceptedCandidateShas,
+    candidateBranch: integrationBranch,
+    requirements,
+    tradeOffs,
+  })
+
+  /** @type {'up-to-date' | 'stale' | 'missing'} */
+  const committedEvidenceStatus =
+    committedEvidence === null
+      ? 'missing'
+      : committedEvidence === generatedEvidence.markdown
+        ? 'up-to-date'
+        : 'stale'
+
+  if (!dryRun && committedEvidenceStatus !== 'up-to-date') {
+    return {
+      ok: false,
+      dryRun,
+      icBranch,
+      mainSha,
+      integrationSha,
+      committedEvidenceStatus,
+      message: `refusing live IC assembly: docs/delivery/M2-evidence.md is ${committedEvidenceStatus} on ${integrationBranch}@${integrationSha.slice(0, 7)}; refresh and merge it to ${integrationBranch} first`,
+    }
+  }
+
+  const linkedCounts =
+    committedEvidence !== null ? countEvidenceStatusesInMarkdown(committedEvidence) : generatedEvidence.counts
+
+  const prBody = renderIcPrBody({
+    icBranch,
+    mainBranch,
+    integrationBranch,
+    mainSha,
+    integrationSha,
+    ciRunId: ci.runId,
+    diffstat,
+    removedFromMain,
+    suites,
+    pendingGates,
+    evidenceCounts: linkedCounts,
+    committedEvidenceStatus,
+    gateChanges,
+  })
+
+  mkdirSync(outDir, { recursive: true })
+  const evidenceOutPath = join(outDir, 'M2-evidence.md')
+  const prBodyOutPath = join(outDir, 'pr-body.md')
+  const diffstatOutPath = join(outDir, 'diffstat.txt')
+  const removedOutPath = join(outDir, 'removed-from-main.txt')
+  const summaryOutPath = join(outDir, 'ic-summary.json')
+
+  writeFileSync(evidenceOutPath, generatedEvidence.markdown, 'utf8')
+  writeFileSync(prBodyOutPath, prBody, 'utf8')
+  writeFileSync(diffstatOutPath, `${diffstat}\n`, 'utf8')
+  writeFileSync(removedOutPath, removedFromMain.length > 0 ? `${removedFromMain.join('\n')}\n` : '', 'utf8')
+
+  let squashSha = null
+  if (!dryRun) {
+    const commitMessage = `chore(ic): M2 Integration Candidate (${icBranch} from ${integrationBranch}@${integrationSha.slice(0, 7)})`
+    squashSha = adapter.createAndPushSquashBranch({
+      icBranch,
+      mainSha,
+      integrationTreeSha,
+      commitMessage,
+    })
+  }
+
+  const summary = {
+    ok: true,
+    dryRun,
+    icBranch,
+    mainSha,
+    integrationSha,
+    integrationTreeSha,
+    squashSha,
+    ciRunId: ci.runId,
+    committedEvidenceStatus,
+    removedFromMain,
+    gateChangeCount: gateChanges.length,
+    evidenceCounts: linkedCounts,
+    outputs: {
+      evidence: evidenceOutPath,
+      prBody: prBodyOutPath,
+      diffstat: diffstatOutPath,
+      removedFromMain: removedOutPath,
+      summary: summaryOutPath,
+    },
+  }
+  writeFileSync(summaryOutPath, `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
+
+  return {
+    ...summary,
+    diffstat,
+    gateChanges,
+    evidenceMarkdown: generatedEvidence.markdown,
+    prBody,
+    message: dryRun
+      ? `dry-run OK: verified ${integrationBranch}@${integrationSha.slice(0, 7)} (CI run ${ci.runId}, committed M2-evidence.md=${committedEvidenceStatus}), wrote artifacts under ${outDir} (nothing pushed)`
+      : `created and pushed ${icBranch} (${squashSha?.slice(0, 7)}) from ${mainBranch}@${mainSha.slice(0, 7)} with ${integrationBranch}@${integrationSha.slice(0, 7)} tree`,
+  }
+}
+
+/** @param {string} value @returns {string} */
+function escapeCell(value) {
+  return String(value).replaceAll('|', '\\|').replaceAll('\n', ' ')
+}

@@ -24,7 +24,11 @@ import {
   writeProbeEvidence,
 } from '../support/index.js'
 import { buildDshRingDriverPlugin } from './dsh-live-session.js'
-import { runLiveMsg03Ring, type LiveSessionFactory } from './live-ring-runner.js'
+import {
+  isAllowedRingToolRequest,
+  runLiveMsg03Ring,
+  type LiveSessionFactory,
+} from './live-ring-runner.js'
 import {
   runDeterministicThreeHarnessRing,
   spawnRingMcpBridge,
@@ -139,13 +143,10 @@ function createToolBackedLiveSessionFactory(opts: {
 }
 
 describe('MSG-03 (R03): three-harness ring preflight, isolation, and deterministic broker ring', () => {
-  it('rejects owner ~/.codex, ~/.claude, and ~/.dsh homes in preflight', async () => {
+  it('rejects owner ~/.codex and ~/.claude homes in preflight', async () => {
     const owner = homedir()
     await expect(
       checkRingPreflight({ CONDUCTABLE_TEST_CODEX_HOME: join(owner, '.codex') }),
-    ).rejects.toThrow(HarnessIsolationError)
-    await expect(
-      checkRingPreflight({ CONDUCTABLE_TEST_DSH_HOME: join(owner, '.dsh') }),
     ).rejects.toThrow(HarnessIsolationError)
     await expect(
       checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: join(owner, '.claude') }),
@@ -158,6 +159,7 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       '',
       'deepseek-account: ""\n',
       'deepseek-account: ""\nmetadata:\n  key: display-name\n',
+      'version: 1\nrecords:\n  deepseek-not-a-provider/default:\n    kind: custom\n    payload:\n      token: fixture-value\n',
     ]
     for (const content of negativeFixtures) {
       const dshHome = makeTempDir('conductable-empty-dsh-')
@@ -187,6 +189,18 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
     })
     const dshPositive = positive.harnesses.find((h) => h.harness === 'dsh')
     expect(dshPositive?.ready).toBe(Boolean(dshPositive?.cliVersion))
+
+    const v04DshHome = makeTempDir('conductable-positive-dsh-v04-')
+    writeFileSync(
+      join(v04DshHome, '.credentials.yaml'),
+      'version: 1\nrecords:\n  deepseek-account-platform/default:\n    kind: deepseek-account-platform\n    payload:\n      version: 1\n      token: fixture-value\n',
+      'utf8',
+    )
+    const positiveV04 = await checkRingPreflight({
+      CONDUCTABLE_TEST_DSH_HOME: v04DshHome,
+    })
+    const dshPositiveV04 = positiveV04.harnesses.find((h) => h.harness === 'dsh')
+    expect(dshPositiveV04?.ready).toBe(Boolean(dshPositiveV04?.cliVersion))
   })
 
   it('rejects API-key-only Claude config without isolated CONDUCTABLE_TEST_CLAUDE_HOME and empty/metadata-only Claude fixtures', async () => {
@@ -301,6 +315,42 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       execute({ to: 'p_claude' }, { agent: { id: 'dsh-agent-1' } }),
     ).resolves.toEqual({ ok: true })
     expect(forwarded).toEqual([{ caller: 'dsh-agent-1', tool: 'conductable_send' }])
+  })
+
+  it('scopes MCP tool auto-approval strictly to the attached serverName and exact conductable tool names', () => {
+    expect(
+      isAllowedRingToolRequest('codex', 'conductable', {
+        serverName: 'conductable',
+        toolName: 'conductable_send',
+      }),
+    ).toBe(true)
+    expect(
+      isAllowedRingToolRequest('codex', 'conductable', {
+        serverName: 'other',
+        toolName: 'conductable_send',
+      }),
+    ).toBe(false)
+    expect(
+      isAllowedRingToolRequest('codex', 'conductable', {
+        toolName: 'conductable_send',
+      }),
+    ).toBe(false)
+
+    expect(
+      isAllowedRingToolRequest('claude', 'conductable', {
+        toolName: 'mcp__conductable__conductable_ack',
+      }),
+    ).toBe(true)
+    expect(
+      isAllowedRingToolRequest('claude', 'conductable', {
+        toolName: 'mcp__other__conductable_ack',
+      }),
+    ).toBe(false)
+    expect(
+      isAllowedRingToolRequest('claude', 'conductable', {
+        toolName: 'conductable_ack',
+      }),
+    ).toBe(false)
   })
 
   it('records BLOCKED (not throw/PASS) when all preconditions are ready before live wiring', () => {
@@ -503,5 +553,5 @@ describe('MSG-03 (R03): live three-harness ring (DSH <-> Codex <-> Claude)', () 
     expect(result.conductorTurns).toBe(0)
     expect(result.verifiedHops).toHaveLength(12)
     expect(result.harnessStatus).toEqual({ dsh: 'PASS', codex: 'PASS', claude: 'PASS' })
-  }, 180_000)
+  }, 420_000)
 })

@@ -6,6 +6,7 @@
  * `fixtures/traces/codex/0.180.0/p0-a-active-comms.jsonl` over stdio.
  * Uses NO real Codex binary, NO credentials, NO network, and NEVER touches `~/.codex`.
  */
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const args = process.argv.slice(2)
@@ -14,11 +15,39 @@ if (!args.includes('app-server') || !args.includes('--stdio')) {
   process.exit(2)
 }
 
+const statePath = process.env['CONDUCTABLE_FAKE_CODEX_STATE']
 const threads = new Map()
 const pendingApprovals = new Map()
 let nextThreadSeq = 1
 let nextTurnSeq = 1
 let nextServerReqId = 0
+let heldSendCount = 0
+
+if (statePath && existsSync(statePath)) {
+  try {
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'))
+    for (const t of saved.threads ?? []) threads.set(t.id, t)
+    if (typeof saved.nextThreadSeq === 'number') nextThreadSeq = saved.nextThreadSeq
+    if (typeof saved.nextTurnSeq === 'number') nextTurnSeq = saved.nextTurnSeq
+    if (typeof saved.heldSendCount === 'number') heldSendCount = saved.heldSendCount
+  } catch {
+    // Start fresh if state file is unreadable.
+  }
+}
+
+function persistState() {
+  if (!statePath) return
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      threads: Array.from(threads.values()),
+      nextThreadSeq,
+      nextTurnSeq,
+      heldSendCount,
+    }),
+    'utf8',
+  )
+}
 
 function send(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`)
@@ -51,6 +80,7 @@ function handleRequest(msg) {
       turns: [],
     }
     threads.set(threadId, thread)
+    persistState()
     send({ id, result: { thread, model: 'scripted-codex-0.180.0' } })
     return
   }
@@ -79,6 +109,13 @@ function handleRequest(msg) {
 
     if (text.includes('RPC_ERROR_WITH_SENTINEL')) {
       send({ id, error: { code: -32000, message: 'RAW_UPSTREAM_RPC_SENTINEL_SECRET: internal boom' } })
+      return
+    }
+
+    if (text.includes('HOLD_UNTIL_SHUTDOWN')) {
+      heldSendCount += 1
+      persistState()
+      // Intentionally hold RPC response until host shuts down to exercise IN_DOUBT recovery.
       return
     }
 

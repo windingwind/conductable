@@ -1,5 +1,5 @@
 /**
- * M2 Integration Candidate joint gate (directive §10, L8):
+ * M2 Integration Candidate runtime joint gate:
  * (1) Provider event isolation over the composed real packages (`session`, `organization`,
  * `messaging`, `agent-tools`) with contract fake providers.
  *

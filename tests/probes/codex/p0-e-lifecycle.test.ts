@@ -23,6 +23,7 @@ import {
 } from '../../../packages/provider-codex/src/index.js'
 import { hasRecallInTurn } from '../../integration/codex/p0-e-recall.js'
 import { projectTraceFrame } from '../../integration/codex/trace-redactor.js'
+import { buildIsolatedCodexEnv, checkL3CodexPreflight } from './l3-codex-harness.js'
 import { P0AProbeBroker } from './p0-a-broker.js'
 
 const PINNED_CODEX_VERSION = 'codex-cli 0.180.0'
@@ -71,8 +72,14 @@ function waitForEvent<K extends RuntimeEventV1['kind']>(
 describe('P0-E(codex): live lifecycle, crash-mid-approval, and restart recovery probe', () => {
   it(
     'expires pending native approval on App Server crash, advances generation on reconnect, preserves nativeId, rejects stale approval, and recalls a fresh fact in the recall turn',
-    async () => {
-      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()
+    async (ctx) => {
+      const preflight = checkL3CodexPreflight()
+      if (!preflight.ready) {
+        ctx.skip(`NOT_VERIFIED: ${preflight.reason}`)
+        return
+      }
+      const childEnv = buildIsolatedCodexEnv(preflight.testCodexHome)
+      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8', env: childEnv }).trim()
       expect(actualVersion).toBe(PINNED_CODEX_VERSION)
 
       mkdirSync(LOG_DIR, { recursive: true })
@@ -103,7 +110,7 @@ describe('P0-E(codex): live lifecycle, crash-mid-approval, and restart recovery 
         runtimeVersion: actualVersion,
         defaultCwd: WORK_DIR,
         createTransport: () => {
-          const t = spawnCodexAppServer({ cwd: WORK_DIR, args: mcpArgs })
+          const t = spawnCodexAppServer({ cwd: WORK_DIR, env: childEnv, args: mcpArgs })
           activeTransport = t
           return t
         },

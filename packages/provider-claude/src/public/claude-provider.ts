@@ -198,6 +198,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         ...(record.title !== null ? { title: record.title } : {}),
       })
     } catch {
+      this.warnSafely('claude-provider persistPendingSession failed', { nativeId: record.ref.nativeId })
       return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Failed to persist native session identity.') }
     }
     this.store.set(record)
@@ -383,6 +384,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
           try {
             return { readable: true, entries: await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath) }
           } catch {
+            this.warnSafely('claude-provider reconcile transcript read failed', { nativeId: record.ref.nativeId })
             return { readable: false, entries: [] }
           }
         },
@@ -480,7 +482,9 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
         onInitConfirmed: (rec) => {
           onInit?.()
-          void this.transport.clearPendingSession?.(rec.ref.nativeId).catch(() => undefined)
+          void this.transport.clearPendingSession?.(rec.ref.nativeId).catch(() => {
+            this.warnSafely('claude-provider clearPendingSession failed', { nativeId: rec.ref.nativeId })
+          })
         },
       },
       record,
@@ -534,6 +538,14 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       source === 'hook' ? 'low' : 'authoritative',
     )
     this.emit({ kind: 'session.observed', observation, sessionRef: record.ref }, source)
+  }
+
+  private warnSafely(message: string, detail?: Readonly<Record<string, unknown>>): void {
+    try {
+      this.logger.warn(message, detail)
+    } catch {
+      // Best-effort diagnostic logging must never alter fallback control flow.
+    }
   }
 
   private emit(payload: ProviderEventPayload, source: ObservationSource = 'native-event'): void {

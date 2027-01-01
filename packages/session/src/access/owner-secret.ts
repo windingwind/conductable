@@ -56,8 +56,11 @@ export class FileOwnerSecretStore implements OwnerSecretStore {
     const secret = generateOwnerSecret()
     try {
       return this.writeSecret(secret, 'wx')
-    } catch {
-      // Another startup racer created the file first; enforce 0600 and validate length.
+    } catch (err) {
+      // Only recover from an EEXIST startup race; propagate real FS errors (EACCES, ENOSPC, EROFS).
+      if (!err || typeof err !== 'object' || (err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw err
+      }
       chmodSync(this.filePath, 0o600)
       const raced = readFileSync(this.filePath, 'utf8').trim()
       if (raced.length >= MIN_SECRET_LENGTH) {

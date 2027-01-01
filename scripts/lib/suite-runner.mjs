@@ -97,6 +97,56 @@ export function pendingMarkerPath(suite) {
   return `artifacts/tmp/gate-${suite}.pending`
 }
 
+const JS_ENTRYPOINT_RE = /\.[cm]?js$/i
+
+/**
+ * Resolves ordered pnpm launch candidates: `env.npm_execpath` when set and present, followed by
+ * `corepack pnpm`. Never falls back to a bare `pnpm` on PATH, which may be missing or unpinned.
+ * @param {string[]} pnpmArgs
+ * @param {{ env: Record<string, string | undefined>, nodeExecPath: string, fileExists(path: string): boolean }} options
+ * @returns {{ candidates: Array<{ command: string, args: string[], label: string }>, skipped: string[] }}
+ */
+export function resolvePnpmCandidates(pnpmArgs, { env, nodeExecPath, fileExists }) {
+  const candidates = []
+  const skipped = []
+  const rawExec = env.npm_execpath?.trim()
+  if (rawExec) {
+    if (!fileExists(rawExec)) skipped.push(`npm_execpath not found: ${rawExec}`)
+    else if (JS_ENTRYPOINT_RE.test(rawExec)) {
+      candidates.push({ command: nodeExecPath, args: [rawExec, ...pnpmArgs], label: `npm_execpath (${rawExec})` })
+    } else {
+      candidates.push({ command: rawExec, args: [...pnpmArgs], label: `npm_execpath (${rawExec})` })
+    }
+  }
+  candidates.push({ command: 'corepack', args: ['pnpm', ...pnpmArgs], label: 'corepack pnpm' })
+  return { candidates, skipped }
+}
+
+/**
+ * Invokes pnpm via `env.npm_execpath` when available, otherwise `corepack pnpm`.
+ * Logs a clear diagnostic and returns `EXIT.FAIL` when neither candidate can be launched.
+ * @param {string[]} pnpmArgs
+ * @param {{
+ *   env: Record<string, string | undefined>,
+ *   nodeExecPath: string,
+ *   fileExists(path: string): boolean,
+ *   spawnSync(command: string, args: string[]): { status: number | null, error?: Error },
+ *   log(message: string): void,
+ * }} deps
+ * @returns {number}
+ */
+export function spawnPnpm(pnpmArgs, deps) {
+  const { candidates, skipped } = resolvePnpmCandidates(pnpmArgs, deps)
+  const failures = [...skipped]
+  for (const candidate of candidates) {
+    const result = deps.spawnSync(candidate.command, candidate.args)
+    if (!result.error) return result.status ?? EXIT.FAIL
+    failures.push(`${candidate.label}: ${result.error.message}`)
+  }
+  deps.log(`unable to launch pnpm (${failures.join('; ')}); run via 'corepack pnpm' or ensure corepack is on PATH`)
+  return EXIT.FAIL
+}
+
 function fail(deps, suite, message) {
   deps.log(`[${suite}] FAIL: ${message}`)
   return EXIT.FAIL

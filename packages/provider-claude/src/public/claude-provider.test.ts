@@ -736,4 +736,110 @@ describe('ClaudeRuntimeProvider', () => {
     await expect(provider.history(ref)).rejects.toMatchObject({ code: 'UNAVAILABLE', message: 'internal error' })
     await expect(provider.history(ref)).rejects.not.toMatchObject({ message: expect.stringContaining(rawSecret) })
   })
+
+  it('hygiene: warning logs omit external error names and tolerate throwing getters', async () => {
+    const fake = makeFakeTransport()
+    const sentinel = 'PRIVATE-PROMPT-MARKER-91'
+    let call = 0
+    const failingTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      persistPendingSession: async () => {
+        call += 1
+        if (call === 1) {
+          const err = new Error('disk full')
+          err.name = `CustomError:${sentinel}`
+          throw err
+        }
+        const getterErr = new Error('disk full')
+        Object.defineProperty(getterErr, 'name', {
+          get() {
+            throw new Error('throwing name getter')
+          },
+        })
+        throw getterErr
+      },
+    }
+    const logged: Array<{ message: string; detail: Readonly<Record<string, unknown>> | undefined }> = []
+    const logger = {
+      info: () => undefined,
+      warn: (message: string, detail?: Readonly<Record<string, unknown>>) => {
+        logged.push({ message, detail })
+      },
+      error: () => undefined,
+    }
+    const provider = new ClaudeRuntimeProvider(failingTransport, undefined, logger)
+
+    const r1 = await provider.create({ requestId: asRequestId('warn-sentinel'), workspace: { rootPath: '/tmp/ws' } })
+    const r2 = await provider.create({ requestId: asRequestId('warn-getter'), workspace: { rootPath: '/tmp/ws' } })
+
+    expect(r1.status).toBe('rejected')
+    expect(r1.error?.code).toBe('UNAVAILABLE')
+    expect(r2.status).toBe('rejected')
+    expect(r2.error?.code).toBe('UNAVAILABLE')
+    expect(logged).toHaveLength(2)
+    expect(JSON.stringify(logged)).not.toContain(sentinel)
+    expect(logged[0]?.detail).toEqual({ nativeId: expect.any(String) })
+  })
+
+  it('hygiene: throwing logger.warn preserves fallback outcomes across create, reconcile, and clearPendingSession', async () => {
+    const fake = makeFakeTransport()
+    const failingTransport: ClaudeRuntimeTransport = {
+      ...fake.transport,
+      persistPendingSession: async () => {
+        throw new Error('persist boom')
+      },
+      clearPendingSession: async () => {
+        throw new Error('clear boom')
+      },
+      listHistory: async () => {
+        throw new Error('history boom')
+      },
+    }
+    const throwingLogger = {
+      info: () => undefined,
+      warn: () => {
+        throw new Error('logger boom')
+      },
+      error: () => undefined,
+    }
+    const provider = new ClaudeRuntimeProvider(failingTransport, undefined, throwingLogger)
+
+    // 1. Empty create still returns rejected UNAVAILABLE despite throwing logger.warn.
+    const emptyReceipt = await provider.create({
+      requestId: asRequestId('throw-log-empty'),
+      workspace: { rootPath: '/tmp/ws' },
+    })
+    expect(emptyReceipt.status).toBe('rejected')
+    expect(emptyReceipt.error?.code).toBe('UNAVAILABLE')
+
+    // 2. Initial-prompt create triggers clearPendingSession failure without unhandled rejection.
+    const initReceipt = await provider.create({
+      requestId: asRequestId('throw-log-init'),
+      workspace: { rootPath: '/tmp/ws' },
+      initialPrompt: 'hi',
+    })
+    expect(initReceipt.status).toBe('accepted')
+    const ref = initReceipt.data?.sessionRef
+    if (!ref) throw new Error('expected sessionRef')
+    await waitForIdle(provider, ref)
+
+    // 3. Restart reconcile still returns readable:false -> in-doubt despite throwing logger.warn.
+    const report = await provider.reconcileAfterRestart({
+      priorPendingRequests: [
+        {
+          nativeRequestId: 'req-throw-log',
+          sessionRef: ref,
+          kind: 'approval',
+          status: 'pending',
+          actionDigest: 'digest-1',
+          summary: 'Write file',
+          generation: 1,
+          createdAt: '2027-01-01T00:00:00.000Z' as never,
+          detail: { toolUseId: 'tu-1' },
+        },
+      ],
+    })
+    expect(report.transcripts[0]?.transcriptReadable).toBe(false)
+    expect(report.pendingRequests[0]?.resolution).toBe('in-doubt')
+  })
 })
