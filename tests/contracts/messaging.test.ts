@@ -1046,4 +1046,80 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       db.close()
     }
   })
+
+  it('honors nextAttemptAt for endpoint-provider-missing deferrals when a later batch flushes', async () => {
+    let now = 10_000
+    let addressReady = false
+    const batches: string[][] = []
+    const { db, runtime, access } = setupStandaloneMessaging({
+      clock: () => now,
+      retryDelayMs: 500,
+      resolveAddress: () => (addressReady ? { providerId: 'batch-ep', accountId: 'acc-1' } : undefined),
+    })
+    try {
+      const disposePolicy = runtime.registry.register('wakeupPolicy', {
+        id: 'batch-missing-addr',
+        maxHops: 3,
+        cooldownMs: 0,
+        batchWindowMs: 120,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const disposeTransport = runtime.registry.register('endpoint', {
+        id: 'batch-ep',
+        async deliver(_addr, outbound) {
+          batches.push(outbound.members.map(m => m.deliveryId))
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      try {
+        const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+        // b3 is deferred for endpoint-provider-missing at t=10_125 with nextAttemptAt = 10_625.
+        const b3 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('missing-addr-b3'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b3-missing' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_125
+        expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'deferred', reason: 'endpoint-provider-missing' })
+        expect(batches).toHaveLength(0)
+
+        // Address becomes available; b1 is enqueued at t=10_200 and flushes at t=10_325.
+        // b3 MUST NOT be piggybacked 300ms before its published nextAttemptAt (10_625).
+        addressReady = true
+        now = 10_200
+        const b1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('missing-addr-b1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'b1' }],
+            delivery: 'batch',
+          }),
+        )
+        now = 10_325
+        expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+        expect(batches).toEqual([[b1.deliveryId]])
+        expect(unwrapOk(await owner.query('delivery', { deliveryId: b3.deliveryId })).state).toBe('accepted')
+
+        // At t=10_630, b3's deferral has elapsed and it delivers cleanly.
+        now = 10_630
+        expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+        expect(batches).toEqual([[b1.deliveryId], [b3.deliveryId]])
+      } finally {
+        disposeTransport()
+        disposePolicy()
+      }
+    } finally {
+      db.close()
+    }
+  })
 })

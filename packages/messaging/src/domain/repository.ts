@@ -403,9 +403,8 @@ export class MessagingRepository {
 
   /**
    * Claim additional pending `batch` outbox items below `maxHops` for the same recipient.
-   * Includes peers deferred for batching (`last_error_code IS NULL`) whose own batch window
-   * expires slightly after the primary item's window, while still respecting retry backoff
-   * (`next_attempt_at <= nowTs`) for items that previously failed.
+   * Includes peers waiting in their initial batch window (`last_error_code IS NULL AND attempts = 0`),
+   * while honoring `next_attempt_at <= nowTs` for retry-backed-off failures and missing-endpoint deferrals.
    */
   claimDueBatchForRecipient(
     recipientId: string,
@@ -423,7 +422,7 @@ export class MessagingRepository {
            JOIN messages m ON m.id = d.message_id
            WHERE o.status = 'pending' AND o.id != ? AND d.recipient_id = ? AND m.delivery_mode = 'batch'
              AND m.hop_count < ?
-             AND (o.next_attempt_at <= ? OR d.last_error_code IS NULL)
+             AND (o.next_attempt_at <= ? OR (d.last_error_code IS NULL AND d.attempts = 0))
              AND (o.claimed_until IS NULL OR o.claimed_until <= ?)
            ORDER BY o.priority DESC, o.next_attempt_at ASC, o.id ASC`,
         )
@@ -528,12 +527,24 @@ export class MessagingRepository {
     if (emitted.length > 0) this.onInboxEvents?.(emitted)
   }
 
-  /** Defer an outbox row for batching/cooldown without consuming retry budget. */
-  deferOutbox(deliveryId: DeliveryId, outboxId: string, nextAttemptAt: number, ts: number): void {
+  /** Defer an outbox row for batching/cooldown/missing-endpoint without consuming retry budget. */
+  deferOutbox(
+    deliveryId: DeliveryId,
+    outboxId: string,
+    nextAttemptAt: number,
+    ts: number,
+    deferCode?: string,
+  ): void {
     withTransaction(this.db, () => {
-      this.db
-        .prepare('UPDATE deliveries SET attempts = MAX(0, attempts - 1), next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?')
-        .run(nextAttemptAt, ts, deliveryId)
+      if (deferCode !== undefined) {
+        this.db
+          .prepare('UPDATE deliveries SET attempts = MAX(0, attempts - 1), last_error_code = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?')
+          .run(deferCode, nextAttemptAt, ts, deliveryId)
+      } else {
+        this.db
+          .prepare('UPDATE deliveries SET attempts = MAX(0, attempts - 1), next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?')
+          .run(nextAttemptAt, ts, deliveryId)
+      }
       this.db.prepare('UPDATE outbox SET next_attempt_at = ?, claimed_until = NULL WHERE id = ?').run(nextAttemptAt, outboxId)
     })
   }
