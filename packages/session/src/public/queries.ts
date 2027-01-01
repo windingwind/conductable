@@ -17,15 +17,19 @@ import {
   type RequestId,
   type ResultV1,
 } from '@conductable/api-v1/common'
-import type {
-  CapabilitySet,
-  HistoryEntryV1,
-  ProviderInstanceId,
-  SessionClientQueriesV1,
-  SessionCommandRecordV1,
-  SessionId,
-  SessionListQueryV1,
-  SessionObservation,
+import {
+  SESSION_LIFECYCLES,
+  SESSION_OWNERSHIPS,
+  type CapabilitySet,
+  type HistoryEntryV1,
+  type ProviderInstanceId,
+  type SessionClientQueriesV1,
+  type SessionCommandRecordV1,
+  type SessionId,
+  type SessionLifecycle,
+  type SessionListQueryV1,
+  type SessionObservation,
+  type SessionOwnership,
 } from '@conductable/api-v1/session'
 import type { CommandLedger } from '../domain/ledger.js'
 import type { SessionProjectionState } from '../domain/reducer.js'
@@ -48,6 +52,49 @@ function decodeOffsetCursor(cursor: string | undefined): ResultV1<number> {
     return fail(conductableError('INVALID', 'Invalid pagination cursor'))
   }
   return ok(parsed)
+}
+
+const VALID_LIFECYCLES: ReadonlySet<string> = new Set(SESSION_LIFECYCLES)
+const VALID_OWNERSHIPS: ReadonlySet<string> = new Set(SESSION_OWNERSHIPS)
+
+function validateEnumArray<T extends string>(
+  raw: unknown,
+  allowed: ReadonlySet<string>,
+  fieldName: string,
+): ResultV1<readonly T[] | undefined> {
+  if (raw === undefined) return ok(undefined)
+  if (!Array.isArray(raw)) {
+    return fail(conductableError('INVALID', `SessionListQueryV1.${fieldName} must be an array`))
+  }
+  const out: T[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !allowed.has(item)) {
+      return fail(conductableError('INVALID', `SessionListQueryV1.${fieldName} contains an invalid value`))
+    }
+    out.push(item as T)
+  }
+  return ok(out)
+}
+
+function validateListFilters(obj: Readonly<Record<string, unknown>>): ResultV1<SessionListQueryV1> {
+  const providerInstanceId = obj['providerInstanceId']
+  if (providerInstanceId !== undefined && !isNonEmptyString(providerInstanceId)) {
+    return fail(conductableError('INVALID', 'SessionListQueryV1.providerInstanceId must be a non-empty string'))
+  }
+  const workspaceRoot = obj['workspaceRoot']
+  if (workspaceRoot !== undefined && !isNonEmptyString(workspaceRoot)) {
+    return fail(conductableError('INVALID', 'SessionListQueryV1.workspaceRoot must be a non-empty string'))
+  }
+  const lifecycle = validateEnumArray<SessionLifecycle>(obj['lifecycle'], VALID_LIFECYCLES, 'lifecycle')
+  if (!lifecycle.ok) return lifecycle
+  const ownership = validateEnumArray<SessionOwnership>(obj['ownership'], VALID_OWNERSHIPS, 'ownership')
+  if (!ownership.ok) return ownership
+  return ok({
+    ...(providerInstanceId !== undefined ? { providerInstanceId: providerInstanceId as ProviderInstanceId } : {}),
+    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+    ...(lifecycle.value !== undefined ? { lifecycle: lifecycle.value } : {}),
+    ...(ownership.value !== undefined ? { ownership: ownership.value } : {}),
+  })
 }
 
 function filterSessions(items: SessionObservation[], query: SessionListQueryV1): SessionObservation[] {
@@ -92,10 +139,13 @@ export async function handleListQuery(
   )
   if (!pageCheck.ok) return pageCheck
 
+  const filters = validateListFilters(obj.value)
+  if (!filters.ok) return filters
+
   const offsetRes = decodeOffsetCursor(pageCheck.value.cursor)
   if (!offsetRes.ok) return offsetRes
 
-  const candidates = filterSessions(Array.from(ctx.getState().sessions.values()), input ?? {})
+  const candidates = filterSessions(Array.from(ctx.getState().sessions.values()), filters.value)
   const readable: SessionObservation[] = []
   for (const obs of candidates) {
     const canRead = await principal.authorize({ action: 'session.get', resourceRef: obs.ref.id })

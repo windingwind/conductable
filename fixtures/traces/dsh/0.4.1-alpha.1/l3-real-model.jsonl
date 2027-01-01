@@ -1,0 +1,10 @@
+{"ts":"2027-01-01T00:59:33.701Z","event":"l3/model-selected","provider":"deepseek-account","modelId":"deepseek-flash","modelName":"DeepSeek-V4.1-Flash","boot1Pid":89574}
+{"ts":"2027-01-01T00:59:34.629Z","event":"l3/seed-memory","createStatus":"accepted","nativeState":"created","sendStatus":"accepted","settledOutcome":"completed"}
+{"ts":"2027-01-01T00:59:34.969Z","event":"l3/interrupt","sendStatus":"accepted","interruptStatus":"accepted","settledOutcome":"failed","turnEndReason":"aborted"}
+{"ts":"2027-01-01T00:59:39.538Z","event":"l3/approval-param-binding","argsBoundInDetail":true,"digestMatchesCanonicalDetail":true,"mutatedTagDigestDiffers":true,"badDigestCode":"CONFLICT","zeroCallsBeforeApprove":true,"approveStatus":"accepted","settledOutcome":"completed","toolExecutedWithParams":true}
+{"ts":"2027-01-01T00:59:39.597Z","event":"l3/detach-resume","detachStatus":"accepted","coldLifecycle":"cold","coldHistoryCount":9,"resumeStatus":"accepted","resumedLifecycle":"live","resumedOwnership":"managed","nativeIdPreserved":true}
+{"ts":"2027-01-01T00:59:39.601Z","event":"l3/adopt-external","adoptStatus":"accepted","ownership":"adopted"}
+{"ts":"2027-01-01T00:59:39.605Z","event":"probe/done","ok":true,"phase":"boot1"}
+{"ts":"2027-01-01T00:59:58.476Z","event":"l3/restart-restore-ownership","boot2Pid":91901,"managedColdOwnership":"managed","adoptedColdOwnership":"adopted","reservedColdOwnership":"managed","reservedColdState":"reserved","managedResumeStatus":"accepted","managedLiveOwnership":"managed","adoptedResumeStatus":"accepted","adoptedLiveOwnership":"adopted","reservedResumeStatus":"accepted","reservedLiveState":"created","reservedNativeIdPreserved":true,"reservedTurnOutcome":"completed"}
+{"ts":"2027-01-01T00:59:59.195Z","event":"l3/restart-memory-recall","beforeRecallCount":9,"newAssistantCount":1,"recallSettledOutcome":"completed","recalledCodeword":true,"recalledCity":true}
+{"ts":"2027-01-01T00:59:59.203Z","event":"probe/done","ok":true,"phase":"boot2"}

@@ -960,14 +960,23 @@ export interface E2eMcpClient {
   close(): Promise<void>
 }
 
+/** Minimal safe process env keys passed to the spawned MCP bridge child (excludes unrelated host/CI secrets). */
+const MCP_BRIDGE_ENV_ALLOWLIST = ['PATH', 'HOME', 'TMPDIR', 'SystemRoot', 'NODE_ENV'] as const
+
 /** Spawn the real `mcp-stdio` bridge from a `ResolvedToolAttachmentV1.launch` config. */
 export function spawnE2eMcpClient(
   command: string,
   args: readonly string[],
   env: Readonly<Record<string, string>>,
 ): E2eMcpClient {
+  const childEnv: Record<string, string> = {}
+  for (const key of MCP_BRIDGE_ENV_ALLOWLIST) {
+    const val = process.env[key]
+    if (val !== undefined) childEnv[key] = val
+  }
+  Object.assign(childEnv, env)
   const child: ChildProcessWithoutNullStreams = spawn(command, [...args], {
-    env: { ...process.env, ...env },
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   const pending = new Map<number, (msg: Record<string, unknown>) => void>()

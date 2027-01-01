@@ -74,13 +74,12 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
 
     const owner = await stack.authenticateOwner()
 
-    // Subscribe to all three domains to capture every emitted event
+    // Subscribe to session and org streams on owner; subscribe to inbox as recipient p_peer below
     const sessionEvents: RuntimeEventV1[] = []
     const orgEvents: OrganizationChangeEventV1[] = []
     const inboxEvents: InboxEventV1[] = []
     owner.session.subscribe({}, e => sessionEvents.push(e))
     owner.organization.subscribe(e => orgEvents.push(e))
-    owner.messaging.subscribe({}, e => inboxEvents.push(e))
 
     unwrapOk(
       await owner.organization.command('commit', {
@@ -93,6 +92,30 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
         ],
       }),
     )
+    unwrapOk(
+      await owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('cred-bind-peer'),
+        participantId: 'p_peer',
+        endpointRef: 'dsh:peer-cred-iso',
+      }),
+    )
+    const peer: BoundClientV1 = unwrapOk(
+      await stack.access.authenticate({
+        kind: 'hostCall',
+        ingressId: stack.agentTools!.dshIngress.id,
+        context: { agent: 'peer-cred-iso' },
+      }),
+    )
+    stack.msgRegistry.register('endpoint', {
+      id: 'dsh',
+      async deliver(_address, outbound) {
+        return outbound.members.map(m => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered' as const },
+        }))
+      },
+    })
+    peer.messaging.subscribe({}, e => inboxEvents.push(e))
 
     // Issue a real ToolAttachmentRef and create a session through SessionServiceV1
     const attachmentRef: ToolAttachmentRef = unwrapOk(
@@ -134,6 +157,23 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
       }),
     )
     expect(sendRes.deliveryId).toBeTruthy()
+    // Drain outbox deterministically so the delivery settles and emits a live InboxEventV1 to p_peer
+    await stack.msgRuntime.worker.processOnce()
+
+    // Wait for recipient p_peer's inbox subscription to receive the matching event
+    const hasReceivedEvent = () =>
+      inboxEvents.some(e => e.kind === 'delivered' && e.entry.message.id === sendRes.messageId)
+    for (let i = 0; i < 40 && !hasReceivedEvent(); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(sessionEvents.length).toBeGreaterThan(0)
+    expect(orgEvents.length).toBeGreaterThan(0)
+    expect(hasReceivedEvent()).toBe(true)
+
+    const peerInbox = unwrapOk(await peer.messaging.query('inbox', {}))
+    expect(peerInbox.items.some(i => i.message.id === sendRes.messageId)).toBe(true)
+    const peerDelivery = unwrapOk(await peer.messaging.query('delivery', { deliveryId: sendRes.deliveryId }))
+    expect(peerDelivery.messageId).toBe(sendRes.messageId)
 
     // Collect errors from invalid authentication attempts (must NEVER echo secret material)
     const badOwnerSecret = 'wrong-owner-secret-value-never-echo-me-12345'
@@ -166,10 +206,11 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
       'SessionCommandRecord(commandStatus)',
     )
 
-    // 3. Organization & Messaging DTOs
+    // 3. Organization & Messaging DTOs (non-empty recipient inbox + delivery)
     assertNoSecretLeak(unwrapOk(await owner.organization.query('bindings', {})), allSecrets, 'Organization bindings')
     assertNoSecretLeak(unwrapOk(await owner.organization.query('audit', {})), allSecrets, 'Organization audit')
-    assertNoSecretLeak(unwrapOk(await owner.messaging.query('inbox', {})), allSecrets, 'Messaging inbox')
+    assertNoSecretLeak(peerInbox, allSecrets, 'Recipient Messaging inbox')
+    assertNoSecretLeak(peerDelivery, allSecrets, 'Recipient Messaging delivery')
     assertNoSecretLeak(sendRes, allSecrets, 'Messaging SendReceipt')
 
     // 4. All captured events across all three domains
