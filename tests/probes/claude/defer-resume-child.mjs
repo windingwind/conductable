@@ -3,7 +3,7 @@
  *
  * Runs either `phase: 'defer'` (Turn 1: PreToolUse returns `permissionDecision: 'defer'`) or
  * `phase: 'resume'` (Turn 2 in a fresh Node process: resumes the session and allows ONLY if
- * `(sessionId, toolUseID, toolName, actionDigest)` matches Turn 1's deferred tool).
+ * `(session_id, toolUseID, toolName, actionDigest)` matches Turn 1's deferred tool).
  *
  * Invoked by `tests/probes/claude/defer-resume.ts` with a scrubbed environment containing only
  * the designated `CONDUCTABLE_TEST_CLAUDE_HOME` as `CLAUDE_CONFIG_DIR`.
@@ -11,22 +11,58 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { computeActionDigest } from '../../../packages/provider-claude/lib/domain/types.js'
 
-const payload = JSON.parse(process.argv[2] ?? '{}')
-const pkgJsonPath = resolve(import.meta.dirname, '../../../packages/provider-claude/package.json')
-const req = createRequire(pkgJsonPath)
-const sdk = await import(req.resolve('@anthropic-ai/claude-agent-sdk'))
+/**
+ * Pure PreToolUse decision helper for Phase 2 (`resume`).
+ * Checks non-empty `input.session_id === expected.sessionId` BEFORE allowing, so a missing or
+ * mismatched session is always denied even when `(toolUseID, tool_name, digest)` match.
+ */
+export function decideResumePreToolUse(input, toolUseID, expected) {
+  const sessionMatches =
+    typeof expected.sessionId === 'string' &&
+    expected.sessionId.length > 0 &&
+    typeof input?.session_id === 'string' &&
+    input.session_id === expected.sessionId
+  const digest = computeActionDigest(input?.tool_name ?? '', input?.tool_input ?? {})
+  const matches =
+    sessionMatches &&
+    typeof expected.deferredToolUseId === 'string' &&
+    expected.deferredToolUseId.length > 0 &&
+    toolUseID === expected.deferredToolUseId &&
+    input?.tool_name === expected.deferredToolName &&
+    digest === expected.deferredActionDigest
 
-const cleanEnv = {
-  PATH: process.env['PATH'] ?? '/usr/bin:/bin',
-  HOME: process.env['HOME'] ?? payload.workspace,
-  TMPDIR: process.env['TMPDIR'] ?? '/tmp',
-  LANG: process.env['LANG'] ?? 'en_US.UTF-8',
-  CLAUDE_CONFIG_DIR: payload.configDir,
+  if (matches) {
+    return {
+      allowed: true,
+      digest,
+      hookOutput: {
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+          permissionDecisionReason: 'PROV-03 correlated defer resume allow',
+        },
+      },
+    }
+  }
+  return {
+    allowed: false,
+    digest,
+    hookOutput: {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: sessionMatches
+          ? 'PROV-03 unmatched tool denied on resume'
+          : 'PROV-03 session_id mismatch or missing session denied on resume',
+      },
+    },
+  }
 }
 
-async function runDeferPhase() {
+async function runDeferPhase(sdk, payload, cleanEnv) {
   let sessionId = null
   let turn1StopReason = null
   let turn1TerminalReason = null
@@ -102,7 +138,7 @@ async function runDeferPhase() {
   }
 }
 
-async function runResumePhase() {
+async function runResumePhase(sdk, payload, cleanEnv) {
   let resumedSessionId = null
   let resumedToolUseId = null
   let resumedToolName = null
@@ -126,32 +162,16 @@ async function runResumePhase() {
           {
             hooks: [
               async (input, toolUseID) => {
-                const digest = computeActionDigest(input.tool_name, input.tool_input ?? {})
-                const matches =
-                  toolUseID === payload.deferredToolUseId &&
-                  input.tool_name === payload.deferredToolName &&
-                  digest === payload.deferredActionDigest
-                if (matches) {
+                const verdict = decideResumePreToolUse(input, toolUseID, payload)
+                if (verdict.allowed) {
                   resumedToolUseId = toolUseID ?? null
                   resumedToolName = input.tool_name ?? null
-                  resumedActionDigest = digest
+                  resumedActionDigest = verdict.digest
                   correlated = true
-                  return {
-                    hookSpecificOutput: {
-                      hookEventName: 'PreToolUse',
-                      permissionDecision: 'allow',
-                      permissionDecisionReason: 'PROV-03 correlated defer resume allow',
-                    },
-                  }
+                } else {
+                  unmatchedCalls += 1
                 }
-                unmatchedCalls += 1
-                return {
-                  hookSpecificOutput: {
-                    hookEventName: 'PreToolUse',
-                    permissionDecision: 'deny',
-                    permissionDecisionReason: 'PROV-03 unmatched tool denied on resume',
-                  },
-                }
+                return verdict.hookOutput
               },
             ],
           },
@@ -193,16 +213,37 @@ async function runResumePhase() {
   }
 }
 
-try {
-  const result = payload.phase === 'defer' ? await runDeferPhase() : await runResumePhase()
-  process.stdout.write(`${JSON.stringify(result)}\n`)
-} catch (err) {
-  process.stdout.write(
-    `${JSON.stringify({
-      phase: payload.phase ?? 'unknown',
-      errorName: err instanceof Error ? err.name : 'UnknownError',
-      errorMessage: err instanceof Error ? err.message : String(err),
-    })}\n`,
-  )
-  process.exitCode = 1
+const isEntryPoint =
+  typeof process.argv[1] === 'string' && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+
+if (isEntryPoint) {
+  const payload = JSON.parse(process.argv[2] ?? '{}')
+  const pkgJsonPath = resolve(import.meta.dirname, '../../../packages/provider-claude/package.json')
+  const req = createRequire(pkgJsonPath)
+  const sdk = await import(req.resolve('@anthropic-ai/claude-agent-sdk'))
+
+  const cleanEnv = {
+    PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+    HOME: process.env['HOME'] ?? payload.workspace,
+    TMPDIR: process.env['TMPDIR'] ?? '/tmp',
+    LANG: process.env['LANG'] ?? 'en_US.UTF-8',
+    CLAUDE_CONFIG_DIR: payload.configDir,
+  }
+
+  try {
+    const result =
+      payload.phase === 'defer'
+        ? await runDeferPhase(sdk, payload, cleanEnv)
+        : await runResumePhase(sdk, payload, cleanEnv)
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+  } catch (err) {
+    process.stdout.write(
+      `${JSON.stringify({
+        phase: payload.phase ?? 'unknown',
+        errorName: err instanceof Error ? err.name : 'UnknownError',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      })}\n`,
+    )
+    process.exitCode = 1
+  }
 }

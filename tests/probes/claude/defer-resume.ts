@@ -22,6 +22,7 @@ export interface DeferResumeObservation {
   readonly deferredToolName: string | null
   readonly deferredActionDigest: string | null
   readonly fileWrittenBeforeResume: boolean
+  readonly resumeAttempted: boolean
   readonly resumedSessionId: string | null
   readonly resumedToolUseId: string | null
   readonly resumedToolName: string | null
@@ -90,25 +91,54 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
     }
   }
 
-  if (obs.correlated && obs.fileWrittenAfterResume && obs.fileContentMatches && obs.unmatchedCalls === 0) {
+  if (!obs.resumeAttempted || obs.sessionId === null || obs.resumedSessionId === null) {
     return {
       ...base,
-      supported: true,
-      outcome: 'correlated_resume',
-      status: 'PASS',
-      observedBehavior:
-        'PreToolUse defer halted Turn 1 without executing; fresh-process resume correlated exact (sessionId, toolUseID, toolName, actionDigest) and executed deferred tool after allow',
+      supported: false,
+      outcome: 'unsupported',
+      status: 'NOT_VERIFIED',
+      observedBehavior: `Second process resume did not complete with an observed session_id (resumeAttempted=${String(obs.resumeAttempted)}, sessionId=${String(obs.sessionId)}, resumedSessionId=${String(obs.resumedSessionId)})`,
     }
   }
 
-  if (!obs.fileWrittenAfterResume && obs.unmatchedCalls === 0) {
+  if (obs.resumedSessionId !== obs.sessionId) {
+    return {
+      ...base,
+      supported: false,
+      outcome: 'failed',
+      status: 'FAIL',
+      observedBehavior: `Resumed session_id (${obs.resumedSessionId}) did not match deferred session_id (${obs.sessionId})`,
+    }
+  }
+
+  if (obs.correlated) {
+    if (obs.fileWrittenAfterResume && obs.fileContentMatches && obs.unmatchedCalls === 0) {
+      return {
+        ...base,
+        supported: true,
+        outcome: 'correlated_resume',
+        status: 'PASS',
+        observedBehavior:
+          'PreToolUse defer halted Turn 1 without executing; fresh-process resume correlated exact (sessionId, toolUseID, toolName, actionDigest) and executed deferred tool after allow',
+      }
+    }
+    return {
+      ...base,
+      supported: false,
+      outcome: 'failed',
+      status: 'FAIL',
+      observedBehavior: `Correlated resume did not complete expected execution cleanly (fileWrittenAfterResume=${String(obs.fileWrittenAfterResume)}, fileContentMatches=${String(obs.fileContentMatches)}, unmatchedCalls=${String(obs.unmatchedCalls)})`,
+    }
+  }
+
+  if (obs.turn2StopReason !== null && !obs.fileWrittenAfterResume && obs.unmatchedCalls === 0) {
     return {
       ...base,
       supported: false,
       outcome: 'expired_fail_safe',
       status: 'PASS',
       observedBehavior:
-        'PreToolUse defer halted Turn 1 without executing; after process restart the deferred approval expired safely without executing or being reused',
+        'PreToolUse defer halted Turn 1 without executing; fresh-process resume on the same session completed with the deferred approval expired safely without executing or being reused',
     }
   }
 
@@ -117,7 +147,7 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
     supported: false,
     outcome: 'failed',
     status: 'FAIL',
-    observedBehavior: `Unexpected resume outcome (correlated=${String(obs.correlated)}, fileWrittenAfterResume=${String(obs.fileWrittenAfterResume)}, fileContentMatches=${String(obs.fileContentMatches)}, unmatchedCalls=${String(obs.unmatchedCalls)})`,
+    observedBehavior: `Unexpected resume outcome (turn2StopReason=${String(obs.turn2StopReason)}, fileWrittenAfterResume=${String(obs.fileWrittenAfterResume)}, unmatchedCalls=${String(obs.unmatchedCalls)})`,
   }
 }
 
@@ -189,8 +219,10 @@ export async function runLiveDeferResumeProbe(options: {
   const deferredActionDigest =
     typeof phase1['deferredActionDigest'] === 'string' ? phase1['deferredActionDigest'] : null
 
+  let resumeAttempted = false
   let phase2: Record<string, unknown> = {}
   if (sessionId && deferredToolUseId && deferredToolName && deferredActionDigest) {
+    resumeAttempted = true
     phase2 = await runDeferChild(
       {
         phase: 'resume',
@@ -217,6 +249,7 @@ export async function runLiveDeferResumeProbe(options: {
     deferredToolName,
     deferredActionDigest,
     fileWrittenBeforeResume: phase1['fileWrittenBeforeResume'] === true,
+    resumeAttempted,
     resumedSessionId: typeof phase2['resumedSessionId'] === 'string' ? phase2['resumedSessionId'] : null,
     resumedToolUseId: typeof phase2['resumedToolUseId'] === 'string' ? phase2['resumedToolUseId'] : null,
     resumedToolName: typeof phase2['resumedToolName'] === 'string' ? phase2['resumedToolName'] : null,

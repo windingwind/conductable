@@ -209,7 +209,7 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     }
   })
 
-  it('classifies defer/resume observations without assumptions (correlated_resume, expired_fail_safe, unsupported, failed)', () => {
+  it('classifies defer/resume observations without assumptions (correlated_resume, expired_fail_safe, unsupported, failed)', async () => {
     const base = {
       sessionId: 'sess-1',
       preToolUseSawWrite: true,
@@ -219,6 +219,7 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
       deferredToolName: 'Write',
       deferredActionDigest: 'digest_1',
       fileWrittenBeforeResume: false,
+      resumeAttempted: true,
       resumedSessionId: 'sess-1',
       resumedToolUseId: 'toolu_1',
       resumedToolName: 'Write',
@@ -252,6 +253,8 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
       turn1StopReason: 'end_turn',
       turn1TerminalReason: 'tool_deferred_unavailable',
       deferredToolUseId: null,
+      resumeAttempted: false,
+      resumedSessionId: null,
       resumedToolUseId: null,
       correlated: false,
       fileWrittenAfterResume: false,
@@ -261,12 +264,98 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     expect(unsupported.supported).toBe(false)
     expect(unsupported.status).toBe('NOT_VERIFIED')
 
+    // Negative controls: skipped resume or missing resumedSessionId must NEVER pass as expired_fail_safe.
+    const skippedResume = evaluateDeferResumeObservation({
+      ...base,
+      sessionId: null,
+      resumeAttempted: false,
+      resumedSessionId: null,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(skippedResume.status).toBe('NOT_VERIFIED')
+
+    const nullResumedSession = evaluateDeferResumeObservation({
+      ...base,
+      resumedSessionId: null,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(nullResumedSession.status).toBe('NOT_VERIFIED')
+
+    // Mismatched resumed session_id or failed correlated execution must FAIL.
+    const mismatchedSession = evaluateDeferResumeObservation({
+      ...base,
+      resumedSessionId: 'sess-other',
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(mismatchedSession.status).toBe('FAIL')
+
+    const failedCorrelatedExec = evaluateDeferResumeObservation({
+      ...base,
+      correlated: true,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(failedCorrelatedExec.status).toBe('FAIL')
+
     const leakedExecution = evaluateDeferResumeObservation({
       ...base,
       fileWrittenBeforeResume: true,
     })
     expect(leakedExecution.outcome).toBe('failed')
     expect(leakedExecution.status).toBe('FAIL')
+
+    // Verify actual resume PreToolUse hook decision denies missing or mismatched session_id even when tool/digest match.
+    const childMod = (await import('./defer-resume-child.mjs')) as {
+      decideResumePreToolUse(
+        input: { session_id?: string; tool_name: string; tool_input: Record<string, unknown> },
+        toolUseID: string,
+        expected: {
+          sessionId: string
+          deferredToolUseId: string
+          deferredToolName: string
+          deferredActionDigest: string
+        },
+      ): { allowed: boolean; hookOutput: { hookSpecificOutput: { permissionDecision: string } } }
+    }
+    const toolInput = { file_path: '/tmp/a.txt', content: 'ok' }
+    const digest = computeActionDigest('Write', toolInput)
+    const expected = {
+      sessionId: 's1',
+      deferredToolUseId: 'toolu_1',
+      deferredToolName: 'Write',
+      deferredActionDigest: digest,
+    }
+    const wrongSession = childMod.decideResumePreToolUse(
+      { session_id: 'other', tool_name: 'Write', tool_input: toolInput },
+      'toolu_1',
+      expected,
+    )
+    expect(wrongSession.allowed).toBe(false)
+    expect(wrongSession.hookOutput.hookSpecificOutput.permissionDecision).toBe('deny')
+
+    const missingSession = childMod.decideResumePreToolUse(
+      { tool_name: 'Write', tool_input: toolInput },
+      'toolu_1',
+      expected,
+    )
+    expect(missingSession.allowed).toBe(false)
+    expect(missingSession.hookOutput.hookSpecificOutput.permissionDecision).toBe('deny')
+
+    const exactMatch = childMod.decideResumePreToolUse(
+      { session_id: 's1', tool_name: 'Write', tool_input: toolInput },
+      'toolu_1',
+      expected,
+    )
+    expect(exactMatch.allowed).toBe(true)
+    expect(exactMatch.hookOutput.hookSpecificOutput.permissionDecision).toBe('allow')
   })
 })
 
