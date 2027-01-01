@@ -891,6 +891,7 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
         await grantGate
         return `grant_sf_${grantCalls}` as GrantId
       },
+      revokeTaskGrant: async () => {},
     })
     try {
       const principal: AccessPrincipalV1 = {
@@ -1026,6 +1027,178 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       runtimeWithoutDelivery.dispose()
       runtimeWithDelivery.dispose()
       db.close()
+    }
+  })
+
+  it('regression: delegate requires revokeTaskGrant before issuance and persists durable grant.revoke outbox on failed compensation', async () => {
+    const db = openCoordinationDb(':memory:')
+    const repository = new CoordinationRepository(db)
+    let issuedCount = 0
+    const principal: AccessPrincipalV1 = {
+      subject: {
+        kind: 'participant',
+        participantId: 'lead-comp' as ParticipantId,
+        endpointRef: 'ep:lead-comp' as never,
+        bindingId: 'bind:lead-comp' as never,
+        epoch: 1,
+        ingressId: 'test-ingress' as never,
+      },
+      namespace: 'ns:lead-comp' as IdentityNamespace,
+      check: () => ok(undefined),
+      authorize: async () => ok(undefined),
+      onInvalidated: () => () => {},
+    }
+
+    // Part A: without revokeTaskGrant, delegate refuses to issue a grant (fail closed).
+    const noRevokeRuntime = createCoordinationRuntime({
+      repository,
+      issueTaskGrant: async () => {
+        issuedCount += 1
+        return `grant_no_revoke_${issuedCount}` as GrantId
+      },
+    })
+    try {
+      const client = noRevokeRuntime.viewProvider.open(principal)
+      const created = await client.command('createTask', {
+        requestId: asRequestId('comp-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Compensation durability task',
+        goal: 'Never strand grants',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const taskId = created.value.data.id
+
+      const refused = await client.command('delegate', {
+        requestId: asRequestId('comp-del-no-revoker'),
+        taskId,
+        participantId: 'ext-comp' as ParticipantId,
+        grantExpiresAt: new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp,
+        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+      })
+      expect(!refused.ok && refused.error.code).toBe('UNAVAILABLE')
+      expect(issuedCount).toBe(0)
+
+      // Part B: DB insert fails + immediate revoke throws -> durable grant.revoke outbox row retained and later drained.
+      db.exec(`CREATE TRIGGER abort_assignment_insert BEFORE INSERT ON assignments
+               BEGIN SELECT RAISE(ABORT, 'simulated assignment insert failure'); END;`)
+      let failRevoke = true
+      const revokedGrants: GrantId[] = []
+      const compRuntime = createCoordinationRuntime({
+        repository,
+        issueTaskGrant: async () => {
+          issuedCount += 1
+          return `grant_comp_${issuedCount}` as GrantId
+        },
+        revokeTaskGrant: async ({ grantId }) => {
+          if (failRevoke) throw new Error('temporary org outage')
+          revokedGrants.push(grantId)
+        },
+      })
+      try {
+        const compClient = compRuntime.viewProvider.open(principal)
+        const failedDel = await compClient.command('delegate', {
+          requestId: asRequestId('comp-del-abort'),
+          taskId,
+          participantId: 'ext-comp' as ParticipantId,
+          grantExpiresAt: new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp,
+          grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+        })
+        expect(!failedDel.ok && failedDel.error.code).toBe('UNAVAILABLE')
+        expect(issuedCount).toBe(1)
+        const pending = repository.listPendingOutbox()
+        expect(pending).toHaveLength(1)
+        expect(pending[0]?.kind).toBe('grant.revoke')
+        expect(pending[0]?.payload['grantId']).toBe('grant_comp_1')
+
+        // Once revokeTaskGrant recovers, processOutboxOnce completes cleanup.
+        failRevoke = false
+        expect(await compRuntime.processOutboxOnce()).toBe('processed')
+        expect(revokedGrants).toEqual(['grant_comp_1'])
+        expect(repository.listPendingOutbox()).toHaveLength(0)
+      } finally {
+        compRuntime.dispose()
+      }
+    } finally {
+      noRevokeRuntime.dispose()
+      db.close()
+    }
+  })
+
+  it('regression: null or non-object command and query inputs return ResultV1 INVALID without throwing', async () => {
+    const h = makeTestHarness()
+    try {
+      const lead = h.openClient('lead-1')
+      const rStart = await lead.client.command('startRun', null as never)
+      const rDel = await lead.client.command('delegate', null as never)
+      const rClaim = await lead.client.command('claimAssignment', null as never)
+      const rLease = await lead.client.query('getSessionLease', null as never)
+      expect(!rStart.ok && rStart.error.code).toBe('INVALID')
+      expect(!rDel.ok && rDel.error.code).toBe('INVALID')
+      expect(!rClaim.ok && rClaim.error.code).toBe('INVALID')
+      expect(!rLease.ok && rLease.error.code).toBe('INVALID')
+    } finally {
+      h.close()
+    }
+  })
+
+  it('regression: recordAttemptOutcome rejects state running with INVALID and keeps the active lease intact', async () => {
+    const h = makeTestHarness()
+    try {
+      const lead = h.openClient('lead-1')
+      const created = await lead.client.command('createTask', {
+        requestId: asRequestId('runstate-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Outcome state validation',
+        goal: 'Reject non-terminal running state',
+        mode: 'collaborative',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const a1 = await lead.client.command('claimAssignment', {
+        requestId: asRequestId('runstate-claim-1'),
+        taskId: created.value.data.id,
+      })
+      const a2 = await lead.client.command('claimAssignment', {
+        requestId: asRequestId('runstate-claim-2'),
+        taskId: created.value.data.id,
+      })
+      expect(a1.ok && a2.ok).toBe(true)
+      if (!a1.ok || !a2.ok) return
+      const run1 = await lead.client.command('startRun', {
+        requestId: asRequestId('runstate-start-1'),
+        assignmentId: a1.value.data.id,
+        sessionRef: SESS_A,
+        maxAttempts: 2,
+        reason: 'active run',
+      })
+      expect(run1.ok).toBe(true)
+      if (!run1.ok) return
+
+      const invalidOutcome = await lead.client.command('recordAttemptOutcome', {
+        requestId: asRequestId('runstate-bad-outcome'),
+        attemptId: run1.value.data.attempt.id,
+        state: 'running' as never,
+        reason: 'illegal outcome state',
+      })
+      expect(!invalidOutcome.ok && invalidOutcome.error.code).toBe('INVALID')
+
+      // Original active lease must still be held so no second run can lease SESS_A.
+      const lease = await lead.client.query('getSessionLease', { sessionRef: SESS_A })
+      expect(lease.ok && lease.value?.attemptId).toBe(run1.value.data.attempt.id)
+      const dupRun = await lead.client.command('startRun', {
+        requestId: asRequestId('runstate-start-2'),
+        assignmentId: a2.value.data.id,
+        sessionRef: SESS_A,
+        maxAttempts: 1,
+        reason: 'must conflict with intact lease',
+      })
+      expect(!dupRun.ok && dupRun.error.code).toBe('CONFLICT')
+    } finally {
+      h.close()
     }
   })
 })

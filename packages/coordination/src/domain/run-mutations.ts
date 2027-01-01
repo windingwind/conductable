@@ -173,10 +173,17 @@ export function mutateAttachTurn(
   return updated
 }
 
+const VALID_ATTEMPT_OUTCOMES = new Set<RecordAttemptOutcomeInputV1['state']>([
+  'completed',
+  'failed',
+  'cancelled',
+  'in-doubt',
+])
+
 /**
  * Records an outcome ONLY on the current active `running` attempt with a matching active lease.
- * Rejects late outcomes on superseded or restart-fenced (`in-doubt`) attempts with `CONFLICT`.
- * Never transitions `TaskRecordV1.state` to `completed` (spec p.27).
+ * Rejects invalid outcome states with `INVALID` and late outcomes on superseded or restart-fenced
+ * (`in-doubt`) attempts with `CONFLICT`. Never transitions `TaskRecordV1.state` to `completed` (spec p.27).
  */
 export function mutateRecordAttemptOutcome(
   host: RunMutationHost,
@@ -184,6 +191,9 @@ export function mutateRecordAttemptOutcome(
   now: IsoTimestamp,
   emit: (payload: CoordinationEventPayload) => void,
 ): AttemptRecordV1 {
+  if (!VALID_ATTEMPT_OUTCOMES.has(input.state)) {
+    throw new CoordinationError('INVALID', 'recordAttemptOutcome.state must be completed, failed, cancelled, or in-doubt')
+  }
   const attempt = host.getAttempt(input.attemptId)
   if (!attempt) throw new CoordinationError('NOT_FOUND', 'attempt not found')
   const run = host.getRun(attempt.runId)

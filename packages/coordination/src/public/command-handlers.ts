@@ -331,6 +331,14 @@ async function handleDelegate(
       }
     }
     if (options.issueTaskGrant) {
+      if (!options.revokeTaskGrant) {
+        return fail(
+          conductableError(
+            'UNAVAILABLE',
+            'cannot issue cross-team task grant without a configured revokeTaskGrant cleanup handler',
+          ),
+        )
+      }
       grantId = await options.issueTaskGrant({
         delegator: principal,
         idempotencyKey: `${ledger.namespace}:${ledger.requestId}`,
@@ -346,12 +354,23 @@ async function handleDelegate(
   try {
     return ok(repository.delegate(ledger, cmd, grantId))
   } catch (err) {
-    // Compensate so a failed DB commit never strands an externally issued grant.
-    if (grantId && options.revokeTaskGrant) {
-      try {
-        await options.revokeTaskGrant({ grantId, taskId: task.id })
-      } catch {
-        // Best-effort compensation; grant expiry bounds exposure.
+    // Compensate immediately; if revocation fails, persist a durable grant.revoke outbox row for retry.
+    if (grantId) {
+      let revoked = false
+      if (options.revokeTaskGrant) {
+        try {
+          await options.revokeTaskGrant({ grantId, taskId: task.id })
+          revoked = true
+        } catch {
+          revoked = false
+        }
+      }
+      if (!revoked) {
+        try {
+          repository.enqueueGrantRevoke(task.id, grantId)
+        } catch {
+          // If SQLite itself is unavailable, the original error still surfaces to the caller.
+        }
       }
     }
     throw err

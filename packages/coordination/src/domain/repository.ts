@@ -383,6 +383,13 @@ export class CoordinationRepository {
     completeOutboxRow(this.db, outboxId, reportId)
   }
 
+  /** Durably enqueues a `grant.revoke` cleanup row when immediate grant compensation fails. */
+  enqueueGrantRevoke(taskId: TaskId, grantId: GrantId): void {
+    withTransaction(this.db, () => {
+      this.enqueueOutbox('grant.revoke', taskId, { grantId, taskId }, nowIsoTimestamp())
+    })
+  }
+
   private commitCommand<T>(
     ledger: LedgerContext,
     mutate: (now: IsoTimestamp, emit: (payload: CoordinationEventPayload) => void) => T,

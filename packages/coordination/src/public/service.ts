@@ -43,7 +43,11 @@ import { CoordinationError } from '../infra/sqlite.js'
 import { executeCoordinationCommand, executeCoordinationQuery } from './command-handlers.js'
 import { snapshotCommandInput, snapshotQueryInput } from './input-snapshots.js'
 
-/** Callback invoked by `delegate` to issue a task-scoped cross-team grant in `@conductable/organization`. */
+/**
+ * Callback invoked by `delegate` to issue a task-scoped cross-team grant in `@conductable/organization`.
+ * Implementations MUST issue the grant through the forwarded `delegator` principal so organization
+ * authority and expiry-cap policies apply.
+ */
 export type IssueTaskGrantFn = (input: {
   /** Authenticated delegator principal so organization enforces delegator scope/expiry bounds. */
   readonly delegator: AccessPrincipalV1
