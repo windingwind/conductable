@@ -727,7 +727,7 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
       try {
         d()
       } catch {
-        // Continue cleanup.
+        // Best-effort teardown (T-L7-03): continue releasing remaining disposers, brokers, and SQLite handles.
       }
     }
     if (agentTools) await agentTools.close()
