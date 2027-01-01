@@ -15,12 +15,14 @@ import { CodexRuntimeProvider } from './public/codex-provider.js'
 
 export { CodexRuntimeProvider, type CodexProviderOptions } from './public/codex-provider.js'
 export {
-  adaptProviderToDecisionSessionPort,
   adaptSessionClientToDecisionSessionPort,
   createCodexDecisionBridge,
+  deriveStableExpiresAt,
   deterministicCodexApplyRequestId,
   deterministicCodexRequestDecisionId,
   mapCodexPendingRequestToDecisionInput,
+  type CodexApplyDispatchResult,
+  type CodexApproverApplyPort,
   type CodexDecisionApplyOutcome,
   type CodexDecisionBridge,
   type CodexDecisionBridgeOptions,

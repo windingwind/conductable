@@ -28,17 +28,54 @@ import {
 } from '@conductable/api-v1/coordination'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import {
+  asNativeSessionId,
   asProviderInstanceId,
+  makeSessionRef,
   type RequestDecisionV1,
   type RuntimeEventV1,
+  type RuntimeProviderV1,
+  type SessionClientV1,
+  type SessionCommandReceiptV1,
 } from '@conductable/api-v1/session'
 import type { CodexTransport } from '../infra/app-server-client.js'
 import {
-  adaptProviderToDecisionSessionPort,
+  adaptSessionClientToDecisionSessionPort,
   createCodexDecisionBridge,
+  deriveStableExpiresAt,
+  deterministicCodexApplyRequestId,
+  type CodexApproverApplyPort,
   type CodexDecisionCoordinationPort,
+  type CodexDecisionSessionPort,
 } from './codex-decision-bridge.js'
 import { CodexRuntimeProvider } from './codex-provider.js'
+
+/** Test-only adapter wrapping a local `CodexRuntimeProvider` with an explicit approver-revocation check. */
+function makeTestProviderPort(
+  provider: RuntimeProviderV1,
+  isApproverActive: () => boolean = () => true,
+): CodexDecisionSessionPort {
+  return {
+    subscribe: (listener) => provider.subscribe(listener),
+    async resolveRequest(input) {
+      if (!isApproverActive()) return fail(conductableError('FORBIDDEN', 'Approver binding revoked'))
+      const receipt = await provider.execute(input.sessionRef, {
+        kind: 'resolveRequest',
+        requestId: input.requestId,
+        nativeRequestId: input.nativeRequestId,
+        actionDigest: input.actionDigest,
+        generation: input.generation,
+        decision: input.decision,
+      })
+      if (receipt.status === 'rejected') {
+        return fail(receipt.error ?? conductableError('CONFLICT', 'Provider rejected resolveRequest'))
+      }
+      return ok({
+        state: receipt.status === 'in-doubt' ? 'in-doubt' : 'completed',
+        receipt,
+      })
+    },
+  }
+}
 
 const SCOPE_ID = 'scope:team-a' as ScopeId
 const REQUESTER_ID = 'participant:codex-worker' as ParticipantId
@@ -106,25 +143,41 @@ function createFakeCodexServer() {
           const turnId = `turn-${nextTurn++}`
           send({ id, result: { turn: { id: turnId, items: [], status: 'inProgress', error: null } } })
           const srvId = nextServerReqId++
-          send({
-            method: 'mcpServer/elicitation/request',
-            id: srvId,
-            params: {
-              threadId,
-              turnId,
-              serverName: 'conductable',
-              environmentId: null,
-              mode: 'form',
-              _meta: {
-                codex_approval_kind: 'mcp_tool_call',
-                persist: ['session'],
-                tool_name: 'conductable_send_message',
-                tool_params: { to: 'participant-b', body: 'DECISION-BODY' },
+          const text = Array.isArray(params['input'])
+            ? (params['input'] as Array<{ text?: string }>).map((p) => p.text ?? '').join('\n')
+            : ''
+          if (text.includes('ASK_QUESTION')) {
+            send({
+              method: 'item/tool/requestUserInput',
+              id: srvId,
+              params: {
+                threadId,
+                turnId,
+                itemId: `item-${turnId}`,
+                questions: [{ id: 'q-1', header: 'Confirm', question: 'Proceed?', options: null }],
               },
-              message: 'Allow conductable_send_message?',
-              requestedSchema: { type: 'object', properties: {} },
-            },
-          })
+            })
+          } else {
+            send({
+              method: 'mcpServer/elicitation/request',
+              id: srvId,
+              params: {
+                threadId,
+                turnId,
+                serverName: 'conductable',
+                environmentId: null,
+                mode: 'form',
+                _meta: {
+                  codex_approval_kind: 'mcp_tool_call',
+                  persist: ['session'],
+                  tool_name: 'conductable_send_message',
+                  tool_params: { to: 'participant-b', body: 'DECISION-BODY' },
+                },
+                message: 'Allow conductable_send_message?',
+                requestedSchema: { type: 'object', properties: {} },
+              },
+            })
+          }
         } else {
           send({ id, result: {} })
         }
@@ -267,15 +320,19 @@ async function waitFor<T>(fn: () => T | undefined, timeoutMs = 2_000): Promise<T
 
 describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
   it('maps Codex approval -> requestDecision -> respondDecision(approved/denied) -> applies back to turn idempotently and fenced by revision', async () => {
+    const providerId = asProviderInstanceId('codex:dec-roundtrip')
     const fakeServer = createFakeCodexServer()
     const provider = new CodexRuntimeProvider({
-      providerInstanceId: asProviderInstanceId('codex:dec-roundtrip'),
+      providerInstanceId: providerId,
       createTransport: fakeServer.createTransport,
     })
+    const port = makeTestProviderPort(provider)
     const coord = createFakeCoordination()
     const bridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
       coordination: coord.port,
-      session: adaptProviderToDecisionSessionPort(provider),
+      session: port,
+      resolveApproverApplyPort: () => ok(port),
       scopeId: SCOPE_ID,
       defaultExpiresAt: () => FUTURE_EXPIRY,
       now: () => BASE_TIME,
@@ -288,12 +345,13 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     const ref = (await provider.create({ requestId: asRequestId('dec-c-1') })).data?.sessionRef
     if (!ref) throw new Error('expected ref')
 
-    // 1. Approved round trip
+    // 1. Approved round trip (canonical apply_v1_<decisionId>_r<revision> key)
     await provider.execute(ref, { kind: 'send', requestId: asRequestId('dec-s-1'), content: 'run tool' })
     const openedDec = await waitFor(() => Array.from(coord.decisions.values())[0])
     expect(openedDec.status).toBe('pending')
     expect(openedDec.domain).toBe('conductable_send_message')
     expect(openedDec.sessionGeneration).toBe(1)
+    expect(deterministicCodexApplyRequestId(openedDec.id, 2)).toBe(`apply_v1_${openedDec.id}_r2`)
 
     const decided = coord.decide(openedDec.id, 'approved', { action: 'approve', decisionId: openedDec.id })
     await waitFor(() => events.find((e) => e.kind === 'turn.completed'))
@@ -323,16 +381,22 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     await provider.dispose()
   })
 
-  it('never auto-approves expired, cancelled, pending, or in-doubt decisions', async () => {
+  it('never auto-approves expired (incl. timezone offsets), cancelled, pending, in-doubt, revoked/not-applied, or foreign-provider decisions', async () => {
+    const providerId = asProviderInstanceId('codex:dec-never-auto')
     const fakeServer = createFakeCodexServer()
     const provider = new CodexRuntimeProvider({
-      providerInstanceId: asProviderInstanceId('codex:dec-never-auto'),
+      providerInstanceId: providerId,
       createTransport: fakeServer.createTransport,
     })
+    let approverActive = true
+    const port = makeTestProviderPort(provider, () => approverActive)
     const coord = createFakeCoordination()
     const bridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
       coordination: coord.port,
-      session: adaptProviderToDecisionSessionPort(provider),
+      session: port,
+      resolveApproverApplyPort: (): ResultV1<CodexApproverApplyPort> =>
+        approverActive ? ok(port) : fail(conductableError('FORBIDDEN', 'Approver binding revoked')),
       scopeId: SCOPE_ID,
       defaultExpiresAt: () => FUTURE_EXPIRY,
       now: () => BASE_TIME,
@@ -344,13 +408,22 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     await provider.execute(ref, { kind: 'send', requestId: asRequestId('na-s-1'), content: 'run tool' })
     const base = await waitFor(() => Array.from(coord.decisions.values())[0])
 
+    const foreignRef = makeSessionRef(asProviderInstanceId('claude:other'), asNativeSessionId('foreign-1'))
     const cases: readonly DecisionV1[] = [
       { ...base, status: 'pending', applyState: 'not-applied' },
       { ...base, status: 'expired', applyState: 'not-applied', decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'cancelled', applyState: 'not-applied', decision: { action: 'approve', decisionId: base.id } },
+      // Revoked-approver decision fenced by coordination (#129): status='approved' with applyState='not-applied'.
+      { ...base, status: 'approved', applyState: 'not-applied', decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'in-doubt', decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'applied', decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'pending', expiresAt: PAST_EXPIRY, decision: { action: 'approve', decisionId: base.id } },
+      // Non-Z offset timestamps: 13:00+02:00 (11:00Z < 12:00Z), 14:00+02:00 (12:00Z === 12:00Z), and invalid date.
+      { ...base, status: 'approved', applyState: 'pending', expiresAt: '2027-01-01T13:00:00+02:00' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
+      { ...base, status: 'approved', applyState: 'pending', expiresAt: '2027-01-01T14:00:00+02:00' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
+      { ...base, status: 'approved', applyState: 'pending', expiresAt: 'not-a-timestamp' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
+      // Foreign providerInstanceId must be skipped.
+      { ...base, target: foreignRef, status: 'approved', applyState: 'pending', decision: { action: 'approve', decisionId: base.id } },
     ]
 
     for (const candidate of cases) {
@@ -358,6 +431,39 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
       expect(res.ok).toBe(true)
       if (res.ok) expect(res.value.kind).toBe('skipped')
     }
+
+    // Status/action mismatch (denied carrying approve) and nested decisionId mismatch fail with CONFLICT.
+    const deniedWithApprove = await bridge.applyDecision({
+      ...base,
+      revision: asRevision(2),
+      status: 'denied',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: base.id },
+    })
+    expect(deniedWithApprove.ok).toBe(false)
+    if (!deniedWithApprove.ok) expect(deniedWithApprove.error.code).toBe('CONFLICT')
+
+    const wrongNestedId = await bridge.applyDecision({
+      ...base,
+      revision: asRevision(2),
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: asDecisionId('dec-other') },
+    })
+    expect(wrongNestedId.ok).toBe(false)
+    if (!wrongNestedId.ok) expect(wrongNestedId.error.code).toBe('CONFLICT')
+
+    // Revoked approver principal at apply time fails with FORBIDDEN and sends zero wire responses.
+    approverActive = false
+    const revokedRes = await bridge.applyDecision({
+      ...base,
+      revision: asRevision(2),
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: base.id },
+    })
+    expect(revokedRes.ok).toBe(false)
+    if (!revokedRes.ok) expect(revokedRes.error.code).toBe('FORBIDDEN')
     expect(fakeServer.serverResponses).toHaveLength(0)
 
     bridge.dispose()
@@ -365,15 +471,19 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
   })
 
   it('fences volatile native approvals across Codex App Server restart (never pretends approval survives restart)', async () => {
+    const providerId = asProviderInstanceId('codex:dec-restart')
     const fakeServer = createFakeCodexServer()
     const provider = new CodexRuntimeProvider({
-      providerInstanceId: asProviderInstanceId('codex:dec-restart'),
+      providerInstanceId: providerId,
       createTransport: fakeServer.createTransport,
     })
+    const port = makeTestProviderPort(provider)
     const coord = createFakeCoordination()
     const bridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
       coordination: coord.port,
-      session: adaptProviderToDecisionSessionPort(provider),
+      session: port,
+      resolveApproverApplyPort: () => ok(port),
       scopeId: SCOPE_ID,
       defaultExpiresAt: () => FUTURE_EXPIRY,
       now: () => BASE_TIME,
@@ -424,6 +534,181 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     expect(fakeServer.serverResponses).toHaveLength(0)
 
     bridge.dispose()
+    await provider.dispose()
+  })
+
+  it('propagates wrong-digest rejection without caching success, fences fingerprint mismatches, supports question answers, isolates multi-provider disconnects, preserves SessionClient states, and reports listener Result errors', async () => {
+    const providerId = asProviderInstanceId('codex:dec-hardened')
+    const otherProviderId = asProviderInstanceId('codex:other-instance')
+    const fakeServer = createFakeCodexServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: providerId,
+      createTransport: fakeServer.createTransport,
+    })
+    const listeners = new Set<(ev: RuntimeEventV1) => void>()
+    const providerSub = provider.subscribe((ev) => {
+      for (const l of listeners) l(ev)
+    })
+    const port: CodexDecisionSessionPort = {
+      subscribe(l) {
+        listeners.add(l)
+        return () => listeners.delete(l)
+      },
+      resolveRequest: makeTestProviderPort(provider).resolveRequest,
+    }
+    const coord = createFakeCoordination()
+    const bridgeErrors: Array<{ phase: string; err: unknown }> = []
+    const bridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: port,
+      resolveApproverApplyPort: () => ok(port),
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (pending) => deriveStableExpiresAt(pending, 300_000),
+      now: () => BASE_TIME,
+      onError: (phase, err) => bridgeErrors.push({ phase, err }),
+    })
+
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('h-c-1') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    // 1. Multi-provider disconnect isolation: disconnecting another provider does NOT close our live request.
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('h-s-1'), content: 'run tool' })
+    const opened = await waitFor(() => Array.from(coord.decisions.values())[0])
+    for (const l of listeners) {
+      l({
+        kind: 'provider.connectivity',
+        providerInstanceId: otherProviderId,
+        connectivity: 'disconnected',
+        reason: 'other-provider-down',
+        generation: 1,
+        sequence: 999,
+        occurredAt: BASE_TIME,
+        source: 'native-event',
+        confidence: 'authoritative',
+      })
+    }
+
+    // 2. Wrong actionDigest rejection propagates CONFLICT and is NOT cached as applied.
+    const badDigestRes = await bridge.applyDecision({
+      ...opened,
+      revision: asRevision(2),
+      actionDigest: 'sha256:wrong-digest',
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: opened.id },
+    })
+    expect(badDigestRes.ok).toBe(false)
+    if (!badDigestRes.ok) expect(badDigestRes.error.code).toBe('CONFLICT')
+    expect(fakeServer.serverResponses).toHaveLength(0)
+
+    // Corrected digest at the same revision now succeeds.
+    const goodDecision: DecisionV1 = {
+      ...opened,
+      revision: asRevision(2),
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: opened.id },
+    }
+    const okRes = await bridge.applyDecision(goodDecision)
+    expect(okRes.ok).toBe(true)
+    if (okRes.ok) expect(okRes.value.kind).toBe('applied')
+    expect(fakeServer.serverResponses).toHaveLength(1)
+
+    // 3. Replay with mutated digest at the same revision fails with CONFLICT (fingerprint mismatch).
+    const mutatedReplay = await bridge.applyDecision({ ...goodDecision, actionDigest: 'sha256:mutated' })
+    expect(mutatedReplay.ok).toBe(false)
+    if (!mutatedReplay.ok) expect(mutatedReplay.error.code).toBe('CONFLICT')
+
+    // 4. Valid question answer flow (item/tool/requestUserInput).
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('h-s-2'), content: 'ASK_QUESTION' })
+    const qOpened = await waitFor(() => Array.from(coord.decisions.values())[1])
+    coord.decide(qOpened.id, 'approved', { action: 'answer', answer: '42', decisionId: qOpened.id })
+    await waitFor(() => (fakeServer.serverResponses.length >= 2 ? true : undefined))
+    expect(fakeServer.serverResponses[1]?.['result']).toEqual({ answers: { 'q-1': { answers: ['42'] } } })
+
+    // 5. SessionClientV1 adapter preserves reserved/dispatched (pending), in-doubt, failed, and completed.
+    const states: readonly SessionCommandReceiptV1['state'][] = ['reserved', 'dispatched', 'in-doubt', 'failed', 'completed']
+    let stateIdx = 0
+    const fakeSessionClient = {
+      subscribe: () => () => {},
+      async command() {
+        const state = states[stateIdx++] ?? 'completed'
+        return ok({
+          requestId: asRequestId('r'),
+          state,
+          replayed: false,
+          ...(state === 'failed' ? { error: conductableError('EXPIRED', 'native gone') } : {}),
+        })
+      },
+    } as unknown as SessionClientV1
+    const adapted = adaptSessionClientToDecisionSessionPort(fakeSessionClient, providerId)
+    const sampleInput = {
+      sessionRef: ref,
+      requestId: asRequestId('r-1'),
+      nativeRequestId: '100',
+      actionDigest: 'sha256:a',
+      generation: 1,
+      decision: { action: 'approve' as const, decisionId: opened.id },
+    }
+    const rReserved = await adapted.resolveRequest(sampleInput)
+    expect(rReserved.ok && rReserved.value.state).toBe('reserved')
+    const rDispatched = await adapted.resolveRequest(sampleInput)
+    expect(rDispatched.ok && rDispatched.value.state).toBe('dispatched')
+    const rInDoubt = await adapted.resolveRequest(sampleInput)
+    expect(rInDoubt.ok && rInDoubt.value.state).toBe('in-doubt')
+    const rFailed = await adapted.resolveRequest(sampleInput)
+    expect(rFailed.ok).toBe(false)
+    if (!rFailed.ok) expect(rFailed.error.code).toBe('EXPIRED')
+    const rCompleted = await adapted.resolveRequest(sampleInput)
+    expect(rCompleted.ok && rCompleted.value.state).toBe('completed')
+
+    // 6. Intake-only bridge (no resolveApproverApplyPort) delegates apply and surfaces failed ResultV1 via onError.
+    const failingCoord: CodexDecisionCoordinationPort = {
+      query: async () => fail(conductableError('FORBIDDEN', 'denied')) as never,
+      command: async () => fail(conductableError('FORBIDDEN', 'denied')) as never,
+      subscribeDecisions: () => () => {},
+    }
+    const intakeErrors: unknown[] = []
+    const intakeOnly = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: failingCoord,
+      session: port,
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (pending) => deriveStableExpiresAt(pending, 300_000),
+      onError: (_phase, err) => intakeErrors.push(err),
+    })
+    const skippedApply = await intakeOnly.applyDecision(goodDecision)
+    expect(skippedApply.ok && skippedApply.value.kind).toBe('skipped')
+    for (const l of listeners) {
+      l({
+        kind: 'request.opened',
+        providerInstanceId: providerId,
+        sessionRef: ref,
+        generation: 1,
+        sequence: 1000,
+        occurredAt: BASE_TIME,
+        source: 'native-event',
+        confidence: 'authoritative',
+        request: {
+          nativeRequestId: '999',
+          sessionRef: ref,
+          kind: 'approval',
+          status: 'pending',
+          actionDigest: 'sha256:x',
+          summary: 'test',
+          generation: 1,
+          createdAt: BASE_TIME,
+        },
+      })
+    }
+    await waitFor(() => (intakeErrors.length >= 1 ? true : undefined))
+    expect(bridgeErrors).toHaveLength(0)
+
+    intakeOnly.dispose()
+    bridge.dispose()
+    providerSub()
     await provider.dispose()
   })
 })

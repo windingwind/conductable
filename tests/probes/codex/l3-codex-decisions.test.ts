@@ -17,7 +17,6 @@ import {
   fail,
   nowIsoTimestamp,
   ok,
-  toIsoTimestamp,
 } from '../../../packages/api-v1/src/common/index.js'
 import {
   asDecisionId,
@@ -31,15 +30,17 @@ import {
 } from '../../../packages/api-v1/src/coordination/index.js'
 import type { BindingId, ParticipantId, ScopeId } from '../../../packages/api-v1/src/organization/index.js'
 import {
+  asProviderInstanceId,
   createResolvedToolAttachment,
   type CapabilityProfileRef,
   type RequestDecisionV1,
   type ToolsetRef,
 } from '../../../packages/api-v1/src/session/index.js'
 import {
-  adaptProviderToDecisionSessionPort,
   createCodexDecisionBridge,
+  deriveStableExpiresAt,
   type CodexDecisionCoordinationPort,
+  type CodexDecisionSessionPort,
 } from '../../../packages/provider-codex/src/index.js'
 import { P0AProbeBroker } from './p0-a-broker.js'
 import {
@@ -248,6 +249,7 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
     const brokerUrl = await broker.start()
     const binding = broker.issueBinding('w2-codex-decision-sender', 1)
 
+    const providerId = asProviderInstanceId('codex:l3-decisions')
     const { provider, rawTraces } = createIsolatedCodexProvider({
       instanceId: 'codex:l3-decisions',
       codexVersion: preflight.versions.codex ?? PINNED_CODEX_VERSION,
@@ -256,12 +258,35 @@ describe('L3(codex): ADR-0011 Decision flow over real Codex App Server', () => {
       logDir: LOG_DIR,
     })
 
+    const probeSessionPort: CodexDecisionSessionPort = {
+      subscribe: (listener) => provider.subscribe(listener),
+      async resolveRequest(input) {
+        const receipt = await provider.execute(input.sessionRef, {
+          kind: 'resolveRequest',
+          requestId: input.requestId,
+          nativeRequestId: input.nativeRequestId,
+          actionDigest: input.actionDigest,
+          generation: input.generation,
+          decision: input.decision,
+        })
+        if (receipt.status === 'rejected') {
+          return fail(receipt.error ?? conductableError('CONFLICT', 'Provider rejected resolveRequest'))
+        }
+        return ok({
+          state: receipt.status === 'in-doubt' ? 'in-doubt' : 'completed',
+          receipt,
+        })
+      },
+    }
+
     const coord = createInMemoryDecisionHarness()
     const bridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
       coordination: coord.port,
-      session: adaptProviderToDecisionSessionPort(provider),
+      session: probeSessionPort,
+      resolveApproverApplyPort: () => ok(probeSessionPort),
       scopeId: SCOPE_ID,
-      defaultExpiresAt: () => toIsoTimestamp(Date.now() + 300_000),
+      defaultExpiresAt: (pending) => deriveStableExpiresAt(pending, 300_000),
     })
 
     const actual: Record<string, unknown> = { codexVersion: preflight.versions.codex }

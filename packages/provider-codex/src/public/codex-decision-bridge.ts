@@ -3,11 +3,11 @@
  * `@conductable/api-v1/session`, R05 `DEC-01..03`).
  *
  * Maps Codex native approval/question requests (`request.opened`) into idempotent
- * `requestDecision` commands, listens for decided outcomes (`decision.decided`), and applies
- * approved/denied decisions back to the pending Codex turn idempotently and fenced by
- * `(decisionId, revision, sessionGeneration, actionDigest)`. Expired, cancelled, pending, or
- * `in-doubt` decisions are never auto-approved, and volatile native approvals never survive a
- * Codex App Server restart.
+ * `requestDecision` commands, tracks native request closure/disconnect/restart fencing
+ * scoped strictly to one Codex `providerInstanceId`, and (when an approver-bound apply
+ * resolver is supplied) applies `applyState === 'pending'` decided outcomes back to the
+ * pending Codex turn idempotently using the canonical `apply_v1_<decisionId>_r<revision>`
+ * key fenced by immutable payload fingerprint, revision, generation, and digest.
  */
 import {
   asRequestId,
@@ -15,6 +15,7 @@ import {
   fail,
   nowIsoTimestamp,
   ok,
+  toIsoTimestamp,
   type CommandReceiptV1,
   type Disposer,
   type IsoTimestamp,
@@ -30,14 +31,23 @@ import type {
 import type { ScopeId } from '@conductable/api-v1/organization'
 import type {
   PendingRequest,
+  ProviderInstanceId,
   RequestDecisionV1,
   RuntimeEventV1,
-  RuntimeProviderV1,
   SessionClientV1,
+  SessionCommandReceiptV1,
   SessionRef,
 } from '@conductable/api-v1/session'
 
-/** Narrow session port consumed by the Codex decision bridge (adaptable from `RuntimeProviderV1` or `SessionClientV1`). */
+/** Result of dispatching a bound `resolveRequest` through `SessionClientV1` or a test adapter. */
+export interface CodexApplyDispatchResult {
+  /** Settlement state reported by the session ledger (`completed`, `reserved`/`dispatched`, `in-doubt`, or `failed`). */
+  readonly state: SessionCommandReceiptV1['state']
+  /** Optional underlying provider/session command receipt. */
+  readonly receipt?: CommandReceiptV1
+}
+
+/** Narrow session port for subscribing to Codex session events and dispatching bound `resolveRequest`. */
 export interface CodexDecisionSessionPort {
   /** Subscribes to runtime session events (`request.opened`, `request.closed`, `provider.connectivity`). */
   subscribe(listener: (event: RuntimeEventV1) => void): Disposer
@@ -49,8 +59,11 @@ export interface CodexDecisionSessionPort {
     readonly actionDigest: string
     readonly generation: number
     readonly decision: RequestDecisionV1
-  }): Promise<ResultV1<CommandReceiptV1>>
+  }): Promise<ResultV1<CodexApplyDispatchResult>>
 }
+
+/** Narrow apply-only port bound to the approving participant's authority (`BoundClientV1.session`). */
+export type CodexApproverApplyPort = Pick<CodexDecisionSessionPort, 'resolveRequest'>
 
 /** Narrow coordination client port consumed by the Codex decision bridge. */
 export type CodexDecisionCoordinationPort = Pick<
@@ -60,11 +73,11 @@ export type CodexDecisionCoordinationPort = Pick<
 
 /** Outcome returned when applying a durable `DecisionV1` back to a pending Codex turn. */
 export interface CodexDecisionApplyOutcome {
-  /** Whether a `resolveRequest` was dispatched (`applied`), deduplicated (`replayed`), or refused (`skipped`). */
-  readonly kind: 'applied' | 'replayed' | 'skipped'
-  /** Optional human-readable reason when skipped or rejected. */
+  /** Confirmed completion (`applied`), unconfirmed dispatch (`pending`), uncertain (`in-doubt`), duplicate (`replayed`), or refused (`skipped`). */
+  readonly kind: 'applied' | 'pending' | 'in-doubt' | 'replayed' | 'skipped'
+  /** Optional human-readable reason when skipped or pending/in-doubt. */
   readonly reason?: string
-  /** Underlying command receipt when dispatched. */
+  /** Underlying command receipt when available. */
   readonly receipt?: CommandReceiptV1
 }
 
@@ -72,21 +85,31 @@ export interface CodexDecisionApplyOutcome {
 export interface MapCodexRequestOptions {
   /** Organization scope governing authorization and escalation routing. */
   readonly scopeId: ScopeId
-  /** Returns the RFC 3339 expiration deadline when `pending.expiresAt` is absent. */
-  readonly defaultExpiresAt: () => IsoTimestamp
+  /** Returns a deterministic RFC 3339 expiration deadline for `pending` when `pending.expiresAt` is absent. */
+  readonly defaultExpiresAt: (pending: PendingRequest) => IsoTimestamp
   /** Optional domain extractor for multi-human routing (defaults to `toolName` or `method`). */
   readonly resolveDomain?: (pending: PendingRequest) => string | undefined
 }
 
 /** Configuration options for `createCodexDecisionBridge`. */
 export interface CodexDecisionBridgeOptions extends MapCodexRequestOptions {
+  /** Target Codex provider instance ID; foreign-provider events and Decisions are ignored. */
+  readonly providerInstanceId: ProviderInstanceId
   /** Bound coordination client (or test fake) owning durable Decisions. */
   readonly coordination: CodexDecisionCoordinationPort
-  /** Session port backed by `CodexRuntimeProvider` or `SessionClientV1`. */
-  readonly session: CodexDecisionSessionPort
+  /** Session event subscription source (`BoundClientV1.session` adapted via `adaptSessionClientToDecisionSessionPort`). */
+  readonly session: Pick<CodexDecisionSessionPort, 'subscribe'>
+  /**
+   * Optional approver-bound apply resolver returning the approving principal's session port.
+   * When omitted, the bridge performs intake + native-close fencing only and leaves apply
+   * dispatch to `@conductable/coordination`'s approver-bound outbox (ADR-0011 §§2, 4, 5).
+   */
+  readonly resolveApproverApplyPort?: (
+    decision: DecisionV1,
+  ) => Promise<ResultV1<CodexApproverApplyPort>> | ResultV1<CodexApproverApplyPort>
   /** Optional clock returning ISO-8601 timestamps; defaults to `nowIsoTimestamp`. */
   readonly now?: () => IsoTimestamp
-  /** Optional callback for non-fatal intake/apply errors so background listeners never throw. */
+  /** Optional callback for non-fatal intake/apply errors (both thrown errors and failed `ResultV1`s). */
   readonly onError?: (phase: 'intake' | 'apply', err: unknown) => void
 }
 
@@ -104,6 +127,18 @@ function nativeRequestKey(sessionId: string, generation: number, nativeRequestId
   return `${sessionId}::g${generation}::${nativeRequestId}`
 }
 
+function decisionApplyFingerprint(decision: DecisionV1): string {
+  return JSON.stringify([
+    decision.target.providerInstanceId,
+    decision.target.id,
+    decision.nativeRequestId,
+    decision.sessionGeneration,
+    decision.actionDigest,
+    decision.status,
+    decision.decision ?? null,
+  ])
+}
+
 /** Computes a deterministic idempotency `RequestId` for opening a Decision from a Codex pending request. */
 export function deterministicCodexRequestDecisionId(pending: PendingRequest): RequestId {
   return asRequestId(
@@ -111,9 +146,19 @@ export function deterministicCodexRequestDecisionId(pending: PendingRequest): Re
   )
 }
 
-/** Computes a deterministic revision-fenced `RequestId` for applying a Decision back to Codex. */
+/**
+ * Computes the canonical revision-fenced `RequestId` matching `@conductable/coordination`'s
+ * `deterministicApplyRequestId(decisionId, revision)` so concurrent apply paths deduplicate.
+ */
 export function deterministicCodexApplyRequestId(decisionId: DecisionId, revision: number): RequestId {
-  return asRequestId(`codex-decision-apply:${decisionId}:r${revision}`)
+  return asRequestId(`apply_v1_${decisionId}_r${revision}`)
+}
+
+/** Derives a deterministic `IsoTimestamp` deadline from `pending.createdAt` + `ttlMs` (default 5 min). */
+export function deriveStableExpiresAt(pending: PendingRequest, ttlMs = 300_000): IsoTimestamp {
+  const createdMs = Date.parse(pending.createdAt)
+  const baseMs = Number.isNaN(createdMs) ? Date.now() : createdMs
+  return toIsoTimestamp(baseMs + ttlMs)
 }
 
 function deriveDefaultDomain(pending: PendingRequest): string | undefined {
@@ -140,34 +185,22 @@ export function mapCodexPendingRequestToDecisionInput(
     sessionGeneration: pending.generation,
     scopeId: options.scopeId,
     ...(domain !== undefined ? { domain } : {}),
-    expiresAt: pending.expiresAt ?? options.defaultExpiresAt(),
+    expiresAt: pending.expiresAt ?? options.defaultExpiresAt(pending),
   }
 }
 
-/** Adapts a `RuntimeProviderV1` (e.g. `CodexRuntimeProvider`) to `CodexDecisionSessionPort`. */
-export function adaptProviderToDecisionSessionPort(provider: RuntimeProviderV1): CodexDecisionSessionPort {
-  return {
-    subscribe: (listener) => provider.subscribe(listener),
-    async resolveRequest(input) {
-      const receipt = await provider.execute(input.sessionRef, {
-        kind: 'resolveRequest',
-        requestId: input.requestId,
-        nativeRequestId: input.nativeRequestId,
-        actionDigest: input.actionDigest,
-        generation: input.generation,
-        decision: input.decision,
-      })
-      return ok(receipt)
-    },
-  }
-}
-
-/** Adapts a bound `SessionClientV1` to `CodexDecisionSessionPort`. */
-export function adaptSessionClientToDecisionSessionPort(session: SessionClientV1): CodexDecisionSessionPort {
+/** Adapts a bound `SessionClientV1` (filtered to `providerInstanceId`) to `CodexDecisionSessionPort`. */
+export function adaptSessionClientToDecisionSessionPort(
+  session: SessionClientV1,
+  providerInstanceId: ProviderInstanceId,
+): CodexDecisionSessionPort {
   return {
     subscribe: (listener) =>
       session.subscribe(
-        { kinds: ['request.opened', 'request.closed', 'provider.connectivity', 'provider.resyncRequired'] },
+        {
+          providerInstanceId,
+          kinds: ['request.opened', 'request.closed', 'provider.connectivity', 'provider.resyncRequired'],
+        },
         listener,
       ),
     async resolveRequest(input) {
@@ -181,38 +214,71 @@ export function adaptSessionClientToDecisionSessionPort(session: SessionClientV1
       })
       if (!res.ok) return res
       const state = res.value.state
-      const status =
-        state === 'completed' ? 'accepted' : state === 'in-doubt' ? 'in-doubt' : 'rejected'
+      if (state === 'failed') {
+        return fail(res.value.error ?? conductableError('CONFLICT', 'resolveRequest failed'))
+      }
       return ok({
-        requestId: input.requestId,
-        status,
-        ...(res.value.error ? { error: res.value.error } : {}),
+        state,
+        receipt: {
+          requestId: input.requestId,
+          status: state === 'completed' ? 'accepted' : state === 'in-doubt' ? 'in-doubt' : 'accepted',
+          ...(res.value.error ? { error: res.value.error } : {}),
+        },
       })
     },
   }
 }
 
+function isExpiredTimestamp(nowIso: IsoTimestamp, expiresAt: IsoTimestamp): boolean {
+  const nowMs = Date.parse(nowIso)
+  const expMs = Date.parse(expiresAt)
+  return Number.isNaN(nowMs) || Number.isNaN(expMs) || nowMs >= expMs
+}
+
+function validatePayloadConsistency(
+  decision: DecisionV1,
+): { readonly ok: true; readonly payload: RequestDecisionV1 } | { readonly ok: false; readonly reason: string; readonly conflict: boolean } {
+  const payload = decision.decision
+  if (!payload) return { ok: false, reason: 'Decision has no RequestDecisionV1 payload', conflict: false }
+  if (payload.decisionId !== undefined && payload.decisionId !== decision.id) {
+    return { ok: false, reason: 'Nested decisionId does not match DecisionV1.id', conflict: true }
+  }
+  if (decision.status === 'denied' && payload.action !== 'deny') {
+    return { ok: false, reason: `Denied decision cannot carry action '${payload.action}'`, conflict: true }
+  }
+  if (decision.status === 'approved' && payload.action !== 'approve' && payload.action !== 'answer') {
+    return { ok: false, reason: `Approved decision cannot carry action '${payload.action}'`, conflict: true }
+  }
+  if (payload.action === 'answer' && typeof payload.answer !== 'string') {
+    return { ok: false, reason: 'Question answer action requires a string answer', conflict: true }
+  }
+  return { ok: true, payload }
+}
+
 function validateDecisionForApply(
   decision: DecisionV1,
+  providerInstanceId: ProviderInstanceId,
   nowIso: IsoTimestamp,
   closedNativeKeys: ReadonlySet<string>,
   highestRevisionByDecision: ReadonlyMap<DecisionId, number>,
 ):
   | { readonly ok: true; readonly payload: RequestDecisionV1 }
   | { readonly ok: false; readonly reason: string; readonly conflict?: boolean } {
+  if (decision.target.providerInstanceId !== providerInstanceId) {
+    return { ok: false, reason: `Decision targets foreign provider '${decision.target.providerInstanceId}'` }
+  }
   if (decision.status !== 'approved' && decision.status !== 'denied') {
     return { ok: false, reason: `Decision status '${decision.status}' is not applicable (never auto-approve)` }
   }
-  if (decision.applyState === 'in-doubt') {
-    return { ok: false, reason: 'Decision applyState is in-doubt; refusing blind resend' }
+  if (decision.applyState !== 'pending') {
+    return {
+      ok: false,
+      reason: `Decision applyState '${decision.applyState}' is not pending; refusing apply`,
+    }
   }
-  if (decision.applyState === 'applied') {
-    return { ok: false, reason: 'Decision is already applied' }
-  }
-  if (!decision.decision) {
-    return { ok: false, reason: 'Decision has no RequestDecisionV1 payload' }
-  }
-  if (nowIso >= decision.expiresAt) {
+  const payloadCheck = validatePayloadConsistency(decision)
+  if (!payloadCheck.ok) return payloadCheck
+  if (isExpiredTimestamp(nowIso, decision.expiresAt)) {
     return { ok: false, reason: 'Decision has expired; refusing to apply' }
   }
   const prevRev = highestRevisionByDecision.get(decision.id)
@@ -223,21 +289,54 @@ function validateDecisionForApply(
   if (closedNativeKeys.has(key)) {
     return { ok: false, reason: 'Native Codex request is already closed or expired across restart' }
   }
-  return { ok: true, payload: decision.decision }
+  return { ok: true, payload: payloadCheck.payload }
 }
 
-/** Creates an idempotent, revision-fenced Codex-to-Decision bridge over public v1 ports. */
+interface CachedApplyEntry {
+  readonly fingerprint: string
+  readonly outcome: CodexDecisionApplyOutcome
+}
+
+interface InFlightApplyEntry {
+  readonly fingerprint: string
+  readonly promise: Promise<ResultV1<CodexDecisionApplyOutcome>>
+}
+
+function mapDispatchResultToOutcome(dispatch: CodexApplyDispatchResult): CodexDecisionApplyOutcome {
+  if (dispatch.state === 'completed') {
+    return { kind: 'applied', ...(dispatch.receipt ? { receipt: dispatch.receipt } : {}) }
+  }
+  if (dispatch.state === 'in-doubt') {
+    return {
+      kind: 'in-doubt',
+      reason: 'Apply outcome is in-doubt; reconcile via commandStatus without blind resend',
+      ...(dispatch.receipt ? { receipt: dispatch.receipt } : {}),
+    }
+  }
+  return {
+    kind: 'pending',
+    reason: `Apply command state is '${dispatch.state}'; await commandStatus completion`,
+    ...(dispatch.receipt ? { receipt: dispatch.receipt } : {}),
+  }
+}
+
+/** Creates an idempotent, revision- and fingerprint-fenced Codex-to-Decision bridge over public v1 ports. */
 export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): CodexDecisionBridge {
   const now = options.now ?? nowIsoTimestamp
   const closedNativeKeys = new Set<string>()
   const openNativeKeys = new Set<string>()
   const inFlightIntake = new Map<string, Promise<ResultV1<DecisionV1>>>()
   const highestRevisionByDecision = new Map<DecisionId, number>()
-  const appliedOutcomeByRevision = new Map<string, ResultV1<CodexDecisionApplyOutcome>>()
-  const inFlightApplies = new Map<string, Promise<ResultV1<CodexDecisionApplyOutcome>>>()
+  const appliedByRevision = new Map<string, CachedApplyEntry>()
+  const inFlightApplies = new Map<string, InFlightApplyEntry>()
   let disposed = false
 
   const requestDecisionForPending = (pending: PendingRequest): Promise<ResultV1<DecisionV1>> => {
+    if (pending.sessionRef.providerInstanceId !== options.providerInstanceId) {
+      return Promise.resolve(
+        fail(conductableError('INVALID', 'Pending request does not belong to this Codex provider')),
+      )
+    }
     const key = nativeRequestKey(pending.sessionRef.id, pending.generation, pending.nativeRequestId)
     const existing = inFlightIntake.get(key)
     if (existing) return existing
@@ -253,23 +352,43 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
     return promise
   }
 
-  const runApply = async (decision: DecisionV1): Promise<ResultV1<CodexDecisionApplyOutcome>> => {
+  const runApply = async (
+    decision: DecisionV1,
+    fingerprint: string,
+  ): Promise<ResultV1<CodexDecisionApplyOutcome>> => {
     if (disposed) return fail(conductableError('UNAVAILABLE', 'Codex decision bridge is disposed'))
-    const revKey = `${decision.id}::r${decision.revision}`
-    const cached = appliedOutcomeByRevision.get(revKey)
-    if (cached && (decision.status === 'approved' || decision.status === 'denied') && decision.applyState !== 'in-doubt') {
-      return cached.ok ? ok({ ...cached.value, kind: 'replayed' }) : cached
+    if (!options.resolveApproverApplyPort) {
+      return ok({ kind: 'skipped', reason: 'Apply delegated to coordination approver-bound outbox' })
     }
 
-    const check = validateDecisionForApply(decision, now(), closedNativeKeys, highestRevisionByDecision)
+    const revKey = `${decision.id}::r${decision.revision}`
+    const cached = appliedByRevision.get(revKey)
+    if (cached) {
+      if (cached.fingerprint !== fingerprint) {
+        return fail(conductableError('CONFLICT', 'Decision payload or binding changed for already-dispatched revision'))
+      }
+      if (cached.outcome.kind === 'applied') return ok({ ...cached.outcome, kind: 'replayed' })
+      return ok(cached.outcome)
+    }
+
+    const check = validateDecisionForApply(
+      decision,
+      options.providerInstanceId,
+      now(),
+      closedNativeKeys,
+      highestRevisionByDecision,
+    )
     if (!check.ok) {
       return check.conflict
         ? fail(conductableError('CONFLICT', check.reason))
         : ok({ kind: 'skipped', reason: check.reason })
     }
 
+    const approverPortRes = await options.resolveApproverApplyPort(decision)
+    if (!approverPortRes.ok) return approverPortRes
+
     highestRevisionByDecision.set(decision.id, decision.revision)
-    const res = await options.session.resolveRequest({
+    const res = await approverPortRes.value.resolveRequest({
       sessionRef: decision.target,
       requestId: deterministicCodexApplyRequestId(decision.id, decision.revision),
       nativeRequestId: decision.nativeRequestId,
@@ -278,26 +397,35 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
       decision: check.payload,
     })
     if (!res.ok) return res
-    const outcome: ResultV1<CodexDecisionApplyOutcome> = ok({ kind: 'applied', receipt: res.value })
-    appliedOutcomeByRevision.set(revKey, outcome)
-    return outcome
+    const outcome = mapDispatchResultToOutcome(res.value)
+    appliedByRevision.set(revKey, { fingerprint, outcome })
+    return ok(outcome)
   }
 
   const applyDecision = (decision: DecisionV1): Promise<ResultV1<CodexDecisionApplyOutcome>> => {
     const revKey = `${decision.id}::r${decision.revision}`
+    const fingerprint = decisionApplyFingerprint(decision)
     const existing = inFlightApplies.get(revKey)
-    if (existing) return existing
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        return Promise.resolve(
+          fail(conductableError('CONFLICT', 'Concurrent apply mismatch for same decision revision')),
+        )
+      }
+      return existing.promise
+    }
 
-    const promise = runApply(decision).finally(() => {
-      if (inFlightApplies.get(revKey) === promise) inFlightApplies.delete(revKey)
+    const promise = runApply(decision, fingerprint).finally(() => {
+      if (inFlightApplies.get(revKey)?.promise === promise) inFlightApplies.delete(revKey)
     })
-    inFlightApplies.set(revKey, promise)
+    inFlightApplies.set(revKey, { fingerprint, promise })
     return promise
   }
 
   const disposeSession = options.session.subscribe((event) => {
     if (disposed) return
     if (event.kind === 'request.opened') {
+      if (event.request.sessionRef.providerInstanceId !== options.providerInstanceId) return
       if (event.request.kind !== 'approval' && event.request.kind !== 'question') return
       const key = nativeRequestKey(
         event.request.sessionRef.id,
@@ -305,10 +433,15 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
         event.request.nativeRequestId,
       )
       openNativeKeys.add(key)
-      void requestDecisionForPending(event.request).catch((err) => options.onError?.('intake', err))
+      void requestDecisionForPending(event.request)
+        .then((res) => {
+          if (!res.ok) options.onError?.('intake', res.error)
+        })
+        .catch((err) => options.onError?.('intake', err))
       return
     }
     if (event.kind === 'request.closed') {
+      if (event.sessionRef.providerInstanceId !== options.providerInstanceId) return
       const key = nativeRequestKey(event.sessionRef.id, event.requestGeneration, event.nativeRequestId)
       openNativeKeys.delete(key)
       closedNativeKeys.add(key)
@@ -318,22 +451,33 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
       (event.kind === 'provider.connectivity' && event.connectivity === 'disconnected') ||
       event.kind === 'provider.resyncRequired'
     ) {
+      if (event.providerInstanceId !== options.providerInstanceId) return
       // Volatile native requests do not survive App Server disconnect/restart (ADR-0011 §4).
       for (const key of openNativeKeys) closedNativeKeys.add(key)
       openNativeKeys.clear()
     }
   })
 
-  const disposeCoordination = options.coordination.subscribeDecisions(
-    { scopeId: options.scopeId, kinds: ['decision.decided'] },
-    (event) => {
-      if (disposed || event.kind !== 'decision.decided') return
-      void options.coordination
-        .query('getDecision', { decisionId: event.decisionId })
-        .then((res) => (res.ok ? applyDecision(res.value) : undefined))
-        .catch((err) => options.onError?.('apply', err))
-    },
-  )
+  const disposeCoordination = options.resolveApproverApplyPort
+    ? options.coordination.subscribeDecisions(
+        { scopeId: options.scopeId, kinds: ['decision.decided'] },
+        (event) => {
+          if (disposed || event.kind !== 'decision.decided') return
+          void options.coordination
+            .query('getDecision', { decisionId: event.decisionId })
+            .then((res) => {
+              if (!res.ok) {
+                options.onError?.('apply', res.error)
+                return undefined
+              }
+              return applyDecision(res.value).then((applyRes) => {
+                if (!applyRes.ok) options.onError?.('apply', applyRes.error)
+              })
+            })
+            .catch((err) => options.onError?.('apply', err))
+        },
+      )
+    : () => {}
 
   return {
     requestDecisionForPending,
