@@ -361,6 +361,33 @@ describe('tools/merge-pr', () => {
     assert.equal(rAmbig.ok, false)
     assert.match(rAmbig.message, /unattributed REQUEST-CHANGES/)
 
+    const partialHandleReapproved = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L5-tools',
+        files: ['packages/agent-tools/src/index.ts'],
+        reviews: [
+          ...ambiguousReviews,
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-codex-review3-copy\nVERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:04:00Z',
+          },
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-claude-review-copy\nVERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:05:00Z',
+          },
+        ],
+      },
+    })
+    const rPartial = runMergePr({ prNumber: 57, dryRun: true, adapter: partialHandleReapproved.adapter })
+    assert.equal(rPartial.ok, false)
+    assert.match(rPartial.message, /unattributed REQUEST-CHANGES/)
+
     const explicitReapproved = makeStubAdapter({
       pr: {
         headRefName: 'lane/L5-tools',
