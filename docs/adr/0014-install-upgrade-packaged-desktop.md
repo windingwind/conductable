@@ -1,4 +1,4 @@
-# ADR-0013: Packaged DSH Desktop Install, Upgrade, and Rollback Gate (INSTALL-01)
+# ADR-0014: Packaged DSH Desktop Install, Upgrade, and Rollback Gate (INSTALL-01)
 
 Status: Proposed. Owner approval: required (release-gate criteria, Desktop launch contract, and R1 upgrade matrix).
 
