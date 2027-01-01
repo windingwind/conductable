@@ -24,6 +24,10 @@ import {
   stripAmbientAnthropicEnv,
 } from '../../integration/claude/p0-b-support.mjs'
 import {
+  evaluateDeferResumeObservation,
+  runLiveDeferResumeProbe,
+} from './defer-resume.js'
+import {
   CLAUDE_PROBE_MODEL,
   EvidenceValidationError,
   createEphemeralClaudeConfigDir,
@@ -203,6 +207,66 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     } finally {
       rmSync(tmpEvidenceRoot, { recursive: true, force: true })
     }
+  })
+
+  it('classifies defer/resume observations without assumptions (correlated_resume, expired_fail_safe, unsupported, failed)', () => {
+    const base = {
+      sessionId: 'sess-1',
+      preToolUseSawWrite: true,
+      turn1StopReason: 'tool_deferred',
+      turn1TerminalReason: 'tool_deferred',
+      deferredToolUseId: 'toolu_1',
+      deferredToolName: 'Write',
+      deferredActionDigest: 'digest_1',
+      fileWrittenBeforeResume: false,
+      resumedSessionId: 'sess-1',
+      resumedToolUseId: 'toolu_1',
+      resumedToolName: 'Write',
+      resumedActionDigest: 'digest_1',
+      correlated: true,
+      unmatchedCalls: 0,
+      turn2StopReason: 'end_turn',
+      turn2TerminalReason: 'completed',
+      fileWrittenAfterResume: true,
+      fileContentMatches: true,
+    }
+
+    const correlated = evaluateDeferResumeObservation(base)
+    expect(correlated.outcome).toBe('correlated_resume')
+    expect(correlated.supported).toBe(true)
+    expect(correlated.status).toBe('PASS')
+
+    const expiredFailSafe = evaluateDeferResumeObservation({
+      ...base,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(expiredFailSafe.outcome).toBe('expired_fail_safe')
+    expect(expiredFailSafe.supported).toBe(false)
+    expect(expiredFailSafe.status).toBe('PASS')
+
+    const unsupported = evaluateDeferResumeObservation({
+      ...base,
+      turn1StopReason: 'end_turn',
+      turn1TerminalReason: 'tool_deferred_unavailable',
+      deferredToolUseId: null,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(unsupported.outcome).toBe('unsupported')
+    expect(unsupported.supported).toBe(false)
+    expect(unsupported.status).toBe('NOT_VERIFIED')
+
+    const leakedExecution = evaluateDeferResumeObservation({
+      ...base,
+      fileWrittenBeforeResume: true,
+    })
+    expect(leakedExecution.outcome).toBe('failed')
+    expect(leakedExecution.status).toBe('FAIL')
   })
 })
 
@@ -577,6 +641,49 @@ describe('PROV-03 L3 real Claude probes', () => {
         [secret],
       )
       expect(passed).toBe(true)
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('defer-resume: holds PreToolUse defer across real process restart and records observed SDK behavior', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials || !auth.configDir) {
+      recordMissingCredentials('defer-resume')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('defer-resume')
+    const expectedContent = `DEFER_RESUME_OK_${randomBytes(3).toString('hex').toUpperCase()}`
+    try {
+      const { observation, evaluation } = await runLiveDeferResumeProbe({
+        configDir: auth.configDir,
+        workspace,
+        model: CLAUDE_PROBE_MODEL,
+        expectedContent,
+      })
+      const actual = {
+        deferResume: evaluation,
+        observation,
+      }
+      writeClaudeProbeEvidence(
+        {
+          probeName: 'defer-resume',
+          status: evaluation.status,
+          authMode: auth.authMode,
+          expected:
+            'PreToolUse defer halts Turn 1 without executing; after real process restart, either resumes with exact (sessionId, toolUseID, toolName, actionDigest) correlation or expires safely without reuse',
+          actual,
+          traceEvents: [{ phase: 'defer-resume', deferResume: evaluation, observation }],
+          notes: evaluation.observedBehavior,
+        },
+        [expectedContent],
+      )
+      if (evaluation.status === 'NOT_VERIFIED') {
+        ctx.skip()
+        return
+      }
+      expect(evaluation.status).toBe('PASS')
     } finally {
       rmSync(workspace, { recursive: true, force: true })
     }
