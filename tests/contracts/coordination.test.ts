@@ -1081,31 +1081,40 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       expect(!refused.ok && refused.error.code).toBe('UNAVAILABLE')
       expect(issuedCount).toBe(0)
 
-      // Part B: DB insert fails + immediate revoke throws -> durable grant.revoke outbox row retained and later drained.
+      // Part B: DB insert fails + immediate revoke throws -> durable grant.revoke outbox row retained
+      // AND failed ledger outcome persisted so retrying the same requestId (before or after drain)
+      // with an idempotent issuer cannot commit an assignment referencing the compensated grant.
       db.exec(`CREATE TRIGGER abort_assignment_insert BEFORE INSERT ON assignments
                BEGIN SELECT RAISE(ABORT, 'simulated assignment insert failure'); END;`)
       let failRevoke = true
-      const revokedGrants: GrantId[] = []
+      const issuedByKey = new Map<string, GrantId>()
+      const revokedGrants = new Set<GrantId>()
       const compRuntime = createCoordinationRuntime({
         repository,
-        issueTaskGrant: async () => {
+        issueTaskGrant: async ({ idempotencyKey }) => {
+          const prev = issuedByKey.get(idempotencyKey)
+          if (prev) return prev
           issuedCount += 1
-          return `grant_comp_${issuedCount}` as GrantId
+          const id = `grant_comp_${issuedCount}` as GrantId
+          issuedByKey.set(idempotencyKey, id)
+          return id
         },
         revokeTaskGrant: async ({ grantId }) => {
           if (failRevoke) throw new Error('temporary org outage')
-          revokedGrants.push(grantId)
+          revokedGrants.add(grantId)
         },
       })
       try {
         const compClient = compRuntime.viewProvider.open(principal)
-        const failedDel = await compClient.command('delegate', {
+        const futureExp = new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp
+        const failedInput = {
           requestId: asRequestId('comp-del-abort'),
           taskId,
           participantId: 'ext-comp' as ParticipantId,
-          grantExpiresAt: new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp,
+          grantExpiresAt: futureExp,
           grantCapabilities: [COORDINATION_ACTIONS.taskRead],
-        })
+        }
+        const failedDel = await compClient.command('delegate', failedInput)
         expect(!failedDel.ok && failedDel.error.code).toBe('UNAVAILABLE')
         expect(issuedCount).toBe(1)
         const pending = repository.listPendingOutbox()
@@ -1113,11 +1122,32 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
         expect(pending[0]?.kind).toBe('grant.revoke')
         expect(pending[0]?.payload['grantId']).toBe('grant_comp_1')
 
-        // Once revokeTaskGrant recovers, processOutboxOnce completes cleanup.
+        // Remove trigger and restore revoker; retrying the SAME requestId BEFORE draining must still fail.
+        db.exec('DROP TRIGGER abort_assignment_insert;')
         failRevoke = false
+        const retryBeforeDrain = await compClient.command('delegate', failedInput)
+        expect(!retryBeforeDrain.ok && retryBeforeDrain.error.code).toBe('UNAVAILABLE')
+        expect(repository.listAssignments({ taskId }).items).toHaveLength(0)
+
+        // Drain outbox -> grant_comp_1 revoked; retrying SAME requestId AFTER draining must also fail.
         expect(await compRuntime.processOutboxOnce()).toBe('processed')
-        expect(revokedGrants).toEqual(['grant_comp_1'])
+        expect([...revokedGrants]).toEqual(['grant_comp_1'])
         expect(repository.listPendingOutbox()).toHaveLength(0)
+
+        const retryAfterDrain = await compClient.command('delegate', failedInput)
+        expect(!retryAfterDrain.ok && retryAfterDrain.error.code).toBe('UNAVAILABLE')
+        expect(repository.listAssignments({ taskId }).items).toHaveLength(0)
+
+        // A retry with a FRESH requestId issues a new active grant (grant_comp_2) that is NOT revoked.
+        const freshDel = await compClient.command('delegate', {
+          ...failedInput,
+          requestId: asRequestId('comp-del-fresh'),
+        })
+        expect(freshDel.ok).toBe(true)
+        if (freshDel.ok) {
+          expect(freshDel.value.data.grantId).toBe('grant_comp_2')
+          expect(revokedGrants.has(freshDel.value.data.grantId!)).toBe(false)
+        }
       } finally {
         compRuntime.dispose()
       }

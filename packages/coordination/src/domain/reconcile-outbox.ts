@@ -1,11 +1,14 @@
 /**
  * Restart reconciliation and durable outbox persistence helpers for `CoordinationRepository`.
  */
+import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { nowIsoTimestamp, toIsoTimestamp } from '@conductable/api-v1/common'
+import { nowIsoTimestamp, toIsoTimestamp, type ConductableErrorV1 } from '@conductable/api-v1/common'
 import type { AttemptId, LeaseId, ReportId, RunId, TaskId } from '@conductable/api-v1/coordination'
+import type { GrantId } from '@conductable/api-v1/organization'
 import { withTransaction } from '../infra/sqlite.js'
 import { toLeaseRecord, type LeaseRow } from './repository-records.js'
+import type { LedgerContext } from './repository.js'
 
 /** Durable outbox entry persisted atomically with task/report mutations. */
 export interface CoordinationOutboxRow {
@@ -108,6 +111,45 @@ export function completeOutboxRow(db: DatabaseSync, outboxId: string, reportId?:
     )
     if (reportId) {
       db.prepare(`UPDATE task_reports SET delivery_status = 'delivered' WHERE id = ?`).run(reportId)
+    }
+  })
+}
+
+/**
+ * Atomically records a failed command outcome in `coordination_command_ledger` (so replays cannot
+ * reuse a compensated external grant) and optionally enqueues a durable `grant.revoke` outbox row.
+ */
+export function recordFailedLedgerEntry(
+  db: DatabaseSync,
+  ledger: LedgerContext,
+  code: ConductableErrorV1['code'],
+  message: string,
+  grantRevoke?: { readonly taskId: TaskId; readonly grantId: GrantId },
+): void {
+  const now = nowIsoTimestamp()
+  withTransaction(db, () => {
+    db.prepare(
+      `INSERT OR IGNORE INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      ledger.namespace,
+      ledger.requestId,
+      ledger.commandName,
+      ledger.payloadDigest,
+      JSON.stringify({ failed: true, code, message }),
+      now,
+    )
+    if (grantRevoke) {
+      db.prepare(
+        `INSERT INTO coordination_outbox (id, kind, task_id, payload_json, status, attempts, created_at, updated_at)
+         VALUES (?, 'grant.revoke', ?, ?, 'pending', 0, ?, ?)`,
+      ).run(
+        `out_${randomUUID()}`,
+        grantRevoke.taskId,
+        JSON.stringify({ grantId: grantRevoke.grantId, taskId: grantRevoke.taskId }),
+        now,
+        now,
+      )
     }
   })
 }

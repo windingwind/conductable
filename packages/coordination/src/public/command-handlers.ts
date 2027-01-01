@@ -18,6 +18,7 @@ import {
 import type { GrantId, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import type { CoordinationRepository, LedgerContext } from '../domain/repository.js'
 import { paginateRecords } from '../domain/repository-records.js'
+import { CoordinationError } from '../infra/sqlite.js'
 import type { CoordinationRuntimeOptions } from './service.js'
 
 async function canReadTask(
@@ -299,6 +300,10 @@ async function handleDelegate(
   })
   if (!authz.ok) return authz
 
+  // Replay cached receipt or compensated failure BEFORE issuing any external grant.
+  const existing = repository.lookupLedger(ledger)
+  if (existing) return ok(existing)
+
   let grantId: GrantId | undefined
   if (cmd.grantExpiresAt) {
     if (cmd.participantId === actorId) {
@@ -354,7 +359,8 @@ async function handleDelegate(
   try {
     return ok(repository.delegate(ledger, cmd, grantId))
   } catch (err) {
-    // Compensate immediately; if revocation fails, persist a durable grant.revoke outbox row for retry.
+    // Compensate immediately and persist the failed outcome (+ durable grant.revoke if revoke fails)
+    // so retries with the same requestId cannot reuse a grant targeted by compensation.
     if (grantId) {
       let revoked = false
       if (options.revokeTaskGrant) {
@@ -365,12 +371,20 @@ async function handleDelegate(
           revoked = false
         }
       }
-      if (!revoked) {
-        try {
-          repository.enqueueGrantRevoke(task.id, grantId)
-        } catch {
-          // If SQLite itself is unavailable, the original error still surfaces to the caller.
-        }
+      const code = err instanceof CoordinationError ? err.code : 'UNAVAILABLE'
+      const message =
+        err instanceof CoordinationError
+          ? err.message
+          : 'delegate commit failed; issued grant compensated (retry with a new requestId)'
+      try {
+        repository.recordFailedCommand(
+          ledger,
+          code,
+          message,
+          revoked ? undefined : { taskId: task.id, grantId },
+        )
+      } catch {
+        // If SQLite itself is unavailable, the original error still surfaces to the caller.
       }
     }
     throw err

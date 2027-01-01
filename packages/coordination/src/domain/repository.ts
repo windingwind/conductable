@@ -14,6 +14,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   asCursor,
   nowIsoTimestamp,
+  type ConductableErrorV1,
   type Cursor,
   type IdentityNamespace,
   type IsoTimestamp,
@@ -90,6 +91,7 @@ import {
 import {
   completeOutboxRow,
   queryPendingOutbox,
+  recordFailedLedgerEntry,
   runReconcileAfterRestart,
   type CoordinationOutboxRow,
   type RestartReconcileOptions,
@@ -270,41 +272,26 @@ export class CoordinationRepository {
     if (row.payload_digest !== ledger.payloadDigest) {
       throw new CoordinationError('CONFLICT', 'requestId already used with a different payload')
     }
-    const stored = JSON.parse(row.receipt_json) as CoordinationCommandReceiptV1<T>
-    return { ...stored, replayed: true }
+    const stored = JSON.parse(row.receipt_json) as
+      | CoordinationCommandReceiptV1<T>
+      | { readonly failed: true; readonly code: ConductableErrorV1['code']; readonly message: string }
+    if ('failed' in stored && stored.failed) throw new CoordinationError(stored.code, stored.message)
+    return { ...(stored as CoordinationCommandReceiptV1<T>), replayed: true }
   }
 
   /** Atomically creates a task, records ledger receipt, and emits `task.created`. */
-  createTask(
-    ledger: LedgerContext,
-    actorId: ParticipantId,
-    input: CreateTaskInputV1,
-  ): CoordinationCommandReceiptV1<TaskRecordV1> {
-    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) =>
-      mutateCreateTask(this.taskHost, actorId, input, now, emit),
-    )
+  createTask(ledger: LedgerContext, actorId: ParticipantId, input: CreateTaskInputV1): CoordinationCommandReceiptV1<TaskRecordV1> {
+    return this.commitCommand<TaskRecordV1>(ledger, (now, emit) => mutateCreateTask(this.taskHost, actorId, input, now, emit))
   }
 
   /** Atomically delegates a task to a participant, storing optional cross-team `grantId`. */
-  delegate(
-    ledger: LedgerContext,
-    input: DelegateTaskInputV1,
-    grantId?: GrantId,
-  ): CoordinationCommandReceiptV1<AssignmentRecordV1> {
-    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) =>
-      mutateDelegate(this.taskHost, input, grantId, now, emit),
-    )
+  delegate(ledger: LedgerContext, input: DelegateTaskInputV1, grantId?: GrantId): CoordinationCommandReceiptV1<AssignmentRecordV1> {
+    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) => mutateDelegate(this.taskHost, input, grantId, now, emit))
   }
 
   /** Atomically claims an exclusive task (CAS via unique partial index) or accepts a collaborative assignment. */
-  claimAssignment(
-    ledger: LedgerContext,
-    actorId: ParticipantId,
-    input: ClaimAssignmentInputV1,
-  ): CoordinationCommandReceiptV1<AssignmentRecordV1> {
-    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) =>
-      mutateClaimAssignment(this.taskHost, actorId, input, now, emit),
-    )
+  claimAssignment(ledger: LedgerContext, actorId: ParticipantId, input: ClaimAssignmentInputV1): CoordinationCommandReceiptV1<AssignmentRecordV1> {
+    return this.commitCommand<AssignmentRecordV1>(ledger, (now, emit) => mutateClaimAssignment(this.taskHost, actorId, input, now, emit))
   }
 
   /** Atomically acquires a per-session execution lease and starts Run + Attempt #1. */
@@ -383,11 +370,14 @@ export class CoordinationRepository {
     completeOutboxRow(this.db, outboxId, reportId)
   }
 
-  /** Durably enqueues a `grant.revoke` cleanup row when immediate grant compensation fails. */
-  enqueueGrantRevoke(taskId: TaskId, grantId: GrantId): void {
-    withTransaction(this.db, () => {
-      this.enqueueOutbox('grant.revoke', taskId, { grantId, taskId }, nowIsoTimestamp())
-    })
+  /** Atomically records a failed command outcome and optional durable `grant.revoke` cleanup row. */
+  recordFailedCommand(
+    ledger: LedgerContext,
+    code: ConductableErrorV1['code'],
+    message: string,
+    grantRevoke?: { readonly taskId: TaskId; readonly grantId: GrantId },
+  ): void {
+    recordFailedLedgerEntry(this.db, ledger, code, message, grantRevoke)
   }
 
   private commitCommand<T>(
