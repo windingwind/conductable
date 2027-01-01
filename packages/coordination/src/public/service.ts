@@ -188,6 +188,9 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
           if (reportingPolicies.get(repPolicy.id) === repPolicy) reportingPolicies.delete(repPolicy.id)
         }
       }
+      if (kind === 'escalationPolicy') {
+        throw conductableError('UNSUPPORTED', 'escalationPolicy registration is not implemented in this slice')
+      }
       throw conductableError('INVALID', `unsupported coordination registration kind: ${String(kind)}`)
     },
   }
@@ -280,6 +283,11 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
         subscribers.delete(sub)
         unwatch()
       }
+    },
+
+    subscribeDecisions(): Disposer {
+      // Decision event streaming is implemented in the ADR-0011 decisions slice.
+      return () => undefined
     },
   })
 
