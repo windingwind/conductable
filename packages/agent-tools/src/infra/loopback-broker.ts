@@ -109,7 +109,7 @@ export async function startLoopbackBroker(
         writeJson(res, 400, fail(conductableError('INVALID', 'rpc body requires string tool name')))
         return
       }
-      const result = await executeAgentTool(auth.value.messaging, body.tool, body.args ?? {})
+      const result = await executeAgentTool(auth.value, body.tool, body.args ?? {})
       writeJson(res, result.ok ? 200 : 400, result)
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {

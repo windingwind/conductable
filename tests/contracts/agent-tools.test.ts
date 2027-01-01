@@ -20,6 +20,7 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   ACCESS_SERVICE_KEY,
   type AccessPrincipalV1,
+  type AccessServiceV1,
   type IngressVerifierV1,
 } from '../../packages/api-v1/src/access/index.js'
 import {
@@ -30,7 +31,14 @@ import {
   type IdentityNamespace,
   type PayloadDigest,
   type ResultV1,
+  type Revision,
 } from '../../packages/api-v1/src/common/index.js'
+import {
+  asDecisionId,
+  type CoordinationClientV1,
+  type DecisionRouteExplanationV1,
+  type DecisionV1,
+} from '../../packages/api-v1/src/coordination/index.js'
 import {
   MESSAGING_SERVICE_KEY,
   type InboxEntryV1,
@@ -232,14 +240,27 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       await codexMcp.request('initialize')
       await claudeMcp.request('initialize')
 
-      // Verify MCP tools/list exposes the 4 tools with zero sender/reader/secret fields
+      // Verify MCP tools/list exposes all 10 tools with zero sender/reader/approver/secret fields
       const listResp = await codexMcp.request('tools/list')
       const tools = (listResp['result'] as { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> }).tools
-      expect(tools.map(t => t.name)).toEqual(['conductable_send', 'conductable_reply', 'conductable_ack', 'conductable_inbox'])
+      expect(tools.map(t => t.name)).toEqual([
+        'conductable_send',
+        'conductable_reply',
+        'conductable_ack',
+        'conductable_inbox',
+        'conductable_decision_get',
+        'conductable_decision_explain_route',
+        'conductable_decision_respond',
+        'conductable_decision_escalate',
+        'conductable_session_get',
+        'conductable_session_history',
+      ])
       const serializedSchemas = JSON.stringify(tools)
       expect(serializedSchemas).not.toContain('"from"')
       expect(serializedSchemas).not.toContain('"sender"')
       expect(serializedSchemas).not.toContain('"reader"')
+      expect(serializedSchemas).not.toContain('"approverId"')
+      expect(serializedSchemas).not.toContain('"decidedBy"')
       expect(serializedSchemas).not.toContain(codexToken)
 
       const beforeConfirm = await codexMcp.callTool('conductable_inbox', {})
@@ -651,13 +672,19 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         getAuthority: () => orgRuntime.authority,
         getSessionClient: () => fakeSessionClient,
       })
-      for (let i = 0; i < 30 && registeredHostTools.size < 4; i++) await new Promise(r => setTimeout(r, 10))
+      for (let i = 0; i < 30 && registeredHostTools.size < 10; i++) await new Promise(r => setTimeout(r, 10))
       if (!registeredResolver) throw new Error('expected plugin to register toolAttachmentResolver')
       expect(Array.from(registeredHostTools.keys()).toSorted()).toEqual([
         'conductable_ack',
+        'conductable_decision_escalate',
+        'conductable_decision_explain_route',
+        'conductable_decision_get',
+        'conductable_decision_respond',
         'conductable_inbox',
         'conductable_reply',
         'conductable_send',
+        'conductable_session_get',
+        'conductable_session_history',
       ])
       try {
         // Codex Major 2: invoke registered DSH host tool callback directly with ToolExecution.agent object & missing agent
@@ -1424,6 +1451,271 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
     } finally {
       await broker.close()
       await fork.dispose()
+      msgDb.close()
+      orgDb.close()
+    }
+  })
+
+  it('W2 (ADR-0011 §2): exposes scoped conductor decision & session tools over DSH native and MCP stdio, rejects spoofed identity keys, and fails closed when coordination is absent', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    let mcp: McpClient | undefined
+    try {
+      const orgRepo = new OrganizationRepository(orgDb)
+      orgRepo.ensureDefaultPersonalOrg()
+      const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+      const msgRepo = new MessagingRepository(msgDb)
+      const msgRuntime = createMessagingRuntime({
+        repository: msgRepo,
+        lookupActiveBindings: participantId => orgRepo.listBindings({ participantId, status: 'active' }),
+      })
+
+      const baseAccess = createTestAccessService()
+      baseAccess.register('authority', orgRuntime.authority)
+      baseAccess.register('view', orgRuntime.viewProvider)
+      baseAccess.register('view', msgRuntime.viewProvider)
+
+      const targetSession = makeSessionRef('provider-dsh:local' as ProviderInstanceId, 'worker-sess-1' as NativeSessionId)
+      const decId = asDecisionId('dec_w2_conductor_1')
+      const recordedCalls: Array<{ view: 'coordination' | 'session'; op: string; input: unknown; actor?: string }> = []
+
+      const sampleDecision: DecisionV1 = {
+        id: decId,
+        requester: 'p_worker',
+        scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+        target: targetSession,
+        nativeRequestId: 'nr_1',
+        actionDigest: 'sha256:abc123',
+        sessionGeneration: 1,
+        route: [
+          { stageIndex: 0, approverId: 'p_cond', kind: 'conductor' },
+          { stageIndex: 1, approverId: 'owner', kind: 'human', domain: 'deploy' },
+        ],
+        currentStage: 0,
+        revision: 1 as Revision,
+        expiresAt: toIsoTimestamp(Date.now() + 60_000),
+        status: 'pending',
+        applyState: 'not-applied',
+        createdAt: toIsoTimestamp(Date.now()),
+        updatedAt: toIsoTimestamp(Date.now()),
+      }
+      const sampleRoute: DecisionRouteExplanationV1 = {
+        decisionId: decId,
+        currentStage: 0,
+        route: sampleDecision.route,
+        reason: 'matched conductor stage 0',
+      }
+
+      let lastOpenedActor = 'owner'
+      baseAccess.register('view', {
+        kind: 'session',
+        open(principal: AccessPrincipalV1): SessionClientV1 {
+          const actor = principal.subject.participantId ?? 'owner'
+          lastOpenedActor = actor
+          return {
+            query: async (name, input) => {
+              recordedCalls.push({ view: 'session', op: String(name), input, actor })
+              if (name === 'get') {
+                return ok({
+                  ref: targetSession,
+                  lifecycle: 'live',
+                  activity: 'idle',
+                  generation: 1,
+                  updatedAt: toIsoTimestamp(Date.now()),
+                } as never)
+              }
+              if (name === 'history') {
+                return ok({
+                  items: [{ id: 'h_1', role: 'assistant', content: 'ready for approval' }],
+                  total: 1,
+                } as never)
+              }
+              return { ok: false, error: conductableError('UNAVAILABLE', 'unused session query') }
+            },
+            command: async () => ({ ok: false, error: conductableError('UNAVAILABLE', 'unused session command') }),
+            subscribe: () => () => {},
+          }
+        },
+      })
+
+      let coordinationEnabled = true
+      const makeCoordinationView = (actor: string): CoordinationClientV1 => ({
+        query: async (name, input) => {
+          recordedCalls.push({ view: 'coordination', op: String(name), input, actor })
+          if (name === 'getDecision') return ok(sampleDecision as never)
+          if (name === 'explainDecisionRoute') return ok(sampleRoute as never)
+          return { ok: false, error: conductableError('NOT_FOUND', `unexpected query: ${String(name)}`) }
+        },
+        command: async (name, input) => {
+          recordedCalls.push({ view: 'coordination', op: String(name), input, actor })
+          if (name === 'respondDecision') {
+            return ok({
+              decision: { ...sampleDecision, status: 'approved', revision: 2 as Revision, decidedBy: actor },
+              replayed: false,
+            } as never)
+          }
+          if (name === 'escalateDecision') {
+            return ok({
+              decision: { ...sampleDecision, currentStage: 1, revision: 2 as Revision },
+              replayed: false,
+            } as never)
+          }
+          return { ok: false, error: conductableError('NOT_FOUND', `unexpected command: ${String(name)}`) }
+        },
+        subscribe: () => () => {},
+        subscribeDecisions: () => () => {},
+      })
+
+      const access: AccessServiceV1 = {
+        ...baseAccess,
+        async authenticate(cred) {
+          const res = await baseAccess.authenticate(cred)
+          if (!res.ok) return res
+          const actor = lastOpenedActor
+          if (!coordinationEnabled) return res
+          return ok({ ...res.value, coordination: makeCoordinationView(actor) })
+        },
+      }
+
+      const ownerClient = unwrapOk(await access.authenticate(OWNER_CRED))
+      const ownerNs = 'ns:localOwner' as IdentityNamespace
+      const ownerPrincipal = makeOwnerPrincipal(ownerNs)
+      unwrapOk(
+        await ownerClient.organization.command('commit', {
+          requestId: asRequestId('w2-cond-seed'),
+          changes: [
+            { kind: 'createParticipant', id: 'p_cond', participantKind: 'agent', name: 'Conductor' },
+            { kind: 'createParticipant', id: 'p_worker', participantKind: 'agent', name: 'Worker' },
+            { kind: 'grantCapability', principalId: 'p_cond', capability: '*', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+          ],
+        }),
+      )
+      unwrapOk(
+        await ownerClient.organization.command('bindEndpoint', {
+          requestId: asRequestId('w2-cond-bind-dsh'),
+          participantId: 'p_cond',
+          endpointRef: 'dsh:cond-agent-1',
+        }),
+      )
+
+      const agentTools = await createAgentToolsRuntime({
+        getAccess: () => access,
+        getAuthority: () => orgRuntime.authority,
+        bindExecutionEndpoint: async ({ participantId, endpointRef }) =>
+          ownerClient.organization.command('bindEndpoint', {
+            requestId: asRequestId(`w2-cond-bind-${endpointRef}`),
+            participantId,
+            endpointRef,
+            replaceActiveExecution: false,
+          }),
+      })
+      access.register('ingress', agentTools.mcpIngress)
+      access.register('ingress', agentTools.dshIngress)
+
+      try {
+        // 1. DSH native path: conductor queries decision + route + session get/history and responds/escalates
+        const dshCtx = { agent: 'cond-agent-1' }
+        const got = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_get', { decisionId: decId }))
+        expect(got).toMatchObject({ id: decId, status: 'pending' })
+
+        const route = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_explain_route', { decisionId: decId }))
+        expect(route).toMatchObject({ decisionId: decId, currentStage: 0 })
+
+        const sess = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_session_get', { sessionId: targetSession.id }))
+        expect(sess).toMatchObject({ ref: targetSession, lifecycle: 'live' })
+
+        const hist = unwrapOk(await agentTools.invokeDshNativeTool(dshCtx, 'conductable_session_history', { sessionId: targetSession.id, limit: 10 }))
+        expect(hist).toMatchObject({ total: 1 })
+
+        const escalated = unwrapOk(
+          await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_escalate', {
+            decisionId: decId,
+            revision: 1,
+            reason: 'requires deploy human approval',
+          }),
+        )
+        expect(escalated).toMatchObject({ decision: { id: decId, currentStage: 1 } })
+
+        // 2. MCP stdio bridge path: confirm attachment and call conductable_decision_respond
+        const condRef = unwrapOk(
+          await agentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_cond' }),
+        )
+        const resolved = await agentTools.attachments.resolver.resolve({
+          kind: 'attachmentRef',
+          attachmentRef: condRef,
+          requester: ownerNs,
+        })
+        if (!resolved) throw new Error('expected resolved attachment')
+        const condMcpSession = makeSessionRef('codex' as ProviderInstanceId, 'cond-mcp-1' as NativeSessionId)
+        await agentTools.attachments.resolver.confirm(condRef, condMcpSession, ownerNs)
+
+        mcp = spawnMcpBridge(resolved.launch.command, resolved.launch.args, resolved.launch.env)
+        await mcp.request('initialize')
+        const responded = await mcp.callTool('conductable_decision_respond', {
+          requestId: 'req-cond-approve-1',
+          decisionId: decId,
+          revision: 1,
+          expectedActionDigest: 'sha256:abc123',
+          decision: { action: 'approve', reason: 'verified diff' },
+        })
+        expect(responded.ok).toBe(true)
+        if (responded.ok) expect(responded.value).toMatchObject({ decision: { id: decId, status: 'approved', decidedBy: 'p_cond' } })
+
+        // 3. Reject spoofed identity/secret keys (both top-level and nested inside decision) with FORBIDDEN before reaching views
+        const callsBeforeSpoof = recordedCalls.length
+        const spoofTop = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_escalate', {
+          decisionId: decId,
+          revision: 1,
+          reason: 'spoof',
+          approverId: 'owner',
+        })
+        expect(spoofTop.ok).toBe(false)
+        if (!spoofTop.ok) expect(spoofTop.error.code).toBe('FORBIDDEN')
+
+        const spoofNested = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_respond', {
+          decisionId: decId,
+          revision: 1,
+          expectedActionDigest: 'sha256:abc123',
+          decision: { action: 'approve', decidedBy: 'owner' },
+        })
+        expect(spoofNested.ok).toBe(false)
+        if (!spoofNested.ok) expect(spoofNested.error.code).toBe('FORBIDDEN')
+
+        // 4. Reject invalid payloads with INVALID before reaching views
+        const badAnswer = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_decision_respond', {
+          decisionId: decId,
+          revision: 1,
+          expectedActionDigest: 'sha256:abc123',
+          decision: { action: 'answer' },
+        })
+        expect(badAnswer.ok).toBe(false)
+        if (!badAnswer.ok) expect(badAnswer.error.code).toBe('INVALID')
+
+        const badLimit = await agentTools.invokeDshNativeTool(dshCtx, 'conductable_session_history', {
+          sessionId: targetSession.id,
+          limit: 0,
+        })
+        expect(badLimit.ok).toBe(false)
+        if (!badLimit.ok) expect(badLimit.error.code).toBe('INVALID')
+        expect(recordedCalls.length).toBe(callsBeforeSpoof)
+
+        // 5. Fail closed with UNAVAILABLE when @conductable/coordination view is absent
+        coordinationEnabled = false
+        for (const [tool, args] of [
+          ['conductable_decision_get', { decisionId: decId }],
+          ['conductable_decision_explain_route', { decisionId: decId }],
+          ['conductable_decision_escalate', { decisionId: decId, revision: 1, reason: 'no coord' }],
+          ['conductable_decision_respond', { decisionId: decId, revision: 1, expectedActionDigest: 'sha256:abc123', decision: { action: 'deny' } }],
+        ] as const) {
+          const res = await agentTools.invokeDshNativeTool(dshCtx, tool, args)
+          expect(res.ok).toBe(false)
+          if (!res.ok) expect(res.error.code).toBe('UNAVAILABLE')
+        }
+      } finally {
+        mcp?.close()
+        await agentTools.close()
+      }
+    } finally {
       msgDb.close()
       orgDb.close()
     }
