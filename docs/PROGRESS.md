@@ -41,25 +41,31 @@
 | 2026-12-31 | coord | CI host runner location + queue fix (#29) | merged (main + `integration/m2`) | 0072ebd | APPROVE |
 | 2026-12-31 | L2 | M2 provider-codex + audit fixes (#12) | merged (`integration/m2`) | 6c03e26 | APPROVE |
 | 2026-12-31 | L4 | M2 provider-dsh + P0-C/D/E + PROV-01 (#18) | merged (`integration/m2`) | 7c66d6d | APPROVE |
+| 2027-01-01 | L1 | M2 SessionServiceV1 + AccessServiceV1 (#15) | merged (`integration/m2`) | 3955261 | APPROVE |
 
-## Current `integration/m2` Status & Open Lanes
+## Current `integration/m2` Status & Open Lanes (cutoff `2027-01-01T00:42Z`)
 
 - **`main` head:** `0072ebd` (`#29`)
-- **`integration/m2` head:** `7c66d6d` (includes `#20`, `#22`, `#23`, `#24`, `#27`, `#28`, `#29`, `#12`, `#18`)
+- **`integration/m2` head:** `3955261` (includes `#20`, `#22`, `#23`, `#24`, `#27`, `#28`, `#29`, `#12`, `#18`, `#15`)
 - **Audit response matrix:** `docs/delivery/M2-audit-response.md`
 
-| Lane | Branch / PR | Target | Scope | State |
+| Lane | Branch / PR | Target | Scope | State (at cutoff) |
 | --- | --- | --- | --- | --- |
-| L1 | `lane/L1-api-session` (`#15`) | `integration/m2` | SessionServiceV1, AccessServiceV1, M1–M4, M9, M15, m1 | open (`02616bc`) |
-| L5 | `lane/L5-audit-fixes` (`#25`) | `integration/m2` | Organization/Messaging audit fixes & baseline (B1, B2, M5–M8, M18, m4, m5) | open (`7c7af5c`) |
-| L3 | `lane/L3-provider-claude` (`#26`) | `integration/m2` | Provider-claude audit fixes & baseline (M9, M12, M13, M15, M16, m2, m6) | open (`660507b`) |
-| L5 | `lane/L5-agent-tools` (`#30`) | `lane/L5-audit-fixes` | `@conductable/agent-tools` D300c/D300d ingress, resolver, ring gate | open (`b121305`) |
+| L1 | `lane/L1-r08-restart` (`#43`) | `integration/m2` | R08 restart order & recovery re-checks | open (`f1b5946`) |
 | L2 | `lane/L2-codex-l3` (`#31`) | `integration/m2` | Codex L3 real-model probes (`PROV-02`) | open (`1e904c2`) |
+| L2 | `lane/L2-codex-restart-reconcile` (`#40`) | `integration/m2` | Codex R08 ordered restart reconcile | open (`47b91aa`) |
+| L3 | `lane/L3-provider-claude` (`#26`) | `integration/m2` | Provider-claude audit fixes & baseline (M9, M12, M13, M15, M16, m2, m6) | open (`3742eb2`) |
+| L3 | `lane/L3-claude-l3` (`#33`) | `integration/m2` | Claude L3 real-model probes (`PROV-03`) | open (`253f7e2`) |
+| L3 | `lane/L3-claude-reconcile` (`#42`) | `integration/m2` | Claude R08 restart reconcile | open (`fb94f6d`) |
 | L4 | `lane/L4-dsh-l3` (`#32`) | `integration/m2` | DSH L3 real-model probes (`PROV-01`) | open (`13f473e`) |
-| L3 | `lane/L3-claude-l3` | `integration/m2` | Claude L3 real-model probes (`PROV-03`) | local branch, no PR yet |
-| L6 | `lane/L6-api-architecture` | `integration/m2` | API / architecture hardening (`m3` boundary import forms) | open, no PR yet |
-| L7 | `lane/L7-e2e-authz` | `integration/m2` | Joint authz e2e gate | open, no PR yet |
+| L5 | `lane/L5-audit-fixes` (`#25`) | `integration/m2` | Organization/Messaging audit fixes & baseline (B1, B2, M5–M8, M18, m4, m5) | open (`f091676`) |
+| L5 | `lane/L5-agent-tools` (`#30`) | `lane/L5-audit-fixes` | `@conductable/agent-tools` D300c/D300d ingress, resolver, ring gate | open (`714a6e1`) |
+| L5 | `lane/L5-migration-backup` (`#39`) | `integration/m2` | Pre-migration backup, verified restore, and rollback | open (`8f14e2a`) |
+| L6 | `lane/L6-api-architecture` (`#36`) | `integration/m2` | AST import scanner, `createRequire`, pnpm alias boundary gate (`m3`) | open (`ceb2c04`) |
+| L7 | `lane/L7-e2e-authz` (`#34`) | `integration/m2` | Joint authz, approval binding, and credential isolation e2e gates | open (`1e544a8`) |
 | L8 | `lane/L8-e2e-runtime` | `integration/m2` | Joint runtime e2e gate | open, no PR yet |
-| L9 | `lane/L9-l3-evidence` | `integration/m2` | Shared L3 probe harness & evidence | open, no PR yet |
-| L10 | `lane/L10-delivery` | `integration/m2` | Audit delivery matrix, repro test ports (`AUDIT-M10`, `AUDIT-M11`), `PROGRESS.md` | in progress |
+| L9 | `lane/L9-l3-evidence` (`#37`) | `integration/m2` | Shared probe evidence writer, REC-01/02, INSTALL-01, MSG-03 preflight | open (`3b2939b`) |
+| L10 | `lane/L10-delivery` (`#35`) | `integration/m2` | Audit delivery matrix, repro test ports (`AUDIT-M10`, `AUDIT-M11`), `PROGRESS.md` | open (addressing review) |
+| L10 | `lane/L10-evidence-index` (`#38`) | `integration/m2` | `tools/evidence-index/` deterministic indexer & validator | open (`65c8647`) |
+| L10 | `lane/L10-audit-matrix` (`#41`) | `integration/m2` | `tools/audit-matrix/` §11 matrix updater from `gh` PR bodies | open (`35e0b95`) |
 | coord | `chore/wave2-coordination` (`#21`) | `main` | Wave-2 coordination + conductor spec | open (`1041cdf`) |

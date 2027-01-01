@@ -2,9 +2,9 @@
  * Audit regression test for M11 (ported from `/audit/repro/probe/p1.mjs` case b).
  *
  * Verifies that when an implicit `create()` fails during the `initialize` JSON-RPC
- * handshake, the provider does not get stuck on the failed client: `capabilities()`
- * reflects unavailable state, and a subsequent `create()` spawns a fresh transport
- * and succeeds.
+ * handshake, the provider closes the failed transport, does not get stuck on the
+ * failed client, spawns a fresh transport on the next `create()`, and then reports
+ * available capabilities.
  */
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
@@ -20,7 +20,10 @@ interface JsonRpcLine {
   readonly method?: string
 }
 
-function makeHandshakeTransport(failInitialize: boolean): CodexTransport {
+function makeHandshakeTransport(
+  failInitialize: boolean,
+  onClose?: () => void,
+): CodexTransport {
   const clientToServer = new PassThrough()
   const serverToClient = new PassThrough()
   let buffer = ''
@@ -59,6 +62,7 @@ function makeHandshakeTransport(failInitialize: boolean): CodexTransport {
     stdin: clientToServer,
     stdout: serverToClient,
     close() {
+      onClose?.()
       clientToServer.end()
       serverToClient.end()
     },
@@ -66,13 +70,15 @@ function makeHandshakeTransport(failInitialize: boolean): CodexTransport {
 }
 
 describe('AUDIT-M11: Codex provider recovery after initialize handshake failure', () => {
-  it('AUDIT-M11: cleans up failed initialize on implicit create() and spawns a fresh transport on retry', async () => {
+  it('AUDIT-M11: closes failed initialize transport on implicit create() and spawns a fresh transport on retry', async () => {
     let spawns = 0
+    let firstClosed = false
     const provider = new CodexRuntimeProvider({
       providerInstanceId: asProviderInstanceId('codex:audit-m11'),
       createTransport: () => {
         spawns += 1
-        return makeHandshakeTransport(spawns === 1)
+        const isFirst = spawns === 1
+        return makeHandshakeTransport(isFirst, isFirst ? () => { firstClosed = true } : undefined)
       },
     })
 
@@ -80,6 +86,7 @@ describe('AUDIT-M11: Codex provider recovery after initialize handshake failure'
       const first = await provider.create({ requestId: asRequestId('audit-m11-c1') })
       expect(first.status).toBe('rejected')
       expect(spawns).toBe(1)
+      expect(firstClosed).toBe(true)
 
       const second = await provider.create({ requestId: asRequestId('audit-m11-c2') })
       expect(second.status).toBe('accepted')
