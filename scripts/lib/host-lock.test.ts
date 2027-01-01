@@ -16,17 +16,15 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 const owners = () => readdirSync(lockDir).map(file => JSON.parse(readFileSync(join(lockDir, file), 'utf8')))
-const seedOwner = (pid: number, label = 'other', pgid?: number) => {
+const seedOwner = (pid: number, label = 'other', pgid = pid) => {
   mkdirSync(lockDir, { recursive: true })
   writeFileSync(join(lockDir, 'owner-0000000000000000.json'), JSON.stringify({ kind: 'conductable-host-suite-lock/v1', pid, pgid, label, startedAt: '2027-01-01T00:00:00.000Z' }))
 }
 
 describe('acquireHostLock', () => {
   it('takes a free lock with exactly one owner file and removes it on release', async () => {
-    const lock = await acquireHostLock({ label: 'host', lockDir, pid: 4242, log: quiet })
-    expect(owners()).toMatchObject([{ pid: 4242, label: 'host' }])
-    lock.setCommandGroup(4243)
-    expect(owners()).toMatchObject([{ pid: 4242, pgid: 4243 }])
+    const lock = await acquireHostLock({ label: 'host', pgid: 1, lockDir, pid: 4242, log: quiet })
+    expect(owners()).toMatchObject([{ kind: 'conductable-host-suite-lock/v1', pid: 4242, pgid: 1, label: 'host' }])
     lock.release()
     expect(existsSync(lockDir)).toBe(false)
     lock.release() // idempotent
@@ -38,6 +36,7 @@ describe('acquireHostLock', () => {
     const waits: number[] = []
     const lock = await acquireHostLock({
       label: 'probes',
+      pgid: 1,
       lockDir,
       pid: 2222,
       isAlive: () => true,
@@ -57,6 +56,7 @@ describe('acquireHostLock', () => {
     let polls = 0
     const lock = await acquireHostLock({
       label: 'host',
+      pgid: 1,
       lockDir,
       pid: 3333,
       isAlive: target => target === -1112 && polls < 2,
@@ -71,7 +71,7 @@ describe('acquireHostLock', () => {
   it('takes over a lock whose owner and command group are gone', async () => {
     seedOwner(999_999, 'old', 999_998)
     const logs: string[] = []
-    const lock = await acquireHostLock({ label: 'host', lockDir, pid: 3333, isAlive: () => false, log: m => logs.push(m) })
+    const lock = await acquireHostLock({ label: 'host', pgid: 1, lockDir, pid: 3333, isAlive: () => false, log: m => logs.push(m) })
     expect(owners()).toMatchObject([{ pid: 3333 }])
     expect(logs.join('\n')).toContain('took over stale lock of pid 999999')
     lock.release()
@@ -79,7 +79,7 @@ describe('acquireHostLock', () => {
 
   it('replaces an empty leftover lock directory', async () => {
     mkdirSync(lockDir, { recursive: true })
-    const lock = await acquireHostLock({ label: 'host', lockDir, pid: 4444, log: quiet })
+    const lock = await acquireHostLock({ label: 'host', pgid: 1, lockDir, pid: 4444, log: quiet })
     expect(owners()).toMatchObject([{ pid: 4444 }])
     lock.release()
   })
@@ -87,7 +87,7 @@ describe('acquireHostLock', () => {
   it('refuses a directory with foreign content and leaves it untouched', async () => {
     mkdirSync(lockDir, { recursive: true })
     writeFileSync(join(lockDir, 'sentinel.txt'), 'keep me')
-    await expect(acquireHostLock({ label: 'host', lockDir, pid: 5555, log: quiet })).rejects.toThrow(/unexpected entries \(sentinel\.txt\)/)
+    await expect(acquireHostLock({ label: 'host', pgid: 1, lockDir, pid: 5555, log: quiet })).rejects.toThrow(/unexpected entries \(sentinel\.txt\)/)
     expect(readFileSync(join(lockDir, 'sentinel.txt'), 'utf8')).toBe('keep me')
   })
 
@@ -95,8 +95,30 @@ describe('acquireHostLock', () => {
     mkdirSync(lockDir, { recursive: true })
     const foreign = join(lockDir, 'owner-0123456789abcdef.json')
     writeFileSync(foreign, JSON.stringify({ pid: 999_999, note: 'not a lock owner' }))
-    await expect(acquireHostLock({ label: 'host', lockDir, pid: 5556, isAlive: () => false, log: quiet })).rejects.toThrow(/not an owner file/)
+    await expect(acquireHostLock({ label: 'host', pgid: 1, lockDir, pid: 5556, isAlive: () => false, log: quiet })).rejects.toThrow(/not an owner file/)
     expect(JSON.parse(readFileSync(foreign, 'utf8')).note).toBe('not a lock owner')
+  })
+
+  it('retries instead of failing when the holder releases between listing and reading the owner', async () => {
+    const holder = await acquireHostLock({ label: 'A', pgid: 1, lockDir, pid: 8001, log: quiet })
+    let released = false
+    const lock = await acquireHostLock({
+      label: 'B',
+      pgid: 1,
+      lockDir,
+      pid: 8002,
+      isAlive: () => true,
+      log: quiet,
+      afterList: () => {
+        if (!released) {
+          released = true
+          holder.release() // A releases after B listed its owner file but before B reads it
+        }
+      },
+    })
+    expect(released).toBe(true)
+    expect(owners()).toMatchObject([{ pid: 8002 }])
+    lock.release()
   })
 
   it('lets only one of two waiters take over the same stale owner', async () => {
@@ -109,6 +131,7 @@ describe('acquireHostLock', () => {
     const isAlive = (target: number) => heldBy.has(target)
     const a = acquireHostLock({
       label: 'A',
+      pgid: 1,
       lockDir,
       pid: 7001,
       isAlive,
@@ -120,7 +143,7 @@ describe('acquireHostLock', () => {
       },
     })
     await aAtBarrier
-    const b = await acquireHostLock({ label: 'B', lockDir, pid: 7002, isAlive, log: quiet })
+    const b = await acquireHostLock({ label: 'B', pgid: 1, lockDir, pid: 7002, isAlive, log: quiet })
     heldBy.add(7002) // B now runs its command
     releaseA()
     let aHolds = false
@@ -144,6 +167,7 @@ describe('acquireHostLock', () => {
     await expect(
       acquireHostLock({
         label: 'host',
+        pgid: 1,
         lockDir,
         pid: 6666,
         timeoutMs: 5000,
