@@ -1,0 +1,230 @@
+/**
+ * E07 (`R07`/`R08`, spec p.36) frozen-RC plugin packaging, byte-for-byte user patch/config
+ * verification, and live RC consumer activation report validation for `scripts/test-install.mjs`.
+ *
+ * Wraps L8's COMP-01 pre-compiled RC consumer (`fixtures/legacy-plugins/comp01-baseline.json` /
+ * `scripts/compat/pack-rc-baseline.mjs`) unchanged (zero recompilation, verified by SHA-256) as an
+ * installable DSH bundle served over the loopback registry via `dsh plugin add`.
+ */
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import {
+  loadComp01Baseline,
+  packBaselineFromGitRef,
+  verifyFrozenBaselineArtifacts,
+} from '../compat/pack-rc-baseline.mjs'
+import { assertPathContainedIn, readIsolatedFile } from './install-gate.mjs'
+
+/** Package name for the E07 frozen RC consumer plugin installed via `dsh plugin add`. */
+export const E07_FROZEN_RC_PKG_NAME = '@conductable/e07-frozen-rc-consumer'
+
+/** Cordis plugin ID declared by `@conductable/e07-frozen-rc-consumer`. */
+export const E07_FROZEN_RC_PLUGIN_ID = 'conductable-e07-frozen-rc-consumer'
+
+function sha256Buffer(buf) {
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+/**
+ * Prepares L8's COMP-01 RC consumer artifact for E07 install/upgrade verification.
+ * Uses `frozenDir` (`CONDUCTABLE_COMP01_FROZEN_DIR`) with zero compilation when supplied;
+ * otherwise builds the pinned stand-in rehearsal baseline from `comp01-baseline.json`
+ * (`isRealFrozenRc: false`, keeping aggregate status `NOT_VERIFIED`).
+ * @param {{ repoRoot: string, workDir: string, frozenDir?: string }} params
+ */
+export function prepareComp01FrozenConsumer({ repoRoot, workDir, frozenDir }) {
+  const baseline = loadComp01Baseline(repoRoot)
+  if (frozenDir && frozenDir.trim().length > 0) {
+    const trimmedDir = frozenDir.trim()
+    const verified = verifyFrozenBaselineArtifacts(trimmedDir, baseline)
+    return {
+      baselineId: baseline.baselineId,
+      isRealFrozenRc: baseline.isRealFrozenRc,
+      compiledConsumerPath: verified.compiledEntry ?? join(trimmedDir, verified.manifest.compiledConsumer),
+      consumerSha256: verified.manifest.compiledConsumerSha256,
+      source: 'frozen-dir',
+    }
+  }
+  const outDir = join(workDir, 'comp01-rehearsal-baseline')
+  const built = packBaselineFromGitRef({
+    repoRoot,
+    gitRef: baseline.gitRef,
+    outDir,
+    baselineId: baseline.baselineId,
+    consumerPath: baseline.consumerPath,
+    packageName: baseline.packageName,
+    expectedPackageVersion: baseline.packageVersion,
+    expectedReportSha256: baseline.contractReportSha256,
+    expectedExports: baseline.expectedExports,
+  })
+  return {
+    baselineId: baseline.baselineId,
+    isRealFrozenRc: false,
+    compiledConsumerPath: built.compiledEntry,
+    consumerSha256: built.manifest.compiledConsumerSha256,
+    source: 'rehearsal-git-archive',
+  }
+}
+
+/**
+ * Packs the unmodified pre-compiled COMP-01 RC consumer (`dist/consumer.js`, SHA-256 verified)
+ * into an installable DSH plugin tarball served via the loopback registry.
+ * @param {{
+ *   destTarball: string,
+ *   scratchDir: string,
+ *   compiledConsumerPath: string,
+ *   expectedConsumerSha256: string,
+ *   baselineId: string,
+ *   isRealFrozenRc: boolean,
+ * }} params
+ */
+export function createFrozenRcPluginTarball({
+  destTarball,
+  scratchDir,
+  compiledConsumerPath,
+  expectedConsumerSha256,
+  baselineId,
+  isRealFrozenRc,
+}) {
+  const consumerBytes = readFileSync(compiledConsumerPath)
+  const actualConsumerSha = sha256Buffer(consumerBytes)
+  if (actualConsumerSha !== expectedConsumerSha256) {
+    throw new Error(
+      `Frozen RC consumer SHA-256 mismatch: expected ${expectedConsumerSha256}, got ${actualConsumerSha}`,
+    )
+  }
+
+  const pkgJson = {
+    name: E07_FROZEN_RC_PKG_NAME,
+    version: '0.0.0',
+    private: true,
+    type: 'module',
+    main: 'lib/index.js',
+    engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
+    peerDependencies: { '@deepseek-ai/cordis': '~4.3.1-alpha.1' },
+    dependencies: { '@conductable/api-v1': '>=0.0.0' },
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }
+
+  // Thin Cordis wrapper that executes the UNMODIFIED pre-compiled dist/consumer.js against the
+  // profile's installed @conductable/api-v1 without recompiling, reporting its SHA-256 + api-v1 version.
+  const entrySource = [
+    'import { execFileSync } from "node:child_process";',
+    'import { createHash } from "node:crypto";',
+    'import { readFileSync, writeFileSync } from "node:fs";',
+    'import { createRequire } from "node:module";',
+    'import { dirname, join } from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    `export const name = ${JSON.stringify(E07_FROZEN_RC_PLUGIN_ID)};`,
+    'export function apply() {',
+    '  const outPath = process.env.CONDUCTABLE_E07_RC_PROBE_OUT;',
+    '  const nonce = process.env.CONDUCTABLE_E07_RC_PROBE_NONCE ?? "";',
+    '  if (!outPath || !nonce) return;',
+    '  const here = dirname(fileURLToPath(import.meta.url));',
+    '  const pkgRoot = dirname(here);',
+    '  const consumerPath = join(pkgRoot, "dist", "consumer.js");',
+    '  const consumerSha256 = createHash("sha256").update(readFileSync(consumerPath)).digest("hex");',
+    '  let apiV1Version = null;',
+    '  try {',
+    '    const req = createRequire(import.meta.url);',
+    '    const apiPkg = req("@conductable/api-v1/package.json");',
+    '    if (typeof apiPkg?.version === "string") apiV1Version = apiPkg.version;',
+    '  } catch { /* reported as null */ }',
+    '  let ok = false;',
+    '  let consumerOutput = null;',
+    '  try {',
+    '    const stdout = execFileSync(process.execPath, [consumerPath], { cwd: pkgRoot, encoding: "utf8", timeout: 15_000 });',
+    '    consumerOutput = JSON.parse(stdout);',
+    '    ok = Boolean(consumerOutput && consumerOutput.ok !== false);',
+    '  } catch {',
+    '    ok = false;',
+    '  }',
+    '  writeFileSync(outPath, `${JSON.stringify({ nonce, ok, consumerSha256, apiV1Version, consumerOutput })}\\n`, "utf8");',
+    '}',
+    '',
+  ].join('\n')
+
+  const staging = mkdtempSync(join(scratchDir, 'e07-rc-pkg-'))
+  try {
+    const pkgDir = join(staging, 'package')
+    mkdirSync(join(pkgDir, 'lib'), { recursive: true })
+    mkdirSync(join(pkgDir, 'dist'), { recursive: true })
+    writeFileSync(join(pkgDir, 'package.json'), `${JSON.stringify(pkgJson, null, 2)}\n`, 'utf8')
+    writeFileSync(
+      join(pkgDir, 'cordis.patch.yml'),
+      `- insert:\n    - id: ${E07_FROZEN_RC_PLUGIN_ID}\n      name: '${E07_FROZEN_RC_PKG_NAME}'\n`,
+      'utf8',
+    )
+    writeFileSync(join(pkgDir, 'lib', 'index.js'), entrySource, 'utf8')
+    writeFileSync(join(pkgDir, 'dist', 'consumer.js'), consumerBytes)
+    execFileSync('tar', ['-czf', destTarball, '-C', staging, 'package'])
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+
+  return {
+    pkgJson,
+    tarballPath: destTarball,
+    filename: basename(destTarball),
+    sha256: sha256Buffer(readFileSync(destTarball)),
+    consumerSha256: actualConsumerSha,
+    baselineId,
+    isRealFrozenRc,
+  }
+}
+
+/**
+ * Computes raw-bytes SHA-256 digests for isolated files inside `workDir` and optionally verifies
+ * exact byte-for-byte equality against `expectedDigests`.
+ * @param {string} workDir
+ * @param {readonly { label: string, path: string }[]} targets
+ * @param {Readonly<Record<string, string>>} [expectedDigests]
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function verifyByteForByteFiles(workDir, targets, expectedDigests, deps = {}) {
+  /** @type {Record<string, string>} */
+  const digests = {}
+  /** @type {string[]} */
+  const mismatches = []
+  for (const target of targets) {
+    assertPathContainedIn(target.path, workDir, target.label, deps)
+    if (!existsSync(target.path)) {
+      mismatches.push(target.label)
+      continue
+    }
+    const actual = sha256Buffer(readFileSync(target.path))
+    digests[target.label] = actual
+    if (expectedDigests && expectedDigests[target.label] !== actual) {
+      mismatches.push(target.label)
+    }
+  }
+  return { ok: mismatches.length === 0, digests, mismatches }
+}
+
+/**
+ * Reads and validates the fresh per-boot activation report written by `@conductable/e07-frozen-rc-consumer`
+ * inside the running packaged Desktop host.
+ * @param {{ reportPath: string, expectedNonce: string, expectedConsumerSha256: string, workDir: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function readFrozenRcActivationReport({ reportPath, expectedNonce, expectedConsumerSha256, workDir }, deps = {}) {
+  assertPathContainedIn(reportPath, workDir, 'e07-rc-probe-report', deps)
+  if (!existsSync(reportPath)) {
+    return { ok: false, reason: 'missing-report', consumerSha256: null, apiV1Version: null }
+  }
+  const raw = JSON.parse(readIsolatedFile(reportPath, workDir, 'e07-rc-probe-report', deps))
+  if (typeof raw?.nonce !== 'string' || raw.nonce !== expectedNonce) {
+    return { ok: false, reason: 'stale-nonce', consumerSha256: null, apiV1Version: null }
+  }
+  const consumerSha256 = typeof raw?.consumerSha256 === 'string' ? raw.consumerSha256 : null
+  const apiV1Version = typeof raw?.apiV1Version === 'string' ? raw.apiV1Version : null
+  if (consumerSha256 !== expectedConsumerSha256) {
+    return { ok: false, reason: 'consumer-sha-mismatch', consumerSha256, apiV1Version }
+  }
+  if (raw?.ok !== true) {
+    return { ok: false, reason: 'consumer-failed', consumerSha256, apiV1Version }
+  }
+  return { ok: true, reason: 'ok', consumerSha256, apiV1Version }
+}

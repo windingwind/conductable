@@ -45,6 +45,14 @@ import {
   probeIncompatibleHostInstall,
   readHostApiRangeProbeReport,
 } from './lib/install-neg-fixtures.mjs'
+import {
+  E07_FROZEN_RC_PKG_NAME,
+  E07_FROZEN_RC_PLUGIN_ID,
+  createFrozenRcPluginTarball,
+  prepareComp01FrozenConsumer,
+  readFrozenRcActivationReport,
+  verifyByteForByteFiles,
+} from './lib/install-e07-rc.mjs'
 
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -121,7 +129,7 @@ function readTarballPackageJson(tarballPath, scratchDir) {
   return JSON.parse(out)
 }
 
-async function startStagingRegistry(packagesDir, manifest, scratchDir) {
+async function startStagingRegistry(packagesDir, manifest, scratchDir, frozenRcConsumer) {
   const tarballs = new Map()
   const packuments = new Map()
   const upgradeDir = join(scratchDir, 'upgrade-tarballs')
@@ -171,6 +179,18 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
     { name: negApiRange.pkgJson.name, version: negApiRange.pkgJson.version, file: negApiRange.filename, sha256: negApiRange.sha256, generated: true },
   ]
 
+  const e07Dir = join(scratchDir, 'e07-frozen-rc')
+  mkdirSync(e07Dir, { recursive: true })
+  const frozenRcPkg = createFrozenRcPluginTarball({
+    destTarball: join(e07Dir, 'conductable-e07-frozen-rc-consumer-0.0.0.tgz'),
+    scratchDir,
+    compiledConsumerPath: frozenRcConsumer.compiledConsumerPath,
+    expectedConsumerSha256: frozenRcConsumer.consumerSha256,
+    baselineId: frozenRcConsumer.baselineId,
+    isRealFrozenRc: frozenRcConsumer.isRealFrozenRc,
+  })
+  registerVersion(frozenRcPkg.pkgJson, frozenRcPkg.tarballPath, frozenRcPkg.filename)
+
   const server = createServer((req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0]
     if (urlPath.startsWith('/tarballs/')) {
@@ -208,6 +228,15 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
     url: `http://127.0.0.1:${port}`,
     generatedUpgradeArtifacts,
     generatedNegativeFixtures,
+    frozenRcArtifact: {
+      name: frozenRcPkg.pkgJson.name,
+      version: frozenRcPkg.pkgJson.version,
+      file: frozenRcPkg.filename,
+      sha256: frozenRcPkg.sha256,
+      consumerSha256: frozenRcPkg.consumerSha256,
+      baselineId: frozenRcPkg.baselineId,
+      isRealFrozenRc: frozenRcPkg.isRealFrozenRc,
+    },
     negHostPkg: negHost.pkgJson,
     close: () => new Promise((resolvePromise) => server.close(resolvePromise)),
   }
@@ -404,10 +433,16 @@ async function main() {
     }
     const packManifest = verifyPackManifest(packagesDir)
     const verifiedArtifacts = packManifest.packages.map((p) => ({ name: p.name, version: p.version, file: p.file, sha256: p.sha256 }))
-    trace.push({ step: 'pack', packageCount: verifiedArtifacts.length, sha256Verified: true, durationMs: Date.now() - tPack })
+    const channelFeishuPacked = packManifest.packages.some((p) => p.name === '@conductable/channel-feishu')
+    trace.push({ step: 'pack', packageCount: verifiedArtifacts.length, channelFeishuPacked, sha256Verified: true, durationMs: Date.now() - tPack })
 
     currentStage = 'staging-registry'
-    registry = await startStagingRegistry(packagesDir, packManifest, workDir)
+    const frozenRcConsumer = prepareComp01FrozenConsumer({
+      repoRoot: REPO_ROOT,
+      workDir,
+      frozenDir: process.env.CONDUCTABLE_COMP01_FROZEN_DIR,
+    })
+    registry = await startStagingRegistry(packagesDir, packManifest, workDir, frozenRcConsumer)
     writeIsolatedFile(npmrcPath, `@conductable:registry=${registry.url}\n`, workDir, 'staging.npmrc')
     const env = buildIsolatedEnv(dshHome, npmrcPath)
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
@@ -428,43 +463,84 @@ async function main() {
     })
     trace.push({ step: 'init-desktop-profile', ...initBoot })
 
-    // 1. Clean install of @conductable/bundle@0.0.0 + independent @conductable/example-provider@0.0.0
+    // 1. Clean install of @conductable/bundle@0.0.0 + independent @conductable/example-provider@0.0.0 + frozen E07 RC consumer
     currentStage = 'install-and-seed'
     const tInstall = Date.now()
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${BASE_VERSION}`])
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
-    const basePlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `${E07_FROZEN_RC_PKG_NAME}@${BASE_VERSION}`])
+    const basePlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID, E07_FROZEN_RC_PLUGIN_ID])
     if (!basePlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', basePlugins.missing.join(','))
     const baseBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const baseExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
-    if (baseBundleVer !== BASE_VERSION || baseExVer !== BASE_VERSION) {
-      throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${baseBundleVer} example=${baseExVer}`)
+    const baseRcVer = readInstalledVersion(dshHome, PROFILE, E07_FROZEN_RC_PKG_NAME)
+    if (baseBundleVer !== BASE_VERSION || baseExVer !== BASE_VERSION || baseRcVer !== BASE_VERSION) {
+      throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${baseBundleVer} example=${baseExVer} rc=${baseRcVer}`)
     }
     const bootBase = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, profileDir, env })
     seedUserProfileData({ profileDir, workDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     writeUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
+    const userByteTargets = [
+      { label: 'cordis.patch.yml', path: join(profileDir, 'cordis.patch.yml') },
+      { label: 'conductable.user.json', path: join(profileDir, 'conductable.user.json') },
+    ]
+    const baseUserDigests = verifyByteForByteFiles(workDir, userByteTargets)
+    if (!baseUserDigests.ok) throw new InstallGateError(currentStage, 'USER_FILE_DIGEST_FAILED', baseUserDigests.mismatches.join(','))
     const snap = snapshotProfileState({ profileDir, snapshotDir, workDir })
-    trace.push({ step: 'install-and-seed', bundleVersion: baseBundleVer, exampleVersion: baseExVer, ...bootBase, snapshottedFiles: snap.files.length, durationMs: Date.now() - tInstall })
+    trace.push({ step: 'install-and-seed', bundleVersion: baseBundleVer, exampleVersion: baseExVer, frozenRcVersion: baseRcVer, ...bootBase, snapshottedFiles: snap.files.length, durationMs: Date.now() - tInstall })
 
-    // 2. Upgrade @conductable/bundle 0.0.0 -> 0.0.1 while holding @conductable/example-provider@0.0.0 frozen
+    // 2. Upgrade @conductable/bundle 0.0.0 -> 0.0.1 while holding @conductable/example-provider@0.0.0 and frozen E07 RC consumer unchanged
     currentStage = 'upgrade-with-frozen-example'
     const tUpgrade = Date.now()
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${UPGRADE_VERSION}`])
     const upgBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const frozenExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
-    if (upgBundleVer !== UPGRADE_VERSION || frozenExVer !== BASE_VERSION) {
-      throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${upgBundleVer} frozenExample=${frozenExVer}`)
+    const frozenRcVerAfterUpg = readInstalledVersion(dshHome, PROFILE, E07_FROZEN_RC_PKG_NAME)
+    if (upgBundleVer !== UPGRADE_VERSION || frozenExVer !== BASE_VERSION || frozenRcVerAfterUpg !== BASE_VERSION) {
+      throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${upgBundleVer} frozenExample=${frozenExVer} frozenRc=${frozenRcVerAfterUpg}`)
     }
-    const upgPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+    const upgPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID, E07_FROZEN_RC_PLUGIN_ID])
     if (!upgPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', upgPlugins.missing.join(','))
-    const bootUpg = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, profileDir, env })
+    const rcUpgradeProbePath = join(workDir, 'e07-rc-upgrade-probe.json')
+    const rcUpgradeNonce = `e07-rc-upg-${stamp}-${Date.now()}`
+    const bootUpg = await bootDesktopAndVerify({
+      executable: desktopApp.executable,
+      workDir,
+      dshHome,
+      userDataDir,
+      profileDir,
+      env: { ...env, CONDUCTABLE_E07_RC_PROBE_OUT: rcUpgradeProbePath, CONDUCTABLE_E07_RC_PROBE_NONCE: rcUpgradeNonce },
+      waitForProbeFile: rcUpgradeProbePath,
+    })
+    const rcUpgReport = readFrozenRcActivationReport({
+      reportPath: rcUpgradeProbePath,
+      expectedNonce: rcUpgradeNonce,
+      expectedConsumerSha256: registry.frozenRcArtifact.consumerSha256,
+      workDir,
+    })
+    if (!rcUpgReport.ok) {
+      throw new InstallGateError(currentStage, 'FROZEN_RC_ACTIVATION_FAILED', `reason=${rcUpgReport.reason}`)
+    }
     const upgData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     const upgPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
-    if (!upgData.ok || !upgPatchPreserved) {
-      throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${upgData.ok} patch=${upgPatchPreserved}`)
+    const upgByteCheck = verifyByteForByteFiles(workDir, userByteTargets, baseUserDigests.digests)
+    if (!upgData.ok || !upgPatchPreserved || !upgByteCheck.ok) {
+      throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${upgData.ok} patch=${upgPatchPreserved} b2b=${upgByteCheck.ok}`)
     }
-    trace.push({ step: 'upgrade-with-frozen-example', bundleVersion: upgBundleVer, frozenExampleVersion: frozenExVer, ...bootUpg, userDataSurvived: upgData.ok, userPatchPreserved: upgPatchPreserved, durationMs: Date.now() - tUpgrade })
+    trace.push({
+      step: 'upgrade-with-frozen-example',
+      bundleVersion: upgBundleVer,
+      frozenExampleVersion: frozenExVer,
+      frozenRcVersion: frozenRcVerAfterUpg,
+      frozenRcActivatedAfterUpgrade: rcUpgReport.ok,
+      frozenRcApiV1Version: rcUpgReport.apiV1Version,
+      ...bootUpg,
+      userDataSurvived: upgData.ok,
+      userPatchPreserved: upgPatchPreserved,
+      userFilesByteForBytePreserved: upgByteCheck.ok,
+      durationMs: Date.now() - tUpgrade,
+    })
 
     // 3. Simulate post-upgrade mutation, then rollback @conductable/bundle 0.0.1 -> 0.0.0 + snapshot restore
     currentStage = 'rollback'
@@ -479,10 +555,11 @@ async function main() {
     const bootRb = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, profileDir, env })
     const rbData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     const rbPatchRestored = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
-    if (!rbData.ok || !rbPatchRestored) {
-      throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${rbData.ok} patch=${rbPatchRestored}`)
+    const rbByteCheck = verifyByteForByteFiles(workDir, userByteTargets, baseUserDigests.digests)
+    if (!rbData.ok || !rbPatchRestored || !rbByteCheck.ok) {
+      throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${rbData.ok} patch=${rbPatchRestored} b2b=${rbByteCheck.ok}`)
     }
-    trace.push({ step: 'rollback', bundleVersion: rbBundleVer, ...bootRb, userDataRestored: rbData.ok, userPatchRestored: rbPatchRestored, durationMs: Date.now() - tRollback })
+    trace.push({ step: 'rollback', bundleVersion: rbBundleVer, ...bootRb, userDataRestored: rbData.ok, userPatchRestored: rbPatchRestored, userFilesByteForByteRestored: rbByteCheck.ok, durationMs: Date.now() - tRollback })
 
     // 4. Uninstall and reinstall independent example plugin, re-verifying plugin IDs & user data after reinstall
     currentStage = 'uninstall-reinstall'
@@ -624,6 +701,8 @@ async function main() {
         // Boot 0.4.1-alpha.2 against the same isolated DSH_HOME + --user-data-dir with existing plugins unchanged
         const upgradeProbePath = join(workDir, 'cross-host-upgrade-probe.json')
         const upgradeNonce = `cross-upg-${stamp}-${Date.now()}`
+        const rcCrossProbePath = join(workDir, 'e07-rc-cross-host-probe.json')
+        const rcCrossNonce = `e07-rc-cross-${stamp}-${Date.now()}`
         const bootCrossUpg = await bootDesktopAndVerify({
           executable: upgApp.executable,
           workDir,
@@ -634,6 +713,8 @@ async function main() {
             ...env,
             CONDUCTABLE_CROSS_HOST_PROBE_OUT: upgradeProbePath,
             CONDUCTABLE_CROSS_HOST_PROBE_NONCE: upgradeNonce,
+            CONDUCTABLE_E07_RC_PROBE_OUT: rcCrossProbePath,
+            CONDUCTABLE_E07_RC_PROBE_NONCE: rcCrossNonce,
           },
           waitForProbeFile: upgradeProbePath,
         })
@@ -645,9 +726,18 @@ async function main() {
         if (!upgradeActivation.ok) {
           throw new InstallGateError(currentStage, 'CROSS_HOST_ACTIVATION_FAILED', `reason=${upgradeActivation.reason}`)
         }
+        const rcCrossReport = readFrozenRcActivationReport({
+          reportPath: rcCrossProbePath,
+          expectedNonce: rcCrossNonce,
+          expectedConsumerSha256: registry.frozenRcArtifact.consumerSha256,
+          workDir,
+        })
+        if (!rcCrossReport.ok) {
+          throw new InstallGateError(currentStage, 'FROZEN_RC_CROSS_HOST_FAILED', `reason=${rcCrossReport.reason}`)
+        }
         upgradeCordisVersion = upgradeActivation.cordisVersion
 
-        const crossPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
+        const crossPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID, E07_FROZEN_RC_PLUGIN_ID])
         if (!crossPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', crossPlugins.missing.join(','))
         const postCrossProfilePkg = JSON.parse(readIsolatedFile(profilePkgPath, workDir, 'profile/package.json'))
         const crossBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
@@ -662,8 +752,9 @@ async function main() {
         }
         const crossData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
         const crossPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
-        if (!crossData.ok || !crossPatchPreserved) {
-          throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${crossData.ok} patch=${crossPatchPreserved}`)
+        const crossByteCheck = verifyByteForByteFiles(workDir, userByteTargets, baseUserDigests.digests)
+        if (!crossData.ok || !crossPatchPreserved || !crossByteCheck.ok) {
+          throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${crossData.ok} patch=${crossPatchPreserved} b2b=${crossByteCheck.ok}`)
         }
         for (const pkgName of ['@conductable/bundle', '@conductable/provider-dsh', '@conductable/example-provider']) {
           const pkgJson = JSON.parse(readFileSync(join(profileDir, 'node_modules', ...pkgName.split('/'), 'package.json'), 'utf8'))
@@ -729,8 +820,9 @@ async function main() {
         }
         const crossRbData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
         const crossRbPatchRestored = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
-        if (!crossRbData.ok || !crossRbPatchRestored) {
-          throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${crossRbData.ok} patch=${crossRbPatchRestored}`)
+        const crossRbByteCheck = verifyByteForByteFiles(workDir, userByteTargets, baseUserDigests.digests)
+        if (!crossRbData.ok || !crossRbPatchRestored || !crossRbByteCheck.ok) {
+          throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${crossRbData.ok} patch=${crossRbPatchRestored} b2b=${crossRbByteCheck.ok}`)
         }
         crossHostRollbackVerified = true
         trace.push({
@@ -779,8 +871,28 @@ async function main() {
       ...(!crossHostVerified || !crossHostRollbackVerified
         ? ['cross-host DSH Desktop upgrade (0.4.1-alpha.1 -> 0.4.1-alpha.2) and rollback (set DSH_APP_UPGRADE to verified 0.4.1-alpha.2 .app, D316 / ADR-0014 §1)']
         : []),
+      ...(!registry.frozenRcArtifact.isRealFrozenRc
+        ? [`real frozen RC baseline artifact (currently stand-in rehearsal baseline ${registry.frozenRcArtifact.baselineId}; set CONDUCTABLE_COMP01_FROZEN_DIR once real RC is cut, E07/COMP-01)`]
+        : []),
       'actual user config key override preservation and real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)',
     ]
+    const e07InstallUpgrade = {
+      baselineId: registry.frozenRcArtifact.baselineId,
+      isRealFrozenRc: registry.frozenRcArtifact.isRealFrozenRc,
+      frozenRcPackage: registry.frozenRcArtifact.name,
+      frozenRcTarballSha256: registry.frozenRcArtifact.sha256,
+      frozenConsumerSha256: registry.frozenRcArtifact.consumerSha256,
+      installedViaDshPluginAdd: true,
+      frozenRcActivatedAfterUpgrade: rcUpgReport.ok,
+      frozenRcApiV1VersionAfterUpgrade: rcUpgReport.apiV1Version,
+      userPatchSha256: baseUserDigests.digests['cordis.patch.yml'],
+      pluginConfigSha256: baseUserDigests.digests['conductable.user.json'],
+      userFilesByteForBytePreservedOnUpgrade: upgByteCheck.ok,
+      userFilesByteForByteRestoredOnRollback: rbByteCheck.ok,
+      crossHostUpgradeVerified: crossHostVerified,
+      crossHostRollbackVerified: crossHostRollbackVerified,
+      channelFeishuPacked,
+    }
     const { dir } = writeEvidence({
       requirement: 'R08',
       test: 'INSTALL-01',
@@ -820,6 +932,8 @@ async function main() {
         preflightHostEngineRefused: negHostPreflight.error.code,
         crossHostUpgradeVerified: crossHostVerified,
         crossHostRollbackVerified: crossHostRollbackVerified,
+        channelFeishuPacked,
+        e07InstallUpgrade,
         remainingChecks,
         isolationRoots: { dshHome: '<isolated-run>/dsh-home', userDataDir: '<isolated-run>/user-data', profile: PROFILE },
         artifacts: verifiedArtifacts,
