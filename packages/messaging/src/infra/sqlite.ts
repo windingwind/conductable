@@ -10,6 +10,29 @@ import { closeSync, constants, mkdirSync, openSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { MessagingError } from '../domain/errors.js'
+import {
+  collectMessagingRowCounts,
+  createVerifiedMessagingBackup,
+  restoreMessagingBackup,
+  runMessagingMigrations,
+  type MessagingBackupSummary,
+  type MessagingMigrationStep,
+} from './migration-backup.js'
+
+export {
+  collectMessagingRowCounts,
+  createVerifiedMessagingBackup,
+  restoreMessagingBackup,
+  type MessagingBackupSummary,
+  type MessagingMigrationStep,
+}
+
+/** Optional migration overrides for opening the messaging database. */
+export interface OpenMessagingDbOptions {
+  readonly targetVersion?: number
+  readonly migrations?: readonly MessagingMigrationStep[]
+  readonly onBackupCreated?: (summary: MessagingBackupSummary) => void
+}
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const SCHEMA_VERSION = 4
@@ -156,39 +179,16 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   return cols.some(c => c.name === column)
 }
 
-function backupAndVerify(db: DatabaseSync, dbPath: string, fromVersion: number): void {
-  if (dbPath === ':memory:') return
-  const backupPath = `${dbPath}.v${fromVersion}-${Date.now()}.bak`
-  const escaped = backupPath.replace(/'/g, "''")
-  db.exec(`VACUUM INTO '${escaped}'`)
-  const verifyDb = new DatabaseSync(backupPath, { readOnly: true })
-  try {
-    const check = verifyDb.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined
-    if (check?.quick_check !== 'ok') {
-      throw new MessagingError('UNAVAILABLE', 'pre-migration messaging DB backup verification failed')
-    }
-  } finally {
-    verifyDb.close()
-  }
-}
-
-function migrateToCurrent(db: DatabaseSync): void {
+function migrateV1ToV2(db: DatabaseSync): void {
   if (!hasColumn(db, 'idempotency_keys', 'payload_hash')) {
     db.exec("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
   }
   if (!hasColumn(db, 'deliveries', 'batch_parent_id')) {
     db.exec('ALTER TABLE deliveries ADD COLUMN batch_parent_id TEXT')
   }
-  if (!hasColumn(db, 'deliveries', 'wake_requested')) {
-    db.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0')
-  }
-  if (!hasColumn(db, 'deliveries', 'wake_batch_id')) {
-    db.exec('ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT')
-  }
-  if (!hasColumn(db, 'wakeup_events', 'batch_id')) {
-    db.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT')
-  }
-  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
+}
+
+function migrateV2ToV3(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS inbox_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -203,8 +203,32 @@ function migrateToCurrent(db: DatabaseSync): void {
   `)
 }
 
-/** Open and migrate the messaging SQLite database; closes handle on any setup error. */
-export function openMessagingDb(dbPath: string, journalMode: JournalMode = 'WAL'): DatabaseSync {
+function migrateV3ToV4(db: DatabaseSync): void {
+  if (!hasColumn(db, 'deliveries', 'wake_requested')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!hasColumn(db, 'deliveries', 'wake_batch_id')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT')
+  }
+  if (!hasColumn(db, 'wakeup_events', 'batch_id')) {
+    db.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT')
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
+}
+
+const BUILTIN_MESSAGING_MIGRATIONS: readonly MessagingMigrationStep[] = [
+  { toVersion: 2, apply: migrateV1ToV2 },
+  { toVersion: 3, apply: migrateV2ToV3 },
+  { toVersion: 4, apply: migrateV3ToV4 },
+]
+
+/** Open and migrate the messaging SQLite database; takes a verified backup before any schema upgrade and rolls back on failure. */
+export function openMessagingDb(
+  dbPath: string,
+  journalMode: JournalMode = 'WAL',
+  options?: OpenMessagingDbOptions,
+): DatabaseSync {
+  const targetVersion = options?.targetVersion ?? SCHEMA_VERSION
   if (dbPath !== ':memory:') {
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 })
     createOwnerOnlyFile(dbPath)
@@ -215,20 +239,21 @@ export function openMessagingDb(dbPath: string, journalMode: JournalMode = 'WAL'
     db.exec('PRAGMA busy_timeout = 5000')
     if (dbPath !== ':memory:') db.exec(`PRAGMA journal_mode = ${journalMode}`)
     const row = db.prepare('PRAGMA user_version').get() as { user_version: number }
-    if (row.user_version > SCHEMA_VERSION) {
+    if (row.user_version > targetVersion) {
       throw new MessagingError('UNSUPPORTED', `unsupported messaging schema version ${row.user_version}`)
     }
-    if (row.user_version === 0) {
+    let currentVersion = row.user_version
+    if (currentVersion === 0) {
       withTransaction(db, () => {
         applySchemaCurrent(db)
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
       })
-    } else if (row.user_version < SCHEMA_VERSION) {
-      backupAndVerify(db, dbPath, row.user_version)
-      withTransaction(db, () => {
-        migrateToCurrent(db)
-        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-      })
+      currentVersion = SCHEMA_VERSION
+    }
+    if (currentVersion < targetVersion) {
+      const steps = [...BUILTIN_MESSAGING_MIGRATIONS, ...(options?.migrations ?? [])]
+      const backup = runMessagingMigrations(db, dbPath, currentVersion, targetVersion, steps)
+      if (backup) options?.onBackupCreated?.(backup)
     }
     return db
   } catch (err) {
