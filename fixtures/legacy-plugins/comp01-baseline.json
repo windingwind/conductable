@@ -6,6 +6,8 @@
   "packageVersion": "0.0.0",
   "consumerPath": "fixtures/legacy-plugins/rc-consumer",
   "contractReportSha256": "966038ca2116f3bca617aa09103d74eef3382d2db7c83360f9e059ceadec2f61",
+  "pinnedTarballSha256": null,
+  "pinnedConsumerSha256": null,
   "expectedExports": [
     ".",
     "./access",
@@ -16,5 +18,5 @@
     "./package.json",
     "./session"
   ],
-  "notes": "Stand-in baseline pinned to integration/m2 ancestor c3054d7 (prior to Wave-2 api-v1 additions). Flip isRealFrozenRc to true and pin the real M2 IC RC commit/tag + contractReportSha256 once the M2 IC merges."
+  "notes": "Stand-in rehearsal baseline pinned to integration/m2 ancestor c3054d7 (isRealFrozenRc=false, always emits NOT_VERIFIED). Once the real M2 RC is cut, retain the frozen tarball and pre-compiled consumer artifacts, pin pinnedTarballSha256 + pinnedConsumerSha256 + contractReportSha256 + packageVersion, flip isRealFrozenRc=true, and supply CONDUCTABLE_COMP01_FROZEN_DIR."
 }

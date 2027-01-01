@@ -1,17 +1,19 @@
 /**
  * COMP-01 cross-ref frozen-RC compatibility test (`spec p.36`, ADR-0004).
  *
- * Packs `@conductable/api-v1` and `fixtures/legacy-plugins/rc-consumer` from the pinned git ref
- * in `fixtures/legacy-plugins/comp01-baseline.json` into a content-addressed tarball + SHA-256
- * manifest, verifies tamper detection fails closed, executes the unmodified pre-compiled baseline
- * RC consumer against the current tree's packed `@conductable/api-v1` tarball WITHOUT recompiling,
- * and verifies the unmodified baseline tarball's service keys and contract helpers interoperate
- * with the current tree's runtime.
- *
- * Emits `status: 'NOT_VERIFIED'` while `comp01-baseline.json` has `isRealFrozenRc: false`
- * (stand-in M2 baseline); flips to `PASS` once the coordinator pins the real M2 RC after IC merge.
+ * Separates two paths:
+ * - **Stand-in rehearsal (`isRealFrozenRc: false`)**: packs `@conductable/api-v1` and
+ *   `fixtures/legacy-plugins/rc-consumer` from the pinned git ref in
+ *   `fixtures/legacy-plugins/comp01-baseline.json`, verifies `baseline-manifest.json` and
+ *   `SHA256SUMS`, runs the pre-compiled consumer unmodified against the current tree's packed
+ *   `@conductable/api-v1` tarball and composed Cordis runtime, and ALWAYS emits `NOT_VERIFIED`
+ *   (source-rebuilt artifacts can never claim `PASS`).
+ * - **Retained frozen RC (`isRealFrozenRc: true`)**: requires independently pinned
+ *   `pinnedTarballSha256` and `pinnedConsumerSha256` plus `CONDUCTABLE_COMP01_FROZEN_DIR`
+ *   containing the original retained tarball and pre-compiled consumer. Performs zero
+ *   compilation and fails closed if any retained artifact or pin is missing or changed.
  */
-import { appendFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -20,15 +22,19 @@ import { MESSAGING_SERVICE_KEY } from '../../packages/api-v1/src/messaging/index
 import { ORGANIZATION_SERVICE_KEY } from '../../packages/api-v1/src/organization/index.js'
 import { SESSION_SERVICE_KEY } from '../../packages/api-v1/src/session/index.js'
 import type { AccessServiceHandle } from '../../packages/session/src/index.js'
-import { composeCordisPlugins } from '../e2e/support/compose.js'
-import { extractTarballToNodeModules } from '../../scripts/compat/build-rc-fixture.mjs'
+import { extractTarballToNodeModules, sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
 import {
   loadComp01Baseline,
   packBaselineFromGitRef,
   packCurrentApiV1Tarball,
+  resolveComp01Status,
+  resolveGitCommit,
   runUnmodifiedConsumerAgainstTarball,
+  validateComp01Baseline,
   verifyBaselineManifest,
+  verifyFrozenBaselineArtifacts,
 } from '../../scripts/compat/pack-rc-baseline.mjs'
+import { composeCordisPlugins } from '../e2e/support/compose.js'
 import { emitCompatEvidence } from './compat-evidence.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
@@ -52,7 +58,7 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(base, `${prefix}-`))
 }
 
-describe('COMP-01: pinned git-ref baseline tarball compatibility without recompilation', () => {
+describe('COMP-01: pinned baseline tarball compatibility without recompilation', () => {
   const tempDirs: string[] = []
 
   afterEach(() => {
@@ -62,28 +68,40 @@ describe('COMP-01: pinned git-ref baseline tarball compatibility without recompi
     }
   })
 
-  it('packs baseline from pinned gitRef, rejects tampered artifacts, and runs pre-compiled RC consumer unmodified against current api-v1 and runtime', async () => {
+  it('verifies pinned baseline against current api-v1 tarball and live Cordis runtime, recording all artifact hashes', async () => {
     const baseline = loadComp01Baseline(REPO_ROOT)
     const outDir = makeTempDir('comp01-baseline')
     tempDirs.push(outDir)
 
-    // 1. Reproducibly pack @conductable/api-v1 and pre-compile rc-consumer from the pinned baseline gitRef.
-    const built = packBaselineFromGitRef({
-      repoRoot: REPO_ROOT,
-      gitRef: baseline.gitRef,
-      outDir,
-      baselineId: baseline.baselineId,
-      consumerPath: baseline.consumerPath,
-      packageName: baseline.packageName,
-      expectedReportSha256: baseline.contractReportSha256,
-      expectedExports: baseline.expectedExports,
-    })
-    const verifiedManifest = verifyBaselineManifest(built.manifestPath, outDir)
+    const usedRetainedFrozenArtifacts = baseline.isRealFrozenRc
+    const built = baseline.isRealFrozenRc
+      ? verifyFrozenBaselineArtifacts({
+          baselineDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'],
+          baseline,
+        })
+      : packBaselineFromGitRef({
+          repoRoot: REPO_ROOT,
+          gitRef: baseline.gitRef,
+          outDir,
+          baselineId: baseline.baselineId,
+          consumerPath: baseline.consumerPath,
+          packageName: baseline.packageName,
+          expectedPackageVersion: baseline.packageVersion,
+          expectedReportSha256: baseline.contractReportSha256,
+          expectedExports: baseline.expectedExports,
+        })
+
+    const verifiedManifest = verifyBaselineManifest(
+      built.manifestPath,
+      baseline.isRealFrozenRc ? resolve(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']!) : outDir,
+    )
     expect(verifiedManifest.resolvedCommit).toBe(baseline.gitRef)
+    expect(verifiedManifest.resolvedCommit).not.toBe(resolveGitCommit(REPO_ROOT, 'HEAD'))
+    expect(verifiedManifest.packageVersion).toBe(baseline.packageVersion)
     expect(verifiedManifest.contractReportSha256).toBe(baseline.contractReportSha256)
     expect(verifiedManifest.tarball).toContain(verifiedManifest.tarballSha256.slice(0, 12))
 
-    // 2. Run pre-compiled baseline RC consumer against its own unmodified baseline tarball.
+    // 1. Run pre-compiled baseline RC consumer against its own unmodified baseline tarball.
     const baselineOut = runUnmodifiedConsumerAgainstTarball({
       consumerDir: built.consumerDir,
       compiledEntry: built.compiledEntry,
@@ -99,11 +117,9 @@ describe('COMP-01: pinned git-ref baseline tarball compatibility without recompi
     expect(baselineOut.acceptedOk).toBe(true)
     expect(baselineOut.unsupportedErrorValid).toBe(true)
 
-    // 3. Pack the CURRENT tree's @conductable/api-v1 tarball and run the EXACT SAME pre-compiled
-    // baseline consumer against it WITHOUT recompiling (consumer SHA-256 verified unchanged).
+    // 2. Pack the CURRENT tree's @conductable/api-v1 tarball and run the EXACT SAME pre-compiled
+    // baseline consumer against it WITHOUT recompiling (equal or additive API reports both allowed).
     const currentTar = packCurrentApiV1Tarball(REPO_ROOT, outDir)
-    expect(currentTar.contractReportSha256).not.toBe(built.manifest.contractReportSha256)
-
     const upgradedOut = runUnmodifiedConsumerAgainstTarball({
       consumerDir: built.consumerDir,
       compiledEntry: built.compiledEntry,
@@ -115,7 +131,7 @@ describe('COMP-01: pinned git-ref baseline tarball compatibility without recompi
 
     expect(upgradedOut).toEqual(baselineOut)
 
-    // 4. Load the unmodified baseline tarball's entry points alongside the current tree's composed
+    // 3. Load the unmodified baseline tarball's entry points alongside the current tree's composed
     // Cordis host runtime to confirm service keys resolve live services and error shapes interoperate.
     const runtimeProbeDir = makeTempDir('comp01-runtime-probe')
     tempDirs.push(runtimeProbeDir)
@@ -162,62 +178,9 @@ describe('COMP-01: pinned git-ref baseline tarball compatibility without recompi
       await composed.dispose()
     }
 
-    // 5. Negative controls: tampering the tarball or the pre-compiled consumer fails closed.
-    const tamperTarDir = makeTempDir('comp01-tamper-tar')
-    tempDirs.push(tamperTarDir)
-    const builtForTarTamper = packBaselineFromGitRef({
-      repoRoot: REPO_ROOT,
-      gitRef: baseline.gitRef,
-      outDir: tamperTarDir,
-      baselineId: baseline.baselineId,
-      consumerPath: baseline.consumerPath,
-      packageName: baseline.packageName,
-      expectedReportSha256: baseline.contractReportSha256,
-      expectedExports: baseline.expectedExports,
-    })
-    appendFileSync(builtForTarTamper.tarballPath, Buffer.from([0x00]))
-    expect(() => verifyBaselineManifest(builtForTarTamper.manifestPath, tamperTarDir)).toThrow(/SHA-256 mismatch/)
-    expect(() =>
-      runUnmodifiedConsumerAgainstTarball({
-        consumerDir: builtForTarTamper.consumerDir,
-        compiledEntry: builtForTarTamper.compiledEntry,
-        expectedConsumerSha256: builtForTarTamper.manifest.compiledConsumerSha256,
-        tarballPath: builtForTarTamper.tarballPath,
-        expectedTarballSha256: builtForTarTamper.manifest.tarballSha256,
-        packageName: baseline.packageName,
-      }),
-    ).toThrow(/SHA-256 mismatch/)
-
-    const tamperConsumerDir = makeTempDir('comp01-tamper-consumer')
-    tempDirs.push(tamperConsumerDir)
-    const builtForConsumerTamper = packBaselineFromGitRef({
-      repoRoot: REPO_ROOT,
-      gitRef: baseline.gitRef,
-      outDir: tamperConsumerDir,
-      baselineId: baseline.baselineId,
-      consumerPath: baseline.consumerPath,
-      packageName: baseline.packageName,
-      expectedReportSha256: baseline.contractReportSha256,
-      expectedExports: baseline.expectedExports,
-    })
-    appendFileSync(builtForConsumerTamper.compiledEntry, '\n// tampered\n')
-    expect(() => verifyBaselineManifest(builtForConsumerTamper.manifestPath, tamperConsumerDir)).toThrow(
-      /SHA-256 mismatch/,
-    )
-    expect(() =>
-      runUnmodifiedConsumerAgainstTarball({
-        consumerDir: builtForConsumerTamper.consumerDir,
-        compiledEntry: builtForConsumerTamper.compiledEntry,
-        expectedConsumerSha256: builtForConsumerTamper.manifest.compiledConsumerSha256,
-        tarballPath: builtForConsumerTamper.tarballPath,
-        expectedTarballSha256: builtForConsumerTamper.manifest.tarballSha256,
-        packageName: baseline.packageName,
-      }),
-    ).toThrow(/SHA-256 mismatch/)
-
-    // 6. Emit honest COMP-01 evidence manifest (NOT_VERIFIED on stand-in baseline; PASS once isRealFrozenRc=true).
-    const status = baseline.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED'
-    emitCompatEvidence({
+    // 4. Emit honest COMP-01 evidence manifest recording baseline, consumer, AND candidate tarball hashes.
+    const status = resolveComp01Status({ baseline, usedRetainedFrozenArtifacts })
+    const evidence = emitCompatEvidence({
       requirement: 'R07',
       test: 'COMP-01',
       status,
@@ -226,21 +189,224 @@ describe('COMP-01: pinned git-ref baseline tarball compatibility without recompi
         baselineId: baseline.baselineId,
         gitRef: baseline.gitRef,
         isRealFrozenRc: baseline.isRealFrozenRc,
+        usedRetainedFrozenArtifacts,
         unmodifiedConsumerMatches: true,
-        tamperRejected: true,
       },
       actual: {
-        baselineApiReportSha256: built.manifest.contractReportSha256,
-        currentApiReportSha256: currentTar.contractReportSha256,
+        baselineContractReportSha256: built.manifest.contractReportSha256,
+        currentContractReportSha256: currentTar.contractReportSha256,
         baselineTarball: built.manifest.tarball,
         baselineTarballSha256: built.manifest.tarballSha256,
+        currentTarball: currentTar.tarballName,
+        currentTarballSha256: currentTar.tarballSha256,
         compiledConsumerSha256: built.manifest.compiledConsumerSha256,
         unmodifiedConsumerMatches: true,
-        tamperRejected: true,
       },
-      notes: baseline.isRealFrozenRc
-        ? `COMP-01 PASS: pre-compiled RC consumer from ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}) ran unmodified against current @conductable/api-v1 tarball and runtime.`
-        : `COMP-01 harness verified against stand-in baseline ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}); remains NOT_VERIFIED until the real M2 RC is pinned with isRealFrozenRc=true.`,
+      notes:
+        status === 'PASS'
+          ? `COMP-01 PASS: retained frozen RC artifacts for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}) verified against independently pinned hashes with zero compilation.`
+          : `COMP-01 source-rebuilt rehearsal verified against stand-in baseline ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}); remains NOT_VERIFIED until retained frozen RC artifacts are pinned and supplied via CONDUCTABLE_COMP01_FROZEN_DIR.`,
     })
+
+    const persisted = JSON.parse(readFileSync(evidence.manifestPath, 'utf8')) as {
+      status: string
+      actual: Record<string, unknown>
+    }
+    expect(persisted.status).toBe(baseline.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED')
+    expect(persisted.actual['currentTarballSha256']).toBe(currentTar.tarballSha256)
+    expect(persisted.actual['baselineTarballSha256']).toBe(built.manifest.tarballSha256)
+    expect(persisted.actual['compiledConsumerSha256']).toBe(built.manifest.compiledConsumerSha256)
+  }, 60_000)
+
+  it('verifies retained frozen RC artifacts with zero compilation and fails closed when pins or retained artifacts are missing or altered', () => {
+    const standin = loadComp01Baseline(REPO_ROOT)
+
+    // Negative control: flipping isRealFrozenRc=true on the stand-in without pinned hashes fails validation.
+    expect(() =>
+      validateComp01Baseline({ ...standin, isRealFrozenRc: true }, 'missing-pins-control'),
+    ).toThrow(/requires 64-hex "pinnedTarballSha256"/)
+
+    // Negative control: isRealFrozenRc=true with source-rebuilt flag (usedRetainedFrozenArtifacts=false) cannot emit PASS.
+    expect(() =>
+      resolveComp01Status({ baseline: { isRealFrozenRc: true }, usedRetainedFrozenArtifacts: false }),
+    ).toThrow(/cannot emit PASS/)
+
+    // Prepare a simulated retained frozen artifact directory, then DELETE consumer source + tsconfig
+    // so compilation is physically impossible during verification.
+    const frozenDir = makeTempDir('comp01-frozen-retained')
+    const candidateDir = makeTempDir('comp01-frozen-candidate')
+    tempDirs.push(frozenDir, candidateDir)
+
+    const frozenBuild = packBaselineFromGitRef({
+      repoRoot: REPO_ROOT,
+      gitRef: standin.gitRef,
+      outDir: frozenDir,
+      baselineId: 'rc-retained-sim',
+      consumerPath: standin.consumerPath,
+      packageName: standin.packageName,
+      expectedPackageVersion: standin.packageVersion,
+      expectedReportSha256: standin.contractReportSha256,
+      expectedExports: standin.expectedExports,
+    })
+    rmSync(join(frozenBuild.consumerDir, 'src'), { recursive: true, force: true })
+    rmSync(join(frozenBuild.consumerDir, 'tsconfig.json'), { force: true })
+    rmSync(join(frozenDir, 'baseline-src'), { recursive: true, force: true })
+
+    const frozenDescriptor = validateComp01Baseline(
+      {
+        ...standin,
+        baselineId: 'rc-retained-sim',
+        isRealFrozenRc: true,
+        pinnedTarballSha256: frozenBuild.manifest.tarballSha256,
+        pinnedConsumerSha256: frozenBuild.manifest.compiledConsumerSha256,
+      },
+      'rc-retained-sim',
+    )
+
+    // Negative control: isRealFrozenRc=true with missing retained directory fails closed.
+    expect(() =>
+      verifyFrozenBaselineArtifacts({ baselineDir: undefined, baseline: frozenDescriptor }),
+    ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
+
+    // Positive frozen path: verifies retained artifacts with zero compilation and runs against current tarball.
+    const verifiedFrozen = verifyFrozenBaselineArtifacts({
+      baselineDir: frozenDir,
+      baseline: frozenDescriptor,
+    })
+    const currentTar = packCurrentApiV1Tarball(REPO_ROOT, candidateDir)
+    const frozenOut = runUnmodifiedConsumerAgainstTarball({
+      consumerDir: verifiedFrozen.consumerDir,
+      compiledEntry: verifiedFrozen.compiledEntry,
+      expectedConsumerSha256: frozenDescriptor.pinnedConsumerSha256!,
+      tarballPath: currentTar.tarballPath,
+      expectedTarballSha256: currentTar.tarballSha256,
+      packageName: frozenDescriptor.packageName,
+    }) as ConsumerOutput
+    expect(frozenOut.major).toBe(1)
+    expect(frozenOut.acceptedOk).toBe(true)
+    expect(resolveComp01Status({ baseline: frozenDescriptor, usedRetainedFrozenArtifacts: true })).toBe('PASS')
+
+    // Negative control: if consumer JS is re-emitted/modified AND the directory's local manifest +
+    // SHA256SUMS are rewritten to match, independently pinned pinnedConsumerSha256 STILL rejects it.
+    appendFileSync(verifiedFrozen.compiledEntry, '\n//# sourceMappingURL=consumer.js.map\n')
+    const reemittedConsumerSha = sha256Hex(readFileSync(verifiedFrozen.compiledEntry))
+    const rewrittenManifest = { ...verifiedFrozen.manifest, compiledConsumerSha256: reemittedConsumerSha }
+    writeFileSync(verifiedFrozen.manifestPath, `${JSON.stringify(rewrittenManifest, null, 2)}\n`, 'utf8')
+    writeFileSync(
+      join(frozenDir, 'SHA256SUMS'),
+      `${rewrittenManifest.tarballSha256}  ${rewrittenManifest.tarball}\n${reemittedConsumerSha}  ${rewrittenManifest.compiledConsumer}\n`,
+      'utf8',
+    )
+    expect(() =>
+      verifyFrozenBaselineArtifacts({ baselineDir: frozenDir, baseline: frozenDescriptor }),
+    ).toThrow(/pinnedConsumerSha256/)
+  }, 60_000)
+
+  it('allows unchanged public API declarations between baseline and candidate tarballs', () => {
+    const outDir = makeTempDir('comp01-unchanged-api')
+    tempDirs.push(outDir)
+
+    const currentTar = packCurrentApiV1Tarball(REPO_ROOT, outDir)
+    const sameApiBaseline = packBaselineFromGitRef({
+      repoRoot: REPO_ROOT,
+      gitRef: 'HEAD',
+      outDir,
+      baselineId: 'unchanged-api-control',
+      expectedReportSha256: currentTar.contractReportSha256,
+    })
+    expect(sameApiBaseline.manifest.contractReportSha256).toBe(currentTar.contractReportSha256)
+
+    const baseOut = runUnmodifiedConsumerAgainstTarball({
+      consumerDir: sameApiBaseline.consumerDir,
+      compiledEntry: sameApiBaseline.compiledEntry,
+      expectedConsumerSha256: sameApiBaseline.manifest.compiledConsumerSha256,
+      tarballPath: sameApiBaseline.tarballPath,
+      expectedTarballSha256: sameApiBaseline.manifest.tarballSha256,
+    }) as ConsumerOutput
+    const candOut = runUnmodifiedConsumerAgainstTarball({
+      consumerDir: sameApiBaseline.consumerDir,
+      compiledEntry: sameApiBaseline.compiledEntry,
+      expectedConsumerSha256: sameApiBaseline.manifest.compiledConsumerSha256,
+      tarballPath: currentTar.tarballPath,
+      expectedTarballSha256: currentTar.tarballSha256,
+    }) as ConsumerOutput
+
+    expect(candOut).toEqual(baseOut)
+  }, 60_000)
+
+  it('rejects mismatched packageVersion and tampered tarball, consumer, or SHA256SUMS', () => {
+    const baseline = loadComp01Baseline(REPO_ROOT)
+
+    // Mismatched expectedPackageVersion fails closed.
+    const badVersionDir = makeTempDir('comp01-bad-version')
+    tempDirs.push(badVersionDir)
+    expect(() =>
+      packBaselineFromGitRef({
+        repoRoot: REPO_ROOT,
+        gitRef: baseline.gitRef,
+        outDir: badVersionDir,
+        expectedPackageVersion: '9.9.9',
+      }),
+    ).toThrow(/package version mismatch/)
+
+    // Tampering SHA256SUMS fails verifyBaselineManifest.
+    const tamperSumsDir = makeTempDir('comp01-tamper-sums')
+    tempDirs.push(tamperSumsDir)
+    const builtForSums = packBaselineFromGitRef({
+      repoRoot: REPO_ROOT,
+      gitRef: baseline.gitRef,
+      outDir: tamperSumsDir,
+      expectedPackageVersion: baseline.packageVersion,
+      expectedReportSha256: baseline.contractReportSha256,
+      expectedExports: baseline.expectedExports,
+    })
+    writeFileSync(join(tamperSumsDir, 'SHA256SUMS'), `${'0'.repeat(64)}  ${builtForSums.manifest.tarball}\n`, 'utf8')
+    expect(() => verifyBaselineManifest(builtForSums.manifestPath, tamperSumsDir)).toThrow(/SHA-256 mismatch/)
+
+    // Tampering tarball fails both verifyBaselineManifest and runUnmodifiedConsumerAgainstTarball.
+    const tamperTarDir = makeTempDir('comp01-tamper-tar')
+    tempDirs.push(tamperTarDir)
+    const builtForTar = packBaselineFromGitRef({
+      repoRoot: REPO_ROOT,
+      gitRef: baseline.gitRef,
+      outDir: tamperTarDir,
+      expectedPackageVersion: baseline.packageVersion,
+      expectedReportSha256: baseline.contractReportSha256,
+      expectedExports: baseline.expectedExports,
+    })
+    appendFileSync(builtForTar.tarballPath, Buffer.from([0x00]))
+    expect(() => verifyBaselineManifest(builtForTar.manifestPath, tamperTarDir)).toThrow(/SHA-256 mismatch/)
+    expect(() =>
+      runUnmodifiedConsumerAgainstTarball({
+        consumerDir: builtForTar.consumerDir,
+        compiledEntry: builtForTar.compiledEntry,
+        expectedConsumerSha256: builtForTar.manifest.compiledConsumerSha256,
+        tarballPath: builtForTar.tarballPath,
+        expectedTarballSha256: builtForTar.manifest.tarballSha256,
+      }),
+    ).toThrow(/SHA-256 mismatch/)
+
+    // Tampering pre-compiled consumer fails both verifyBaselineManifest and runUnmodifiedConsumerAgainstTarball.
+    const tamperConsumerDir = makeTempDir('comp01-tamper-consumer')
+    tempDirs.push(tamperConsumerDir)
+    const builtForConsumer = packBaselineFromGitRef({
+      repoRoot: REPO_ROOT,
+      gitRef: baseline.gitRef,
+      outDir: tamperConsumerDir,
+      expectedPackageVersion: baseline.packageVersion,
+      expectedReportSha256: baseline.contractReportSha256,
+      expectedExports: baseline.expectedExports,
+    })
+    appendFileSync(builtForConsumer.compiledEntry, '\n// tampered\n')
+    expect(() => verifyBaselineManifest(builtForConsumer.manifestPath, tamperConsumerDir)).toThrow(/SHA-256 mismatch/)
+    expect(() =>
+      runUnmodifiedConsumerAgainstTarball({
+        consumerDir: builtForConsumer.consumerDir,
+        compiledEntry: builtForConsumer.compiledEntry,
+        expectedConsumerSha256: builtForConsumer.manifest.compiledConsumerSha256,
+        tarballPath: builtForConsumer.tarballPath,
+        expectedTarballSha256: builtForConsumer.manifest.tarballSha256,
+      }),
+    ).toThrow(/SHA-256 mismatch/)
   }, 60_000)
 })

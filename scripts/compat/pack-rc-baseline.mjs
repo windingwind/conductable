@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 /**
- * Content-addressed RC baseline packer and verifier for `COMP-01` (spec p.36, ADR-0004).
+ * Content-addressed RC baseline packer and frozen-artifact verifier for `COMP-01`
+ * (spec p.36, ADR-0004).
  *
- * Exports `@conductable/api-v1` and `fixtures/legacy-plugins/rc-consumer` from a pinned git ref
- * via `git archive`, compiles and packs `@conductable/api-v1` into a content-addressed tarball
- * (`conductable-api-v1-<sha256-prefix>.tgz`), pre-compiles the external RC consumer against that
- * baseline tarball, and writes `baseline-manifest.json` + `SHA256SUMS` for zero-recompilation
- * compatibility verification against subsequent candidate builds.
+ * Separates two distinct responsibilities:
+ * 1. **Freeze / rehearsal packing** (`packBaselineFromGitRef`): exports `@conductable/api-v1`
+ *    and `fixtures/legacy-plugins/rc-consumer` from a pinned git ref via `git archive`, compiles
+ *    and packs `@conductable/api-v1` into a content-addressed tarball
+ *    (`conductable-api-v1-<sha256-prefix>.tgz`), pre-compiles `rc-consumer` against that tarball,
+ *    and writes `baseline-manifest.json` + `SHA256SUMS`. Source-rebuilt runs are rehearsal-only
+ *    and must always report `NOT_VERIFIED`.
+ * 2. **Frozen-artifact verification** (`verifyFrozenBaselineArtifacts` +
+ *    `runUnmodifiedConsumerAgainstTarball`): consumes the retained RC tarball and pre-compiled
+ *    consumer from `baselineDir` with ZERO compilation, verifying `baseline-manifest.json`,
+ *    `SHA256SUMS`, package version, exports, and independently pinned SHA-256 digests from
+ *    `fixtures/legacy-plugins/comp01-baseline.json`.
  *
  * Usage:
  *   node scripts/compat/pack-rc-baseline.mjs [--ref <git-ref>] [--out <dir>] [--baseline <path>]
@@ -19,6 +27,7 @@ import { buildApiReport } from '../api-report.mjs'
 import { extractTarballToNodeModules, sha256Hex } from './build-rc-fixture.mjs'
 
 const DEFAULT_BASELINE_REL = 'fixtures/legacy-plugins/comp01-baseline.json'
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 /**
  * Invokes the pinned pnpm (`npm_execpath` when invoked via pnpm, otherwise `corepack pnpm`).
@@ -34,28 +43,103 @@ function runPnpm(args, opts) {
 }
 
 /**
- * Loads and validates the pinned COMP-01 baseline descriptor.
+ * @typedef {{
+ *   baselineId: string,
+ *   isRealFrozenRc: boolean,
+ *   gitRef: string,
+ *   packageName: string,
+ *   packageVersion: string,
+ *   consumerPath: string,
+ *   contractReportSha256: string,
+ *   pinnedTarballSha256: string | null,
+ *   pinnedConsumerSha256: string | null,
+ *   expectedExports: string[],
+ *   notes?: string,
+ * }} Comp01Baseline
+ */
+
+/**
+ * Validates a pinned COMP-01 baseline descriptor object.
+ * @param {unknown} parsed
+ * @param {string} [sourceLabel]
+ * @returns {Comp01Baseline}
+ */
+export function validateComp01Baseline(parsed, sourceLabel = 'comp01-baseline') {
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error(`Invalid COMP-01 baseline descriptor: ${sourceLabel}`)
+  }
+  const obj = /** @type {Record<string, unknown>} */ (parsed)
+  for (const field of [
+    'baselineId',
+    'gitRef',
+    'packageName',
+    'packageVersion',
+    'consumerPath',
+    'contractReportSha256',
+  ]) {
+    if (typeof obj[field] !== 'string' || String(obj[field]).trim().length === 0) {
+      throw new Error(`COMP-01 baseline missing required string field "${field}": ${sourceLabel}`)
+    }
+  }
+  if (!SHA256_HEX_RE.test(String(obj.contractReportSha256))) {
+    throw new Error(`COMP-01 baseline has invalid contractReportSha256: ${sourceLabel}`)
+  }
+  if (typeof obj.isRealFrozenRc !== 'boolean') {
+    throw new Error(`COMP-01 baseline missing boolean field "isRealFrozenRc": ${sourceLabel}`)
+  }
+  if (!Array.isArray(obj.expectedExports) || obj.expectedExports.length === 0) {
+    throw new Error(`COMP-01 baseline missing non-empty array "expectedExports": ${sourceLabel}`)
+  }
+  if (obj.isRealFrozenRc) {
+    for (const pinField of ['pinnedTarballSha256', 'pinnedConsumerSha256']) {
+      if (typeof obj[pinField] !== 'string' || !SHA256_HEX_RE.test(obj[pinField])) {
+        throw new Error(
+          `COMP-01 baseline with isRealFrozenRc=true requires 64-hex "${pinField}": ${sourceLabel}`,
+        )
+      }
+    }
+  } else {
+    for (const pinField of ['pinnedTarballSha256', 'pinnedConsumerSha256']) {
+      if (obj[pinField] !== undefined && obj[pinField] !== null && !SHA256_HEX_RE.test(String(obj[pinField]))) {
+        throw new Error(`COMP-01 baseline has invalid optional "${pinField}": ${sourceLabel}`)
+      }
+    }
+  }
+  return /** @type {Comp01Baseline} */ (obj)
+}
+
+/**
+ * Loads and validates the pinned COMP-01 baseline descriptor from disk.
  * @param {string} repoRoot
  * @param {string} [baselineRelPath]
  */
 export function loadComp01Baseline(repoRoot, baselineRelPath = DEFAULT_BASELINE_REL) {
   const fullPath = resolve(repoRoot, baselineRelPath)
   const parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error(`Invalid COMP-01 baseline file: ${fullPath}`)
+  return validateComp01Baseline(parsed, fullPath)
+}
+
+/**
+ * Computes the honest COMP-01 verification status.
+ *
+ * - `isRealFrozenRc === false`: ALWAYS returns `'NOT_VERIFIED'` (source-rebuilt rehearsal can never
+ *   claim `PASS`).
+ * - `isRealFrozenRc === true`: requires `usedRetainedFrozenArtifacts === true`; throws if a caller
+ *   attempts to emit `PASS` without retained frozen artifacts.
+ *
+ * @param {{ baseline: { isRealFrozenRc: boolean }, usedRetainedFrozenArtifacts: boolean }} opts
+ * @returns {'PASS' | 'NOT_VERIFIED'}
+ */
+export function resolveComp01Status(opts) {
+  if (!opts.baseline.isRealFrozenRc) {
+    return 'NOT_VERIFIED'
   }
-  for (const field of ['baselineId', 'gitRef', 'packageName', 'packageVersion', 'consumerPath', 'contractReportSha256']) {
-    if (typeof parsed[field] !== 'string' || parsed[field].trim().length === 0) {
-      throw new Error(`COMP-01 baseline missing required string field "${field}": ${fullPath}`)
-    }
+  if (!opts.usedRetainedFrozenArtifacts) {
+    throw new Error(
+      'COMP-01 cannot emit PASS with isRealFrozenRc=true without retained frozen RC artifacts verified against independently pinned hashes',
+    )
   }
-  if (typeof parsed.isRealFrozenRc !== 'boolean') {
-    throw new Error(`COMP-01 baseline missing boolean field "isRealFrozenRc": ${fullPath}`)
-  }
-  if (!Array.isArray(parsed.expectedExports) || parsed.expectedExports.length === 0) {
-    throw new Error(`COMP-01 baseline missing non-empty array "expectedExports": ${fullPath}`)
-  }
-  return parsed
+  return 'PASS'
 }
 
 /**
@@ -140,6 +224,7 @@ export function packCurrentApiV1Tarball(repoRoot, outDir) {
  *   baselineId?: string,
  *   consumerPath?: string,
  *   packageName?: string,
+ *   expectedPackageVersion?: string,
  *   expectedReportSha256?: string,
  *   expectedExports?: readonly string[],
  * }} opts
@@ -159,6 +244,11 @@ export function packBaselineFromGitRef(opts) {
   const pkgJson = JSON.parse(readFileSync(join(apiPkgDir, 'package.json'), 'utf8'))
   if (pkgJson.name !== packageName) {
     throw new Error(`Baseline package name mismatch at ${resolvedCommit}: expected ${packageName}, got ${pkgJson.name}`)
+  }
+  if (opts.expectedPackageVersion && pkgJson.version !== opts.expectedPackageVersion) {
+    throw new Error(
+      `Baseline package version mismatch at ${resolvedCommit}: expected ${opts.expectedPackageVersion}, got ${pkgJson.version}`,
+    )
   }
 
   const tscBin = join(repoRoot, 'node_modules/.bin/tsc')
@@ -239,7 +329,40 @@ export function packBaselineFromGitRef(opts) {
 }
 
 /**
- * Verifies every artifact referenced by `baseline-manifest.json` against its recorded SHA-256.
+ * Parses and verifies `SHA256SUMS` in `baseDir` against expected relative paths and hashes.
+ * @param {string} baseDir
+ * @param {Record<string, string>} expectedByRelPath
+ */
+function verifySha256SumsFile(baseDir, expectedByRelPath) {
+  const sumsPath = join(baseDir, 'SHA256SUMS')
+  if (!existsSync(sumsPath)) {
+    throw new Error(`Baseline SHA256SUMS missing: ${sumsPath}`)
+  }
+  const lines = readFileSync(sumsPath, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const parsed = new Map()
+  for (const line of lines) {
+    const match = /^([0-9a-f]{64})  (.+)$/.exec(line)
+    if (!match) {
+      throw new Error(`Malformed SHA256SUMS entry in ${sumsPath}: ${line}`)
+    }
+    parsed.set(match[2], match[1])
+  }
+  for (const [relPath, expectedSha] of Object.entries(expectedByRelPath)) {
+    const recorded = parsed.get(relPath)
+    if (recorded !== expectedSha) {
+      throw new Error(
+        `SHA256SUMS SHA-256 mismatch for ${relPath}: expected ${expectedSha}, got ${recorded ?? '<missing>'}`,
+      )
+    }
+  }
+}
+
+/**
+ * Verifies every artifact referenced by `baseline-manifest.json` and `SHA256SUMS` against its
+ * recorded SHA-256.
  * @param {string} manifestPath
  * @param {string} baseDir
  */
@@ -260,7 +383,87 @@ export function verifyBaselineManifest(manifestPath, baseDir) {
       `Baseline compiled consumer SHA-256 mismatch: expected ${manifest.compiledConsumerSha256}, got ${actualConsumerSha}`,
     )
   }
+  verifySha256SumsFile(baseDir, {
+    [manifest.tarball]: manifest.tarballSha256,
+    [manifest.compiledConsumer]: manifest.compiledConsumerSha256,
+  })
   return manifest
+}
+
+/**
+ * Verifies a retained frozen RC artifact directory against an independently pinned
+ * `comp01-baseline.json` descriptor with ZERO compilation.
+ *
+ * Fails closed if `baselineDir` is missing/empty, if `baseline.isRealFrozenRc` is true without
+ * independently pinned hashes, or if any hash, version, package name, or export mismatches.
+ *
+ * @param {{
+ *   baselineDir: string | undefined,
+ *   baseline: ReturnType<typeof validateComp01Baseline>,
+ * }} opts
+ */
+export function verifyFrozenBaselineArtifacts(opts) {
+  const baseline = validateComp01Baseline(opts.baseline, 'frozen-baseline')
+  if (!opts.baselineDir || opts.baselineDir.trim().length === 0) {
+    throw new Error('Retained frozen RC artifact directory is required (CONDUCTABLE_COMP01_FROZEN_DIR)')
+  }
+  const baseDir = resolve(opts.baselineDir)
+  const manifestPath = join(baseDir, 'baseline-manifest.json')
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Retained frozen RC baseline-manifest.json missing: ${manifestPath}`)
+  }
+  if (!baseline.pinnedTarballSha256 || !baseline.pinnedConsumerSha256) {
+    throw new Error(
+      'Frozen baseline verification requires independently pinned pinnedTarballSha256 and pinnedConsumerSha256',
+    )
+  }
+
+  const manifest = verifyBaselineManifest(manifestPath, baseDir)
+  if (manifest.packageName !== baseline.packageName) {
+    throw new Error(
+      `Frozen baseline package name mismatch: expected ${baseline.packageName}, got ${manifest.packageName}`,
+    )
+  }
+  if (manifest.packageVersion !== baseline.packageVersion) {
+    throw new Error(
+      `Frozen baseline package version mismatch: expected ${baseline.packageVersion}, got ${manifest.packageVersion}`,
+    )
+  }
+  if (manifest.contractReportSha256 !== baseline.contractReportSha256) {
+    throw new Error(
+      `Frozen baseline contractReportSha256 mismatch: expected ${baseline.contractReportSha256}, got ${manifest.contractReportSha256}`,
+    )
+  }
+  const expectedExports = [...baseline.expectedExports].toSorted()
+  const actualExports = Array.isArray(manifest.exports) ? [...manifest.exports].toSorted() : []
+  if (JSON.stringify(actualExports) !== JSON.stringify(expectedExports)) {
+    throw new Error(
+      `Frozen baseline exports mismatch: expected ${JSON.stringify(expectedExports)}, got ${JSON.stringify(actualExports)}`,
+    )
+  }
+
+  const tarballPath = resolve(baseDir, manifest.tarball)
+  const compiledEntry = resolve(baseDir, manifest.compiledConsumer)
+  const actualTarSha = sha256Hex(readFileSync(tarballPath))
+  if (actualTarSha !== baseline.pinnedTarballSha256) {
+    throw new Error(
+      `Frozen tarball SHA-256 mismatch against pinnedTarballSha256: expected ${baseline.pinnedTarballSha256}, got ${actualTarSha}`,
+    )
+  }
+  const actualConsumerSha = sha256Hex(readFileSync(compiledEntry))
+  if (actualConsumerSha !== baseline.pinnedConsumerSha256) {
+    throw new Error(
+      `Frozen compiled consumer SHA-256 mismatch against pinnedConsumerSha256: expected ${baseline.pinnedConsumerSha256}, got ${actualConsumerSha}`,
+    )
+  }
+
+  return {
+    manifest,
+    manifestPath,
+    tarballPath,
+    consumerDir: join(baseDir, 'consumer'),
+    compiledEntry,
+  }
 }
 
 /**
@@ -328,6 +531,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           baselineId: baseline.baselineId,
           consumerPath: baseline.consumerPath,
           packageName: baseline.packageName,
+          expectedPackageVersion: baseline.packageVersion,
           expectedReportSha256: baseline.contractReportSha256,
           expectedExports: baseline.expectedExports,
         }
