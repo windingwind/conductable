@@ -11,7 +11,9 @@ import type { DshSessionEvent } from '../infra/dsh-host-port.js'
 function normalizeForCanonicalJson(value: unknown): JsonValue {
   if (value === null || value === undefined) return null
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`RFC 8785 canonical JSON cannot encode non-finite number: ${String(value)}`)
+    }
     return Object.is(value, -0) ? 0 : value
   }
   if (typeof value === 'boolean' || typeof value === 'string') return value

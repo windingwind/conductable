@@ -219,6 +219,17 @@ describe('RFC 8785 canonical JSON and actionDigest', () => {
     })
     expect(digestA).toBe(independentSha)
     expect(digestA).not.toBe(digestB)
+
+    // Non-finite numbers (including JSON.parse overflow 1e400 -> Infinity) must be rejected,
+    // never silently normalized to null (RFC 8785 parity with api-v1 canonicalJson).
+    const overflow = JSON.parse('{"amount":1e400}') as Record<string, unknown>
+    expect(() => canonicalJsonRfc8785(overflow)).toThrow(RangeError)
+    expect(() => computeActionDigest('approval', overflow)).toThrow(RangeError)
+    expect(() => canonicalJsonRfc8785({ amount: Number.NaN })).toThrow(RangeError)
+    expect(() => canonicalJsonRfc8785({ amount: -Infinity })).toThrow(RangeError)
+    // Explicit null remains valid and deterministic
+    expect(canonicalJsonRfc8785({ amount: null })).toBe('{"amount":null}')
+    expect(computeActionDigest('approval', { amount: null })).toMatch(/^sha256:[0-9a-f]{64}$/)
   })
 })
 
@@ -609,7 +620,82 @@ describe('DSH decision bridge (ADR-0011 DEC-03)', () => {
       expect(res.ok).toBe(true)
       if (res.ok) expect(res.value.kind).toBe('skipped')
       expect(fake.resolveCalls).toHaveLength(0)
+
+      // Immediate retry of the same stale generation-1 Decision must remain fenced (zero dispatch)
+      const retryRes = await bridge.applyDecision(makeDecision({ id: asDecisionId(`dec-restored-${kind}`) }))
+      expect(retryRes.ok).toBe(true)
+      if (retryRes.ok) expect(retryRes.value.kind).toBe('skipped')
+      expect(fake.resolveCalls).toHaveLength(0)
+
+      // Positive control: a fresh live generation-2 request on the same bridge applies cleanly
+      const freshGen2 = makePending({ nativeRequestId: `dsh-appr-live-g2-${kind}`, generation: 2 })
+      const freshDec = makeDecision({
+        id: asDecisionId(`dec-live-g2-${kind}`),
+        nativeRequestId: freshGen2.nativeRequestId,
+        actionDigest: freshGen2.actionDigest,
+        sessionGeneration: 2,
+      })
+      const liveRes = await bridge.applyDecision(freshDec)
+      expect(liveRes.ok).toBe(true)
+      if (liveRes.ok) expect(liveRes.value.kind).toBe('applied')
+      expect(fake.resolveCalls).toHaveLength(1)
+      expect(fake.resolveCalls[0]?.generation).toBe(2)
+
       bridge.dispose()
     }
+  })
+
+  it('fences decision.decided when provider.resyncRequired occurs while getDecision is in flight', async () => {
+    const fake = createFakePorts()
+    const staleDec = makeDecision({ id: asDecisionId('dec-get-race'), sessionGeneration: 1 })
+    let releaseGet!: () => void
+    const getHeld = new Promise<void>((r) => { releaseGet = r })
+    fake.coordination.query = vi.fn(async () => {
+      await getHeld
+      return ok(staleDec)
+    }) as unknown as DshDecisionCoordinationPort['query']
+
+    const bridge = createDshDecisionBridge({
+      providerInstanceId: PROVIDER_ID,
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      coordination: fake.coordination,
+      session: fake.session,
+      resolveApproverApplyPort: () => ok(fake.applyPort),
+      now: () => NOW,
+    })
+
+    // Emit decision.decided, then gen-2 provider.resyncRequired BEFORE getDecision resolves with gen-1 Decision
+    fake.emitDecision({
+      kind: 'decision.decided',
+      sequence: 1,
+      occurredAt: NOW,
+      source: 'coordination',
+      decisionId: staleDec.id,
+      status: 'approved',
+      decidedBy: OWNER_ID,
+      revision: staleDec.revision,
+    })
+    fake.emitSession({
+      kind: 'provider.resyncRequired',
+      generation: 2,
+      sequence: 1,
+      occurredAt: NOW,
+      source: 'native-event',
+      confidence: 'authoritative',
+      providerInstanceId: PROVIDER_ID,
+      reason: 'restarted',
+    })
+    releaseGet()
+    // Drain microtasks
+    await new Promise((r) => setTimeout(r, 20))
+    expect(fake.resolveCalls).toHaveLength(0)
+
+    // Subsequent direct retry of the same stale gen-1 Decision is also fenced
+    const retry = await bridge.applyDecision(staleDec)
+    expect(retry.ok).toBe(true)
+    if (retry.ok) expect(retry.value.kind).toBe('skipped')
+    expect(fake.resolveCalls).toHaveLength(0)
+    bridge.dispose()
   })
 })

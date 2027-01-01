@@ -103,6 +103,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
   const appliedByRevision = new Map<string, CachedApplyEntry>()
   const inFlightApplies = new Map<string, InFlightEntry<DshDecisionApplyOutcome>>()
   let providerFenceEpoch = 0
+  let minLiveGeneration = 0
   let disposed = false
 
   const requestDecisionForPending = (pending: PendingRequest): Promise<ResultV1<DecisionV1>> => {
@@ -162,7 +163,10 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     if (!options.resolveApproverApplyPort) {
       return ok({ kind: 'skipped', reason: 'Apply delegated to coordination approver-bound outbox' })
     }
-    if (providerFenceEpoch !== capturedFenceEpoch) {
+    const key = nativeRequestKey(decision.target.id, decision.sessionGeneration, decision.nativeRequestId)
+    if (providerFenceEpoch !== capturedFenceEpoch || decision.sessionGeneration < minLiveGeneration) {
+      openNativeKeys.delete(key)
+      closedNativeKeys.add(key)
       return ok({ kind: 'skipped', reason: 'Provider disconnected or resyncRequired before apply dispatch' })
     }
 
@@ -197,7 +201,9 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     if (!approverPortRes.ok) return approverPortRes
 
     if (disposed) return fail(conductableError('UNAVAILABLE', 'DSH decision bridge is disposed'))
-    if (providerFenceEpoch !== capturedFenceEpoch) {
+    if (providerFenceEpoch !== capturedFenceEpoch || decision.sessionGeneration < minLiveGeneration) {
+      openNativeKeys.delete(key)
+      closedNativeKeys.add(key)
       return ok({ kind: 'skipped', reason: 'Provider disconnected or resyncRequired during approver resolution' })
     }
     const postAwaitCheck = validateDecisionForApply(
@@ -213,7 +219,6 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
         : ok({ kind: 'skipped', reason: postAwaitCheck.reason })
     }
 
-    const key = nativeRequestKey(decision.target.id, decision.sessionGeneration, decision.nativeRequestId)
     const res = await approverPortRes.value.resolveRequest({
       sessionRef: decision.target,
       requestId: deterministicDshApplyRequestId(decision.id, decision.revision),
@@ -247,7 +252,10 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     return ok(outcome)
   }
 
-  const applyDecision = (decision: DecisionV1): Promise<ResultV1<DshDecisionApplyOutcome>> => {
+  const applyDecisionWithFence = (
+    decision: DecisionV1,
+    capturedFenceEpoch: number,
+  ): Promise<ResultV1<DshDecisionApplyOutcome>> => {
     const snap = snapshotDecisionForApply(decision)
     const revKey = `${snap.id}::r${snap.revision}`
     const fingerprint = decisionApplyFingerprint(snap)
@@ -261,8 +269,6 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
       return existing.promise
     }
 
-    // Capture providerFenceEpoch before scheduling so disconnect/resync during apply fences restored Decisions too.
-    const capturedFenceEpoch = providerFenceEpoch
     // Schedule runApply in a microtask so inFlightApplies is installed before synchronous reentry.
     const promise = Promise.resolve()
       .then(() => runApply(snap, fingerprint, capturedFenceEpoch))
@@ -272,6 +278,9 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     inFlightApplies.set(revKey, { fingerprint, promise })
     return promise
   }
+
+  const applyDecision = (decision: DecisionV1): Promise<ResultV1<DshDecisionApplyOutcome>> =>
+    applyDecisionWithFence(decision, providerFenceEpoch)
 
   const disposeSession = options.session.subscribe((event) => {
     if (disposed) return
@@ -298,6 +307,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     ) {
       if (event.providerInstanceId !== options.providerInstanceId) return
       providerFenceEpoch += 1
+      if (event.generation > minLiveGeneration) minLiveGeneration = event.generation
       for (const key of openNativeKeys) closedNativeKeys.add(key)
       openNativeKeys.clear()
     }
@@ -308,6 +318,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
         { scopeId: options.scopeId, kinds: ['decision.decided'] },
         (event) => {
           if (disposed || event.kind !== 'decision.decided') return
+          const eventFenceEpoch = providerFenceEpoch
           void options.coordination
             .query('getDecision', { decisionId: event.decisionId })
             .then((res) => {
@@ -315,7 +326,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
                 options.onError?.('apply', res.error)
                 return undefined
               }
-              return applyDecision(res.value).then((applyRes) => {
+              return applyDecisionWithFence(res.value, eventFenceEpoch).then((applyRes) => {
                 if (!applyRes.ok) options.onError?.('apply', applyRes.error)
               })
             })
