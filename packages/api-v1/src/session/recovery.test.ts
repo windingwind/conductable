@@ -7,7 +7,7 @@ import {
   isRestartRecoveryStage,
   type RecoveryGateSnapshotV1,
   type RecoveryStageRecordV1,
-} from './index.js'
+} from './recovery.js'
 
 const TS = '2027-01-01T00:00:00.000Z' as IsoTimestamp
 

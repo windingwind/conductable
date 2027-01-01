@@ -1,5 +1,5 @@
 /**
- * @conductable/api-v1/recovery — public v1 read-only restart recovery gate observer contract.
+ * @conductable/api-v1/session (recovery) — public v1 read-only restart recovery gate observer contract.
  *
  * Defines the Cordis service key (`conductableRecoveryGateV1`), the six spec p.32 restart stages,
  * transition records, and the read-only observer API (`RecoveryGateObserverV1`) specified in
