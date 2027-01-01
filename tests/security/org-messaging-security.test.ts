@@ -46,22 +46,20 @@ async function withSecurityEvidence(
   run: () => Promise<Record<string, unknown>>,
 ): Promise<void> {
   let actual: Record<string, unknown> = {}
-  let errorName: string | null = null
+  let passed = false
   try {
     actual = await run()
-  } catch (err) {
-    errorName = err instanceof Error ? err.name : 'Error'
-    throw err
+    passed = true
   } finally {
     writeProbeEvidence({
       requirement: 'R08',
       testId: spec.testId,
-      status: errorName === null ? 'PASS' : 'FAIL',
+      status: passed ? 'PASS' : 'FAIL',
       mode: 'deterministic',
       command: 'corepack pnpm@11.28.5 test:security',
       versions: { node: process.version, sqlite: SQLITE_VERSION },
       expected: spec.expected,
-      actual: errorName === null ? actual : { failed: true, errorName },
+      actual: passed ? actual : { failed: true },
       notes: spec.notes,
       ...(spec.rootDir ? { rootDir: spec.rootDir } : {}),
     })
@@ -75,9 +73,9 @@ async function withSecurityEvidence(
         versions: { node: process.version, sqlite: SQLITE_VERSION },
         expected: spec.secondaryNotVerified.expected,
         actual: {
-          hostBoundIngressVerified: errorName === null,
+          hostBoundIngressVerified: passed,
           realChannelIngressVerified: false,
-          ...(errorName !== null ? { failed: true, errorName } : {}),
+          ...(passed ? {} : { failed: true }),
         },
         notes: spec.secondaryNotVerified.notes,
         ...(spec.rootDir ? { rootDir: spec.rootDir } : {}),
@@ -505,40 +503,49 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
       await new Promise(resolve => setTimeout(resolve, 5))
       await expect(
         withSecurityEvidence(spec, async () => {
-          throw new Error(`fixture failure bearer ${canary}`)
+          throw Object.assign(new Error(`fixture failure bearer ${canary}`), { name: `bearer ${canary}` })
         }),
       ).rejects.toThrow(`fixture failure bearer ${canary}`)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await expect(
+        withSecurityEvidence(spec, async () => {
+          throw Object.assign(new Error('null name failure'), { name: null as unknown as string })
+        }),
+      ).rejects.toThrow('null name failure')
 
       const auth1Runs = readdirSync(join(dir, 'AUTH-01')).toSorted()
-      expect(auth1Runs).toHaveLength(2)
-      const latestAuth1Raw = readFileSync(join(dir, 'AUTH-01', auth1Runs[1] ?? '', 'manifest.json'), 'utf8')
-      expect(latestAuth1Raw).not.toContain(canary)
-      const latestAuth1 = JSON.parse(latestAuth1Raw) as {
-        status: string
-        actual: { failed?: boolean; errorName?: string }
-        versions: { sqlite?: string }
+      expect(auth1Runs).toHaveLength(3)
+      for (const runDir of auth1Runs.slice(1)) {
+        const raw = readFileSync(join(dir, 'AUTH-01', runDir, 'manifest.json'), 'utf8')
+        expect(raw).not.toContain(canary)
+        const parsed = JSON.parse(raw) as {
+          status: string
+          actual: { failed?: boolean }
+          versions: { sqlite?: string }
+        }
+        expect(parsed.status).toBe('FAIL')
+        expect(parsed.actual).toEqual({ failed: true })
+        expect(parsed.versions.sqlite).toBe(SQLITE_VERSION)
       }
-      expect(latestAuth1.status).toBe('FAIL')
-      expect(latestAuth1.actual).toEqual({ failed: true, errorName: 'Error' })
-      expect(latestAuth1.versions.sqlite).toBe(SQLITE_VERSION)
 
       const auth2Runs = readdirSync(join(dir, 'AUTH-02')).toSorted()
-      expect(auth2Runs).toHaveLength(2)
-      const latestAuth2Raw = readFileSync(join(dir, 'AUTH-02', auth2Runs[1] ?? '', 'manifest.json'), 'utf8')
-      expect(latestAuth2Raw).not.toContain(canary)
-      const latestAuth2 = JSON.parse(latestAuth2Raw) as {
-        status: string
-        notes: string
-        actual: { hostBoundIngressVerified?: boolean; realChannelIngressVerified?: boolean; failed?: boolean; errorName?: string }
+      expect(auth2Runs).toHaveLength(3)
+      for (const runDir of auth2Runs.slice(1)) {
+        const raw = readFileSync(join(dir, 'AUTH-02', runDir, 'manifest.json'), 'utf8')
+        expect(raw).not.toContain(canary)
+        const parsed = JSON.parse(raw) as {
+          status: string
+          notes: string
+          actual: { hostBoundIngressVerified?: boolean; realChannelIngressVerified?: boolean; failed?: boolean }
+        }
+        expect(parsed.status).toBe('NOT_VERIFIED')
+        expect(parsed.notes).not.toMatch(/pass/i)
+        expect(parsed.actual).toEqual({
+          hostBoundIngressVerified: false,
+          realChannelIngressVerified: false,
+          failed: true,
+        })
       }
-      expect(latestAuth2.status).toBe('NOT_VERIFIED')
-      expect(latestAuth2.notes).not.toMatch(/pass/i)
-      expect(latestAuth2.actual).toEqual({
-        hostBoundIngressVerified: false,
-        realChannelIngressVerified: false,
-        failed: true,
-        errorName: 'Error',
-      })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
