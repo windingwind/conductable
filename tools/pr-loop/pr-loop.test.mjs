@@ -1053,6 +1053,7 @@ describe('tools/pr-loop', () => {
         cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
+        fetchBasePushCi: () => null,
         sendPing: (t, m) => sent.push([t, m]),
       })
       assert.equal(sent.length, 0)
@@ -1068,6 +1069,7 @@ describe('tools/pr-loop', () => {
         cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
+        fetchBasePushCi: () => null,
         sendPing: (t, m) => sent.push([t, m]),
       })
       assert.equal(sent.length, 1)
@@ -1083,6 +1085,7 @@ describe('tools/pr-loop', () => {
         cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
+        fetchBasePushCi: () => null,
         sendPing: (t, m) => sent.push([t, m]),
       })
       assert.equal(sent.length, 1)
@@ -1098,6 +1101,7 @@ describe('tools/pr-loop', () => {
         cooldownMs: customCooldownMs,
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
+        fetchBasePushCi: () => null,
         sendPing: (t, m) => sent.push([t, m]),
       })
       assert.equal(sent.length, 2)
@@ -1161,6 +1165,7 @@ describe('tools/pr-loop', () => {
         sleep: (ms) => slept.push(ms),
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
+        fetchBasePushCi: () => null,
         sendPing: () => {
           attempts += 1
           if (attempts === 1) {
@@ -1185,6 +1190,7 @@ describe('tools/pr-loop', () => {
         sleep: (ms) => slept.push(ms),
         fetchPrs: DEDUPE_PRS,
         fetchSessions: NO_SESSIONS,
+        fetchBasePushCi: () => null,
         sendPing: () => {
           failAttempts += 1
           throw Object.assign(new Error('spawnSync agent-deck ETIMEDOUT'), { code: 'ETIMEDOUT' })
@@ -2102,9 +2108,29 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
       comments: [],
       checks: ALL_GREEN_CHECKS,
     }
+    const unknownLanePr = {
+      number: 97,
+      title: 'unknown lane number',
+      headRefName: 'lane/L99-docs',
+      headRefOid: head1,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:20:00Z',
+      files: ['tools/pr-loop/index.mjs'],
+      reviews: [
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${head1.slice(0, 7)}`,
+          commit: { oid: head1 },
+          submittedAt: '2027-01-01T00:30:00Z',
+        },
+      ],
+      comments: [],
+      checks: ALL_GREEN_CHECKS,
+    }
     const res = evaluatePrLoop(
       {
-        prs: [nonLanePr, busyLanePr],
+        prs: [nonLanePr, busyLanePr, unknownLanePr],
         sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'working', lastOutput: '' }],
         ciHeld: false,
       },
@@ -2112,6 +2138,7 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
       T0,
     )
     assert.equal(res.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 95), false)
+    assert.equal(res.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 97), false)
     assert.equal(res.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 96), true)
     assert.equal(res.decisions.some((d) => d.action === 'ping-lane-merge' && d.key.includes('pr#96')), false)
   })
@@ -2212,6 +2239,112 @@ process.exit(1)
       // Stage 5: Repeat -> neither A nor B re-alerted
       runStage('4-both-done', T0 + 3_600_000)
       assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 2)
+    } finally {
+      process.env.PATH = prevPath
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('polls persisted unfinished run IDs even after >15 newer pushes push them out of the --limit 15 window (Major 1)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-overflow-'))
+    const binDir = join(tmp, 'bin')
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const stageFile = join(tmp, 'stage.txt')
+    mkdirSync(binDir, { recursive: true })
+
+    const shaA = '1'.repeat(40)
+    const newerRuns = Array.from({ length: 16 }, (_, idx) => ({
+      databaseId: 200 + (16 - idx),
+      headSha: `${String(idx + 2).padStart(4, '0')}${'f'.repeat(36)}`,
+      status: 'completed',
+      conclusion: 'success',
+    }))
+    const stubGh = join(binDir, 'gh')
+    writeFileSync(
+      stubGh,
+      `#!/usr/bin/env node
+import { readFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+const stage = readFileSync(${JSON.stringify(stageFile)}, 'utf8').trim()
+const newer = ${JSON.stringify(newerRuns)}
+if (args[0] === 'run' && args[1] === 'list') {
+  const limitIdx = args.indexOf('--limit')
+  const limit = limitIdx >= 0 ? Number(args[limitIdx + 1]) : 15
+  if (stage === '1-a-running') {
+    process.stdout.write(JSON.stringify([{ databaseId: 101, headSha: ${JSON.stringify(shaA)}, status: 'in_progress', conclusion: null }]))
+  } else {
+    // 16 newer clean pushes; A (id 101) is completely pushed off the 15-item list!
+    process.stdout.write(JSON.stringify(newer.slice(0, limit)))
+  }
+  process.exit(0)
+}
+if (args[0] === 'run' && args[1] === 'view') {
+  const runId = Number(args[2])
+  if (runId === 101) {
+    process.stdout.write(JSON.stringify({
+      status: 'completed',
+      conclusion: 'success',
+      jobs: [{ name: 'host', databaseId: 9101 }],
+    }))
+  } else {
+    process.stdout.write(JSON.stringify({
+      status: 'completed',
+      conclusion: 'success',
+      jobs: [{ name: 'host', databaseId: 9000 + runId }],
+    }))
+  }
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  if (args.some((a) => a.includes('/9101/'))) {
+    process.stdout.write(JSON.stringify([
+      [{ title: 'notice', message: 'page 1' }],
+      [{ title: 'host skipped', message: 'DSH pin unreachable on overflowed A' }],
+    ]))
+  } else {
+    process.stdout.write(JSON.stringify([[{ title: 'info', message: 'real host ran' }]]))
+  }
+  process.exit(0)
+}
+process.exit(1)
+`,
+    )
+    chmodSync(stubGh, 0o755)
+
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`
+    const sent = []
+    const runStage = (stage, nowMs) => {
+      writeFileSync(stageFile, stage)
+      return runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+    }
+    try {
+      // Poll 1: A is in progress -> persisted in pendingBaseHostSkipRuns
+      runStage('1-a-running', T0)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 0)
+
+      // Poll 2: A completed behind 16 newer clean pushes (pushed off --limit 15) -> STILL polled & alerted!
+      runStage('2-overflowed', T0 + 60_000)
+      const skipAlerts = sent.filter((s) => s.message.includes('host was skipped'))
+      assert.equal(skipAlerts.length, 1)
+      assert.match(skipAlerts[0].message, /DSH pin unreachable on overflowed A/)
+
+      // Poll 3: Repeat -> A is already alerted, not duplicated
+      runStage('2-overflowed', T0 + 120_000)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 1)
     } finally {
       process.env.PATH = prevPath
       rmSync(tmp, { recursive: true, force: true })

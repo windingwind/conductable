@@ -50,6 +50,7 @@ export const DEFAULT_GIT_CACHE_DIR = join(DEFAULT_STATE_DIR, 'repo.git')
 export const CONTINUE_MESSAGE = 'continue: fix your red checks / next queued brief, or reply NEED: next brief'
 
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
+const KNOWN_LANE_NUMBERS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 const LANE_TITLE_RE = /^dsh-gem-(\d+)$/
 const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
@@ -726,15 +727,18 @@ export function evaluatePrLoop(
       nextMergeReadySinceByPr[readyKey] = null
     }
 
-    // (c) Green + clean + recognized lane branch + authorized base + no coordinator-only files ->
+    // (c) Green + clean + known lane branch (L1–L10) + authorized base + no coordinator-only files ->
     // auto-enqueue for merge train (even while the lane is busy), and ping idle lane with `enqueue <N>`
     // instead of `gh pr merge` (or hold if baseBranch push CI is red).
-    // Non-lane branches and coordinator-only paths are excluded and wait for the coordinator.
+    // Non-lane branches, unknown lane numbers, and coordinator-only paths are excluded and wait for coordinator.
     // While CI is held, merges/enqueues are held too (owner decision).
+    const laneNumMatch = LANE_BRANCH_RE.exec(pr.headRefName)
+    const isKnownLane = Boolean(laneNumMatch && KNOWN_LANE_NUMBERS.has(Number(laneNumMatch[1])))
     if (
       !ciHeld &&
       baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
       laneTitle &&
+      isKnownLane &&
       allReviewersApprovedCurrentHead &&
       latestFindingsAt === 0 &&
       areChecksGreen(pr.checks) &&
@@ -966,65 +970,95 @@ export function fetchLivePrs({ repo, baseBranch, gitDir = DEFAULT_GIT_CACHE_DIR 
 /**
  * Fetches recent push workflow runs on `baseBranch`:
  * - Uses `runs[0]` as the latest push run for base CI hold & base-advance detection.
- * - On `integration/**` branches, also inspects all recent completed `SUCCESS` runs not yet
- *   in `checkedShas` for a `host skipped` warning annotation (paginated across all pages),
- *   so rapid back-to-back pushes never lose a host-skipped alert and transient annotation
- *   API failures are retried on the next cycle.
- * @param {{ repo: string, baseBranch: string, checkedShas?: ReadonlySet<string> }} opts
+ * - On `integration/**` branches:
+ *   - If a burst of pushes exceeds the initial 15-run window since `lastSeenRunId`, escalates
+ *     to `--limit 100` to reach back to `lastSeenRunId`.
+ *   - Persists unresolved/unfinished run IDs (`nextPendingRuns`) and polls every previously
+ *     persisted pending run via `gh run view <id>` even after it falls outside the recent list.
+ *   - Inspects completed `SUCCESS` runs' `host` check-run annotations via `--paginate --slurp`,
+ *     retrying missing job IDs or transient API failures on the next cycle.
+ * @param {{
+ *   repo: string,
+ *   baseBranch: string,
+ *   checkedShas?: ReadonlySet<string>,
+ *   pendingRuns?: readonly { databaseId: number, headSha: string }[],
+ *   lastSeenRunId?: number,
+ * }} opts
  */
-export function fetchLatestBasePushCi({ repo, baseBranch, checkedShas = new Set() }) {
+export function fetchLatestBasePushCi({
+  repo,
+  baseBranch,
+  checkedShas = new Set(),
+  pendingRuns = [],
+  lastSeenRunId = 0,
+}) {
   try {
-    const raw = execFileSync(
-      'gh',
-      [
-        'run',
-        'list',
-        '--repo',
-        repo,
-        '--branch',
-        baseBranch,
-        '--event',
-        'push',
-        '--limit',
-        '15',
-        '--json',
-        'databaseId,headSha,status,conclusion',
-      ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
-    )
-    const runs = JSON.parse(raw)
-    if (!Array.isArray(runs) || runs.length === 0) return null
+    const listRuns = (limit) => {
+      const raw = execFileSync(
+        'gh',
+        [
+          'run',
+          'list',
+          '--repo',
+          repo,
+          '--branch',
+          baseBranch,
+          '--event',
+          'push',
+          '--limit',
+          String(limit),
+          '--json',
+          'databaseId,headSha,status,conclusion',
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+      )
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    }
+
+    let runs = listRuns(15)
+    if (
+      baseBranch.startsWith('integration/') &&
+      lastSeenRunId > 0 &&
+      runs.length >= 15 &&
+      runs.every((r) => Number(r?.databaseId ?? 0) > lastSeenRunId)
+    ) {
+      runs = listRuns(100)
+    }
+    if (runs.length === 0) return null
     const latest = runs[0]
     if (!latest || typeof latest.headSha !== 'string') return null
 
     const hostSkippedRuns = []
     const cleanCheckedShas = []
+    /** @type {{ databaseId: number, headSha: string }[]} */
+    const nextPendingRuns = []
     let latestHostSkippedReason = null
+    let highestRunId = Number(lastSeenRunId) || 0
+
+    for (const run of runs) {
+      const id = Number(run?.databaseId ?? 0)
+      if (Number.isInteger(id) && id > highestRunId) highestRunId = id
+    }
 
     if (baseBranch.startsWith('integration/')) {
       const seenShas = new Set()
-      for (const run of runs) {
-        const sha = typeof run?.headSha === 'string' ? run.headSha : ''
-        if (!sha || seenShas.has(sha)) continue
-        seenShas.add(sha)
-        if (checkedShas.has(sha)) continue
-        const isCompletedSuccess =
-          String(run.status ?? '').toLowerCase() === 'completed' &&
-          String(run.conclusion ?? '').toUpperCase() === 'SUCCESS'
-        if (!isCompletedSuccess || !Number.isInteger(Number(run.databaseId))) continue
-
+      const inspectCompletedSuccessRun = (databaseId, sha, jobsOverride = null) => {
         try {
-          const jobsRaw = execFileSync(
-            'gh',
-            ['run', 'view', String(run.databaseId), '--repo', repo, '--json', 'jobs'],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
-          )
-          const jobs = JSON.parse(jobsRaw)?.jobs ?? []
+          let jobs = jobsOverride
+          if (!jobs) {
+            const jobsRaw = execFileSync(
+              'gh',
+              ['run', 'view', String(databaseId), '--repo', repo, '--json', 'jobs'],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+            )
+            jobs = JSON.parse(jobsRaw)?.jobs ?? []
+          }
           const hostJob = Array.isArray(jobs) ? jobs.find((j) => String(j.name ?? '') === 'host') : null
           const hostJobId = Number(hostJob?.databaseId ?? 0)
           if (!Number.isInteger(hostJobId) || hostJobId <= 0) {
-            // Missing host job ID: leave unchecked so next cycle retries.
-            continue
+            nextPendingRuns.push({ databaseId, headSha: sha })
+            return
           }
           const annRaw = execFileSync(
             'gh',
@@ -1042,11 +1076,63 @@ export function fetchLatestBasePushCi({ repo, baseBranch, checkedShas = new Set(
             const reason = String(found.message ?? '').trim() || 'host skipped (no reason provided)'
             hostSkippedRuns.push({ headSha: sha, hostSkippedReason: reason })
             if (sha === latest.headSha) latestHostSkippedReason = reason
+            // Keep pending until coordinator alert succeeds (checkedShas includes alertedBaseFailKeys next cycle)
+            nextPendingRuns.push({ databaseId, headSha: sha })
           } else {
             cleanCheckedShas.push(sha)
           }
         } catch {
-          // Transient API/read failure: leave unchecked so next cycle retries.
+          // Transient API/read failure: keep pending so next cycle retries.
+          nextPendingRuns.push({ databaseId, headSha: sha })
+        }
+      }
+
+      for (const run of runs) {
+        const sha = typeof run?.headSha === 'string' ? run.headSha : ''
+        const databaseId = Number(run?.databaseId ?? 0)
+        if (!sha || !Number.isInteger(databaseId) || databaseId <= 0 || seenShas.has(sha)) continue
+        seenShas.add(sha)
+        if (checkedShas.has(sha)) continue
+        const status = String(run.status ?? '').toLowerCase()
+        const conclusion = String(run.conclusion ?? '').toUpperCase()
+        if (status !== 'completed') {
+          nextPendingRuns.push({ databaseId, headSha: sha })
+          continue
+        }
+        if (conclusion !== 'SUCCESS') {
+          cleanCheckedShas.push(sha)
+          continue
+        }
+        inspectCompletedSuccessRun(databaseId, sha)
+      }
+
+      // Poll any previously persisted unfinished/unread runs that fell outside the recent list window.
+      for (const prev of pendingRuns) {
+        const sha = typeof prev?.headSha === 'string' ? prev.headSha : ''
+        const databaseId = Number(prev?.databaseId ?? 0)
+        if (!sha || !Number.isInteger(databaseId) || databaseId <= 0) continue
+        if (seenShas.has(sha) || checkedShas.has(sha)) continue
+        seenShas.add(sha)
+        try {
+          const viewRaw = execFileSync(
+            'gh',
+            ['run', 'view', String(databaseId), '--repo', repo, '--json', 'status,conclusion,jobs'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+          )
+          const details = JSON.parse(viewRaw)
+          const status = String(details?.status ?? '').toLowerCase()
+          const conclusion = String(details?.conclusion ?? '').toUpperCase()
+          if (status !== 'completed') {
+            nextPendingRuns.push({ databaseId, headSha: sha })
+            continue
+          }
+          if (conclusion !== 'SUCCESS') {
+            cleanCheckedShas.push(sha)
+            continue
+          }
+          inspectCompletedSuccessRun(databaseId, sha, Array.isArray(details?.jobs) ? details.jobs : [])
+        } catch {
+          nextPendingRuns.push({ databaseId, headSha: sha })
         }
       }
     }
@@ -1058,6 +1144,8 @@ export function fetchLatestBasePushCi({ repo, baseBranch, checkedShas = new Set(
       ...(latestHostSkippedReason ? { hostSkippedReason: latestHostSkippedReason } : {}),
       ...(hostSkippedRuns.length > 0 ? { hostSkippedRuns } : {}),
       ...(cleanCheckedShas.length > 0 ? { cleanCheckedShas } : {}),
+      nextPendingRuns,
+      highestRunId,
     }
   } catch {
     return null
@@ -1136,6 +1224,8 @@ export function loadState(stateFile) {
       baseAdvancedAtByBranch: {},
       mergeReadySinceByPr: {},
       checkedBaseHostSkipShas: {},
+      pendingBaseHostSkipRuns: {},
+      lastSeenBaseRunIdByBranch: {},
     }
   }
   try {
@@ -1167,6 +1257,14 @@ export function loadState(stateFile) {
           parsed.checkedBaseHostSkipShas && typeof parsed.checkedBaseHostSkipShas === 'object'
             ? { ...parsed.checkedBaseHostSkipShas }
             : {},
+        pendingBaseHostSkipRuns:
+          parsed.pendingBaseHostSkipRuns && typeof parsed.pendingBaseHostSkipRuns === 'object'
+            ? { ...parsed.pendingBaseHostSkipRuns }
+            : {},
+        lastSeenBaseRunIdByBranch:
+          parsed.lastSeenBaseRunIdByBranch && typeof parsed.lastSeenBaseRunIdByBranch === 'object'
+            ? { ...parsed.lastSeenBaseRunIdByBranch }
+            : {},
       }
     }
   } catch {
@@ -1180,6 +1278,8 @@ export function loadState(stateFile) {
     baseAdvancedAtByBranch: {},
     mergeReadySinceByPr: {},
     checkedBaseHostSkipShas: {},
+    pendingBaseHostSkipRuns: {},
+    lastSeenBaseRunIdByBranch: {},
   }
 }
 
@@ -1280,11 +1380,16 @@ export function runPrLoop(options = {}) {
   for (const key of Object.keys(state.alertedBaseFailKeys ?? {})) {
     if (key.startsWith(skipAlertPrefix)) checkedShas.add(key.slice(skipAlertPrefix.length))
   }
+  const pendingRuns = Array.isArray(state.pendingBaseHostSkipRuns?.[baseBranch])
+    ? state.pendingBaseHostSkipRuns[baseBranch]
+    : []
+  const lastSeenRunId = Number(state.lastSeenBaseRunIdByBranch?.[baseBranch] ?? 0)
 
   const fetchPrs = options.fetchPrs ?? (() => fetchLivePrs({ repo, baseBranch }))
   const fetchSessions = options.fetchSessions ?? fetchLiveLaneSessions
   const fetchBasePushCi =
-    options.fetchBasePushCi ?? (() => fetchLatestBasePushCi({ repo, baseBranch, checkedShas }))
+    options.fetchBasePushCi ??
+    (() => fetchLatestBasePushCi({ repo, baseBranch, checkedShas, pendingRuns, lastSeenRunId }))
   const sendPing = options.sendPing ?? sendAgentDeckPing
   const enqueuePr = options.enqueuePr ?? enqueuePrForTrain
 
@@ -1298,6 +1403,18 @@ export function runPrLoop(options = {}) {
       : []
     const merged = [...new Set([...existing, ...basePushCi.cleanCheckedShas])].slice(-50)
     state.checkedBaseHostSkipShas = { ...state.checkedBaseHostSkipShas, [baseBranch]: merged }
+  }
+  if (Array.isArray(basePushCi?.nextPendingRuns)) {
+    state.pendingBaseHostSkipRuns = {
+      ...state.pendingBaseHostSkipRuns,
+      [baseBranch]: basePushCi.nextPendingRuns.slice(-50),
+    }
+  }
+  if (Number.isInteger(basePushCi?.highestRunId) && basePushCi.highestRunId > lastSeenRunId) {
+    state.lastSeenBaseRunIdByBranch = {
+      ...state.lastSeenBaseRunIdByBranch,
+      [baseBranch]: basePushCi.highestRunId,
+    }
   }
   const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi, coordinatorSession, ciHeld }
   const {
