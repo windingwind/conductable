@@ -73,16 +73,16 @@ const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
-/** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0014). */
+/** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0015). */
 const LANE_OWNERSHIP = {
   1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
-  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'docs/upstream-matrix.md'],
-  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'docs/upstream-matrix.md'],
-  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'scripts/test-install.mjs', 'scripts/lib/install-gate.mjs', 'scripts/lib/install-gate.test.ts', 'scripts/pack-all.mjs', 'tests/install/'],
-  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
+  2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'tests/host/recovery/rec-02', 'docs/upstream-matrix.md'],
+  3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'tests/e2e/scenarios/e03', 'docs/upstream-matrix.md'],
+  4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'docs/adr/0014-', 'scripts/test-install.mjs', 'scripts/lib/install-', 'scripts/pack-all.mjs', 'tests/install/'],
+  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/', 'docs/adr/0015-'],
   6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
-  7: ['packages/channel-telegram/', 'packages/channel-discord/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
-  8: ['tests/e2e/', 'tests/host/e2e/', 'tests/scenarios/'],
+  7: ['packages/channel-telegram/', 'packages/channel-discord/', 'packages/channel-feishu/', 'tests/contracts/channel-', 'tests/smoke/channels.mjs', 'tests/host/channels/', 'tests/e2e/', 'tests/security/', 'tests/host/credentials/', 'docs/adr/0013-'],
+  8: ['tests/e2e/', 'tests/host/e2e/', 'tests/scenarios/', 'tests/compat/comp01', 'scripts/compat/', 'fixtures/legacy-plugins/comp01'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
   10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/', 'packages/ui/', 'examples/provider/', 'examples/policy/', 'examples/custom-client/', 'tests/contracts/ui', 'tests/contracts/examples', 'tests/host/ui/'],
 }
@@ -160,13 +160,14 @@ export function checkLaneOwnership(branchName, files, { fileExistsOnBase, fileCh
   }
   const outOfScope = files.filter((file) => {
     if (file === laneAssumptions || file === ADR_INDEX_PATH) return false
+    if (allowed.some((prefix) => file === prefix || file.startsWith(prefix))) return false
     if (NEW_ADR_PATH_RE.test(file)) {
       if (typeof fileExistsOnBase !== 'function' || fileExistsOnBase(file) !== false) return true
       const changeType = getChangeType(file)
       if (changeType !== null && changeType !== 'A' && changeType !== 'ADDED') return true
       return false
     }
-    return !allowed.some((prefix) => file === prefix || file.startsWith(prefix))
+    return true
   })
   return { ok: outOfScope.length === 0, outOfScope }
 }

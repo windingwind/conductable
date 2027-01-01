@@ -1237,4 +1237,72 @@ process.exit(0)
       assert.equal(evaluateChecks(pair, { allowSkippedHost: true }).ok, true)
     }
   })
+
+  it('enforces wave-2 LANE_OWNERSHIP split (L1..L9) and allows editing a lane-owned ADR while rejecting others', () => {
+    const existingAdrOpts = {
+      fileExistsOnBase: () => true,
+      fileChangeTypes: {
+        'docs/adr/0013-channel-adapters.md': 'M',
+        'docs/adr/0014-install-upgrade-matrix.md': 'M',
+        'docs/adr/0015-organization-templates.md': 'M',
+      },
+    }
+
+    // L1: unchanged; packages/coordination decision files stay out of scope (coordinator per PR)
+    assert.equal(checkLaneOwnership('lane/L1-w2-decisions', ['packages/session/src/index.ts']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L1-w2-decisions', ['packages/coordination/src/decisions.ts']).ok, false)
+
+    // L2: tests/host/recovery/rec-02* only (not rec-01*)
+    assert.equal(checkLaneOwnership('lane/L2-w2-rec02', ['tests/host/recovery/rec-02-crash-in-doubt.test.ts']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L2-w2-rec02', ['tests/host/recovery/rec-01-restart-order.test.ts']).ok, false)
+
+    // L3: tests/e2e/scenarios/e03* only (not e04*)
+    assert.equal(checkLaneOwnership('lane/L3-w2-e03', ['tests/e2e/scenarios/e03-hierarchy.test.ts']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L3-w2-e03', ['tests/e2e/scenarios/e04-escalation.test.ts']).ok, false)
+
+    // L4: scripts/lib/install-* and own docs/adr/0014-*; scripts/compat/ and others' ADRs rejected
+    assert.equal(
+      checkLaneOwnership('lane/L4-w2-install', ['scripts/lib/install-matrix.mjs', 'docs/adr/0014-install-upgrade-matrix.md'], existingAdrOpts).ok,
+      true,
+    )
+    assert.equal(checkLaneOwnership('lane/L4-w2-install', ['scripts/compat/freeze-rc.mjs']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L4-w2-install', ['docs/adr/0015-organization-templates.md'], existingAdrOpts).ok, false)
+
+    // L5: own docs/adr/0015-* allowed; others' ADRs rejected
+    assert.equal(
+      checkLaneOwnership('lane/L5-w2-templates', ['docs/adr/0015-organization-templates.md'], existingAdrOpts).ok,
+      true,
+    )
+    assert.equal(
+      checkLaneOwnership('lane/L5-w2-templates', ['docs/adr/0013-channel-adapters.md'], existingAdrOpts).ok,
+      false,
+    )
+
+    // L7: packages/channel-feishu/ and own docs/adr/0013-* allowed; others' ADRs rejected
+    assert.equal(
+      checkLaneOwnership('lane/L7-w2-channels', ['packages/channel-feishu/src/index.ts', 'docs/adr/0013-channel-adapters.md'], existingAdrOpts).ok,
+      true,
+    )
+    assert.equal(
+      checkLaneOwnership('lane/L7-w2-channels', ['docs/adr/0014-install-upgrade-matrix.md'], existingAdrOpts).ok,
+      false,
+    )
+
+    // L8: tests/compat/comp01*, scripts/compat/, fixtures/legacy-plugins/comp01* allowed; comp02* rejected
+    assert.equal(
+      checkLaneOwnership('lane/L8-w2-comp01', [
+        'tests/compat/comp01-frozen.test.ts',
+        'scripts/compat/freeze-rc.mjs',
+        'fixtures/legacy-plugins/comp01-rc0/package.json',
+      ]).ok,
+      true,
+    )
+    assert.equal(checkLaneOwnership('lane/L8-w2-comp01', ['tests/compat/comp02-tarball-surface.test.ts']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L8-w2-comp01', ['fixtures/legacy-plugins/comp02-rc0/package.json']).ok, false)
+
+    // L9: packages/session/src/**/recovery* and packages/messaging/src/**/recovery* stay out of scope (cross-lane; coordinator per PR)
+    assert.equal(checkLaneOwnership('lane/L9-w2-recovery', ['tests/host/recovery/rec-01-restart-order.test.ts']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L9-w2-recovery', ['packages/session/src/domain/recovery.ts']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L9-w2-recovery', ['packages/messaging/src/infra/recovery.ts']).ok, false)
+  })
 })
