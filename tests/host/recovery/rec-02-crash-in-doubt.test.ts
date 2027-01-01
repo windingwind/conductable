@@ -18,7 +18,7 @@
  *      stale epoch are rejected before side effects, and observable Boot 2 sentinel delivery +
  *      `reconcileInDoubt` prove the worker drained without blindly resending the `IN_DOUBT` item.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -321,6 +321,7 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
       filename: 'recovery-patch-cp1-boot2.yml',
     })
     const cp1StatePath = join(cp1Host.homeDir, 'rec02-cp1-state.json')
+    const cp1StartPath = join(cp1Host.homeDir, 'rec02-cp1.start')
     const cp1Trace1Path = join(cp1Host.homeDir, 'rec02-cp1-boot1.jsonl')
     const cp1Trace2Path = join(cp1Host.homeDir, 'rec02-cp1-boot2.jsonl')
 
@@ -332,9 +333,11 @@ describe('REC-02 (R08): pre-migration backup, multi-point crash injection, and I
         CONDUCTABLE_REC_PHASE: 'boot1',
         CONDUCTABLE_REC_STATE: cp1StatePath,
         CONDUCTABLE_REC_TRACE: cp1Trace1Path,
+        CONDUCTABLE_REC_CP1_START_FILE: cp1StartPath,
         CONDUCTABLE_PROVIDER_DSH_MODULE: RECOVERY_PLUGIN_PATHS.providerDsh,
       },
     })
+    writeFileSync(cp1StartPath, 'start\n', 'utf8')
     const cp1Boot1Events = await waitForRecoveryEvent(cp1Trace1Path, 'rec02/cp1-before-outbox-insert', 25_000)
     expect(cp1Boot1Events.find((e) => e.event === 'probe/error')).toBeUndefined()
     expect(cp1Boot1Events.find((e) => e.event === 'rec02/cp1-send-invoked')?.requestId).toBe('rec02-cp1-msg')

@@ -531,6 +531,12 @@ async function runRec02Cp1Boot1(provider, svc, statePath, tracePath) {
 
   tokens.set('tok-rec02-cp1-agent', { endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch })
   const agent = await authenticateEndpoint(access, 'tok-rec02-cp1-agent', 'authenticate cp1 boot1 p_agent')
+  const startFile = process.env.CONDUCTABLE_REC_CP1_START_FILE
+  if (startFile) {
+    // Wait asynchronously until the parent confirms DSH host boot readiness so the synchronous
+    // Atomics.wait transaction barrier cannot freeze the event loop before the web banner.
+    await waitForCondition(() => existsSync(startFile), 30_000, 20)
+  }
   emit(tracePath, 'rec02/cp1-send-invoked', {
     nativeId,
     requestId: REC02_CP1_SEND_PAYLOAD.requestId,
