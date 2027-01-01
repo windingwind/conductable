@@ -43,6 +43,7 @@ export function resolveCiHeld(env = process.env) {
 }
 export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable-pr-loop')
 export const DEFAULT_TRAIN_DATA_DIR = join(homedir(), '.local', 'share', 'conductable', 'merge-train')
+export const DEFAULT_REVIEWER_OVERRIDES_FILE = join(DEFAULT_TRAIN_DATA_DIR, 'reviewer-overrides.txt')
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
 export const DEFAULT_LOG_FILE = join(DEFAULT_STATE_DIR, 'pr-loop.log')
 export const DEFAULT_OFF_FILE = join(DEFAULT_STATE_DIR, 'OFF')
@@ -114,6 +115,94 @@ export function touchesCoordinatorOnlyPaths(files) {
 export function mapBranchToLaneSession(branchName) {
   const match = LANE_BRANCH_RE.exec(branchName)
   return match ? `dsh-gem-${match[1]}` : null
+}
+
+const KNOWN_REVIEWER_HANDLES = new Set(['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review'])
+const OVERRIDE_LINE_RE = /^#?(\d+)\s+replace=([^\s#]+)\s+with=([^\s#]+)$/
+
+/**
+ * Reads coordinator-only local reviewer overrides from `reviewer-overrides.txt`.
+ * Format: one `<pr-number> replace=<handle> with=<handle>` per line; `#` comments allowed.
+ * Malformed lines, unknown handles, and no-op self-replacements are ignored with warnings.
+ * @param {string} [overridesFile]
+ * @returns {{ overrides: Map<number, Array<{ prNumber: number, replace: string, with: string }>>, warnings: string[] }}
+ */
+export function readReviewerOverrides(overridesFile = DEFAULT_REVIEWER_OVERRIDES_FILE) {
+  /** @type {Map<number, Array<{ prNumber: number, replace: string, with: string }>>} */
+  const overrides = new Map()
+  /** @type {string[]} */
+  const warnings = []
+  if (!existsSync(overridesFile)) return { overrides, warnings }
+
+  const raw = readFileSync(overridesFile, 'utf8')
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1
+    const trimmed = lines[i].trim()
+    if (!trimmed) continue
+    const withoutComment = /^#\d+\s+/.test(trimmed)
+      ? trimmed.replace(/\s+#.*$/, '').trim()
+      : trimmed.replace(/#.*$/, '').trim()
+    if (!withoutComment) continue
+
+    const match = OVERRIDE_LINE_RE.exec(withoutComment)
+    if (!match) {
+      warnings.push(`reviewer-overrides line ${lineNum}: malformed entry "${withoutComment}" (expected "<pr> replace=<handle> with=<handle>")`)
+      continue
+    }
+    const prNumber = Number(match[1])
+    const replaceHandle = match[2].toLowerCase()
+    const withHandle = match[3].toLowerCase()
+    if (!Number.isInteger(prNumber) || prNumber <= 0) {
+      warnings.push(`reviewer-overrides line ${lineNum}: invalid PR number "${match[1]}"`)
+      continue
+    }
+    if (!KNOWN_REVIEWER_HANDLES.has(replaceHandle) || !KNOWN_REVIEWER_HANDLES.has(withHandle)) {
+      warnings.push(`reviewer-overrides line ${lineNum}: unknown reviewer handle in "${withoutComment}"`)
+      continue
+    }
+    if (replaceHandle === withHandle) {
+      warnings.push(`reviewer-overrides line ${lineNum}: no-op override "${withoutComment}"`)
+      continue
+    }
+    const list = overrides.get(prNumber) ?? []
+    list.push({ prNumber, replace: replaceHandle, with: withHandle })
+    overrides.set(prNumber, list)
+  }
+  return { overrides, warnings }
+}
+
+/**
+ * Applies coordinator reviewer substitution overrides to `reviewers` for `prNumber`.
+ * Substitution-only: never drops a reviewer or collapses two distinct required reviewers into one.
+ * @param {number} prNumber
+ * @param {readonly string[]} reviewers
+ * @param {ReadonlyMap<number, readonly { prNumber: number, replace: string, with: string }[]> | null | undefined} overrides
+ * @returns {{ reviewers: string[], applied: Array<{ prNumber: number, replace: string, with: string }>, warnings: string[] }}
+ */
+export function applyReviewerOverrides(prNumber, reviewers, overrides) {
+  const current = new Set(reviewers)
+  /** @type {Array<{ prNumber: number, replace: string, with: string }>} */
+  const applied = []
+  /** @type {string[]} */
+  const warnings = []
+  const rules = overrides?.get(prNumber) ?? []
+  for (const rule of rules) {
+    if (!KNOWN_REVIEWER_HANDLES.has(rule.replace) || !KNOWN_REVIEWER_HANDLES.has(rule.with)) {
+      warnings.push(`PR #${prNumber}: rejected unknown reviewer handle in override replace=${rule.replace} with=${rule.with}`)
+      continue
+    }
+    if (rule.replace === rule.with) continue
+    if (!current.has(rule.replace)) continue
+    if (current.has(rule.with)) {
+      warnings.push(`PR #${prNumber}: refused override replace=${rule.replace} with=${rule.with} (would drop a required reviewer; ${rule.with} is already required)`)
+      continue
+    }
+    current.delete(rule.replace)
+    current.add(rule.with)
+    applied.push({ prNumber, replace: rule.replace, with: rule.with })
+  }
+  return { reviewers: [...current].toSorted(), applied, warnings }
 }
 
 /**
@@ -564,7 +653,23 @@ export function evaluatePrLoop(
     if (laneTitle) lanesWithOpenPr.add(laneTitle)
     const laneSession = laneTitle ? sessionByTitle.get(laneTitle) : undefined
     const laneIdle = laneSession?.status === 'waiting'
-    const reviewers = selectApplicableReviewers(pr.files, pr.requestedCodexReviewer ?? null)
+    const baseReviewers = selectApplicableReviewers(pr.files, pr.requestedCodexReviewer ?? null)
+    const overrideRes = opts.reviewerOverrides
+      ? applyReviewerOverrides(pr.number, baseReviewers, opts.reviewerOverrides)
+      : { reviewers: baseReviewers, applied: [], warnings: [] }
+    const reviewers = overrideRes.reviewers
+    for (const ov of overrideRes.applied) {
+      rawActions.push({
+        action: 'reviewer-override',
+        prNumber: pr.number,
+        baseBranch,
+        key: `reviewer-override:${baseBranch}:pr#${pr.number}:${ov.replace}->${ov.with}`,
+        target: 'pr-loop',
+        message: `PR #${pr.number}: replace=${ov.replace} with=${ov.with}`,
+        reason: `applied coordinator reviewer override on PR #${pr.number} (${ov.replace} -> ${ov.with})`,
+        override: ov,
+      })
+    }
 
     const acceptedHeads = new Set(
       [pr.headRefOid, ...(Array.isArray(pr.acceptedHeads) ? pr.acceptedHeads : [])].filter(
@@ -1461,6 +1566,14 @@ export function runPrLoop(options = {}) {
     options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
   const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
 
+  const overridesData = options.reviewerOverrides
+    ? { overrides: options.reviewerOverrides, warnings: [] }
+    : readReviewerOverrides(options.reviewerOverridesFile ?? join(trainDir, 'reviewer-overrides.txt'))
+  for (const warning of overridesData.warnings) {
+    console.error(`[pr-loop] warning: ${warning}`)
+  }
+  const reviewerOverrides = overridesData.overrides
+
   const sessions = fetchSessions()
   const allDecisions = []
   const lanesWithOpenPrAll = new Set()
@@ -1519,7 +1632,7 @@ export function runPrLoop(options = {}) {
       nowMs,
       cooldownMs,
       baseBranch,
-      { skipIdleCheck: true, activeBases: baseBranches },
+      { skipIdleCheck: true, activeBases: baseBranches, reviewerOverrides },
     )
     state.baseCiHoldByBranch = evaluated.nextBaseCiHoldByBranch
     state.lastSeenBaseShaByBranch = evaluated.nextLastSeenBaseShaByBranch
@@ -1547,7 +1660,9 @@ export function runPrLoop(options = {}) {
     let status = 'deduped'
     let retried = false
     let errorMessage
-    if (!decision.deduped) {
+    if (decision.action === 'reviewer-override') {
+      status = 'applied'
+    } else if (!decision.deduped) {
       if (dryRun) {
         status = 'dry-run'
       } else if (decision.action === 'enqueue-pr') {

@@ -14,12 +14,14 @@ import { createLiveBatchAdapter, findHostSkippedReason, runBatchMergeTrain } fro
 import { runForwardSyncCycle, runTrainDaemonCycle } from './daemon.mjs'
 import { checkLaneOwnership, checkStaticGuards, createLiveAdapter, evaluateChecks, M2_BASE, W2_BASE } from './index.mjs'
 import {
+  applyReviewerOverrides,
   dequeuePr,
   enqueuePr,
   listQueuedEntries,
   orderQueuedEntries,
   readPriorityConfig,
   readPriorityList,
+  readReviewerOverrides,
   resolvePriorityFileForBase,
 } from './queue.mjs'
 
@@ -971,5 +973,116 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
     const cross = checkLaneOwnership('lane/L10-ui', ['packages/conductor/src/index.ts'])
     assert.equal(cross.ok, false)
     assert.deepEqual(cross.outOfScope, ['packages/conductor/src/index.ts'])
+
+    // docs/upstream-matrix.md allowed for provider lanes L2, L3, L4 only
+    assert.equal(checkLaneOwnership('lane/L2-codex-pin', ['docs/upstream-matrix.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L3-claude-pin', ['docs/upstream-matrix.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L4-dsh-pin', ['docs/upstream-matrix.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L5-org', ['docs/upstream-matrix.md']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L10-ui', ['docs/upstream-matrix.md']).ok, false)
+  })
+
+  it('parses coordinator reviewer-overrides.txt (ignoring malformed/unknown with warnings, substitution-only) and logs applied overrides in daemon cycle', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-rev-ov-'))
+    const lockDir = join(tmp, 'lock')
+    const offFile = join(tmp, 'OFF')
+    const logFile = join(tmp, 'train-daemon.log')
+    const overridesFile = join(tmp, 'reviewer-overrides.txt')
+    try {
+      writeFileSync(
+        overridesFile,
+        [
+          '# coordinator load-balancing overrides',
+          '130 replace=dsh-codex-review3 with=dsh-codex-review4',
+          'bad line without syntax',
+          '131 replace=dsh-codex-review3 with=unknown-reviewer',
+          '132 replace=dsh-codex-review3 with=',
+          '133 replace=dsh-codex-review3 with=dsh-codex-review3',
+          '134 replace=dsh-codex-review3 with=dsh-claude-review # would collapse [codex3, claude] -> [claude]',
+        ].join('\n'),
+      )
+
+      const parsed = readReviewerOverrides(overridesFile)
+      assert.equal(parsed.overrides.has(130), true)
+      assert.equal(parsed.overrides.has(131), false)
+      assert.equal(parsed.overrides.has(132), false)
+      assert.equal(parsed.overrides.has(133), false)
+      assert.equal(parsed.warnings.length, 4)
+      assert.match(parsed.warnings[0], /malformed/)
+      assert.match(parsed.warnings[1], /unknown reviewer handle/)
+      assert.match(parsed.warnings[2], /malformed/)
+      assert.match(parsed.warnings[3], /no-op/)
+
+      // Substitution-only: cannot collapse [dsh-codex-review3, dsh-claude-review] by replacing codex3 with already-required claude
+      const collapseAttempt = applyReviewerOverrides(
+        134,
+        ['dsh-codex-review3', 'dsh-claude-review'],
+        parsed.overrides,
+      )
+      assert.deepEqual(collapseAttempt.reviewers, ['dsh-claude-review', 'dsh-codex-review3'])
+      assert.equal(collapseAttempt.applied.length, 0)
+      assert.equal(collapseAttempt.warnings.length, 1)
+      assert.match(collapseAttempt.warnings[0], /would drop a required reviewer/)
+
+      // End-to-end daemon cycle: PR #130 touches examples/ (normally requires codex3),
+      // override substitutes codex4, PR approved by codex4 merges and logs appliedReviewerOverrides
+      enqueuePr({ prNumber: 130, baseBranch: W2_BASE, trainDir: tmp })
+      const pr130 = makeVerifyPr(130, {
+        baseRefName: W2_BASE,
+        headRefName: 'lane/L10-w2-examples',
+        files: ['examples/provider/src/index.ts'],
+      })
+      let baseTree = 'tree0'
+      const mergedCalls = []
+      const res = await runTrainDaemonCycle({
+        trainDir: tmp,
+        lockDir,
+        offFile,
+        logFile,
+        baseBranch: W2_BASE,
+        skipForwardSync: true,
+        ciPollMs: 10,
+        sleep: async () => {},
+        log: () => {},
+        adapterForBase: () => ({
+          listOpenPrNumbers: () => [],
+          fetch: () => {},
+          viewPr: () => pr130,
+          isAncestor: () => true,
+          getParents: () => [],
+          getRemergeDiff: () => '',
+          getBaseSha: () => 'sha0',
+          getBaseTreeSha: () => baseTree,
+          combineAndPush: ({ batchId, prs }) => ({
+            branchName: `train/${batchId}`,
+            combinedHead: 'head130',
+            treeSha: 'tree130',
+            prefixTrees: [{ number: 130, treeSha: 'tree130' }],
+            merged: prs,
+            conflicted: [],
+          }),
+          getTrainRunStatus: () => ({ state: 'passed' }),
+          deleteRemoteBranch: () => {},
+          mergePr: (n) => {
+            mergedCalls.push(n)
+            baseTree = 'tree130'
+          },
+          notifyLane: () => {},
+        }),
+      })
+      assert.equal(res.ok, true)
+      assert.deepEqual(mergedCalls, [130])
+      const logLines = readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l))
+      const batchLog = logLines.find((l) => l.action === 'batch')
+      assert.ok(batchLog)
+      assert.deepEqual(batchLog.appliedReviewerOverrides, [
+        { prNumber: 130, replace: 'dsh-codex-review3', with: 'dsh-codex-review4' },
+      ])
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

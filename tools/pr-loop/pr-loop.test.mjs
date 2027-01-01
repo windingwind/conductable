@@ -9,8 +9,10 @@ import { describe, it } from 'node:test'
 import {
   CONTINUE_MESSAGE,
   DEFAULT_COOLDOWN_MS,
+  applyReviewerOverrides,
   collectAcceptedHeads,
   enqueuePrForTrain,
+  readReviewerOverrides,
   resolveCiHeld,
   evaluatePrLoop,
   mapBranchToLaneSession,
@@ -2618,6 +2620,90 @@ process.exit(1)
       assert.equal(preserved.coordinator, true)
       assert.equal(preserved.confirmNeedsResolved, true)
       assert.equal(preserved.enqueuedAtMs, 1)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('applies coordinator reviewer-overrides.txt in pr-loop, rejects malformed/unknown/dropping entries, and logs applied overrides', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-rev-ov-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const trainDir = join(tmp, 'train')
+    mkdirSync(trainDir, { recursive: true })
+    const overridesFile = join(trainDir, 'reviewer-overrides.txt')
+    const T0 = Date.parse('2027-01-01T19:00:00Z')
+    try {
+      writeFileSync(
+        overridesFile,
+        [
+          '# load-balancing override for #130',
+          '130 replace=dsh-codex-review3 with=dsh-codex-review4',
+          'not-valid',
+          '131 replace=dsh-codex-review3 with=fake-bot',
+        ].join('\n'),
+      )
+
+      const parsed = readReviewerOverrides(overridesFile)
+      assert.equal(parsed.warnings.length, 2)
+      assert.equal(parsed.overrides.has(130), true)
+      assert.equal(parsed.overrides.has(131), false)
+
+      // Substitution-only guard
+      const dropAttempt = applyReviewerOverrides(
+        130,
+        ['dsh-codex-review3', 'dsh-codex-review4'],
+        parsed.overrides,
+      )
+      assert.deepEqual(dropAttempt.reviewers, ['dsh-codex-review3', 'dsh-codex-review4'])
+      assert.equal(dropAttempt.applied.length, 0)
+      assert.equal(dropAttempt.warnings.length, 1)
+
+      // PR #130 touches examples/ (normally Codex3); with override it pings Codex4 and logs reviewer-override
+      const pr130 = {
+        number: 130,
+        headRefName: 'lane/L10-w2-examples',
+        headRefOid: '130aaaa000000000000000000000000000000000',
+        mergeable: 'MERGEABLE',
+        files: ['examples/provider/src/index.ts'],
+        commits: [{ oid: '130aaaa000000000000000000000000000000000', committedDate: '2027-01-01T18:55:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T18:56:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T18:56:00Z' },
+        ],
+        comments: [],
+        reviews: [],
+      }
+
+      const sent = []
+      const res = runPrLoop({
+        dryRun: false,
+        baseBranch: 'integration/w2',
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [pr130],
+        fetchSessions: () => [],
+        fetchBasePushCi: () => null,
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+
+      assert.equal(sent.some((s) => s.target === 'dsh-codex-review4'), true)
+      assert.equal(sent.some((s) => s.target === 'dsh-codex-review3'), false)
+      assert.equal(
+        res.records.some(
+          (r) =>
+            r.action === 'reviewer-override' &&
+            r.status === 'applied' &&
+            r.reason.includes('dsh-codex-review3 -> dsh-codex-review4'),
+        ),
+        true,
+      )
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
