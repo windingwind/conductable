@@ -317,6 +317,34 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
       const stillActive = unwrapOk(await lead.query('getTask', { taskId: t1.id }))
       expect(stillActive.state).toBe('active')
 
+      // Exhausted retry budget on a failed run (maxAttempts=1) must fail with CONFLICT and create no new attempt.
+      const budgetRun = unwrapOk(
+        await winner.command('startRun', {
+          requestId: asRequestId('e03-budget-run'),
+          assignmentId: winnerAsgn.id,
+          sessionRef: claudeRef,
+          maxAttempts: 1,
+          reason: 'bounded retry budget check',
+        }),
+      ).data
+      unwrapOk(
+        await winner.command('recordAttemptOutcome', {
+          requestId: asRequestId('e03-budget-fail'),
+          attemptId: budgetRun.attempt.id,
+          state: 'failed',
+          reason: 'exhausted single attempt',
+        }),
+      )
+      const overBudget = await winner.command('retryAttempt', {
+        requestId: asRequestId('e03-budget-retry'),
+        runId: budgetRun.run.id,
+        reason: 'exceeds maxAttempts=1',
+        evidence: { kind: 'log', summary: 'attempt 1 failed' },
+      })
+      expect(!overBudget.ok && overBudget.error.code).toBe('CONFLICT')
+      const budgetAttempts = unwrapOk(await winner.query('listAttempts', { runId: budgetRun.run.id })).items
+      expect(budgetAttempts).toHaveLength(1)
+
       const missingRev = await lead.command('completeTask', {
         requestId: asRequestId('e03-t1-complete-no-rev'),
         taskId: t1.id,
@@ -324,6 +352,17 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
         evidence: { kind: 'summary', summary: 'work done' },
       })
       expect(!missingRev.ok && missingRev.error.code).toBe('INVALID')
+
+      // Stale expectedRevision CAS check must reject with CONFLICT and leave task active.
+      const staleRev = await lead.command('completeTask', {
+        requestId: asRequestId('e03-t1-complete-stale-rev'),
+        taskId: t1.id,
+        expectedRevision: stillActive.revision - 1,
+        evidence: { kind: 'summary', summary: 'work done' },
+        reviewerEvidence: { kind: 'review', summary: 'approved' },
+      })
+      expect(!staleRev.ok && staleRev.error.code).toBe('CONFLICT')
+      expect(unwrapOk(await lead.query('getTask', { taskId: t1.id })).state).toBe('active')
 
       const t1Completed = unwrapOk(
         await lead.command('completeTask', {
