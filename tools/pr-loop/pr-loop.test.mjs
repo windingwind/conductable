@@ -33,6 +33,7 @@ const DEDUPE_PRS = () => [
   },
 ]
 const NO_SESSIONS = () => []
+const WAITING_LANE_10 = () => [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
 
 describe('tools/pr-loop', () => {
   it('maps lane/L<n>-* branches and selects only one Codex split per PR plus Claude when applicable (v2 #4)', () => {
@@ -387,7 +388,7 @@ describe('tools/pr-loop', () => {
     assert.equal(commentAfterFindings.decisions.some((d) => d.action === 'ping-lane-merge'), false)
   })
 
-  it('blocks self-merge reminders for coordinator-only files, mergeable=UNKNOWN, missing required checks, and non-integration/m2 base', () => {
+  it('blocks self-merge reminders for coordinator-only files (incl. scripts/architecture/), mergeable=UNKNOWN, missing required checks, and non-integration/m2 base', () => {
     const cleanPr = {
       number: 52,
       title: 'clean',
@@ -414,6 +415,31 @@ describe('tools/pr-loop', () => {
       evaluatePrLoop({ prs: [{ ...cleanPr, files: ['tests/suites.json'] }], sessions }, { lastSentAt: {} }, T0).decisions.some(
         (d) => d.action === 'ping-lane-merge',
       ),
+      false,
+    )
+    assert.equal(
+      evaluatePrLoop(
+        {
+          prs: [
+            {
+              ...cleanPr,
+              files: ['scripts/architecture/import-scanner.ts'],
+              reviews: [
+                {
+                  author: { login: 'windingwind' },
+                  state: 'COMMENTED',
+                  body: 'dsh-codex-review3\nVERDICT: APPROVE',
+                  commit: { oid: cleanPr.headRefOid },
+                  submittedAt: '2027-01-01T00:30:00Z',
+                },
+              ],
+            },
+          ],
+          sessions,
+        },
+        { lastSentAt: {} },
+        T0,
+      ).decisions.some((d) => d.action === 'ping-lane-merge'),
       false,
     )
     assert.equal(
@@ -512,52 +538,175 @@ describe('tools/pr-loop', () => {
     assert.equal(nullCommit.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
   })
 
-  it('pings coordinator once per failing base push SHA and holds lane self-merges until green (part B)', () => {
-    const sha = 'f1e2d3c000000000000000000000000000000000'
-    const snapshot = {
-      prs: [
-        {
-          number: 61,
-          title: 'ready PR',
-          headRefName: 'lane/L10-ready',
-          headRefOid: sha,
-          mergeable: 'MERGEABLE',
-          lastCommitAt: '2027-01-01T00:20:00Z',
-          files: ['tools/pr-loop/index.mjs'],
-          reviews: [
-            {
-              author: { login: 'windingwind' },
-              state: 'COMMENTED',
-              body: 'VERDICT: APPROVE',
-              commit: { oid: sha },
-              submittedAt: '2027-01-01T00:30:00Z',
-            },
-          ],
-          comments: [],
-          checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
-        },
-      ],
-      sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }],
-      basePushCi: { headSha: 'deadbee000000000000000000000000000000000', status: 'completed', conclusion: 'FAILURE' },
-    }
+  it('assigns each verdict to at most one explicit reviewer and rejects conflicting/unbound comment SHAs (PR #57 Major 2)', () => {
+    const sha = 'abcdef1000000000000000000000000000000000'
+    const sessions = [{ id: 's7', title: 'dsh-gem-7', status: 'waiting', lastOutput: 'done' }]
 
-    const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
-    assert.equal(decisions.some((d) => d.action === 'ping-lane-merge'), false)
-    assert.equal(
-      decisions.some(
-        (d) => d.action === 'ping-coordinator' && d.key === 'base-ci-failed:integration/m2:deadbee',
-      ),
-      true,
+    // 1. Single Codex review mentioning topic word "Tested Claude" must NOT satisfy dsh-claude-review
+    const topicWordRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 62,
+            title: 'auth tests',
+            headRefName: 'lane/L7-auth',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tests/auth.test.ts'],
+            reviews: [
+              {
+                author: { login: 'dsh-codex-review4' },
+                state: 'COMMENTED',
+                body: 'VERDICT: APPROVE\nTested Claude path.',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:30:00Z',
+              },
+            ],
+            comments: [],
+            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
     )
-    assert.equal(
-      decisions.some(
-        (d) =>
-          d.action === 'ping-lane-continue' &&
-          d.target === 'dsh-gem-10' &&
-          /Hold self-merge/.test(d.message),
-      ),
-      true,
+    assert.equal(topicWordRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(topicWordRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'), true)
+
+    // 2. Verdict comment mentioning wrong SHA 1234567 must NOT approve head abcdef1 (never time alone)
+    const wrongShaCommentRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 63,
+            title: 'tools fix',
+            headRefName: 'lane/L10-tools',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tools/pr-loop/index.mjs'],
+            reviews: [],
+            comments: [
+              {
+                author: { login: 'windingwind' },
+                body: 'VERDICT: APPROVE\nReviewed 1234567.',
+                createdAt: '2027-01-01T00:30:00Z',
+              },
+            ],
+            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          },
+        ],
+        sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }],
+      },
+      { lastSentAt: {} },
+      T0,
     )
+    assert.equal(wrongShaCommentRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(wrongShaCommentRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
+  })
+
+  it('persists base push CI hold across pending/unavailable until explicit SUCCESS and alerts once per full SHA forever (PR #57 Major 1)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-base-hold-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const sha = 'f1e2d3c000000000000000000000000000000000'
+    const failBaseSha = 'deadbee000000000000000000000000000000000'
+    const readyPr = () => [
+      {
+        number: 61,
+        title: 'ready PR',
+        headRefName: 'lane/L10-ready',
+        headRefOid: sha,
+        mergeable: 'MERGEABLE',
+        lastCommitAt: '2027-01-01T00:20:00Z',
+        files: ['tools/pr-loop/index.mjs'],
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE',
+            commit: { oid: sha },
+            submittedAt: '2027-01-01T00:30:00Z',
+          },
+        ],
+        comments: [],
+        checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+      },
+    ]
+    const sent = []
+
+    try {
+      // 1. Failure -> alerts coordinator once and holds self-merge
+      const r1 = runPrLoop({
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0,
+        fetchPrs: readyPr,
+        fetchSessions: WAITING_LANE_10,
+        fetchBasePushCi: () => ({ headSha: failBaseSha, status: 'completed', conclusion: 'FAILURE' }),
+        sendPing: (t, m) => sent.push([t, m]),
+      })
+      assert.equal(r1.records.some((r) => r.key === `base-ci-failed:integration/m2:${failBaseSha}` && r.status === 'sent'), true)
+      assert.equal(r1.records.some((r) => r.action === 'ping-lane-merge'), false)
+
+      // 2. Same failure 60 min later (beyond 30-min cooldown) -> coordinator alert is STILL deduped
+      const r2 = runPrLoop({
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 60 * 60 * 1000,
+        fetchPrs: readyPr,
+        fetchSessions: WAITING_LANE_10,
+        fetchBasePushCi: () => ({ headSha: failBaseSha, status: 'completed', conclusion: 'FAILURE' }),
+        sendPing: (t, m) => sent.push([t, m]),
+      })
+      assert.equal(r2.records.some((r) => r.key === `base-ci-failed:integration/m2:${failBaseSha}` && r.status === 'deduped'), true)
+      assert.equal(r2.records.some((r) => r.action === 'ping-lane-merge'), false)
+
+      // 3. Subsequent run in_progress (null conclusion) or unavailable (null) -> hold PERSISTS, no ping-lane-merge
+      const r3 = runPrLoop({
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 65 * 60 * 1000,
+        fetchPrs: readyPr,
+        fetchSessions: WAITING_LANE_10,
+        fetchBasePushCi: () => ({ headSha: '1111111000000000000000000000000000000000', status: 'in_progress', conclusion: null }),
+        sendPing: (t, m) => sent.push([t, m]),
+      })
+      assert.equal(r3.records.some((r) => r.action === 'ping-lane-merge'), false)
+
+      const r4 = runPrLoop({
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 70 * 60 * 1000,
+        fetchPrs: readyPr,
+        fetchSessions: WAITING_LANE_10,
+        fetchBasePushCi: () => null,
+        sendPing: (t, m) => sent.push([t, m]),
+      })
+      assert.equal(r4.records.some((r) => r.action === 'ping-lane-merge'), false)
+
+      // 4. Explicit SUCCESS clears hold -> ping-lane-merge resumes
+      const r5 = runPrLoop({
+        stateFile,
+        logFile,
+        offFile,
+        nowMs: T0 + 75 * 60 * 1000,
+        fetchPrs: readyPr,
+        fetchSessions: WAITING_LANE_10,
+        fetchBasePushCi: () => ({ headSha: '2222222000000000000000000000000000000000', status: 'completed', conclusion: 'SUCCESS' }),
+        sendPing: (t, m) => sent.push([t, m]),
+      })
+      assert.equal(r5.records.some((r) => r.action === 'ping-lane-merge' && r.status === 'sent'), true)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
   it('re-sends unchanged-state pings after configurable cooldown and respects --dry-run (v2 #1)', () => {

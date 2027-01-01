@@ -26,10 +26,10 @@ const LANE_TITLE_RE = /^dsh-gem-(\d+)$/
 const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
-const COORDINATOR_ONLY_PATH_RE = /^(?:tests\/pending-gates\.json|tests\/suites\.json|\.github\/|tests\/architecture\/|packages\/api-v1\/)$/
-const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|packages\/api-v1\/)/
+const COORDINATOR_ONLY_PATH_RE = /^(?:tests\/pending-gates\.json|tests\/suites\.json|\.github\/|tests\/architecture\/|scripts\/architecture\/|packages\/api-v1\/)$/
+const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|scripts\/architecture\/|packages\/api-v1\/)/
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
-const SHA_MENTION_RE = /\b(?:head|commit|on|at|@)\s+`?([0-9a-f]{7,40})`?\b/gi
+const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
 const RED_CHECK_OUTCOMES = new Set(['FAILURE', 'TIMED_OUT', 'ERROR', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
 const REQUIRED_CHECKS = ['checks', 'host']
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
@@ -120,40 +120,35 @@ export function classifyCommentVerdict(comment) {
 }
 
 /**
- * Returns true if a review or verdict-comment entry is attributable to `reviewer`.
- * For multi-reviewer PRs, an unnamed shared-account verdict is never credited to multiple reviewers.
- * PR issue comments with first-line `VERDICT:` that do not name a Codex reviewer are attributed
- * to `dsh-claude-review` when `dsh-claude-review` is applicable.
+ * Assigns a review or verdict-comment entry to at most ONE explicit reviewer handle.
+ * Never matches incidental topic words (e.g. "Tested Claude" in a Codex review) and never
+ * credits one verdict to two reviewers.
  * @param {{ author?: { login?: string }, body?: string, source?: 'review' | 'comment' }} entry
- * @param {string} reviewer
  * @param {readonly string[]} applicableReviewers
- * @returns {boolean}
+ * @returns {string | null}
  */
-function reviewMatchesReviewer(entry, reviewer, applicableReviewers) {
+function attributeReviewer(entry, applicableReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
   const body = String(entry.body ?? '').toLowerCase()
-  const target = reviewer.toLowerCase()
+  const handles = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 
-  if (login.includes(target) || body.includes(target)) return true
-
-  const namesCodex3 = body.includes('dsh-codex-review3')
-  const namesCodex4 = body.includes('dsh-codex-review4')
-  const namesClaude = body.includes('dsh-claude-review') || /\bclaude\b/.test(body)
-  if (namesCodex3 || namesCodex4 || namesClaude) {
-    if (reviewer === 'dsh-claude-review') return namesClaude
-    if (reviewer === 'dsh-codex-review3') return namesCodex3
-    if (reviewer === 'dsh-codex-review4') return namesCodex4
-    return false
+  for (const handle of handles) {
+    if (login === handle || login.includes(handle)) return handle
   }
 
-  // PR issue comments with first-line VERDICT are used by dsh-claude-review; attribute to it
-  // when applicable without crediting Codex reviewers from the same comment.
+  const bodyMatches = handles.filter((handle) => body.includes(handle))
+  if (bodyMatches.length === 1) return bodyMatches[0] ?? null
+  if (bodyMatches.length > 1) return null
+
+  // PR issue comments with first-line VERDICT are used by dsh-claude-review; attribute solely
+  // to dsh-claude-review when applicable, never to Codex reviewers.
   if (entry.source === 'comment' && applicableReviewers.includes('dsh-claude-review')) {
-    return reviewer === 'dsh-claude-review'
+    return 'dsh-claude-review'
   }
 
-  // Only credit an unnamed shared-account verdict when there is a single unambiguous reviewer.
-  return applicableReviewers.length === 1 && applicableReviewers[0] === reviewer
+  // Unnamed verdict is only attributable when there is a single unambiguous reviewer.
+  if (applicableReviewers.length === 1) return applicableReviewers[0] ?? null
+  return null
 }
 
 /**
@@ -169,29 +164,24 @@ function reviewCoversCurrentHead(review, headRefOid) {
 }
 
 /**
- * Returns true if a PR verdict comment covers the current head commit: either the body
- * references the current short/full SHA, or it mentions no conflicting SHA and was posted
- * at or after `lastCommitAt`.
- * @param {{ body?: string, createdAt?: string }} comment
+ * Returns true if a PR verdict comment unambiguously references the current head SHA
+ * (explicit 7-40 char hex SHA matching `headRefOid`, with no conflicting SHA; never time alone).
+ * @param {{ body?: string }} comment
  * @param {string} headRefOid
- * @param {number} lastCommitMs
  * @returns {boolean}
  */
-function commentCoversCurrentHead(comment, headRefOid, lastCommitMs) {
+function commentCoversCurrentHead(comment, headRefOid) {
   const body = String(comment.body ?? '')
-  const shortHead = headRefOid.slice(0, 7).toLowerCase()
-  if (shortHead.length === 7 && body.toLowerCase().includes(shortHead)) {
-    return true
+  const headLower = headRefOid.toLowerCase()
+  if (headLower.length < 7) return false
+  const hexTokens = []
+  for (const match of body.matchAll(HEX_SHA_RE)) {
+    if (match[1]) hexTokens.push(match[1].toLowerCase())
   }
-  const mentionedShas = []
-  for (const match of body.matchAll(SHA_MENTION_RE)) {
-    if (match[1]) mentionedShas.push(match[1].toLowerCase())
-  }
-  if (mentionedShas.length > 0) {
-    return mentionedShas.some((sha) => headRefOid.toLowerCase().startsWith(sha))
-  }
-  const createdMs = Date.parse(String(comment.createdAt ?? ''))
-  return Number.isFinite(createdMs) && Number.isFinite(lastCommitMs) && createdMs >= lastCommitMs
+  if (hexTokens.length === 0) return false
+  const hasMatch = hexTokens.some((tok) => headLower.startsWith(tok))
+  const hasConflict = hexTokens.some((tok) => !headLower.startsWith(tok))
+  return hasMatch && !hasConflict
 }
 
 /**
@@ -288,36 +278,43 @@ export function evaluatePrLoop(
   baseBranch = AUTHORIZED_SELF_MERGE_BASE,
 ) {
   const lastSentAt = state.lastSentAt ?? {}
+  const baseCiHoldByBranch = { ...state.baseCiHoldByBranch }
+  const alertedBaseFailKeys = { ...state.alertedBaseFailKeys }
   const sessionByTitle = new Map(snapshot.sessions.map((s) => [s.title, s]))
   const lanesWithOpenPr = new Set()
   const rawActions = []
 
-  // (B) If the latest push CI run on baseBranch (integration/m2) failed, ping coordinator once
-  // per failing SHA and hold all self-merge reminders until it is green.
+  // (B) Per-branch base push CI hold: set on failure, persists across in_progress/unavailable,
+  // cleared ONLY on explicit SUCCESS. Coordinator alert is deduped permanently once per full SHA.
   const baseCi = snapshot.basePushCi ?? null
   const baseCiOutcome = String(baseCi?.conclusion ?? '').toUpperCase()
   const baseCiRed = Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
-  if (baseCiRed && baseCi) {
-    const shortBaseSha = String(baseCi.headSha ?? '').slice(0, 7) || 'unknown'
+  if (baseCiRed && baseCi && baseCi.headSha) {
+    baseCiHoldByBranch[baseBranch] = baseCi.headSha
+    const fullBaseSha = baseCi.headSha
+    const shortBaseSha = fullBaseSha.slice(0, 7)
     rawActions.push({
       action: 'ping-coordinator',
-      key: `base-ci-failed:${baseBranch}:${shortBaseSha}`,
+      key: `base-ci-failed:${baseBranch}:${fullBaseSha}`,
+      onceForever: true,
       target: COORDINATOR_SESSION_ID,
       message: `Alert: latest push CI on ${baseBranch} (${shortBaseSha}) failed (${baseCiOutcome}). Holding lane self-merges until ${baseBranch} is green.`,
       reason: `latest push CI on ${baseBranch} (${shortBaseSha}) concluded ${baseCiOutcome}`,
     })
+  } else if (baseCiOutcome === 'SUCCESS') {
+    delete baseCiHoldByBranch[baseBranch]
   }
+  const activeHoldSha = baseCiHoldByBranch[baseBranch] ?? null
 
   for (const pr of snapshot.prs) {
     const shortHead = pr.headRefOid.slice(0, 7)
-    const lastCommitMs = Date.parse(pr.lastCommitAt)
     const laneTitle = mapBranchToLaneSession(pr.headRefName)
     if (laneTitle) lanesWithOpenPr.add(laneTitle)
     const laneSession = laneTitle ? sessionByTitle.get(laneTitle) : undefined
     const laneIdle = laneSession?.status === 'waiting'
     const reviewers = selectApplicableReviewers(pr.files, pr.requestedCodexReviewer ?? null)
 
-    // Combine current-head PR reviews and first-line VERDICT PR comments
+    // Combine current-head PR reviews and first-line VERDICT PR comments (exact SHA bound)
     const currentHeadVerdicts = [
       ...pr.reviews
         .filter((r) => classifyReviewVerdict(r) !== 'comment' && reviewCoversCurrentHead(r, pr.headRefOid))
@@ -329,7 +326,7 @@ export function evaluatePrLoop(
           submittedAt: r.submittedAt,
         })),
       ...(pr.comments ?? [])
-        .filter((c) => classifyCommentVerdict(c) !== 'comment' && commentCoversCurrentHead(c, pr.headRefOid, lastCommitMs))
+        .filter((c) => classifyCommentVerdict(c) !== 'comment' && commentCoversCurrentHead(c, pr.headRefOid))
         .map((c) => ({
           source: /** @type {'comment'} */ ('comment'),
           author: c.author,
@@ -339,16 +336,28 @@ export function evaluatePrLoop(
         })),
     ]
 
+    // Assign each current-head verdict to at most ONE explicit reviewer
+    const byReviewer = new Map()
+    const unattributedVerdicts = []
+    for (const v of currentHeadVerdicts) {
+      const owner = attributeReviewer(v, reviewers)
+      if (owner && reviewers.includes(owner)) {
+        const list = byReviewer.get(owner) ?? []
+        list.push(v)
+        byReviewer.set(owner, list)
+      } else {
+        unattributedVerdicts.push(v)
+      }
+    }
+
     // (a) Current head awaiting review from any applicable reviewer -> ping reviewer
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
-    const attributed = new Set()
 
     for (const reviewer of reviewers) {
-      const matching = currentHeadVerdicts
-        .filter((v) => reviewMatchesReviewer(v, reviewer, reviewers))
-        .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-      for (const v of matching) attributed.add(v)
+      const matching = (byReviewer.get(reviewer) ?? []).toSorted(
+        (a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt),
+      )
       const latest = matching.at(-1)
 
       if (!latest) {
@@ -371,10 +380,9 @@ export function evaluatePrLoop(
     }
 
     // Retain unresolved unattributed/ambiguous REQUEST-CHANGES on the current head
-    const unattributedVerdicts = currentHeadVerdicts
-      .filter((v) => !attributed.has(v))
+    const latestUnattributed = unattributedVerdicts
       .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-    const latestUnattributed = unattributedVerdicts.at(-1)
+      .at(-1)
     if (latestUnattributed && latestUnattributed.verdict === 'request-changes') {
       allReviewersApprovedCurrentHead = false
       const ms = Date.parse(latestUnattributed.submittedAt)
@@ -416,14 +424,14 @@ export function evaluatePrLoop(
       pr.mergeable === 'MERGEABLE' &&
       !touchesCoordinatorOnlyPaths(pr.files)
     ) {
-      if (baseCiRed && baseCi) {
-        const shortBaseSha = String(baseCi.headSha ?? '').slice(0, 7) || 'unknown'
+      if (activeHoldSha) {
+        const shortBaseSha = activeHoldSha.slice(0, 7)
         rawActions.push({
           action: 'ping-lane-continue',
           key: `hold-merge:pr#${pr.number}:${laneTitle}:${shortBaseSha}`,
           target: laneTitle,
-          message: `Hold self-merge on PR #${pr.number}: ${baseBranch} push CI is red at ${shortBaseSha}. Wait until ${baseBranch} is green.`,
-          reason: `holding self-merge on PR #${pr.number} because ${baseBranch} CI is red at ${shortBaseSha}`,
+          message: `Hold self-merge on PR #${pr.number}: ${baseBranch} push CI is held after failure at ${shortBaseSha}. Wait until ${baseBranch} is explicitly green.`,
+          reason: `holding self-merge on PR #${pr.number} because ${baseBranch} hold is active (${shortBaseSha})`,
         })
       } else {
         rawActions.push({
@@ -467,12 +475,13 @@ export function evaluatePrLoop(
   }
 
   const decisions = rawActions.map((item) => {
-    const prev = lastSentAt[item.key]
-    const deduped = typeof prev === 'number' && nowMs - prev < cooldownMs
+    const deduped = item.onceForever
+      ? typeof alertedBaseFailKeys[item.key] === 'number' || typeof lastSentAt[item.key] === 'number'
+      : typeof lastSentAt[item.key] === 'number' && nowMs - lastSentAt[item.key] < cooldownMs
     return { ...item, deduped }
   })
 
-  return { decisions }
+  return { decisions, nextBaseCiHoldByBranch: baseCiHoldByBranch }
 }
 
 /**
@@ -622,18 +631,28 @@ export function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-/** @param {string} stateFile @returns {{ lastSentAt: Record<string, number> }} */
+/** @param {string} stateFile @returns {{ lastSentAt: Record<string, number>, baseCiHoldByBranch: Record<string, string>, alertedBaseFailKeys: Record<string, number> }} */
 export function loadState(stateFile) {
-  if (!existsSync(stateFile)) return { lastSentAt: {} }
+  if (!existsSync(stateFile)) return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {} }
   try {
     const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
-    if (parsed && typeof parsed === 'object' && parsed.lastSentAt && typeof parsed.lastSentAt === 'object') {
-      return { lastSentAt: { ...parsed.lastSentAt } }
+    if (parsed && typeof parsed === 'object') {
+      return {
+        lastSentAt: parsed.lastSentAt && typeof parsed.lastSentAt === 'object' ? { ...parsed.lastSentAt } : {},
+        baseCiHoldByBranch:
+          parsed.baseCiHoldByBranch && typeof parsed.baseCiHoldByBranch === 'object'
+            ? { ...parsed.baseCiHoldByBranch }
+            : {},
+        alertedBaseFailKeys:
+          parsed.alertedBaseFailKeys && typeof parsed.alertedBaseFailKeys === 'object'
+            ? { ...parsed.alertedBaseFailKeys }
+            : {},
+      }
     }
   } catch {
     // Corrupted state resets cleanly rather than crashing the launchd loop.
   }
-  return { lastSentAt: {} }
+  return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {} }
 }
 
 /** @param {string} stateFile @param {{ lastSentAt: Record<string, number> }} state */
@@ -695,7 +714,8 @@ export function runPrLoop(options = {}) {
 
   const state = loadState(stateFile)
   const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi() }
-  const { decisions } = evaluatePrLoop(snapshot, state, nowMs, cooldownMs, baseBranch)
+  const { decisions, nextBaseCiHoldByBranch } = evaluatePrLoop(snapshot, state, nowMs, cooldownMs, baseBranch)
+  state.baseCiHoldByBranch = nextBaseCiHoldByBranch
   const records = []
 
   for (const decision of decisions) {
@@ -712,6 +732,9 @@ export function runPrLoop(options = {}) {
         errorMessage = outcome.error
         if (status === 'sent') {
           state.lastSentAt[decision.key] = nowMs
+          if (decision.onceForever) {
+            state.alertedBaseFailKeys[decision.key] = nowMs
+          }
         }
       }
     }
