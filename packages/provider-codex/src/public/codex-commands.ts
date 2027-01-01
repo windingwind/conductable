@@ -35,6 +35,7 @@ export interface CodexCommandContext {
   readonly providerInstanceId: ProviderInstanceId
   readonly generation: number
   readonly pendingRequests: Map<string, TrackedServerRequest>
+  getSession(nativeId: string): TrackedSessionState | undefined
   onApprovalDispatched?(resolution: UnconfirmedApprovalResolution): void
   observe(
     session: TrackedSessionState,
@@ -228,21 +229,27 @@ function isPreActivationInterruptError(err: unknown): boolean {
 }
 
 async function sendTurnInterruptWithRetry(
+  ctx: CodexCommandContext,
   client: CodexAppServerClient,
-  session: TrackedSessionState,
+  nativeId: string,
   turnId: string,
 ): Promise<void> {
+  const isTurnStillActive = (): boolean => {
+    const current = ctx.getSession(nativeId)
+    return current?.activity === 'running' && current.execution?.turnId === turnId
+  }
   // Codex App Server can return turn/start before emitting turn/started (~5-15ms window).
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await client.turnInterrupt({ threadId: session.ref.nativeId, turnId })
+      await client.turnInterrupt({ threadId: nativeId, turnId })
       return
     } catch (err) {
       const delayMs = INTERRUPT_PRE_ACTIVATION_BACKOFF_MS[attempt]
-      const stillActive = session.activity === 'running' && session.execution?.turnId === turnId
-      if (!isPreActivationInterruptError(err) || delayMs === undefined || !stillActive) throw err
+      if (!isPreActivationInterruptError(err) || delayMs === undefined || !isTurnStillActive()) {
+        throw err
+      }
       await new Promise((resolve) => setTimeout(resolve, delayMs))
-      if (session.activity !== 'running' || session.execution?.turnId !== turnId) throw err
+      if (!isTurnStillActive()) throw err
     }
   }
 }
@@ -266,7 +273,7 @@ async function executeInterrupt(
     )
   }
   try {
-    await sendTurnInterruptWithRetry(client, session, turnId)
+    await sendTurnInterruptWithRetry(ctx, client, session.ref.nativeId, turnId)
   } catch (err) {
     return handleCommandError(ctx, session, requestId, 'interrupt', err)
   }
