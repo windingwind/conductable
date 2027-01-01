@@ -361,8 +361,11 @@ export class DeliveryWorker {
       if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
         return { kind: 'idle' }
       }
+      this.onMessageSettled?.(primary.message.id)
       for (const peer of compatiblePeers) {
-        this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)
+        if (this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)) {
+          this.onMessageSettled?.(peer.message.id)
+        }
       }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }

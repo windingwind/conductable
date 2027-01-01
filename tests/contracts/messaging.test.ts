@@ -2453,6 +2453,100 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     }
 
+    // Part A2: reverse-order replacement where disposed provider A NEVER settles and replacement B
+    // finishes -> Stage 4 and outbox complete promptly without waiting on obsolete A.
+    {
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+      const neverSettling = new Promise<void>(() => {})
+      const disposeA = sessionReg.register('provider', {
+        id: asProviderInstanceId('fake-reverse-prov'),
+        apiRange: '^1.0.0',
+        namespace: 'test',
+        capabilities: [],
+        implementation: {
+          describe: () => ({ id: asProviderInstanceId('fake-reverse-prov'), name: 'NeverA', version: '1.0.0' }),
+          capabilities: () => [],
+          async discover() {
+            await neverSettling
+            return { items: [] }
+          },
+          async snapshot() {
+            throw new Error('unused')
+          },
+          async create() {
+            throw new Error('unused')
+          },
+          async execute() {
+            throw new Error('unused')
+          },
+          subscribe: () => () => {},
+        } as never,
+      })
+
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        await gate.waitFor('provider-register-fence')
+        await new Promise(r => setTimeout(r, 20))
+        expect(gate.snapshot().stages[3]?.status).toBe('running')
+
+        // Dispose A (whose promise NEVER settles) and register B under the same ID with a 20ms timer
+        // plus an explicit reconcileProvider() call (proving no event-loop starvation!).
+        disposeA()
+        const idB = asProviderInstanceId('fake-reverse-prov')
+        sessionReg.register('provider', {
+          id: idB,
+          apiRange: '^1.0.0',
+          namespace: 'test',
+          capabilities: [],
+          implementation: {
+            describe: () => ({ id: idB, name: 'TimerB', version: '1.0.0' }),
+            capabilities: () => [],
+            async discover() {
+              await new Promise(r => setTimeout(r, 20))
+              return { items: [] }
+            },
+            async snapshot() {
+              throw new Error('unused')
+            },
+            async create() {
+              throw new Error('unused')
+            },
+            async execute() {
+              throw new Error('unused')
+            },
+            subscribe: () => () => {},
+          } as never,
+        })
+        const explicitReconcile = (
+          sessionReg as unknown as { reconcileProvider(id: typeof idB): Promise<void> }
+        ).reconcileProvider(idB)
+
+        await explicitReconcile
+        const stage5 = await gate.waitFor('outbox')
+        expect(stage5.status).toBe('ready')
+        expect(gate.snapshot().stages[3]?.status).toBe('ready')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
     // Part B: failing provider discover() marks Stage 4 degraded and lets Stage 5 proceed.
     {
       const provided = new Map<string, unknown>()
