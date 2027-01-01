@@ -863,7 +863,7 @@ export async function composeCordisPlugins(options?: ComposeCordisPluginsOptions
   const ownerSecretPath = join(dataDir, 'data', 'profiles', profileName, 'conductable-session', 'owner.secret')
 
   const ctx = new Context()
-  ctx.provide('profileContext' as never, { name: profileName } as never)
+  ctx.provide('profileContext' as never, { name: profileName, home: dataDir } as never)
   ctx.provide(
     'dshPath' as never,
     ((category: string, ...segments: string[]) => join(dataDir, category, ...segments)) as never,
