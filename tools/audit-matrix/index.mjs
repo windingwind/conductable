@@ -162,10 +162,15 @@ export function extractPrFindingEvidence(pr) {
  * @param {readonly string[]} prTestIds
  * @returns {string}
  */
-export function mergeManagedTestIds(existingCell, prTestIds) {
-  if (prTestIds.length === 0) return existingCell
-  const managed = prTestIds.join('; ')
+export function mergeManagedTestIds(existingCell, prTestIds, hasMatchedEvidence = false) {
   const trimmed = existingCell.trim()
+  if (prTestIds.length === 0) {
+    if (!hasMatchedEvidence) return existingCell
+    if (trimmed.startsWith(PR_TESTS_PREFIX)) return '—'
+    const sepIdx = trimmed.indexOf(PR_TESTS_SEP)
+    return sepIdx >= 0 ? trimmed.slice(0, sepIdx).trim() || '—' : existingCell
+  }
+  const managed = prTestIds.join('; ')
   if (trimmed === '' || trimmed === '—' || trimmed === '-') {
     return `${PR_TESTS_PREFIX}${managed}`
   }
@@ -221,9 +226,14 @@ export function updateAuditMatrixMarkdown(markdown, prsByNumber) {
 
       if (matches.length > 0) {
         const nextCells = [...cells]
-        nextCells[cols.commit] = matches.map((m) => m.commit).join('; ')
+        const hasMatchedEvidence = matches.some((m) => m.hasEvidence)
+        const hasUnmergedPr = matches.some((m) => m.state !== 'MERGED')
+        const existingCommitEmpty = isPlaceholder(cells[cols.commit])
+        if (hasMatchedEvidence || hasUnmergedPr || existingCommitEmpty) {
+          nextCells[cols.commit] = matches.map((m) => m.commit).join('; ')
+        }
         const testIds = matches.map((m) => m.testId).filter((v) => Boolean(v))
-        nextCells[cols.testId] = mergeManagedTestIds(cells[cols.testId] ?? '', testIds)
+        nextCells[cols.testId] = mergeManagedTestIds(cells[cols.testId] ?? '', testIds, hasMatchedEvidence)
         const nextResult = formatCombinedResult(matches, cells[cols.result] ?? '')
         if (nextResult !== null) {
           nextCells[cols.result] = nextResult
@@ -358,7 +368,7 @@ function collectMatchesForFinding(findingId, prNumbers, prsByNumber, evidenceByP
     if (!pr) continue
     const perFinding = evidenceByPr.get(num)?.get(findingId)
     if (perFinding) {
-      matches.push(perFinding)
+      matches.push({ ...perFinding, hasEvidence: true })
       continue
     }
     const state = String(pr.state ?? 'OPEN').toUpperCase()
@@ -371,6 +381,7 @@ function collectMatchesForFinding(findingId, prNumbers, prsByNumber, evidenceByP
       matches.push({
         prNumber: num,
         state,
+        hasEvidence: false,
         commit: formatCommitLabel(state, num, sha, ''),
         result: state === 'MERGED' ? undefined : formatResultLabel(state, num, `pending \`#${num}\``),
       })
@@ -423,6 +434,12 @@ function shortSha(sha) {
 /** @param {string} value @returns {string} */
 function stripBackticks(value) {
   return value.replaceAll('`', '').trim()
+}
+
+/** @param {string | undefined} cell @returns {boolean} */
+function isPlaceholder(cell) {
+  const trimmed = (cell ?? '').trim()
+  return trimmed === '' || trimmed === '—' || trimmed === '-'
 }
 
 /** @param {string | undefined} cell @returns {string | undefined} */

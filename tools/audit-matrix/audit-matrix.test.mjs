@@ -175,6 +175,55 @@ describe('tools/audit-matrix', () => {
     assert.match(markdown, /`CLOSED` \(unmerged PR `#25`: PASS \(2\/2\) at `e6565b6`\)/)
   })
 
+  it('keeps original tested commit and result together on unmatched merged PR and clears stale managed PR test IDs (Round-2 Major + Minor)', () => {
+    // Unmatched merged PR must NOT overwrite existing Commit while keeping prior PASS
+    const unmatchedMd = [
+      '| ID | Disposition | Status (`integration/m2`) | Owning PR | Commit | Regression Test ID | Command | Environment | Result |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      '| M10 | Accepted | `MERGED` | `#12` | `aaaaaaa` | `local` | — | — | `PASS` |',
+    ].join('\n')
+    const unmatchedPrs = new Map([
+      [12, { number: 12, state: 'MERGED', mergeCommit: { oid: 'bbbbbbb000000000000000000000000000000000' }, body: '', comments: [] }],
+    ])
+    const unchanged = updateAuditMatrixMarkdown(unmatchedMd, unmatchedPrs)
+    assert.equal(unchanged.markdown, unmatchedMd)
+    assert.deepEqual(unchanged.updatedFindings, [])
+
+    // Stale managed PR test ID is removed when a newer replacement row has no test ID, preserving local prefix
+    const withOldPr = new Map([
+      [
+        12,
+        {
+          number: 12,
+          state: 'MERGED',
+          mergeCommit: { oid: 'bbbbbbb000000000000000000000000000000000' },
+          body: '| Finding | Commit | Regression Test ID | Result |\n| --- | --- | --- | --- |\n| M10 | `aaaaaaa` | `old-test` | PASS |\n',
+          comments: [],
+        },
+      ],
+    ])
+    const synced1 = updateAuditMatrixMarkdown(unmatchedMd, withOldPr)
+    assert.match(synced1.markdown, /\| `local` · PR: `old-test` \|/)
+
+    const withNewerEmptyTest = new Map([
+      [
+        12,
+        {
+          number: 12,
+          state: 'MERGED',
+          mergeCommit: { oid: 'bbbbbbb000000000000000000000000000000000' },
+          body: '| Finding | Commit | Regression Test ID | Result |\n| --- | --- | --- | --- |\n| M10 | `aaaaaaa` | `old-test` | PASS |\n',
+          comments: [
+            { body: '| Finding | Commit | Regression Test ID | Result |\n| --- | --- | --- | --- |\n| M10 | `bbbbbbb` | — | — |\n' },
+          ],
+        },
+      ],
+    ])
+    const synced2 = updateAuditMatrixMarkdown(synced1.markdown, withNewerEmptyTest)
+    assert.match(synced2.markdown, /\| `local` \|/)
+    assert.doesNotMatch(synced2.markdown, /old-test/)
+  })
+
   it('collects sorted unique PR numbers from Owning PR column only', () => {
     const sampleMd = readFileSync(join(FIXTURES, 'sample-matrix.md'), 'utf8')
     assert.deepEqual(collectAllPrNumbersFromMatrix(sampleMd), [12, 15, 25])
