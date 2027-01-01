@@ -318,6 +318,61 @@ describe('tools/merge-pr', () => {
     assert.equal(rExact.ok, true)
     assert.equal(rExact.action, 'dry-run-merge')
 
+    // 1b. Single-reviewer PR with REQUEST-CHANGES from dsh-codex-review4 followed by a windingwind
+    //     comment naming unrecognized reviewer token dsh-codex-review4-copy must NOT fall back to
+    //     the single-reviewer default; exact handle dsh-codex-review4 DOES clear it.
+    const singleCopyStub = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L10-tool',
+        files: ['tools/foo.ts'],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: REQUEST-CHANGES',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+        comments: [
+          {
+            author: { login: 'windingwind' },
+            body: `VERDICT: APPROVE\ndsh-codex-review4-copy head ${HEAD_A.slice(0, 7)}`,
+            createdAt: '2027-01-01T02:01:00Z',
+          },
+        ],
+      },
+    })
+    const rSingleCopy = runMergePr({ prNumber: 57, dryRun: true, adapter: singleCopyStub.adapter })
+    assert.equal(rSingleCopy.ok, false)
+    assert.match(rSingleCopy.message, /REQUEST-CHANGES/)
+
+    const singleExactStub = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L10-tool',
+        files: ['tools/foo.ts'],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: REQUEST-CHANGES',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+        comments: [
+          {
+            author: { login: 'windingwind' },
+            body: `VERDICT: APPROVE\ndsh-codex-review4 head ${HEAD_A.slice(0, 7)}`,
+            createdAt: '2027-01-01T02:01:00Z',
+          },
+        ],
+      },
+    })
+    const rSingleExact = runMergePr({ prNumber: 57, dryRun: true, adapter: singleExactStub.adapter })
+    assert.equal(rSingleExact.ok, true)
+    assert.equal(rSingleExact.action, 'dry-run-merge')
+
     // 2. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES,
     //    while newer explicit approvals from ALL required reviewers DO clear it.
     const ambiguousReviews = [

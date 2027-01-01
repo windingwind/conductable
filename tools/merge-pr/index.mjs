@@ -41,10 +41,7 @@ const EXEC_TIMEOUT_MS = 30_000
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
 const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
-const REVIEWER_HANDLE_PATTERNS = REVIEWER_HANDLES.map((handle) => ({
-  handle,
-  re: new RegExp(`(?<![a-z0-9_-])${handle.replaceAll('-', '\\-')}(?![a-z0-9_-])`, 'i'),
-}))
+const REVIEWER_TOKEN_RE = /(?<![a-z0-9_-])dsh-[a-z0-9_-]*review[a-z0-9_-]*(?![a-z0-9_-])/gi
 
 /** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
 const LANE_OWNERSHIP = {
@@ -214,13 +211,20 @@ function attributeReviewer(entry, requiredReviewers) {
     return null
   }
 
-  const bodyMatches = REVIEWER_HANDLE_PATTERNS.filter(({ re }) => re.test(body)).map(({ handle }) => handle)
-  if (bodyMatches.length === 1 && bodyMatches[0]) {
-    return { reviewer: bodyMatches[0], explicit: true }
+  const mentionedTokens = new Set(
+    Array.from(body.matchAll(REVIEWER_TOKEN_RE), (m) => m[0].toLowerCase()),
+  )
+  if (mentionedTokens.size > 0) {
+    if (mentionedTokens.size === 1) {
+      const [onlyToken] = mentionedTokens
+      if (onlyToken && REVIEWER_HANDLE_SET.has(onlyToken)) {
+        return { reviewer: onlyToken, explicit: true }
+      }
+    }
+    return null
   }
-  if (bodyMatches.length > 1) return null
 
-  // Unnamed verdict on trusted shared account is only attributable on a single-reviewer PR.
+  // Genuinely unnamed verdict on trusted shared account is only attributable on a single-reviewer PR.
   if (requiredReviewers.length === 1 && requiredReviewers[0]) {
     return { reviewer: requiredReviewers[0], explicit: false }
   }
