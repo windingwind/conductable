@@ -2,12 +2,12 @@
  * Wave-2 live-tier scenario probe drivers E01, E02, and E05 (`tests/probes/scenarios/`, ADR-0008).
  *
  * Uses `checkRingPreflight` over isolated DSH/Codex/Claude homes (never `~/.dsh`, `~/.codex`, or
- * `~/.claude`). When any isolated credential is absent or a Wave-2 prerequisite is pending, emits
- * honest `status: 'NOT_VERIFIED'` (`mode: 'real'`, `credentialsPresent: false`) manifests with
- * `redacted.log` and `trace.jsonl`, validates them through `tools/evidence-index`, and verifies
- * `evaluateReleaseGateEligibility` rejects non-real or credential-less manifests.
+ * `~/.claude`). Verifies on-disk release-gate eligibility (rejecting fake/scripted modes,
+ * scripted model IDs marked `real`, omitted `models`, missing `traceCount`, whitespace-only
+ * artifact names, and deleted artifact files) and emits index-validated `NOT_VERIFIED` manifests
+ * when live credentials or `@conductable/coordination` are absent.
  */
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { checkRingPreflight } from '../ring/ring-preflight.js'
@@ -17,13 +17,13 @@ import { emitScenarioProbeEvidence, evaluateReleaseGateEligibility } from './rel
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const PROBE_COMMAND = 'corepack pnpm@11.28.5 run test:probes tests/probes/scenarios/e01-e02-e05.probe.test.ts'
 
-function makeTempEvidenceRoot(prefix: string): string {
+function makeTempDir(prefix: string): string {
   const base = join(REPO_ROOT, 'artifacts', 'tmp')
   mkdirSync(base, { recursive: true })
   return mkdtempSync(join(base, `${prefix}-`))
 }
 
-function makeManifestFixture(overrides: Partial<ProbeEvidenceManifest>): ProbeEvidenceManifest {
+function makeManifestFixture(overrides: Partial<ProbeEvidenceManifest> = {}): Partial<ProbeEvidenceManifest> {
   return {
     requirement: 'R03',
     test: 'E02',
@@ -57,36 +57,69 @@ describe('Wave-2 live-tier scenario drivers E01/E02/E05 and release-gate eligibi
     }
   })
 
-  it('rejects non-real, credential-less, scripted-model, and artifact-incomplete manifests at release gate', () => {
-    expect(evaluateReleaseGateEligibility(makeManifestFixture({})).eligible).toBe(true)
+  it('validates positive on-disk manifest and rejects scripted IDs, omitted models, invalid traceCount, and missing artifacts', () => {
+    const runDir = makeTempDir('w2-release-gate-fixture')
+    tempDirs.push(runDir)
+    writeFileSync(join(runDir, 'redacted.log'), '[E02] ok\n', 'utf8')
+    writeFileSync(join(runDir, 'trace.jsonl'), '{"step":"ok"}\n', 'utf8')
 
-    const fakePass = evaluateReleaseGateEligibility(makeManifestFixture({ mode: 'fake' }))
-    expect(fakePass.eligible).toBe(false)
+    // Positive on-disk fixture passes.
+    expect(evaluateReleaseGateEligibility(makeManifestFixture(), { manifestDir: runDir }).eligible).toBe(true)
 
-    const scriptedPass = evaluateReleaseGateEligibility(
+    // Non-real modes fail.
+    expect(evaluateReleaseGateEligibility(makeManifestFixture({ mode: 'fake' }), { manifestDir: runDir }).eligible).toBe(false)
+    expect(
+      evaluateReleaseGateEligibility(
+        makeManifestFixture({
+          mode: 'scripted',
+          credentialsPresent: false,
+          models: [{ provider: 'dsh', modelId: 'host-e2e-scripted-1', kind: 'scripted' }],
+        }),
+        { manifestDir: runDir },
+      ).eligible,
+    ).toBe(false)
+
+    // Scripted model ID mislabelled with kind='real' fails.
+    const scriptedAsReal = evaluateReleaseGateEligibility(
       makeManifestFixture({
-        mode: 'scripted',
-        credentialsPresent: false,
-        models: [{ provider: 'dsh', modelId: 'host-e2e-scripted-1', kind: 'scripted' }],
+        models: [{ provider: 'dsh', modelId: 'host-e2e-scripted-1', kind: 'real' }],
       }),
+      { manifestDir: runDir },
     )
-    expect(scriptedPass.eligible).toBe(false)
+    expect(scriptedAsReal.eligible).toBe(false)
+    expect(scriptedAsReal.reasons.some(r => r.includes('scripted/fake'))).toBe(true)
 
-    const omittedCreds = evaluateReleaseGateEligibility(
-      makeManifestFixture({ credentialsPresent: null, models: [] }),
-    )
-    expect(omittedCreds.eligible).toBe(false)
-    expect(omittedCreds.reasons.length).toBeGreaterThanOrEqual(2)
+    // Omitted models (undefined) fails cleanly without throwing.
+    const { models: _omittedModels, ...withoutModels } = makeManifestFixture()
+    expect(evaluateReleaseGateEligibility(withoutModels, { manifestDir: runDir }).eligible).toBe(false)
 
-    const missingArtifacts = evaluateReleaseGateEligibility(
-      makeManifestFixture({ logFile: null, traceFile: null, traceCount: 0 }),
-    )
-    expect(missingArtifacts.eligible).toBe(false)
+    // Omitted credentialsPresent fails.
+    expect(
+      evaluateReleaseGateEligibility(makeManifestFixture({ credentialsPresent: null }), { manifestDir: runDir }).eligible,
+    ).toBe(false)
+
+    // Deleted / missing traceCount fails (undefined <= 0 must not slip through).
+    const { traceCount: _omittedCount, ...withoutCount } = makeManifestFixture()
+    expect(evaluateReleaseGateEligibility(withoutCount, { manifestDir: runDir }).eligible).toBe(false)
+
+    // Whitespace-only artifact names fail.
+    expect(
+      evaluateReleaseGateEligibility(makeManifestFixture({ logFile: '   ', traceFile: '\t' }), { manifestDir: runDir }).eligible,
+    ).toBe(false)
+
+    // Deleted on-disk trace artifact fails.
+    unlinkSync(join(runDir, 'trace.jsonl'))
+    const deletedTrace = evaluateReleaseGateEligibility(makeManifestFixture(), { manifestDir: runDir })
+    expect(deletedTrace.eligible).toBe(false)
+    expect(deletedTrace.reasons.some(r => r.includes('does not exist'))).toBe(true)
   })
 
-  it('emits index-validated NOT_VERIFIED manifests for E01, E02, and E05 when live three-harness prerequisites are absent', async () => {
-    const preflight = await checkRingPreflight()
-    const evidenceRoot = makeTempEvidenceRoot('w2-probes-e01-e02-e05')
+  it('emits index-validated NOT_VERIFIED manifests with credentialsPresent=false under an explicit empty environment', async () => {
+    const preflight = await checkRingPreflight({})
+    expect(preflight.ready).toBe(false)
+    expect(preflight.missingReasons.length).toBeGreaterThan(0)
+
+    const evidenceRoot = makeTempDir('w2-probes-e01-e02-e05')
     tempDirs.push(evidenceRoot)
 
     const cases: ReadonlyArray<{
@@ -101,7 +134,7 @@ describe('Wave-2 live-tier scenario drivers E01/E02/E05 and release-gate eligibi
 
     for (const c of cases) {
       const missing = [...preflight.missingReasons, ...c.extraMissing]
-      const { manifest } = await emitScenarioProbeEvidence({
+      const { written, manifest } = await emitScenarioProbeEvidence({
         requirement: c.requirement,
         testId: c.testId,
         status: 'NOT_VERIFIED',
@@ -118,16 +151,14 @@ describe('Wave-2 live-tier scenario drivers E01/E02/E05 and release-gate eligibi
         sideEffects: null,
         logs: [`[${c.testId}-probe] preflight ready=${String(preflight.ready)}; missing=${missing.length}`],
         trace: [{ phase: 'preflight', testId: c.testId, ready: preflight.ready, missing }],
-        notes:
-          missing.length > 0
-            ? `NOT_VERIFIED: ${missing.join('; ')}`
-            : `NOT_VERIFIED: live ${c.testId} orchestrator execution gated on explicit live run.`,
+        notes: `NOT_VERIFIED: ${missing.join('; ')}`,
         evidenceRoot,
         caseSlug: `${c.testId.toLowerCase()}-preflight`,
       })
       expect(manifest.status).toBe('NOT_VERIFIED')
       expect(manifest.mode).toBe('real')
-      expect(evaluateReleaseGateEligibility(manifest).eligible).toBe(false)
+      expect(manifest.credentialsPresent).toBe(false)
+      expect(evaluateReleaseGateEligibility(manifest, { manifestDir: written.dir }).eligible).toBe(false)
     }
   }, 60_000)
 })

@@ -3,10 +3,12 @@
  * (`tests/probes/scenarios/`, ADR-0008 §6).
  *
  * Separates writer/index checks from release-gate eligibility: a release consumer MUST verify
- * `mode === 'real'`, affirmative `credentialsPresent === true`, non-empty real `models`, and
- * persisted `logFile` + `traceFile` directly on the selected manifest before accepting `PASS`.
+ * `mode === 'real'`, affirmative `credentialsPresent === true`, non-empty real `models`
+ * (rejecting scripted/fake model IDs), positive integer `traceCount`, non-blank `logFile` and
+ * `traceFile`, and on-disk artifact presence before accepting `PASS`.
  */
 import { existsSync, readFileSync } from 'node:fs'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { expect } from 'vitest'
 import {
   writeProbeEvidence,
@@ -16,39 +18,95 @@ import {
   type WrittenProbeEvidence,
 } from '../support/evidence.js'
 
+const SCRIPTED_MODEL_RE = /(?:^|[^a-z0-9])(probe-1|scripted|fake|mock|stub|synthetic)(?:$|[^a-z0-9])/i
+
 /** Result of checking whether a scenario evidence manifest qualifies as an R1 release-gate PASS. */
 export interface ReleaseGateEligibility {
   readonly eligible: boolean
   readonly reasons: readonly string[]
 }
 
+/** Options for `evaluateReleaseGateEligibility`. */
+export interface ReleaseGateCheckOptions {
+  /** Run directory containing `manifest.json`; when supplied, `logFile` and `traceFile` are verified on disk. */
+  readonly manifestDir?: string
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function resolveInsideDir(baseDir: string, relFile: string): string | null {
+  if (isAbsolute(relFile)) return null
+  const resolvedBase = resolve(baseDir)
+  const resolvedTarget = resolve(resolvedBase, relFile)
+  const rel = relative(resolvedBase, resolvedTarget)
+  if (rel.startsWith('..') || isAbsolute(rel) || rel.length === 0) return null
+  return resolvedTarget
+}
+
 /**
- * Evaluates ADR-0008 §6 release-gate eligibility directly on a parsed `ProbeEvidenceManifest`.
- * Non-real modes, omitted/false credentials, missing real models, or missing artifacts are rejected.
+ * Evaluates ADR-0008 §6 release-gate eligibility directly on a parsed manifest object.
+ * Never throws on omitted/malformed fields; fails closed on non-real modes, omitted/false
+ * credentials, scripted/missing models, invalid trace counts, or missing on-disk artifacts.
  */
-export function evaluateReleaseGateEligibility(manifest: ProbeEvidenceManifest): ReleaseGateEligibility {
+export function evaluateReleaseGateEligibility(
+  manifest: Partial<ProbeEvidenceManifest>,
+  options?: ReleaseGateCheckOptions,
+): ReleaseGateEligibility {
   const reasons: string[] = []
   if (manifest.status !== 'PASS') {
-    reasons.push(`status is "${manifest.status}", expected "PASS"`)
+    reasons.push(`status is "${String(manifest.status)}", expected "PASS"`)
   }
   if (manifest.mode !== 'real') {
-    reasons.push(`mode is "${manifest.mode}", release gate requires "real"`)
+    reasons.push(`mode is "${String(manifest.mode)}", release gate requires "real"`)
   }
   if (manifest.credentialsPresent !== true) {
     reasons.push('credentialsPresent must be explicitly true for release-gate PASS')
   }
-  if (manifest.models.length === 0) {
-    reasons.push('models must be non-empty for release-gate PASS')
+
+  const rawModels = manifest.models
+  if (!Array.isArray(rawModels) || rawModels.length === 0) {
+    reasons.push('models must be a non-empty array for release-gate PASS')
   } else {
-    for (const m of manifest.models) {
-      if (m.kind !== 'real' || m.modelId.trim().length === 0) {
-        reasons.push(`model ${m.provider}/${m.modelId} is not a real model (kind="${m.kind}")`)
+    for (const entry of rawModels) {
+      if (!entry || typeof entry !== 'object') {
+        reasons.push('models contains a non-object entry')
+        continue
+      }
+      const m = entry as Partial<ModelIdentity>
+      if (m.kind !== 'real' || !isNonBlankString(m.provider) || !isNonBlankString(m.modelId)) {
+        reasons.push(`model ${String(m.provider)}/${String(m.modelId)} is not a valid real model (kind="${String(m.kind)}")`)
+        continue
+      }
+      if (SCRIPTED_MODEL_RE.test(m.modelId) || SCRIPTED_MODEL_RE.test(m.provider)) {
+        reasons.push(`model ${m.provider}/${m.modelId} matches scripted/fake model pattern`)
       }
     }
   }
-  if (!manifest.logFile || !manifest.traceFile || manifest.traceCount <= 0) {
-    reasons.push('logFile, traceFile, and non-empty trace are required for release-gate PASS')
+
+  const traceCount = manifest.traceCount
+  if (typeof traceCount !== 'number' || !Number.isSafeInteger(traceCount) || traceCount <= 0) {
+    reasons.push(`traceCount must be a positive safe integer (got ${String(traceCount)})`)
   }
+
+  const logFileValid = isNonBlankString(manifest.logFile)
+  const traceFileValid = isNonBlankString(manifest.traceFile)
+  if (!logFileValid || !traceFileValid) {
+    reasons.push('non-blank logFile and traceFile are required for release-gate PASS')
+  } else if (options?.manifestDir) {
+    const logPath = resolveInsideDir(options.manifestDir, manifest.logFile as string)
+    const tracePath = resolveInsideDir(options.manifestDir, manifest.traceFile as string)
+    if (!logPath || !existsSync(logPath)) {
+      reasons.push(`logFile "${String(manifest.logFile)}" does not exist inside manifestDir`)
+    }
+    if (!tracePath || !existsSync(tracePath)) {
+      reasons.push(`traceFile "${String(manifest.traceFile)}" does not exist inside manifestDir`)
+    } else if (readFileSync(tracePath, 'utf8').trim().length === 0) {
+      reasons.push(`traceFile "${String(manifest.traceFile)}" is empty`)
+    }
+  }
+
   return { eligible: reasons.length === 0, reasons }
 }
 
