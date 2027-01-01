@@ -481,7 +481,22 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
       const afterSchemaReject = new SqliteSessionRepository({ dbPath: offlineTarget })
       expect(afterSchemaReject.listLedger()).toHaveLength(1)
       expect(afterSchemaReject.getProviderGeneration(PID)).toBe(7)
+      // Backup with a read-only VIEW replacing a required table is also rejected and leaves target generation 7 unchanged.
+      const viewBackup = afterSchemaReject.backupTo(join(dir, 'view-replace.sqlite'))
       afterSchemaReject.close()
+
+      const viewDb = new DatabaseSync(viewBackup)
+      viewDb.exec("DROP TABLE provider_generations; CREATE VIEW provider_generations AS SELECT 'p' AS provider_instance_id, 1 AS generation")
+      viewDb.close()
+      try {
+        restoreSessionBackup(offlineTarget, viewBackup)
+        expect.unreachable('should reject backup with a view replacing a required table')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+      const afterViewReject = new SqliteSessionRepository({ dbPath: offlineTarget })
+      expect(afterViewReject.getProviderGeneration(PID)).toBe(7)
+      afterViewReject.close()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
