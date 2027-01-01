@@ -1,5 +1,5 @@
 /**
- * Sequenced, generation-fenced runtime events emitted by providers and SessionServiceV1 (spec pp.20, 24-25).
+ * Sequenced, generation-fenced runtime events emitted by providers and the session service (spec pp.20, 24-25).
  * Reducers drop stale generations and duplicates, and trigger snapshot resync on sequence gaps.
  */
 import type { ConductableErrorV1, IsoTimestamp, RequestId } from '../common/index.js'

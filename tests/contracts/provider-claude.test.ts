@@ -38,6 +38,8 @@ function makeContractTransport(): {
       }
     },
     listHistory: async () => [],
+    persistPendingSession: async () => undefined,
+    clearPendingSession: async () => undefined,
   }
 
   return {

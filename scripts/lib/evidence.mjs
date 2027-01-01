@@ -5,9 +5,32 @@ import { execFileSync } from 'node:child_process'
 
 export const STATUSES = ['PASS', 'FAIL', 'BLOCKED', 'NOT_VERIFIED', 'NOT_APPLICABLE']
 
-export function conductableCommit() {
+export function conductableCommit(cwd = process.cwd()) {
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    return execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Reports whether the git working tree has tracked or untracked non-ignored changes
+ * (`git status --porcelain`). Returns `null` when git status cannot be determined.
+ * @param {string} [cwd]
+ * @returns {boolean | null}
+ */
+export function isGitDirty(cwd = process.cwd()) {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return out.trim().length > 0
   } catch {
     return null
   }
@@ -28,7 +51,8 @@ export function writeEvidence(m) {
     test: m.test,
     status: m.status,
     mode: m.mode,
-    conductableCommit: conductableCommit(),
+    conductableCommit: m.conductableCommit !== undefined ? m.conductableCommit : conductableCommit(),
+    gitDirty: typeof m.gitDirty === 'boolean' ? m.gitDirty : isGitDirty(),
     versions: m.versions ?? {},
     environment: { os: process.platform, arch: process.arch, node: process.version, ...(m.environment ?? {}) },
     command: m.command ?? process.argv.slice(1).join(' '),

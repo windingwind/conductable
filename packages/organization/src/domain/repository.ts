@@ -1,38 +1,94 @@
 /**
- * SQLite-backed repository for `@conductable/organization` (ADR-0005).
+ * SQLite-backed repository for `@conductable/organization` (ADR-0005, ADR-0007).
  *
  * Owns atomic transactions across participants, scopes, endpoint bindings,
- * relations, grants, audit records, outbox events, and idempotency keys.
+ * relations, grants, audit records, outbox events, and namespace-keyed idempotency.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import type { ResolvedBindingV1, VerifiedEndpointV1 } from '@conductable/api-v1/access'
+import {
+  canonicalJson,
+  toIsoTimestamp,
+  type IdentityNamespace,
+  type IsoTimestamp,
+  type JsonValue,
+} from '@conductable/api-v1/common'
 import type {
-  AuditQueryV1,
-  AuditRecordV1,
-  BindEndpointRequestV1,
-  BindingsQueryV1,
-  CallerBindingV1,
-  EndpointBindingV1,
-  GrantsQueryV1,
-  GrantV1,
-  OrganizationCommitReceiptV1,
-  OrganizationCommitRequestV1,
-  ParticipantV1,
-  ParticipantsQueryV1,
-  RelationsQueryV1,
-  RelationV1,
-  RevokeReceiptV1,
-  RevokeRequestV1,
-  ScopeV1,
+  AuditEntryV1,
+  AuditPageQueryV1,
+  BindEndpointInputV1,
+  BindEndpointReceiptV1,
+  BindingId,
+  BindingPageQueryV1,
+  BindingRecordV1,
+  CommitInputV1,
+  CommitReceiptV1,
+  GrantPageQueryV1,
+  GrantRecordV1,
+  ParticipantId,
+  ParticipantPageQueryV1,
+  ParticipantRecordV1,
+  RelationPageQueryV1,
+  RelationRecordV1,
+  RevocationReceiptV1,
+  RevokeInputV1,
+  ScopeRecordV1,
 } from '@conductable/api-v1/organization'
 import { withTransaction } from '../infra/sqlite.js'
 import { applyOrganizationChange } from './change-applier.js'
 import { OrganizationError } from './errors.js'
 
-/** Default personal organization constants created idempotently on first start (spec p.31). */
+/** Default personal scope ID created idempotently on first start (spec p.31). */
 export const DEFAULT_PERSONAL_SCOPE_ID = 'personal'
+/** Default local owner participant ID seeded in the personal organization (spec p.31). */
 export const DEFAULT_OWNER_PARTICIPANT_ID = 'owner'
+/** Default local owner endpoint reference seeded in the personal organization (spec p.31). */
 export const DEFAULT_OWNER_ENDPOINT_REF = 'local:owner'
+
+function stripUndefined(value: unknown): JsonValue {
+  if (Array.isArray(value)) return value.map(stripUndefined)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, JsonValue> = {}
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      const entry = (value as Record<string, unknown>)[key]
+      if (entry !== undefined) out[key] = stripUndefined(entry)
+    }
+    return out
+  }
+  return value as JsonValue
+}
+
+function hashPayload(payload: unknown): string {
+  try {
+    return `sha256:${createHash('sha256').update(canonicalJson(stripUndefined(payload))).digest('hex')}`
+  } catch {
+    throw new OrganizationError('INVALID', 'request payload must be canonicalizable JSON')
+  }
+}
+
+/** Result of a `commit` mutation including event metadata. */
+export interface CommitResult {
+  readonly receipt: CommitReceiptV1
+  readonly occurredAt: IsoTimestamp
+}
+
+/** Result of a `bindEndpoint` mutation including event & invalidation metadata. */
+export interface BindEndpointResult {
+  readonly receipt: BindEndpointReceiptV1
+  readonly binding: BindingRecordV1
+  readonly sequence: number
+  readonly occurredAt: IsoTimestamp
+  readonly invalidatedBindingIds: readonly BindingId[]
+}
+
+/** Result of a `revoke` mutation including event & invalidation metadata. */
+export interface RevokeResult {
+  readonly receipt: RevocationReceiptV1
+  readonly sequence: number
+  readonly occurredAt: IsoTimestamp
+  readonly invalidatedBindingId?: BindingId
+}
 
 /** SQLite repository owning all durable organization state. */
 export class OrganizationRepository {
@@ -69,139 +125,295 @@ export class OrganizationRepository {
     })
   }
 
-  /** Verify that a caller's endpoint binding is currently active at the exact epoch. */
-  verifyCallerBinding(caller: CallerBindingV1): boolean {
+  /**
+   * Resolve the single active binding for `endpoint`.
+   * Distinguishes `'never_bound'` (no binding row ever existed for `endpointRef`) from
+   * `'forbidden'` (revoked/replaced, ambiguous >1 active, or epoch mismatch).
+   */
+  resolveBindingDetailed(
+    endpoint: VerifiedEndpointV1,
+  ):
+    | { readonly kind: 'active'; readonly binding: ResolvedBindingV1 }
+    | { readonly kind: 'never_bound' }
+    | { readonly kind: 'forbidden' } {
+    const activeRows = this.db
+      .prepare("SELECT id, participant_id, epoch FROM bindings WHERE endpoint_ref = ? AND status = 'active'")
+      .all(endpoint.endpointRef) as Array<{ id: string; participant_id: string; epoch: number }>
+    if (activeRows.length > 1) return { kind: 'forbidden' }
+    if (activeRows.length === 1) {
+      const row = activeRows[0]
+      if (!row) return { kind: 'forbidden' }
+      if (endpoint.epoch !== undefined && row.epoch !== endpoint.epoch) return { kind: 'forbidden' }
+      return { kind: 'active', binding: { bindingId: row.id, participantId: row.participant_id, epoch: row.epoch } }
+    }
+    const anyRow = this.db
+      .prepare('SELECT id FROM bindings WHERE endpoint_ref = ? LIMIT 1')
+      .get(endpoint.endpointRef)
+    return anyRow ? { kind: 'forbidden' } : { kind: 'never_bound' }
+  }
+
+  /** Resolve the single active binding for `endpoint`, failing closed on unbound/ambiguous/epoch mismatch. */
+  resolveBinding(endpoint: VerifiedEndpointV1): ResolvedBindingV1 | undefined {
+    const res = this.resolveBindingDetailed(endpoint)
+    return res.kind === 'active' ? res.binding : undefined
+  }
+
+  /** Return true while `bindingId` is active at the exact `epoch`. */
+  isBindingActive(bindingId: BindingId, epoch: number): boolean {
     const row = this.db
-      .prepare("SELECT id FROM bindings WHERE participant_id = ? AND endpoint_ref = ? AND epoch = ? AND status = 'active'")
-      .get(caller.participantId, caller.endpointRef, caller.epoch)
+      .prepare("SELECT id FROM bindings WHERE id = ? AND epoch = ? AND status = 'active'")
+      .get(bindingId, epoch)
     return row !== undefined
   }
 
-  /** Atomically commit a typed change set with optional CAS revision and idempotency dedupe. */
-  commit(req: OrganizationCommitRequestV1, hookBeforeCommit?: () => void): OrganizationCommitReceiptV1 {
-    if (!req.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
-    const cached = this.getIdempotencyReceipt<OrganizationCommitReceiptV1>(req.caller.participantId, 'commit', req.requestId)
-    if (cached) return { ...cached, deduplicated: true }
+  /** Atomically commit a typed change set with optional CAS revision and namespace-keyed idempotency. */
+  commit(
+    namespace: IdentityNamespace,
+    actorId: ParticipantId,
+    input: CommitInputV1,
+    hookBeforeCommit?: () => void,
+  ): CommitResult {
+    if (!input.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
+    const payloadHash = hashPayload({ expectedRevision: input.expectedRevision ?? null, changes: input.changes })
 
     return withTransaction(this.db, () => {
+      const ts = this.now()
+      const cached = this.checkIdempotency<CommitReceiptV1>(namespace, 'commit', input.requestId, payloadHash)
+      if (cached) return { receipt: { ...cached, replayed: true }, occurredAt: toIsoTimestamp(ts) }
+
       const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
-      if (req.expectedRevision !== undefined && meta.rev !== req.expectedRevision) {
-        throw new OrganizationError('CONFLICT', `organization revision mismatch: expected ${req.expectedRevision}, actual ${meta.rev}`, {
-          expectedRevision: req.expectedRevision,
+      if (input.expectedRevision !== undefined && meta.rev !== input.expectedRevision) {
+        throw new OrganizationError('CONFLICT', `organization revision mismatch: expected ${input.expectedRevision}, actual ${meta.rev}`, {
+          expectedRevision: input.expectedRevision,
           actualRevision: meta.rev,
         })
       }
-      const ts = this.now()
       const refs = new Map<string, string>()
-      for (const change of req.changes) {
-        applyOrganizationChange({ db: this.db, now: ts, callerId: req.caller.participantId, refs }, change)
+      for (const change of input.changes) {
+        applyOrganizationChange({ db: this.db, now: ts, actorId, refs }, change)
       }
       this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
       const nextRev = meta.rev + 1
-      const receipt: OrganizationCommitReceiptV1 = {
-        requestId: req.requestId,
+      const receipt: CommitReceiptV1 = {
+        requestId: input.requestId,
         organizationRevision: nextRev,
         createdIds: Object.fromEntries(refs),
-        appliedCount: req.changes.length,
-        deduplicated: false,
+        appliedCount: input.changes.length,
+        replayed: false,
       }
       this.appendOutbox('committed', receipt, ts)
-      this.saveIdempotencyReceipt(req.caller.participantId, 'commit', req.requestId, receipt, ts)
+      this.saveIdempotencyReceipt(namespace, 'commit', input.requestId, payloadHash, receipt, ts)
       if (hookBeforeCommit) hookBeforeCommit()
-      return receipt
+      return { receipt, occurredAt: toIsoTimestamp(ts) }
     })
   }
 
-  /** Bind an endpoint to a participant, advancing binding epoch when replacing an active execution binding. */
-  bindEndpoint(req: BindEndpointRequestV1): EndpointBindingV1 {
-    if (!req.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
-    const cached = this.getIdempotencyReceipt<EndpointBindingV1>(req.caller.participantId, 'bindEndpoint', req.requestId)
-    if (cached) return cached
+  /** Bind an endpoint to a participant, enforcing one active binding per endpoint and epoch rotation. */
+  bindEndpoint(
+    namespace: IdentityNamespace,
+    isOwner: boolean,
+    input: BindEndpointInputV1,
+  ): BindEndpointResult {
+    if (!input.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
+    const payloadHash = hashPayload({
+      participantId: input.participantId,
+      endpointRef: input.endpointRef,
+      primary: input.primary ?? true,
+      replaceActiveExecution: input.replaceActiveExecution ?? null,
+    })
 
     return withTransaction(this.db, () => {
-      const participant = this.db.prepare('SELECT id, kind FROM participants WHERE id = ?').get(req.participantId) as
+      const ts = this.now()
+      const cached = this.checkIdempotency<{ receipt: BindEndpointReceiptV1; binding: BindingRecordV1 }>(
+        namespace,
+        'bindEndpoint',
+        input.requestId,
+        payloadHash,
+      )
+      if (cached) {
+        const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+        return {
+          receipt: { ...cached.receipt, replayed: true },
+          binding: cached.binding,
+          sequence: meta.rev,
+          occurredAt: toIsoTimestamp(ts),
+          invalidatedBindingIds: [],
+        }
+      }
+
+      const participant = this.db.prepare('SELECT id, kind FROM participants WHERE id = ?').get(input.participantId) as
         | { id: string; kind: string }
         | undefined
-      if (!participant) throw new OrganizationError('NOT_FOUND', `participant not found: ${req.participantId}`)
+      if (!participant) throw new OrganizationError('NOT_FOUND', `participant not found: ${input.participantId}`)
 
-      const replace = req.replaceActiveExecution ?? participant.kind === 'agent'
-      const ts = this.now()
+      const otherRows = this.db
+        .prepare('SELECT participant_id, status FROM bindings WHERE endpoint_ref = ? AND participant_id != ?')
+        .all(input.endpointRef, input.participantId) as Array<{ participant_id: string; status: string }>
+      if (otherRows.some(r => r.status === 'active')) {
+        throw new OrganizationError('CONFLICT', `endpoint ${input.endpointRef} is already actively bound to another participant`, {
+          endpointRef: input.endpointRef,
+        })
+      }
+      if (otherRows.length > 0 && !isOwner) {
+        throw new OrganizationError('FORBIDDEN', `endpoint ${input.endpointRef} belongs to another participant`, {
+          endpointRef: input.endpointRef,
+        })
+      }
+
+      if (input.replaceActiveExecution !== true) {
+        const existingSame = this.db
+          .prepare("SELECT id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at FROM bindings WHERE endpoint_ref = ? AND participant_id = ? AND status = 'active'")
+          .get(input.endpointRef, input.participantId) as
+          | { id: string; participant_id: string; endpoint_ref: string; is_primary: number; epoch: number; status: BindingRecordV1['status']; created_at: number; revoked_at: number | null }
+          | undefined
+        if (existingSame) {
+          const binding: BindingRecordV1 = {
+            id: existingSame.id,
+            participantId: existingSame.participant_id,
+            endpointRef: existingSame.endpoint_ref,
+            primary: existingSame.is_primary === 1,
+            epoch: existingSame.epoch,
+            status: existingSame.status,
+            createdAt: toIsoTimestamp(existingSame.created_at),
+            ...(existingSame.revoked_at !== null ? { revokedAt: toIsoTimestamp(existingSame.revoked_at) } : {}),
+          }
+          const receipt: BindEndpointReceiptV1 = {
+            requestId: input.requestId,
+            bindingId: binding.id,
+            epoch: binding.epoch,
+            replayed: false,
+          }
+          const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+          this.saveIdempotencyReceipt(namespace, 'bindEndpoint', input.requestId, payloadHash, { receipt, binding }, ts)
+          return { receipt, binding, sequence: meta.rev, occurredAt: toIsoTimestamp(ts), invalidatedBindingIds: [] }
+        }
+      }
+
+      const replace = input.replaceActiveExecution ?? participant.kind === 'agent'
+      const invalidatedBindingIds: BindingId[] = []
       if (replace) {
+        const activeRows = this.db
+          .prepare("SELECT id FROM bindings WHERE participant_id = ? AND status = 'active'")
+          .all(input.participantId) as Array<{ id: string }>
+        for (const row of activeRows) invalidatedBindingIds.push(row.id)
         this.db
           .prepare("UPDATE bindings SET status = 'replaced', revoked_at = ? WHERE participant_id = ? AND status = 'active'")
-          .run(ts, req.participantId)
+          .run(ts, input.participantId)
       }
       const maxRow = this.db
         .prepare('SELECT COALESCE(MAX(epoch), 0) AS max_epoch FROM bindings WHERE participant_id = ?')
-        .get(req.participantId) as { max_epoch: number }
+        .get(input.participantId) as { max_epoch: number }
       const nextEpoch = maxRow.max_epoch + 1
-      const binding: EndpointBindingV1 = {
-        id: `bind_${randomUUID()}`,
-        participantId: req.participantId,
-        endpointRef: req.endpointRef,
-        primary: req.primary ?? true,
+      const bindingId = `bind_${randomUUID()}`
+      const binding: BindingRecordV1 = {
+        id: bindingId,
+        participantId: input.participantId,
+        endpointRef: input.endpointRef,
+        primary: input.primary ?? true,
         epoch: nextEpoch,
         status: 'active',
-        createdAt: ts,
+        createdAt: toIsoTimestamp(ts),
       }
       this.db
         .prepare('INSERT INTO bindings (id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)')
-        .run(binding.id, binding.participantId, binding.endpointRef, binding.primary ? 1 : 0, binding.epoch, binding.status, binding.createdAt)
+        .run(binding.id, binding.participantId, binding.endpointRef, binding.primary ? 1 : 0, binding.epoch, binding.status, ts)
+      this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
+      const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+      const receipt: BindEndpointReceiptV1 = {
+        requestId: input.requestId,
+        bindingId: binding.id,
+        epoch: binding.epoch,
+        replayed: false,
+      }
       this.appendOutbox('endpointBound', binding, ts)
-      this.saveIdempotencyReceipt(req.caller.participantId, 'bindEndpoint', req.requestId, binding, ts)
-      return binding
+      this.saveIdempotencyReceipt(namespace, 'bindEndpoint', input.requestId, payloadHash, { receipt, binding }, ts)
+      return { receipt, binding, sequence: meta.rev, occurredAt: toIsoTimestamp(ts), invalidatedBindingIds }
     })
   }
 
   /** Revoke an endpoint binding or capability grant atomically with outbox recording. */
-  revoke(req: RevokeRequestV1): RevokeReceiptV1 {
-    if (!req.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
-    const cached = this.getIdempotencyReceipt<RevokeReceiptV1>(req.caller.participantId, 'revoke', req.requestId)
-    if (cached) return { ...cached, deduplicated: true }
+  revoke(namespace: IdentityNamespace, input: RevokeInputV1): RevokeResult {
+    if (!input.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
+    const payloadHash = hashPayload({ target: input.target })
 
     return withTransaction(this.db, () => {
       const ts = this.now()
+      const cached = this.checkIdempotency<RevocationReceiptV1>(namespace, 'revoke', input.requestId, payloadHash)
+      if (cached) {
+        const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+        return { receipt: { ...cached, replayed: true }, sequence: meta.rev, occurredAt: toIsoTimestamp(ts) }
+      }
+
       let changes = 0
-      if (req.target.kind === 'binding') {
+      let invalidatedBindingId: BindingId | undefined
+      if (input.target.kind === 'binding') {
         changes = Number(
           this.db
             .prepare("UPDATE bindings SET status = 'revoked', revoked_at = ? WHERE id = ? AND status = 'active'")
-            .run(ts, req.target.bindingId).changes,
+            .run(ts, input.target.bindingId).changes,
         )
+        if (changes > 0) invalidatedBindingId = input.target.bindingId
       } else {
-        changes = Number(this.db.prepare('DELETE FROM grants WHERE id = ?').run(req.target.grantId).changes)
+        changes = Number(this.db.prepare('DELETE FROM grants WHERE id = ?').run(input.target.grantId).changes)
       }
-      const receipt: RevokeReceiptV1 = { requestId: req.requestId, revoked: changes > 0, deduplicated: false }
-      this.appendOutbox('revoked', { target: req.target, revoked: receipt.revoked }, ts)
-      this.saveIdempotencyReceipt(req.caller.participantId, 'revoke', req.requestId, receipt, ts)
-      return receipt
+      this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
+      const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+      const receipt: RevocationReceiptV1 = { requestId: input.requestId, revoked: changes > 0, replayed: false }
+      this.appendOutbox('revoked', { target: input.target, revoked: receipt.revoked }, ts)
+      this.saveIdempotencyReceipt(namespace, 'revoke', input.requestId, payloadHash, receipt, ts)
+      return {
+        receipt,
+        sequence: meta.rev,
+        occurredAt: toIsoTimestamp(ts),
+        ...(invalidatedBindingId !== undefined ? { invalidatedBindingId } : {}),
+      }
     })
   }
 
-  /** Persist one durable audit record. */
-  recordAudit(record: Omit<AuditRecordV1, 'id'>): AuditRecordV1 {
-    const full: AuditRecordV1 = { id: `aud_${randomUUID()}`, ...record }
+  /** Persist one durable audit entry. */
+  recordAudit(entry: {
+    readonly timestampMs: number
+    readonly actorId?: ParticipantId
+    readonly actorEpoch: number
+    readonly action: string
+    readonly scopeId: string
+    readonly resourceRef?: string
+    readonly decision: 'allow' | 'deny'
+    readonly reason: string
+    readonly matchedRuleId?: string
+  }): AuditEntryV1 {
+    const id = `aud_${randomUUID()}`
     this.db
       .prepare(
         'INSERT INTO audit_records (id, timestamp, caller_id, caller_epoch, action, scope_id, resource_ref, decision, reason, matched_rule_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
-        full.id,
-        full.timestamp,
-        full.callerId,
-        full.callerEpoch,
-        full.action,
-        full.scopeId,
-        full.resourceRef ?? null,
-        full.decision,
-        full.reason,
-        full.matchedRuleId ?? null,
+        id,
+        entry.timestampMs,
+        entry.actorId ?? '',
+        entry.actorEpoch,
+        entry.action,
+        entry.scopeId,
+        entry.resourceRef ?? null,
+        entry.decision,
+        entry.reason,
+        entry.matchedRuleId ?? null,
       )
-    return full
+    return {
+      id,
+      at: toIsoTimestamp(entry.timestampMs),
+      ...(entry.actorId !== undefined ? { actorId: entry.actorId } : {}),
+      action: entry.action,
+      scopeId: entry.scopeId,
+      ...(entry.resourceRef !== undefined ? { resourceRef: entry.resourceRef } : {}),
+      decision: entry.decision,
+      reason: entry.reason,
+      ...(entry.matchedRuleId !== undefined ? { matchedRuleId: entry.matchedRuleId } : {}),
+    }
   }
 
   /** Query participants with optional kind or scope membership filter. */
-  listParticipants(query?: ParticipantsQueryV1): ParticipantV1[] {
+  listParticipants(query?: ParticipantPageQueryV1): ParticipantRecordV1[] {
     const rows = query?.scopeId
       ? (this.db
           .prepare(
@@ -213,11 +425,18 @@ export class OrganizationRepository {
           .all() as Array<{ id: string; kind: 'agent' | 'human' | 'service'; name: string; rev: number; created_at: number; updated_at: number }>)
     return rows
       .filter(r => (query?.kind ? r.kind === query.kind : true))
-      .map(r => ({ id: r.id, kind: r.kind, name: r.name, rev: r.rev, createdAt: r.created_at, updatedAt: r.updated_at }))
+      .map(r => ({
+        id: r.id,
+        kind: r.kind,
+        name: r.name,
+        rev: r.rev,
+        createdAt: toIsoTimestamp(r.created_at),
+        updatedAt: toIsoTimestamp(r.updated_at),
+      }))
   }
 
   /** Query all scopes. */
-  listScopes(): ScopeV1[] {
+  listScopes(): ScopeRecordV1[] {
     const rows = this.db
       .prepare('SELECT id, name, parent_unit_id, workspace_ref, rev, created_at, updated_at FROM scopes ORDER BY id')
       .all() as Array<{ id: string; name: string; parent_unit_id: string | null; workspace_ref: string | null; rev: number; created_at: number; updated_at: number }>
@@ -227,16 +446,16 @@ export class OrganizationRepository {
       ...(r.parent_unit_id !== null ? { parentUnitId: r.parent_unit_id } : {}),
       ...(r.workspace_ref !== null ? { workspaceRef: r.workspace_ref } : {}),
       rev: r.rev,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
+      createdAt: toIsoTimestamp(r.created_at),
+      updatedAt: toIsoTimestamp(r.updated_at),
     }))
   }
 
   /** Query typed relations. */
-  listRelations(query?: RelationsQueryV1): RelationV1[] {
+  listRelations(query?: RelationPageQueryV1): RelationRecordV1[] {
     const rows = this.db
       .prepare('SELECT id, from_id, kind, to_id, scope_id, rev, metadata_json, created_at FROM relations ORDER BY id')
-      .all() as Array<{ id: string; from_id: string; kind: RelationV1['kind']; to_id: string; scope_id: string; rev: number; metadata_json: string | null; created_at: number }>
+      .all() as Array<{ id: string; from_id: string; kind: RelationRecordV1['kind']; to_id: string; scope_id: string; rev: number; metadata_json: string | null; created_at: number }>
     return rows
       .filter(r => (query?.scopeId ? r.scope_id === query.scopeId : true))
       .filter(r => (query?.kind ? r.kind === query.kind : true))
@@ -250,15 +469,15 @@ export class OrganizationRepository {
         scopeId: r.scope_id,
         rev: r.rev,
         ...(r.metadata_json !== null ? { metadata: JSON.parse(r.metadata_json) as Record<string, unknown> } : {}),
-        createdAt: r.created_at,
+        createdAt: toIsoTimestamp(r.created_at),
       }))
   }
 
   /** Query endpoint bindings. */
-  listBindings(query?: BindingsQueryV1): EndpointBindingV1[] {
+  listBindings(query?: BindingPageQueryV1): BindingRecordV1[] {
     const rows = this.db
       .prepare('SELECT id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at FROM bindings ORDER BY epoch ASC, id ASC')
-      .all() as Array<{ id: string; participant_id: string; endpoint_ref: string; is_primary: number; epoch: number; status: EndpointBindingV1['status']; created_at: number; revoked_at: number | null }>
+      .all() as Array<{ id: string; participant_id: string; endpoint_ref: string; is_primary: number; epoch: number; status: BindingRecordV1['status']; created_at: number; revoked_at: number | null }>
     return rows
       .filter(r => (query?.participantId ? r.participant_id === query.participantId : true))
       .filter(r => (query?.endpointRef ? r.endpoint_ref === query.endpointRef : true))
@@ -270,17 +489,17 @@ export class OrganizationRepository {
         primary: r.is_primary === 1,
         epoch: r.epoch,
         status: r.status,
-        createdAt: r.created_at,
-        ...(r.revoked_at !== null ? { revokedAt: r.revoked_at } : {}),
+        createdAt: toIsoTimestamp(r.created_at),
+        ...(r.revoked_at !== null ? { revokedAt: toIsoTimestamp(r.revoked_at) } : {}),
       }))
   }
 
   /** Query capability grants, omitting expired grants unless `includeExpired` is true. */
-  listGrants(query?: GrantsQueryV1): GrantV1[] {
-    const now = query?.now ?? this.now()
+  listGrants(query?: GrantPageQueryV1): GrantRecordV1[] {
+    const now = this.now()
     const rows = this.db
       .prepare('SELECT id, principal_id, capability, scope_id, resource_ref, effect, expires_at, granted_by, rev, created_at FROM grants ORDER BY id')
-      .all() as Array<{ id: string; principal_id: string; capability: string; scope_id: string; resource_ref: string | null; effect: GrantV1['effect']; expires_at: number | null; granted_by: string; rev: number; created_at: number }>
+      .all() as Array<{ id: string; principal_id: string; capability: string; scope_id: string; resource_ref: string | null; effect: GrantRecordV1['effect']; expires_at: number | null; granted_by: string; rev: number; created_at: number }>
     return rows
       .filter(r => (query?.principalId ? r.principal_id === query.principalId : true))
       .filter(r => (query?.scopeId ? r.scope_id === query.scopeId : true))
@@ -292,26 +511,25 @@ export class OrganizationRepository {
         scopeId: r.scope_id,
         ...(r.resource_ref !== null ? { resourceRef: r.resource_ref } : {}),
         effect: r.effect,
-        ...(r.expires_at !== null ? { expiresAt: r.expires_at } : {}),
+        ...(r.expires_at !== null ? { expiresAt: toIsoTimestamp(r.expires_at) } : {}),
         grantedBy: r.granted_by,
         rev: r.rev,
-        createdAt: r.created_at,
+        createdAt: toIsoTimestamp(r.created_at),
       }))
   }
 
-  /** Query durable audit records. */
-  listAudit(query?: AuditQueryV1): AuditRecordV1[] {
+  /** Query durable audit entries. */
+  listAudit(query?: AuditPageQueryV1): AuditEntryV1[] {
     const rows = this.db
       .prepare('SELECT id, timestamp, caller_id, caller_epoch, action, scope_id, resource_ref, decision, reason, matched_rule_id FROM audit_records ORDER BY timestamp DESC, id DESC')
       .all() as Array<{ id: string; timestamp: number; caller_id: string; caller_epoch: number; action: string; scope_id: string; resource_ref: string | null; decision: 'allow' | 'deny'; reason: string; matched_rule_id: string | null }>
-    const filtered = rows
-      .filter(r => (query?.callerId ? r.caller_id === query.callerId : true))
+    return rows
+      .filter(r => (query?.actorId ? r.caller_id === query.actorId : true))
       .filter(r => (query?.scopeId ? r.scope_id === query.scopeId : true))
       .map(r => ({
         id: r.id,
-        timestamp: r.timestamp,
-        callerId: r.caller_id,
-        callerEpoch: r.caller_epoch,
+        at: toIsoTimestamp(r.timestamp),
+        ...(r.caller_id.length > 0 ? { actorId: r.caller_id } : {}),
         action: r.action,
         scopeId: r.scope_id,
         ...(r.resource_ref !== null ? { resourceRef: r.resource_ref } : {}),
@@ -319,7 +537,6 @@ export class OrganizationRepository {
         reason: r.reason,
         ...(r.matched_rule_id !== null ? { matchedRuleId: r.matched_rule_id } : {}),
       }))
-    return query?.limit !== undefined ? filtered.slice(0, query.limit) : filtered
   }
 
   /** Read outbox rows for durability verification. */
@@ -336,16 +553,27 @@ export class OrganizationRepository {
       .run(`out_${randomUUID()}`, eventKind, JSON.stringify(payload), ts)
   }
 
-  private getIdempotencyReceipt<T>(callerId: string, operation: string, requestId: string): T | undefined {
+  private checkIdempotency<T>(namespace: IdentityNamespace, operation: string, requestId: string, payloadHash: string): T | undefined {
     const row = this.db
-      .prepare('SELECT receipt_json FROM idempotency_keys WHERE caller_id = ? AND operation = ? AND request_id = ?')
-      .get(callerId, operation, requestId) as { receipt_json: string } | undefined
-    return row ? (JSON.parse(row.receipt_json) as T) : undefined
+      .prepare('SELECT payload_hash, receipt_json FROM idempotency_keys WHERE caller_id = ? AND operation = ? AND request_id = ?')
+      .get(namespace, operation, requestId) as { payload_hash: string; receipt_json: string } | undefined
+    if (!row) return undefined
+    if (row.payload_hash !== payloadHash) {
+      throw new OrganizationError('CONFLICT', `requestId ${requestId} reused with different payload`, { requestId, operation })
+    }
+    return JSON.parse(row.receipt_json) as T
   }
 
-  private saveIdempotencyReceipt(callerId: string, operation: string, requestId: string, receipt: unknown, ts: number): void {
+  private saveIdempotencyReceipt(
+    namespace: IdentityNamespace,
+    operation: string,
+    requestId: string,
+    payloadHash: string,
+    receipt: unknown,
+    ts: number,
+  ): void {
     this.db
-      .prepare('INSERT INTO idempotency_keys (caller_id, operation, request_id, receipt_json, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(callerId, operation, requestId, JSON.stringify(receipt), ts)
+      .prepare('INSERT INTO idempotency_keys (caller_id, operation, request_id, payload_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(namespace, operation, requestId, payloadHash, JSON.stringify(receipt), ts)
   }
 }

@@ -2,9 +2,9 @@
  * Session identifiers, canonical opaque SessionRef mapping, and execution/workspace references.
  * Separating IDs from observations and commands keeps each session contract module focused (spec p.20).
  */
-import { isNonEmptyString, type Brand } from '../common/index.js'
+import { isNonEmptyString, isWellFormedUnicode, type Brand } from '../common/index.js'
 
-/** Cordis service key under which the v1 session facade is provided (spec pp.15-16). */
+/** Cordis service key under which `SessionRegistryV1` is provided (spec pp.15-16). */
 export const SESSION_SERVICE_KEY = 'conductableSessionV1' as const
 
 /** Semantic version of the v1 session contract served by this package build (A-L1-01). */
@@ -53,21 +53,6 @@ export interface WorkspaceRef {
   readonly branch?: string
 }
 
-/** Returns true when `value` contains no lone UTF-16 surrogates (UTF-8 encoding is lossless). */
-export function isWellFormedUnicode(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = value.charCodeAt(i + 1)
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false
-      i += 1
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return false
-    }
-  }
-  return true
-}
-
 function assertWellFormedId(value: string, label: string): void {
   if (!isNonEmptyString(value)) {
     throw new RangeError(`${label} must be a non-empty string`)
@@ -95,6 +80,24 @@ export function asSessionId(value: string): SessionId {
   return value as SessionId
 }
 
+const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+const UTF8 = new TextEncoder()
+
+// Unpadded RFC 4648 §5 base64url; byte-identical to Node's Buffer 'base64url' so existing ids are stable.
+function encodeBase64Url(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] ?? 0
+    const b1 = bytes[i + 1] ?? 0
+    const b2 = bytes[i + 2] ?? 0
+    out += BASE64URL_ALPHABET[b0 >> 2] ?? ''
+    out += BASE64URL_ALPHABET[((b0 & 3) << 4) | (b1 >> 4)] ?? ''
+    if (i + 1 < bytes.length) out += BASE64URL_ALPHABET[((b1 & 15) << 2) | (b2 >> 6)] ?? ''
+    if (i + 2 < bytes.length) out += BASE64URL_ALPHABET[b2 & 63] ?? ''
+  }
+  return out
+}
+
 /** Deterministically maps `(providerInstanceId, nativeId)` to a collision-free opaque `SessionId`. */
 export function toSessionId(
   providerInstanceId: ProviderInstanceId,
@@ -104,7 +107,7 @@ export function toSessionId(
   assertWellFormedId(nativeId, 'NativeSessionId')
   // Length-prefixed encoding prevents collisions when either component contains ':'.
   const payload = `${providerInstanceId.length}:${providerInstanceId}:${nativeId}`
-  return `sess_v1_${Buffer.from(payload, 'utf8').toString('base64url')}` as SessionId
+  return `sess_v1_${encodeBase64Url(UTF8.encode(payload))}` as SessionId
 }
 
 /** Constructs a `SessionRef` with its canonical opaque `SessionId`. */

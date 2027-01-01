@@ -1,13 +1,11 @@
 /**
- * P0-A active-communication verification for `@conductable/provider-codex` (`codex-cli 0.180.0`).
+ * Live P0-A active-communication probe for `@conductable/provider-codex` (`codex-cli 0.180.0`).
  *
- * Lives in the `probes` suite (real Codex login required, run locally with `pnpm test:probes`):
- * 1. A trace-replay test validating the committed redacted fixture's redaction, approvals and audit.
- *    It needs no credentials; L2 moves it back into the CI `integration` suite.
- * 2. The live `codex-cli 0.180.0` probe.
+ * Lives in the `probes` suite (real Codex login required, run locally with `pnpm test:probes`).
+ * The deterministic trace-replay test lives in `tests/integration/codex/p0-a-trace-replay.test.ts`.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
@@ -15,6 +13,7 @@ import {
   spawnCodexAppServer,
   type TraceFrame,
 } from '../../../packages/provider-codex/src/infra/app-server-client.js'
+import { buildIsolatedCodexEnv, checkL3CodexPreflight } from './l3-codex-harness.js'
 import { P0AProbeBroker, type ConductableProbeMessage } from './p0-a-broker.js'
 import { projectTraceFrame } from '../../integration/codex/trace-redactor.js'
 
@@ -123,10 +122,11 @@ async function runTextTurn(
 
 function createProbeClient(
   generation: number,
+  childEnv: NodeJS.ProcessEnv,
   rawTraces: TraceFrame[],
   approvals: ApprovalRecord[],
 ): CodexAppServerClient {
-  const transport = spawnCodexAppServer({ cwd: WORK_DIR, args: ['--log-dir', LOG_DIR] })
+  const transport = spawnCodexAppServer({ cwd: WORK_DIR, env: childEnv, args: ['--log-dir', LOG_DIR] })
   const client = new CodexAppServerClient({
     transport,
     generation,
@@ -205,26 +205,16 @@ async function runPhaseRevokedTurn(
 }
 
 describe('P0-A: Codex App Server active communication via scoped MCP', () => {
-  it('replays committed redacted trace fixture and verifies redaction, approval, and audit invariants', () => {
-    const raw = readFileSync(FIXTURE_TRACE, 'utf8')
-    expect(raw).not.toMatch(/\/Users\/|\/Volumes\/|fritz\.box|account\/rateLimits|cua_repl|node_repl/)
-
-    const lines = raw.trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>)
-    const meta = lines[0]?.['meta'] as Record<string, unknown> | undefined
-    expect(meta?.['codexVersion']).toBe(PINNED_CODEX_VERSION)
-
-    const audit = (meta?.['auditSummary'] ?? []) as Array<Record<string, unknown>>
-    expect(audit.some((a) => a['participantId'] === 'participant-a' && a['tool'] === 'conductable_send_message' && a['status'] === 'ACCEPTED')).toBe(true)
-    expect(audit.some((a) => a['participantId'] === 'participant-b' && a['tool'] === 'conductable_read_inbox' && a['status'] === 'ACCEPTED')).toBe(true)
-    expect(audit.some((a) => a['participantId'] === 'participant-b' && a['tool'] === 'conductable_send_message' && a['status'] === 'ACCEPTED')).toBe(true)
-    const forbiddens = audit.filter((a) => a['participantId'] === 'participant-a' && a['status'] === 'FORBIDDEN' && a['reason'] === 'binding_revoked')
-    expect(forbiddens.length).toBeGreaterThanOrEqual(2)
-  })
-
   it(
     'isolates per-thread MCP bindings on a single App Server: A sends -> B reads & replies -> revoked A rejected live and after restart',
-    async () => {
-      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()
+    async (ctx) => {
+      const preflight = checkL3CodexPreflight()
+      if (!preflight.ready) {
+        ctx.skip(`NOT_VERIFIED: ${preflight.reason}`)
+        return
+      }
+      const childEnv = buildIsolatedCodexEnv(preflight.testCodexHome)
+      const actualVersion = execFileSync('codex', ['--version'], { encoding: 'utf8', env: childEnv }).trim()
       expect(actualVersion).toBe(PINNED_CODEX_VERSION)
 
       mkdirSync(LOG_DIR, { recursive: true })
@@ -235,7 +225,7 @@ describe('P0-A: Codex App Server active communication via scoped MCP', () => {
 
       const rawTraces: TraceFrame[] = []
       const approvals: ApprovalRecord[] = []
-      const client = createProbeClient(1, rawTraces, approvals)
+      const client = createProbeClient(1, childEnv, rawTraces, approvals)
       let passed = false
 
       try {
@@ -264,7 +254,7 @@ describe('P0-A: Codex App Server active communication via scoped MCP', () => {
         expect((await client.threadRead({ threadId: threadBId, includeTurns: false })).thread.id).toBe(threadBId)
 
         await client.dispose()
-        const client2 = createProbeClient(2, rawTraces, approvals)
+        const client2 = createProbeClient(2, childEnv, rawTraces, approvals)
         try {
           await client2.initialize({
             clientInfo: CLIENT_INFO,

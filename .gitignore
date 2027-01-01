@@ -8,6 +8,8 @@ coverage/
 artifacts/evidence/
 artifacts/packages/
 artifacts/tmp/
+# Redacted probe/smoke traces (tests/host/dsh/probe-plugin.ts, tests/smoke/dsh.mjs): run output, not source.
+artifacts/traces/
 # Never commit secrets or isolated DSH homes.
 .env
 .env.*

@@ -16,6 +16,10 @@
       "types": "./lib/common/index.d.ts",
       "default": "./lib/common/index.js"
     },
+    "./access": {
+      "types": "./lib/access/index.d.ts",
+      "default": "./lib/access/index.js"
+    },
     "./session": {
       "types": "./lib/session/index.d.ts",
       "default": "./lib/session/index.js"
