@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
-# Reconciled against spec v0.4 on 2026-12-31 (docs/requirements-review-2026-12-31.md).
-# Owner decision D301: /Volumes/xyw/deepseek-harness/owner-directives/2026-12-31-D301-requirements-confirmation.md
+# Reconciled against spec v0.4 on 2026-12-31 (requirements review; internal record).
+# Owner decision D301 (2026-12-31; internal record) confirms this file.
 # status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
 # Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R01

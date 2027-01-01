@@ -1,5 +1,5 @@
 /**
- * P0-E (DSH lifecycle & restart) real-host probe (spec pp.23, 25; docs/lanes/L4-provider-dsh.md).
+ * P0-E (DSH lifecycle & restart) real-host probe (spec pp.23, 25; lane L4).
  *
  * Boots two sequential pinned DSH 0.4.1-alpha.1 host processes against the same isolated DSH_HOME:
  * - Boot 1: creates a native session, executes a side-effecting tool (count=1), flushes, then
