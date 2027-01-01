@@ -13,6 +13,7 @@ import {
   asRequestId,
   conductableError,
   fail,
+  isIsoTimestamp,
   nowIsoTimestamp,
   ok,
   toIsoTimestamp,
@@ -230,9 +231,18 @@ export function adaptSessionClientToDecisionSessionPort(
 }
 
 function isExpiredTimestamp(nowIso: IsoTimestamp, expiresAt: IsoTimestamp): boolean {
+  if (!isIsoTimestamp(nowIso) || !isIsoTimestamp(expiresAt)) return true
   const nowMs = Date.parse(nowIso)
   const expMs = Date.parse(expiresAt)
   return Number.isNaN(nowMs) || Number.isNaN(expMs) || nowMs >= expMs
+}
+
+function snapshotDecisionForApply(decision: DecisionV1): DecisionV1 {
+  return {
+    ...decision,
+    target: { ...decision.target },
+    ...(decision.decision !== undefined ? { decision: { ...decision.decision } } : {}),
+  }
 }
 
 function validatePayloadConsistency(
@@ -387,24 +397,51 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
     const approverPortRes = await options.resolveApproverApplyPort(decision)
     if (!approverPortRes.ok) return approverPortRes
 
-    highestRevisionByDecision.set(decision.id, decision.revision)
+    // Re-check disposal, deadline, native closure, and monotonic revision after async approver lookup.
+    if (disposed) return fail(conductableError('UNAVAILABLE', 'Codex decision bridge is disposed'))
+    const postAwaitCheck = validateDecisionForApply(
+      decision,
+      options.providerInstanceId,
+      now(),
+      closedNativeKeys,
+      highestRevisionByDecision,
+    )
+    if (!postAwaitCheck.ok) {
+      return postAwaitCheck.conflict
+        ? fail(conductableError('CONFLICT', postAwaitCheck.reason))
+        : ok({ kind: 'skipped', reason: postAwaitCheck.reason })
+    }
+
+    const prevMax = highestRevisionByDecision.get(decision.id) ?? 0
+    highestRevisionByDecision.set(decision.id, Math.max(prevMax, decision.revision))
     const res = await approverPortRes.value.resolveRequest({
       sessionRef: decision.target,
       requestId: deterministicCodexApplyRequestId(decision.id, decision.revision),
       nativeRequestId: decision.nativeRequestId,
       actionDigest: decision.actionDigest,
       generation: decision.sessionGeneration,
-      decision: check.payload,
+      decision: postAwaitCheck.payload,
     })
-    if (!res.ok) return res
+    if (!res.ok) {
+      if (res.error.code === 'IN_DOUBT') {
+        const inDoubtOutcome: CodexDecisionApplyOutcome = {
+          kind: 'in-doubt',
+          reason: 'Apply returned IN_DOUBT error; reconcile via commandStatus without blind resend',
+        }
+        appliedByRevision.set(revKey, { fingerprint, outcome: inDoubtOutcome })
+        return ok(inDoubtOutcome)
+      }
+      return res
+    }
     const outcome = mapDispatchResultToOutcome(res.value)
     appliedByRevision.set(revKey, { fingerprint, outcome })
     return ok(outcome)
   }
 
   const applyDecision = (decision: DecisionV1): Promise<ResultV1<CodexDecisionApplyOutcome>> => {
-    const revKey = `${decision.id}::r${decision.revision}`
-    const fingerprint = decisionApplyFingerprint(decision)
+    const snap = snapshotDecisionForApply(decision)
+    const revKey = `${snap.id}::r${snap.revision}`
+    const fingerprint = decisionApplyFingerprint(snap)
     const existing = inFlightApplies.get(revKey)
     if (existing) {
       if (existing.fingerprint !== fingerprint) {
@@ -415,7 +452,7 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
       return existing.promise
     }
 
-    const promise = runApply(decision, fingerprint).finally(() => {
+    const promise = runApply(snap, fingerprint).finally(() => {
       if (inFlightApplies.get(revKey)?.promise === promise) inFlightApplies.delete(revKey)
     })
     inFlightApplies.set(revKey, { fingerprint, promise })

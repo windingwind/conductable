@@ -418,9 +418,10 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
       { ...base, status: 'approved', applyState: 'in-doubt', decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'applied', decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'pending', expiresAt: PAST_EXPIRY, decision: { action: 'approve', decisionId: base.id } },
-      // Non-Z offset timestamps: 13:00+02:00 (11:00Z < 12:00Z), 14:00+02:00 (12:00Z === 12:00Z), and invalid date.
+      // Non-Z offset timestamps: 13:00+02:00 (11:00Z < 12:00Z), 14:00+02:00 (12:00Z === 12:00Z), invalid & impossible dates.
       { ...base, status: 'approved', applyState: 'pending', expiresAt: '2027-01-01T13:00:00+02:00' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'pending', expiresAt: '2027-01-01T14:00:00+02:00' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
+      { ...base, status: 'approved', applyState: 'pending', expiresAt: '2027-02-30T00:00:00Z' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
       { ...base, status: 'approved', applyState: 'pending', expiresAt: 'not-a-timestamp' as IsoTimestamp, decision: { action: 'approve', decisionId: base.id } },
       // Foreign providerInstanceId must be skipped.
       { ...base, target: foreignRef, status: 'approved', applyState: 'pending', decision: { action: 'approve', decisionId: base.id } },
@@ -710,5 +711,224 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     bridge.dispose()
     providerSub()
     await provider.dispose()
+  })
+
+  it('re-validates expiry/closure/disposal/revision after async approver lookup, fences IN_DOUBT error form, and snapshots payload against mid-await mutation', async () => {
+    const providerId = asProviderInstanceId('codex:dec-async-races')
+    const sessionRef = makeSessionRef(providerId, asNativeSessionId('t-race-1'))
+    const listeners = new Set<(ev: RuntimeEventV1) => void>()
+    const dispatchedCalls: Array<{ requestId: string; action: string }> = []
+    let nowIso: IsoTimestamp = BASE_TIME
+
+    const makeDecision = (id: string, rev: number): DecisionV1 => ({
+      id: asDecisionId(id),
+      requester: REQUESTER_ID,
+      scopeId: SCOPE_ID,
+      target: sessionRef,
+      nativeRequestId: '100',
+      actionDigest: 'sha256:race',
+      sessionGeneration: 1,
+      route: [{ stageIndex: 0, approverId: APPROVER_ID, kind: 'human' }],
+      currentStage: 0,
+      revision: asRevision(rev),
+      expiresAt: FUTURE_EXPIRY,
+      status: 'approved',
+      applyState: 'pending',
+      decision: { action: 'approve', decisionId: asDecisionId(id) },
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+    })
+
+    const recordingPort: CodexApproverApplyPort = {
+      async resolveRequest(input) {
+        dispatchedCalls.push({ requestId: input.requestId, action: input.decision.action })
+        return ok({ state: 'completed' })
+      },
+    }
+
+    // 1. Clock advances to deadline while resolveApproverApplyPort is held -> zero sends.
+    let releaseExpiry!: () => void
+    const expiryGate = new Promise<void>((r) => {
+      releaseExpiry = r
+    })
+    const coord = createFakeCoordination(() => nowIso)
+    const expiryBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: {
+        subscribe(l) {
+          listeners.add(l)
+          return () => listeners.delete(l)
+        },
+      },
+      resolveApproverApplyPort: async () => {
+        await expiryGate
+        return ok(recordingPort)
+      },
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => nowIso,
+    })
+    const pExp = expiryBridge.applyDecision(makeDecision('dec-exp', 2))
+    nowIso = FUTURE_EXPIRY
+    releaseExpiry()
+    const resExp = await pExp
+    expect(resExp.ok && resExp.value.kind).toBe('skipped')
+    expect(dispatchedCalls).toHaveLength(0)
+
+    // Reset clock; 2. request.closed(expired) arrives during await -> zero sends.
+    nowIso = BASE_TIME
+    let releaseClosed!: () => void
+    const closedGate = new Promise<void>((r) => {
+      releaseClosed = r
+    })
+    const closedBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: {
+        subscribe(l) {
+          listeners.add(l)
+          return () => listeners.delete(l)
+        },
+      },
+      resolveApproverApplyPort: async () => {
+        await closedGate
+        return ok(recordingPort)
+      },
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => nowIso,
+    })
+    const pClosed = closedBridge.applyDecision(makeDecision('dec-closed', 2))
+    for (const l of listeners) {
+      l({
+        kind: 'request.closed',
+        providerInstanceId: providerId,
+        sessionRef,
+        nativeRequestId: '100',
+        requestGeneration: 1,
+        status: 'expired',
+        generation: 1,
+        sequence: 1,
+        occurredAt: BASE_TIME,
+        source: 'native-event',
+        confidence: 'authoritative',
+      })
+    }
+    releaseClosed()
+    const resClosed = await pClosed
+    expect(resClosed.ok && resClosed.value.kind).toBe('skipped')
+    expect(dispatchedCalls).toHaveLength(0)
+
+    // 3. Revision 3 completes while revision 2 is held -> revision 2 fails CONFLICT, zero out-of-order sends.
+    let releaseRev2!: () => void
+    const rev2Gate = new Promise<void>((r) => {
+      releaseRev2 = r
+    })
+    const revBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: { subscribe: () => () => {} },
+      resolveApproverApplyPort: async (d) => {
+        if (d.revision === 2) await rev2Gate
+        return ok(recordingPort)
+      },
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => nowIso,
+    })
+    const pRev2 = revBridge.applyDecision(makeDecision('dec-order', 2))
+    const resRev3 = await revBridge.applyDecision(makeDecision('dec-order', 3))
+    expect(resRev3.ok && resRev3.value.kind).toBe('applied')
+    releaseRev2()
+    const resRev2 = await pRev2
+    expect(resRev2.ok).toBe(false)
+    if (!resRev2.ok) expect(resRev2.error.code).toBe('CONFLICT')
+    expect(dispatchedCalls).toEqual([{ requestId: 'apply_v1_dec-order_r3', action: 'approve' }])
+
+    // 4. Error-form IN_DOUBT fences retries identically to receipt-form in-doubt (1 call total).
+    let inDoubtCalls = 0
+    const inDoubtErrBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: { subscribe: () => () => {} },
+      resolveApproverApplyPort: () =>
+        ok({
+          async resolveRequest() {
+            inDoubtCalls += 1
+            return fail(conductableError('IN_DOUBT', 'transport dropped'))
+          },
+        }),
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => nowIso,
+    })
+    const dInDoubt = makeDecision('dec-indoubt-err', 2)
+    const id1 = await inDoubtErrBridge.applyDecision(dInDoubt)
+    const id2 = await inDoubtErrBridge.applyDecision(dInDoubt)
+    expect(id1.ok && id1.value.kind).toBe('in-doubt')
+    expect(id2.ok && id2.value.kind).toBe('in-doubt')
+    expect(inDoubtCalls).toBe(1)
+
+    // 5. Caller mutating decision.decision.action during async resolver cannot alter dispatched action.
+    let releaseMut!: () => void
+    const mutGate = new Promise<void>((r) => {
+      releaseMut = r
+    })
+    const mutBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: { subscribe: () => () => {} },
+      resolveApproverApplyPort: async () => {
+        await mutGate
+        return ok(recordingPort)
+      },
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => nowIso,
+    })
+    const mutablePayload: { action: 'approve' | 'deny'; decisionId: DecisionId } = {
+      action: 'approve',
+      decisionId: asDecisionId('dec-mut'),
+    }
+    const mutDecision: DecisionV1 = { ...makeDecision('dec-mut', 2), decision: mutablePayload }
+    const pMut = mutBridge.applyDecision(mutDecision)
+    mutablePayload.action = 'deny'
+    releaseMut()
+    const resMut = await pMut
+    expect(resMut.ok && resMut.value.kind).toBe('applied')
+    expect(dispatchedCalls.at(-1)).toEqual({ requestId: 'apply_v1_dec-mut_r2', action: 'approve' })
+
+    // 6. Dispose during async resolver -> UNAVAILABLE, zero sends.
+    let releaseDisp!: () => void
+    const dispGate = new Promise<void>((r) => {
+      releaseDisp = r
+    })
+    const dispBridge = createCodexDecisionBridge({
+      providerInstanceId: providerId,
+      coordination: coord.port,
+      session: { subscribe: () => () => {} },
+      resolveApproverApplyPort: async () => {
+        await dispGate
+        return ok(recordingPort)
+      },
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      now: () => nowIso,
+    })
+    const callsBeforeDispose = dispatchedCalls.length
+    const pDisp = dispBridge.applyDecision(makeDecision('dec-disp', 2))
+    dispBridge.dispose()
+    releaseDisp()
+    const resDisp = await pDisp
+    expect(resDisp.ok).toBe(false)
+    if (!resDisp.ok) expect(resDisp.error.code).toBe('UNAVAILABLE')
+    expect(dispatchedCalls).toHaveLength(callsBeforeDispose)
+
+    expiryBridge.dispose()
+    closedBridge.dispose()
+    revBridge.dispose()
+    inDoubtErrBridge.dispose()
+    mutBridge.dispose()
   })
 })
