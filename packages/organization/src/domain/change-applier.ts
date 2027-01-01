@@ -1,17 +1,18 @@
 /**
  * Transactional change-set applier for `@conductable/organization`.
  *
- * Applies each `OrganizationChangeV1` variant inside an active SQLite transaction,
+ * Applies each `OrganizationEditV1` variant inside an active SQLite transaction,
  * enforcing scope and management acyclicity, one primary manager per scope,
- * cross-group membership, and per-entity optimistic CAS.
+ * cross-group membership, ISO timestamp validation, and per-entity optimistic CAS.
  */
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { isIsoTimestamp, toIsoTimestamp } from '@conductable/api-v1/common'
 import type {
-  OrganizationChangeV1,
+  OrganizationEditV1,
   ParticipantId,
   ScopeId,
-  ScopeV1,
+  ScopeRecordV1,
 } from '@conductable/api-v1/organization'
 import { OrganizationError } from './errors.js'
 import { wouldCreateManagementCycle, wouldCreateScopeCycle, type ManagesEdge } from './graph.js'
@@ -20,7 +21,7 @@ import { wouldCreateManagementCycle, wouldCreateScopeCycle, type ManagesEdge } f
 export interface ApplyContext {
   readonly db: DatabaseSync
   readonly now: number
-  readonly callerId: ParticipantId
+  readonly actorId: ParticipantId
   readonly refs: Map<string, string>
 }
 
@@ -28,11 +29,11 @@ function resolveRef(refs: ReadonlyMap<string, string>, idOrRef: string): string 
   return refs.get(idOrRef) ?? idOrRef
 }
 
-function loadScopesMap(db: DatabaseSync): Map<ScopeId, ScopeV1> {
+function loadScopesMap(db: DatabaseSync): Map<ScopeId, ScopeRecordV1> {
   const rows = db.prepare('SELECT id, name, parent_unit_id, workspace_ref, rev, created_at, updated_at FROM scopes').all() as Array<{
     id: string; name: string; parent_unit_id: string | null; workspace_ref: string | null; rev: number; created_at: number; updated_at: number
   }>
-  const map = new Map<ScopeId, ScopeV1>()
+  const map = new Map<ScopeId, ScopeRecordV1>()
   for (const r of rows) {
     map.set(r.id, {
       id: r.id,
@@ -40,8 +41,8 @@ function loadScopesMap(db: DatabaseSync): Map<ScopeId, ScopeV1> {
       ...(r.parent_unit_id !== null ? { parentUnitId: r.parent_unit_id } : {}),
       ...(r.workspace_ref !== null ? { workspaceRef: r.workspace_ref } : {}),
       rev: r.rev,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
+      createdAt: toIsoTimestamp(r.created_at),
+      updatedAt: toIsoTimestamp(r.updated_at),
     })
   }
   return map
@@ -57,7 +58,7 @@ function loadManagesEdges(db: DatabaseSync, scopeId: ScopeId): ManagesEdge[] {
 const VALID_PARTICIPANT_KINDS = new Set(['agent', 'human', 'service'])
 const VALID_GRANT_EFFECTS = new Set(['allow', 'deny'])
 
-function applyCreateParticipant(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'createParticipant' }>): void {
+function applyCreateParticipant(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'createParticipant' }>): void {
   const id = c.id ?? `p_${randomUUID()}`
   if (!VALID_PARTICIPANT_KINDS.has(c.participantKind)) {
     throw new OrganizationError('INVALID', `invalid participantKind: ${String(c.participantKind)}`)
@@ -71,7 +72,7 @@ function applyCreateParticipant(ctx: ApplyContext, c: Extract<OrganizationChange
   if (c.ref) ctx.refs.set(c.ref, id)
 }
 
-function applyUpdateParticipant(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'updateParticipant' }>): void {
+function applyUpdateParticipant(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'updateParticipant' }>): void {
   const id = resolveRef(ctx.refs, c.id)
   const res = ctx.db
     .prepare('UPDATE participants SET name = ?, rev = rev + 1, updated_at = ? WHERE id = ? AND rev = ?')
@@ -81,7 +82,7 @@ function applyUpdateParticipant(ctx: ApplyContext, c: Extract<OrganizationChange
   }
 }
 
-function applyCreateScope(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'createScope' }>): void {
+function applyCreateScope(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'createScope' }>): void {
   const id = c.id ?? `s_${randomUUID()}`
   const parentId = c.parentUnitId !== undefined ? resolveRef(ctx.refs, c.parentUnitId) : null
   if (parentId !== null) {
@@ -97,7 +98,7 @@ function applyCreateScope(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { 
   if (c.ref) ctx.refs.set(c.ref, id)
 }
 
-function applySetManager(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'setManager' }>): void {
+function applySetManager(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'setManager' }>): void {
   const memberId = resolveRef(ctx.refs, c.memberId)
   const managerId = resolveRef(ctx.refs, c.managerId)
   const scopeId = resolveRef(ctx.refs, c.scopeId)
@@ -120,7 +121,7 @@ function applySetManager(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { k
     .run(`rel_${randomUUID()}`, managerId, memberId, scopeId, ctx.now)
 }
 
-function applyAddMember(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'addMember' }>): void {
+function applyAddMember(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'addMember' }>): void {
   const memberId = resolveRef(ctx.refs, c.memberId)
   const scopeId = resolveRef(ctx.refs, c.scopeId)
   const exists = ctx.db
@@ -132,7 +133,7 @@ function applyAddMember(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { ki
     .run(`rel_${randomUUID()}`, memberId, scopeId, scopeId, ctx.now)
 }
 
-function applyAddReportRoute(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'addReportRoute' }>): void {
+function applyAddReportRoute(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'addReportRoute' }>): void {
   const fromId = resolveRef(ctx.refs, c.from)
   const toId = resolveRef(ctx.refs, c.to)
   const scopeId = resolveRef(ctx.refs, c.scopeId)
@@ -146,12 +147,17 @@ function applyAddReportRoute(ctx: ApplyContext, c: Extract<OrganizationChangeV1,
     .run(`rel_${randomUUID()}`, fromId, toId, scopeId, JSON.stringify(metadata), ctx.now)
 }
 
-function applyGrantCapability(ctx: ApplyContext, c: Extract<OrganizationChangeV1, { kind: 'grantCapability' }>): void {
+function applyGrantCapability(ctx: ApplyContext, c: Extract<OrganizationEditV1, { kind: 'grantCapability' }>): void {
   const id = c.id ?? `gr_${randomUUID()}`
   const effect = c.effect ?? 'allow'
   if (!VALID_GRANT_EFFECTS.has(effect)) throw new OrganizationError('INVALID', `invalid grant effect: ${String(effect)}`)
   if (typeof c.capability !== 'string' || c.capability.trim().length === 0) {
     throw new OrganizationError('INVALID', 'grant capability must not be empty')
+  }
+  let expiresAtMs: number | null = null
+  if (c.expiresAt !== undefined) {
+    if (!isIsoTimestamp(c.expiresAt)) throw new OrganizationError('INVALID', 'grant expiresAt must be an RFC 3339 IsoTimestamp')
+    expiresAtMs = Date.parse(c.expiresAt)
   }
   const principalId = resolveRef(ctx.refs, c.principalId)
   const scopeId = resolveRef(ctx.refs, c.scopeId)
@@ -159,11 +165,11 @@ function applyGrantCapability(ctx: ApplyContext, c: Extract<OrganizationChangeV1
     .prepare(
       'INSERT INTO grants (id, principal_id, capability, scope_id, resource_ref, effect, expires_at, granted_by, rev, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)',
     )
-    .run(id, principalId, c.capability, scopeId, c.resourceRef ?? null, effect, c.expiresAt ?? null, ctx.callerId, ctx.now)
+    .run(id, principalId, c.capability, scopeId, c.resourceRef ?? null, effect, expiresAtMs, ctx.actorId, ctx.now)
 }
 
-/** Apply a single `OrganizationChangeV1` inside an active transaction, rejecting unknown variants. */
-export function applyOrganizationChange(ctx: ApplyContext, change: OrganizationChangeV1): void {
+/** Apply a single `OrganizationEditV1` inside an active transaction, rejecting unknown variants. */
+export function applyOrganizationChange(ctx: ApplyContext, change: OrganizationEditV1): void {
   if (!change || typeof change !== 'object') throw new OrganizationError('INVALID', 'change must be an object')
   switch (change.kind) {
     case 'createParticipant': applyCreateParticipant(ctx, change); return
