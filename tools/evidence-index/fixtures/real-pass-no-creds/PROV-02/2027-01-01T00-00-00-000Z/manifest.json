@@ -1,0 +1,11 @@
+{
+  "requirement": "R01",
+  "test": "PROV-02",
+  "mode": "real-l3",
+  "status": "PASS",
+  "credentialsPresent": false,
+  "versions": {
+    "codex": "0.180.0",
+    "node": "v24.21.0"
+  }
+}
