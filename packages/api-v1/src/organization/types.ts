@@ -28,9 +28,10 @@ export type AuditId = string
 
 /**
  * Opaque reference to an external endpoint (provider instance + account + channel/session).
- * Channel endpoints (`telegram:`, `discord:`) MUST use the canonical 3-segment user identity format
- * `<platform>:<botOrAppId>:<verifiedPlatformUserId>` with a positive decimal user ID (never group,
- * chat, channel, or guild IDs; spec pp.18, 29, ADR-0013 §§1, 4).
+ * Channel endpoints (`telegram:`, `discord:`, `feishu:`) MUST use the canonical 3-segment user
+ * identity format `<platform>:<botOrAppId>:<verifiedPlatformUserId>` (positive decimal user ID for
+ * Telegram/Discord; app-scoped `ou_*` open_id for Feishu/Lark; never group, chat, channel, or
+ * guild IDs; spec pp.18, 29, ADR-0013 §§1, 4, A.3, A.6).
  */
 export type EndpointRef = string
 

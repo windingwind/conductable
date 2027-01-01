@@ -26,7 +26,7 @@ export interface EndpointBindingCredentialV1 {
   readonly token: string
 }
 
-/** Platform identity a channel adapter verified on an authenticated connection (Telegram, Discord, UI). */
+/** Platform identity a channel adapter verified on an authenticated connection (Telegram, Discord, Feishu/Lark, UI). */
 export interface ChannelIdentityCredentialV1 {
   /** Credential discriminant. */
   readonly kind: 'channelIdentity'
