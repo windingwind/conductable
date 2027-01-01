@@ -19,3 +19,13 @@ export declare function decideProv03Approval(
   },
   spec: Prov03ApprovalSpec,
 ): Prov03ApprovalDecision
+
+export interface Prov03InterruptEvidence {
+  readonly sendAccepted: boolean
+  readonly liveExecutionId: string | null
+  readonly interruptReceiptStatus: string
+  readonly turnCompletedExecutionId: string | null
+  readonly turnCompletedOutcome: string | null
+}
+
+export declare function evaluateInterruptEvidence(ev: Prov03InterruptEvidence): boolean

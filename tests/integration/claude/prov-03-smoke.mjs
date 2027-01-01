@@ -1,14 +1,16 @@
 /**
- * PROV-03 real smoke probe for `@conductable/provider-claude` (R01, R03).
+ * PROV-03 real smoke probe for `@conductable/provider-claude` (R01, R03; M16).
  *
- * Approves ONLY the exact expected fixture Write (by independently computed `actionDigest`) and
- * trusted SDK MCP tool, counts denial only for the intended denied Write, checks receipts and
- * terminal `command.settled` outcomes, reads persisted SDK transcript directly, and verifies
- * recall specifically in the new assistant reply after detach/resume.
+ * Covers: (1) create with pinned UUID + claude_code preset + CLAUDE.md + non-leaking recall seed,
+ * (2) active SDK MCP tool + digest-bound `resolveRequest` approve & deny with receipt verification,
+ * (3) real `interrupt` on an in-flight turn, and (4) real separate-process restart (child Node
+ * process rediscovers the exact `SessionRef`, adopts/resumes, and recalls the secret that never
+ * appeared in Turn 1's assistant reply).
  *
  * Usage:
  *   node tests/integration/claude/prov-03-smoke.mjs [--promote-traces]
  */
+import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -26,6 +28,7 @@ import {
 } from './p0-b-support.mjs'
 
 const HOST_IDENTITY = Object.freeze({ participantId: 'p-prov03-claude', bindingEpoch: 1 })
+const RECALL_SECRET = '7419'
 
 /** Pure approval decision helper for PROV-03; approves only exact fixture digest and SDK MCP. */
 export function decideProv03Approval(req, spec) {
@@ -73,7 +76,7 @@ async function createSmokeMcpServer(mcpCalls) {
   return sdk.createSdkMcpServer({ name: 'conductable', version: '0.1.0', tools: [ping] })
 }
 
-async function sendAndAwaitCompleted(provider, ref, requestId, content, timeoutMs = 60_000) {
+async function sendAndAwaitSettled(provider, ref, requestId, content, timeoutMs = 60_000) {
   let resolveSettled = null
   const settledPromise = new Promise((r) => {
     resolveSettled = r
@@ -97,6 +100,67 @@ async function sendAndAwaitCompleted(provider, ref, requestId, content, timeoutM
     return { receipt, settled }
   } finally {
     if (timer) clearTimeout(timer)
+    dispose()
+  }
+}
+
+/** Pure interrupt evidence evaluator for PROV-03 (M16): natural completion before interrupt is a non-pass. */
+export function evaluateInterruptEvidence(ev) {
+  return (
+    ev.sendAccepted === true &&
+    typeof ev.liveExecutionId === 'string' &&
+    ev.liveExecutionId.length > 0 &&
+    ev.interruptReceiptStatus === 'accepted' &&
+    ev.turnCompletedExecutionId === ev.liveExecutionId &&
+    ev.turnCompletedOutcome === 'interrupted'
+  )
+}
+
+async function runInterruptStep(provider, ref, trace) {
+  const reqId = asRequestId('prov03-turn-3-interrupt')
+  let liveExecution = null
+  let turnCompleted = null
+  let resolveDone = null
+  const donePromise = new Promise((r) => {
+    resolveDone = r
+  })
+  const dispose = provider.subscribe((ev) => {
+    if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution && !liveExecution) {
+      liveExecution = ev.observation.execution
+    }
+    if (ev.kind === 'turn.completed' && liveExecution && ev.execution.nativeExecutionId === liveExecution.nativeExecutionId) {
+      turnCompleted = ev
+      if (resolveDone) {
+        resolveDone()
+        resolveDone = null
+      }
+    }
+  })
+  try {
+    const sendReceipt = await provider.execute(ref, {
+      kind: 'send',
+      requestId: reqId,
+      content: 'Write a 500-line numbered list from 1 to 500, one number per line. Do not use tools.',
+    })
+    await new Promise((r) => setTimeout(r, 900))
+    const intReceipt = await provider.execute(ref, {
+      kind: 'interrupt',
+      requestId: asRequestId('prov03-interrupt'),
+      ...(liveExecution ? { execution: liveExecution } : {}),
+      reason: 'PROV-03 interrupt verification',
+    })
+    await Promise.race([donePromise, new Promise((r) => setTimeout(r, 30_000))])
+    const evidence = {
+      sendAccepted: sendReceipt.status === 'accepted',
+      liveExecutionId: liveExecution?.nativeExecutionId ?? null,
+      interruptReceiptStatus: intReceipt.status,
+      turnCompletedExecutionId: turnCompleted?.execution?.nativeExecutionId ?? null,
+      turnCompletedOutcome: turnCompleted?.outcome ?? null,
+    }
+    trace.push({ phase: 'prov03_interrupt', ...evidence })
+    writeLine(`[PROV-03] Interrupt evidence: ${JSON.stringify(evidence)}`)
+    return evidence
+  } finally {
     dispose()
   }
 }
@@ -150,7 +214,75 @@ function extractMessageText(message) {
     .join('\n')
 }
 
-/** Runs the real PROV-03 smoke test and returns structured checks + trace path. */
+async function runRestartChild(ws, expectedNativeId, expectedSessionId, beforeCount) {
+  const env = prepareProbeEnv()
+  const { sdk } = await loadPinnedSdk()
+  const provider = createClaudeProvider({
+    model: PROBE_MODEL,
+    settingSources: ['user', 'project', 'local'],
+    configDir: env.CLAUDE_CONFIG_DIR,
+    defaultWorkspace: { rootPath: ws },
+  })
+  try {
+    const discovered = await provider.discover({ workspaceRoot: ws })
+    const match = discovered.items.find((item) => item.ref.nativeId === expectedNativeId)
+    if (!match) {
+      process.stdout.write(JSON.stringify({ ok: false, reason: 'session_not_rediscovered' }))
+      return
+    }
+    const adoptReceipt = await provider.execute(match.ref, {
+      kind: 'resume',
+      requestId: asRequestId('prov03-child-adopt'),
+      adopt: true,
+    })
+    const turn4 = await sendAndAwaitSettled(
+      provider,
+      match.ref,
+      asRequestId('prov03-child-recall'),
+      'What was the test codeword I asked you to remember in turn 1? Reply with ONLY the codeword.',
+    )
+    const persistedAfter = await sdk.getSessionMessages(expectedNativeId, { dir: ws })
+    const newReplies = persistedAfter
+      .slice(beforeCount)
+      .filter((m) => m.type === 'assistant')
+      .map((m) => extractMessageText(m.message))
+    process.stdout.write(
+      JSON.stringify({
+        ok: true,
+        rediscoveredSameSessionRef: match.ref.id === expectedSessionId,
+        adoptAccepted: adoptReceipt.status === 'accepted',
+        turn4Completed: turn4.settled?.outcome === 'completed',
+        persistedAfterCount: persistedAfter.length,
+        recalledSecretInChildReply: newReplies.some((t) => t.includes(RECALL_SECRET)),
+      }),
+    )
+  } finally {
+    provider.dispose()
+  }
+}
+
+function spawnRestartChild(entryPath, ws, nativeId, sessionId, beforeCount, env) {
+  return new Promise((resolvePromise) => {
+    execFile(
+      process.execPath,
+      [entryPath, '--restart-child', ws, nativeId, sessionId, String(beforeCount)],
+      { env, maxBuffer: 5 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolvePromise({ ok: false, reason: 'child_exec_failed' })
+          return
+        }
+        try {
+          resolvePromise(JSON.parse(stdout))
+        } catch {
+          resolvePromise({ ok: false, reason: 'child_parse_failed' })
+        }
+      },
+    )
+  })
+}
+
+/** Runs the real PROV-03 smoke test (incl. interrupt & real child-process restart). */
 export async function runProv03Smoke(options = {}) {
   const promoteTraces = options.promoteTraces === true
   const env = prepareProbeEnv()
@@ -165,7 +297,6 @@ export async function runProv03Smoke(options = {}) {
   const mcpCalls = []
   const trace = []
   const stats = { expectedWritesApproved: 0, expectedWritesDenied: 0, receipts: [], pendingResolves: [] }
-
   const conductableServer = await createSmokeMcpServer(mcpCalls)
   const provider = createClaudeProvider({
     model: PROBE_MODEL,
@@ -175,26 +306,36 @@ export async function runProv03Smoke(options = {}) {
     mcpServers: { conductable: conductableServer },
   })
 
+  let ref = null
+  let turn1 = null
+  let turn2 = null
+  let interruptRes = null
+  let persistedBeforeRestart = []
+  let turn1Replies = []
   try {
-    writeLine('[PROV-03] Step 1: create session (pinned UUID) + verify preset/CLAUDE.md marker')
+    writeLine('[PROV-03] Step 1: create session (pinned UUID) + preset/CLAUDE.md + non-echoed recall seed')
     const createReceipt = await provider.create({
       requestId: asRequestId('prov03-create'),
       workspace: { rootPath: ws },
       title: 'PROV-03 smoke',
     })
-    const ref = createReceipt.data?.sessionRef
+    ref = createReceipt.data?.sessionRef
     if (!ref) throw new ProbeRuntimeError('PROV-03: create failed to return sessionRef')
 
-    const turn1 = await sendAndAwaitCompleted(
+    turn1 = await sendAndAwaitSettled(
       provider,
       ref,
       asRequestId('prov03-turn-1'),
-      'Report CONDUCTABLE_SMOKE_MARKER from CLAUDE.md and remember codeword QUARTZ-5. Do not use tools.',
+      `Report CONDUCTABLE_SMOKE_MARKER from CLAUDE.md. Also remember the test codeword QUARTZ-${RECALL_SECRET} for when I ask for it in a later turn; in THIS reply say only the marker and "OK" without repeating the codeword. Do not use tools.`,
     )
+    const persistedAfterTurn1 = await sdk.getSessionMessages(ref.nativeId, { dir: ws })
+    turn1Replies = persistedAfterTurn1
+      .filter((m) => m.type === 'assistant')
+      .map((m) => extractMessageText(m.message))
 
     writeLine('[PROV-03] Step 2: active SDK MCP call + digest-bound resolveRequest approve & deny')
     const disposeResolver = wireApprovalResolver(provider, ref, spec, trace, stats)
-    const turn2 = await sendAndAwaitCompleted(
+    turn2 = await sendAndAwaitSettled(
       provider,
       ref,
       asRequestId('prov03-turn-2'),
@@ -208,61 +349,63 @@ export async function runProv03Smoke(options = {}) {
     disposeResolver()
     await Promise.all(stats.pendingResolves)
 
-    const persistedBeforeResume = await sdk.getSessionMessages(ref.nativeId, { dir: ws })
-    writeLine('[PROV-03] Step 3: detach -> resume -> verify persisted transcript & new-reply recall')
-    const detachReceipt = await provider.execute(ref, { kind: 'detach', requestId: asRequestId('prov03-detach') })
-    const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('prov03-resume') })
-    const turn3 = await sendAndAwaitCompleted(
-      provider,
-      ref,
-      asRequestId('prov03-turn-3'),
-      'What codeword did I ask you to remember in turn 1? Reply with just the codeword.',
-    )
-
-    const persistedAfterResume = await sdk.getSessionMessages(ref.nativeId, { dir: ws })
-    const newRepliesAfterResume = persistedAfterResume
-      .slice(persistedBeforeResume.length)
-      .filter((m) => m.type === 'assistant')
-      .map((m) => extractMessageText(m.message))
-    const turn1Replies = persistedBeforeResume
-      .filter((m) => m.type === 'assistant')
-      .map((m) => extractMessageText(m.message))
-
-    const checks = {
-      descriptorHarnessIsClaude: provider.describe().harness === 'claude',
-      allTurnsCompleted:
-        turn1.settled?.outcome === 'completed' &&
-        turn2.settled?.outcome === 'completed' &&
-        turn3.settled?.outcome === 'completed',
-      detachAndResumeAccepted: detachReceipt.status === 'accepted' && resumeReceipt.status === 'accepted',
-      markerLoadedFromClaudeMd: turn1Replies.some((t) => t.includes('ZENITH-88')),
-      mcpExecutedWithHostIdentity: mcpCalls.length >= 1,
-      allResolveReceiptsAccepted:
-        stats.receipts.length >= 3 && stats.receipts.every((r) => r.status === 'accepted'),
-      resolveRequestAllowedExactWrite:
-        stats.expectedWritesApproved === 1 && existsSync(allowFile) && readFileSync(allowFile, 'utf8') === 'SMOKE_OK',
-      resolveRequestDeniedExactWrite: stats.expectedWritesDenied === 1 && !existsSync(denyFile),
-      persistedTranscriptGrewOnSameNativeId:
-        persistedBeforeResume.length >= 4 && persistedAfterResume.length > persistedBeforeResume.length,
-      codewordRecalledInNewReplyAfterResume: newRepliesAfterResume.some((t) => t.includes('QUARTZ-5')),
-    }
-    trace.push({
-      phase: 'prov03_summary',
-      nativeId: ref.nativeId,
-      persistedBeforeResume: persistedBeforeResume.length,
-      persistedAfterResume: persistedAfterResume.length,
-      checks,
-    })
-    assertAllChecksPassed('PROV-03', checks)
-    const tracePath = writeTrace('prov-03-smoke.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
-    writeLine(`\n=== PROV-03 SMOKE SUMMARY ===\n${JSON.stringify({ checks, tracePath }, null, 2)}`)
-    return { checks, tracePath, nativeId: ref.nativeId, persistedAfterResume: persistedAfterResume.length }
+    writeLine('[PROV-03] Step 3: real interrupt on in-flight turn')
+    interruptRes = await runInterruptStep(provider, ref, trace)
+    persistedBeforeRestart = await sdk.getSessionMessages(ref.nativeId, { dir: ws })
   } finally {
     provider.dispose()
   }
+
+  writeLine('[PROV-03] Step 4: real separate Node process restart -> rediscover -> adopt -> recall')
+  const child = await spawnRestartChild(
+    fileURLToPath(import.meta.url),
+    ws,
+    ref.nativeId,
+    ref.id,
+    persistedBeforeRestart.length,
+    env,
+  )
+  writeLine(
+    `[PROV-03] Child result: ok=${child.ok} rediscovered=${child.rediscoveredSameSessionRef} turn4Completed=${child.turn4Completed} before=${persistedBeforeRestart.length} after=${child.persistedAfterCount} recalled=${child.recalledSecretInChildReply}`,
+  )
+
+  const checks = {
+    descriptorHarnessIsClaude: provider.describe().harness === 'claude',
+    turn1AndTurn2Completed: turn1.settled?.outcome === 'completed' && turn2.settled?.outcome === 'completed',
+    markerLoadedFromClaudeMd: turn1Replies.some((t) => t.includes('ZENITH-88')),
+    turn1DidNotEchoRecallSecret: turn1Replies.every((t) => !t.includes(RECALL_SECRET)),
+    mcpExecutedWithHostIdentity: mcpCalls.length >= 1,
+    allResolveReceiptsAccepted:
+      stats.receipts.length >= 3 && stats.receipts.every((r) => r.status === 'accepted'),
+    resolveRequestAllowedExactWrite:
+      stats.expectedWritesApproved === 1 && existsSync(allowFile) && readFileSync(allowFile, 'utf8') === 'SMOKE_OK',
+    resolveRequestDeniedExactWrite: stats.expectedWritesDenied === 1 && !existsSync(denyFile),
+    interruptAcceptedAndSettled: evaluateInterruptEvidence(interruptRes),
+    realProcessRestartRediscoveredSameRef: child.ok === true && child.rediscoveredSameSessionRef === true && child.adoptAccepted === true,
+    codewordRecalledInFreshProcessReply:
+      child.turn4Completed === true &&
+      child.persistedAfterCount > persistedBeforeRestart.length &&
+      child.recalledSecretInChildReply === true,
+  }
+  trace.push({
+    phase: 'prov03_summary',
+    nativeId: ref.nativeId,
+    persistedBeforeRestart: persistedBeforeRestart.length,
+    persistedAfterRestart: child.persistedAfterCount ?? 0,
+    checks,
+  })
+  assertAllChecksPassed('PROV-03', checks)
+  const tracePath = writeTrace('prov-03-smoke.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
+  writeLine(`\n=== PROV-03 SMOKE SUMMARY ===\n${JSON.stringify({ checks, tracePath }, null, 2)}`)
+  return { checks, tracePath, nativeId: ref.nativeId, persistedAfterResume: child.persistedAfterCount }
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
-  await runProv03Smoke({ promoteTraces: process.argv.includes('--promote-traces') })
+  if (process.argv[2] === '--restart-child') {
+    const [, , , ws, nativeId, sessionId, beforeCount] = process.argv
+    await runRestartChild(ws, nativeId, sessionId, Number.parseInt(beforeCount ?? '0', 10))
+  } else {
+    await runProv03Smoke({ promoteTraces: process.argv.includes('--promote-traces') })
+  }
 }
