@@ -2,9 +2,8 @@
  * Claude-specific credential resolution and thin wrappers over shared `tests/probes/support`
  * evidence writers (`artifacts/evidence/PROV-03/<timestamp>-<probe>/manifest.json`).
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../../packages/provider-claude/src/index.js'
+import { createEphemeralClaudeConfigDir, hasClaudeConfigAuth } from '../../integration/claude/p0-b-support.mjs'
 import {
   EvidenceValidationError,
   writeMissingCredentialsEvidence,
@@ -13,7 +12,7 @@ import {
   type WrittenProbeEvidence,
 } from '../support/index.js'
 
-export { EvidenceValidationError }
+export { EvidenceValidationError, createEphemeralClaudeConfigDir, hasClaudeConfigAuth }
 
 /** Default pinned Claude model used by L3 probes. */
 export const CLAUDE_PROBE_MODEL = 'claude-haiku-4-5-20251001' as const
@@ -52,53 +51,6 @@ const CLAUDE_EXTRA_REDACTION_PATTERNS: readonly RegExp[] = [
   /Bearer\s+(?!<REDACTED_)[A-Za-z0-9._\-+/=]+/gi,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
 ]
-
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
-function hasValidCredentialsJson(filePath: string): boolean {
-  if (!existsSync(filePath)) return false
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
-    for (const key of ['accessToken', 'apiKey', 'token', 'oauthToken']) {
-      if (hasNonEmptyString(parsed[key])) return true
-    }
-    const oauth = parsed['claudeAiOauth']
-    if (oauth !== null && typeof oauth === 'object' && !Array.isArray(oauth)) {
-      const oauthObj = oauth as Record<string, unknown>
-      if (hasNonEmptyString(oauthObj['accessToken']) || hasNonEmptyString(oauthObj['refreshToken'])) return true
-    }
-  } catch {
-    return false
-  }
-  return false
-}
-
-/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir or `{}`). */
-export function hasClaudeConfigAuth(configDir: string): boolean {
-  if (!existsSync(configDir)) return false
-  for (const credFile of ['.credentials.json', 'credentials.json']) {
-    if (hasValidCredentialsJson(join(configDir, credFile))) return true
-  }
-  const settingsPath = join(configDir, 'settings.json')
-  if (!existsSync(settingsPath)) return false
-  try {
-    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>
-    if (hasNonEmptyString(parsed['apiKeyHelper'])) return true
-    const env = parsed['env']
-    if (env !== null && typeof env === 'object') {
-      const envObj = env as Record<string, unknown>
-      if (hasNonEmptyString(envObj['ANTHROPIC_API_KEY']) || hasNonEmptyString(envObj['ANTHROPIC_AUTH_TOKEN'])) {
-        return true
-      }
-    }
-  } catch {
-    return false
-  }
-  return false
-}
 
 function readTrimmedEnv(baseEnv: Readonly<Record<string, string | undefined>>, key: string): string {
   const raw = baseEnv[key]

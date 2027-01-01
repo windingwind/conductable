@@ -5,7 +5,7 @@
  * redaction, and staged trace writing (ignored artifacts/tmp by default; promoted on request).
  */
 import { createRequire } from 'node:module'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,26 +33,80 @@ export async function loadPinnedSdk() {
   return { sdk, z }
 }
 
+function hasNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function hasValidCredentialsJson(filePath) {
+  if (!existsSync(filePath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    for (const key of ['accessToken', 'apiKey', 'token', 'oauthToken']) {
+      if (hasNonEmptyString(parsed[key])) return true
+    }
+    const oauth = parsed['claudeAiOauth']
+    if (oauth !== null && typeof oauth === 'object' && !Array.isArray(oauth)) {
+      if (hasNonEmptyString(oauth['accessToken']) || hasNonEmptyString(oauth['refreshToken'])) return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir or `{}`). */
+export function hasClaudeConfigAuth(configDir) {
+  if (!hasNonEmptyString(configDir) || !existsSync(configDir)) return false
+  for (const credFile of ['.credentials.json', 'credentials.json']) {
+    if (hasValidCredentialsJson(join(configDir, credFile))) return true
+  }
+  const settingsPath = join(configDir, 'settings.json')
+  if (!existsSync(settingsPath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    if (hasNonEmptyString(parsed['apiKeyHelper'])) return true
+    const env = parsed['env']
+    if (env !== null && typeof env === 'object') {
+      if (hasNonEmptyString(env['ANTHROPIC_API_KEY']) || hasNonEmptyString(env['ANTHROPIC_AUTH_TOKEN'])) {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Creates an isolated mode-0700 writable config directory for API-key-only runs (never under HOME). */
+export function createEphemeralClaudeConfigDir(parentDir = join(TMP_ROOT, 'ephemeral-config')) {
+  mkdirSync(parentDir, { recursive: true })
+  const dir = mkdtempSync(join(parentDir, 'claude-cfg-'))
+  chmodSync(dir, 0o700)
+  return dir
+}
+
 /**
  * Build subprocess env from explicit Claude auth env vars only (`ANTHROPIC_API_KEY`,
  * `CLAUDE_CONFIG_DIR`, or `CONDUCTABLE_TEST_CLAUDE_HOME`). Never derives a default path under HOME.
+ * In API-key-only mode, allocates an isolated writable config dir so prompt-less `create()` and
+ * restart children share session storage without touching HOME.
  */
-export function prepareProbeEnv(baseEnv = process.env) {
+export function prepareProbeEnv(baseEnv = process.env, options = {}) {
   const apiKey = typeof baseEnv.ANTHROPIC_API_KEY === 'string' ? baseEnv.ANTHROPIC_API_KEY.trim() : ''
-  const configDir =
+  const explicitConfigDir =
     (typeof baseEnv.CLAUDE_CONFIG_DIR === 'string' ? baseEnv.CLAUDE_CONFIG_DIR.trim() : '') ||
     (typeof baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME === 'string' ? baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME.trim() : '')
-  if (!apiKey && !configDir) {
+  if (!apiKey && !explicitConfigDir) {
     throw new Error(
       'Missing Claude credentials: set ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME (a dedicated Claude config dir).',
     )
   }
-  const env = { ...baseEnv }
-  if (configDir) {
-    env.CLAUDE_CONFIG_DIR = configDir
-    if (baseEnv === process.env && !process.env.CLAUDE_CONFIG_DIR) {
-      process.env.CLAUDE_CONFIG_DIR = configDir
-    }
+  const configDir = explicitConfigDir || createEphemeralClaudeConfigDir(options.ephemeralParentDir)
+  const env = { ...baseEnv, CLAUDE_CONFIG_DIR: configDir }
+  if (baseEnv === process.env && !process.env.CLAUDE_CONFIG_DIR) {
+    process.env.CLAUDE_CONFIG_DIR = configDir
   }
   return env
 }

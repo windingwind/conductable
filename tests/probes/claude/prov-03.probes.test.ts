@@ -22,6 +22,7 @@ import {
 import {
   CLAUDE_PROBE_MODEL,
   EvidenceValidationError,
+  createEphemeralClaudeConfigDir,
   resolveClaudeProbeAuth,
   writeClaudeMissingCredentialsEvidence,
   writeClaudeProbeEvidence,
@@ -38,9 +39,13 @@ function makeProbeWorkspace(label: string): string {
   return dir
 }
 
+function resolveRunConfigDir(workspace: string, configDir: string | null): string {
+  return configDir ?? createEphemeralClaudeConfigDir(workspace)
+}
+
 function makeProvider(workspace: string, configDir: string | null): ClaudeRuntimeProvider {
   return createClaudeProvider({
-    ...(configDir ? { configDir } : {}),
+    configDir: resolveRunConfigDir(workspace, configDir),
     defaultWorkspace: { rootPath: workspace },
     model: CLAUDE_PROBE_MODEL,
     settingSources: ['user', 'project'],
@@ -465,7 +470,8 @@ describe('PROV-03 L3 real Claude probes', () => {
       return
     }
     const workspace = makeProbeWorkspace('reserved-restart')
-    const provider = makeProvider(workspace, auth.configDir)
+    const configDir = resolveRunConfigDir(workspace, auth.configDir)
+    const provider = makeProvider(workspace, configDir)
     try {
       const created = await provider.create({
         requestId: asRequestId('l3-resv-create'),
@@ -478,7 +484,7 @@ describe('PROV-03 L3 real Claude probes', () => {
 
       const childResult = await runRestartChild({
         mode: 'reserved-promote',
-        configDir: auth.configDir,
+        configDir,
         workspace,
         model: CLAUDE_PROBE_MODEL,
         nativeId: ref.nativeId,
@@ -509,7 +515,8 @@ describe('PROV-03 L3 real Claude probes', () => {
     }
     const secret = `CW-${randomBytes(3).toString('hex').toUpperCase()}`
     const workspace = makeProbeWorkspace('memory-restart')
-    const provider = makeProvider(workspace, auth.configDir)
+    const configDir = resolveRunConfigDir(workspace, auth.configDir)
+    const provider = makeProvider(workspace, configDir)
     try {
       const created = await provider.create({
         requestId: asRequestId('l3-mem-create'),
@@ -526,7 +533,7 @@ describe('PROV-03 L3 real Claude probes', () => {
 
       const childResult = await runRestartChild({
         mode: 'recall-after-restart',
-        configDir: auth.configDir,
+        configDir,
         workspace,
         model: CLAUDE_PROBE_MODEL,
         nativeId: ref.nativeId,

@@ -11,7 +11,7 @@
  *   node tests/integration/claude/prov-03-smoke.mjs [--promote-traces]
  */
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { asRequestId } from '../../../packages/api-v1/lib/common/index.js'
@@ -285,7 +285,23 @@ function spawnRestartChild(entryPath, ws, nativeId, sessionId, beforeCount, env)
 /** Runs the real PROV-03 smoke test (incl. interrupt & real child-process restart). */
 export async function runProv03Smoke(options = {}) {
   const promoteTraces = options.promoteTraces === true
+  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const createdEphemeral =
+    !(typeof prevConfigDir === 'string' && prevConfigDir.trim().length > 0) &&
+    !(typeof process.env.CONDUCTABLE_TEST_CLAUDE_HOME === 'string' && process.env.CONDUCTABLE_TEST_CLAUDE_HOME.trim().length > 0)
   const env = prepareProbeEnv()
+  try {
+    return await executeProv03Smoke(env, promoteTraces)
+  } finally {
+    if (createdEphemeral) {
+      if (env.CLAUDE_CONFIG_DIR) rmSync(env.CLAUDE_CONFIG_DIR, { recursive: true, force: true })
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+    }
+  }
+}
+
+async function executeProv03Smoke(env, promoteTraces) {
   const { sdk } = await loadPinnedSdk()
   const ws = createSmokeWorkspace()
   const allowFile = resolve(ws, 'smoke-approved.txt')

@@ -5,8 +5,8 @@
  * scoped SDK MCP tool, digest-bound approve/deny with receipt checks, real interrupt, and real
  * separate-process restart with non-trivial recall. Never touches `~/.dsh`.
  */
-import { existsSync } from 'node:fs'
 import { CLAUDE_RUNTIME_VERSION } from '../../packages/provider-claude/lib/index.js'
+import { hasClaudeConfigAuth } from '../integration/claude/p0-b-support.mjs'
 import { runProv03Smoke } from '../integration/claude/prov-03-smoke.mjs'
 
 /** Requirement covered by this smoke driver. */
@@ -20,7 +20,7 @@ export async function run() {
   const apiKey = process.env['ANTHROPIC_API_KEY']?.trim() ?? ''
   const configDir =
     process.env['CLAUDE_CONFIG_DIR']?.trim() || process.env['CONDUCTABLE_TEST_CLAUDE_HOME']?.trim() || ''
-  const hasCreds = apiKey.length > 0 || (configDir.length > 0 && existsSync(configDir))
+  const hasCreds = apiKey.length > 0 || (configDir.length > 0 && hasClaudeConfigAuth(configDir))
   if (!hasCreds) {
     return {
       status: 'NOT_VERIFIED',
