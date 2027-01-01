@@ -35,8 +35,11 @@ import {
   type WrittenProbeEvidence,
 } from '../support/index.js'
 
-/** Expected dedicated test Codex home path (never `~/.codex`). */
-export const DEFAULT_TEST_CODEX_HOME = '/Volumes/xyw/deepseek-harness/test-homes/codex'
+/**
+ * Conventional location of the dedicated test Codex home, shown in NOT_VERIFIED reasons (never
+ * `~/.codex`). Probes never fall back to it: `CONDUCTABLE_TEST_CODEX_HOME` must be set explicitly.
+ */
+export const DEFAULT_TEST_CODEX_HOME = '<workspace>/test-homes/codex'
 
 /** Exact pinned Codex CLI version required for L3 verification. */
 export const PINNED_CODEX_VERSION = 'codex-cli 0.180.0'
