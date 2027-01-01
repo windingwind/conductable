@@ -480,8 +480,14 @@ class DecisionRuntime {
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
-    const session = this.resolveSessionClient?.(principal)
-    if (session && this.repo.getApplyCorrelation(current.id)) {
+    const needsReconcile =
+      (current.applyState === 'pending' || current.applyState === 'in-doubt') &&
+      this.repo.getApplyCorrelation(current.id) !== undefined
+    if (needsReconcile) {
+      const session = this.resolveSessionClient?.(principal)
+      if (!session) {
+        return fail(conductableError('UNAVAILABLE', 'Session client is unavailable for decision reconciliation'))
+      }
       const reconciled = await reconcileApplyForDecision(this.applyCtx(), current.id, { principal, session })
       if (!reconciled.ok) return reconciled
     }
