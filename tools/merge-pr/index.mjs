@@ -19,8 +19,18 @@
  * Zero external dependencies; git/gh are injectable for deterministic unit testing.
  */
 import { execFileSync } from 'node:child_process'
+import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
+
+export { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR }
 
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
+const DEFAULT_CI_TIMEOUT_MS = 45 * 60_000
+const DEFAULT_CI_POLL_MS = 15_000
+const DEFAULT_LOCK_TIMEOUT_MS = 90 * 60_000
+const DEFAULT_LOCK_POLL_MS = 5_000
+const DEFAULT_UPDATE_TIMEOUT_MS = 60_000
+const DEFAULT_UPDATE_POLL_MS = 2_000
+const PENDING_CHECK_OUTCOMES = new Set(['', 'QUEUED', 'IN_PROGRESS', 'PENDING', 'WAITING', 'REQUESTED', 'EXPECTED'])
 const COORDINATOR_ONLY_FILES = new Set(['tests/pending-gates.json', 'tests/suites.json'])
 const COORDINATOR_ONLY_PREFIXES = [
   '.github/',
@@ -100,25 +110,39 @@ export function hasUnresolvedNeed(pr) {
 }
 
 /**
- * Returns true if every non-skipped check is `SUCCESS` and required checks (`checks`, `host`) passed.
+ * Evaluates PR status checks, separating terminal failures from still-pending checks.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
- * @returns {{ ok: boolean, missing: string[], failing: string[] }}
+ * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
 export function evaluateChecks(checks) {
   const succeeded = new Set()
-  const failing = []
+  const failed = []
+  const pending = []
   for (const check of checks ?? []) {
     const name = String(check.name || check.context || 'unknown')
-    const outcome = String(check.conclusion || check.status || 'PENDING').toUpperCase()
+    const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
+    const status = String(check.status ?? '').trim().toUpperCase()
+    const outcome = conclusion || status || 'PENDING'
     if (outcome === 'SUCCESS') {
       succeeded.add(name)
       continue
     }
     if (outcome === 'SKIPPED' && name === 'main-via-pr') continue
-    failing.push(`${name}:${outcome || 'PENDING'}`)
+    if ((!conclusion && PENDING_CHECK_OUTCOMES.has(status)) || PENDING_CHECK_OUTCOMES.has(outcome)) {
+      pending.push(`${name}:${outcome || 'PENDING'}`)
+    } else {
+      failed.push(`${name}:${outcome}`)
+    }
   }
   const missing = REQUIRED_CHECKS.filter((req) => !succeeded.has(req))
-  return { ok: failing.length === 0 && missing.length === 0, missing, failing }
+  const failing = [...failed, ...pending]
+  return {
+    ok: failed.length === 0 && pending.length === 0 && missing.length === 0,
+    missing,
+    failed,
+    pending,
+    failing,
+  }
 }
 
 /** @param {{ state?: string, body?: string }} review @returns {'approve' | 'request-changes' | 'comment'} */
@@ -466,27 +490,126 @@ export function createLiveAdapter({ repo, baseBranch }) {
 }
 
 /**
- * Runs all guarded self-merge checks and merges (or updates branch / refuses).
+ * Validates static PR guards (state, base branch, merge conflicts, ownership unless `--coordinator`,
+ * unresolved `NEED:`). Returns a refusal result or null when all static guards pass.
+ * @param {{
+ *   pr: any,
+ *   prNumber: number,
+ *   baseBranch: string,
+ *   coordinator: boolean,
+ *   confirmNeedsResolved: boolean,
+ * }} ctx
+ */
+function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved }) {
+  if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
+    return { ok: false, action: /** @type {const} */ ('refused'), message: `PR #${prNumber} is ${pr.state}, not OPEN` }
+  }
+  if (pr.baseRefName !== baseBranch) {
+    return {
+      ok: false,
+      action: /** @type {const} */ ('refused'),
+      message: `PR #${prNumber} targets ${pr.baseRefName}, not ${baseBranch}`,
+      headRefOid: pr.headRefOid,
+    }
+  }
+  if (pr.mergeable === 'CONFLICTING') {
+    return {
+      ok: false,
+      action: /** @type {const} */ ('refused'),
+      message: `PR #${prNumber} has merge conflicts`,
+      headRefOid: pr.headRefOid,
+    }
+  }
+
+  if (!coordinator) {
+    const coordFiles = findCoordinatorOnlyFiles(pr.files)
+    if (coordFiles.length > 0) {
+      return {
+        ok: false,
+        action: /** @type {const} */ ('refused'),
+        message: `coordinator merge required (protected files changed: ${coordFiles.join(', ')})`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), pr.files)
+    if (!ownership.ok) {
+      const reason = ownership.unknownLane
+        ? `unknown lane branch "${pr.headRefName}" (cannot verify lane ownership for self-merge)`
+        : `lane ownership violation on ${pr.headRefName} (out-of-scope files: ${ownership.outOfScope.join(', ')})`
+      return {
+        ok: false,
+        action: /** @type {const} */ ('refused'),
+        message: reason,
+        headRefOid: pr.headRefOid,
+      }
+    }
+  }
+
+  if (!confirmNeedsResolved && hasUnresolvedNeed(pr)) {
+    return {
+      ok: false,
+      action: /** @type {const} */ ('refused'),
+      message: `unresolved NEED: found in PR #${prNumber} body/comments (re-run with --confirm-needs-resolved once coordinator resolves it)`,
+      headRefOid: pr.headRefOid,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Runs the guarded merge train for PR `<prNumber>`:
+ * - On `--dry-run`: runs all guards once without taking the lock or mutating remote state.
+ * - On live run: acquires the machine-wide FIFO merge-train lock, pre-checks guards/verdicts,
+ *   updates the branch if behind `origin/<baseBranch>`, polls CI on that head (up to 45 min),
+ *   aborts immediately on any failed check, re-checks up-to-date/verdicts/ownership/CI,
+ *   merges with `--match-head-commit`, and releases the lock in `finally`.
+ *
  * @param {{
  *   prNumber: number,
  *   dryRun?: boolean,
+ *   coordinator?: boolean,
  *   confirmNeedsResolved?: boolean,
  *   repo?: string,
  *   baseBranch?: string,
- *   adapter?: ReturnType<typeof createLiveAdapter>
+ *   lockDir?: string,
+ *   lockTimeoutMs?: number,
+ *   lockPollMs?: number,
+ *   ciTimeoutMs?: number,
+ *   ciPollMs?: number,
+ *   updateTimeoutMs?: number,
+ *   updatePollMs?: number,
+ *   now?: () => number,
+ *   sleep?: (ms: number) => Promise<void>,
+ *   log?: (message: string) => void,
+ *   acquireLock?: typeof acquireTrainLock,
+ *   adapter?: ReturnType<typeof createLiveAdapter>,
  * }} options
- * @returns {{ ok: boolean, action: 'merged' | 'dry-run-merge' | 'updated' | 'refused', message: string, headRefOid?: string }}
+ * @returns {Promise<{ ok: boolean, action: 'merged' | 'dry-run-merge' | 'updated' | 'refused', message: string, headRefOid?: string }>}
  */
-export function runMergePr(options) {
+export async function runMergePr(options) {
   const {
     prNumber,
     dryRun = false,
+    coordinator = false,
     confirmNeedsResolved = false,
     repo = 'windingwind/conductable',
     baseBranch = AUTHORIZED_SELF_MERGE_BASE,
+    lockDir = process.env.CONDUCTABLE_MERGE_TRAIN_LOCK || DEFAULT_TRAIN_LOCK_DIR,
+    lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    lockPollMs = DEFAULT_LOCK_POLL_MS,
+    ciTimeoutMs = DEFAULT_CI_TIMEOUT_MS,
+    ciPollMs = DEFAULT_CI_POLL_MS,
+    updateTimeoutMs = DEFAULT_UPDATE_TIMEOUT_MS,
+    updatePollMs = DEFAULT_UPDATE_POLL_MS,
+    now = Date.now,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    log = (message) => console.error(message),
+    acquireLock = acquireTrainLock,
   } = options
 
-  if (baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
+  if (!coordinator && baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
     return {
       ok: false,
       action: 'refused',
@@ -497,99 +620,46 @@ export function runMergePr(options) {
   const adapter = options.adapter ?? createLiveAdapter({ repo, baseBranch })
   const baseRef = `origin/${baseBranch}`
 
-  adapter.fetch(prNumber)
-  const pr = adapter.viewPr(prNumber)
-
-  if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
-    return { ok: false, action: 'refused', message: `PR #${prNumber} is ${pr.state}, not OPEN` }
-  }
-  if (pr.baseRefName !== AUTHORIZED_SELF_MERGE_BASE) {
-    return {
-      ok: false,
-      action: 'refused',
-      message: `coordinator merge required (PR #${prNumber} targets ${pr.baseRefName}, not ${AUTHORIZED_SELF_MERGE_BASE})`,
-      headRefOid: pr.headRefOid,
-    }
-  }
-  if (pr.mergeable === 'CONFLICTING') {
-    return { ok: false, action: 'refused', message: `PR #${prNumber} has merge conflicts` }
-  }
-
-  // (4a) Coordinator-only files check
-  const coordFiles = findCoordinatorOnlyFiles(pr.files)
-  if (coordFiles.length > 0) {
-    return {
-      ok: false,
-      action: 'refused',
-      message: `coordinator merge required (protected files changed: ${coordFiles.join(', ')})`,
-      headRefOid: pr.headRefOid,
-    }
-  }
-
-  // (4b) Lane branch recognition + ownership check
-  const ownership = checkLaneOwnership(String(pr.headRefName ?? ''), pr.files)
-  if (!ownership.ok) {
-    const reason = ownership.unknownLane
-      ? `unknown lane branch "${pr.headRefName}" (cannot verify lane ownership for self-merge)`
-      : `lane ownership violation on ${pr.headRefName} (out-of-scope files: ${ownership.outOfScope.join(', ')})`
-    return {
-      ok: false,
-      action: 'refused',
-      message: reason,
-      headRefOid: pr.headRefOid,
-    }
-  }
-
-  // (4c) Unresolved NEED: check
-  if (!confirmNeedsResolved && hasUnresolvedNeed(pr)) {
-    return {
-      ok: false,
-      action: 'refused',
-      message: `unresolved NEED: found in PR #${prNumber} body/comments (re-run with --confirm-needs-resolved once coordinator resolves it)`,
-      headRefOid: pr.headRefOid,
-    }
-  }
-
-  // (1) Up to date with origin/integration/m2
-  if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
-    if (!dryRun) {
-      adapter.updateBranch(prNumber)
-    }
-    return {
-      ok: false,
-      action: 'updated',
-      message: dryRun ? 'behind origin/integration/m2 (dry-run: would run gh pr update-branch)' : 'updated, wait for CI',
-      headRefOid: pr.headRefOid,
-    }
-  }
-
-  // (2) Every required check on head is SUCCESS
-  const checkResult = evaluateChecks(pr.checks)
-  if (!checkResult.ok) {
-    const parts = []
-    if (checkResult.missing.length > 0) parts.push(`missing=[${checkResult.missing.join(', ')}]`)
-    if (checkResult.failing.length > 0) parts.push(`non-success=[${checkResult.failing.join(', ')}]`)
-    return {
-      ok: false,
-      action: 'refused',
-      message: `checks not green on ${pr.headRefOid.slice(0, 7)}: ${parts.join('; ')}`,
-      headRefOid: pr.headRefOid,
-    }
-  }
-
-  // (3) Latest reviewer verdicts (reviews + VERDICT: comments) with conflict-free-merge exception
-  const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-  const verdictResult = evaluateVerdicts(pr, acceptedHeads)
-  if (!verdictResult.ok) {
-    return {
-      ok: false,
-      action: 'refused',
-      message: `review gate failed on ${pr.headRefOid.slice(0, 7)}: ${verdictResult.reason}`,
-      headRefOid: pr.headRefOid,
-    }
-  }
-
   if (dryRun) {
+    adapter.fetch(prNumber)
+    const pr = adapter.viewPr(prNumber)
+    const staticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    if (staticFailure) return staticFailure
+
+    if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
+      return {
+        ok: false,
+        action: 'updated',
+        message: `behind ${baseRef} (dry-run: would acquire merge-train lock, run gh pr update-branch, and wait for CI)`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    const checkResult = evaluateChecks(pr.checks)
+    if (!checkResult.ok) {
+      const parts = []
+      if (checkResult.missing.length > 0) parts.push(`missing=[${checkResult.missing.join(', ')}]`)
+      if (checkResult.failed.length > 0) parts.push(`failed=[${checkResult.failed.join(', ')}]`)
+      if (checkResult.pending.length > 0) parts.push(`pending=[${checkResult.pending.join(', ')}]`)
+      return {
+        ok: false,
+        action: 'refused',
+        message: `checks not green on ${pr.headRefOid.slice(0, 7)}: ${parts.join('; ')}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
+    const verdictResult = evaluateVerdicts(pr, acceptedHeads)
+    if (!verdictResult.ok) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `review gate failed on ${pr.headRefOid.slice(0, 7)}: ${verdictResult.reason}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
     return {
       ok: true,
       action: 'dry-run-merge',
@@ -598,11 +668,180 @@ export function runMergePr(options) {
     }
   }
 
-  adapter.mergePr(prNumber, pr.headRefOid)
-  return {
-    ok: true,
-    action: 'merged',
-    message: `merged #${prNumber} ${pr.headRefOid.slice(0, 7)}`,
-    headRefOid: pr.headRefOid,
+  // Live merge train: acquire machine-wide FIFO lock, then update -> wait CI -> re-check -> merge -> release
+  const lock = await acquireLock({
+    label: `PR #${prNumber}`,
+    lockDir,
+    timeoutMs: lockTimeoutMs,
+    pollMs: lockPollMs,
+    now,
+    sleep,
+    log,
+  })
+
+  try {
+    adapter.fetch(prNumber)
+    let pr = adapter.viewPr(prNumber)
+
+    // Pre-check static guards and verdicts before updating or waiting for CI
+    const initialStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    if (initialStaticFailure) return initialStaticFailure
+
+    const initialAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
+    const initialVerdicts = evaluateVerdicts(pr, initialAccepted)
+    if (!initialVerdicts.ok) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `review gate failed on ${pr.headRefOid.slice(0, 7)}: ${initialVerdicts.reason}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    // (1) Update branch if behind origin/<baseBranch>
+    if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
+      const prevHead = pr.headRefOid
+      log(`[merge-train] PR #${prNumber} (${prevHead.slice(0, 7)}) is behind ${baseRef}; running gh pr update-branch`)
+      adapter.updateBranch(prNumber)
+
+      const updateDeadline = now() + updateTimeoutMs
+      for (;;) {
+        pr = adapter.viewPr(prNumber)
+        if (pr.headRefOid && pr.headRefOid !== prevHead) break
+        if (now() >= updateDeadline) {
+          return {
+            ok: false,
+            action: 'refused',
+            message: `PR #${prNumber} head did not advance after gh pr update-branch (still ${prevHead.slice(0, 7)})`,
+            headRefOid: prevHead,
+          }
+        }
+        await sleep(updatePollMs)
+      }
+
+      adapter.fetch(prNumber)
+      const postUpdateStatic = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+      if (postUpdateStatic) return postUpdateStatic
+
+      // Verify the update-branch merge carried over verdicts (conflict-free); fail fast if not
+      const postUpdateAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
+      const postUpdateVerdicts = evaluateVerdicts(pr, postUpdateAccepted)
+      if (!postUpdateVerdicts.ok) {
+        return {
+          ok: false,
+          action: 'refused',
+          message: `review gate failed after update-branch on ${pr.headRefOid.slice(0, 7)}: ${postUpdateVerdicts.reason}`,
+          headRefOid: pr.headRefOid,
+        }
+      }
+    }
+
+    // (2) Wait for CI on targetHead (poll until green, red, or timeout)
+    const targetHead = pr.headRefOid
+    const ciDeadline = now() + ciTimeoutMs
+    let lastCiStatus = ''
+    for (;;) {
+      if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
+        return {
+          ok: false,
+          action: 'refused',
+          message: `PR #${prNumber} became ${pr.state} while waiting for CI`,
+          headRefOid: targetHead,
+        }
+      }
+      if (pr.headRefOid !== targetHead) {
+        return {
+          ok: false,
+          action: 'refused',
+          message: `PR #${prNumber} head changed externally from ${targetHead.slice(0, 7)} to ${pr.headRefOid.slice(0, 7)} while waiting for CI`,
+          headRefOid: pr.headRefOid,
+        }
+      }
+
+      const checkResult = evaluateChecks(pr.checks)
+      if (checkResult.failed.length > 0) {
+        return {
+          ok: false,
+          action: 'refused',
+          message: `CI failed on ${targetHead.slice(0, 7)}: failed=[${checkResult.failed.join(', ')}]`,
+          headRefOid: targetHead,
+        }
+      }
+      if (checkResult.ok) break
+
+      const statusLine = `[merge-train] PR #${prNumber} waiting for CI on ${targetHead.slice(0, 7)}: pending=[${checkResult.pending.join(', ')}] missing=[${checkResult.missing.join(', ')}]`
+      if (now() >= ciDeadline) {
+        return {
+          ok: false,
+          action: 'refused',
+          message: `timed out after ${ciTimeoutMs} ms waiting for CI on ${targetHead.slice(0, 7)}: pending=[${checkResult.pending.join(', ')}] missing=[${checkResult.missing.join(', ')}]`,
+          headRefOid: targetHead,
+        }
+      }
+      if (statusLine !== lastCiStatus) {
+        log(statusLine)
+        lastCiStatus = statusLine
+      }
+      await sleep(ciPollMs)
+      pr = adapter.viewPr(prNumber)
+    }
+
+    // (3) Final re-check of up-to-date, static guards, CI, and verdicts before merging
+    adapter.fetch(prNumber)
+    pr = adapter.viewPr(prNumber)
+    const finalStaticFailure = checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved })
+    if (finalStaticFailure) return finalStaticFailure
+
+    if (pr.headRefOid !== targetHead) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `PR #${prNumber} head changed from ${targetHead.slice(0, 7)} to ${pr.headRefOid.slice(0, 7)} before merge`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+    if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `PR #${prNumber} (${pr.headRefOid.slice(0, 7)}) fell behind ${baseRef} while waiting for CI`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+    const finalChecks = evaluateChecks(pr.checks)
+    if (!finalChecks.ok) {
+      const parts = []
+      if (finalChecks.failed.length > 0) parts.push(`failed=[${finalChecks.failed.join(', ')}]`)
+      if (finalChecks.pending.length > 0) parts.push(`pending=[${finalChecks.pending.join(', ')}]`)
+      if (finalChecks.missing.length > 0) parts.push(`missing=[${finalChecks.missing.join(', ')}]`)
+      return {
+        ok: false,
+        action: 'refused',
+        message: `checks not green on ${pr.headRefOid.slice(0, 7)}: ${parts.join('; ')}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    const finalAccepted = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
+    const finalVerdicts = evaluateVerdicts(pr, finalAccepted)
+    if (!finalVerdicts.ok) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `review gate failed on ${pr.headRefOid.slice(0, 7)}: ${finalVerdicts.reason}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    // (4) Merge with --match-head-commit
+    adapter.mergePr(prNumber, pr.headRefOid)
+    return {
+      ok: true,
+      action: 'merged',
+      message: `merged #${prNumber} ${pr.headRefOid.slice(0, 7)}`,
+      headRefOid: pr.headRefOid,
+    }
+  } finally {
+    lock.release()
   }
 }

@@ -2,8 +2,11 @@
  * Unit tests for `tools/merge-pr` with stubbed git/gh adapters (zero external deps).
  */
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { runMergePr } from './index.mjs'
+import { acquireTrainLock, runMergePr } from './index.mjs'
 
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
 const MERGE_B = 'bbbbbbb000000000000000000000000000000000'
@@ -69,53 +72,345 @@ function makeStubAdapter(overrides = {}) {
 }
 
 describe('tools/merge-pr', () => {
-  it('merges cleanly when all 4 guards pass and supports --dry-run without merging', () => {
-    const dryStub = makeStubAdapter()
-    const dry = runMergePr({ prNumber: 57, dryRun: true, adapter: dryStub.adapter })
-    assert.equal(dry.ok, true)
-    assert.equal(dry.action, 'dry-run-merge')
-    assert.equal(dryStub.calls.some((c) => c[0] === 'mergePr'), false)
+  it('merges cleanly when all 4 guards pass and supports --dry-run without merging', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-basic-'))
+    const lockDir = join(tmp, 'merge-train.lock')
+    try {
+      const dryStub = makeStubAdapter()
+      const dry = await runMergePr({ prNumber: 57, dryRun: true, lockDir, adapter: dryStub.adapter })
+      assert.equal(dry.ok, true)
+      assert.equal(dry.action, 'dry-run-merge')
+      assert.equal(dryStub.calls.some((c) => c[0] === 'mergePr'), false)
 
-    const liveStub = makeStubAdapter()
-    const live = runMergePr({ prNumber: 57, dryRun: false, adapter: liveStub.adapter })
-    assert.equal(live.ok, true)
-    assert.equal(live.action, 'merged')
-    assert.deepEqual(
-      liveStub.calls.find((c) => c[0] === 'mergePr'),
-      ['mergePr', 57, HEAD_A],
-    )
+      const liveStub = makeStubAdapter()
+      const live = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        log: () => {},
+        adapter: liveStub.adapter,
+      })
+      assert.equal(live.ok, true)
+      assert.equal(live.action, 'merged')
+      assert.deepEqual(
+        liveStub.calls.find((c) => c[0] === 'mergePr'),
+        ['mergePr', 57, HEAD_A],
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
-  it('calls gh pr update-branch and exits "updated, wait for CI" when behind origin/integration/m2 (rule 1)', () => {
-    const stub = makeStubAdapter({
-      methods: {
-        isAncestor: () => false,
-      },
-    })
-    const res = runMergePr({ prNumber: 57, dryRun: false, adapter: stub.adapter })
-    assert.equal(res.ok, false)
-    assert.equal(res.action, 'updated')
-    assert.equal(res.message, 'updated, wait for CI')
-    assert.equal(stub.calls.some((c) => c[0] === 'updateBranch'), true)
-    assert.equal(stub.calls.some((c) => c[0] === 'mergePr'), false)
+  it('merge train: acquires lock, updates branch if behind, polls CI until green, re-checks, merges, and releases lock', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-train-'))
+    const lockDir = join(tmp, 'merge-train.lock')
+    let nowMs = 1_000_000
+    let updated = false
+    let pollCount = 0
+    const logs = []
+
+    try {
+      const stub = makeStubAdapter({
+        methods: {
+          isAncestor: (anc, desc) => desc === MERGE_B || anc === BASE_TIP,
+          getParents: (sha) => (sha === MERGE_B ? [HEAD_A, BASE_TIP] : []),
+          getRemergeDiff: () => '',
+          updateBranch: (n) => {
+            stub.calls.push(['updateBranch', n])
+            updated = true
+          },
+          viewPr: () => {
+            if (!updated) {
+              return {
+                number: 57,
+                state: 'OPEN',
+                baseRefName: 'integration/m2',
+                headRefName: 'lane/L10-pr-loop',
+                headRefOid: HEAD_A,
+                mergeable: 'MERGEABLE',
+                body: 'Clean PR body.',
+                files: ['tools/pr-loop/index.mjs'],
+                reviews: [
+                  {
+                    author: { login: 'dsh-codex-review4' },
+                    state: 'COMMENTED',
+                    body: 'VERDICT: APPROVE',
+                    commit: { oid: HEAD_A },
+                    submittedAt: '2027-01-01T02:00:00Z',
+                  },
+                ],
+                comments: [],
+                checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+              }
+            }
+            pollCount += 1
+            // Poll 1: no checks yet; Poll 2: host queued; Poll 3+: all green
+            const checks =
+              pollCount === 1
+                ? []
+                : pollCount === 2
+                  ? [
+                      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      { name: 'host', status: 'QUEUED', conclusion: '' },
+                    ]
+                  : [
+                      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      { name: 'host', status: 'COMPLETED', conclusion: 'SUCCESS' },
+                      { name: 'main-via-pr', status: 'COMPLETED', conclusion: 'SKIPPED' },
+                    ]
+            return {
+              number: 57,
+              state: 'OPEN',
+              baseRefName: 'integration/m2',
+              headRefName: 'lane/L10-pr-loop',
+              headRefOid: MERGE_B,
+              mergeable: 'MERGEABLE',
+              body: 'Clean PR body.',
+              files: ['tools/pr-loop/index.mjs'],
+              reviews: [
+                {
+                  author: { login: 'dsh-codex-review4' },
+                  state: 'COMMENTED',
+                  body: 'VERDICT: APPROVE',
+                  commit: { oid: HEAD_A },
+                  submittedAt: '2027-01-01T02:00:00Z',
+                },
+              ],
+              comments: [],
+              checks,
+            }
+          },
+        },
+      })
+
+      const res = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        ciPollMs: 100,
+        ciTimeoutMs: 60_000,
+        now: () => nowMs,
+        sleep: async (ms) => {
+          nowMs += ms
+        },
+        log: (m) => logs.push(m),
+        adapter: stub.adapter,
+      })
+
+      assert.equal(res.ok, true)
+      assert.equal(res.action, 'merged')
+      assert.equal(res.headRefOid, MERGE_B)
+      assert.equal(stub.calls.some((c) => c[0] === 'updateBranch'), true)
+      assert.deepEqual(
+        stub.calls.find((c) => c[0] === 'mergePr'),
+        ['mergePr', 57, MERGE_B],
+      )
+
+      // Verify lock was released by immediately acquiring it again
+      const nextLock = await acquireTrainLock({ label: 'after-merge', lockDir, log: () => {} })
+      nextLock.release()
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
-  it('refuses when required checks (checks/host) are missing or failing (rule 2)', () => {
-    const stub = makeStubAdapter({
-      pr: {
-        checks: [
-          { name: 'checks', conclusion: 'SUCCESS' },
-          { name: 'host', conclusion: 'FAILURE' },
-        ],
-      },
-    })
-    const res = runMergePr({ prNumber: 57, adapter: stub.adapter })
-    assert.equal(res.ok, false)
-    assert.equal(res.action, 'refused')
-    assert.match(res.message, /host:FAILURE/)
+  it('aborts immediately and releases lock on red CI or CI timeout (rule 2)', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-ci-fail-'))
+    const lockDir = join(tmp, 'merge-train.lock')
+    try {
+      // 1. Red CI (host:FAILURE)
+      const failStub = makeStubAdapter({
+        pr: {
+          checks: [
+            { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { name: 'host', status: 'COMPLETED', conclusion: 'FAILURE' },
+          ],
+        },
+      })
+      const failRes = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        log: () => {},
+        adapter: failStub.adapter,
+      })
+      assert.equal(failRes.ok, false)
+      assert.equal(failRes.action, 'refused')
+      assert.match(failRes.message, /host:FAILURE/)
+      assert.equal(failStub.calls.some((c) => c[0] === 'mergePr'), false)
+
+      // Verify lock was released after failure
+      const afterFail = await acquireTrainLock({ label: 'after-fail', lockDir, log: () => {} })
+      afterFail.release()
+
+      // 2. CI timeout (host stays QUEUED past ciTimeoutMs)
+      let nowMs = 5_000_000
+      const timeoutStub = makeStubAdapter({
+        pr: {
+          checks: [
+            { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { name: 'host', status: 'QUEUED', conclusion: '' },
+          ],
+        },
+      })
+      const timeoutRes = await runMergePr({
+        prNumber: 57,
+        dryRun: false,
+        lockDir,
+        ciTimeoutMs: 500,
+        ciPollMs: 200,
+        now: () => nowMs,
+        sleep: async (ms) => {
+          nowMs += ms
+        },
+        log: () => {},
+        adapter: timeoutStub.adapter,
+      })
+      assert.equal(timeoutRes.ok, false)
+      assert.equal(timeoutRes.action, 'refused')
+      assert.match(timeoutRes.message, /timed out/)
+
+      // Verify lock was released after timeout
+      const afterTimeout = await acquireTrainLock({ label: 'after-timeout', lockDir, log: () => {} })
+      afterTimeout.release()
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
-  it('honors conflict-free sync-merge exception (empty --remerge-diff) and rejects conflicted sync merges (rule 3)', () => {
+  it('enforces FIFO merge-train lock order, stale-PID takeover, and refuses foreign lock entries', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-lock-'))
+    const lockDir = join(tmp, 'merge-train.lock')
+    try {
+      // 1. FIFO ordering: holder A releases -> waiter B (t=1000) acquires before waiter C (t=2000)
+      const order = []
+      const logs = []
+      const lockA = await acquireTrainLock({
+        label: 'PR #1',
+        lockDir,
+        pid: 1001,
+        now: () => 500,
+        isAlive: () => true,
+        log: (m) => logs.push(m),
+      })
+      order.push('A-acquired')
+
+      const pB = acquireTrainLock({
+        label: 'PR #2',
+        lockDir,
+        pid: 1002,
+        now: () => 1000,
+        pollMs: 15,
+        isAlive: () => true,
+        log: (m) => logs.push(m),
+      }).then((l) => {
+        order.push('B-acquired')
+        return l
+      })
+
+      // Give B a tick to write its earlier ticket, then enqueue C with a later timestamp
+      await new Promise((r) => setTimeout(r, 10))
+      const pC = acquireTrainLock({
+        label: 'PR #3',
+        lockDir,
+        pid: 1003,
+        now: () => 2000,
+        pollMs: 15,
+        isAlive: () => true,
+        log: (m) => logs.push(m),
+      }).then((l) => {
+        order.push('C-acquired')
+        return l
+      })
+
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(logs.some((l) => l.includes('waiting for pid 1001 (PR #1')), true)
+
+      lockA.release()
+      const lockB = await pB
+      assert.deepEqual(order, ['A-acquired', 'B-acquired'])
+      lockB.release()
+      const lockC = await pC
+      assert.deepEqual(order, ['A-acquired', 'B-acquired', 'C-acquired'])
+      lockC.release()
+
+      // 2. Stale-PID takeover
+      const staleLock = await acquireTrainLock({
+        label: 'PR #99-stale',
+        lockDir,
+        pid: 99999,
+        now: () => 3000,
+        isAlive: (pid) => pid !== 99999,
+        log: () => {},
+      })
+      // Simulate crash: do NOT call staleLock.release(); next waiter takes over
+      void staleLock
+      const takeoverLogs = []
+      const lockAfterStale = await acquireTrainLock({
+        label: 'PR #100',
+        lockDir,
+        pid: 1004,
+        now: () => 4000,
+        isAlive: (pid) => pid !== 99999,
+        log: (m) => takeoverLogs.push(m),
+      })
+      assert.equal(takeoverLogs.some((l) => l.includes('took over stale lock of pid 99999')), true)
+      lockAfterStale.release()
+
+      // 3. Foreign entry in lockDir is refused and never deleted
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(join(lockDir, 'stranger.txt'), 'do not touch')
+      await assert.rejects(
+        () => acquireTrainLock({ label: 'PR #101', lockDir, log: () => {} }),
+        /not a merge-train lock, refusing to touch it/,
+      )
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('supports --coordinator to skip ONLY ownership/coordinator-file checks while keeping all other gates', async () => {
+    const gatePr = {
+      baseRefName: 'integration/m2',
+      headRefName: 'coord/update-gates',
+      files: ['.github/workflows/ci.yml', 'tests/suites.json', 'packages/api-v1/src/index.ts'],
+      reviews: [
+        {
+          author: { login: 'dsh-codex-review3' },
+          state: 'COMMENTED',
+          body: 'VERDICT: APPROVE',
+          commit: { oid: HEAD_A },
+          submittedAt: '2027-01-01T02:00:00Z',
+        },
+      ],
+    }
+
+    // Without --coordinator -> refused
+    const normalStub = makeStubAdapter({ pr: gatePr })
+    const normalRes = await runMergePr({ prNumber: 70, dryRun: true, adapter: normalStub.adapter })
+    assert.equal(normalRes.ok, false)
+    assert.match(normalRes.message, /coordinator merge/)
+
+    // With --coordinator -> allowed when up-to-date, green, approved, no NEED:
+    const coordStub = makeStubAdapter({ pr: gatePr })
+    const coordRes = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordStub.adapter })
+    assert.equal(coordRes.ok, true)
+    assert.equal(coordRes.action, 'dry-run-merge')
+
+    // With --coordinator, still refuses missing reviewer verdict!
+    const coordNoReview = makeStubAdapter({ pr: { ...gatePr, reviews: [] } })
+    const rNoRev = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordNoReview.adapter })
+    assert.equal(rNoRev.ok, false)
+    assert.match(rNoRev.message, /no-verdict/)
+
+    // With --coordinator, still refuses unresolved NEED:!
+    const coordNeed = makeStubAdapter({ pr: { ...gatePr, body: 'NEED: owner signoff' } })
+    const rNeed = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordNeed.adapter })
+    assert.equal(rNeed.ok, false)
+    assert.match(rNeed.message, /unresolved NEED:/)
+  })
+
+  it('honors conflict-free sync-merge exception (empty --remerge-diff) and rejects conflicted sync merges (rule 3)', async () => {
     const cleanMerge = makeStubAdapter({
       pr: { headRefOid: MERGE_B },
       methods: {
@@ -124,7 +419,7 @@ describe('tools/merge-pr', () => {
         isAncestor: () => true,
       },
     })
-    const okRes = runMergePr({ prNumber: 57, dryRun: true, adapter: cleanMerge.adapter })
+    const okRes = await runMergePr({ prNumber: 57, dryRun: true, adapter: cleanMerge.adapter })
     assert.equal(okRes.ok, true)
     assert.equal(okRes.action, 'dry-run-merge')
 
@@ -136,13 +431,13 @@ describe('tools/merge-pr', () => {
         isAncestor: () => true,
       },
     })
-    const badRes = runMergePr({ prNumber: 57, dryRun: true, adapter: conflictedMerge.adapter })
+    const badRes = await runMergePr({ prNumber: 57, dryRun: true, adapter: conflictedMerge.adapter })
     assert.equal(badRes.ok, false)
     assert.equal(badRes.action, 'refused')
     assert.match(badRes.message, /stale-verdict/)
   })
 
-  it('keeps asked reviewers across history and requires Codex + Claude with explicit attribution and exact SHA (Majors 2 & 3)', () => {
+  it('keeps asked reviewers across history and requires Codex + Claude with explicit attribution and exact SHA (Majors 2 & 3)', async () => {
     // (a) review3 REQUEST-CHANGES on non-equivalent parent + review4 APPROVE on head -> refused
     const droppedReviewer = makeStubAdapter({
       pr: {
@@ -164,7 +459,7 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const r1 = runMergePr({ prNumber: 57, dryRun: true, adapter: droppedReviewer.adapter })
+    const r1 = await runMergePr({ prNumber: 57, dryRun: true, adapter: droppedReviewer.adapter })
     assert.equal(r1.ok, false)
     assert.match(r1.message, /dsh-codex-review3:REQUEST-CHANGES/)
 
@@ -183,7 +478,7 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const r2 = runMergePr({ prNumber: 57, dryRun: true, adapter: missingCodex.adapter })
+    const r2 = await runMergePr({ prNumber: 57, dryRun: true, adapter: missingCodex.adapter })
     assert.equal(r2.ok, false)
     assert.match(r2.message, /dsh-codex-review3:no-verdict/)
 
@@ -200,7 +495,7 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const r3 = runMergePr({ prNumber: 57, dryRun: true, adapter: wrongShaComment.adapter })
+    const r3 = await runMergePr({ prNumber: 57, dryRun: true, adapter: wrongShaComment.adapter })
     assert.equal(r3.ok, false)
     assert.match(r3.message, /stale-verdict/)
 
@@ -227,10 +522,10 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    assert.equal(runMergePr({ prNumber: 57, dryRun: true, adapter: bothApproved.adapter }).ok, true)
+    assert.equal((await runMergePr({ prNumber: 57, dryRun: true, adapter: bothApproved.adapter })).ok, true)
   })
 
-  it('refuses coordinator-only files (incl. scripts/architecture/) and non-integration/m2 base (Major 1 & rule 4)', () => {
+  it('refuses coordinator-only files (incl. scripts/architecture/) and non-integration/m2 base (Major 1 & rule 4)', async () => {
     for (const protectedFile of [
       'tests/suites.json',
       'tests/pending-gates.json',
@@ -240,18 +535,18 @@ describe('tools/merge-pr', () => {
       'packages/api-v1/src/index.ts',
     ]) {
       const stub = makeStubAdapter({ pr: { files: [protectedFile] } })
-      const res = runMergePr({ prNumber: 57, dryRun: true, adapter: stub.adapter })
+      const res = await runMergePr({ prNumber: 57, dryRun: true, adapter: stub.adapter })
       assert.equal(res.ok, false, protectedFile)
       assert.match(res.message, /coordinator merge/, protectedFile)
     }
 
     const mainBase = makeStubAdapter({ pr: { baseRefName: 'main' } })
-    const resMain = runMergePr({ prNumber: 57, dryRun: true, baseBranch: 'main', adapter: mainBase.adapter })
+    const resMain = await runMergePr({ prNumber: 57, dryRun: true, baseBranch: 'main', adapter: mainBase.adapter })
     assert.equal(resMain.ok, false)
     assert.match(resMain.message, /coordinator merge/)
   })
 
-  it('enforces lane ownership and blocks unresolved NEED: lines unless explicitly confirmed (Major 4)', () => {
+  it('enforces lane ownership and blocks unresolved NEED: lines unless explicitly confirmed (Major 4)', async () => {
     // Out-of-ownership file on lane/L10-merge-pr
     const outOfScope = makeStubAdapter({
       pr: {
@@ -259,7 +554,7 @@ describe('tools/merge-pr', () => {
         files: ['packages/session/src/index.ts'],
       },
     })
-    const rScope = runMergePr({ prNumber: 57, dryRun: true, adapter: outOfScope.adapter })
+    const rScope = await runMergePr({ prNumber: 57, dryRun: true, adapter: outOfScope.adapter })
     assert.equal(rScope.ok, false)
     assert.match(rScope.message, /lane ownership violation/)
 
@@ -267,12 +562,12 @@ describe('tools/merge-pr', () => {
     const withNeed = makeStubAdapter({
       pr: { body: 'Summary\nNEED: coordinator decision pending' },
     })
-    const rNeed = runMergePr({ prNumber: 57, dryRun: true, adapter: withNeed.adapter })
+    const rNeed = await runMergePr({ prNumber: 57, dryRun: true, adapter: withNeed.adapter })
     assert.equal(rNeed.ok, false)
     assert.match(rNeed.message, /unresolved NEED:/)
 
     // Confirmed resolved NEED: passes
-    const rConfirmed = runMergePr({
+    const rConfirmed = await runMergePr({
       prNumber: 57,
       dryRun: true,
       confirmNeedsResolved: true,
@@ -281,7 +576,7 @@ describe('tools/merge-pr', () => {
     assert.equal(rConfirmed.ok, true)
   })
 
-  it('rejects untrusted commenter verdicts, keeps ambiguous REQUEST-CHANGES blocking, refuses unknown lanes, and allows L4 provider-dsh contract test (Round-2 Majors 1-2 + Minor)', () => {
+  it('rejects untrusted commenter verdicts, keeps ambiguous REQUEST-CHANGES blocking, refuses unknown lanes, and allows L4 provider-dsh contract test (Round-2 Majors 1-2 + Minor)', async () => {
     // 1. Unrelated user and similar-login (dsh-codex-review4-copy) VERDICT: APPROVE comments
     //    must NOT approve a single-reviewer PR; exact login dsh-codex-review4 DOES approve it.
     for (const untrustedLogin of ['unrelated-user', 'dsh-codex-review4-copy']) {
@@ -297,7 +592,7 @@ describe('tools/merge-pr', () => {
           ],
         },
       })
-      const rUntrusted = runMergePr({ prNumber: 57, dryRun: true, adapter: untrustedStub.adapter })
+      const rUntrusted = await runMergePr({ prNumber: 57, dryRun: true, adapter: untrustedStub.adapter })
       assert.equal(rUntrusted.ok, false, untrustedLogin)
       assert.match(rUntrusted.message, /no-verdict/, untrustedLogin)
     }
@@ -314,7 +609,7 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const rExact = runMergePr({ prNumber: 57, dryRun: true, adapter: exactLoginStub.adapter })
+    const rExact = await runMergePr({ prNumber: 57, dryRun: true, adapter: exactLoginStub.adapter })
     assert.equal(rExact.ok, true)
     assert.equal(rExact.action, 'dry-run-merge')
 
@@ -344,7 +639,7 @@ describe('tools/merge-pr', () => {
           ],
         },
       })
-      const rSingleCopy = runMergePr({ prNumber: 57, dryRun: true, adapter: singleCopyStub.adapter })
+      const rSingleCopy = await runMergePr({ prNumber: 57, dryRun: true, adapter: singleCopyStub.adapter })
       assert.equal(rSingleCopy.ok, false, fakeHandle)
       assert.match(rSingleCopy.message, /REQUEST-CHANGES/, fakeHandle)
     }
@@ -371,7 +666,7 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const rSingleExact = runMergePr({ prNumber: 57, dryRun: true, adapter: singleExactStub.adapter })
+    const rSingleExact = await runMergePr({ prNumber: 57, dryRun: true, adapter: singleExactStub.adapter })
     assert.equal(rSingleExact.ok, true)
     assert.equal(rSingleExact.action, 'dry-run-merge')
 
@@ -414,7 +709,7 @@ describe('tools/merge-pr', () => {
         reviews: ambiguousReviews,
       },
     })
-    const rAmbig = runMergePr({ prNumber: 57, dryRun: true, adapter: ambiguousClear.adapter })
+    const rAmbig = await runMergePr({ prNumber: 57, dryRun: true, adapter: ambiguousClear.adapter })
     assert.equal(rAmbig.ok, false)
     assert.match(rAmbig.message, /unattributed REQUEST-CHANGES/)
 
@@ -441,7 +736,7 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const rPartial = runMergePr({ prNumber: 57, dryRun: true, adapter: partialHandleReapproved.adapter })
+    const rPartial = await runMergePr({ prNumber: 57, dryRun: true, adapter: partialHandleReapproved.adapter })
     assert.equal(rPartial.ok, false)
     assert.match(rPartial.message, /unattributed REQUEST-CHANGES/)
 
@@ -468,14 +763,14 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    const rReapproved = runMergePr({ prNumber: 57, dryRun: true, adapter: explicitReapproved.adapter })
+    const rReapproved = await runMergePr({ prNumber: 57, dryRun: true, adapter: explicitReapproved.adapter })
     assert.equal(rReapproved.ok, true)
     assert.equal(rReapproved.action, 'dry-run-merge')
 
     // 3. Unknown lane number (lane/L99-other) and unrecognized branch format must be refused
     for (const badBranch of ['lane/L99-other', 'feat/random-branch']) {
       const unknownLane = makeStubAdapter({ pr: { headRefName: badBranch } })
-      const rBad = runMergePr({ prNumber: 57, dryRun: true, adapter: unknownLane.adapter })
+      const rBad = await runMergePr({ prNumber: 57, dryRun: true, adapter: unknownLane.adapter })
       assert.equal(rBad.ok, false, badBranch)
       assert.match(rBad.message, /unknown lane branch/, badBranch)
     }
@@ -496,6 +791,6 @@ describe('tools/merge-pr', () => {
         ],
       },
     })
-    assert.equal(runMergePr({ prNumber: 57, dryRun: true, adapter: l4Contract.adapter }).ok, true)
+    assert.equal((await runMergePr({ prNumber: 57, dryRun: true, adapter: l4Contract.adapter })).ok, true)
   })
 })
