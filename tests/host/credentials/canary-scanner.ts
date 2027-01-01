@@ -2,17 +2,28 @@
  * Canary secret encoder and multi-surface leak scanner for real-host credential-isolation gates
  * (`tests/host/credentials/`, R08, m6, ADR-0006, ADR-0007).
  *
- * Expands every planted or minted canary secret into raw, base64, base64url, hex (lower/upper),
- * and URL-encoded forms so encoded leaks are caught alongside raw leaks, without ever echoing
- * secret material in error messages.
+ * Expands every planted canary secret into raw, base64 (all 3 byte alignments), base64url (all 3
+ * byte alignments), hex (lower/upper), and URL-encoded forms so encoded or embedded leaks are
+ * caught alongside raw leaks, without ever echoing secret material in error messages.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 /** One encoded representation of a canary secret to search for. */
 export interface CanaryForm {
   readonly label: string
-  readonly encoding: 'raw' | 'base64' | 'base64url' | 'hex-lower' | 'hex-upper' | 'url-encoded'
+  readonly encoding:
+    | 'raw'
+    | 'base64'
+    | 'base64-shift1'
+    | 'base64-shift2'
+    | 'base64url'
+    | 'base64url-shift1'
+    | 'base64url-shift2'
+    | 'hex-lower'
+    | 'hex-upper'
+    | 'url-encoded'
   readonly needle: string
 }
 
@@ -23,7 +34,17 @@ export interface CanaryHit {
   readonly encoding: CanaryForm['encoding']
 }
 
-/** Expand a secret into all encodings scanned across DTOs, ledgers, traces, prompts, and schemas. */
+function shiftedBase64Inner(buf: Buffer, shift: 1 | 2, encoding: 'base64' | 'base64url'): string | undefined {
+  // Prepending `shift` filler bytes aligns `buf` at offset `shift mod 3`; dropping the first 4
+  // chars (3 bytes) and last 4 chars (trailing partial/padding bytes) yields the alignment-stable
+  // core substring present whenever `buf` is embedded inside a larger base64 payload.
+  const padded = Buffer.concat([Buffer.alloc(shift, 0x78), buf])
+  const encoded = padded.toString(encoding)
+  if (encoded.length <= 12) return undefined
+  return encoded.slice(4, -4)
+}
+
+/** Expand a secret into all encodings scanned across DTOs, ledgers, traces, prompts, schemas, and files. */
 export function expandCanaryForms(label: string, secret: string): readonly CanaryForm[] {
   if (secret.length === 0) return []
   const buf = Buffer.from(secret, 'utf8')
@@ -34,6 +55,12 @@ export function expandCanaryForms(label: string, secret: string): readonly Canar
     { label, encoding: 'hex-lower', needle: buf.toString('hex') },
     { label, encoding: 'hex-upper', needle: buf.toString('hex').toUpperCase() },
   ]
+  for (const shift of [1, 2] as const) {
+    const b64 = shiftedBase64Inner(buf, shift, 'base64')
+    if (b64) forms.push({ label, encoding: `base64-shift${shift}`, needle: b64 })
+    const b64u = shiftedBase64Inner(buf, shift, 'base64url')
+    if (b64u) forms.push({ label, encoding: `base64url-shift${shift}`, needle: b64u })
+  }
   const urlEncoded = encodeURIComponent(secret)
   if (urlEncoded !== secret) {
     forms.push({ label, encoding: 'url-encoded', needle: urlEncoded })
@@ -83,6 +110,44 @@ export function dumpSqliteForScan(dbPath: string): string {
   } finally {
     db.close()
   }
+}
+
+/**
+ * Recursively walk `rootDir` and scan every regular file (excluding `excludePaths`), dumping
+ * `*.sqlite`/`*.db` tables as JSON and scanning raw file bytes as UTF-8/latin1 text.
+ */
+export function walkAndScanDirectory(
+  rootDir: string,
+  excludePaths: readonly string[],
+  forms: readonly CanaryForm[],
+): { readonly scannedFiles: readonly string[]; readonly hits: readonly CanaryHit[] } {
+  const excluded = new Set(excludePaths.map(p => resolve(p)))
+  const scannedFiles: string[] = []
+  const hits: CanaryHit[] = []
+
+  const visit = (dir: string): void => {
+    if (!existsSync(dir)) return
+    for (const entry of readdirSync(dir)) {
+      const fullPath = join(dir, entry)
+      const resolvedPath = resolve(fullPath)
+      if (excluded.has(resolvedPath)) continue
+      const st = statSync(fullPath)
+      if (st.isDirectory()) {
+        visit(fullPath)
+      } else if (st.isFile()) {
+        const rel = relative(rootDir, fullPath)
+        scannedFiles.push(rel)
+        if (fullPath.endsWith('.sqlite') || fullPath.endsWith('.db')) {
+          hits.push(...scanStringForCanaries(`sqlite:${rel}`, dumpSqliteForScan(fullPath), forms))
+        }
+        const rawText = readFileSync(fullPath, 'utf8')
+        hits.push(...scanStringForCanaries(`file:${rel}`, rawText, forms))
+      }
+    }
+  }
+
+  visit(rootDir)
+  return { scannedFiles, hits }
 }
 
 /** Throw a descriptive error (without secret values) if any canary hit was detected. */

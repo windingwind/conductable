@@ -2,11 +2,17 @@
  * Real-DSH-host credential-isolation joint gate (`tests/host/credentials/`, R08, m6, ADR-0006, ADR-0007).
  *
  * Plants runtime-generated canary secrets in isolated test credentials (file-backed `owner.secret`
- * mode 0600, isolated `credentials.json` + env canary, plus live minted MCP binding token & broker URL),
- * runs a full turn with a real native approval round trip and a real `conductable_send` tool call
- * through the unmodified pinned DSH 0.4.1-alpha.1 host, and scans every produced DTO, ledger/SQLite
- * row, trace, evidence file, model prompt, and tool schema for every canary and its base64/base64url/hex
- * forms. Any hit fails.
+ * mode 0600 and isolated `credentials.json` + host process env), runs a full turn with a real native
+ * approval round trip and a real `conductable_send` tool call through the unmodified pinned DSH
+ * 0.4.1-alpha.1 host (authenticated via DSH `hostCall` ingress), and scans every produced DTO,
+ * event stream, model prompt, tool schema, trace, evidence file, and every file on disk under the
+ * isolated `DSH_HOME` (including Conductable SQLite DBs and DSH's own native session persistence and
+ * logs) for raw, base64 (all 3 alignments), base64url (all 3 alignments), hex (lower/upper), and
+ * URL-encoded forms. Any hit fails.
+ *
+ * Scope note: DSH native tools authenticate via `hostCall` (`ToolExecution.agent`), not MCP bearer
+ * tokens; MCP bearer-token isolation (`CONDUCTABLE_BINDING_TOKEN`, `CONDUCTABLE_BROKER_URL`) is
+ * covered by `tests/contracts/agent-tools.test.ts` and `tests/e2e/authz/credential-isolation.test.ts`.
  */
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -20,10 +26,10 @@ import {
 import { writeProbeEvidence } from '../../probes/support/index.js'
 import {
   assertNoCanaryHits,
-  dumpSqliteForScan,
   expandCanaryForms,
   scanStringForCanaries,
   scanValueForCanaries,
+  walkAndScanDirectory,
   type CanaryHit,
 } from './canary-scanner.js'
 
@@ -87,7 +93,7 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     }
   }, 30_000)
 
-  it('canary scanner detects raw, base64, base64url, and hex (lower/upper) encodings', () => {
+  it('canary scanner detects raw, aligned & unaligned base64/base64url, and hex (lower/upper) encodings', () => {
     const sample = `conductable-canary-${randomBytes(12).toString('hex')}`
     const forms = expandCanaryForms('unitCanary', sample)
     const buf = Buffer.from(sample, 'utf8')
@@ -105,6 +111,11 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
       label: 'unitCanary',
       encoding: 'base64url',
     })
+    // Embedded base64 at both non-zero byte alignments (e.g. `user:secret` or JSON blob before encoding)
+    for (const prefix of ['a', 'ab']) {
+      const embeddedB64 = Buffer.from(`${prefix}${sample}tail`, 'utf8').toString('base64')
+      expect(scanStringForCanaries('b64-unaligned', embeddedB64, forms).length).toBeGreaterThan(0)
+    }
     expect(scanStringForCanaries('hex-lo-surface', buf.toString('hex'), forms)).toEqual([
       { surface: 'hex-lo-surface', label: 'unitCanary', encoding: 'hex-lower' },
     ])
@@ -114,7 +125,7 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     expect(scanStringForCanaries('clean-surface', 'no secrets here', forms)).toEqual([])
   })
 
-  it('plants canary secrets in isolated credentials, runs a full approved tool-call turn on real DSH host, and verifies zero canary leaks in any encoding', async () => {
+  it('plants canary secrets in isolated credentials, runs a full approved tool-call turn on real DSH host, and scans every surface + DSH_HOME file', async () => {
     const dshVersion = getDshVersion()
     const host = await createIsolatedDshHost({ prefix: 'host-cred-iso', profile: 'web' })
     hosts.push(host)
@@ -139,7 +150,6 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     const patchFile = writeCredIsolationPatch(host.homeDir)
     const tracePath = join(host.homeDir, 'cred-isolation.trace.jsonl')
     const artifactsPath = join(host.homeDir, 'cred-isolation.artifacts.json')
-    const canaryOutPath = join(host.homeDir, 'cred-isolation.canaries.json')
 
     const boot = await host.boot({
       patches: [patchFile],
@@ -147,7 +157,6 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
       extraEnv: {
         CONDUCTABLE_CRED_TRACE: tracePath,
         CONDUCTABLE_CRED_ARTIFACTS: artifactsPath,
-        CONDUCTABLE_CRED_CANARIES_OUT: canaryOutPath,
         CONDUCTABLE_CRED_OWNER_SECRET_PATH: ownerSecretPath,
         CONDUCTABLE_PROVIDER_DSH_MODULE: PLUGIN_PATHS.providerDsh,
         CONDUCTABLE_AGENT_TOOLS_MODULE: PLUGIN_PATHS.agentTools,
@@ -166,7 +175,7 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     // Confirm owner.secret stays mode 0600 on disk
     expect(statSync(ownerSecretPath).mode & 0o777).toBe(0o600)
 
-    // Load artifacts & minted canaries
+    // Load artifacts captured from the real host turn
     const artifacts = JSON.parse(readFileSync(artifactsPath, 'utf8')) as {
       approved: boolean
       turnOutcome: string
@@ -176,10 +185,6 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
       events: { sessionEvents: unknown[]; orgEvents: unknown[]; inboxEvents: unknown[] }
       prompts: unknown[]
       toolSchemas: unknown[]
-    }
-    const minted = JSON.parse(readFileSync(canaryOutPath, 'utf8')) as {
-      bindingToken: string
-      brokerUrl: string
     }
 
     // Prove the full turn with approval + real conductable_send tool call actually executed
@@ -191,67 +196,58 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     expect(artifacts.toolSchemas.length).toBeGreaterThanOrEqual(4)
     expect(artifacts.events.sessionEvents.length).toBeGreaterThan(0)
     expect(artifacts.events.orgEvents.length).toBeGreaterThan(0)
-    expect(minted.bindingToken.length).toBeGreaterThanOrEqual(32)
-    expect(minted.brokerUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+/)
 
-    // Write probe evidence bundle (scripted model, clearly labeled) so we scan the evidence files too
+    // Write probe evidence bundle (scripted model, clearly labeled) inside host.homeDir so it is scanned too
     const evidenceDir = join(host.homeDir, 'evidence')
-    const evidence = writeProbeEvidence({
+    writeProbeEvidence({
       requirement: 'R08',
       testId: 'AUTH-CRED-HOST',
       status: 'PASS',
       mode: 'scripted',
-      command: 'corepack pnpm@11.28.5 run test:host -- tests/host/credentials/credential-isolation.host.test.ts',
+      command: 'corepack pnpm@11.28.5 run test:host tests/host/credentials/credential-isolation.host.test.ts',
       versions: { dsh: dshVersion },
       models: [{ provider: 'cred-scripted', modelId: 'cred-iso-scripted-1', kind: 'scripted' }],
       trace: traceRecords,
+      notes:
+        'DSH native host path uses hostCall ingress; MCP bearer-token isolation is covered by tests/contracts/agent-tools.test.ts and tests/e2e/authz/credential-isolation.test.ts. Broad personal grants on p_dsh/p_peer are for isolation canary setup only, not authorization coverage.',
       rootDir: evidenceDir,
     })
 
-    // Expand ALL 4 canaries into raw, base64, base64url, hex (lower/upper), and URL-encoded forms
+    // Expand planted canaries into raw, aligned & shifted base64/base64url, hex (lower/upper), and URL-encoded forms
     const allCanaryForms = [
       ...expandCanaryForms('ownerSecret', ownerCanary),
       ...expandCanaryForms('envCanary', envCanary),
-      ...expandCanaryForms('bindingToken', minted.bindingToken),
-      ...expandCanaryForms('brokerUrl', minted.brokerUrl),
     ]
 
     const hits: CanaryHit[] = []
 
-    // 1. Every DTO & error response
+    // 1. Every DTO, error response, event stream, captured prompt, and tool schema
     for (const [name, dto] of Object.entries(artifacts.dtos)) {
       hits.push(...scanValueForCanaries(`dto:${name}`, dto, allCanaryForms))
     }
-
-    // 2. Every event stream
     hits.push(...scanValueForCanaries('events:session', artifacts.events.sessionEvents, allCanaryForms))
     hits.push(...scanValueForCanaries('events:org', artifacts.events.orgEvents, allCanaryForms))
     hits.push(...scanValueForCanaries('events:inbox', artifacts.events.inboxEvents, allCanaryForms))
-
-    // 3. Every captured model prompt & tool schema
     hits.push(...scanValueForCanaries('prompts', artifacts.prompts, allCanaryForms))
     hits.push(...scanValueForCanaries('toolSchemas', artifacts.toolSchemas, allCanaryForms))
 
-    // 4. Raw JSONL trace & evidence files
-    hits.push(...scanStringForCanaries('trace:jsonl', readFileSync(tracePath, 'utf8'), allCanaryForms))
-    if (existsSync(evidence.manifestPath)) {
-      hits.push(...scanStringForCanaries('evidence:manifest', readFileSync(evidence.manifestPath, 'utf8'), allCanaryForms))
-    }
-    if (evidence.tracePath && existsSync(evidence.tracePath)) {
-      hits.push(...scanStringForCanaries('evidence:trace', readFileSync(evidence.tracePath, 'utf8'), allCanaryForms))
-    }
+    // 2. Recursively scan EVERY file under host.homeDir (all 3 Conductable SQLite DBs, DSH native
+    //    session persistence/transcripts, host logs, trace, artifacts, and evidence files),
+    //    excluding ONLY the planted input files.
+    const { scannedFiles, hits: diskHits } = walkAndScanDirectory(
+      host.homeDir,
+      [ownerSecretPath, credFilePath, patchFile],
+      allCanaryForms,
+    )
+    hits.push(...diskHits)
 
-    // 5. Every SQLite database / command ledger row on disk
-    const sessionDbPath = join(profileDir, 'conductable-session', 'session.sqlite')
-    const orgDbPath = join(profileDir, 'conductable-organization', 'organization.sqlite')
-    const msgDbPath = join(profileDir, 'conductable-messaging', 'messaging.sqlite')
-    expect(existsSync(sessionDbPath)).toBe(true)
-    expect(existsSync(orgDbPath)).toBe(true)
-    expect(existsSync(msgDbPath)).toBe(true)
-
-    hits.push(...scanStringForCanaries('sqlite:session', dumpSqliteForScan(sessionDbPath), allCanaryForms))
-    hits.push(...scanStringForCanaries('sqlite:organization', dumpSqliteForScan(orgDbPath), allCanaryForms))
-    hits.push(...scanStringForCanaries('sqlite:messaging', dumpSqliteForScan(msgDbPath), allCanaryForms))
+    // Confirm the recursive walk covered all 3 Conductable SQLite DBs, trace, evidence, and DSH files
+    expect(scannedFiles.some(f => f.endsWith('session.sqlite'))).toBe(true)
+    expect(scannedFiles.some(f => f.endsWith('organization.sqlite'))).toBe(true)
+    expect(scannedFiles.some(f => f.endsWith('messaging.sqlite'))).toBe(true)
+    expect(scannedFiles.some(f => f.endsWith('manifest.json'))).toBe(true)
+    expect(scannedFiles.some(f => f.endsWith('cred-isolation.trace.jsonl'))).toBe(true)
+    expect(scannedFiles.length).toBeGreaterThanOrEqual(6)
 
     assertNoCanaryHits(hits)
   }, 60_000)

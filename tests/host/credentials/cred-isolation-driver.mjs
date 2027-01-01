@@ -4,8 +4,8 @@
  * Runs inside the unmodified pinned DSH 0.4.1-alpha.1 host with the real built `@conductable/session`,
  * `@conductable/organization`, `@conductable/messaging`, `@conductable/agent-tools`, and
  * `@conductable/provider-dsh` packages. Executes a full turn with a real native approval round trip
- * and a real `conductable_send` tool call, capturing every DTO, event, captured model prompt, and
- * tool schema for out-of-process canary scanning.
+ * and a real `conductable_send` tool call (authenticated via DSH `hostCall` ingress), capturing every
+ * DTO, event, captured model prompt, and tool schema for out-of-process canary scanning.
  */
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -62,11 +62,10 @@ async function waitFor(predicate, timeoutMs = 15_000, label = 'condition') {
 export function apply(ctx) {
   const tracePath = process.env.CONDUCTABLE_CRED_TRACE
   const artifactsPath = process.env.CONDUCTABLE_CRED_ARTIFACTS
-  const canaryOutPath = process.env.CONDUCTABLE_CRED_CANARIES_OUT
   const ownerSecretPath = process.env.CONDUCTABLE_CRED_OWNER_SECRET_PATH
   const providerDshPath = process.env.CONDUCTABLE_PROVIDER_DSH_MODULE
   const agentToolsPath = process.env.CONDUCTABLE_AGENT_TOOLS_MODULE
-  if (!tracePath || !artifactsPath || !canaryOutPath || !ownerSecretPath || !providerDshPath || !agentToolsPath) {
+  if (!tracePath || !artifactsPath || !ownerSecretPath || !providerDshPath || !agentToolsPath) {
     return
   }
 
@@ -104,7 +103,6 @@ export function apply(ctx) {
 
   const run = async () => {
     const disposers = []
-    let tempAgentTools = undefined
     try {
       const providerDshMod = await import(pathToFileURL(providerDshPath).href)
       const agentToolsMod = await import(pathToFileURL(agentToolsPath).href)
@@ -127,7 +125,8 @@ export function apply(ctx) {
       disposers.push(owner.organization.subscribe(ev => orgEvents.push(ev)))
       disposers.push(owner.messaging.subscribe({}, ev => inboxEvents.push(ev)))
 
-      // Set up participants p_dsh (agent) and p_peer (recipient)
+      // Set up participants p_dsh (agent) and p_peer (recipient).
+      // Broad '*' grants in personal are solely for this credential-isolation canary (not authz coverage).
       const commitRes = await owner.organization.command('commit', {
         requestId: 'cred-iso-org-setup',
         changes: [
@@ -177,7 +176,7 @@ export function apply(ctx) {
         ),
       )
 
-      // Wait for agent-tools async loopback startup so dshIngress & native tools are registered
+      // Wait for mounted agent-tools plugin async startup so dshIngress & native tools are registered
       await waitFor(async () => {
         const probe = await access.authenticate({
           kind: 'hostCall',
@@ -186,41 +185,6 @@ export function apply(ctx) {
         })
         return probe.ok
       }, 10_000, 'agent-tools dshIngress registration')
-
-      // Mint a real ephemeral MCP binding token through createAgentToolsRuntime to verify launch.env isolation too
-      tempAgentTools = await agentToolsMod.createAgentToolsRuntime({
-        getAccess: () => access,
-        getAuthority: () => ({
-          async resolveBinding() { return { ok: false, error: { code: 'NOT_FOUND', message: 'not bound' } } },
-          isBindingActive: () => true,
-          ownerParticipant: () => 'owner',
-          async authorize() { return { ok: true, value: undefined } },
-          onBindingInvalidated: () => () => {},
-        }),
-        bindExecutionEndpoint: async () => ({ ok: true, value: { bindingId: 'bind_temp', epoch: 1 } }),
-      })
-      const ownerPrincipal = {
-        subject: { kind: 'localOwner', participantId: 'owner' },
-        namespace: 'ns_local_owner',
-        check: () => ({ ok: true, value: undefined }),
-        authorize: async () => ({ ok: true, value: undefined }),
-        onInvalidated: () => () => {},
-      }
-      const issuedRef = await tempAgentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_dsh' })
-      if (!issuedRef.ok) throw new Error(`issueAttachmentRef failed: ${issuedRef.error.code}`)
-      const resolvedAttachment = await tempAgentTools.attachments.resolver.resolve({
-        kind: 'attachmentRef',
-        attachmentRef: issuedRef.value,
-        requester: 'ns_local_owner',
-      })
-      const mintedBindingToken = resolvedAttachment.launch.env.CONDUCTABLE_BINDING_TOKEN
-      const mintedBrokerUrl = resolvedAttachment.launch.env.CONDUCTABLE_BROKER_URL
-      // Save minted token/url separately ONLY for the test's canary scanner (never in trace/evidence)
-      writeFileSync(
-        canaryOutPath,
-        JSON.stringify({ bindingToken: mintedBindingToken, brokerUrl: mintedBrokerUrl }),
-        'utf8',
-      )
 
       // 1. Create managed DSH session through SessionClientV1
       const createRes = await owner.session.command('create', {
@@ -305,11 +269,6 @@ export function apply(ctx) {
 
       // Collect negative auth errors (must never echo secrets)
       const errWrongOwner = await access.authenticate({ kind: 'localOwner', secret: `${ownerSecret}-wrong` })
-      const errWrongToken = await access.authenticate({
-        kind: 'endpointBinding',
-        ingressId: agentToolsMod.AGENT_TOOLS_MCP_INGRESS_ID,
-        token: `${mintedBindingToken}-wrong`,
-      })
 
       const artifacts = {
         approved: true,
@@ -331,8 +290,7 @@ export function apply(ctx) {
           orgBindings: await owner.organization.query('bindings', {}),
           orgAudit: await owner.organization.query('audit', {}),
           peerInbox,
-          serializedAttachment: JSON.parse(JSON.stringify(resolvedAttachment)),
-          authErrors: [errWrongOwner, errWrongToken],
+          authErrors: [errWrongOwner],
         },
         events: {
           sessionEvents,
@@ -362,13 +320,6 @@ export function apply(ctx) {
           d()
         } catch {
           // ignore cleanup errors
-        }
-      }
-      if (tempAgentTools) {
-        try {
-          await tempAgentTools.close()
-        } catch {
-          // ignore
         }
       }
     }
