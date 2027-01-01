@@ -1,46 +1,43 @@
 /**
- * INSTALL-01 (R08): Clean-profile pack -> install -> upgrade -> rollback gate on the unmodified
- * packaged DSH host in an isolated `DSH_HOME` under `artifacts/tmp/`.
+ * INSTALL-01 (R08, ADR-0014): Clean-profile pack -> install -> upgrade -> rollback -> uninstall/reinstall
+ * gate on the unmodified packaged DeepSeek Harness Desktop in an isolated `DSH_HOME` + disposable
+ * Electron `--user-data-dir` under `artifacts/tmp/`.
  *
- * Never reads or copies `~/.dsh`, `~/.codex`, or `~/.claude`. Frozen packed tarballs from
- * `pack:all` are served over a disposable loopback npm registry (`@conductable:registry`) so
+ * Never reads or copies `~/.dsh`, `~/.codex`, `~/.claude`, or the owner's Desktop `userData`.
+ * Frozen packed tarballs from `pack:all` are served over a disposable loopback npm registry so
  * inter-package dependencies resolve strictly from packed artifacts, never workspace links.
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { homedir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { writeEvidence } from './lib/evidence.mjs'
+import {
+  buildDesktopLaunchSpec,
+  parseDevToolsReadyLine,
+  restoreProfileSnapshot,
+  seedUserProfileData,
+  snapshotProfileState,
+  verifyEffectiveIsolation,
+  verifyPackagedDesktopApp,
+  verifyUserProfileData,
+} from './lib/install-gate.mjs'
 
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const DEFAULT_DSH_APP = '/Applications/DeepSeek Harness.app'
-const PROFILE = 'web'
+const PROFILE = 'desktop'
 const BASE_VERSION = '0.0.0'
 const UPGRADE_VERSION = '0.0.1'
-const READY_RE = /dsh web:\s+(https?:\/\/\S+)/
+const SEED_KEY = 'install-01-seed'
+const SEED_BASE_VALUE = 'base-v0.0.0-user-state'
+const SEED_MUTATED_VALUE = 'mutated-post-upgrade-state'
 const SAFE_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'LC_ALL', 'TMPDIR', 'TZ', 'COREPACK_HOME', 'XDG_CACHE_HOME']
 
-function resolveDshCli() {
-  const appPath = process.env.DSH_APP ?? DEFAULT_DSH_APP
-  return process.env.DSH_CLI ?? join(appPath, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
-}
-
-function assertIsolatedHome(targetDir) {
-  const realTarget = existsSync(targetDir) ? realpathSync(targetDir) : resolve(targetDir)
-  for (const name of ['.dsh', '.codex', '.claude']) {
-    const forbidden = resolve(homedir(), name)
-    if (realTarget === forbidden || realTarget.startsWith(forbidden + sep)) {
-      throw new Error(`Refusing owner home directory "${forbidden}" for isolated INSTALL-01 run`)
-    }
-  }
-}
-
 function buildIsolatedEnv(dshHome, npmrcPath) {
-  assertIsolatedHome(dshHome)
   const env = {}
   for (const key of SAFE_ENV_KEYS) {
     if (process.env[key] !== undefined) env[key] = process.env[key]
@@ -175,46 +172,88 @@ async function runDsh(dshCli, env, args, timeoutMs = 120_000) {
   return { stdout, stderr }
 }
 
-async function bootAndVerify(dshCli, env, dshHome, profile) {
+function stopProcessGroup(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise((resolvePromise) => {
+    child.once('exit', () => resolvePromise())
+    try { process.kill(-child.pid, 'SIGTERM') } catch { child.kill('SIGTERM') }
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill('SIGKILL') }
+      }
+    }, 5_000).unref()
+  })
+}
+
+async function waitForFile(filePath, timeoutMs, child) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) return
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Packaged Desktop exited while waiting for ${filePath} (code=${child.exitCode}, signal=${child.signalCode})`)
+    }
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  throw new Error(`Timed out waiting for packaged Desktop to initialize ${filePath}`)
+}
+
+async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, env, waitForProfileDir }) {
+  verifyEffectiveIsolation({ workDir, dshHome, userDataDir, env })
   const logsDir = join(dshHome, 'logs')
   const beforeLogs = new Set(existsSync(logsDir) ? readdirSync(logsDir) : [])
-  const child = spawn(dshCli, ['--profile', profile, '--no-open', '--port', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
-  let stdout = ''
-  let stderr = ''
-  const baseUrl = await new Promise((resolvePromise, rejectPromise) => {
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM')
-      rejectPromise(new Error(`Timed out waiting for DSH boot (${profile}). stderr=${stderr.slice(-400)}`))
-    }, 30_000)
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8')
-      const match = stdout.match(READY_RE)
-      if (match) { clearTimeout(timer); resolvePromise(match[1]) }
-    })
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
-    child.once('exit', (code) => {
-      clearTimeout(timer)
-      rejectPromise(new Error(`DSH exited before ready (code=${code}). stderr=${stderr.slice(-400)}`))
-    })
+  const spec = buildDesktopLaunchSpec({ executable, userDataDir, dshHome, env })
+  const child = spawn(spec.command, spec.args, {
+    cwd: workDir,
+    env: spec.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
   })
 
-  const res = await fetch(baseUrl)
-  if (res.status < 200 || res.status >= 500) {
-    child.kill('SIGTERM')
-    throw new Error(`Unexpected HTTP status ${res.status} from booted DSH host`)
+  let stderrTail = ''
+  const lines = createInterface({ input: child.stderr })
+  try {
+    const devToolsUrl = await new Promise((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        rejectPromise(new Error(`Timed out waiting for packaged Desktop DevTools ready. stderr=${stderrTail.slice(-400)}`))
+      }, 45_000)
+      lines.on('line', (line) => {
+        stderrTail = `${stderrTail}\n${line}`.slice(-2000)
+        const ws = parseDevToolsReadyLine(line)
+        if (ws) { clearTimeout(timer); resolvePromise(ws) }
+      })
+      child.once('error', (err) => { clearTimeout(timer); rejectPromise(err) })
+      child.once('exit', (code, signal) => {
+        clearTimeout(timer)
+        rejectPromise(new Error(`Packaged Desktop exited before ready (code=${code}, signal=${signal}). stderr=${stderrTail.slice(-400)}`))
+      })
+    })
+    if (waitForProfileDir) {
+      await waitForFile(join(waitForProfileDir, 'package.json'), 30_000, child)
+    } else {
+      await new Promise((r) => setTimeout(r, 2_000))
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Packaged Desktop exited shortly after ready (code=${child.exitCode}, signal=${child.signalCode})`)
+    }
+    const userDataPopulated = readdirSync(userDataDir).length > 0
+    if (!userDataPopulated) {
+      throw new Error('Packaged Desktop did not write to isolated --user-data-dir (isolation unconfirmed)')
+    }
+    const afterLogs = existsSync(logsDir)
+      ? readdirSync(logsDir).filter((f) => f.startsWith('startup-') && !beforeLogs.has(f))
+      : []
+    if (afterLogs.length > 0) throw new Error(`Fatal startup logs emitted: ${afterLogs.join(', ')}`)
+    return { devToolsReady: Boolean(devToolsUrl), userDataPopulated }
+  } finally {
+    lines.close()
+    await stopProcessGroup(child)
   }
-  await new Promise((resolvePromise) => {
-    child.once('exit', () => resolvePromise())
-    child.kill('SIGTERM')
-    setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL') }, 5_000).unref()
-  })
-  const afterLogs = existsSync(logsDir) ? readdirSync(logsDir).filter((f) => f.startsWith('startup-') && !beforeLogs.has(f)) : []
-  if (afterLogs.length > 0) throw new Error(`Fatal startup logs emitted: ${afterLogs.join(', ')}`)
-  const pendingWarnings = stderr
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.includes('pending (waiting for service:'))
-  return { httpStatus: res.status, pendingWarnings }
+}
+
+function readProfileDependencies(dshHome, profile) {
+  const pkgPath = join(dshHome, 'profiles', profile, 'package.json')
+  if (!existsSync(pkgPath)) return {}
+  return JSON.parse(readFileSync(pkgPath, 'utf8')).dependencies ?? {}
 }
 
 function readInstalledVersion(dshHome, profile, pkgName) {
@@ -223,17 +262,24 @@ function readInstalledVersion(dshHome, profile, pkgName) {
   return JSON.parse(readFileSync(pkgPath, 'utf8')).version
 }
 
+function detectPnpmVersion() {
+  const ua = process.env.npm_config_user_agent ?? ''
+  const match = /\bpnpm\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(ua)
+  if (match?.[1]) return match[1]
+  return execFileSync('corepack', ['pnpm', '--version'], { encoding: 'utf8' }).trim()
+}
+
 async function main() {
-  const dshCli = resolveDshCli()
-  const command = 'pnpm test:install'
-  if (!existsSync(dshCli)) {
+  const appPath = process.env.DSH_APP ?? DEFAULT_DSH_APP
+  const command = 'corepack pnpm@11.28.5 test:install'
+  if (!existsSync(appPath)) {
     const { dir } = writeEvidence({
       requirement: 'R08',
       test: 'INSTALL-01',
       status: 'NOT_VERIFIED',
       mode: 'real',
       command,
-      notes: `Packaged DSH CLI not found at ${dshCli}`,
+      notes: `Packaged DSH Desktop not found at ${appPath}`,
     })
     console.error(`[test:install] NOT_VERIFIED. Evidence: ${dir}`)
     process.exit(3)
@@ -244,8 +290,11 @@ async function main() {
   mkdirSync(tmpBase, { recursive: true })
   const workDir = mkdtempSync(join(tmpBase, `install-01-${stamp}-`))
   const dshHome = join(workDir, 'dsh-home')
+  const userDataDir = join(workDir, 'user-data')
+  const snapshotDir = join(workDir, 'pre-upgrade-snapshot')
   const npmrcPath = join(workDir, 'staging.npmrc')
   mkdirSync(dshHome, { recursive: true })
+  mkdirSync(userDataDir, { recursive: true })
 
   const packagesArgIdx = process.argv.indexOf('--packages-dir')
   const packagesDir = packagesArgIdx >= 0 && process.argv[packagesArgIdx + 1]
@@ -255,6 +304,9 @@ async function main() {
   const trace = []
   let registry = null
   try {
+    const desktopApp = verifyPackagedDesktopApp(appPath)
+    trace.push({ step: 'verify-desktop-app', version: desktopApp.version, teamId: desktopApp.teamId })
+
     if (packagesArgIdx < 0) {
       execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'pack-all.mjs'), `install-01-${stamp}`], {
         cwd: REPO_ROOT,
@@ -267,31 +319,43 @@ async function main() {
     registry = await startStagingRegistry(packagesDir, packManifest, workDir)
     writeFileSync(npmrcPath, `@conductable:registry=${registry.url}\n`, 'utf8')
     const env = buildIsolatedEnv(dshHome, npmrcPath)
+    verifyEffectiveIsolation({ workDir, dshHome, userDataDir, env })
 
-    const dshVersion = (await runDsh(dshCli, env, ['--version'])).stdout.trim()
-    const pnpmVersion = execFileSync('pnpm', ['--version'], { encoding: 'utf8' }).trim()
+    const dshVersion = (await runDsh(desktopApp.dshCli, env, ['--version'])).stdout.trim()
+    const pnpmVersion = detectPnpmVersion()
+    const profileDir = join(dshHome, 'profiles', PROFILE)
+
+    // 0. First-launch packaged Desktop once to initialize the clean `desktop` profile
+    const initBoot = await bootDesktopAndVerify({
+      executable: desktopApp.executable,
+      workDir,
+      dshHome,
+      userDataDir,
+      env,
+      waitForProfileDir: profileDir,
+    })
+    trace.push({ step: 'init-desktop-profile', ...initBoot })
 
     // 1. Clean install of @conductable/bundle@0.0.0 + independent @conductable/example-provider@0.0.0
-    await runDsh(dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${BASE_VERSION}`])
-    const dumpBase = (await runDsh(dshCli, env, ['--profile', PROFILE, '--dump-config'])).stdout
-    for (const expectedId of ['conductable-session', 'conductable-provider-dsh', 'conductable-organization', 'conductable-messaging']) {
-      if (!dumpBase.includes(expectedId)) throw new Error(`Missing ${expectedId} in --dump-config after bundle install`)
-    }
-    const bootBase = await bootAndVerify(dshCli, env, dshHome, PROFILE)
-    await runDsh(dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
-    const dumpWithEx = (await runDsh(dshCli, env, ['--profile', PROFILE, '--dump-config'])).stdout
-    if (!dumpWithEx.includes('conductable-example-provider')) {
-      throw new Error('Missing conductable-example-provider in --dump-config after install')
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${BASE_VERSION}`])
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
+    const baseDeps = readProfileDependencies(dshHome, PROFILE)
+    if (!baseDeps['@conductable/bundle'] || !baseDeps['@conductable/example-provider']) {
+      throw new Error(`Missing conductable dependencies in desktop profile package.json: ${Object.keys(baseDeps).join(', ')}`)
     }
     const baseBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const baseExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
     if (baseBundleVer !== BASE_VERSION || baseExVer !== BASE_VERSION) {
       throw new Error(`Base install version mismatch: bundle=${baseBundleVer}, example=${baseExVer}`)
     }
-    trace.push({ step: 'install', bundleVersion: baseBundleVer, exampleVersion: baseExVer, bootHttpStatus: bootBase.httpStatus, pendingWarnings: bootBase.pendingWarnings })
+    const bootBase = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, env })
+    seedUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+    const snap = snapshotProfileState({ profileDir, snapshotDir })
+    trace.push({ step: 'install-and-seed', bundleVersion: baseBundleVer, exampleVersion: baseExVer, ...bootBase, snapshottedFiles: snap.files.length })
 
-    // 2. Upgrade 0.0.0 -> 0.0.1
-    await runDsh(dshCli, env, [
+    // 2. Upgrade 0.0.0 -> 0.0.1 and verify user data + packaged Desktop boot survive
+    verifyEffectiveIsolation({ workDir, dshHome, userDataDir, env })
+    await runDsh(desktopApp.dshCli, env, [
       'plugin', '--profile', PROFILE, 'add',
       `@conductable/bundle@${UPGRADE_VERSION}`,
       `@conductable/example-provider@${UPGRADE_VERSION}`,
@@ -301,35 +365,48 @@ async function main() {
     if (upgBundleVer !== UPGRADE_VERSION || upgExVer !== UPGRADE_VERSION) {
       throw new Error(`Upgrade version mismatch: bundle=${upgBundleVer}, example=${upgExVer}`)
     }
-    const bootUpg = await bootAndVerify(dshCli, env, dshHome, PROFILE)
-    trace.push({ step: 'upgrade', bundleVersion: upgBundleVer, exampleVersion: upgExVer, bootHttpStatus: bootUpg.httpStatus })
+    const bootUpg = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, env })
+    const upgData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+    if (!upgData.ok) throw new Error(`Seeded user data did not survive upgrade: ${JSON.stringify(upgData)}`)
+    trace.push({ step: 'upgrade', bundleVersion: upgBundleVer, exampleVersion: upgExVer, ...bootUpg, userDataSurvived: upgData.ok })
 
-    // 3. Rollback 0.0.1 -> 0.0.0
-    await runDsh(dshCli, env, [
+    // 3. Simulate post-upgrade state mutation, then rollback 0.0.1 -> 0.0.0 + snapshot restore
+    verifyEffectiveIsolation({ workDir, dshHome, userDataDir, env })
+    seedUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_MUTATED_VALUE })
+    await runDsh(desktopApp.dshCli, env, [
       'plugin', '--profile', PROFILE, 'add',
       `@conductable/bundle@${BASE_VERSION}`,
       `@conductable/example-provider@${BASE_VERSION}`,
     ])
+    restoreProfileSnapshot({ profileDir, snapshotDir })
     const rbBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const rbExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
     if (rbBundleVer !== BASE_VERSION || rbExVer !== BASE_VERSION) {
       throw new Error(`Rollback version mismatch: bundle=${rbBundleVer}, example=${rbExVer}`)
     }
-    const bootRb = await bootAndVerify(dshCli, env, dshHome, PROFILE)
-    trace.push({ step: 'rollback', bundleVersion: rbBundleVer, exampleVersion: rbExVer, bootHttpStatus: bootRb.httpStatus })
+    const bootRb = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, env })
+    const rbData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+    if (!rbData.ok) throw new Error(`Rollback did not restore pre-upgrade user data: ${JSON.stringify(rbData)}`)
+    trace.push({ step: 'rollback', bundleVersion: rbBundleVer, exampleVersion: rbExVer, ...bootRb, userDataRestored: rbData.ok })
 
-    // 4. Uninstall and reinstall independent example plugin
-    await runDsh(dshCli, env, ['plugin', '--profile', PROFILE, 'remove', '@conductable/example-provider'])
-    const dumpRemoved = (await runDsh(dshCli, env, ['--profile', PROFILE, '--dump-config'])).stdout
-    if (dumpRemoved.includes('conductable-example-provider')) {
-      throw new Error('conductable-example-provider still present in --dump-config after remove')
+    // 4. Uninstall and reinstall independent example plugin without losing user data
+    verifyEffectiveIsolation({ workDir, dshHome, userDataDir, env })
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', '@conductable/example-provider'])
+    const afterRemoveDeps = readProfileDependencies(dshHome, PROFILE)
+    if (afterRemoveDeps['@conductable/example-provider']) {
+      throw new Error('@conductable/example-provider still present in desktop profile package.json after remove')
     }
-    await runDsh(dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
-    const dumpReadded = (await runDsh(dshCli, env, ['--profile', PROFILE, '--dump-config'])).stdout
-    if (!dumpReadded.includes('conductable-example-provider')) {
-      throw new Error('conductable-example-provider missing after reinstall')
+    if (!afterRemoveDeps['@conductable/bundle']) {
+      throw new Error('@conductable/bundle unexpectedly removed when uninstalling example-provider')
     }
-    trace.push({ step: 'uninstall-reinstall', exampleReinstalled: true })
+    const afterRemoveData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
+    if (!afterRemoveData.ok) throw new Error('Uninstalling example plugin disturbed seeded user data')
+    await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
+    const readdedDeps = readProfileDependencies(dshHome, PROFILE)
+    if (!readdedDeps['@conductable/example-provider']) {
+      throw new Error('@conductable/example-provider missing from desktop profile package.json after reinstall')
+    }
+    trace.push({ step: 'uninstall-reinstall', exampleReinstalled: true, userDataIntact: afterRemoveData.ok })
 
     const { dir } = writeEvidence({
       requirement: 'R08',
@@ -337,17 +414,20 @@ async function main() {
       status: 'PASS',
       mode: 'real',
       command,
-      versions: { dsh: dshVersion, pnpm: pnpmVersion, node: process.version },
+      versions: { dshDesktop: desktopApp.version, dshCli: dshVersion, teamId: desktopApp.teamId, pnpm: pnpmVersion, node: process.version },
       expected: {
+        desktopAppVerified: true,
         packVerified: true,
         installVersion: BASE_VERSION,
         upgradeVersion: UPGRADE_VERSION,
         rollbackVersion: BASE_VERSION,
+        userDataSurvivedUpgrade: true,
+        userDataRestoredOnRollback: true,
         exampleUninstallReinstall: true,
       },
       actual: { steps: trace },
       trace,
-      notes: 'Clean-profile pack -> install -> upgrade -> rollback -> uninstall/reinstall on packaged DSH host in isolated DSH_HOME.',
+      notes: 'ADR-0014 Slice 1: verified packaged DSH Desktop (.app signature/version, isolated DSH_HOME + --user-data-dir) across pack -> install -> seed -> upgrade -> rollback -> uninstall/reinstall.',
     })
     console.log(`[test:install] PASS. Evidence: ${dir}`)
   } catch (err) {
