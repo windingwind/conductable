@@ -2238,7 +2238,8 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
           id: 'test-no-cooldown',
           cooldownMs: 0,
           maxHops: 4,
-          maxWakesPerWindow: 100,
+          batchWindowMs: 2_000,
+          perParticipantBudget: 100,
           budgetWindowMs: 60_000,
           queueWhenRunning: false,
         })
