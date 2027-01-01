@@ -543,4 +543,121 @@ process.exit(1)
     assert.match(body, /\| #81 \| `33812b2` \|/)
     assert.match(body, /\| #29 \| `e3ec19b` \|/)
   })
+
+  it('force-updates stale local origin/main and origin/integration/m2 refs, prints both SHAs at top, and refuses if fetch fails', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-stale-ref-'))
+    const bareDir = join(tmp, 'origin.git')
+    const seedDir = join(tmp, 'seed')
+    const workDir = join(tmp, 'work')
+    const outDir = join(tmp, 'out')
+    const binDir = join(tmp, 'bin')
+    mkdirSync(bareDir, { recursive: true })
+    mkdirSync(seedDir, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+
+    try {
+      runGit(['init', '--bare', '-b', 'main'], bareDir)
+
+      // 1. Seed initial stale main containing a file later removed on real main
+      runGit(['clone', bareDir, seedDir], tmp)
+      runGit(['checkout', '-b', 'main'], seedDir)
+      seedMiniRepo(seedDir)
+      writeFileSync(join(seedDir, 'stale-only.txt'), 'present only on stale main\n')
+      writeFileSync(join(seedDir, 'real-removed.txt'), 'present on fresh main, removed on integration/m2\n')
+      runGit(['add', '.'], seedDir)
+      runGit(['commit', '-m', 'chore: initial stale main'], seedDir)
+      const staleMainSha = runGit(['rev-parse', 'HEAD'], seedDir)
+      runGit(['push', '-u', 'origin', 'main'], seedDir)
+
+      // Clone workDir while main is still at staleMainSha, then narrow remote.origin.fetch
+      // to mimic a single-branch worktree that would otherwise leave refs/remotes/origin/main stale
+      runGit(['clone', bareDir, workDir], tmp)
+      runGit(['config', 'remote.origin.fetch', '+refs/heads/integration/m2:refs/remotes/origin/integration/m2'], workDir)
+
+      // 2. Advance origin/main (force-rewriting/advancing without stale-only.txt) and create integration/m2
+      rmSync(join(seedDir, 'stale-only.txt'))
+      runGit(['add', '-A'], seedDir)
+      runGit(['commit', '-m', 'chore: scrub stale-only.txt on main'], seedDir)
+      const freshMainSha = runGit(['rev-parse', 'HEAD'], seedDir)
+      runGit(['push', 'origin', 'main'], seedDir)
+
+      runGit(['checkout', '-b', 'integration/m2'], seedDir)
+      rmSync(join(seedDir, 'real-removed.txt'))
+      writeFileSync(join(seedDir, 'feature.txt'), 'm2 feature\n')
+      runGit(['add', '-A'], seedDir)
+      runGit(['commit', '-m', 'feat: integration/m2 change'], seedDir)
+      const freshIntSha = runGit(['rev-parse', 'HEAD'], seedDir)
+      runGit(['push', '-u', 'origin', 'integration/m2'], seedDir)
+
+      // Confirm workDir's local origin/main is still stale before ic-build runs
+      assert.equal(runGit(['rev-parse', 'refs/remotes/origin/main'], workDir), staleMainSha)
+
+      // Stub gh so CLI can run end-to-end against our local bare origin
+      const stubGh = join(binDir, 'gh')
+      writeFileSync(
+        stubGh,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args[0] === 'run' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify([{ databaseId: 901, headSha: ${JSON.stringify(freshIntSha)}, status: 'completed', conclusion: 'success' }]))
+  process.exit(0)
+}
+if (args[0] === 'run' && args[1] === 'view') {
+  process.stdout.write(JSON.stringify({
+    status: 'completed',
+    conclusion: 'success',
+    jobs: [
+      { name: 'verify', databaseId: 902, conclusion: 'success' },
+      { name: 'host', databaseId: 903, conclusion: 'success' },
+    ],
+  }))
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  process.stdout.write('[[], []]')
+  process.exit(0)
+}
+process.exit(1)
+`,
+      )
+      chmodSync(stubGh, 0o755)
+
+      const cliRes = spawnSync(
+        process.execPath,
+        [CLI_PATH, '--dry-run', '--date', '20270101', '--out-dir', outDir],
+        {
+          cwd: workDir,
+          encoding: 'utf8',
+          env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+        },
+      )
+      assert.equal(cliRes.status, 0, cliRes.stderr)
+
+      // Both SHAs must be printed at the very top of stdout
+      const topLines = cliRes.stdout.split(/\r?\n/).slice(0, 2)
+      assert.equal(topLines[0], `origin/main: ${freshMainSha}`)
+      assert.equal(topLines[1], `origin/integration/m2: ${freshIntSha}`)
+
+      // Local remote-tracking ref was force-updated and removed-from-main reflects freshMainSha only
+      assert.equal(runGit(['rev-parse', 'refs/remotes/origin/main'], workDir), freshMainSha)
+      assert.equal(runGit(['rev-parse', 'refs/remotes/origin/integration/m2'], workDir), freshIntSha)
+      const removedList = readFileSync(join(outDir, 'removed-from-main.txt'), 'utf8').trim().split(/\r?\n/).filter(Boolean)
+      assert.deepEqual(removedList, ['real-removed.txt'])
+
+      // 3. Refuses cleanly when git fetch fails (unreachable remote)
+      runGit(['remote', 'set-url', 'origin', join(tmp, 'nonexistent-origin.git')], workDir)
+      const failRes = runIcBuild({
+        repoRoot: workDir,
+        dateStamp: '20270101',
+        dryRun: true,
+        outDir,
+      })
+      assert.equal(failRes.ok, false)
+      assert.equal(failRes.mainSha, null)
+      assert.equal(failRes.integrationSha, null)
+      assert.match(failRes.message, /refusing IC assembly:.*git fetch origin main integration\/m2 failed/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

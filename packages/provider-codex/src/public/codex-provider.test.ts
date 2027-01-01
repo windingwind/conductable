@@ -23,6 +23,13 @@ import { CodexRuntimeProvider } from './codex-provider.js'
 interface FakeServerOptions {
   readonly dropOnMethod?: string
   readonly rejectMethod?: { readonly method: string; readonly code: number; readonly message: string }
+  readonly failMethodTimes?: {
+    readonly method: string
+    readonly times: number
+    readonly code: number
+    readonly message: string
+    readonly onFail?: (attempt: number) => void
+  }
   readonly holdThreadRead?: boolean
   readonly holdInitialize?: boolean
   readonly pages?: ReadonlyArray<{ readonly data: unknown[]; readonly nextCursor: string | null }>
@@ -39,6 +46,7 @@ function createFakeServer(opts: FakeServerOptions = {}) {
   let closeCount = 0
   let nextThread = 1
   let nextTurn = 1
+  let methodFailures = 0
 
   const createTransport = (): CodexTransport => {
     const c2s = new PassThrough()
@@ -68,6 +76,19 @@ function createFakeServer(opts: FakeServerOptions = {}) {
         }
         if (opts.rejectMethod && opts.rejectMethod.method === method) {
           send({ id, error: { code: opts.rejectMethod.code, message: opts.rejectMethod.message } })
+          return
+        }
+        if (
+          opts.failMethodTimes &&
+          opts.failMethodTimes.method === method &&
+          methodFailures < opts.failMethodTimes.times
+        ) {
+          methodFailures += 1
+          send({
+            id,
+            error: { code: opts.failMethodTimes.code, message: opts.failMethodTimes.message },
+          })
+          opts.failMethodTimes.onFail?.(methodFailures)
           return
         }
         if (method === 'initialize') {
@@ -830,5 +851,95 @@ describe('CodexRuntimeProvider regression suite', () => {
       expect(toConductableError(caught).code).toBe('NOT_FOUND')
     }
     await provider.dispose()
+  })
+
+  it('interrupt retries boundedly on pre-activation -32600 no active turn error and stops if turn completes', async () => {
+    let retryFake!: ReturnType<typeof createFakeServer>
+    let retryRefNativeId = ''
+    retryFake = createFakeServer({
+      failMethodTimes: {
+        method: 'turn/interrupt',
+        times: 2,
+        code: -32600,
+        message: 'no active turn to interrupt',
+        onFail: (attempt) => {
+          // Simulate Codex App Server emitting delayed turn/started after initial pre-activation rejections.
+          if (attempt === 2) {
+            retryFake.emit({
+              method: 'turn/started',
+              params: { threadId: retryRefNativeId, turn: { id: 'turn-1', status: 'inProgress', items: [] } },
+            })
+          }
+        },
+      },
+    })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:int-retry'),
+      createTransport: retryFake.createTransport,
+    })
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('ir-c-1') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+    retryRefNativeId = ref.nativeId
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('ir-s-1'), content: 'long' })
+    const intRes = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('ir-i-1') })
+    expect(intRes.status).toBe('accepted')
+    expect(retryFake.receivedFrames.filter((f) => f['method'] === 'turn/interrupt')).toHaveLength(3)
+    await provider.dispose()
+
+    // Stops retrying when discover() replaces the tracked session AND turn/completed arrives
+    // asynchronously after the first backoff timer is scheduled and before it expires.
+    let stopFake!: ReturnType<typeof createFakeServer>
+    let stopRefNativeId = ''
+    let onFirstFailure!: () => void
+    const firstFailureSeen = new Promise<void>((resolve) => {
+      onFirstFailure = resolve
+    })
+    stopFake = createFakeServer({
+      failMethodTimes: {
+        method: 'turn/interrupt',
+        times: 5,
+        code: -32600,
+        message: 'no active turn to interrupt',
+        onFail: (attempt) => {
+          if (attempt === 1) onFirstFailure()
+        },
+      },
+    })
+    const provider2 = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:int-stop'),
+      createTransport: stopFake.createTransport,
+    })
+    const events2: RuntimeEventV1[] = []
+    provider2.subscribe((ev) => events2.push(ev))
+    await provider2.connect()
+    const ref2 = (await provider2.create({ requestId: asRequestId('ir-c-2') })).data?.sessionRef
+    if (!ref2) throw new Error('expected ref2')
+    stopRefNativeId = ref2.nativeId
+
+    await provider2.execute(ref2, { kind: 'send', requestId: asRequestId('ir-s-2'), content: 'fast' })
+    stopFake.setThreadStatus(stopRefNativeId, { type: 'active', activeFlags: [] })
+    const intPromise = provider2.execute(ref2, { kind: 'interrupt', requestId: asRequestId('ir-i-2') })
+
+    // Wait for the first -32600 failure and let the catch block schedule its 25ms backoff timer.
+    await firstFailureSeen
+    await new Promise((r) => setTimeout(r, 5))
+
+    // Interleave discover() (replaces tracked session object in the map) + turn/completed before 25ms elapses.
+    await provider2.discover()
+    stopFake.setThreadStatus(stopRefNativeId, { type: 'idle' })
+    stopFake.emit({
+      method: 'turn/completed',
+      params: { threadId: stopRefNativeId, turn: { id: 'turn-1', status: 'completed', items: [] } },
+    })
+    await new Promise((r) => setImmediate(r))
+    expect(events2.some((e) => e.kind === 'turn.completed')).toBe(true)
+    expect((await provider2.snapshot(ref2)).activity).toBe('idle')
+
+    const intRes2 = await intPromise
+    expect(intRes2.status).toBe('rejected')
+    expect(stopFake.receivedFrames.filter((f) => f['method'] === 'turn/interrupt')).toHaveLength(1)
+    await provider2.dispose()
   })
 })
