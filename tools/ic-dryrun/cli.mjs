@@ -41,10 +41,14 @@ try {
   const opts = parseArgs(process.argv.slice(2))
   const result = runIcDryRun(opts)
   const conflicts = result.merges.filter(m => m.status !== 'merged').length
-  const failedSuites = result.suites.filter(s => s.status !== 'PASS').length
+  const failedSuites = result.suites.filter(s => s.status === 'FAIL').length
   process.stdout.write(
     `IC dry-run complete -> ${result.outputPath} (head=${result.combinedHead.slice(0, 7)}, merges=${result.merges.length}, conflicts=${conflicts}, failedSuites=${failedSuites})\n`,
   )
+  if (result.installError) {
+    process.stderr.write(`${result.installError}\n`)
+    process.exit(1)
+  }
 } catch (err) {
   process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
   process.exit(1)

@@ -126,6 +126,7 @@ const FILE_OWNERSHIP_RULES = [
   [/^(packages\/session\/|tests\/contracts\/session)/, 'L1'],
   [/^(packages\/provider-codex\/|tests\/integration\/codex\/|tests\/probes\/codex\/|tests\/smoke\/codex|tests\/contracts\/provider-codex)/, 'L2'],
   [/^(packages\/provider-claude\/|tests\/integration\/claude\/|tests\/probes\/claude\/|tests\/smoke\/claude|tests\/contracts\/provider-claude)/, 'L3'],
+  [/^tests\/host\/recovery\//, 'L9'],
   [/^(packages\/provider-dsh\/|tests\/host\/|tests\/probes\/dsh\/|tests\/smoke\/dsh|tests\/contracts\/provider-dsh)/, 'L4'],
   [/^(packages\/organization\/|packages\/messaging\/|packages\/agent-tools\/|tests\/contracts\/(organization|messaging|agent-tools)|tests\/security\/org-messaging-security\.test\.ts)/, 'L5'],
   [/^(packages\/api-v1\/|tests\/architecture\/|scripts\/architecture\/|tools\/ic-dryrun\/)/, 'L6'],
@@ -267,8 +268,8 @@ export function fetchOpenPrs(repoRoot) {
  *   }>,
  *   suites: ReadonlyArray<{
  *     id: string,
- *     status: 'PASS' | 'FAIL',
- *     exitCode: number,
+ *     status: 'PASS' | 'FAIL' | 'NOT_RUN',
+ *     exitCode: number | null,
  *     failures: ReadonlyArray<{ file: string, testName: string, ownerLane: string }>,
  *   }>,
  * }} data
@@ -308,6 +309,8 @@ export function renderDryRunReport(data) {
   for (const s of data.suites) {
     if (s.status === 'PASS') {
       lines.push(`| \`${s.id}\` | \`PASS\` | 0 | - | - |`)
+    } else if (s.status === 'NOT_RUN') {
+      lines.push(`| \`${s.id}\` | \`NOT_RUN\` | - | (not run after install failure) | - |`)
     } else if (s.failures.length === 0) {
       lines.push(`| \`${s.id}\` | \`FAIL\` | ${s.exitCode} | (no file/test parsed; inspect command output) | coordinator |`)
     } else {
@@ -369,6 +372,7 @@ export function renderDryRunReport(data) {
  *   outputPath?: string,
  *   prs?: readonly PrInfo[],
  *   checks?: ReadonlyArray<{ id: string, command: readonly string[], vitestSuite: string | null }>,
+ *   installCommand?: readonly string[],
  *   skipInstall?: boolean,
  *   skipFetch?: boolean,
  * }} opts
@@ -379,6 +383,7 @@ export function runIcDryRun(opts) {
   const rootBranchName = baseRef.replace(/^origin\//, '')
   const outputPath = opts.outputPath ? resolve(repoRoot, opts.outputPath) : join(repoRoot, 'docs/delivery/ic-dryrun.md')
   const checks = opts.checks ?? IC_DRYRUN_CHECKS
+  const installCommand = opts.installCommand ?? ['corepack', 'pnpm', 'install', '--frozen-lockfile', '--prefer-offline']
 
   if (!opts.skipFetch) {
     const fetchBase = execCmd('git', ['fetch', '--no-tags', 'origin', rootBranchName], { cwd: repoRoot })
@@ -409,9 +414,13 @@ export function runIcDryRun(opts) {
   const merges = []
   /** @type {Map<string, string[]>} */
   const fileTouchBranches = new Map()
-  /** @type {Array<{ id: string, status: 'PASS' | 'FAIL', exitCode: number, failures: Array<{ file: string, testName: string, ownerLane: string }> }>} */
+  /** @type {Map<string, string>} */
+  const mergedBranchSha = new Map()
+  /** @type {Array<{ id: string, status: 'PASS' | 'FAIL' | 'NOT_RUN', exitCode: number | null, failures: Array<{ file: string, testName: string, ownerLane: string }> }>} */
   const suites = []
   let combinedHead = baseSha
+  /** @type {string | null} */
+  let installError = null
 
   try {
     for (const pr of ordered) {
@@ -419,10 +428,7 @@ export function runIcDryRun(opts) {
       let targetSha = pr.headRefOid ?? ''
 
       if (!opts.skipFetch) {
-        let fetched = execCmd('git', ['fetch', '--no-tags', 'origin', pr.headRefName], { cwd: worktreeDir })
-        if (fetched.status !== 0) {
-          fetched = execCmd('git', ['fetch', '--no-tags', 'origin', `pull/${pr.number}/head`], { cwd: worktreeDir })
-        }
+        const fetched = execCmd('git', ['fetch', '--no-tags', 'origin', `refs/pull/${pr.number}/head`], { cwd: worktreeDir })
         if (fetched.status !== 0) {
           merges.push({
             number: pr.number,
@@ -437,7 +443,22 @@ export function runIcDryRun(opts) {
           })
           continue
         }
-        targetSha = execCmd('git', ['rev-parse', 'FETCH_HEAD'], { cwd: worktreeDir }).stdout.trim()
+        const fetchedSha = execCmd('git', ['rev-parse', 'FETCH_HEAD'], { cwd: worktreeDir }).stdout.trim()
+        if (pr.headRefOid && fetchedSha !== pr.headRefOid) {
+          merges.push({
+            number: pr.number,
+            headRefName: pr.headRefName,
+            baseRefName: pr.baseRefName,
+            headSha: fetchedSha,
+            ownerLane,
+            status: 'fetch-error',
+            conflictFiles: [],
+            conflictPairs: [],
+            detail: `fetched refs/pull/${pr.number}/head (${fetchedSha.slice(0, 7)}) != listed headRefOid (${pr.headRefOid.slice(0, 7)})`,
+          })
+          continue
+        }
+        targetSha = fetchedSha
       } else if (!targetSha) {
         const rev = execCmd('git', ['rev-parse', pr.headRefName], { cwd: worktreeDir })
         if (rev.status !== 0) {
@@ -470,6 +491,7 @@ export function runIcDryRun(opts) {
       )
 
       if (mergeRes.status === 0) {
+        mergedBranchSha.set(pr.headRefName, targetSha)
         const changed = execCmd('git', ['diff', '--name-only', preMergeHead, 'HEAD'], { cwd: worktreeDir })
           .stdout.split('\n').map(s => s.trim()).filter(Boolean)
         for (const f of changed) {
@@ -490,16 +512,31 @@ export function runIcDryRun(opts) {
       } else {
         const conflictFiles = execCmd('git', ['diff', '--name-only', '--diff-filter=U'], { cwd: worktreeDir })
           .stdout.split('\n').map(s => s.trim()).filter(Boolean).toSorted()
-        const pairs = new Set()
+        execCmd('git', ['merge', '--abort'], { cwd: worktreeDir })
+
+        /** @type {Set<string>} */
+        const candidates = new Set()
         for (const f of conflictFiles) {
-          const prior = fileTouchBranches.get(f)
-          if (prior && prior.length > 0) {
-            for (const prevBranch of prior) pairs.add(`${pr.headRefName} <-> ${prevBranch}`)
-          } else {
-            pairs.add(`${pr.headRefName} <-> ${baseRef}`)
+          for (const prevBranch of fileTouchBranches.get(f) ?? []) candidates.add(prevBranch)
+        }
+        /** @type {Set<string>} */
+        const confirmedPairs = new Set()
+        for (const prevBranch of candidates) {
+          const prevSha = mergedBranchSha.get(prevBranch)
+          if (!prevSha) continue
+          const treeCheck = execCmd('git', ['merge-tree', '--write-tree', prevSha, targetSha], { cwd: worktreeDir })
+          if (treeCheck.status !== 0) {
+            confirmedPairs.add(`${pr.headRefName} <-> ${prevBranch}`)
           }
         }
-        execCmd('git', ['merge', '--abort'], { cwd: worktreeDir })
+        if (confirmedPairs.size === 0) {
+          confirmedPairs.add(
+            candidates.size > 0
+              ? `${pr.headRefName} <-> combined-tree`
+              : `${pr.headRefName} <-> ${baseRef}`,
+          )
+        }
+
         merges.push({
           number: pr.number,
           headRefName: pr.headRefName,
@@ -508,57 +545,68 @@ export function runIcDryRun(opts) {
           ownerLane,
           status: 'conflict',
           conflictFiles,
-          conflictPairs: [...pairs].toSorted(),
+          conflictPairs: [...confirmedPairs].toSorted(),
         })
       }
     }
 
     combinedHead = execCmd('git', ['rev-parse', 'HEAD'], { cwd: worktreeDir }).stdout.trim()
 
+    let installOk = true
     if (!opts.skipInstall && checks.length > 0) {
-      const installRes = execCmd(
-        'corepack',
-        ['pnpm', 'install', '--frozen-lockfile', '--prefer-offline'],
-        { cwd: worktreeDir },
-      )
+      const [installBin, ...installArgs] = installCommand
+      const installRes = execCmd(installBin, installArgs, { cwd: worktreeDir })
       if (installRes.status !== 0) {
-        throw new Error(`pnpm install in throwaway worktree failed: ${installRes.stderr.trim() || installRes.stdout.trim()}`)
+        installOk = false
+        const firstLine = (installRes.stderr.trim() || installRes.stdout.trim()).split('\n')[0] || `exit ${installRes.status}`
+        installError = `install failed (exit ${installRes.status}): ${firstLine}`
+        suites.push({
+          id: 'install',
+          status: 'FAIL',
+          exitCode: installRes.status,
+          failures: [{ file: 'pnpm-lock.yaml', testName: installError, ownerLane: 'coordinator' }],
+        })
+        for (const check of checks) {
+          suites.push({ id: check.id, status: 'NOT_RUN', exitCode: null, failures: [] })
+        }
       }
     }
 
-    const isolatedTmp = join(worktreeDir, 'artifacts/tmp')
-    mkdirSync(isolatedTmp, { recursive: true })
-    const checkEnv = {
-      ...process.env,
-      DSH_HOME: join(isolatedTmp, 'dsh-home'),
-      CODEX_HOME: join(isolatedTmp, 'codex-home'),
-      CLAUDE_CONFIG_DIR: join(isolatedTmp, 'claude-home'),
-    }
+    if (installOk) {
+      const isolatedTmp = join(worktreeDir, 'artifacts/tmp')
+      mkdirSync(isolatedTmp, { recursive: true })
+      const checkEnv = {
+        ...process.env,
+        DSH_HOME: join(isolatedTmp, 'dsh-home'),
+        CODEX_HOME: join(isolatedTmp, 'codex-home'),
+        CLAUDE_CONFIG_DIR: join(isolatedTmp, 'claude-home'),
+      }
 
-    for (const check of checks) {
-      const [cmd, ...args] = check.command
-      const res = execCmd(cmd, args, { cwd: worktreeDir, env: checkEnv })
-      if (res.status === 0) {
-        suites.push({ id: check.id, status: 'PASS', exitCode: 0, failures: [] })
-      } else {
-        /** @type {Array<{ file: string, testName: string, ownerLane: string }>} */
-        let failures = []
-        if (check.vitestSuite) {
-          const reportPath = join(isolatedTmp, `vitest-${check.vitestSuite}.json`)
-          failures = parseVitestFailures(reportPath, worktreeDir).map(f => ({
-            ...f,
-            ownerLane: ownerForFile(f.file, fileTouchBranches),
-          }))
+      for (const check of checks) {
+        const [cmd, ...args] = check.command
+        const res = execCmd(cmd, args, { cwd: worktreeDir, env: checkEnv })
+        if (res.status === 0) {
+          suites.push({ id: check.id, status: 'PASS', exitCode: 0, failures: [] })
+        } else {
+          /** @type {Array<{ file: string, testName: string, ownerLane: string }>} */
+          let failures = []
+          if (check.vitestSuite) {
+            const reportPath = join(isolatedTmp, `vitest-${check.vitestSuite}.json`)
+            failures = parseVitestFailures(reportPath, worktreeDir).map(f => ({
+              ...f,
+              ownerLane: ownerForFile(f.file, fileTouchBranches),
+            }))
+          }
+          if (failures.length === 0) {
+            const files = extractFilesFromOutput(`${res.stdout}\n${res.stderr}`)
+            failures = files.map(file => ({
+              file,
+              testName: file,
+              ownerLane: ownerForFile(file, fileTouchBranches),
+            }))
+          }
+          suites.push({ id: check.id, status: 'FAIL', exitCode: res.status, failures })
         }
-        if (failures.length === 0) {
-          const files = extractFilesFromOutput(`${res.stdout}\n${res.stderr}`)
-          failures = files.map(file => ({
-            file,
-            testName: file,
-            ownerLane: ownerForFile(file, fileTouchBranches),
-          }))
-        }
-        suites.push({ id: check.id, status: 'FAIL', exitCode: res.status, failures })
       }
     }
   } finally {
@@ -572,5 +620,5 @@ export function runIcDryRun(opts) {
   mkdirSync(dirname(outputPath), { recursive: true })
   writeFileSync(outputPath, markdown, 'utf8')
 
-  return { ...reportData, outputPath, markdown }
+  return { ...reportData, outputPath, markdown, installError }
 }

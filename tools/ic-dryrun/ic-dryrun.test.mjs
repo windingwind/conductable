@@ -18,6 +18,9 @@ import {
   sessionForLane,
 } from './index.mjs'
 
+const gitIn = (cwd, ...args) =>
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@local', ...args], { cwd, encoding: 'utf8' })
+
 describe('orderPrsForIntegration', () => {
   it('orders direct integration/m2 PRs by ascending PR number and places stacked PRs after their base', () => {
     const prs = [
@@ -67,6 +70,8 @@ describe('ownership mapping', () => {
     assert.equal(ownerForFile('packages/provider-codex/src/index.ts'), 'L2')
     assert.equal(ownerForFile('packages/provider-claude/src/index.ts'), 'L3')
     assert.equal(ownerForFile('packages/provider-dsh/src/index.ts'), 'L4')
+    assert.equal(ownerForFile('tests/host/recovery/rec-01-restart-order.test.ts'), 'L9')
+    assert.equal(ownerForFile('tests/host/dsh/p0-c-native.test.ts'), 'L4')
     assert.equal(ownerForFile('packages/organization/src/index.ts'), 'L5')
     assert.equal(ownerForFile('packages/messaging/src/index.ts'), 'L5')
     assert.equal(ownerForFile('packages/agent-tools/src/index.ts'), 'L5')
@@ -243,6 +248,178 @@ describe('runIcDryRun end-to-end throwaway worktree', () => {
       // Throwaway worktree cleaned up
       const tmpEntries = existsSync(join(repo, 'artifacts/tmp')) ? readdirSync(join(repo, 'artifacts/tmp')) : []
       assert.deepEqual(tmpEntries.filter(e => e.startsWith('ic-dryrun-')), [])
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('fetches refs/pull/<n>/head directly, verifies headRefOid, and rejects mismatched SHAs (Major 1)', () => {
+    const bare = mkdtempSync(join(tmpdir(), 'ic-dryrun-origin-'))
+    const repo = mkdtempSync(join(tmpdir(), 'ic-dryrun-clone-'))
+
+    try {
+      gitIn(bare, 'init', '--bare', '-b', 'integration/m2')
+      gitIn(repo, 'init', '-b', 'integration/m2')
+      gitIn(repo, 'remote', 'add', 'origin', bare)
+      writeFileSync(join(repo, 'base.txt'), 'base\n')
+      gitIn(repo, 'add', 'base.txt')
+      gitIn(repo, 'commit', '-m', 'base')
+      gitIn(repo, 'push', '-u', 'origin', 'integration/m2')
+
+      // Commit A: actual PR #1 head at refs/pull/1/head
+      gitIn(repo, 'checkout', '-b', 'lane/L1-pr1', 'integration/m2')
+      writeFileSync(join(repo, 'pr1.txt'), 'from-pr-ref\n')
+      gitIn(repo, 'add', 'pr1.txt')
+      gitIn(repo, 'commit', '-m', 'pr1 actual head')
+      const prSha = gitIn(repo, 'rev-parse', 'HEAD').trim()
+      gitIn(repo, 'push', 'origin', `${prSha}:refs/pull/1/head`)
+
+      // Commit B: different commit pushed to refs/heads/lane/L1-pr1
+      writeFileSync(join(repo, 'pr1.txt'), 'from-diverged-branch\n')
+      gitIn(repo, 'add', 'pr1.txt')
+      gitIn(repo, 'commit', '-m', 'diverged branch commit')
+      const divergedSha = gitIn(repo, 'rev-parse', 'HEAD').trim()
+      gitIn(repo, 'push', 'origin', 'lane/L1-pr1')
+      gitIn(repo, 'checkout', 'integration/m2')
+
+      // 1) Matching headRefOid merges refs/pull/1/head (prSha), not divergedSha
+      const ok = runIcDryRun({
+        repoRoot: repo,
+        baseRef: 'origin/integration/m2',
+        outputPath: 'docs/delivery/ic-dryrun.md',
+        skipInstall: true,
+        prs: [{ number: 1, title: 'pr1', headRefName: 'lane/L1-pr1', baseRefName: 'integration/m2', headRefOid: prSha }],
+        checks: [],
+      })
+      assert.equal(ok.merges[0]?.status, 'merged')
+      assert.equal(ok.merges[0]?.headSha, prSha)
+      assert.notEqual(ok.merges[0]?.headSha, divergedSha)
+
+      // 2) Mismatched headRefOid records fetch-error
+      const mismatch = runIcDryRun({
+        repoRoot: repo,
+        baseRef: 'origin/integration/m2',
+        outputPath: 'docs/delivery/ic-dryrun.md',
+        skipInstall: true,
+        prs: [{ number: 1, title: 'pr1', headRefName: 'lane/L1-pr1', baseRefName: 'integration/m2', headRefOid: divergedSha }],
+        checks: [],
+      })
+      assert.equal(mismatch.merges[0]?.status, 'fetch-error')
+      assert.match(mismatch.merges[0]?.detail ?? '', /!= listed headRefOid/)
+    } finally {
+      rmSync(bare, { recursive: true, force: true })
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('writes merge evidence and marks dependent checks NOT_RUN when install fails (Major 2)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'ic-dryrun-install-'))
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@local', ...args], { cwd: repo, encoding: 'utf8' })
+
+    try {
+      git('init', '-b', 'integration/m2')
+      writeFileSync(join(repo, 'f.txt'), 'base\n')
+      git('add', 'f.txt')
+      git('commit', '-m', 'base')
+
+      git('checkout', '-b', 'lane/L1-a', 'integration/m2')
+      writeFileSync(join(repo, 'f.txt'), 'a\n')
+      git('add', 'f.txt')
+      git('commit', '-m', 'a')
+
+      git('checkout', '-b', 'lane/L2-b', 'integration/m2')
+      writeFileSync(join(repo, 'f.txt'), 'b\n')
+      git('add', 'f.txt')
+      git('commit', '-m', 'b')
+      git('checkout', 'integration/m2')
+
+      const result = runIcDryRun({
+        repoRoot: repo,
+        baseRef: 'integration/m2',
+        outputPath: 'docs/delivery/fresh.md',
+        skipFetch: true,
+        installCommand: [process.execPath, '-e', 'console.error("simulated install failure"); process.exit(17)'],
+        prs: [
+          { number: 1, title: 'a', headRefName: 'lane/L1-a', baseRefName: 'integration/m2' },
+          { number: 2, title: 'b', headRefName: 'lane/L2-b', baseRefName: 'integration/m2' },
+        ],
+        checks: [
+          { id: 'lint', command: [process.execPath, '-e', 'process.exit(0)'], vitestSuite: null },
+        ],
+      })
+
+      assert.ok(result.installError)
+      assert.equal(result.merges[1]?.status, 'conflict')
+      assert.equal(result.suites[0]?.id, 'install')
+      assert.equal(result.suites[0]?.status, 'FAIL')
+      assert.equal(result.suites[0]?.exitCode, 17)
+      assert.equal(result.suites[1]?.id, 'lint')
+      assert.equal(result.suites[1]?.status, 'NOT_RUN')
+      assert.equal(existsSync(join(repo, 'docs/delivery/fresh.md')), true)
+      const md = readFileSync(join(repo, 'docs/delivery/fresh.md'), 'utf8')
+      assert.match(md, /lane\/L2-b <-> lane\/L1-a/)
+      assert.match(md, /\| `lint` \| `NOT_RUN` \|/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('filters out non-conflicting prior editors of the same file using git merge-tree (Major 3)', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'ic-dryrun-pairs-'))
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@local', ...args], { cwd: repo, encoding: 'utf8' })
+
+    try {
+      git('init', '-b', 'integration/m2')
+      const baseLines = Array.from({ length: 30 }, (_, i) => `line-${i + 1}`)
+      writeFileSync(join(repo, 'multi.txt'), `${baseLines.join('\n')}\n`)
+      git('add', 'multi.txt')
+      git('commit', '-m', 'base')
+
+      // #5 replaces line 1
+      git('checkout', '-b', 'lane/L1-p5', 'integration/m2')
+      const p5 = [...baseLines]
+      p5[0] = 'line-1-from-p5'
+      writeFileSync(join(repo, 'multi.txt'), `${p5.join('\n')}\n`)
+      git('add', 'multi.txt')
+      git('commit', '-m', 'p5 line 1')
+
+      // #6 replaces line 30 (disjoint from #5 and #7)
+      git('checkout', '-b', 'lane/L2-p6', 'integration/m2')
+      const p6 = [...baseLines]
+      p6[29] = 'line-30-from-p6'
+      writeFileSync(join(repo, 'multi.txt'), `${p6.join('\n')}\n`)
+      git('add', 'multi.txt')
+      git('commit', '-m', 'p6 line 30')
+
+      // #7 replaces line 1 (conflicts with #5, NOT with #6)
+      git('checkout', '-b', 'lane/L3-p7', 'integration/m2')
+      const p7 = [...baseLines]
+      p7[0] = 'line-1-from-p7'
+      writeFileSync(join(repo, 'multi.txt'), `${p7.join('\n')}\n`)
+      git('add', 'multi.txt')
+      git('commit', '-m', 'p7 line 1')
+
+      git('checkout', 'integration/m2')
+
+      const result = runIcDryRun({
+        repoRoot: repo,
+        baseRef: 'integration/m2',
+        outputPath: 'docs/delivery/ic-dryrun.md',
+        skipFetch: true,
+        skipInstall: true,
+        prs: [
+          { number: 5, title: 'p5', headRefName: 'lane/L1-p5', baseRefName: 'integration/m2' },
+          { number: 6, title: 'p6', headRefName: 'lane/L2-p6', baseRefName: 'integration/m2' },
+          { number: 7, title: 'p7', headRefName: 'lane/L3-p7', baseRefName: 'integration/m2' },
+        ],
+        checks: [],
+      })
+
+      assert.equal(result.merges[0]?.status, 'merged')
+      assert.equal(result.merges[1]?.status, 'merged')
+      assert.equal(result.merges[2]?.status, 'conflict')
+      assert.deepEqual(result.merges[2]?.conflictFiles, ['multi.txt'])
+      assert.deepEqual(result.merges[2]?.conflictPairs, ['lane/L3-p7 <-> lane/L1-p5'])
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
