@@ -2,15 +2,17 @@
  * Deterministic §11 audit-matrix updater (`tools/audit-matrix`).
  *
  * Reads PR metadata and directive §11 evidence tables via `gh` (or injected fixtures)
- * and updates ONLY the `Commit`, `Regression Test ID`, and `Result` columns of
- * `docs/delivery/M2-audit-response.md`, leaving human-authored `Disposition` and
- * surrounding text untouched. Zero external dependencies.
+ * and updates ONLY the `Commit`, `Regression Test ID` (managed `PR:` segment), and
+ * `Result` columns of `docs/delivery/M2-audit-response.md`, preserving human-authored
+ * `Disposition`, local test coverage, and surrounding text verbatim. Zero external deps.
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 
 const FINDING_ID_RE = /\b(B[12]|M(?:1\d|[1-9])|m(?:1[01]|[1-9]))\b/g
 const PR_REF_RE = /#(\d+)/g
+const PR_TESTS_SEP = ' · PR: '
+const PR_TESTS_PREFIX = 'PR: '
 
 /**
  * Splits a Markdown table row into trimmed cell strings, respecting escaped pipes.
@@ -64,7 +66,8 @@ export function extractPrNumbers(cell) {
 }
 
 /**
- * Extracts per-finding §11 table rows from Markdown text (a PR body or comment).
+ * Extracts atomic per-finding §11 table rows from Markdown text (a PR body or comment).
+ * Never merges fields across separate rows/revisions.
  * @param {string} text
  * @returns {Map<string, { commit?: string, testId?: string, result?: string }>}
  */
@@ -91,11 +94,10 @@ export function parseSection11Tables(text) {
       const result = cols.result >= 0 ? cleanCell(cells[cols.result]) : undefined
 
       for (const id of ids) {
-        const prev = found.get(id) ?? {}
         found.set(id, {
-          commit: commit || prev.commit,
-          testId: testId || prev.testId,
-          result: result || prev.result,
+          ...(commit ? { commit } : {}),
+          ...(testId ? { testId } : {}),
+          ...(result ? { result } : {}),
         })
       }
       rowIdx += 1
@@ -108,6 +110,7 @@ export function parseSection11Tables(text) {
 
 /**
  * Parses a PR JSON object (from `gh pr view`) into per-finding evidence records.
+ * Keeps each tested revision atomic with its own result and never manufactures PASS.
  * @param {{
  *   number: number,
  *   state: string,
@@ -116,37 +119,34 @@ export function parseSection11Tables(text) {
  *   body?: string,
  *   comments?: Array<{ body?: string }>
  * }} pr
- * @returns {Map<string, { prNumber: number, state: string, commit: string, testId?: string, result: string }>}
+ * @returns {Map<string, { prNumber: number, state: string, commit: string, testId?: string, result?: string }>}
  */
 export function extractPrFindingEvidence(pr) {
-  const merged = pr.state === 'MERGED'
-  const shortCommit = merged
-    ? shortSha(pr.mergeCommit?.oid ?? pr.headRefOid ?? '')
-    : shortSha(pr.headRefOid ?? '')
+  const state = String(pr.state ?? 'OPEN').toUpperCase()
+  const currentSha =
+    state === 'MERGED'
+      ? shortSha(pr.mergeCommit?.oid ?? pr.headRefOid ?? '')
+      : shortSha(pr.headRefOid ?? '')
 
   const combined = parseSection11Tables(pr.body ?? '')
   for (const comment of pr.comments ?? []) {
     const fromComment = parseSection11Tables(comment.body ?? '')
     for (const [id, entry] of fromComment.entries()) {
-      const prev = combined.get(id) ?? {}
-      combined.set(id, {
-        commit: entry.commit || prev.commit,
-        testId: entry.testId || prev.testId,
-        result: entry.result || prev.result,
-      })
+      // Replace atomically so an earlier revision's result is never carried into a newer revision.
+      combined.set(id, entry)
     }
   }
 
   const out = new Map()
   for (const [id, entry] of combined.entries()) {
-    const commitLabel = merged
-      ? `\`${shortCommit || entry.commit || 'unknown'}\` (\`#${pr.number}\`)`
-      : `open head \`${shortCommit || entry.commit || 'unknown'}\` (\`#${pr.number}\`)`
-    const rawResult = entry.result || (merged ? 'PASS' : 'OPEN')
-    const resultLabel = merged ? rawResult : `\`OPEN\` (PR \`#${pr.number}\`: ${rawResult})`
+    const testedCommit = entry.commit ? stripBackticks(entry.commit) : ''
+    const commitLabel = formatCommitLabel(state, pr.number, currentSha, testedCommit)
+    const testedSuffix = testedCommit && testedCommit !== currentSha ? ` at \`${testedCommit}\`` : ''
+    const reportedResult = entry.result ?? '`NOT_VERIFIED`'
+    const resultLabel = formatResultLabel(state, pr.number, `${reportedResult}${testedSuffix}`)
     out.set(id, {
       prNumber: pr.number,
-      state: pr.state,
+      state,
       commit: commitLabel,
       ...(entry.testId ? { testId: entry.testId } : {}),
       result: resultLabel,
@@ -156,8 +156,31 @@ export function extractPrFindingEvidence(pr) {
 }
 
 /**
- * Updates ONLY the `Commit`, `Regression Test ID`, and `Result` columns of the
- * findings table in `M2-audit-response.md`, preserving `Disposition` and all other columns.
+ * Merges PR-sourced test IDs into the `Regression Test ID` cell without discarding
+ * separately authored local test entries (e.g. `AUDIT-M10`).
+ * @param {string} existingCell
+ * @param {readonly string[]} prTestIds
+ * @returns {string}
+ */
+export function mergeManagedTestIds(existingCell, prTestIds) {
+  if (prTestIds.length === 0) return existingCell
+  const managed = prTestIds.join('; ')
+  const trimmed = existingCell.trim()
+  if (trimmed === '' || trimmed === '—' || trimmed === '-') {
+    return `${PR_TESTS_PREFIX}${managed}`
+  }
+  if (trimmed.startsWith(PR_TESTS_PREFIX)) {
+    return `${PR_TESTS_PREFIX}${managed}`
+  }
+  const sepIdx = trimmed.indexOf(PR_TESTS_SEP)
+  const localPrefix = sepIdx >= 0 ? trimmed.slice(0, sepIdx).trim() : trimmed
+  return localPrefix.length > 0 ? `${localPrefix}${PR_TESTS_SEP}${managed}` : `${PR_TESTS_PREFIX}${managed}`
+}
+
+/**
+ * Updates ONLY the `Commit`, `Regression Test ID` (managed PR segment), and `Result`
+ * columns of the findings table in `M2-audit-response.md`, preserving `Disposition`,
+ * local test coverage, and all other columns verbatim.
  * @param {string} markdown
  * @param {ReadonlyMap<number, {
  *   number: number,
@@ -200,10 +223,11 @@ export function updateAuditMatrixMarkdown(markdown, prsByNumber) {
         const nextCells = [...cells]
         nextCells[cols.commit] = matches.map((m) => m.commit).join('; ')
         const testIds = matches.map((m) => m.testId).filter((v) => Boolean(v))
-        if (testIds.length > 0) {
-          nextCells[cols.testId] = testIds.join('; ')
+        nextCells[cols.testId] = mergeManagedTestIds(cells[cols.testId] ?? '', testIds)
+        const nextResult = formatCombinedResult(matches, cells[cols.result] ?? '')
+        if (nextResult !== null) {
+          nextCells[cols.result] = nextResult
         }
-        nextCells[cols.result] = formatCombinedResult(matches)
         const formatted = formatTableRow(nextCells)
         if (formatted !== lines[rowIdx]) {
           lines[rowIdx] = formatted
@@ -321,10 +345,11 @@ function extractFindingIds(text) {
 
 /**
  * Collects evidence matches for one finding across all owning PRs present in `prsByNumber`.
+ * Unmatched PRs only record their commit SHA and never fabricate a `PASS` result.
  * @param {string} findingId
  * @param {readonly number[]} prNumbers
  * @param {ReadonlyMap<number, Record<string, unknown>>} prsByNumber
- * @param {ReadonlyMap<number, Map<string, { prNumber: number, state: string, commit: string, testId?: string, result: string }>>} evidenceByPr
+ * @param {ReadonlyMap<number, Map<string, { prNumber: number, state: string, commit: string, testId?: string, result?: string }>>} evidenceByPr
  */
 function collectMatchesForFinding(findingId, prNumbers, prsByNumber, evidenceByPr) {
   const matches = []
@@ -336,36 +361,68 @@ function collectMatchesForFinding(findingId, prNumbers, prsByNumber, evidenceByP
       matches.push(perFinding)
       continue
     }
-    const merged = pr.state === 'MERGED'
+    const state = String(pr.state ?? 'OPEN').toUpperCase()
     const sha = shortSha(
-      merged
+      state === 'MERGED'
         ? String(/** @type {{ oid?: string } | null | undefined} */ (pr.mergeCommit)?.oid ?? pr.headRefOid ?? '')
         : String(pr.headRefOid ?? ''),
     )
     if (sha) {
       matches.push({
         prNumber: num,
-        state: String(pr.state ?? 'OPEN'),
-        commit: merged ? `\`${sha}\` (\`#${num}\`)` : `open head \`${sha}\` (\`#${num}\`)`,
-        result: merged ? '`PASS`' : `\`OPEN\` (pending \`#${num}\`)`,
+        state,
+        commit: formatCommitLabel(state, num, sha, ''),
+        result: state === 'MERGED' ? undefined : formatResultLabel(state, num, `pending \`#${num}\``),
       })
     }
   }
   return matches
 }
 
-/** @param {readonly { state: string, result: string }[]} matches @returns {string} */
-function formatCombinedResult(matches) {
+/**
+ * Formats the combined Result cell. Preserves existing cell when merged PRs provide no §11 row
+ * (never manufacturing PASS), or falls back to `NOT_VERIFIED` if the existing cell is empty.
+ * @param {readonly { state: string, result?: string }[]} matches
+ * @param {string} existingResult
+ * @returns {string | null}
+ */
+function formatCombinedResult(matches, existingResult) {
+  const concrete = matches.map((m) => m.result).filter((r) => typeof r === 'string' && r.length > 0)
+  if (concrete.length === 0) {
+    const trimmed = existingResult.trim()
+    return trimmed === '' || trimmed === '—' || trimmed === '-' ? '`NOT_VERIFIED`' : null
+  }
+  if (concrete.length === 1) return concrete[0] ?? null
   const allMerged = matches.every((m) => m.state === 'MERGED')
-  if (matches.length === 1) return matches[0]?.result ?? 'OPEN'
-  const joined = matches.map((m) => m.result).join('; ')
+  const joined = concrete.join('; ')
   return allMerged ? joined : `\`OPEN\` (${joined})`
+}
+
+/** @param {string} state @param {number} prNum @param {string} currentSha @param {string} testedSha */
+function formatCommitLabel(state, prNum, currentSha, testedSha) {
+  const sha = currentSha || testedSha || 'unknown'
+  const testedPart = testedSha && testedSha !== sha ? `, tested \`${testedSha}\`` : ''
+  if (state === 'MERGED') return `\`${sha}\` (\`#${prNum}\`${testedPart})`
+  if (state === 'CLOSED') return `closed head \`${sha}\` (\`#${prNum}\`${testedPart})`
+  return `open head \`${sha}\` (\`#${prNum}\`${testedPart})`
+}
+
+/** @param {string} state @param {number} prNum @param {string} detail */
+function formatResultLabel(state, prNum, detail) {
+  if (state === 'MERGED') return detail
+  if (state === 'CLOSED') return `\`CLOSED\` (unmerged PR \`#${prNum}\`: ${detail})`
+  return `\`OPEN\` (PR \`#${prNum}\`: ${detail})`
 }
 
 /** @param {string} sha @returns {string} */
 function shortSha(sha) {
   const trimmed = sha.trim()
   return trimmed.length > 12 ? trimmed.slice(0, 7) : trimmed
+}
+
+/** @param {string} value @returns {string} */
+function stripBackticks(value) {
+  return value.replaceAll('`', '').trim()
 }
 
 /** @param {string | undefined} cell @returns {string | undefined} */
