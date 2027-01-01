@@ -4,26 +4,32 @@
  * under memory pressure made graceful shutdowns miss their deadline (SIGKILL) and failed unrelated PRs.
  * Deterministic suites do not take the lock and stay parallel.
  *
- * Mechanism: an atomic `mkdir` of the lock directory (macOS ships no flock(1)); `owner.json` inside
- * records pid, label and start time. A lock whose owner pid no longer exists is stale and is taken
- * over, so a killed run (e.g. a cancelled CI job) cannot block the machine. Trade-offs, recorded in
- * docs/assumptions.md A-15: pid reuse can keep a stale lock until the timeout; two waiters that
- * detect the same stale owner at the same instant are separated by re-reading the owner right before
- * takeover, which narrows but does not remove that window. Same-UID processes are trusted (AGENTS.md).
+ * Layout: the lock is a directory holding exactly one `owner-<id>.json` (pid of the wrapper, process
+ * group of the wrapped command, label, start time). Nothing else may live there; a directory with other
+ * entries is refused, never cleaned.
+ * - Acquire: create `<lock>.acquire-<id>/owner-<id>.json`, then rename that directory onto the lock path.
+ *   rename(2) is atomic and fails when the lock exists with content, so a lock never exists without its
+ *   owner (an empty lock directory, left by an interrupted takeover or release, is replaced by rename).
+ * - Takeover: an owner whose wrapper pid and command process group are both gone is stale. A waiter
+ *   unlinks that specific owner file; only one unlink can succeed, and only that waiter removes the now
+ *   empty directory. A waiter that loses the unlink simply retries.
+ * - Release: unlink our own owner file, then remove the directory if it is empty.
+ * Trade-offs (docs/assumptions.md A-15): pid/pgid reuse can keep a stale lock until the timeout; the
+ * command's process group is recorded right after spawn, so a wrapper killed in that instant leaves
+ * the lock to the wrapper pid check alone; same-UID processes are trusted (AGENTS.md).
  */
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 export const DEFAULT_LOCK_DIR = join(homedir(), '.local', 'share', 'conductable', 'host-suite.lock')
-const OWNER_FILE = 'owner.json'
-/** A lock directory without an owner file older than this is a crashed acquisition. */
-const ORPHAN_GRACE_MS = 30_000
+const OWNER_PATTERN = /^owner-[0-9a-f]+\.json$/
 
-/** @param {number} pid */
-export function isProcessAlive(pid) {
+/** True when `kill(target, 0)` reaches a process (target < 0 addresses a process group). */
+export function isProcessAlive(target) {
   try {
-    process.kill(pid, 0)
+    process.kill(target, 0)
     return true
   } catch (error) {
     return /** @type {NodeJS.ErrnoException} */ (error).code === 'EPERM'
@@ -31,20 +37,60 @@ export function isProcessAlive(pid) {
 }
 
 /**
- * @param {string} lockDir
- * @returns {{ pid: number, label: string, startedAt: string } | undefined}
+ * @typedef {{ pid: number, pgid?: number, label: string, startedAt: string }} Owner
+ * @typedef {{ file: string, owner: Owner | undefined }} OwnerEntry
  */
-function readOwner(lockDir) {
+
+/**
+ * Reads the lock directory. Returns undefined when it does not exist, the owner entry (owner undefined
+ * while unreadable) or null for an empty directory; throws for any foreign content.
+ * @param {string} lockDir
+ * @returns {OwnerEntry | null | undefined}
+ */
+function inspect(lockDir) {
+  let entries
   try {
-    return JSON.parse(readFileSync(join(lockDir, OWNER_FILE), 'utf8'))
+    entries = readdirSync(lockDir)
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return undefined
+    throw error
+  }
+  if (entries.length === 0) return null
+  if (entries.length > 1 || !OWNER_PATTERN.test(entries[0])) {
+    throw new Error(`[host-lock] ${lockDir} holds unexpected entries (${entries.join(', ')}); not a host lock, refusing to touch it`)
+  }
+  let owner
+  try {
+    owner = JSON.parse(readFileSync(join(lockDir, entries[0]), 'utf8'))
   } catch {
-    return undefined
+    owner = undefined
+  }
+  return { file: entries[0], owner }
+}
+
+/** @param {string} path */
+function removeEmptyDir(path) {
+  try {
+    rmdirSync(path)
+  } catch (error) {
+    const code = /** @type {NodeJS.ErrnoException} */ (error).code
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
+  }
+}
+
+/** @param {string} path @returns {boolean} true when this call removed the file */
+function unlinkIfPresent(path) {
+  try {
+    unlinkSync(path)
+    return true
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return false
+    throw error
   }
 }
 
 /**
- * Waits until the lock is free, takes it and returns a release function (idempotent; removes the
- * lock only while this process still owns it).
+ * Waits until the lock is free and takes it.
  * @param {{
  *   label: string,
  *   lockDir?: string,
@@ -53,10 +99,11 @@ function readOwner(lockDir) {
  *   pid?: number,
  *   now?: () => number,
  *   sleep?: (ms: number) => Promise<void>,
- *   isAlive?: (pid: number) => boolean,
+ *   isAlive?: (target: number) => boolean,
  *   log?: (message: string) => void,
- * }} options
- * @returns {Promise<() => void>}
+ *   beforeTakeover?: () => Promise<void> | void,
+ * }} options `beforeTakeover` is a test seam that runs between deciding and performing a takeover.
+ * @returns {Promise<{ setCommandGroup(pgid: number): void, release(): void }>}
  */
 export async function acquireHostLock({
   label,
@@ -68,35 +115,41 @@ export async function acquireHostLock({
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
   isAlive = isProcessAlive,
   log = message => console.error(message),
+  beforeTakeover = () => {},
 }) {
   mkdirSync(dirname(lockDir), { recursive: true })
+  const id = randomBytes(8).toString('hex')
+  const ownerFile = `owner-${id}.json`
+  const staging = `${lockDir}.acquire-${id}`
+  /** @type {Owner} */
+  const owner = { pid, label, startedAt: new Date(now()).toISOString() }
   const deadline = now() + timeoutMs
   let lastHolder = ''
   for (;;) {
+    mkdirSync(staging)
+    writeFileSync(join(staging, ownerFile), JSON.stringify(owner))
     try {
-      mkdirSync(lockDir)
-      const owner = { pid, label, startedAt: new Date(now()).toISOString() }
-      writeFileSync(join(lockDir, OWNER_FILE), JSON.stringify(owner))
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        if (readOwner(lockDir)?.pid === pid) rmSync(lockDir, { recursive: true, force: true })
-      }
+      renameSync(staging, lockDir)
+      return handle(lockDir, ownerFile, owner)
     } catch (error) {
-      if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'EEXIST') throw error
+      const code = /** @type {NodeJS.ErrnoException} */ (error).code
+      unlinkIfPresent(join(staging, ownerFile))
+      removeEmptyDir(staging)
+      if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
     }
-    const owner = readOwner(lockDir)
-    if (owner ? !isAlive(owner.pid) : isOrphan(lockDir, now)) {
-      // Re-read right before takeover so a waiter that already replaced the stale owner is kept.
-      const current = readOwner(lockDir)
-      if (current?.pid === owner?.pid && current?.startedAt === owner?.startedAt) {
-        log(`[host-lock] removing stale lock ${owner ? `of pid ${owner.pid} (${owner.label})` : '(no owner)'}`)
-        rmSync(lockDir, { recursive: true, force: true })
+    const current = inspect(lockDir)
+    if (current === undefined || current === null) continue // freed meanwhile, or an empty leftover that rename replaces
+    const holderOwner = current.owner
+    if (holderOwner && !isAlive(holderOwner.pid) && !(holderOwner.pgid && isAlive(-holderOwner.pgid))) {
+      await beforeTakeover()
+      // Only the waiter whose unlink succeeds removes the directory; losers retry.
+      if (unlinkIfPresent(join(lockDir, current.file))) {
+        log(`[host-lock] took over stale lock of pid ${holderOwner.pid} (${holderOwner.label})`)
+        removeEmptyDir(lockDir)
       }
       continue
     }
-    const holder = owner ? `pid ${owner.pid} (${owner.label}, since ${owner.startedAt})` : 'an acquiring process'
+    const holder = holderOwner ? `pid ${holderOwner.pid} (${holderOwner.label}, since ${holderOwner.startedAt})` : 'an unreadable owner'
     if (now() >= deadline) throw new Error(`[host-lock] timed out after ${timeoutMs} ms waiting for ${lockDir}, held by ${holder}`)
     if (holder !== lastHolder) log(`[host-lock] ${label} waiting for ${holder}`)
     lastHolder = holder
@@ -104,11 +157,21 @@ export async function acquireHostLock({
   }
 }
 
-/** @param {string} lockDir @param {() => number} now */
-function isOrphan(lockDir, now) {
-  try {
-    return now() - statSync(lockDir).mtimeMs > ORPHAN_GRACE_MS
-  } catch {
-    return false // vanished meanwhile: the next mkdir attempt decides
+/** @param {string} lockDir @param {string} ownerFile @param {Owner} owner */
+function handle(lockDir, ownerFile, owner) {
+  const path = join(lockDir, ownerFile)
+  let released = false
+  return {
+    /** Records the wrapped command's process group so the lock stays held while it runs. */
+    setCommandGroup(pgid) {
+      if (released) return
+      owner.pgid = pgid
+      writeFileSync(path, JSON.stringify(owner))
+    },
+    release() {
+      if (released) return
+      released = true
+      if (unlinkIfPresent(path)) removeEmptyDir(lockDir)
+    },
   }
 }

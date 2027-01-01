@@ -1,7 +1,10 @@
 // Runs one command while holding the machine-wide real-host lock (scripts/lib/host-lock.mjs).
 // usage: node scripts/with-host-lock.mjs <label> <command> [args...]
+// The command runs in its own process group, which is recorded in the lock: if this wrapper dies,
+// the lock stays held until every process of the command has exited. SIGINT/SIGTERM/SIGHUP received
+// by the wrapper are forwarded to that group.
 // Exit code: the command's, 128+signal when it was killed by a signal, 2 on usage or lock errors.
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { constants } from 'node:os'
 import { acquireHostLock } from './lib/host-lock.mjs'
 
@@ -11,21 +14,30 @@ if (!label || !command) {
   process.exit(2)
 }
 
-let release
+let lock
 try {
-  release = await acquireHostLock({ label })
+  lock = await acquireHostLock({ label })
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error))
   process.exit(2)
 }
-process.on('exit', release)
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.on(signal, () => process.exit(128 + constants.signals[signal]))
-}
+process.on('exit', () => lock.release())
 
-const result = spawnSync(command, args, { stdio: 'inherit' })
-if (result.error) {
-  console.error(`[host-lock] could not start ${command}: ${result.error.message}`)
-  process.exit(2)
+const child = spawn(command, args, { stdio: 'inherit', detached: true })
+if (child.pid !== undefined) lock.setCommandGroup(child.pid)
+for (const signal of /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP'])) {
+  process.on(signal, () => {
+    try {
+      if (child.pid !== undefined) process.kill(-child.pid, signal)
+    } catch {
+      // the group already exited
+    }
+  })
 }
-process.exit(result.signal ? 128 + constants.signals[result.signal] : (result.status ?? 1))
+child.on('error', error => {
+  console.error(`[host-lock] could not start ${command}: ${error.message}`)
+  process.exit(2)
+})
+child.on('exit', (code, signal) => {
+  process.exit(signal ? 128 + constants.signals[signal] : (code ?? 1))
+})
