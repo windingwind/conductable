@@ -42,6 +42,8 @@ function makeView(rec: FakeAgent): DshAgent {
       rec.followupCount += 1
       if (rec.suppressTurnEvents) {
         rec.suppressTurnEvents = false
+        rec.status = 'running'
+        queueMicrotask(() => { rec.status = 'idle' })
         return
       }
       rec.events.push({ seq: rec.events.length + 1, type: 'user/message', data: msg })
@@ -667,6 +669,99 @@ describe('DshRuntimeProvider regressions', () => {
     expect(liveReserved.nativeState).toBe('created')
     expect(liveReserved.ref.nativeId).toBe('reserved-prealloc-1')
 
+    await provider.dispose()
+  })
+
+  it('waits for observable turn/start when followup does not mark the agent busy synchronously (delay-injected DshHostPort)', async () => {
+    const events: DshSessionEvent[] = []
+    let status: 'idle' | 'running' = 'idle'
+    let idlePromise: Promise<void> = Promise.resolve()
+    let resolveIdle: (() => void) | undefined
+    const statusListeners = new Set<(agent: DshAgent, st: 'idle' | 'running') => void>()
+
+    const agent: DshAgent = {
+      id: 'delayed-sess-1',
+      get status() { return status },
+      session: {
+        id: 'delayed-sess-1',
+        get seq() { return events.length },
+        snapshotEvents: () => [...events],
+      },
+      followup(msg) {
+        // Deliberately keep status === 'idle' and whenIdle() already resolved synchronously,
+        // simulating an async driver that schedules turn/start on a later tick.
+        setTimeout(() => {
+          status = 'running'
+          idlePromise = new Promise<void>((r) => { resolveIdle = r })
+          for (const fn of statusListeners) fn(agent, 'running')
+          events.push({ seq: events.length + 1, type: 'user/message', data: msg })
+          events.push({ seq: events.length + 1, type: 'turn/start', data: { turn: 1 } })
+          setTimeout(() => {
+            events.push({
+              seq: events.length + 1,
+              type: 'assistant/message',
+              data: { message: { content: [{ type: 'text', text: 'delayed-reply' }] } },
+            })
+            events.push({ seq: events.length + 1, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+            status = 'idle'
+            for (const fn of statusListeners) fn(agent, 'idle')
+            resolveIdle?.()
+          }, 20)
+        }, 30)
+      },
+      steer() {},
+      cancel() {
+        status = 'idle'
+        for (const fn of statusListeners) fn(agent, 'idle')
+        resolveIdle?.()
+      },
+      whenIdle: () => idlePromise,
+    }
+
+    const delayPort: DshHostPort = {
+      createAgent: async () => ({ agent, dispose: async () => {} }),
+      resumeAgent: async () => ({ agent, dispose: async () => {} }),
+      getLiveAgent: (id) => (id === agent.id ? agent : undefined),
+      listLiveAgents: () => [agent],
+      listPersistedSessions: async () => [{ id: agent.id, eventCount: events.length }],
+      statPersistedSession: async (id) => (id === agent.id ? { id: agent.id, eventCount: events.length } : undefined),
+      readPersistedEvents: async () => [...events],
+      flushSession: async () => {},
+      onAgentStatus: (handler) => {
+        statusListeners.add(handler)
+        return () => { statusListeners.delete(handler) }
+      },
+      onApprovalRequest: () => () => {},
+      onUserQuestionRequest: () => () => {},
+    }
+
+    const provider = createDshRuntimeProvider(delayPort, { providerInstanceId: asProviderInstanceId('dsh:delayed') })
+    const settledEvents: Extract<RuntimeEventV1, { kind: 'command.settled' }>[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'command.settled') settledEvents.push(ev)
+    })
+
+    const created = await provider.create({ requestId: asRequestId('delay-create') })
+    const ref = created.data!.sessionRef
+    const receipt = await provider.execute(ref, {
+      kind: 'send',
+      requestId: asRequestId('delay-send-1'),
+      content: 'hello async driver',
+    })
+    expect(receipt.status).toBe('accepted')
+
+    const settled = await new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((resolvePromise, rejectPromise) => {
+      const deadline = setTimeout(() => rejectPromise(new Error('Timed out waiting for delayed send settlement')), 1000)
+      const check = () => {
+        const hit = settledEvents.find((e) => e.requestId === 'delay-send-1')
+        if (hit) { clearTimeout(deadline); resolvePromise(hit) }
+        else setTimeout(check, 10)
+      }
+      check()
+    })
+
+    expect(settled.outcome).toBe('completed')
+    expect(settled.detail).toMatchObject({ turnEndReason: 'completed' })
     await provider.dispose()
   })
 })

@@ -43,6 +43,7 @@ import type {
   DshAgent,
   DshAgentHandle,
   DshHostPort,
+  DshSessionEvent,
   DshPersistedSnapshot,
 } from '../infra/dsh-host-port.js'
 import { buildDshCapabilities, SUPPORTED_DSH_CAPABILITIES } from './dsh-capabilities.js'
@@ -97,6 +98,25 @@ interface ActiveSendRecord {
   settled: boolean
 }
 
+function hasObservableTurnProgress(
+  events: readonly DshSessionEvent[],
+  baselineSeq: number,
+  messageId: string,
+): boolean {
+  let sawMessage = false
+  for (const ev of events) {
+    if (ev.seq <= baselineSeq) continue
+    if (ev.type === 'turn/start') return true
+    if (ev.type === 'user/message') {
+      const data = ev.data as { id?: unknown; message?: { id?: unknown } } | undefined
+      const id = typeof data?.id === 'string' ? data.id : typeof data?.message?.id === 'string' ? data.message.id : null
+      if (id === messageId) sawMessage = true
+    }
+    if (sawMessage && ev.type === 'turn/end') return true
+  }
+  return false
+}
+
 /** Implements `RuntimeProviderV1` directly over DSH's native Cordis services. */
 export class DshRuntimeProvider implements RuntimeProviderV1 {
   private readonly providerId: ProviderInstanceId
@@ -118,6 +138,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   /** Unsettled in-flight `send` commands keyed by native session id (spec p.32 crash/detach IN_DOUBT). */
   private readonly activeSends = new Map<string, Set<ActiveSendRecord>>()
   private readonly hostSubscriptions: Disposer[] = []
+  private readonly turnActivityWaiters = new Map<string, Set<() => void>>()
   private generation = 1
   private sequence = 0
   private disposed = false
@@ -447,6 +468,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
         for (const send of sends) send.aborted = true
       }
       live.cancel({ kind: 'user' })
+      this.notifyTurnActivity(ref.nativeId)
       this.emitSettled(cmd.requestId, ref, 'completed')
       return makeAcceptedReceipt(cmd.requestId)
     }
@@ -592,53 +614,105 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     sends.add(sendRec)
     const message = makeDshUserMessage(requestId, content)
     live.followup(message)
-    void live.whenIdle().then(
-      () => {
-        sends.delete(sendRec)
-        if (sendRec.settled || this.disposed) return
-        sendRec.settled = true
-        const settlement = resolveTurnOutcome(live.session.snapshotEvents(), baselineSeq, message.id)
-        if (settlement.outcome === 'completed' && !sendRec.aborted) {
-          this.emitSettled(
-            requestId,
-            ref,
-            'completed',
-            undefined,
-            settlement.turnEndReason ? { turnEndReason: settlement.turnEndReason } : undefined,
-          )
-          return
-        }
-        if (settlement.outcome === 'in-doubt' && !sendRec.aborted) {
-          this.emitSettled(
-            requestId,
-            ref,
-            'in-doubt',
-            conductableError('IN_DOUBT', 'DSH turn settlement could not be correlated from session events'),
-          )
-          return
-        }
-        const reason = settlement.turnEndReason ?? (sendRec.aborted ? 'aborted' : 'failed')
-        this.emitSettled(
-          requestId,
-          ref,
-          'failed',
-          conductableError('UNAVAILABLE', `DSH turn ended with "${reason}"`),
-          { turnEndReason: reason },
-        )
-      },
-      () => {
-        sends.delete(sendRec)
-        if (sendRec.settled || this.disposed) return
-        sendRec.settled = true
-        this.emitSettled(
-          requestId,
-          ref,
-          'failed',
-          conductableError('UNAVAILABLE', 'DSH turn execution failed'),
-        )
-      },
-    )
+    void this.awaitTurnAndSettle(ref, live, baselineSeq, message.id, sendRec, sends)
     return makeAcceptedReceipt(requestId)
+  }
+
+  private async awaitTurnAndSettle(
+    ref: SessionRef,
+    live: DshAgent,
+    baselineSeq: number,
+    messageId: string,
+    sendRec: ActiveSendRecord,
+    sends: Set<ActiveSendRecord>,
+  ): Promise<void> {
+    try {
+      await this.waitForTurnStart(ref.nativeId, live, baselineSeq, messageId, sendRec)
+      if (sendRec.settled || this.disposed) return
+      await live.whenIdle()
+      sends.delete(sendRec)
+      if (sendRec.settled || this.disposed) return
+      sendRec.settled = true
+      const settlement = resolveTurnOutcome(live.session.snapshotEvents(), baselineSeq, messageId)
+      if (settlement.outcome === 'completed' && !sendRec.aborted) {
+        this.emitSettled(
+          sendRec.requestId,
+          ref,
+          'completed',
+          undefined,
+          settlement.turnEndReason ? { turnEndReason: settlement.turnEndReason } : undefined,
+        )
+        return
+      }
+      if (settlement.outcome === 'in-doubt' && !sendRec.aborted) {
+        this.emitSettled(
+          sendRec.requestId,
+          ref,
+          'in-doubt',
+          conductableError('IN_DOUBT', 'DSH turn settlement could not be correlated from session events'),
+        )
+        return
+      }
+      const reason = settlement.turnEndReason ?? (sendRec.aborted ? 'aborted' : 'failed')
+      this.emitSettled(
+        sendRec.requestId,
+        ref,
+        'failed',
+        conductableError('UNAVAILABLE', `DSH turn ended with "${reason}"`),
+        { turnEndReason: reason },
+      )
+    } catch {
+      sends.delete(sendRec)
+      if (sendRec.settled || this.disposed) return
+      sendRec.settled = true
+      this.emitSettled(
+        sendRec.requestId,
+        ref,
+        'failed',
+        conductableError('UNAVAILABLE', 'DSH turn execution failed'),
+      )
+    }
+  }
+
+  private waitForTurnStart(
+    nativeId: string,
+    live: DshAgent,
+    baselineSeq: number,
+    messageId: string,
+    sendRec: ActiveSendRecord,
+  ): Promise<void> {
+    if (
+      sendRec.settled ||
+      sendRec.aborted ||
+      this.disposed ||
+      live.status === 'running' ||
+      hasObservableTurnProgress(live.session.snapshotEvents(), baselineSeq, messageId)
+    ) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolveWait) => {
+      let waiters = this.turnActivityWaiters.get(nativeId)
+      if (!waiters) {
+        waiters = new Set()
+        this.turnActivityWaiters.set(nativeId, waiters)
+      }
+      const onActivity = () => {
+        waiters?.delete(onActivity)
+        if (waiters && waiters.size === 0) this.turnActivityWaiters.delete(nativeId)
+        resolveWait()
+      }
+      waiters.add(onActivity)
+    })
+  }
+
+  private notifyTurnActivity(nativeId?: string): void {
+    const keys = nativeId !== undefined ? [nativeId] : Array.from(this.turnActivityWaiters.keys())
+    for (const key of keys) {
+      const waiters = this.turnActivityWaiters.get(key)
+      if (!waiters) continue
+      this.turnActivityWaiters.delete(key)
+      for (const wake of Array.from(waiters)) wake()
+    }
   }
 
   private settleActiveSendsInDoubt(nativeId: string | undefined, message: string): void {
@@ -655,6 +729,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       }
       if (sends.size === 0) this.activeSends.delete(key)
     }
+    this.notifyTurnActivity(nativeId)
   }
 
   private async handleDetach(ref: SessionRef, requestId: RequestId): Promise<CommandReceiptV1> {
@@ -695,7 +770,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   private bindHostEvents(): void {
     this.hostSubscriptions.push(
       this.port.onAgentStatus((agent) => {
-        if (!this.disposed) this.emitObserved(this.observeLive(agent))
+        if (this.disposed) return
+        this.notifyTurnActivity(agent.id)
+        this.emitObserved(this.observeLive(agent))
       }),
       this.port.onApprovalRequest((req) => {
         if (!this.owned.has(req.agent.id)) return undefined
