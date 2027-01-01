@@ -113,39 +113,25 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
     expect(summary?.automationCallbackCount).toBe(1)
     expect(summary?.sideEffects).toBe(1)
     expect(summary?.gatedSideEffects).toBe(0)
+    expect(summary?.timestamps).toBeDefined()
 
-    const ts = summary?.timestamps as Record<string, number> | undefined
-    expect(ts).toBeDefined()
-    const outboxGatedUntilStage5 =
-      summary?.wakeStateBeforeOutbox === 'accepted' &&
-      summary?.wakeStateAfterOutbox === 'delivered' &&
-      summary?.externalWakeDelivered === 1
-    const monotonicTimestamps = Boolean(
-      ts &&
-        (ts['migration-backup'] ?? 0) <= (ts['identity-grants'] ?? 0) &&
-        (ts['identity-grants'] ?? 0) <= (ts['provider-register-fence'] ?? 0) &&
-        (ts['provider-register-fence'] ?? 0) <= (ts['native-snapshot-reconcile'] ?? 0) &&
-        (ts['native-snapshot-reconcile'] ?? 0) <= (ts['outbox'] ?? 0) &&
-        (ts['outbox'] ?? 0) <= (ts['automation'] ?? 0),
-    )
-    const fullP32OrderVerified = outboxGatedUntilStage5 && monotonicTimestamps
-
-    // Per spec p.32 & PR #37 review: until messaging defers unresolved wake deliveries (PR #25 M6)
-    // and defers its activation drain timer until post-reconcile, report full p.32 order as
-    // NOT_VERIFIED while retaining the narrower real-host restart durability assertions above.
+    // Full spec p.32 restart-order gating stays unconditionally NOT_VERIFIED until the host/plugins
+    // expose observable startup gates for the messaging delivery worker (which currently starts its
+    // 25 ms drain timer on activation before reconcile) and automation layers. Checking delivery
+    // state before/after endpoint registration alone cannot distinguish an early drain+defer from
+    // a truly gated worker. Narrower real-host restart durability assertions above remain enforced.
     const evidence = writeProbeEvidence({
       requirement: 'R08',
       testId: 'REC-01',
-      status: fullP32OrderVerified ? 'PASS' : 'NOT_VERIFIED',
+      status: 'NOT_VERIFIED',
       mode: 'scripted',
       command: 'pnpm test:host tests/host/recovery/rec-01-restart-order.test.ts',
       versions: { dsh: dshVersion },
       models: [{ provider: 'dsh', modelId: 'rec-scripted-1', kind: 'scripted' }],
       expected: {
         stages: [...EXPECTED_RESTART_ORDER],
-        wakeStateBeforeOutbox: 'accepted',
-        wakeStateAfterOutbox: 'delivered',
-        externalWakeDelivered: 1,
+        workerGatedUntilStage5: true,
+        automationGatedUntilStage6: true,
         sideEffects: 1,
         gatedSideEffects: 0,
         pendingRequests: 0,
@@ -153,11 +139,10 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
       actual: summary,
       sideEffects: { sideEffects: summary?.sideEffects, gatedSideEffects: summary?.gatedSideEffects },
       trace: [...boot1Events, ...boot2Events],
-      notes: fullP32OrderVerified
-        ? 'Real pinned DSH host restart verified full spec p.32 order with scripted model rec-scripted-1.'
-        : `Narrower real-host restart checks passed (offline backup, org/grants, provider fence, reconcile, inbox recovery), but full spec p.32 outbox gating is NOT_VERIFIED because queued wake delivery transitioned to "${String(summary?.wakeStateBeforeOutbox)}" before stage 5 (messaging eager drain / pre-PR #25 M6 deferral).`,
+      notes:
+        'Narrower real-host restart checks passed (offline SQLite backup, org/grants, provider ownership restore + stale-approval fence, native snapshot/resume reconcile, inbox recovery, sideEffects=1, gatedSideEffects=0). Full spec p.32 startup-gating order remains NOT_VERIFIED until observable startup gates exist for the messaging worker and automation layers.',
     })
     expect(evidence.manifest.mode).toBe('scripted')
-    expect(evidence.manifest.status).toBe(fullP32OrderVerified ? 'PASS' : 'NOT_VERIFIED')
+    expect(evidence.manifest.status).toBe('NOT_VERIFIED')
   }, 90_000)
 })
