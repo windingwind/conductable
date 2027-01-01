@@ -25,7 +25,12 @@ import {
   isPathInsideWorkspace,
   parseScenarioArg,
 } from './p0-b-policy.mjs'
-import { prepareProbeEnv, redactValue, summarizeMessage } from './p0-b-support.mjs'
+import {
+  createEphemeralClaudeConfigDir,
+  prepareProbeEnv,
+  redactValue,
+  summarizeMessage,
+} from './p0-b-support.mjs'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 import {
   resolveClaudeProbeAuth,
@@ -369,20 +374,21 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
       const manifest = JSON.parse(readFileSync(written.manifestPath, 'utf8')) as { status?: string }
       expect(manifest.status).toBe('NOT_VERIFIED')
 
-      // 3. prepareProbeEnv fails closed when no explicit env var is provided.
-      expect(() => prepareProbeEnv({ HOME: emptyHome })).toThrow(/ANTHROPIC_API_KEY/)
+      // 3. prepareProbeEnv fails closed when CONDUCTABLE_TEST_CLAUDE_HOME is absent.
+      expect(() => prepareProbeEnv({ HOME: emptyHome })).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
 
       // 4. tests/smoke/claude.mjs returns NOT_VERIFIED and leaves CLAUDE_CONFIG_DIR unset when no env is set,
-      //    and rejects empty dirs or empty "{}" .credentials.json for BOTH CLAUDE_CONFIG_DIR and CONDUCTABLE_TEST_CLAUDE_HOME.
+      //    and rejects empty dirs or empty "{}" .credentials.json for CONDUCTABLE_TEST_CLAUDE_HOME.
       process.env['HOME'] = emptyHome
       delete process.env['ANTHROPIC_API_KEY']
       delete process.env['CLAUDE_CONFIG_DIR']
       delete process.env['CONDUCTABLE_TEST_CLAUDE_HOME']
       const smokeDriver = (await import('../../smoke/claude.mjs')) as {
-        run: () => Promise<{ status: string; notes?: string }>
+        run: () => Promise<{ status: string; actual?: string; notes?: string }>
       }
       const smokeRes = await smokeDriver.run()
       expect(smokeRes.status).toBe('NOT_VERIFIED')
+      expect(smokeRes.actual).toContain('CONDUCTABLE_TEST_CLAUDE_HOME')
       expect(process.env['CLAUDE_CONFIG_DIR']).toBeUndefined()
 
       for (const envVar of ['CLAUDE_CONFIG_DIR', 'CONDUCTABLE_TEST_CLAUDE_HOME'] as const) {
@@ -398,35 +404,75 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         }
       }
 
-      // 5. Explicit CONDUCTABLE_TEST_CLAUDE_HOME is honored when authenticated.
-      writeFileSync(join(authDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
-      expect(resolveClaudeProbeAuth({ HOME: emptyHome, CONDUCTABLE_TEST_CLAUDE_HOME: authDir })).toEqual({
-        hasCredentials: true,
-        configDir: authDir,
-        authMode: 'config-dir',
-      })
-      expect(prepareProbeEnv({ HOME: emptyHome, CONDUCTABLE_TEST_CLAUDE_HOME: authDir })['CLAUDE_CONFIG_DIR']).toBe(
-        authDir,
-      )
+      // 5. Ambient-only CLAUDE_CONFIG_DIR / ANTHROPIC_API_KEY gives NOT_VERIFIED;
+      //    ambient + designated CONDUCTABLE_TEST_CLAUDE_HOME selects designated and strips ambient values from child env.
+      const ambientDir = mkdtempSync(join(tmpdir(), 'claude-ambient-dir-'))
+      try {
+        writeFileSync(join(authDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+        writeFileSync(join(ambientDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
 
-      // 6. API-key-only mode allocates an isolated writable config dir outside HOME so prompt-less create() succeeds.
+        // Ambient-only -> NOT_VERIFIED / throws.
+        expect(
+          resolveClaudeProbeAuth({
+            HOME: emptyHome,
+            CLAUDE_CONFIG_DIR: ambientDir,
+            ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          }),
+        ).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
+        expect(() =>
+          prepareProbeEnv({
+            HOME: emptyHome,
+            CLAUDE_CONFIG_DIR: ambientDir,
+            ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          }),
+        ).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+
+        process.env['CLAUDE_CONFIG_DIR'] = ambientDir
+        process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+        const ambientOnlySmoke = await smokeDriver.run()
+        expect(ambientOnlySmoke.status).toBe('NOT_VERIFIED')
+        expect(ambientOnlySmoke.actual).toContain('CONDUCTABLE_TEST_CLAUDE_HOME')
+        delete process.env['CLAUDE_CONFIG_DIR']
+        delete process.env['ANTHROPIC_API_KEY']
+
+        // Ambient + designated -> selects designated and child env has NO ambient values.
+        expect(
+          resolveClaudeProbeAuth({
+            HOME: emptyHome,
+            CLAUDE_CONFIG_DIR: ambientDir,
+            ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+            CONDUCTABLE_TEST_CLAUDE_HOME: authDir,
+          }),
+        ).toEqual({
+          hasCredentials: true,
+          configDir: authDir,
+          authMode: 'config-dir',
+        })
+        const childEnv = prepareProbeEnv({
+          HOME: emptyHome,
+          CLAUDE_CONFIG_DIR: ambientDir,
+          ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          CONDUCTABLE_TEST_CLAUDE_HOME: authDir,
+        })
+        expect(childEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
+        expect(childEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+      } finally {
+        rmSync(ambientDir, { recursive: true, force: true })
+      }
+
+      // 6. Offline reservation test: isolated mode-0700 ephemeral config dir outside HOME supports prompt-less create().
       const ephemeralParent = mkdtempSync(join(tmpdir(), 'claude-ephemeral-parent-'))
       const wsDir = mkdtempSync(join(tmpdir(), 'claude-apikey-ws-'))
       try {
-        const apiKeyEnv = prepareProbeEnv(
-          { HOME: emptyHome, ANTHROPIC_API_KEY: 'synthetic-api-key-for-offline-test' },
-          { ephemeralParentDir: ephemeralParent },
-        )
-        const allocatedDir = apiKeyEnv['CLAUDE_CONFIG_DIR']
-        expect(allocatedDir).toBeTruthy()
-        expect(allocatedDir?.startsWith(emptyHome)).toBe(false)
+        const allocatedDir = createEphemeralClaudeConfigDir(ephemeralParent)
+        expect(allocatedDir.startsWith(emptyHome)).toBe(false)
         const provider = createClaudeProvider({
-          ...(allocatedDir ? { configDir: allocatedDir } : {}),
+          configDir: allocatedDir,
           defaultWorkspace: { rootPath: wsDir },
         })
         try {
           const receipt = await provider.create({
-            requestId: asRequestId('apikey-only-empty-create'),
+            requestId: asRequestId('offline-ephemeral-empty-create'),
             workspace: { rootPath: wsDir },
           })
           expect(receipt.status).toBe('accepted')

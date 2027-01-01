@@ -88,25 +88,53 @@ export function createEphemeralClaudeConfigDir(parentDir = join(TMP_ROOT, 'ephem
 }
 
 /**
- * Build subprocess env from explicit Claude auth env vars only (`ANTHROPIC_API_KEY`,
- * `CLAUDE_CONFIG_DIR`, or `CONDUCTABLE_TEST_CLAUDE_HOME`). Never derives a default path under HOME.
- * In API-key-only mode, allocates an isolated writable config dir so prompt-less `create()` and
- * restart children share session storage without touching HOME.
+ * Resolves live Claude credentials strictly from `CONDUCTABLE_TEST_CLAUDE_HOME`.
+ * Ignores ambient `CLAUDE_CONFIG_DIR` and `ANTHROPIC_API_KEY` entirely and never derives a path under HOME.
  */
-export function prepareProbeEnv(baseEnv = process.env, options = {}) {
-  const apiKey = typeof baseEnv.ANTHROPIC_API_KEY === 'string' ? baseEnv.ANTHROPIC_API_KEY.trim() : ''
-  const explicitConfigDir =
-    (typeof baseEnv.CLAUDE_CONFIG_DIR === 'string' ? baseEnv.CLAUDE_CONFIG_DIR.trim() : '') ||
-    (typeof baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME === 'string' ? baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME.trim() : '')
-  if (!apiKey && !explicitConfigDir) {
-    throw new Error(
-      'Missing Claude credentials: set ANTHROPIC_API_KEY, CLAUDE_CONFIG_DIR, or CONDUCTABLE_TEST_CLAUDE_HOME (a dedicated Claude config dir).',
-    )
+export function resolveClaudeLiveCredentials(baseEnv = process.env) {
+  const designated = typeof baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME === 'string'
+    ? baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME.trim()
+    : ''
+  if (!designated) {
+    return {
+      hasCredentials: false,
+      configDir: null,
+      authMode: 'none',
+      reason: 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir (ambient CLAUDE_CONFIG_DIR and ANTHROPIC_API_KEY are ignored).',
+    }
   }
-  const configDir = explicitConfigDir || createEphemeralClaudeConfigDir(options.ephemeralParentDir)
-  const env = { ...baseEnv, CLAUDE_CONFIG_DIR: configDir }
-  if (baseEnv === process.env && !process.env.CLAUDE_CONFIG_DIR) {
-    process.env.CLAUDE_CONFIG_DIR = configDir
+  const resolvedDir = resolve(designated)
+  if (!hasClaudeConfigAuth(resolvedDir)) {
+    return {
+      hasCredentials: false,
+      configDir: null,
+      authMode: 'none',
+      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME does not contain valid Claude auth configuration; set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir.',
+    }
+  }
+  return {
+    hasCredentials: true,
+    configDir: resolvedDir,
+    authMode: 'config-dir',
+    reason: null,
+  }
+}
+
+/**
+ * Build child subprocess env strictly from `CONDUCTABLE_TEST_CLAUDE_HOME`.
+ * Strips ambient `ANTHROPIC_API_KEY` and overwrites any ambient `CLAUDE_CONFIG_DIR` with the
+ * designated test home so live runs never use an ambient session account.
+ */
+export function prepareProbeEnv(baseEnv = process.env) {
+  const auth = resolveClaudeLiveCredentials(baseEnv)
+  if (!auth.hasCredentials || !auth.configDir) {
+    throw new Error(auth.reason ?? 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir.')
+  }
+  const env = { ...baseEnv }
+  delete env.ANTHROPIC_API_KEY
+  env.CLAUDE_CONFIG_DIR = auth.configDir
+  if (baseEnv === process.env) {
+    process.env.CLAUDE_CONFIG_DIR = auth.configDir
   }
   return env
 }

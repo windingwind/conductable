@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { asRequestId, type RequestId } from '../../../packages/api-v1/src/common/index.js'
 import type { PendingRequest, RuntimeEventV1, SessionRef } from '../../../packages/api-v1/src/session/index.js'
 import {
@@ -97,11 +97,18 @@ async function sendAndAwaitSettled(
 }
 
 function runRestartChild(payload: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  const childEnv = { ...process.env }
+  delete childEnv['ANTHROPIC_API_KEY']
+  if (typeof payload['configDir'] === 'string' && payload['configDir'].length > 0) {
+    childEnv['CLAUDE_CONFIG_DIR'] = payload['configDir']
+  } else {
+    delete childEnv['CLAUDE_CONFIG_DIR']
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
       process.execPath,
       [RESTART_CHILD_PATH, JSON.stringify(payload)],
-      { cwd: REPO_ROOT, timeout: 90_000, maxBuffer: 2 * 1024 * 1024 },
+      { cwd: REPO_ROOT, env: childEnv, timeout: 90_000, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const line = stdout.trim().split('\n').at(-1) ?? ''
         try {
@@ -142,14 +149,14 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     }
   })
 
-  it('treats a fresh empty CLAUDE_CONFIG_DIR and empty JSON .credentials.json without API key as unauthenticated (NOT_VERIFIED, never PASS)', () => {
+  it('treats a fresh empty CONDUCTABLE_TEST_CLAUDE_HOME and empty JSON .credentials.json as unauthenticated (NOT_VERIFIED, never PASS)', () => {
     const emptyDir = mkdtempSync(join(tmpdir(), 'claude-empty-config-'))
     try {
-      const auth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
+      const auth = resolveClaudeProbeAuth({ CONDUCTABLE_TEST_CLAUDE_HOME: emptyDir })
       expect(auth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
 
       writeFileSync(join(emptyDir, '.credentials.json'), '{}\n', 'utf8')
-      const emptyJsonAuth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
+      const emptyJsonAuth = resolveClaudeProbeAuth({ CONDUCTABLE_TEST_CLAUDE_HOME: emptyDir })
       expect(emptyJsonAuth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
 
       expect(() =>
@@ -197,6 +204,16 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
 })
 
 describe('PROV-03 L3 real Claude probes', () => {
+  let savedAmbientApiKey: string | undefined
+  beforeEach(() => {
+    savedAmbientApiKey = process.env['ANTHROPIC_API_KEY']
+    delete process.env['ANTHROPIC_API_KEY']
+  })
+  afterEach(() => {
+    if (savedAmbientApiKey === undefined) delete process.env['ANTHROPIC_API_KEY']
+    else process.env['ANTHROPIC_API_KEY'] = savedAmbientApiKey
+  })
+
   it('interrupt: real in-flight turn yields explicit SDK cancellation evidence', async (ctx) => {
     const auth = resolveClaudeProbeAuth()
     if (!auth.hasCredentials) {
