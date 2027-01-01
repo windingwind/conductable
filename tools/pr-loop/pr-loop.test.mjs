@@ -18,6 +18,13 @@ import {
 } from './index.mjs'
 
 const T0 = Date.parse('2027-01-01T01:00:00Z')
+const CLOUD_GREEN_CHECKS = [
+  { name: 'checks', conclusion: 'SUCCESS' },
+  { name: 'gates (test:integration)', conclusion: 'SUCCESS' },
+  { name: 'api-diff', conclusion: 'SUCCESS' },
+  { name: 'secret-scan', conclusion: 'SUCCESS' },
+]
+const ALL_GREEN_CHECKS = [...CLOUD_GREEN_CHECKS, { name: 'host', conclusion: 'SUCCESS' }]
 
 const DEDUPE_PRS = () => [
   {
@@ -30,7 +37,7 @@ const DEDUPE_PRS = () => [
     files: ['tools/audit-matrix/index.mjs'],
     reviews: [],
     comments: [],
-    checks: [{ name: 'checks', conclusion: 'SUCCESS' }],
+    checks: CLOUD_GREEN_CHECKS,
   },
 ]
 const NO_SESSIONS = () => []
@@ -80,7 +87,7 @@ describe('tools/pr-loop', () => {
           files: ['tools/evidence-index/index.mjs'],
           reviews: [],
           comments: [],
-          checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          checks: ALL_GREEN_CHECKS,
         },
         // (b) REQUEST-CHANGES newer than last commit while lane is idle -> ping dsh-gem-2
         {
@@ -101,7 +108,7 @@ describe('tools/pr-loop', () => {
             },
           ],
           comments: [],
-          checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          checks: ALL_GREEN_CHECKS,
         },
         // (c) Green + approved + clean + lane idle -> ping dsh-gem-4 to merge
         {
@@ -199,7 +206,7 @@ describe('tools/pr-loop', () => {
           submittedAt: '2027-01-01T00:40:00Z',
         },
       ],
-      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+      checks: ALL_GREEN_CHECKS,
     }
     const sessions = [{ id: 's5', title: 'dsh-gem-5', status: 'waiting', lastOutput: 'done' }]
 
@@ -294,7 +301,7 @@ describe('tools/pr-loop', () => {
             },
           ],
           comments: [],
-          checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          checks: ALL_GREEN_CHECKS,
         },
       ],
       sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }],
@@ -314,7 +321,7 @@ describe('tools/pr-loop', () => {
       lastCommitAt: '2027-01-01T00:30:00Z',
       files: ['packages/organization/src/index.ts'],
       comments: [],
-      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+      checks: ALL_GREEN_CHECKS,
     }
     const sessions = [{ id: 's5', title: 'dsh-gem-5', status: 'waiting', lastOutput: 'done' }]
 
@@ -408,7 +415,7 @@ describe('tools/pr-loop', () => {
         },
       ],
       comments: [],
-      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+      checks: ALL_GREEN_CHECKS,
     }
     const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
 
@@ -479,7 +486,7 @@ describe('tools/pr-loop', () => {
       lastCommitAt: '2027-01-01T00:50:00Z',
       files: ['tools/pr-loop/index.mjs'],
       comments: [],
-      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+      checks: ALL_GREEN_CHECKS,
     }
     const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
 
@@ -565,7 +572,7 @@ describe('tools/pr-loop', () => {
               },
             ],
             comments: [],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions,
@@ -596,7 +603,7 @@ describe('tools/pr-loop', () => {
                 createdAt: '2027-01-01T00:30:00Z',
               },
             ],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }],
@@ -637,7 +644,7 @@ describe('tools/pr-loop', () => {
                   createdAt: '2027-01-01T00:31:00Z',
                 },
               ],
-              checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+              checks: ALL_GREEN_CHECKS,
             },
           ],
           sessions,
@@ -680,7 +687,7 @@ describe('tools/pr-loop', () => {
                 createdAt: '2027-01-01T00:31:00Z',
               },
             ],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions,
@@ -722,7 +729,7 @@ describe('tools/pr-loop', () => {
                   createdAt: '2027-01-01T00:31:00Z',
                 },
               ],
-              checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+              checks: ALL_GREEN_CHECKS,
             },
           ],
           sessions: sessionsL10,
@@ -765,7 +772,7 @@ describe('tools/pr-loop', () => {
                 createdAt: '2027-01-01T00:31:00Z',
               },
             ],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions: sessionsL10,
@@ -821,7 +828,7 @@ describe('tools/pr-loop', () => {
             files: ['tests/auth.test.ts'],
             reviews: ambiguousReviews,
             comments: [],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions,
@@ -861,7 +868,7 @@ describe('tools/pr-loop', () => {
               },
             ],
             comments: [],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions,
@@ -901,7 +908,7 @@ describe('tools/pr-loop', () => {
               },
             ],
             comments: [],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            checks: ALL_GREEN_CHECKS,
           },
         ],
         sessions,
@@ -939,7 +946,7 @@ describe('tools/pr-loop', () => {
           },
         ],
         comments: [],
-        checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+        checks: ALL_GREEN_CHECKS,
       },
     ]
     const sent = []
@@ -1241,7 +1248,7 @@ describe('tools/pr-loop', () => {
           createdAt: '2027-01-01T00:31:00Z',
         },
       ],
-      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+      checks: ALL_GREEN_CHECKS,
     }
     const cleanRes = evaluatePrLoop({ prs: [cleanPr], sessions }, { lastSentAt: {} }, T0)
     assert.equal(cleanRes.decisions.some((d) => d.action === 'ping-reviewer'), false)
@@ -1256,5 +1263,122 @@ describe('tools/pr-loop', () => {
     assert.equal(conflictedRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.equal(conflictedRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
     assert.equal(conflictedRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'), true)
+  })
+
+  it('gates reviewer pings on cloud checks only (not host), treats skipped PR host as satisfied, and reminds L10 to refresh audit-matrix on base SHA advance (#73)', () => {
+    const sha = '3333333333333333333333333333333333333333'
+    const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
+
+    // 1. Cloud checks still IN_PROGRESS -> do NOT ping reviewer yet
+    const cloudPending = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 80,
+            title: 'tools change',
+            headRefName: 'lane/L10-tools',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tools/pr-loop/index.mjs'],
+            reviews: [],
+            comments: [],
+            checks: [
+              { name: 'checks', status: 'IN_PROGRESS', conclusion: '' },
+              { name: 'gates (test:integration)', conclusion: 'SUCCESS' },
+              { name: 'api-diff', conclusion: 'SUCCESS' },
+              { name: 'secret-scan', conclusion: 'SUCCESS' },
+              { name: 'host', status: 'QUEUED', conclusion: '' },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(cloudPending.decisions.some((d) => d.action === 'ping-reviewer'), false)
+
+    // 2. Cloud checks all SUCCESS while host is QUEUED -> DO ping reviewer (host does not gate review)
+    const cloudReady = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 80,
+            title: 'tools change',
+            headRefName: 'lane/L10-tools',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tools/pr-loop/index.mjs'],
+            reviews: [],
+            comments: [],
+            checks: [...CLOUD_GREEN_CHECKS, { name: 'host', status: 'QUEUED', conclusion: '' }],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(cloudReady.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
+
+    // 3. Approved PR with host:SKIPPED -> counts as satisfied (emits ping-lane-merge); host:FAILURE -> does NOT
+    const approvedBase = {
+      number: 81,
+      title: 'docs update',
+      headRefName: 'lane/L10-docs',
+      headRefOid: sha,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:20:00Z',
+      files: ['docs/delivery/M2-audit-response.md'],
+      reviews: [
+        {
+          author: { login: 'dsh-codex-review4' },
+          state: 'COMMENTED',
+          body: 'VERDICT: APPROVE',
+          commit: { oid: sha },
+          submittedAt: '2027-01-01T00:30:00Z',
+        },
+      ],
+      comments: [],
+    }
+    const skippedHostRes = evaluatePrLoop(
+      { prs: [{ ...approvedBase, checks: [...CLOUD_GREEN_CHECKS, { name: 'host', conclusion: 'SKIPPED' }] }], sessions },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(skippedHostRes.decisions.some((d) => d.action === 'ping-lane-merge' && d.target === 'dsh-gem-10'), true)
+
+    const failedHostRes = evaluatePrLoop(
+      { prs: [{ ...approvedBase, checks: [...CLOUD_GREEN_CHECKS, { name: 'host', conclusion: 'FAILURE' }] }], sessions },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(failedHostRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // 4. After-merge audit-matrix reminder: basePushCi headSha advances -> emits ping-lane-audit-refresh once per SHA
+    const baseOld = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const baseNew = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const firstSeen = evaluatePrLoop(
+      { prs: [], sessions: [], basePushCi: { headSha: baseOld, status: 'completed', conclusion: 'SUCCESS' } },
+      { lastSentAt: {}, lastSeenBaseShaByBranch: {} },
+      T0,
+    )
+    assert.equal(firstSeen.decisions.some((d) => d.action === 'ping-lane-audit-refresh'), false)
+    assert.equal(firstSeen.nextLastSeenBaseShaByBranch['integration/m2'], baseOld)
+
+    const advanced = evaluatePrLoop(
+      { prs: [], sessions: [], basePushCi: { headSha: baseNew, status: 'in_progress', conclusion: null } },
+      { lastSentAt: {}, lastSeenBaseShaByBranch: firstSeen.nextLastSeenBaseShaByBranch },
+      T0 + 60_000,
+    )
+    assert.equal(
+      advanced.decisions.some(
+        (d) => d.action === 'ping-lane-audit-refresh' && d.target === 'dsh-gem-10' && !d.deduped,
+      ),
+      true,
+    )
+    assert.equal(advanced.nextLastSeenBaseShaByBranch['integration/m2'], baseNew)
   })
 })

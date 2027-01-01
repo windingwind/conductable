@@ -257,24 +257,50 @@ function commentCoversAcceptedHead(comment, acceptedHeads) {
 }
 
 /**
- * Checks whether all CI checks on the PR head are green and required checks (`checks`, `host`) succeeded.
+ * Checks whether the cloud CI jobs (`checks`, `gates (...)`, `api-diff`, `secret-scan`)
+ * are all green on the PR head. `host` does NOT gate review (adjustment from #73).
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @returns {boolean}
+ */
+export function areCloudChecksGreen(checks) {
+  if (!Array.isArray(checks) || checks.length === 0) return false
+  const succeeded = new Set()
+  let hasGateJob = false
+  for (const check of checks) {
+    const name = String(check.name || check.context || '')
+    if (name === 'host' || name === 'main-via-pr') continue
+    const outcome = String(check.conclusion || check.status || '').toUpperCase()
+    if (outcome !== 'SUCCESS') return false
+    succeeded.add(name)
+    if (name.startsWith('gates')) hasGateJob = true
+  }
+  return succeeded.has('checks') && succeeded.has('api-diff') && succeeded.has('secret-scan') && hasGateJob
+}
+
+/**
+ * Checks whether all CI checks on the PR head are green and required checks (`checks`, `host`)
+ * are satisfied. Per #73, a PR-level `host` check that was `SKIPPED` counts as satisfied;
+ * a red or pending `host` check does NOT.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
  * @returns {boolean}
  */
 export function areChecksGreen(checks) {
   if (!Array.isArray(checks) || checks.length === 0) return false
-  const succeeded = new Set()
+  const satisfied = new Set()
   for (const check of checks) {
     const outcome = String(check.conclusion || check.status || '').toUpperCase()
     const name = String(check.name || check.context || '')
     if (outcome === 'SUCCESS') {
-      succeeded.add(name)
+      satisfied.add(name)
       continue
     }
-    if (outcome === 'SKIPPED' && name === 'main-via-pr') continue
+    if (outcome === 'SKIPPED' && (name === 'main-via-pr' || name === 'host')) {
+      satisfied.add(name)
+      continue
+    }
     return false
   }
-  return REQUIRED_CHECKS.every((req) => succeeded.has(req))
+  return REQUIRED_CHECKS.every((req) => satisfied.has(req))
 }
 
 /**
@@ -352,15 +378,31 @@ export function evaluatePrLoop(
   const lastSentAt = state.lastSentAt ?? {}
   const baseCiHoldByBranch = { ...state.baseCiHoldByBranch }
   const alertedBaseFailKeys = { ...state.alertedBaseFailKeys }
+  const lastSeenBaseShaByBranch = { ...state.lastSeenBaseShaByBranch }
   const sessionByTitle = new Map(snapshot.sessions.map((s) => [s.title, s]))
   const lanesWithOpenPr = new Set()
   const rawActions = []
 
   // (B) Per-branch base push CI hold: set on failure, persists across in_progress/unavailable,
   // cleared ONLY on explicit SUCCESS. Coordinator alert is deduped permanently once per full SHA.
+  // Also track base SHA advances to remind L10 to refresh docs/delivery/M2-audit-response.md.
   const baseCi = snapshot.basePushCi ?? null
   const baseCiOutcome = String(baseCi?.conclusion ?? '').toUpperCase()
   const baseCiRed = Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
+  if (baseCi && baseCi.headSha) {
+    const prevBaseSha = lastSeenBaseShaByBranch[baseBranch]
+    if (prevBaseSha && prevBaseSha !== baseCi.headSha) {
+      rawActions.push({
+        action: 'ping-lane-audit-refresh',
+        key: `audit-refresh:${baseBranch}:${baseCi.headSha}`,
+        onceForever: true,
+        target: 'dsh-gem-10',
+        message: `Reminder: ${baseBranch} advanced to ${baseCi.headSha.slice(0, 7)}. Run tools/audit-matrix to refresh docs/delivery/M2-audit-response.md.`,
+        reason: `${baseBranch} advanced from ${prevBaseSha.slice(0, 7)} to ${baseCi.headSha.slice(0, 7)}`,
+      })
+    }
+    lastSeenBaseShaByBranch[baseBranch] = baseCi.headSha
+  }
   if (baseCiRed && baseCi && baseCi.headSha) {
     baseCiHoldByBranch[baseBranch] = baseCi.headSha
     const fullBaseSha = baseCi.headSha
@@ -429,6 +471,8 @@ export function evaluatePrLoop(
     }
 
     // (a) Current head awaiting review from any applicable reviewer -> ping reviewer
+    //     once cloud checks (checks, gates, api-diff, secret-scan) are green (host does not gate review).
+    const cloudChecksGreen = areCloudChecksGreen(pr.checks)
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
     const latestApprovedByReviewer = new Map()
@@ -441,14 +485,16 @@ export function evaluatePrLoop(
 
       if (!latest) {
         allReviewersApprovedCurrentHead = false
-        const prefix = reviewer.startsWith('dsh-codex-') ? 'New task, ignore earlier task context. ' : ''
-        rawActions.push({
-          action: 'ping-reviewer',
-          key: `review:pr#${pr.number}:${reviewer}:${shortHead}`,
-          target: reviewer,
-          message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.`,
-          reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}`,
-        })
+        if (cloudChecksGreen) {
+          const prefix = reviewer.startsWith('dsh-codex-') ? 'New task, ignore earlier task context. ' : ''
+          rawActions.push({
+            action: 'ping-reviewer',
+            key: `review:pr#${pr.number}:${reviewer}:${shortHead}`,
+            target: reviewer,
+            message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.`,
+            reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}`,
+          })
+        }
       } else if (latest.verdict === 'request-changes') {
         allReviewersApprovedCurrentHead = false
         const ms = Date.parse(latest.submittedAt)
@@ -573,7 +619,7 @@ export function evaluatePrLoop(
     return { ...item, deduped }
   })
 
-  return { decisions, nextBaseCiHoldByBranch: baseCiHoldByBranch }
+  return { decisions, nextBaseCiHoldByBranch: baseCiHoldByBranch, nextLastSeenBaseShaByBranch: lastSeenBaseShaByBranch }
 }
 
 /**
@@ -804,7 +850,9 @@ export function sleepSync(ms) {
 
 /** @param {string} stateFile @returns {{ lastSentAt: Record<string, number>, baseCiHoldByBranch: Record<string, string>, alertedBaseFailKeys: Record<string, number> }} */
 export function loadState(stateFile) {
-  if (!existsSync(stateFile)) return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {} }
+  if (!existsSync(stateFile)) {
+    return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {}, lastSeenBaseShaByBranch: {} }
+  }
   try {
     const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
     if (parsed && typeof parsed === 'object') {
@@ -818,12 +866,16 @@ export function loadState(stateFile) {
           parsed.alertedBaseFailKeys && typeof parsed.alertedBaseFailKeys === 'object'
             ? { ...parsed.alertedBaseFailKeys }
             : {},
+        lastSeenBaseShaByBranch:
+          parsed.lastSeenBaseShaByBranch && typeof parsed.lastSeenBaseShaByBranch === 'object'
+            ? { ...parsed.lastSeenBaseShaByBranch }
+            : {},
       }
     }
   } catch {
     // Corrupted state resets cleanly rather than crashing the launchd loop.
   }
-  return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {} }
+  return { lastSentAt: {}, baseCiHoldByBranch: {}, alertedBaseFailKeys: {}, lastSeenBaseShaByBranch: {} }
 }
 
 /** @param {string} stateFile @param {{ lastSentAt: Record<string, number> }} state */
@@ -885,8 +937,15 @@ export function runPrLoop(options = {}) {
 
   const state = loadState(stateFile)
   const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi() }
-  const { decisions, nextBaseCiHoldByBranch } = evaluatePrLoop(snapshot, state, nowMs, cooldownMs, baseBranch)
+  const { decisions, nextBaseCiHoldByBranch, nextLastSeenBaseShaByBranch } = evaluatePrLoop(
+    snapshot,
+    state,
+    nowMs,
+    cooldownMs,
+    baseBranch,
+  )
   state.baseCiHoldByBranch = nextBaseCiHoldByBranch
+  state.lastSeenBaseShaByBranch = nextLastSeenBaseShaByBranch
   const records = []
 
   for (const decision of decisions) {
