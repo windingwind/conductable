@@ -236,6 +236,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       {
         connectivity: this.connectivity,
         gate: this.gate,
+        initTimeoutMs: this.config.initTimeoutMs,
         emit: (payload, source) => this.emit(payload, source),
         emitObserved: (rec, source) => this.emitObserved(rec, source),
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),

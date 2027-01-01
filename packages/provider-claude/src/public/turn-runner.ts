@@ -60,9 +60,6 @@ export async function runClaudeTurn(
   requireInit = false,
 ): Promise<void> {
   const turnGen = host.generation
-  const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
-  const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
-  if (!isCurrent()) return
   let handle: ClaudeTurnHandle | null = null
   let sawMatchingInit = false
   let initSettled = false
@@ -77,9 +74,18 @@ export async function runClaudeTurn(
       resolve(initialized)
     }
   })
+  // Install the init gate BEFORE beginTurnExecution publishes `session.observed (running)` so
+  // synchronous subscriber-triggered interrupts wait for matching SDK init instead of failing.
   record.activeTurnInitialized = false
   record.activeTurnInitPromise = initPromise
   record.resolveActiveTurnInit = resolveInit
+
+  const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
+  const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
+  if (!isCurrent()) {
+    resolveInit(false)
+    return
+  }
 
   try {
     handle = startTransportTurn(host, record, turnGen, execution, prompt, toolAttachment)
