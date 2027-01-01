@@ -6,11 +6,21 @@
 import type { BoundClientV1 } from '@conductable/api-v1/access'
 import {
   asRequestId,
+  type Cursor,
   type Disposer,
   type IsoTimestamp,
   type RequestId,
 } from '@conductable/api-v1/common'
 import type { DecisionEventV1, DecisionV1 } from '@conductable/api-v1/coordination'
+import type {
+  EndpointAddressV1,
+  EndpointCandidateV1,
+  EndpointProviderId,
+  EndpointRoutingContextV1,
+  EndpointRoutingPolicyId,
+  EndpointRoutingPolicyV1,
+  MessagingRegistryV1,
+} from '@conductable/api-v1/messaging'
 import type { EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import type {
   ProviderInstanceId,
@@ -54,6 +64,13 @@ export interface ConductorRuntimeOptions {
   readonly clock?: () => IsoTimestamp
   /** Optional warning logger for non-fatal wake/session errors. */
   readonly warn?: (message: string) => void
+  /**
+   * Optional messaging registry used to register the conductor's dispatch-time `endpointPolicy`
+   * so post-enqueue binding rotations park the wake instead of misrouting to another endpoint.
+   */
+  readonly messagingRegistry?: MessagingRegistryV1
+  /** Optional fallback `EndpointRoutingPolicyV1` for non-conductor participants. */
+  readonly fallbackEndpointPolicy?: EndpointRoutingPolicyV1
 }
 
 /** Runtime handle returned by `createConductorRuntime`. */
@@ -66,6 +83,11 @@ export interface ConductorRuntimeHandle {
   isActive(): boolean
   /** Resolves when all currently queued event handlers have finished (for deterministic tests). */
   whenIdle(): Promise<void>
+  /**
+   * Builds a dispatch-time `EndpointRoutingPolicyV1` that pins managed conductor participants to their
+   * sole confirmed active primary endpoint and parks deliveries (returns `[]`) on rotation or ambiguity.
+   */
+  createEndpointRoutingPolicy(fallback?: EndpointRoutingPolicyV1): EndpointRoutingPolicyV1
   /** Unsubscribes all listeners and releases runtime handles cleanly. */
   dispose(): void
 }
@@ -91,6 +113,34 @@ function sessionEndpointRef(ref: SessionRef): EndpointRef {
   return `${ref.providerInstanceId}:${ref.nativeId}` as EndpointRef
 }
 
+function parseEndpointAddress(endpointRef: EndpointRef): EndpointAddressV1 | undefined {
+  const parts = endpointRef.split(':')
+  const providerId = parts[0]
+  const accountId = parts[1]
+  if (!providerId || !accountId) return undefined
+  return {
+    providerId: providerId as EndpointProviderId,
+    accountId,
+    ...(parts[2] ? { conversationId: parts[2] } : {}),
+    ...(parts[3] ? { threadId: parts[3] } : {}),
+  }
+}
+
+function selectDefaultCandidates(context: EndpointRoutingContextV1): readonly EndpointCandidateV1[] {
+  const active = context.activeBindings
+    .filter(b => b.status === 'active')
+    .toSorted((a, b) => Number(b.primary) - Number(a.primary) || b.epoch - a.epoch)
+  const candidates: EndpointCandidateV1[] = []
+  const seen = new Set<string>()
+  for (const b of active) {
+    const address = parseEndpointAddress(b.endpointRef)
+    if (!address || seen.has(b.endpointRef)) continue
+    seen.add(b.endpointRef)
+    candidates.push({ endpointRef: b.endpointRef, address })
+  }
+  return candidates
+}
+
 function deterministicSessionInitRequestId(participantId: ParticipantId, op: 'create' | 'resume'): RequestId {
   return asRequestId(`conductor_v1_${op}_${participantId}`)
 }
@@ -101,8 +151,11 @@ function deterministicWakeRequestId(decision: DecisionV1): RequestId {
 
 class ConductorRuntime {
   private readonly bindings: readonly ConductorBindingConfig[]
+  private readonly managedParticipants: ReadonlySet<ParticipantId>
   private readonly clock: () => IsoTimestamp
   private readonly warn: (msg: string) => void
+  private readonly messagingRegistry?: MessagingRegistryV1
+  private readonly fallbackEndpointPolicy?: EndpointRoutingPolicyV1
   private readonly confirmedEndpoints = new Map<ParticipantId, { readonly sessionRef: SessionRef; readonly endpointRef: EndpointRef }>()
   private readonly inFlightSessions = new Map<
     ParticipantId,
@@ -110,6 +163,7 @@ class ConductorRuntime {
   >()
   private readonly pendingWork = new Set<Promise<void>>()
   private disposers: Disposer[] = []
+  private policyDisposer?: Disposer
   private subscriptionGeneration = 0
   private started = false
   private enabled: boolean
@@ -117,14 +171,23 @@ class ConductorRuntime {
 
   constructor(options: ConductorRuntimeOptions) {
     this.bindings = [...options.bindings]
+    this.managedParticipants = new Set(this.bindings.map(b => b.participantId))
     this.enabled = options.enabled ?? true
     this.clock = options.clock ?? (() => new Date().toISOString() as IsoTimestamp)
     this.warn = options.warn ?? (() => {})
+    if (options.messagingRegistry !== undefined) this.messagingRegistry = options.messagingRegistry
+    if (options.fallbackEndpointPolicy !== undefined) this.fallbackEndpointPolicy = options.fallbackEndpointPolicy
   }
 
   start(): void {
     if (this.disposed || this.started) return
     this.started = true
+    if (this.messagingRegistry && !this.policyDisposer) {
+      this.policyDisposer = this.messagingRegistry.register(
+        'endpointPolicy',
+        this.createEndpointRoutingPolicy(this.fallbackEndpointPolicy),
+      )
+    }
     if (this.enabled) this.subscribeAll()
   }
 
@@ -149,10 +212,29 @@ class ConductorRuntime {
     }
   }
 
+  createEndpointRoutingPolicy(fallback?: EndpointRoutingPolicyV1): EndpointRoutingPolicyV1 {
+    return {
+      id: 'conductable-conductor:endpoint-pin' as EndpointRoutingPolicyId,
+      select: (context: EndpointRoutingContextV1): readonly EndpointCandidateV1[] => {
+        if (!this.managedParticipants.has(context.participantId)) {
+          return fallback ? fallback.select(context) : selectDefaultCandidates(context)
+        }
+        const expected = this.confirmedEndpoints.get(context.participantId)?.endpointRef
+        if (!expected) return []
+        const primaries = context.activeBindings.filter(b => b.status === 'active' && b.primary)
+        if (primaries.length !== 1 || primaries[0]?.endpointRef !== expected) return []
+        const address = parseEndpointAddress(expected)
+        return address ? [{ endpointRef: expected, address }] : []
+      },
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
     this.unsubscribeAll()
+    this.policyDisposer?.()
+    delete this.policyDisposer
     this.inFlightSessions.clear()
     this.confirmedEndpoints.clear()
   }
@@ -229,6 +311,15 @@ class ConductorRuntime {
       latest.currentStage !== initial.currentStage ||
       !this.isTargetStageActive(binding, latest)
     ) {
+      return
+    }
+
+    // Re-verify sole active primary binding immediately before enqueueing to close rotation during getDecision.
+    const stillSolePrimary = await this.verifyActivePrimaryBinding(binding, endpointRef)
+    if (!stillSolePrimary || !this.isCurrentGeneration(gen) || !binding.client.check().ok) {
+      if (!stillSolePrimary && this.confirmedEndpoints.get(binding.participantId)?.endpointRef === endpointRef) {
+        this.confirmedEndpoints.delete(binding.participantId)
+      }
       return
     }
 
@@ -327,15 +418,26 @@ class ConductorRuntime {
   }
 
   private async verifyActivePrimaryBinding(binding: ConductorBindingConfig, endpointRef: EndpointRef): Promise<boolean> {
-    const listed = await binding.client.organization.query('bindings', {
-      participantId: binding.participantId,
-      endpointRef,
-      status: 'active',
-    })
-    if (listed.ok && listed.value.items.some(b => b.endpointRef === endpointRef && b.primary && b.status === 'active')) {
-      return true
+    const primaries: EndpointRef[] = []
+    let cursor: Cursor | undefined
+    for (;;) {
+      const listed = await binding.client.organization.query('bindings', {
+        participantId: binding.participantId,
+        status: 'active',
+        ...(cursor !== undefined ? { cursor } : {}),
+      })
+      if (!listed.ok) {
+        this.warn(`conductable-conductor: failed to verify active bindings for ${binding.participantId} (${listed.error.code})`)
+        return false
+      }
+      for (const item of listed.value.items) {
+        if (item.status === 'active' && item.primary) primaries.push(item.endpointRef)
+      }
+      if (!listed.value.nextCursor) break
+      cursor = listed.value.nextCursor
     }
-    this.warn(`conductable-conductor: endpoint ${endpointRef} is not the active primary binding for ${binding.participantId}`)
+    if (primaries.length === 1 && primaries[0] === endpointRef) return true
+    this.warn(`conductable-conductor: endpoint ${endpointRef} is not the sole active primary binding for ${binding.participantId}`)
     return false
   }
 }
@@ -348,6 +450,7 @@ export function createConductorRuntime(options: ConductorRuntimeOptions): Conduc
     setEnabled: enabled => runtime.setEnabled(enabled),
     isActive: () => runtime.isActive(),
     whenIdle: () => runtime.whenIdle(),
+    createEndpointRoutingPolicy: fallback => runtime.createEndpointRoutingPolicy(fallback),
     dispose: () => runtime.dispose(),
   }
 }
