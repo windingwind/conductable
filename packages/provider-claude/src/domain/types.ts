@@ -249,7 +249,14 @@ function toCanonicalJsonValue(value: unknown): JsonValue {
   if (typeof value === 'object') {
     const out: Record<string, JsonValue> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) out[k] = toCanonicalJsonValue(v)
+      if (v !== undefined) {
+        Object.defineProperty(out, k, {
+          value: toCanonicalJsonValue(v),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      }
     }
     return out
   }

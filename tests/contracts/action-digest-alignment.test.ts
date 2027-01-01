@@ -62,6 +62,13 @@ describe('Cross-provider actionDigest alignment (ADR-0011 §8.1 / RFC 8785)', ()
     )
   })
 
+  it('Claude computeActionDigest preserves own __proto__ keys without mutating prototype', () => {
+    const parsed = JSON.parse('{"__proto__":{"field":1},"a":2}') as Record<string, unknown>
+    const expected = sha256Canonical({ toolName: 'Write', input: parsed as JsonValue })
+
+    expect(computeClaudeActionDigest('Write', parsed)).toBe(expected)
+  })
+
   it('both Claude and Codex are invariant to nested key order and sensitive to argument changes', () => {
     const claudeA = computeClaudeActionDigest('Edit', {
       old_string: 'foo',

@@ -828,7 +828,7 @@ describe('PROV-03 L3 real Claude probes', () => {
           status: result.passed ? 'PASS' : 'FAIL',
           authMode: auth.authMode,
           expected:
-            'Real canUseTool request opens Decision bound to (nativeRequestId, actionDigest, sessionGeneration); stale digest fails with CONFLICT; approved Decision applies and writes exact content',
+            'Real canUseTool request opens Decision (with in-process simulated coordination/approver) bound to (nativeRequestId, actionDigest, sessionGeneration); stale digest fails with CONFLICT; approved Decision applies and writes exact content',
           actual: result.actual,
           traceEvents: result.traceEvents,
         },

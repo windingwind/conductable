@@ -102,6 +102,7 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
   const highestRevisionByDecision = new Map<DecisionId, number>()
   const appliedByRevision = new Map<string, CachedApplyEntry>()
   const inFlightApplies = new Map<string, InFlightEntry<ClaudeDecisionApplyOutcome>>()
+  let providerEpoch = 0
   let disposed = false
 
   const requestDecisionForPending = (pending: PendingRequest): Promise<ResultV1<DecisionV1>> => {
@@ -120,6 +121,21 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
         fail(conductableError('EXPIRED', 'Native Claude request is already closed or expired')),
       )
     }
+    const reqKey = `${snap.sessionRef.id}::${snap.nativeRequestId}`
+    const existingBinding = openNativeBindingByReq.get(reqKey)
+    if (existingBinding) {
+      if (snap.generation < existingBinding.generation) {
+        return Promise.resolve(
+          fail(conductableError('CONFLICT', 'Older generation intake cannot replace newer live native request')),
+        )
+      }
+      if (snap.generation === existingBinding.generation && snap.actionDigest !== existingBinding.actionDigest) {
+        return Promise.resolve(
+          fail(conductableError('CONFLICT', 'Conflicting actionDigest for already-open native Claude request')),
+        )
+      }
+    }
+
     const input = mapClaudePendingRequestToDecisionInput(snap, options)
     const fingerprint = JSON.stringify(input)
 
@@ -133,11 +149,13 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
       return existing.promise
     }
 
-    openNativeKeys.add(key)
-    openNativeBindingByReq.set(`${snap.sessionRef.id}::${snap.nativeRequestId}`, {
+    const nextBinding = {
       generation: snap.generation,
       actionDigest: snap.actionDigest,
-    })
+    }
+    const hadOpenKey = openNativeKeys.has(key)
+    openNativeKeys.add(key)
+    openNativeBindingByReq.set(reqKey, nextBinding)
 
     const promise = Promise.resolve()
       .then(async (): Promise<ResultV1<DecisionV1>> => {
@@ -146,7 +164,15 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
           return fail(conductableError('EXPIRED', 'Native Claude request closed before intake dispatch'))
         }
         const res = await options.coordination.command('requestDecision', input)
-        return res.ok ? ok(res.value.decision) : res
+        if (!res.ok) {
+          if (openNativeBindingByReq.get(reqKey) === nextBinding) {
+            if (existingBinding) openNativeBindingByReq.set(reqKey, existingBinding)
+            else openNativeBindingByReq.delete(reqKey)
+          }
+          if (!hadOpenKey) openNativeKeys.delete(key)
+          return res
+        }
+        return ok(res.value.decision)
       })
       .finally(() => {
         if (inFlightIntake.get(key)?.promise === promise) inFlightIntake.delete(key)
@@ -158,10 +184,14 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
   const runApply = async (
     decision: DecisionV1,
     fingerprint: string,
+    capturedEpoch: number,
   ): Promise<ResultV1<ClaudeDecisionApplyOutcome>> => {
     if (disposed) return fail(conductableError('UNAVAILABLE', 'Claude decision bridge is disposed'))
     if (!options.resolveApproverApplyPort) {
       return ok({ kind: 'skipped', reason: 'Apply delegated to coordination approver-bound outbox' })
+    }
+    if (providerEpoch !== capturedEpoch) {
+      return ok({ kind: 'skipped', reason: 'Provider disconnected or resynced before apply dispatch' })
     }
 
     const revKey = `${decision.id}::r${decision.revision}`
@@ -200,10 +230,16 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
     const preLive = checkLiveBinding()
     if (!preLive.ok) return preLive
 
+    const prevMax = highestRevisionByDecision.get(decision.id) ?? 0
+    highestRevisionByDecision.set(decision.id, Math.max(prevMax, decision.revision))
+
     const approverPortRes = await options.resolveApproverApplyPort(decision)
     if (!approverPortRes.ok) return approverPortRes
 
     if (disposed) return fail(conductableError('UNAVAILABLE', 'Claude decision bridge is disposed'))
+    if (providerEpoch !== capturedEpoch) {
+      return ok({ kind: 'skipped', reason: 'Provider disconnected or resynced while resolving approver port' })
+    }
     const postAwaitCheck = validateClaudeDecisionForApply(
       decision,
       options.providerInstanceId,
@@ -219,8 +255,6 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
     const postLive = checkLiveBinding()
     if (!postLive.ok) return postLive
 
-    const prevMax = highestRevisionByDecision.get(decision.id) ?? 0
-    highestRevisionByDecision.set(decision.id, Math.max(prevMax, decision.revision))
     const res = await approverPortRes.value.resolveRequest({
       sessionRef: decision.target,
       requestId: deterministicClaudeApplyRequestId(decision.id, decision.revision),
@@ -262,8 +296,9 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
       return existing.promise
     }
 
+    const capturedEpoch = providerEpoch
     const promise = Promise.resolve()
-      .then(() => runApply(snap, fingerprint))
+      .then(() => runApply(snap, fingerprint, capturedEpoch))
       .finally(() => {
         if (inFlightApplies.get(revKey)?.promise === promise) inFlightApplies.delete(revKey)
       })
@@ -299,6 +334,7 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
       event.kind === 'provider.resyncRequired'
     ) {
       if (event.providerInstanceId !== options.providerInstanceId) return
+      providerEpoch += 1
       for (const key of openNativeKeys) closedNativeKeys.add(key)
       openNativeKeys.clear()
       openNativeBindingByReq.clear()
