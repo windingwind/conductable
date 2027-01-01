@@ -40,6 +40,11 @@ export interface SessionRepository {
   getLedger(namespace: IdentityNamespace, requestId: RequestId): LedgerRecord | undefined
   /** Lists all stored command ledger records. */
   listLedger(): LedgerRecord[]
+  /**
+   * Atomically inserts `record` if `(namespace, requestId)` does not exist; otherwise returns the
+   * winning existing record without overwriting it (directive §4, M2).
+   */
+  reserveLedger(record: LedgerRecord): { readonly inserted: true } | { readonly inserted: false; readonly existing: LedgerRecord }
   /** Persists or updates a command ledger record. */
   putLedger(record: LedgerRecord): void
   /** Reads the last monotonic registration epoch assigned to `providerId` (0 if never registered). */
@@ -83,6 +88,14 @@ export class InMemorySessionRepository implements SessionRepository {
 
   listLedger(): LedgerRecord[] {
     return Array.from(this.ledger.values())
+  }
+
+  reserveLedger(record: LedgerRecord): { readonly inserted: true } | { readonly inserted: false; readonly existing: LedgerRecord } {
+    const key = makeLedgerKey(record.namespace, record.record.requestId)
+    const existing = this.ledger.get(key)
+    if (existing) return { inserted: false, existing }
+    this.ledger.set(key, record)
+    return { inserted: true }
   }
 
   putLedger(record: LedgerRecord): void {

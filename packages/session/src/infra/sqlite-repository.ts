@@ -87,15 +87,10 @@ export class SqliteSessionRepository implements SessionRepository {
     const dbPath = options.dbPath
     const journalMode = options.journalMode ?? 'WAL'
     const busyTimeoutMs = options.busyTimeoutMs ?? 5000
-    if (dbPath !== ':memory:') {
-      try {
-        ensureOwnerOnlyDbFile(dbPath)
-      } catch (err) {
-        throw mapSqliteError(err, 'open')
-      }
-    }
-    const db = new DatabaseSync(dbPath)
+    let db: DatabaseSync | undefined
     try {
+      if (dbPath !== ':memory:') ensureOwnerOnlyDbFile(dbPath)
+      db = new DatabaseSync(dbPath)
       db.exec('PRAGMA foreign_keys = ON')
       db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))}`)
       if (dbPath !== ':memory:') db.exec(`PRAGMA journal_mode = ${journalMode}`)
@@ -103,7 +98,7 @@ export class SqliteSessionRepository implements SessionRepository {
       this.lastMigrationBackupPath = mig.backupPath
       this.db = db
     } catch (err) {
-      db.close()
+      db?.close()
       throw mapSqliteError(err, 'open')
     }
   }
@@ -231,6 +226,32 @@ export class SqliteSessionRepository implements SessionRepository {
     } catch (err) {
       throw mapSqliteError(err, 'listLedger')
     }
+  }
+
+  reserveLedger(
+    entry: LedgerRecord,
+  ): { readonly inserted: true } | { readonly inserted: false; readonly existing: LedgerRecord } {
+    return this.inTransaction('reserveLedger', () => {
+      const result = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO command_ledger (namespace, request_id, correlation_id, provider_instance_id, dispatch_epoch, state, record_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          entry.namespace,
+          entry.record.requestId,
+          entry.correlationId,
+          entry.providerInstanceId,
+          entry.dispatchEpoch,
+          entry.record.state,
+          JSON.stringify(entry.record),
+          entry.record.updatedAt,
+        )
+      if (result.changes === 1) return { inserted: true }
+      const existing = this.getLedger(entry.namespace, entry.record.requestId)
+      if (!existing) throw new Error('missing existing ledger row after conflict')
+      return { inserted: false, existing }
+    })
   }
 
   putLedger(entry: LedgerRecord): void {

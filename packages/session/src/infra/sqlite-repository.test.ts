@@ -3,10 +3,11 @@
  * ADR-0005 SQLite invariants (profile scoping, WAL, 0600, backup-before-migrate, verified restore,
  * safe error mapping), and simulated crash/restart tests at reservation, dispatch, and settlement.
  */
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import {
   asRequestId,
@@ -29,6 +30,7 @@ import {
 } from '@conductable/api-v1/session'
 import { createAccessService } from '../access/access-service.js'
 import { CommandLedger, deriveCorrelationId } from '../domain/ledger.js'
+import { apply as applySessionPlugin } from '../index.js'
 import { createSessionRegistry } from '../public/service.js'
 import { InMemorySessionRepository, type LedgerRecord, type SessionRepository } from './repository.js'
 import {
@@ -344,6 +346,173 @@ describe('SqliteSessionRepository (ADR-0005)', () => {
         registry.dispose()
         access.dispose()
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents two-handle reservation overwrite (Major 1), preserves WAL on failed restore (Major 2), and rejects zero-byte/unrelated backups (Major 3)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-session-m123-'))
+    try {
+      // Major 1: Two repositories on one SQLite file; B completes before A reserves -> A replays instead of overwriting.
+      const dbPath = join(dir, 'two-handle.sqlite')
+      const repoA = new SqliteSessionRepository({ dbPath })
+      const repoB = new SqliteSessionRepository({ dbPath })
+      const ledgerA = new CommandLedger(repoA, () => NOW)
+      const ledgerB = new CommandLedger(repoB, () => NOW)
+      const digest = await commandPayloadDigest('send', { requestId: 'race-1', content: 'hi' })
+      const diffDigest = await commandPayloadDigest('send', { requestId: 'race-1', content: 'other' })
+      const obs = makeObs('m1-s1')
+
+      // Simulate A seeing missing key in getLedger, then B reserving + dispatching + settling completed.
+      expect(repoA.getLedger(NS_A, asRequestId('race-1'))).toBeUndefined()
+      const claimB = ledgerB.reserve({ namespace: NS_A, requestId: asRequestId('race-1'), operation: 'send', providerInstanceId: PID, dispatchEpoch: 1, payloadDigest: digest, sessionId: obs.ref.id })
+      if (claimB.kind !== 'reserved') throw new TypeError('expected B reserved')
+      expect(claimB.handle.markDispatched()).toBe(true)
+      claimB.handle.finishAccepted({ sessionId: obs.ref.id })
+      ledgerB.settle(claimB.handle.correlationId, PID, 1, obs.ref.id, 'completed')
+
+      // A now calls reserve with same digest -> replayed completed, NOT overwritten!
+      const claimA = ledgerA.reserve({ namespace: NS_A, requestId: asRequestId('race-1'), operation: 'send', providerInstanceId: PID, dispatchEpoch: 1, payloadDigest: digest, sessionId: obs.ref.id })
+      expect(claimA.kind).toBe('replayed')
+      if (claimA.kind === 'replayed') expect(claimA.receipt.ok && claimA.receipt.value.state === 'completed').toBe(true)
+      // A with mismatched digest -> conflict!
+      const conflictA = ledgerA.reserve({ namespace: NS_A, requestId: asRequestId('race-1'), operation: 'send', providerInstanceId: PID, dispatchEpoch: 1, payloadDigest: diffDigest, sessionId: obs.ref.id })
+      expect(conflictA.kind).toBe('conflict')
+      expect(repoB.getLedger(NS_A, asRequestId('race-1'))?.record.state).toBe('completed')
+      repoA.close()
+      repoB.close()
+
+      // Major 2: Failed rename during restore preserves committed WAL data on offline target.
+      const walSrcPath = join(dir, 'wal-src.sqlite')
+      const walSrc = new SqliteSessionRepository({ dbPath: walSrcPath })
+      walSrc.setProviderGeneration(PID, 1)
+      walSrc.checkpoint()
+      const validBackup = walSrc.backupTo(join(dir, 'valid-backup.sqlite'))
+      walSrc.setProviderGeneration(PID, 7)
+      // Copy main + WAL without checkpointing walSrc to an offline target.
+      const offlineTarget = join(dir, 'offline-target.sqlite')
+      copyFileSync(walSrcPath, offlineTarget)
+      if (existsSync(`${walSrcPath}-wal`)) copyFileSync(`${walSrcPath}-wal`, `${offlineTarget}-wal`)
+      if (existsSync(`${walSrcPath}-shm`)) copyFileSync(`${walSrcPath}-shm`, `${offlineTarget}-shm`)
+      walSrc.close()
+
+      try {
+        restoreSessionBackup(offlineTarget, validBackup, {
+          rename: () => { throw new Error('injected rename failure') },
+        })
+        expect.unreachable('should fail on injected rename')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+      const afterFailedRestore = new SqliteSessionRepository({ dbPath: offlineTarget })
+      expect(afterFailedRestore.getProviderGeneration(PID)).toBe(7)
+      afterFailedRestore.close()
+
+      // Major 3: Zero-byte backup and unrelated SQLite DB both fail restore and leave generation 7 intact.
+      const zeroFile = join(dir, 'zero.sqlite')
+      writeFileSync(zeroFile, '')
+      try {
+        restoreSessionBackup(offlineTarget, zeroFile)
+        expect.unreachable('should reject zero-byte backup')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+      const unrelatedFile = join(dir, 'unrelated.sqlite')
+      const unrelDb = new DatabaseSync(unrelatedFile)
+      unrelDb.exec('CREATE TABLE foo (id INTEGER PRIMARY KEY) STRICT; PRAGMA user_version = 1')
+      unrelDb.close()
+      try {
+        restoreSessionBackup(offlineTarget, unrelatedFile)
+        expect.unreachable('should reject unrelated sqlite backup')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+      const stillIntact = new SqliteSessionRepository({ dbPath: offlineTarget })
+      expect(stillIntact.getProviderGeneration(PID)).toBe(7)
+      stillIntact.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed in apply() without host profile (Major 4), maps directory open errors (Major 5), rolls back multi-step migrations atomically (Major 6), and ignores late provider dispose after session unload (L8)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-session-m456-'))
+    try {
+      // Major 4: apply(ctx) with neither profileContext nor dshPath and no config fails closed with UNAVAILABLE.
+      const bareCtx = new Context()
+      try {
+        applySessionPlugin(bareCtx)
+        expect.unreachable('apply() must fail closed without host profile or explicit dbPath')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+
+      // Major 5: Passing an existing directory as dbPath maps DatabaseSync open error cleanly (no raw ERR_SQLITE_ERROR).
+      try {
+        new SqliteSessionRepository({ dbPath: dir })
+        expect.unreachable('opening a directory must fail')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+        expect(JSON.stringify(err)).not.toContain('ERR_SQLITE_ERROR')
+        expect(JSON.stringify(err)).not.toContain('unable to open database file')
+      }
+      try {
+        verifySqliteIntegrity(dir)
+        expect.unreachable('verifying a directory must fail')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+        expect(JSON.stringify(err)).not.toContain('ERR_SQLITE_ERROR')
+      }
+
+      // Major 6: Direct file-backed v1 -> v2 without backupDir still creates backup; failed v1 -> v2 -> v3 rolls back atomically.
+      const migDbPath = join(dir, 'mig-atomic.sqlite')
+      const initRepo = new SqliteSessionRepository({ dbPath: migDbPath })
+      initRepo.setProviderGeneration(PID, 9)
+      initRepo.close()
+
+      const failingMultiStep = [
+        ...SESSION_MIGRATIONS,
+        { version: 2, up: (db: DatabaseSync) => { db.exec('DELETE FROM provider_generations') } },
+        { version: 3, up: () => { throw new Error('v3 boom') } },
+      ]
+      try {
+        new SqliteSessionRepository({ dbPath: migDbPath, migrations: failingMultiStep })
+        expect.unreachable('v3 migration must fail')
+      } catch (err) {
+        expect(isConductableErrorV1(err) && err.code === 'UNAVAILABLE').toBe(true)
+      }
+      // Original v1 repo still opens cleanly and generation 9 is intact!
+      const afterFailedMig = new SqliteSessionRepository({ dbPath: migDbPath })
+      expect(afterFailedMig.getProviderGeneration(PID)).toBe(9)
+      afterFailedMig.close()
+
+      // Direct file-backed v1 -> v2 without backupDir derives sibling backups/ and populates lastMigrationBackupPath.
+      const okV2 = [
+        ...SESSION_MIGRATIONS,
+        { version: 2, up: (db: DatabaseSync) => { db.exec('CREATE TABLE IF NOT EXISTS v2_ok (id INTEGER PRIMARY KEY) STRICT') } },
+      ]
+      const upgraded = new SqliteSessionRepository({ dbPath: migDbPath, migrations: okV2 })
+      expect(upgraded.lastMigrationBackupPath).toBeDefined()
+      upgraded.close()
+
+      // L8 unload-order regression: session.dispose() closes SQLite first, then provider's late disposeProv() must NOT throw.
+      const unloadDbPath = join(dir, 'unload-order.sqlite')
+      const unloadRepo = new SqliteSessionRepository({ dbPath: unloadDbPath })
+      const registry = createSessionRegistry({ repository: unloadRepo })
+      const obs = makeObs('unload-1')
+      const prov: RuntimeProviderV1 = {
+        describe: () => ({ id: PID, harness: 'fake', displayName: 'Unload', version: '1.0.0', runtimeVersion: '1.0.0', supportedCapabilities: [...SESSION_CAPABILITIES] }),
+        discover: async () => ({ items: [] }),
+        snapshot: async () => obs,
+        capabilities: async () => ({ providerInstanceId: PID, capabilities: {}, observedAt: NOW }),
+        create: async () => ({ status: 'accepted', requestId: asRequestId('c'), data: { sessionRef: obs.ref, nativeState: 'created' } }),
+        execute: async () => ({ status: 'accepted', requestId: asRequestId('e') }),
+        subscribe: (): Disposer => () => undefined,
+      }
+      const dProv = registry.register('provider', { id: PID, apiRange: '^1.0.0', capabilities: [...SESSION_CAPABILITIES], implementation: prov })
+      registry.dispose() // disposes active providers AND closes unloadRepo
+      expect(() => dProv()).not.toThrow()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

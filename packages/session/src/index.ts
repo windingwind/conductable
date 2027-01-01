@@ -41,11 +41,8 @@ function resolveOwnerSecretStore(ctx: Context): OwnerSecretStore {
 }
 
 function openPluginRepository(ctx: Context, config?: SessionPluginConfig): SqliteSessionRepository {
-  const hasHostProfile = ctx.get('profileContext') !== undefined || ctx.get('dshPath') !== undefined
-  const dbPath =
-    config?.dbPath !== undefined || hasHostProfile
-      ? resolveSessionDbPath(ctx, config?.dbPath)
-      : ':memory:'
+  // ADR-0005: always fail closed unless an explicit dbPath (e.g. ':memory:' in standalone tests) is passed.
+  const dbPath = resolveSessionDbPath(ctx, config?.dbPath)
   const backupDir = resolveSessionBackupDir(ctx, config?.backupDir, dbPath)
   return new SqliteSessionRepository({
     dbPath,
@@ -115,6 +112,7 @@ export {
   runVersionedMigrations,
   verifySqliteIntegrity,
   type ProfilePathContext,
+  type RestoreSessionBackupOptions,
   type SessionJournalMode,
   type SessionMigrationStep,
 } from './infra/sqlite-helpers.js'

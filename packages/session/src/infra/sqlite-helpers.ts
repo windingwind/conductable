@@ -128,33 +128,77 @@ export function ensureOwnerOnlyDbFile(dbPath: string): void {
   }
 }
 
-/** Verifies that `sqliteFile` passes `PRAGMA integrity_check` (`'ok'`), closing the handle in `finally`. */
-export function verifySqliteIntegrity(sqliteFile: string): void {
-  const checkDb = new DatabaseSync(sqliteFile, { readOnly: true })
+const REQUIRED_SESSION_TABLES = ['sessions', 'command_ledger', 'provider_generations'] as const
+
+/** Options for `restoreSessionBackup`. */
+export interface RestoreSessionBackupOptions {
+  /** Maximum supported schema `user_version`; defaults to `1`. */
+  readonly maxSupportedVersion?: number
+  /** Optional rename implementation (for deterministic fault-injection testing). */
+  readonly rename?: typeof renameSync
+}
+
+/**
+ * Verifies that `sqliteFile` passes `PRAGMA integrity_check` (`'ok'`), has a supported session
+ * `PRAGMA user_version` (`1..maxSupportedVersion`), and contains all required session tables.
+ */
+export function verifySqliteIntegrity(sqliteFile: string, maxSupportedVersion = 1): void {
+  let checkDb: DatabaseSync | undefined
   try {
+    checkDb = new DatabaseSync(sqliteFile, { readOnly: true })
     const row = checkDb.prepare('PRAGMA integrity_check').get() as { integrity_check?: unknown } | undefined
     if (row?.integrity_check !== 'ok') {
       throw conductableError('UNAVAILABLE', 'Session SQLite integrity check failed')
     }
+    const verRow = checkDb.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined
+    const version = typeof verRow?.user_version === 'number' ? verRow.user_version : 0
+    if (version < 1 || version > maxSupportedVersion) {
+      throw conductableError('UNAVAILABLE', 'Session SQLite backup has an unsupported or uninitialized schema version')
+    }
+    const tableRows = checkDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name?: unknown }>
+    const tableNames = new Set(tableRows.map(r => (typeof r.name === 'string' ? r.name : '')))
+    for (const reqTable of REQUIRED_SESSION_TABLES) {
+      if (!tableNames.has(reqTable)) {
+        throw conductableError('UNAVAILABLE', 'Session SQLite backup is missing required schema tables')
+      }
+    }
   } catch (err) {
     throw mapSqliteError(err, 'integrity check')
   } finally {
-    checkDb.close()
+    checkDb?.close()
+  }
+}
+
+function checkpointOfflineTarget(dbPath: string): void {
+  if (!existsSync(dbPath)) return
+  let targetDb: DatabaseSync | undefined
+  try {
+    targetDb = new DatabaseSync(dbPath)
+    const row = targetDb.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy?: unknown } | undefined
+    if (row && row.busy !== 0) {
+      throw conductableError('UNAVAILABLE', 'Target session database is busy and cannot be checkpointed for restore')
+    }
+  } catch (err) {
+    throw mapSqliteError(err, 'restore checkpoint')
+  } finally {
+    targetDb?.close()
   }
 }
 
 /**
  * Creates a consistent snapshot backup of `db` via `VACUUM INTO ?`, tightens permissions to `0o600`,
- * and verifies integrity on the resulting backup file.
+ * and verifies integrity + schema on the resulting backup file.
  */
-export function createConsistentBackup(db: DatabaseSync, backupPath: string): string {
+export function createConsistentBackup(db: DatabaseSync, backupPath: string, maxSupportedVersion = 1): string {
   const target = resolve(backupPath)
   try {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     if (existsSync(target)) unlinkSync(target)
     db.prepare('VACUUM INTO ?').run(target)
     chmodSync(target, 0o600)
-    verifySqliteIntegrity(target)
+    verifySqliteIntegrity(target, maxSupportedVersion)
     return target
   } catch (err) {
     throw mapSqliteError(err, 'backup')
@@ -162,28 +206,39 @@ export function createConsistentBackup(db: DatabaseSync, backupPath: string): st
 }
 
 /**
- * Restores `dbPath` from a verified `backupPath`, removing stale `-wal`/`-shm` sidecars,
- * replacing `dbPath` atomically with mode `0o600`, and verifying the restored database passes
- * `PRAGMA integrity_check`. Caller must close any open handle on `dbPath` before restoring.
+ * Restores `dbPath` from a verified `backupPath`.
+ * Verifies the staged backup (integrity, schema version, required tables) BEFORE checkpointing the
+ * offline target via SQLite (`PRAGMA wal_checkpoint(TRUNCATE)`, checking `busy === 0`). Only removes
+ * leftover `-wal`/`-shm` sidecars after the atomic rename succeeds, so a failed rename preserves all
+ * committed data in the original database.
  */
-export function restoreSessionBackup(dbPath: string, backupPath: string): void {
+export function restoreSessionBackup(
+  dbPath: string,
+  backupPath: string,
+  options?: RestoreSessionBackupOptions,
+): void {
   const target = resolve(dbPath)
   const source = resolve(backupPath)
+  const maxVersion = options?.maxSupportedVersion ?? 1
+  const rename = options?.rename ?? renameSync
   if (!existsSync(source)) {
     throw conductableError('NOT_FOUND', 'Session backup file does not exist')
   }
-  verifySqliteIntegrity(source)
+  verifySqliteIntegrity(source, maxVersion)
   const tmpPath = `${target}.restore.${process.pid}.${Date.now()}`
   try {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
     copyFileSync(source, tmpPath)
     chmodSync(tmpPath, 0o600)
+    verifySqliteIntegrity(tmpPath, maxVersion)
+    // Fold any committed WAL frames into the existing target BEFORE renaming so a failed rename never loses data.
+    checkpointOfflineTarget(target)
+    rename(tmpPath, target)
     for (const suffix of ['-wal', '-shm']) {
       const sidecar = `${target}${suffix}`
       if (existsSync(sidecar)) unlinkSync(sidecar)
     }
-    renameSync(tmpPath, target)
-    verifySqliteIntegrity(target)
+    verifySqliteIntegrity(target, maxVersion)
   } catch (err) {
     if (existsSync(tmpPath)) {
       try { unlinkSync(tmpPath) } catch { /* ignore cleanup error */ }
@@ -193,9 +248,11 @@ export function restoreSessionBackup(dbPath: string, backupPath: string): void {
 }
 
 /**
- * Runs versioned `PRAGMA user_version` forward migrations inside `BEGIN IMMEDIATE ... COMMIT`.
- * When migrating an existing on-disk database (`currentVersion > 0`), creates a verified
- * `VACUUM INTO` backup in `backupDir` before applying any migration step.
+ * Runs all pending versioned `PRAGMA user_version` forward migrations atomically inside ONE
+ * `BEGIN IMMEDIATE ... COMMIT` transaction so a failed multi-step upgrade leaves the original
+ * version and data intact. When migrating an existing on-disk database (`currentVersion > 0`),
+ * always creates a verified `VACUUM INTO` backup before applying migrations (deriving a sibling
+ * `backups/` directory when `backupDir` is omitted).
  */
 export function runVersionedMigrations(
   db: DatabaseSync,
@@ -213,24 +270,26 @@ export function runVersionedMigrations(
   if (currentVersion === targetVersion) return { version: currentVersion }
 
   let backupPath: string | undefined
-  if (dbPath !== ':memory:' && currentVersion > 0 && backupDir) {
+  if (dbPath !== ':memory:' && currentVersion > 0) {
+    const resolvedBackupDir = backupDir ?? join(dirname(resolve(dbPath)), 'backups')
     backupPath = createConsistentBackup(
       db,
-      join(backupDir, `session-pre-v${targetVersion}-from-v${currentVersion}-${Date.now()}.sqlite`),
+      join(resolvedBackupDir, `session-pre-v${targetVersion}-from-v${currentVersion}-${Date.now()}.sqlite`),
+      currentVersion,
     )
   }
 
-  for (const step of migrations) {
-    if (step.version <= currentVersion) continue
-    db.exec('BEGIN IMMEDIATE')
-    try {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const step of migrations) {
+      if (step.version <= currentVersion) continue
       step.up(db)
-      db.exec(`PRAGMA user_version = ${step.version}`)
-      db.exec('COMMIT')
-    } catch (err) {
-      if (db.isTransaction) db.exec('ROLLBACK')
-      throw mapSqliteError(err, `migration to v${step.version}`)
     }
+    db.exec(`PRAGMA user_version = ${targetVersion}`)
+    db.exec('COMMIT')
+  } catch (err) {
+    if (db.isTransaction) db.exec('ROLLBACK')
+    throw mapSqliteError(err, `migration to v${targetVersion}`)
   }
   return backupPath ? { version: targetVersion, backupPath } : { version: targetVersion }
 }
