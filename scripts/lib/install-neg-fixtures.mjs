@@ -1,15 +1,17 @@
 /**
  * ADR-0014 §2 (`INSTALL-01`) two-axis negative version-negotiation fixtures and verifiers:
- * 1. Host support matrix (`engines.dsh`) check against the packaged DSH Desktop version.
- * 2. Installable negative tarball fixture whose runtime `ProviderRegistrationV1.apiRange` (`^2.0.0`)
- *    is refused by the installed `@conductable/session` registry with structured `UNSUPPORTED`.
+ * 1. Host support matrix (`engines.dsh` and `@deepseek-ai/cordis` peer range) comparator with
+ *    SemVer prerelease eligibility matching `tests/compat/host-compat.ts`.
+ * 2. Installable negative tarball fixture whose Cordis `apply(ctx)` attempts runtime
+ *    `ProviderRegistrationV1.apiRange` (`^2.0.0`) registration on the profile's running
+ *    `conductableSessionV1` registry, observing `UNSUPPORTED` while healthy v1 providers stay active.
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { assertPathContainedIn } from './install-gate.mjs'
+import { assertPathContainedIn, readIsolatedFile } from './install-gate.mjs'
 
 /** Package name for the incompatible `engines.dsh` negative fixture. */
 export const NEG_HOST_PKG_NAME = '@conductable/install-neg-host'
@@ -18,7 +20,6 @@ export const NEG_HOST_PKG_NAME = '@conductable/install-neg-host'
 export const NEG_APIRANGE_PKG_NAME = '@conductable/install-neg-apirange'
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/
-const COMPARATOR_RE = /^(>=|<=|>|<|=)?(.+)$/
 
 function parseSemver(raw) {
   const m = SEMVER_RE.exec(String(raw ?? '').trim())
@@ -55,42 +56,95 @@ function compareSemver(a, b) {
   return 0
 }
 
-function satisfiesComparator(ver, token) {
-  const m = COMPARATOR_RE.exec(token.trim())
-  if (!m) return false
-  const op = m[1] ?? '='
-  const target = parseSemver(m[2])
-  if (!target) return false
-  const cmp = compareSemver(ver, target)
-  if (op === '>=') return cmp >= 0
-  if (op === '<=') return cmp <= 0
-  if (op === '>') return cmp > 0
-  if (op === '<') return cmp < 0
-  return cmp === 0
+function parseComparator(token) {
+  const trimmed = token.trim()
+  if (trimmed.startsWith('~')) {
+    const base = parseSemver(trimmed.slice(1))
+    if (!base) return null
+    const upper = { major: base.major, minor: base.minor + 1, patch: 0, prerelease: [] }
+    return { base, test: (ver) => compareSemver(ver, base) >= 0 && compareSemver(ver, upper) < 0 }
+  }
+  if (trimmed.startsWith('^')) {
+    const base = parseSemver(trimmed.slice(1))
+    if (!base) return null
+    const upper = base.major > 0
+      ? { major: base.major + 1, minor: 0, patch: 0, prerelease: [] }
+      : { major: 0, minor: base.minor + 1, patch: 0, prerelease: [] }
+    return { base, test: (ver) => compareSemver(ver, base) >= 0 && compareSemver(ver, upper) < 0 }
+  }
+  const ops = [
+    ['>=', (c) => c >= 0],
+    ['<=', (c) => c <= 0],
+    ['>', (c) => c > 0],
+    ['<', (c) => c < 0],
+    ['=', (c) => c === 0],
+  ]
+  for (const [prefix, check] of ops) {
+    if (trimmed.startsWith(prefix)) {
+      const base = parseSemver(trimmed.slice(prefix.length))
+      return base ? { base, test: (ver) => check(compareSemver(ver, base)) } : null
+    }
+  }
+  const exact = parseSemver(trimmed)
+  return exact ? { base: exact, test: (ver) => compareSemver(ver, exact) === 0 } : null
 }
 
 /**
- * Checks whether a package's declared `engines.dsh` range accepts `hostDshVersion`.
- * Returns `{ ok: true }` or `{ ok: false, error: { code: 'UNSUPPORTED', component: 'dsh', ... } }`.
- * @param {{ engines?: { dsh?: string } }} pkgJson
- * @param {string} hostDshVersion
+ * Checks whether `version` satisfies all whitespace-separated comparators in `range`, enforcing
+ * SemVer prerelease eligibility matching `tests/compat/host-compat.ts`.
+ * @param {string} version
+ * @param {string} range
  */
-export function checkPackageHostEngine(pkgJson, hostDshVersion) {
+export function satisfiesSemverRange(version, range) {
+  const ver = parseSemver(version)
+  if (!ver) return false
+  const parts = String(range ?? '').trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return false
+  const comparators = []
+  for (const part of parts) {
+    const parsed = parseComparator(part)
+    if (!parsed) return false
+    comparators.push(parsed)
+  }
+  if (!comparators.every((c) => c.test(ver))) return false
+  if (ver.prerelease.length > 0) {
+    const allowedTuple = comparators.some(
+      (c) =>
+        c.base.prerelease.length > 0 &&
+        c.base.major === ver.major &&
+        c.base.minor === ver.minor &&
+        c.base.patch === ver.patch,
+    )
+    if (!allowedTuple) return false
+  }
+  return true
+}
+
+/**
+ * Preflight comparator checking `pkgJson.engines.dsh` against `hostDshVersion` and (when supplied)
+ * `pkgJson.peerDependencies['@deepseek-ai/cordis']` against `cordisVersion`.
+ * @param {{ engines?: { dsh?: string }, peerDependencies?: Record<string, string> }} pkgJson
+ * @param {string} hostDshVersion
+ * @param {string} [cordisVersion]
+ */
+export function checkPackageHostEngine(pkgJson, hostDshVersion, cordisVersion) {
   const requiredRange = typeof pkgJson?.engines?.dsh === 'string' ? pkgJson.engines.dsh.trim() : ''
-  const parsedHost = parseSemver(hostDshVersion)
-  if (!requiredRange || !parsedHost) {
+  if (!requiredRange || !satisfiesSemverRange(hostDshVersion, requiredRange)) {
     return {
       ok: false,
       error: { code: 'UNSUPPORTED', component: 'dsh', requiredRange, actualVersion: String(hostDshVersion ?? '') },
     }
   }
-  const tokens = requiredRange.split(/\s+/).filter(Boolean)
-  const compatible = tokens.length > 0 && tokens.every((tok) => satisfiesComparator(parsedHost, tok))
-  if (compatible) return { ok: true }
-  return {
-    ok: false,
-    error: { code: 'UNSUPPORTED', component: 'dsh', requiredRange, actualVersion: hostDshVersion },
+  const cordisRange = pkgJson?.peerDependencies?.['@deepseek-ai/cordis']
+  if (cordisVersion !== undefined && typeof cordisRange === 'string') {
+    if (!satisfiesSemverRange(cordisVersion, cordisRange)) {
+      return {
+        ok: false,
+        error: { code: 'UNSUPPORTED', component: '@deepseek-ai/cordis', requiredRange: cordisRange, actualVersion: String(cordisVersion) },
+      }
+    }
   }
+  return { ok: true }
 }
 
 function packSyntheticFixture(destTarball, scratchDir, files) {
@@ -136,8 +190,9 @@ export function createIncompatibleHostTarball(destTarball, scratchDir) {
 
 /**
  * Packs an **installable** negative fixture tarball (`@conductable/install-neg-apirange@0.0.0`)
- * with valid `engines.dsh` (`>=0.4.1-alpha.1 <0.5.0`) whose runtime `ProviderRegistrationV1.apiRange`
- * targets `^2.0.0` so package install succeeds while `@conductable/session` refuses registration.
+ * with valid `engines.dsh` (`>=0.4.1-alpha.1 <0.5.0`) whose Cordis `apply(ctx)` attempts to
+ * register `apiRange: "^2.0.0"` on the running host's `conductableSessionV1` registry and writes
+ * the observed refusal + healthy-provider query result to `process.env.CONDUCTABLE_NEG_APIRANGE_OUT`.
  * @param {string} destTarball
  * @param {string} scratchDir
  */
@@ -149,27 +204,61 @@ export function createIncompatibleApiRangeTarball(destTarball, scratchDir) {
     type: 'module',
     main: 'lib/index.js',
     engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
+    peerDependencies: { '@deepseek-ai/cordis': '~4.3.1-alpha.1' },
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   }
   const entrySource = [
+    'import { writeFileSync } from "node:fs";',
     'export const name = "conductable-install-neg-apirange";',
-    'export function createIncompatibleRegistration() {',
+    'export const inject = ["conductableSessionV1"];',
+    'function makeStubImpl(id) {',
     '  return {',
-    '    id: "neg-apirange:local",',
-    '    apiRange: "^2.0.0",',
-    '    capabilities: ["session.create"],',
-    '    implementation: {',
-    '      describe: () => ({ id: "neg-apirange:local", kind: "fixture" }),',
-    '      discover: async () => ({ items: [] }),',
-    '      snapshot: async () => null,',
-    '      capabilities: () => ["session.create"],',
-    '      create: async () => { throw new Error("unreachable"); },',
-    '      execute: async () => { throw new Error("unreachable"); },',
-    '      subscribe: () => () => {},',
-    '    },',
+    '    describe: () => ({ id, kind: "fixture" }),',
+    '    discover: async () => ({ items: [] }),',
+    '    snapshot: async () => null,',
+    '    capabilities: () => ["session.create"],',
+    '    create: async () => { throw new Error("unreachable"); },',
+    '    execute: async () => { throw new Error("unreachable"); },',
+    '    subscribe: () => () => {},',
     '  };',
     '}',
-    'export function apply() {}',
+    'export function createIncompatibleRegistration() {',
+    '  return { id: "neg-apirange:local", apiRange: "^2.0.0", capabilities: ["session.create"], implementation: makeStubImpl("neg-apirange:local") };',
+    '}',
+    'export function apply(ctx) {',
+    '  const session = ctx.conductableSessionV1;',
+    '  let errorCode = null;',
+    '  try {',
+    '    session.register("provider", createIncompatibleRegistration());',
+    '  } catch (err) {',
+    '    errorCode = typeof err?.code === "string" ? err.code : "UNKNOWN";',
+    '  }',
+    '  const disposeHealthy = session.register("provider", { id: "healthy-v1:local", apiRange: "^1.0.0", capabilities: ["session.create"], implementation: makeStubImpl("healthy-v1:local") });',
+    '  if (typeof ctx.effect === "function") ctx.effect(() => () => disposeHealthy());',
+    '  const probe = (async () => {',
+    '    const view = session.openView({',
+    '      namespace: "install-neg-probe",',
+    '      principalId: "owner:local",',
+    '      check: () => ({ ok: true, value: undefined }),',
+    '      authorize: async () => ({ ok: true, value: undefined }),',
+    '      onInvalidated: () => () => {},',
+    '    });',
+    '    const healthyCaps = await view.query("capabilities", { providerInstanceId: "healthy-v1:local" });',
+    '    const negCaps = await view.query("capabilities", { providerInstanceId: "neg-apirange:local" });',
+    '    const dshCaps = await view.query("capabilities", { providerInstanceId: "dsh:local" });',
+    '    const report = {',
+    '      activatedInHost: true,',
+    '      errorCode,',
+    '      healthyProviderRegistered: healthyCaps.ok === true,',
+    '      negProviderAbsent: negCaps.ok === false,',
+    '      dshProviderActive: dshCaps.ok === true,',
+    '    };',
+    '    const outPath = process.env.CONDUCTABLE_NEG_APIRANGE_OUT;',
+    '    if (outPath) writeFileSync(outPath, `${JSON.stringify(report)}\\n`, "utf8");',
+    '    return report;',
+    '  })();',
+    '  return probe;',
+    '}',
     '',
   ].join('\n')
   const packed = packSyntheticFixture(destTarball, scratchDir, {
@@ -180,32 +269,14 @@ export function createIncompatibleApiRangeTarball(destTarball, scratchDir) {
   return { pkgJson, ...packed }
 }
 
-function makeHealthyV1Registration() {
-  return {
-    id: 'healthy-v1:local',
-    apiRange: '^1.0.0',
-    capabilities: ['session.create'],
-    implementation: {
-      describe: () => ({ id: 'healthy-v1:local', kind: 'fixture' }),
-      discover: async () => ({ items: [] }),
-      snapshot: async () => null,
-      capabilities: () => ['session.create'],
-      create: async () => { throw new Error('unused') },
-      execute: async () => { throw new Error('unused') },
-      subscribe: () => () => {},
-    },
-  }
-}
-
 /**
- * Loads the installed `@conductable/install-neg-apirange` fixture (contained inside `workDir`)
- * and `@conductable/session`, registers a healthy v1 provider, then verifies the incompatible
- * `^2.0.0` runtime `ProviderRegistrationV1.apiRange` is refused with `UNSUPPORTED` while the
- * healthy v1 provider remains registered.
+ * Activates the installed `@conductable/install-neg-apirange` plugin's real `apply(ctx)` against
+ * a `@conductable/session` registry and verifies it emits `UNSUPPORTED` while healthy v1 providers
+ * remain registered and queryable.
  * @param {{ profileDir: string, workDir: string, sessionModulePath?: string }} params
  * @param {{ homeDir?: string }} [deps]
  */
-export async function verifyRuntimeApiRangeRefusal({ profileDir, workDir, sessionModulePath }, deps = {}) {
+export async function verifyPluginApplyApiRangeRefusal({ profileDir, workDir, sessionModulePath }, deps = {}) {
   const negEntry = join(profileDir, 'node_modules', '@conductable', 'install-neg-apirange', 'lib', 'index.js')
   assertPathContainedIn(negEntry, workDir, 'neg-apirange entry', deps)
 
@@ -219,30 +290,34 @@ export async function verifyRuntimeApiRangeRefusal({ profileDir, workDir, sessio
   ])
 
   const registry = sessionMod.createSessionRegistry({ repository: new sessionMod.InMemorySessionRepository() })
-  const view = registry.openView({
-    namespace: 'install-neg',
-    principalId: 'owner:local',
-    check: () => ({ ok: true, value: undefined }),
-    authorize: async () => ({ ok: true, value: undefined }),
-    onInvalidated: () => () => {},
-  })
+  const disposers = []
   try {
-    registry.register('provider', makeHealthyV1Registration())
-    let errorCode = null
-    try {
-      registry.register('provider', negMod.createIncompatibleRegistration())
-    } catch (err) {
-      errorCode = typeof err?.code === 'string' ? err.code : null
-    }
-    const healthyCaps = await view.query('capabilities', { providerInstanceId: 'healthy-v1:local' })
-    const negCaps = await view.query('capabilities', { providerInstanceId: 'neg-apirange:local' })
-    const healthyProviderStillRegistered = healthyCaps.ok === true && negCaps.ok === false
+    const report = await negMod.apply({
+      conductableSessionV1: registry,
+      effect: (fn) => { disposers.push(fn()) },
+    })
     return {
-      ok: errorCode === 'UNSUPPORTED' && healthyProviderStillRegistered,
-      errorCode,
-      healthyProviderStillRegistered,
+      ok: report.activatedInHost === true && report.errorCode === 'UNSUPPORTED' && report.healthyProviderRegistered === true && report.negProviderAbsent === true,
+      ...report,
     }
   } finally {
+    for (const d of disposers) d()
     registry.dispose()
+  }
+}
+
+/**
+ * Reads and validates the runtime probe report written by `@conductable/install-neg-apirange`
+ * inside the running packaged Desktop host.
+ * @param {string} reportPath
+ * @param {string} workDir
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function readHostApiRangeProbeReport(reportPath, workDir, deps = {}) {
+  const raw = readIsolatedFile(reportPath, workDir, 'neg-apirange-probe.json', deps)
+  const report = JSON.parse(raw)
+  return {
+    ok: report.activatedInHost === true && report.errorCode === 'UNSUPPORTED' && report.healthyProviderRegistered === true && report.negProviderAbsent === true,
+    ...report,
   }
 }
