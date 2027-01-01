@@ -690,46 +690,52 @@ describe('tools/pr-loop', () => {
     assert.equal(exactLoginRes.decisions.some((d) => d.action === 'ping-lane-merge'), true)
 
     // 3b. Single-reviewer PR with REQUEST-CHANGES from dsh-codex-review4 followed by a windingwind
-    //     comment naming unrecognized reviewer token dsh-codex-review4-copy must NOT fall back to
+    //     comment naming unrecognized reviewer tokens (suffix or prefix) must NOT fall back to
     //     the single-reviewer default; exact handle dsh-codex-review4 DOES clear it.
     const sessionsL10 = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
-    const singleCopyRes = evaluatePrLoop(
-      {
-        prs: [
-          {
-            number: 66,
-            title: 'tools fix',
-            headRefName: 'lane/L10-tool',
-            headRefOid: sha,
-            mergeable: 'MERGEABLE',
-            lastCommitAt: '2027-01-01T00:20:00Z',
-            files: ['tools/foo.ts'],
-            reviews: [
-              {
-                author: { login: 'dsh-codex-review4' },
-                state: 'COMMENTED',
-                body: 'VERDICT: REQUEST-CHANGES',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T00:30:00Z',
-              },
-            ],
-            comments: [
-              {
-                author: { login: 'windingwind' },
-                body: `VERDICT: APPROVE\ndsh-codex-review4-copy head ${sha.slice(0, 7)}`,
-                createdAt: '2027-01-01T00:31:00Z',
-              },
-            ],
-            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
-          },
-        ],
-        sessions: sessionsL10,
-      },
-      { lastSentAt: {} },
-      T0,
-    )
-    assert.equal(singleCopyRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
-    assert.equal(singleCopyRes.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-10'), true)
+    for (const fakeHandle of ['dsh-codex-review4-copy', 'copy-dsh-codex-review4']) {
+      const singleCopyRes = evaluatePrLoop(
+        {
+          prs: [
+            {
+              number: 66,
+              title: 'tools fix',
+              headRefName: 'lane/L10-tool',
+              headRefOid: sha,
+              mergeable: 'MERGEABLE',
+              lastCommitAt: '2027-01-01T00:20:00Z',
+              files: ['tools/foo.ts'],
+              reviews: [
+                {
+                  author: { login: 'dsh-codex-review4' },
+                  state: 'COMMENTED',
+                  body: 'VERDICT: REQUEST-CHANGES',
+                  commit: { oid: sha },
+                  submittedAt: '2027-01-01T00:30:00Z',
+                },
+              ],
+              comments: [
+                {
+                  author: { login: 'windingwind' },
+                  body: `VERDICT: APPROVE\n${fakeHandle} head ${sha.slice(0, 7)}`,
+                  createdAt: '2027-01-01T00:31:00Z',
+                },
+              ],
+              checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            },
+          ],
+          sessions: sessionsL10,
+        },
+        { lastSentAt: {} },
+        T0,
+      )
+      assert.equal(singleCopyRes.decisions.some((d) => d.action === 'ping-lane-merge'), false, fakeHandle)
+      assert.equal(
+        singleCopyRes.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-10'),
+        true,
+        fakeHandle,
+      )
+    }
 
     const singleExactRes = evaluatePrLoop(
       {
