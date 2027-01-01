@@ -53,10 +53,7 @@ function makePr(number, overrides = {}) {
     ],
     comments: [],
     checks: [
-      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
-      { name: 'gates (test:integration)', status: 'COMPLETED', conclusion: 'SUCCESS' },
-      { name: 'api-diff', status: 'COMPLETED', conclusion: 'SUCCESS' },
-      { name: 'secret-scan', status: 'COMPLETED', conclusion: 'SUCCESS' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
       { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED' },
       { name: 'main-via-pr', status: 'COMPLETED', conclusion: 'SKIPPED' },
     ],
@@ -67,38 +64,36 @@ function makePr(number, overrides = {}) {
 describe('tools/merge-pr batched merge train', () => {
   it('treats PR-level host:SKIPPED as satisfied, rejects red host, and accepts PR-only skipped jobs on train/** push runs', () => {
     const skippedHost = [
-      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
       { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED' },
     ]
     assert.equal(evaluateChecks(skippedHost, { allowSkippedHost: true }).ok, true)
     assert.equal(evaluateChecks(skippedHost, { allowSkippedHost: false }).ok, false)
 
     const redHost = [
-      { name: 'checks', status: 'COMPLETED', conclusion: 'SUCCESS' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS' },
       { name: 'host', status: 'COMPLETED', conclusion: 'FAILURE' },
     ]
     assert.equal(evaluateChecks(redHost, { allowSkippedHost: true }).ok, false)
 
-    // Full train/** push job list: PR-only jobs (main-via-pr, api-diff, host-scope) are SKIPPED;
-    // checks, all 5 gates, secret-scan, and host are SUCCESS -> PASS
+    const skippedVerify = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SKIPPED' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SUCCESS' },
+    ]
+    assert.equal(evaluateChecks(skippedVerify, { allowSkippedHost: true }).ok, false)
+    assert.equal(evaluateChecks(skippedVerify, { allowSkippedHost: false }).ok, false)
+
+    // Full #81 train/** push job list: main-via-pr is SKIPPED; verify and host are SUCCESS -> PASS
     const fullTrainPush = [
       ...TRAIN_PUSH_REQUIRED_JOBS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SUCCESS' })),
       ...TRAIN_PUSH_ALLOWED_SKIPPED_JOBS.map((name) => ({ name, status: 'COMPLETED', conclusion: 'SKIPPED' })),
     ]
-    const trainOk = evaluateChecks(fullTrainPush, {
-      allowSkippedHost: false,
-      allowedSkippedChecks: TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
-      requiredChecks: TRAIN_PUSH_REQUIRED_JOBS,
-    })
+    const trainOk = evaluateChecks(fullTrainPush, { allowSkippedHost: false })
     assert.equal(trainOk.ok, true)
 
     // If host is SKIPPED on a train push -> FAIL
     const trainSkippedHost = fullTrainPush.map((c) => (c.name === 'host' ? { ...c, conclusion: 'SKIPPED' } : c))
-    const trainBadHost = evaluateChecks(trainSkippedHost, {
-      allowSkippedHost: false,
-      allowedSkippedChecks: TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
-      requiredChecks: TRAIN_PUSH_REQUIRED_JOBS,
-    })
+    const trainBadHost = evaluateChecks(trainSkippedHost, { allowSkippedHost: false })
     assert.equal(trainBadHost.ok, false)
     assert.match(trainBadHost.failed.join(','), /host:SKIPPED/)
   })
@@ -108,7 +103,7 @@ describe('tools/merge-pr batched merge train', () => {
     const lockDir = join(tmp, 'merge-train.lock')
     const prs = new Map([
       [10, makePr(10)],
-      [11, makePr(11, { checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }] })],
+      [11, makePr(11, { checks: [{ name: 'verify', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }] })],
       [12, makePr(12)],
     ])
     const mergedCalls = []
@@ -244,9 +239,12 @@ describe('tools/merge-pr batched merge train', () => {
         res.evicted.map((e) => e.number),
         [12],
       )
-      assert.equal(notifications.length, 1)
-      assert.equal(notifications[0].session, 'dsh-gem-7')
-      assert.match(notifications[0].msg, /evicted PR #12/)
+      const evictions = notifications.filter((n) => n.msg.includes('evicted'))
+      const merges = notifications.filter((n) => n.msg.startsWith('merged #'))
+      assert.equal(evictions.length, 1)
+      assert.equal(evictions[0].session, 'dsh-gem-7')
+      assert.match(evictions[0].msg, /evicted PR #12/)
+      assert.equal(merges.length, 3)
       assert.equal(deletedBranches.length, 5)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
@@ -308,8 +306,12 @@ describe('tools/merge-pr batched merge train', () => {
         res.evicted.map((e) => e.number),
         [21],
       )
-      assert.equal(notifications.length, 1)
-      assert.equal(notifications[0].session, 'dsh-gem-9')
+      const evictions = notifications.filter((n) => n.msg.includes('evicted'))
+      const merges = notifications.filter((n) => n.msg.startsWith('merged #'))
+      assert.equal(evictions.length, 1)
+      assert.equal(evictions[0].session, 'dsh-gem-9')
+      assert.equal(merges.length, 1)
+      assert.equal(merges[0].session, 'dsh-gem-10')
 
       // Base drift during CI -> throws & refuses to merge (preserving tested-tip equivalence guarantee)
       let calls = 0

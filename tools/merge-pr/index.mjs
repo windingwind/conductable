@@ -40,8 +40,8 @@ const COORDINATOR_ONLY_PREFIXES = [
 ]
 const GATE_FILES = new Set(['tests/pending-gates.json', 'tests/suites.json'])
 const GATE_PREFIXES = ['.github/', 'tests/architecture/', 'scripts/architecture/']
-const REQUIRED_CHECKS = ['checks', 'host']
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
+const SIGNED_REVIEWER_LINE_RE = /^Reviewer:\s*(dsh-[a-z0-9-]+)\s+at\s+([0-9a-f]{7,40})\b/i
 const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
 const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
@@ -143,28 +143,17 @@ export function hasUnresolvedNeed(pr) {
 }
 
 /**
- * Evaluates PR or train-push status checks, separating terminal failures from still-pending checks.
- * Per #73, a PR-level `host` check that was `SKIPPED` counts as satisfied when
- * `allowSkippedHost` is true (default); a red or pending `host` check never passes.
- * For `train/**` pushes, pass `allowSkippedHost: false`, `allowedSkippedChecks: ['main-via-pr', 'api-diff', 'host-scope']`,
- * and `requiredChecks` covering all expected push jobs.
+ * Evaluates PR or train-push check runs for the consolidated `#81` workflow:
+ * - Every check run on the head must be `SUCCESS` or `SKIPPED` (no failed or pending checks).
+ * - PR level (`allowSkippedHost: true`, default): requires `verify=SUCCESS`; `host` may be
+ *   `SUCCESS` or `SKIPPED` (a red or pending `host` still fails/waits).
+ * - `train/**` push runs (`allowSkippedHost: false`): requires `verify=SUCCESS` AND `host=SUCCESS`.
+ *
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
- * @param {{
- *   allowSkippedHost?: boolean,
- *   allowedSkippedChecks?: readonly string[],
- *   requiredChecks?: readonly string[],
- * }} [opts]
+ * @param {{ allowSkippedHost?: boolean }} [opts]
  * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
-export function evaluateChecks(
-  checks,
-  {
-    allowSkippedHost = true,
-    allowedSkippedChecks = ['main-via-pr'],
-    requiredChecks = REQUIRED_CHECKS,
-  } = {},
-) {
-  const skippedAllowed = new Set(allowedSkippedChecks)
+export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const succeeded = new Set()
   const failed = []
   const pending = []
@@ -177,9 +166,10 @@ export function evaluateChecks(
       succeeded.add(name)
       continue
     }
-    if (outcome === 'SKIPPED' && skippedAllowed.has(name)) continue
-    if (allowSkippedHost && outcome === 'SKIPPED' && name === 'host') {
-      succeeded.add(name)
+    if (outcome === 'SKIPPED') {
+      if (name === 'verify' || (!allowSkippedHost && name === 'host')) {
+        failed.push(`${name}:SKIPPED`)
+      }
       continue
     }
     if ((!conclusion && PENDING_CHECK_OUTCOMES.has(status)) || PENDING_CHECK_OUTCOMES.has(outcome)) {
@@ -188,7 +178,9 @@ export function evaluateChecks(
       failed.push(`${name}:${outcome}`)
     }
   }
-  const missing = requiredChecks.filter((req) => !succeeded.has(req))
+  const missing = []
+  if (!succeeded.has('verify')) missing.push('verify')
+  if (!allowSkippedHost && !succeeded.has('host')) missing.push('host')
   const failing = [...failed, ...pending]
   return {
     ok: failed.length === 0 && pending.length === 0 && missing.length === 0,
@@ -270,9 +262,30 @@ export function collectAcceptedHeads(headRefOid, baseRef, git) {
 }
 
 /**
+ * Parses an authoritative line-2 reviewer signature (`Reviewer: <handle> at <sha>`).
+ * When present on a known reviewer handle, it overrides body-wide hex-token inference.
+ * @param {string} body
+ * @returns {{ reviewer: string, sha: string } | null}
+ */
+export function parseSignedReviewerLine(body) {
+  const nonEmpty = String(body ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (nonEmpty.length < 2) return null
+  const match = SIGNED_REVIEWER_LINE_RE.exec(nonEmpty[1] ?? '')
+  if (!match) return null
+  const reviewer = match[1].toLowerCase()
+  const sha = match[2].toLowerCase()
+  if (!REVIEWER_HANDLE_SET.has(reviewer)) return null
+  return { reviewer, sha }
+}
+
+/**
  * Assigns a review or verdict comment to at most ONE explicit reviewer handle.
- * Requires exact normalized login membership for known reviewer accounts, or a
- * complete handle token (with hyphens part of the token) on a trusted shared account.
+ * Requires exact normalized login membership for known reviewer accounts, an
+ * authoritative line-2 `Reviewer: <handle> at <sha>` signature, or a complete
+ * handle token (with hyphens part of the token) on a trusted shared account.
  * Untrusted or similar logins/handles (e.g. `dsh-codex-review4-copy`) are never credited.
  * @param {{ author?: { login?: string }, body?: string }} entry
  * @param {readonly string[]} requiredReviewers
@@ -288,6 +301,11 @@ function attributeReviewer(entry, requiredReviewers) {
 
   if (!TRUSTED_SHARED_LOGINS.has(login)) {
     return null
+  }
+
+  const signed = parseSignedReviewerLine(body)
+  if (signed) {
+    return { reviewer: signed.reviewer, explicit: true }
   }
 
   const mentionedTokens = new Set(
@@ -320,14 +338,22 @@ function isTrustedAuthor(entry) {
 
 /**
  * Checks whether a review or verdict comment unambiguously covers one of `acceptedHeads`.
- * - PR reviews require exact `commitOid` membership in `acceptedHeads`.
- * - PR `VERDICT:` comments require an explicit 7–40 char hex SHA in the body that matches
- *   an accepted head, with no conflicting non-accepted SHA (never uses timestamp alone).
+ * - If line 2 carries an authoritative `Reviewer: <handle> at <sha>` signature, that SHA
+ *   is authoritative for both reviews and comments (other hex/digit tokens such as review
+ *   URLs are ignored, and a non-matching signed SHA is rejected).
+ * - Otherwise, PR reviews require exact `commitOid` membership in `acceptedHeads`, and PR
+ *   `VERDICT:` comments require an explicit 7–40 char hex SHA matching an accepted head
+ *   with no conflicting non-accepted SHA.
  * @param {{ source: 'review' | 'comment', commitOid?: string, body?: string }} entry
  * @param {ReadonlySet<string>} acceptedHeads
  * @returns {boolean}
  */
 function verdictCoversAcceptedHead(entry, acceptedHeads) {
+  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase())
+  const signed = parseSignedReviewerLine(entry.body ?? '')
+  if (signed) {
+    return acceptedLower.some((sha) => sha.startsWith(signed.sha))
+  }
   if (entry.source === 'review') {
     const oid = String(entry.commitOid ?? '').trim()
     return oid.length > 0 && acceptedHeads.has(oid)
@@ -338,7 +364,6 @@ function verdictCoversAcceptedHead(entry, acceptedHeads) {
     if (match[1]) hexTokens.push(match[1].toLowerCase())
   }
   if (hexTokens.length === 0) return false
-  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase())
   const matchesAccepted = (tok) => acceptedLower.some((sha) => sha.startsWith(tok))
   const hasMatch = hexTokens.some(matchesAccepted)
   const hasConflict = hexTokens.some((tok) => !matchesAccepted(tok))

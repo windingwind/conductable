@@ -6,27 +6,28 @@
  * green (PR-level `host:SKIPPED` allowed; red `host` rejected) and approved, pushes it to a
  * throwaway branch `train/<batch-id>` (triggering CI including `host` on `train/**` pushes,
  * no draft PR needed), waits once for that combined run, and:
- *   - On green: verifies `origin/integration/m2` did not drift, merges each PR in exact tested
- *     order with `--match-head-commit` (no re-CI between them), and deletes `train/<batch-id>`.
+ *   - On green: verifies `origin/integration/m2` did not drift, re-validates each PR, verifies
+ *     each intermediate/final base tree SHA, merges each PR in exact tested order with
+ *     `--match-head-commit` (no re-CI between them), notifies its owning lane (`merged #N <sha>`),
+ *     and deletes `train/<batch-id>`.
  *   - On red: bisects the batch in half and retries recursively; a failing single-PR batch (or
  *     any PR that conflicts during combine) is evicted and its owning lane is notified via
  *     `agent-deck session send`.
  *
  * Tested-tip equivalence guarantee:
  *   While holding the machine-wide merge-train lock, no other train run can advance
- *   `origin/integration/m2`. Each PR in the tested batch is merged cleanly onto `baseSha` in
- *   queue order without conflict resolution (`--no-ff` merge); before merging, we re-verify
- *   `origin/integration/m2 === baseSha` and merge each PR in that exact same order with
- *   `--match-head-commit <pr.headRefOid>`. Therefore the resulting `integration/m2` tree equals
- *   the tested `train/<batch-id>` tip.
+ *   `origin/integration/m2`. Each PR in the tested batch is combined onto `baseSha` in queue
+ *   order using one squash commit per PR (`git merge --squash`), matching `gh pr merge --squash`.
+ *   Before merging each PR, we verify `origin/integration/m2` matches the expected prefix tree
+ *   and merge with `--match-head-commit <pr.headRefOid>`, and verify the final tree matches the
+ *   tested tip. Therefore the resulting `integration/m2` tree equals the tested `train/<batch-id>` tip.
  *
  * Zero external dependencies.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, rmSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { laneFromBranch, orderPrsForIntegration, sessionForLane } from '../ic-dryrun/index.mjs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import {
   checkStaticGuards,
   collectAcceptedHeads,
@@ -34,7 +35,21 @@ import {
   evaluateChecks,
   evaluateVerdicts,
 } from './index.mjs'
+import { DEFAULT_TRAIN_DATA_DIR } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
+
+/** @param {string} branchName */
+function laneFromBranch(branchName) {
+  const normalized = branchName.replace(/^origin\//, '')
+  const match = /^lane\/(L\d+)\b/i.exec(normalized)
+  return match && match[1] ? match[1].toUpperCase() : 'coordinator'
+}
+
+/** @param {string} lane */
+function sessionForLane(lane) {
+  const match = /^L(\d+)$/i.exec(lane)
+  return match && match[1] ? `dsh-gem-${match[1]}` : null
+}
 
 const AUTHORIZED_BASE = 'integration/m2'
 const EXEC_TIMEOUT_MS = 30_000
@@ -43,19 +58,10 @@ const DEFAULT_CI_POLL_MS = 15_000
 const DEFAULT_LOCK_TIMEOUT_MS = 90 * 60_000
 const DEFAULT_LOCK_POLL_MS = 5_000
 
-/** Jobs that are PR-only and legitimately `SKIPPED` on `train/**` pushes. */
-export const TRAIN_PUSH_ALLOWED_SKIPPED_JOBS = ['main-via-pr', 'api-diff', 'host-scope']
-/** Complete set of jobs that MUST conclude `SUCCESS` on a `train/**` push run. */
-export const TRAIN_PUSH_REQUIRED_JOBS = [
-  'checks',
-  'gates (test:integration)',
-  'gates (test:contract)',
-  'gates (test:security)',
-  'gates (test:e2e:fake)',
-  'gates (test:compat)',
-  'secret-scan',
-  'host',
-]
+/** Jobs that are PR-only and legitimately `SKIPPED` on `train/**` pushes (#81). */
+export const TRAIN_PUSH_ALLOWED_SKIPPED_JOBS = ['main-via-pr']
+/** Complete set of jobs that MUST conclude `SUCCESS` on a `train/**` push run (#81). */
+export const TRAIN_PUSH_REQUIRED_JOBS = ['verify', 'host']
 
 /**
  * Runs a git command synchronously and returns `{ status, stdout, stderr }`.
@@ -77,14 +83,77 @@ function runGit(args, cwd) {
 }
 
 /**
- * Creates the live batch adapter using `git`, `gh`, and `agent-deck`.
- * @param {{ repo: string, baseBranch: string, repoRoot: string }} opts
+ * Extracts the reason from a GitHub check-run warning annotation titled `host skipped` (#81).
+ * Returns null if no `host skipped` annotation is present.
+ * @param {readonly { title?: string | null, message?: string | null }[]} annotations
+ * @returns {string | null}
  */
-export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
+export function findHostSkippedReason(annotations) {
+  if (!Array.isArray(annotations)) return null
+  for (const ann of annotations) {
+    const title = String(ann?.title ?? '').trim().toLowerCase()
+    if (title === 'host skipped') {
+      return String(ann?.message ?? '').trim() || 'host skipped (no reason provided)'
+    }
+  }
+  return null
+}
+
+/**
+ * Ensures a bare git cache exists off external volumes (for launchd daemon mode) and returns the git cwd/dir.
+ * @param {{ repo: string, repoRoot?: string, trainDir?: string }} opts
+ */
+function resolveGitWorkspace({ repo, repoRoot, trainDir = DEFAULT_TRAIN_DATA_DIR }) {
+  if (repoRoot && existsSync(join(repoRoot, '.git'))) {
+    return {
+      gitCwd: repoRoot,
+      gitPrefixArgs: [],
+      worktreesRoot: resolve(repoRoot, 'artifacts/tmp'),
+    }
+  }
+  const bareDir = join(trainDir, 'repo.git')
+  if (!existsSync(bareDir)) {
+    mkdirSync(dirname(bareDir), { recursive: true })
+    execFileSync('gh', ['repo', 'clone', repo, bareDir, '--', '--bare'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 60_000,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    })
+  }
+  return {
+    gitCwd: bareDir,
+    gitPrefixArgs: ['--git-dir', bareDir],
+    worktreesRoot: join(trainDir, 'worktrees'),
+  }
+}
+
+/**
+ * Creates the live batch adapter using `git`, `gh`, and `agent-deck`.
+ * Works both inside a repository checkout and standalone under `launchd` (via `~/.local/share/conductable/merge-train/repo.git`).
+ * @param {{ repo: string, baseBranch: string, repoRoot?: string, trainDir?: string }} opts
+ */
+export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = DEFAULT_TRAIN_DATA_DIR }) {
+  const ws = resolveGitWorkspace({ repo, repoRoot, trainDir })
   const baseAdapter = createLiveAdapter({ repo, baseBranch })
+  const git = (args, cwd = ws.gitCwd) => runGit(cwd === ws.gitCwd ? [...ws.gitPrefixArgs, ...args] : args, cwd)
 
   return {
     ...baseAdapter,
+    fetch(prNumber) {
+      git(['fetch', '--no-tags', '--quiet', 'origin', `+${baseBranch}:refs/remotes/origin/${baseBranch}`, `+refs/pull/${prNumber}/head:refs/remotes/origin/pr-${prNumber}`])
+    },
+    isAncestor(ancestor, descendant) {
+      return git(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0
+    },
+    getParents(sha) {
+      const res = git(['rev-list', '--parents', '-n', '1', sha])
+      return res.status === 0 ? res.stdout.trim().split(/\s+/).slice(1) : []
+    },
+    getRemergeDiff(sha) {
+      const res = git(['show', '--format=', '--remerge-diff', sha])
+      return res.status === 0 ? res.stdout : 'remerge-diff-error'
+    },
     listOpenPrNumbers() {
       const raw = execFileSync(
         'gh',
@@ -100,33 +169,35 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
           '--limit',
           '50',
           '--json',
-          'number,title,headRefName,baseRefName,headRefOid,isDraft',
+          'number,isDraft',
         ],
         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
       )
-      const prs = JSON.parse(raw).filter((p) => !p.isDraft)
-      const { ordered } = orderPrsForIntegration(prs, baseBranch)
-      return ordered.map((p) => Number(p.number))
+      return JSON.parse(raw)
+        .filter((p) => !p.isDraft)
+        .map((p) => Number(p.number))
+        .filter((n) => Number.isInteger(n) && n > 0)
+        .toSorted((a, b) => a - b)
     },
     getBaseSha() {
-      const fetchRes = runGit(['fetch', '--no-tags', '--quiet', 'origin', baseBranch], repoRoot)
+      const fetchRes = git(['fetch', '--no-tags', '--quiet', 'origin', `+${baseBranch}:refs/remotes/origin/${baseBranch}`])
       if (fetchRes.status !== 0) {
         throw new Error(`git fetch origin ${baseBranch} failed: ${fetchRes.stderr.trim()}`)
       }
-      const rev = runGit(['rev-parse', `origin/${baseBranch}`], repoRoot)
+      const rev = git(['rev-parse', `refs/remotes/origin/${baseBranch}`])
       if (rev.status !== 0) {
-        throw new Error(`git rev-parse origin/${baseBranch} failed: ${rev.stderr.trim()}`)
+        throw new Error(`git rev-parse refs/remotes/origin/${baseBranch} failed: ${rev.stderr.trim()}`)
       }
       return rev.stdout.trim()
     },
     getBaseTreeSha() {
-      const fetchRes = runGit(['fetch', '--no-tags', '--quiet', 'origin', baseBranch], repoRoot)
+      const fetchRes = git(['fetch', '--no-tags', '--quiet', 'origin', `+${baseBranch}:refs/remotes/origin/${baseBranch}`])
       if (fetchRes.status !== 0) {
         throw new Error(`git fetch origin ${baseBranch} failed: ${fetchRes.stderr.trim()}`)
       }
-      const rev = runGit(['rev-parse', `origin/${baseBranch}^{tree}`], repoRoot)
+      const rev = git(['rev-parse', `refs/remotes/origin/${baseBranch}^{tree}`])
       if (rev.status !== 0) {
-        throw new Error(`git rev-parse origin/${baseBranch}^{tree} failed: ${rev.stderr.trim()}`)
+        throw new Error(`git rev-parse refs/remotes/origin/${baseBranch}^{tree} failed: ${rev.stderr.trim()}`)
       }
       return rev.stdout.trim()
     },
@@ -138,9 +209,9 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
      */
     combineAndPush({ batchId, baseSha, prs }) {
       const branchName = `train/${batchId}`
-      const worktreeDir = resolve(repoRoot, 'artifacts/tmp', `merge-train-${batchId}`)
-      mkdirSync(resolve(repoRoot, 'artifacts/tmp'), { recursive: true })
-      const addRes = runGit(['worktree', 'add', '--detach', worktreeDir, baseSha], repoRoot)
+      const worktreeDir = resolve(ws.worktreesRoot, `merge-train-${batchId}`)
+      mkdirSync(ws.worktreesRoot, { recursive: true })
+      const addRes = git(['worktree', 'add', '--detach', worktreeDir, baseSha])
       if (addRes.status !== 0) {
         throw new Error(`git worktree add failed: ${addRes.stderr.trim()}`)
       }
@@ -201,12 +272,12 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
         }
         return { branchName, combinedHead, treeSha, prefixTrees, merged, conflicted }
       } finally {
-        runGit(['worktree', 'remove', '--force', worktreeDir], repoRoot)
+        git(['worktree', 'remove', '--force', worktreeDir])
         rmSync(worktreeDir, { recursive: true, force: true })
       }
     },
     deleteRemoteBranch(branchName) {
-      const res = runGit(['push', 'origin', '--delete', branchName], repoRoot)
+      const res = git(['push', 'origin', '--delete', branchName])
       if (res.status !== 0) {
         throw new Error(`git push origin --delete ${branchName} failed (exit ${res.status}): ${res.stderr.trim()}`)
       }
@@ -251,25 +322,47 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot }) {
         conclusion: j.conclusion ? String(j.conclusion) : '',
       }))
 
-      // On the combined train tip, PR-only jobs (main-via-pr, api-diff, host-scope) may be SKIPPED,
-      // while all push jobs including all 5 gates and host MUST run and conclude SUCCESS.
-      const evalRes = evaluateChecks(checks, {
-        allowSkippedHost: false,
-        allowedSkippedChecks: TRAIN_PUSH_ALLOWED_SKIPPED_JOBS,
-        requiredChecks: TRAIN_PUSH_REQUIRED_JOBS,
-      })
+      // On the combined train tip, all check runs must be SUCCESS or SKIPPED, and `host` MUST conclude SUCCESS (#81).
+      const evalRes = evaluateChecks(checks, { allowSkippedHost: false })
       if (evalRes.failed.length > 0) {
         return { state: 'failed', detail: `failed=[${evalRes.failed.join(', ')}]` }
       }
       if (evalRes.ok && String(details.status ?? '').toLowerCase() === 'completed') {
         const conclusion = String(details.conclusion ?? '').toUpperCase()
-        if (conclusion === 'SUCCESS') return { state: 'passed', detail: 'all jobs including host succeeded' }
-        return { state: 'failed', detail: `run concluded ${conclusion}` }
+        if (conclusion !== 'SUCCESS') {
+          return { state: 'failed', detail: `run concluded ${conclusion}` }
+        }
+        // Check `host` check-run annotations for `host skipped` warning (NOT_VERIFIED per #81)
+        const hostJob = jobs.find((j) => String(j.name ?? '') === 'host')
+        const hostJobId = Number(hostJob?.databaseId ?? 0)
+        if (Number.isInteger(hostJobId) && hostJobId > 0) {
+          try {
+            const annRaw = execFileSync('gh', ['api', `repos/${repo}/check-runs/${hostJobId}/annotations`], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: EXEC_TIMEOUT_MS,
+            })
+            const reason = findHostSkippedReason(JSON.parse(annRaw))
+            if (reason) {
+              return { state: 'host-skipped', detail: `host skipped (NOT_VERIFIED): ${reason}`, hostSkippedReason: reason }
+            }
+          } catch {
+            // If annotations cannot be read, treat conservatively as normal success only if job succeeded
+          }
+        }
+        return { state: 'passed', detail: 'all jobs including host succeeded' }
       }
       return {
         state: 'pending',
         detail: `pending=[${evalRes.pending.join(', ')}] missing=[${evalRes.missing.join(', ')}]`,
       }
+    },
+    commentPr(prNumber, body) {
+      execFileSync('gh', ['pr', 'comment', String(prNumber), '--repo', repo, '--body', body], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: EXEC_TIMEOUT_MS,
+      })
     },
     notifyLane(sessionTitle, message) {
       execFileSync('agent-deck', ['session', 'send', sessionTitle, '--no-tag', '--no-wait', message], {
@@ -343,16 +436,31 @@ function evictAndNotify(adapter, pr, reason, log) {
   }
 }
 
+function notifyMergedLane(adapter, pr, mergeSha, log) {
+  const lane = laneFromBranch(String(pr.headRefName ?? ''))
+  const session = sessionForLane(lane)
+  const msg = `merged #${pr.number} ${mergeSha.slice(0, 7)}`
+  if (session) {
+    try {
+      adapter.notifyLane(session, msg)
+    } catch (err) {
+      log(`[merge-train] warning: failed to notify ${session}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+}
+
 /**
  * Runs the batched + bisecting merge train under the machine-wide FIFO lock.
  *
  * @param {{
  *   prNumbers?: readonly number[],
+ *   prOptionsByNumber?: ReadonlyMap<number, { coordinator?: boolean, confirmNeedsResolved?: boolean }>,
  *   dryRun?: boolean,
  *   coordinator?: boolean,
  *   confirmNeedsResolved?: boolean,
  *   repo?: string,
  *   repoRoot?: string,
+ *   trainDir?: string,
  *   baseBranch?: string,
  *   lockDir?: string,
  *   lockTimeoutMs?: number,
@@ -363,6 +471,8 @@ function evictAndNotify(adapter, pr, reason, log) {
  *   sleep?: (ms: number) => Promise<void>,
  *   log?: (message: string) => void,
  *   makeBatchId?: () => string,
+ *   onMerged?: (pr: any, mergeSha: string) => void,
+ *   onEvicted?: (pr: any, reason: string) => void,
  *   acquireLock?: typeof acquireTrainLock,
  *   adapter?: ReturnType<typeof createLiveBatchAdapter>,
  * }} [options]
@@ -370,11 +480,15 @@ function evictAndNotify(adapter, pr, reason, log) {
 export async function runBatchMergeTrain(options = {}) {
   const {
     prNumbers,
+    priorityNumbers = [],
+    prOptionsByNumber,
     dryRun = false,
     coordinator = false,
     confirmNeedsResolved = false,
+    allowHostSkip = false,
     repo = 'windingwind/conductable',
-    repoRoot = process.cwd(),
+    repoRoot,
+    trainDir = DEFAULT_TRAIN_DATA_DIR,
     baseBranch = AUTHORIZED_BASE,
     lockDir = process.env.CONDUCTABLE_MERGE_TRAIN_LOCK || DEFAULT_TRAIN_LOCK_DIR,
     lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
@@ -385,6 +499,8 @@ export async function runBatchMergeTrain(options = {}) {
     sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
     log = (message) => console.error(message),
     makeBatchId = () => `${now()}-${randomBytes(3).toString('hex')}`,
+    onMerged = () => {},
+    onEvicted = () => {},
     acquireLock = acquireTrainLock,
   } = options
 
@@ -398,16 +514,31 @@ export async function runBatchMergeTrain(options = {}) {
     }
   }
 
-  const adapter = options.adapter ?? createLiveBatchAdapter({ repo, baseBranch, repoRoot })
+  const adapter = options.adapter ?? createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir })
   const baseRef = `origin/${baseBranch}`
 
   const mergedAll = []
   const evictedAll = []
   const skippedAll = []
 
+  const optionsForPr = (num) => {
+    const perPr = prOptionsByNumber?.get(num)
+    return {
+      coordinator: Boolean(perPr?.coordinator ?? coordinator),
+      confirmNeedsResolved: Boolean(perPr?.confirmNeedsResolved ?? confirmNeedsResolved),
+    }
+  }
+
   const runInsideLock = async () => {
-    const requestedNumbers =
+    const rawNumbers =
       Array.isArray(prNumbers) && prNumbers.length > 0 ? [...prNumbers] : adapter.listOpenPrNumbers()
+    const requestedNumbers =
+      Array.isArray(prNumbers) && prNumbers.length > 0
+        ? rawNumbers
+        : [
+            ...priorityNumbers.filter((n) => rawNumbers.includes(n)),
+            ...rawNumbers.filter((n) => !priorityNumbers.includes(n)),
+          ]
 
     if (requestedNumbers.length === 0) {
       return { ok: true, merged: [], evicted: [], skipped: [], message: 'no open PRs eligible for batch merge train' }
@@ -418,7 +549,15 @@ export async function runBatchMergeTrain(options = {}) {
     for (const num of requestedNumbers) {
       adapter.fetch(num)
       const pr = adapter.viewPr(num)
-      const check = validateBatchCandidate({ pr, baseBranch, baseRef, adapter, coordinator, confirmNeedsResolved })
+      const prOpts = optionsForPr(num)
+      const check = validateBatchCandidate({
+        pr,
+        baseBranch,
+        baseRef,
+        adapter,
+        coordinator: prOpts.coordinator,
+        confirmNeedsResolved: prOpts.confirmNeedsResolved,
+      })
       if (!check.ok) {
         skippedAll.push({ number: num, reason: check.reason })
         log(`[merge-train] skipping PR #${num}: ${check.reason}`)
@@ -464,6 +603,7 @@ export async function runBatchMergeTrain(options = {}) {
       const combined = adapter.combineAndPush({ batchId, baseSha, prs: batch })
       for (const c of combined.conflicted) {
         evictAndNotify(adapter, c.pr, c.reason, log)
+        onEvicted(c.pr, c.reason)
         evictedAll.push({ number: c.pr.number, reason: c.reason })
       }
 
@@ -479,7 +619,13 @@ export async function runBatchMergeTrain(options = {}) {
             branchName: combined.branchName,
             combinedHead: combined.combinedHead,
           })
-          if (runOutcome.state === 'passed' || runOutcome.state === 'failed') break
+          if (
+            runOutcome.state === 'passed' ||
+            runOutcome.state === 'failed' ||
+            runOutcome.state === 'host-skipped'
+          ) {
+            break
+          }
           if (now() >= deadline) {
             runOutcome = { state: 'failed', detail: `timed out after ${ciTimeoutMs} ms (${runOutcome.detail})` }
             break
@@ -498,7 +644,19 @@ export async function runBatchMergeTrain(options = {}) {
         }
       }
 
-      if (runOutcome.state === 'passed') {
+      if (runOutcome.state === 'host-skipped' && !allowHostSkip) {
+        const reason = runOutcome.hostSkippedReason ?? runOutcome.detail
+        log(
+          `[merge-train] NOT_VERIFIED: host skipped on ${combined.branchName} (${reason}) and allow-host-skip is not set; holding batch without merging`,
+        )
+        for (const pr of activeBatch) {
+          skippedAll.push({ number: pr.number, reason: `NOT_VERIFIED: host skipped (${reason})` })
+        }
+        return
+      }
+
+      if (runOutcome.state === 'passed' || (runOutcome.state === 'host-skipped' && allowHostSkip)) {
+        const hostSkippedReason = runOutcome.state === 'host-skipped' ? runOutcome.hostSkippedReason ?? runOutcome.detail : null
         // Verify base did not drift externally while holding the lock (tested-tip equivalence guarantee)
         const currentBaseSha = adapter.getBaseSha()
         if (currentBaseSha !== baseSha) {
@@ -513,9 +671,17 @@ export async function runBatchMergeTrain(options = {}) {
           adapter.fetch(pr.number)
           const freshPr = adapter.viewPr(pr.number)
           const headChanged = freshPr.headRefOid !== pr.headRefOid
+          const prOpts = optionsForPr(pr.number)
           const eligibility = headChanged
             ? { ok: false, reason: `head changed from ${pr.headRefOid.slice(0, 7)} to ${String(freshPr.headRefOid ?? '').slice(0, 7)} during train CI` }
-            : validateBatchCandidate({ pr: freshPr, baseBranch, baseRef, adapter, coordinator, confirmNeedsResolved })
+            : validateBatchCandidate({
+                pr: freshPr,
+                baseBranch,
+                baseRef,
+                adapter,
+                coordinator: prOpts.coordinator,
+                confirmNeedsResolved: prOpts.confirmNeedsResolved,
+              })
 
           if (!eligibility.ok) {
             const reason = `ineligible before merge: ${eligibility.reason}`
@@ -540,8 +706,24 @@ export async function runBatchMergeTrain(options = {}) {
           }
 
           adapter.mergePr(pr.number, pr.headRefOid)
-          mergedAll.push({ number: pr.number, headRefOid: pr.headRefOid })
-          log(`[merge-train] merged #${pr.number} ${pr.headRefOid.slice(0, 7)} (tested on ${combined.branchName})`)
+          if (hostSkippedReason && typeof adapter.commentPr === 'function') {
+            try {
+              adapter.commentPr(pr.number, `host skipped: ${hostSkippedReason}`)
+            } catch (err) {
+              log(`[merge-train] warning: failed to comment host-skipped reason on #${pr.number}: ${err instanceof Error ? err.message : String(err)}`)
+            }
+          }
+          let mergeSha = pr.headRefOid
+          try {
+            const newBase = adapter.getBaseSha()
+            if (newBase) mergeSha = newBase
+          } catch {
+            // Fall back to PR head SHA if base fetch fails post-merge
+          }
+          notifyMergedLane(adapter, pr, mergeSha, log)
+          onMerged(pr, mergeSha)
+          mergedAll.push({ number: pr.number, headRefOid: pr.headRefOid, mergeSha })
+          log(`[merge-train] merged #${pr.number} ${mergeSha.slice(0, 7)} (tested on ${combined.branchName})`)
         }
 
         // Verify final landed base tree equals the tested combined tip tree
@@ -561,6 +743,7 @@ export async function runBatchMergeTrain(options = {}) {
         const culprit = activeBatch[0]
         const reason = `failed CI on ${combined.branchName} (${runOutcome.detail})`
         evictAndNotify(adapter, culprit, reason, log)
+        onEvicted(culprit, reason)
         evictedAll.push({ number: culprit.number, reason })
         return
       }
