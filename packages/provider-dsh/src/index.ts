@@ -14,8 +14,24 @@ import { createCordisDshHostPort } from './infra/dsh-host-port.js'
 import { SUPPORTED_DSH_CAPABILITIES } from './public/dsh-capabilities.js'
 import { createDshRuntimeProvider, type DshRuntimeProviderOptions } from './public/dsh-runtime-provider.js'
 
-export { computeActionDigest, mapDshHistoryEntry } from './domain/action-digest.js'
+export { canonicalJsonRfc8785, computeActionDigest, mapDshHistoryEntry } from './domain/action-digest.js'
 export { PendingRequestTracker, type ResolveRequestResult } from './domain/pending-requests.js'
+export {
+  adaptSessionClientToDecisionSessionPort,
+  createDshDecisionBridge,
+  deriveStableExpiresAt,
+  deterministicDshApplyRequestId,
+  deterministicDshRequestDecisionId,
+  mapDshPendingRequestToDecisionInput,
+  type DshApplyDispatchResult,
+  type DshApproverApplyPort,
+  type DshDecisionApplyOutcome,
+  type DshDecisionBridge,
+  type DshDecisionBridgeOptions,
+  type DshDecisionCoordinationPort,
+  type DshDecisionSessionPort,
+  type MapDshRequestOptions,
+} from './public/dsh-decision-bridge.js'
 export {
   createCordisDshHostPort,
   type DshAgent,
