@@ -23,6 +23,13 @@ import {
   type OutboundDeliveryV1,
   type SendRequestV1,
 } from '../../packages/api-v1/src/messaging/index.js'
+import {
+  RECOVERY_GATE_SERVICE_KEY,
+  SESSION_SERVICE_KEY,
+  asProviderInstanceId,
+  type RecoveryGateObserverV1,
+  type SessionRegistryV1,
+} from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import { writeProbeEvidence } from '../probes/support/index.js'
 import {
@@ -34,9 +41,11 @@ import {
 } from '../../packages/messaging/src/index.js'
 import {
   OrganizationRepository,
+  apply as applyOrganizationPlugin,
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
+import { apply as applySessionPlugin, type AccessServiceHandle } from '../../packages/session/src/index.js'
 import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
 class SimulatedTransportDropError extends Error {
@@ -642,7 +651,11 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       logger: { warn: () => {} },
     } as unknown as Context
 
-    applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+    applyMessagingPlugin(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      allowStandaloneWithoutGate: true,
+    })
     const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
     const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
     const received: OutboundDeliveryV1[] = []
@@ -708,6 +721,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       dbPath: ':memory:',
       pollIntervalMs: 10,
       retryDelayMs: 25,
+      allowStandaloneWithoutGate: true,
       isTargetRunning: () => targetRunning,
       getTurnTrigger: () => activeTrigger,
     })
@@ -1569,6 +1583,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     applyMessagingPlugin(fakeCtx, {
       dbPath: ':memory:',
       pollIntervalMs: 10,
+      allowStandaloneWithoutGate: true,
       revalidateSender: () => new Set(),
       lookupActiveBindings: () => [{ id: 'b_p', participantId: 'owner', endpointRef: 'plug-ep:acc1', primary: true, epoch: 1, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never }],
     })
@@ -1924,6 +1939,907 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       db.close()
+    }
+  })
+
+  it('default session + organization + messaging profile advances Stages 1–5 without standalone flags, delivers wakes, and supports messaging hot-reload', async () => {
+    const provided = new Map<string, unknown>()
+    const sessionOrgDisposers: Array<() => Promise<void> | void> = []
+    let msgDisposers: Array<() => Promise<void> | void> = []
+    let activeTarget: 'sessionOrg' | 'msg' = 'sessionOrg'
+
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        const d = fn()
+        if (activeTarget === 'msg') msgDisposers.push(d)
+        else sessionOrgDisposers.push(d)
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    // Mount session + organization + messaging with ALL DEFAULTS (zero standalone flags).
+    applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+    applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+    activeTarget = 'msg'
+    applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+    try {
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
+      const registry1 = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+
+      const delivered: string[] = []
+      registry1.register('endpoint', {
+        id: 'default-ep',
+        async deliver(_addr, outbound) {
+          for (const m of outbound.members) delivered.push(m.deliveryId)
+          return outbound.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `ok-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      const stage5 = await gate.waitFor('outbox')
+      expect(stage5.status).toBe('ready')
+      expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+        'ready',
+        'ready',
+        'ready',
+        'ready',
+        'ready',
+        'pending',
+      ])
+
+      const owner = unwrapOk(
+        await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+      ).messaging
+      const first = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('default-profile-wake-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          delivery: 'wake',
+          content: [{ kind: 'text', text: 'default profile delivery' }],
+        }),
+      )
+      for (let i = 0; i < 30; i += 1) {
+        if (delivered.includes(first.deliveryId)) break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(delivered).toContain(first.deliveryId)
+
+      // Hot-reload messaging against the SAME live session gate (outbox is already ready).
+      for (const d of msgDisposers) await d()
+      msgDisposers = []
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      const registry2 = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+      registry2.register('endpoint', {
+        id: 'default-ep-reloaded',
+        async deliver(_addr, outbound) {
+          for (const m of outbound.members) delivered.push(m.deliveryId)
+          return outbound.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `ok2-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      const owner2 = unwrapOk(
+        await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+      ).messaging
+      const second = unwrapOk(
+        await owner2.command('send', {
+          requestId: asRequestId('default-profile-wake-2'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          delivery: 'wake',
+          content: [{ kind: 'text', text: 'hot reloaded delivery' }],
+        }),
+      )
+      for (let i = 0; i < 30; i += 1) {
+        if (delivered.includes(second.deliveryId)) break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(delivered).toContain(second.deliveryId)
+    } finally {
+      for (const d of msgDisposers) await d()
+      for (const d of sessionOrgDisposers) await d()
+    }
+  })
+
+  it('awaits aggregate Stage 3 provider owners before entering Stage 4 and resolves real active bindings for restored senders without lookupActiveBindings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-default-restart-'))
+    const orgDbPath = join(dir, 'org.sqlite')
+    const msgDbPath = join(dir, 'msg.sqlite')
+    try {
+      // Boot 1: register a second Stage 3 owner (held open), verify Stages 4-5 stay pending until
+      // it releases, then seed two participant wakes (one active, one whose grant will be revoked).
+      let activeDeliveryId = ''
+      let revokedDeliveryId = ''
+      {
+        const provided = new Map<string, unknown>()
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+        const reporterReg = provided.get('__conductableRecoveryGateReporterRegistry') as {
+          registerOwner: (
+            id: string,
+            stages: readonly string[],
+          ) => { start(s: string): void; complete(s: string, o: 'ready' | 'degraded' | 'failed'): void }
+        }
+        const extraProviderOwner = reporterReg.registerOwner('extra-provider', ['provider-register-fence'])
+        applyOrganizationPlugin(fakeCtx, { dbPath: orgDbPath })
+        applyMessagingPlugin(fakeCtx, { dbPath: msgDbPath, pollIntervalMs: 10, retryDelayMs: 60_000 })
+
+        try {
+          const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+          const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
+
+          await gate.waitFor('identity-grants')
+          await new Promise(r => setTimeout(r, 30))
+          // Stage 3 is still held by extra-provider -> Stages 4 and 5 MUST remain pending.
+          expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+            'ready',
+            'ready',
+            'running',
+            'pending',
+            'pending',
+            'pending',
+          ])
+
+          // Release extra-provider -> aggregate Stage 3 completes -> Stages 4 and 5 complete.
+          extraProviderOwner.start('provider-register-fence')
+          extraProviderOwner.complete('provider-register-fence', 'ready')
+          const stage5 = await gate.waitFor('outbox')
+          expect(stage5.status).toBe('ready')
+          expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+            'ready',
+            'ready',
+            'ready',
+            'ready',
+            'ready',
+            'pending',
+          ])
+
+          const owner = unwrapOk(
+            await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+          )
+          unwrapOk(
+            await owner.organization.command('commit', {
+              requestId: asRequestId('w2-restore-org-setup'),
+              changes: [
+                { kind: 'createParticipant', id: 'p_keep', participantKind: 'agent', name: 'Keep' },
+                { kind: 'createParticipant', id: 'p_drop', participantKind: 'agent', name: 'Drop' },
+                {
+                  kind: 'grantCapability',
+                  id: 'g_keep',
+                  principalId: 'p_keep',
+                  capability: 'messaging.send',
+                  scopeId: 'personal',
+                },
+                {
+                  kind: 'grantCapability',
+                  id: 'g_drop',
+                  principalId: 'p_drop',
+                  capability: 'messaging.send',
+                  scopeId: 'personal',
+                },
+              ],
+            }),
+          )
+          const bKeep = unwrapOk(
+            await owner.organization.command('bindEndpoint', {
+              requestId: asRequestId('w2-restore-bind-keep'),
+              participantId: 'p_keep',
+              endpointRef: 'demo:keep-1',
+            }),
+          )
+          const bDrop = unwrapOk(
+            await owner.organization.command('bindEndpoint', {
+              requestId: asRequestId('w2-restore-bind-drop'),
+              participantId: 'p_drop',
+              endpointRef: 'demo:drop-1',
+            }),
+          )
+
+          access.register('ingress', {
+            id: 'test-ingress' as never,
+            accepts: ['endpointBinding'],
+            async verify(cred) {
+              if (cred.kind !== 'endpointBinding') return undefined
+              if (cred.token === 'tok-keep') return { endpointRef: 'demo:keep-1', epoch: bKeep.epoch }
+              if (cred.token === 'tok-drop') return { endpointRef: 'demo:drop-1', epoch: bDrop.epoch }
+              return undefined
+            },
+          })
+
+          const keepClient = unwrapOk(
+            await access.authenticate({ kind: 'endpointBinding', ingressId: 'test-ingress' as never, token: 'tok-keep' }),
+          ).messaging
+          const dropClient = unwrapOk(
+            await access.authenticate({ kind: 'endpointBinding', ingressId: 'test-ingress' as never, token: 'tok-drop' }),
+          ).messaging
+
+          // No transport is registered in Boot 1, so both wakes persist in SQLite.
+          activeDeliveryId = unwrapOk(
+            await keepClient.command('send', {
+              requestId: asRequestId('w2-restore-wake-keep'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              delivery: 'wake',
+              content: [{ kind: 'text', text: 'unchanged active sender across restart' }],
+            }),
+          ).deliveryId
+          revokedDeliveryId = unwrapOk(
+            await dropClient.command('send', {
+              requestId: asRequestId('w2-restore-wake-drop'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              delivery: 'wake',
+              content: [{ kind: 'text', text: 'revoked sender across restart' }],
+            }),
+          ).deliveryId
+
+          // Revoke p_drop's grant WITHOUT rotating its binding epoch before restart.
+          unwrapOk(
+            await owner.organization.command('commit', {
+              requestId: asRequestId('w2-restore-revoke-drop'),
+              changes: [{ kind: 'revokeGrant', grantId: 'g_drop' }],
+            }),
+          )
+        } finally {
+          for (const d of disposers) await d()
+        }
+      }
+
+      // Reset next_attempt_at so both persisted wakes are immediately due on Boot 2.
+      const patchDb = openMessagingDb(msgDbPath, 'WAL')
+      patchDb.prepare(`UPDATE outbox SET next_attempt_at = 0`).run()
+      patchDb.close()
+
+      // Boot 2: reopen same SQLite files with ALL DEFAULTS (no lookupActiveBindings!) and a single transport.
+      {
+        const provided = new Map<string, unknown>()
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+        applyOrganizationPlugin(fakeCtx, { dbPath: orgDbPath })
+        applyMessagingPlugin(fakeCtx, { dbPath: msgDbPath, pollIntervalMs: 10 })
+
+        const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+        registry.register('wakeupPolicy', {
+          id: 'test-no-cooldown',
+          cooldownMs: 0,
+          maxHops: 4,
+          batchWindowMs: 2_000,
+          perParticipantBudget: 100,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: false,
+        })
+        const deliveredIds: string[] = []
+        registry.register('endpoint', {
+          id: 'demo',
+          async deliver(_addr, outbound) {
+            for (const m of outbound.members) deliveredIds.push(m.deliveryId)
+            return outbound.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'delivered' as const, externalReceiptId: `boot2-${m.deliveryId}` },
+            }))
+          },
+        })
+
+        try {
+          const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+          const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
+          await gate.waitFor('outbox')
+          const owner = unwrapOk(
+            await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+          ).messaging
+          let dropped = unwrapOk(await owner.query('delivery', { deliveryId: revokedDeliveryId }))
+          for (let i = 0; i < 30; i += 1) {
+            if (dropped.state === 'dead_letter' && deliveredIds.includes(activeDeliveryId)) break
+            await new Promise(r => setTimeout(r, 20))
+            dropped = unwrapOk(await owner.query('delivery', { deliveryId: revokedDeliveryId }))
+          }
+          // Unchanged active sender (p_keep) is delivered via real bind_<UUID> resolution!
+          expect(deliveredIds).toEqual([activeDeliveryId])
+          expect(unwrapOk(await owner.query('delivery', { deliveryId: activeDeliveryId })).state).toBe('delivered')
+          // Revoked sender (p_drop, unchanged epoch) is dead_lettered with 0 transport calls!
+          expect(dropped.state).toBe('dead_letter')
+          expect(dropped.lastError?.message).toContain('sender-authority-revoked')
+        } finally {
+          for (const d of disposers) await d()
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('holds Stage 4 and outbox until provider discover() resolves (or records degraded on failure) and fails Stage 1 closed on messaging migration error', async () => {
+    // Part A: held provider discover() keeps Stage 4 running and Stage 5 (outbox) pending until resolved.
+    {
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+      let releaseDiscoverA!: () => void
+      const discoverGateA = new Promise<void>(resolve => {
+        releaseDiscoverA = resolve
+      })
+      let discoverAEntered = false
+      const disposeA = sessionReg.register('provider', {
+        id: asProviderInstanceId('fake-held-prov'),
+        apiRange: '^1.0.0',
+        namespace: 'test',
+        capabilities: [],
+        implementation: {
+          describe: () => ({ id: asProviderInstanceId('fake-held-prov'), name: 'FakeA', version: '1.0.0' }),
+          capabilities: () => [],
+          async discover() {
+            discoverAEntered = true
+            await discoverGateA
+            return { items: [] }
+          },
+          async snapshot() {
+            throw new Error('unused')
+          },
+          async create() {
+            throw new Error('unused')
+          },
+          async execute() {
+            throw new Error('unused')
+          },
+          subscribe: () => () => {},
+        } as never,
+      })
+
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        await gate.waitFor('provider-register-fence')
+        await new Promise(r => setTimeout(r, 30))
+        expect(discoverAEntered).toBe(true)
+        // Stage 4 MUST still be running and Stage 5 (outbox) MUST still be pending while A is held.
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'ready',
+          'ready',
+          'ready',
+          'running',
+          'pending',
+          'pending',
+        ])
+
+        // Replace A under the SAME ID with B (held) AND register a second provider C under a DISTINCT ID (held).
+        disposeA()
+        let releaseDiscoverB!: () => void
+        const discoverGateB = new Promise<void>(resolve => {
+          releaseDiscoverB = resolve
+        })
+        let discoverBEntered = false
+        sessionReg.register('provider', {
+          id: asProviderInstanceId('fake-held-prov'),
+          apiRange: '^1.0.0',
+          namespace: 'test',
+          capabilities: [],
+          implementation: {
+            describe: () => ({ id: asProviderInstanceId('fake-held-prov'), name: 'FakeB', version: '1.0.0' }),
+            capabilities: () => [],
+            async discover() {
+              discoverBEntered = true
+              await discoverGateB
+              return { items: [] }
+            },
+            async snapshot() {
+              throw new Error('unused')
+            },
+            async create() {
+              throw new Error('unused')
+            },
+            async execute() {
+              throw new Error('unused')
+            },
+            subscribe: () => () => {},
+          } as never,
+        })
+
+        let releaseDiscoverC!: () => void
+        const discoverGateC = new Promise<void>(resolve => {
+          releaseDiscoverC = resolve
+        })
+        let discoverCEntered = false
+        sessionReg.register('provider', {
+          id: asProviderInstanceId('fake-second-prov'),
+          apiRange: '^1.0.0',
+          namespace: 'test',
+          capabilities: [],
+          implementation: {
+            describe: () => ({ id: asProviderInstanceId('fake-second-prov'), name: 'FakeC', version: '1.0.0' }),
+            capabilities: () => [],
+            async discover() {
+              discoverCEntered = true
+              await discoverGateC
+              return { items: [] }
+            },
+            async snapshot() {
+              throw new Error('unused')
+            },
+            async create() {
+              throw new Error('unused')
+            },
+            async execute() {
+              throw new Error('unused')
+            },
+            subscribe: () => () => {},
+          } as never,
+        })
+
+        // Release ONLY A: Stage 4 and outbox MUST stay pending while B and C are still held.
+        releaseDiscoverA()
+        await new Promise(r => setTimeout(r, 30))
+        expect(discoverBEntered).toBe(true)
+        expect(discoverCEntered).toBe(true)
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'ready',
+          'ready',
+          'ready',
+          'running',
+          'pending',
+          'pending',
+        ])
+
+        // Release B: Stage 4 and outbox MUST STILL stay pending while C is held.
+        releaseDiscoverB()
+        await new Promise(r => setTimeout(r, 30))
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'ready',
+          'ready',
+          'ready',
+          'running',
+          'pending',
+          'pending',
+        ])
+
+        // Release C: all current provider epochs settled -> Stage 4 and Stage 5 (outbox) become ready.
+        releaseDiscoverC()
+        const stage5 = await gate.waitFor('outbox')
+        expect(stage5.status).toBe('ready')
+        expect(gate.snapshot().stages[3]?.status).toBe('ready')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // Part A2: reverse-order replacement where disposed provider A NEVER settles and replacement B
+    // finishes -> Stage 4 and outbox complete promptly without waiting on obsolete A.
+    {
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+      const neverSettling = new Promise<void>(() => {})
+      const disposeA = sessionReg.register('provider', {
+        id: asProviderInstanceId('fake-reverse-prov'),
+        apiRange: '^1.0.0',
+        namespace: 'test',
+        capabilities: [],
+        implementation: {
+          describe: () => ({ id: asProviderInstanceId('fake-reverse-prov'), name: 'NeverA', version: '1.0.0' }),
+          capabilities: () => [],
+          async discover() {
+            await neverSettling
+            return { items: [] }
+          },
+          async snapshot() {
+            throw new Error('unused')
+          },
+          async create() {
+            throw new Error('unused')
+          },
+          async execute() {
+            throw new Error('unused')
+          },
+          subscribe: () => () => {},
+        } as never,
+      })
+
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        await gate.waitFor('provider-register-fence')
+        await new Promise(r => setTimeout(r, 20))
+        expect(gate.snapshot().stages[3]?.status).toBe('running')
+
+        // Dispose A (whose promise NEVER settles) and register B under the same ID with a 20ms timer
+        // plus an explicit reconcileProvider() call (proving no event-loop starvation!).
+        disposeA()
+        const idB = asProviderInstanceId('fake-reverse-prov')
+        sessionReg.register('provider', {
+          id: idB,
+          apiRange: '^1.0.0',
+          namespace: 'test',
+          capabilities: [],
+          implementation: {
+            describe: () => ({ id: idB, name: 'TimerB', version: '1.0.0' }),
+            capabilities: () => [],
+            async discover() {
+              await new Promise(r => setTimeout(r, 20))
+              return { items: [] }
+            },
+            async snapshot() {
+              throw new Error('unused')
+            },
+            async create() {
+              throw new Error('unused')
+            },
+            async execute() {
+              throw new Error('unused')
+            },
+            subscribe: () => () => {},
+          } as never,
+        })
+        const explicitReconcile = (
+          sessionReg as unknown as { reconcileProvider(id: typeof idB): Promise<void> }
+        ).reconcileProvider(idB)
+
+        await explicitReconcile
+        const stage5 = await gate.waitFor('outbox')
+        expect(stage5.status).toBe('ready')
+        expect(gate.snapshot().stages[3]?.status).toBe('ready')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // Part A3: held restoreOwnership blocks both discover() and Stage 5 even if provider.resyncRequired
+    // is emitted or reconcileProvider() is called during Stage 4.
+    {
+      const sessDir = mkdtempSync(join(tmpdir(), 'conductable-restore-prereq-'))
+      const sessDbPath = join(sessDir, 'session.sqlite')
+      const provId = asProviderInstanceId('fake-restore-prov')
+      try {
+        // Boot 1: seed a managed session into file-backed SQLite.
+        {
+          const provided = new Map<string, unknown>()
+          const disposers: Array<() => Promise<void> | void> = []
+          const fakeCtx = {
+            get: (k: string) => provided.get(k),
+            provide: (k: string, v: unknown) => {
+              provided.set(k, v)
+            },
+            effect: (fn: () => () => Promise<void> | void) => {
+              disposers.push(fn())
+            },
+            logger: { warn: () => {} },
+          } as unknown as Context
+          applySessionPlugin(fakeCtx, { dbPath: sessDbPath, allowStandaloneRecovery: true })
+          const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+          sessionReg.register('provider', {
+            id: provId,
+            apiRange: '^1.0.0',
+            namespace: 'test',
+            capabilities: ['session.create', 'session.createEmpty'],
+            implementation: {
+              describe: () => ({ id: provId, name: 'RestoreProv', version: '1.0.0', supportedCapabilities: ['session.create', 'session.createEmpty'] }),
+              capabilities: () => ['session.create', 'session.createEmpty'],
+              async discover() {
+                return {
+                  items: [
+                    {
+                      ref: {
+                        id: 'sess_restore_1',
+                        providerInstanceId: provId,
+                        nativeId: 'native_restore_1',
+                      },
+                      ownership: 'managed',
+                      state: 'idle',
+                      nativeState: 'idle',
+                      capabilities: [],
+                      pendingRequests: [],
+                      observedAt: new Date().toISOString(),
+                      updatedAt: new Date().toISOString(),
+                    },
+                  ],
+                }
+              },
+              async snapshot(ref: unknown) {
+                return {
+                  ref,
+                  state: 'idle',
+                  ownership: 'managed',
+                  nativeState: 'idle',
+                  capabilities: [],
+                  updatedAt: new Date().toISOString(),
+                }
+              },
+              async create() {
+                throw new Error('unused')
+              },
+              async execute() {
+                throw new Error('unused')
+              },
+              subscribe: () => () => {},
+            } as never,
+          })
+          try {
+            await (
+              sessionReg as unknown as { reconcileProvider(id: typeof provId): Promise<void> }
+            ).reconcileProvider(provId)
+          } finally {
+            for (const d of disposers) await d()
+          }
+        }
+
+        // Boot 2: reopen with session + organization + messaging and hold restoreOwnership.
+        {
+          const provided = new Map<string, unknown>()
+          const disposers: Array<() => Promise<void> | void> = []
+          const fakeCtx = {
+            get: (k: string) => provided.get(k),
+            provide: (k: string, v: unknown) => {
+              provided.set(k, v)
+            },
+            effect: (fn: () => () => Promise<void> | void) => {
+              disposers.push(fn())
+            },
+            logger: { warn: () => {} },
+          } as unknown as Context
+
+          applySessionPlugin(fakeCtx, { dbPath: sessDbPath })
+          const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+          let releaseRestore!: () => void
+          const restoreGate = new Promise<void>(resolve => {
+            releaseRestore = resolve
+          })
+          let restoreCalls = 0
+          let discoverCalls = 0
+          let emitProviderEvent: ((ev: unknown) => void) | undefined
+          sessionReg.register('provider', {
+            id: provId,
+            apiRange: '^1.0.0',
+            namespace: 'test',
+            capabilities: ['session.create', 'session.createEmpty'],
+            implementation: {
+              describe: () => ({ id: provId, name: 'RestoreProv', version: '1.0.0', supportedCapabilities: ['session.create', 'session.createEmpty'] }),
+              capabilities: () => ['session.create', 'session.createEmpty'],
+              async restoreOwnership(this: { capabilities(): string[] }) {
+                // Exercise receiver (`this`) binding AND synchronous reentrant resync emission.
+                expect(this.capabilities()).toEqual(['session.create', 'session.createEmpty'])
+                restoreCalls += 1
+                emitProviderEvent?.({
+                  kind: 'provider.resyncRequired',
+                  providerInstanceId: provId,
+                  generation: 1,
+                  sequence: 0,
+                  occurredAt: new Date().toISOString(),
+                  source: 'provider',
+                  confidence: 'authoritative',
+                  reason: 'sync-reentrant-during-restore',
+                })
+                await restoreGate
+              },
+              async discover() {
+                discoverCalls += 1
+                return { items: [] }
+              },
+              async snapshot() {
+                throw new Error('unused')
+              },
+              async create() {
+                throw new Error('unused')
+              },
+              async execute() {
+                throw new Error('unused')
+              },
+              subscribe: (listener: (ev: unknown) => void) => {
+                emitProviderEvent = listener
+                return () => {
+                  emitProviderEvent = undefined
+                }
+              },
+            } as never,
+          })
+
+          applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+          applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+          try {
+            const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+            await gate.waitFor('provider-register-fence')
+            await new Promise(r => setTimeout(r, 25))
+            expect(restoreCalls).toBe(1)
+            expect(discoverCalls).toBe(0)
+            expect(gate.snapshot().stages[3]?.status).toBe('running')
+            expect(gate.snapshot().stages[4]?.status).toBe('pending')
+
+            // Emit provider.resyncRequired AND invoke explicit reconcileProvider() while restore is held:
+            // neither may bypass restoreOwnership to call discover() or release Stage 5!
+            emitProviderEvent?.({
+              kind: 'provider.resyncRequired',
+              providerInstanceId: provId,
+              generation: 1,
+              sequence: 1,
+              occurredAt: new Date().toISOString(),
+              source: 'provider',
+              confidence: 'authoritative',
+              reason: 'test-resync-during-restore',
+            })
+            const explicitP = (
+              sessionReg as unknown as { reconcileProvider(id: typeof provId): Promise<void> }
+            ).reconcileProvider(provId)
+            await new Promise(r => setTimeout(r, 30))
+            expect(restoreCalls).toBe(1)
+            expect(discoverCalls).toBe(0)
+            expect(gate.snapshot().stages[3]?.status).toBe('running')
+            expect(gate.snapshot().stages[4]?.status).toBe('pending')
+
+            // Release restoreOwnership -> discover() runs and Stage 4 + outbox become ready.
+            releaseRestore()
+            await explicitP
+            const stage5 = await gate.waitFor('outbox')
+            expect(stage5.status).toBe('ready')
+            expect(discoverCalls).toBeGreaterThanOrEqual(1)
+            expect(gate.snapshot().stages[3]?.status).toBe('ready')
+          } finally {
+            for (const d of disposers) await d()
+          }
+        }
+      } finally {
+        rmSync(sessDir, { recursive: true, force: true })
+      }
+    }
+
+    // Part B: failing provider discover() marks Stage 4 degraded and lets Stage 5 proceed.
+    {
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+      sessionReg.register('provider', {
+        id: asProviderInstanceId('fake-failing-prov'),
+        apiRange: '^1.0.0',
+        namespace: 'test',
+        capabilities: [],
+        implementation: {
+          describe: () => ({ id: asProviderInstanceId('fake-failing-prov'), name: 'FakeFail', version: '1.0.0' }),
+          capabilities: () => [],
+          async discover() {
+            throw new Error('simulated provider discovery failure')
+          },
+          async snapshot() {
+            throw new Error('unused')
+          },
+          async create() {
+            throw new Error('unused')
+          },
+          async execute() {
+            throw new Error('unused')
+          },
+          subscribe: () => () => {},
+        } as never,
+      })
+
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        const stage5 = await gate.waitFor('outbox')
+        expect(stage5.status).toBe('ready')
+        expect(gate.snapshot().stages[3]?.status).toBe('degraded')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // Part C: messaging DB with PRAGMA user_version = 999 fails Stage 1 closed and keeps Stages 2–6 pending.
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-bad-schema-'))
+    const badDbPath = join(dir, 'bad-messaging.sqlite')
+    try {
+      const seed = new DatabaseSync(badDbPath)
+      seed.exec('PRAGMA user_version = 999;')
+      seed.close()
+
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      expect(() => applyMessagingPlugin(fakeCtx, { dbPath: badDbPath })).toThrow()
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        await new Promise(r => setTimeout(r, 30))
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'failed',
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+        ])
+      } finally {
+        for (const d of disposers) await d()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
