@@ -13,7 +13,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { isConductableErrorV1 } from '../../packages/api-v1/src/common/index.js'
-import { describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it } from 'vitest'
+import { detectRuntimePnpmVersion, emitCompatEvidence } from './compat-evidence.js'
 import { checkHostCompatibility, parseUpstreamMatrixDoc, satisfiesHostRange } from './host-compat.js'
 
 const ROOT = resolve(import.meta.dirname, '../..')
@@ -49,24 +50,55 @@ function loadInstallablePackages(): Array<{ rel: string; json: PackageManifest }
   return out
 }
 
-function detectInvokingPnpmVersion(): string {
-  const ua = process.env['npm_config_user_agent'] ?? ''
-  const uaMatch = /\bpnpm\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(ua)
-  if (uaMatch?.[1]) return uaMatch[1]
-  return execFileSync('corepack', ['pnpm', '--version'], { encoding: 'utf8' }).trim()
-}
-
 const matrix = parseUpstreamMatrixDoc(readFileSync(join(ROOT, 'docs/upstream-matrix.md'), 'utf8'))
 const rootPkg = readJson<PackageManifest>(join(ROOT, 'package.json'))
 const installedCordis = readJson<PackageManifest>(join(ROOT, 'node_modules/@deepseek-ai/cordis/package.json'))
 const dotNodeVersion = readFileSync(join(ROOT, '.node-version'), 'utf8').trim()
 const installables = loadInstallablePackages()
 
+let comp03Passed = 0
+const COMP03_EXPECTED = 15
+let dshCliChecked = false
+let detectedDshCliVersion: string | null = null
+
+afterAll(() => {
+  const status = comp03Passed === COMP03_EXPECTED ? 'PASS' : 'FAIL'
+  emitCompatEvidence({
+    requirement: 'R07',
+    test: 'COMP-03',
+    status,
+    command: 'corepack pnpm test:compat',
+    expected: {
+      alignedInstallablePackages: installables.length,
+      pinnedDshCliVersion: matrix.dshCliVersion,
+      pinnedDshRange: matrix.dshRange,
+      pinnedCordisVersion: matrix.cordisVersion,
+      pinnedPnpmVersion: matrix.pnpmVersion,
+      unsupportedCasesRefused: 12,
+      totalCases: COMP03_EXPECTED,
+    },
+    actual: {
+      passedCases: comp03Passed,
+      dshCliChecked,
+      detectedDshCliVersion,
+      detectedCordisVersion: installedCordis.version ?? null,
+      detectedPnpmVersion: detectRuntimePnpmVersion(),
+      detectedNodeVersion: process.versions.node,
+      platform: process.platform,
+    },
+    notes: status === 'PASS'
+      ? (dshCliChecked
+        ? 'Host support matrix alignment (including installed DSH CLI --version) and structured UNSUPPORTED validator checks passed.'
+        : 'Host support matrix alignment and structured UNSUPPORTED validator checks passed; local DSH CLI binary not present on this runner (dshCliChecked=false).')
+      : `Host support matrix compatibility check failed (${comp03Passed}/${COMP03_EXPECTED} cases passed; dshCliChecked=${String(dshCliChecked)}).`,
+  })
+})
+
 describe('R08 host support matrix alignment', () => {
   it('aligns .node-version, root package.json, installed cordis, and invoking runtime with docs/upstream-matrix.md', () => {
     expect(dotNodeVersion).toBe(matrix.nodeVersion)
     expect(rootPkg.packageManager).toBe(`pnpm@${matrix.pnpmVersion}`)
-    expect(detectInvokingPnpmVersion(), 'invoking pnpm version').toBe(matrix.pnpmVersion)
+    expect(detectRuntimePnpmVersion(), 'invoking pnpm version').toBe(matrix.pnpmVersion)
     expect(rootPkg.devDependencies?.['@deepseek-ai/cordis'], 'root devDependency cordis').toBe(matrix.cordisVersion)
     expect(installedCordis.version, 'installed node_modules/@deepseek-ai/cordis version').toBe(matrix.cordisVersion)
     expect(matrix.dshCliVersion).toBe(matrix.dshDesktopVersion)
@@ -77,6 +109,7 @@ describe('R08 host support matrix alignment', () => {
     expect(satisfiesHostRange(process.versions.node, nodeRange!)).toBe(true)
     expect(SUPPORTED_TEST_PLATFORMS).toContain(process.platform)
     expect(matrix.desktopPlatform).toContain('macOS')
+    comp03Passed += 1
   })
 
   it('aligns every installable package engines.dsh and @deepseek-ai/cordis peer/dev pins with docs', () => {
@@ -91,6 +124,7 @@ describe('R08 host support matrix alignment', () => {
         expect(satisfiesHostRange(installedCordis.version!, pkg.json.peerDependencies['@deepseek-ai/cordis'])).toBe(true)
       }
     }
+    comp03Passed += 1
   })
 
   it('accepts the pinned host matrix and matches local DSH CLI when installed', () => {
@@ -111,11 +145,14 @@ describe('R08 host support matrix alignment', () => {
 
     const dshCli = process.env['DSH_CLI'] ?? '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
     if (existsSync(dshCli)) {
+      dshCliChecked = true
       const cliOut = execFileSync(dshCli, ['--version'], { encoding: 'utf8' }).trim()
       const versionMatch = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(cliOut)
-      expect(versionMatch?.[1], `dsh --version output: ${cliOut}`).toBe(matrix.dshCliVersion)
-      expect(satisfiesHostRange(versionMatch![1]!, matrix.dshRange)).toBe(true)
+      detectedDshCliVersion = versionMatch?.[1] ?? null
+      expect(detectedDshCliVersion, `dsh --version output: ${cliOut}`).toBe(matrix.dshCliVersion)
+      expect(satisfiesHostRange(detectedDshCliVersion!, matrix.dshRange)).toBe(true)
     }
+    comp03Passed += 1
   })
 })
 
@@ -162,6 +199,7 @@ describe('R08 host-compat validator: unsupported version refusal (structured err
         expect(res.error.code).toBe('UNSUPPORTED')
         expect(res.error.detail?.['component']).toBe(tc.expectedComponent)
       }
+      comp03Passed += 1
     })
   }
 })
