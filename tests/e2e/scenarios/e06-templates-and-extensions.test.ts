@@ -17,9 +17,9 @@
  * 4. Emits E06 evidence with per-sub-criterion status fields and validates via `tools/evidence-index`.
  */
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../packages/agent-tools/src/index.js'
@@ -133,14 +133,15 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
     const logs: string[] = []
     const trace: Record<string, unknown>[] = []
 
-    const composed = await composeCordisPlugins({
+    const runtimeDataDir = join(workDir, 'runtime-data')
+    let composed = await composeCordisPlugins({
       order: ['session', 'organization', 'messaging', 'agent-tools'],
-      dataDir: join(workDir, 'runtime-data'),
+      dataDir: runtimeDataDir,
     })
 
     try {
-      const access = composed.ctx.get('conductableAccessV1') as AccessServiceHandle & AccessServiceV1
-      const ownerClient = unwrapOk(
+      let access = composed.ctx.get('conductableAccessV1') as AccessServiceHandle & AccessServiceV1
+      let ownerClient = unwrapOk(
         await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
       )
 
@@ -207,11 +208,13 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
       )
       const afterApplyParticipants = unwrapOk(await ownerClient.organization.query('participants', {}))
       const workerAId = preview1.resolvedParticipants['worker_a']!
+      const workerBId = preview1.resolvedParticipants['worker_b']!
       const subConductorId = preview1.resolvedParticipants['sub_conductor']!
       const topConductorId = preview1.resolvedParticipants['top_conductor']!
       expect(afterApplyParticipants.items.some(p => p.id === topConductorId)).toBe(true)
       expect(afterApplyParticipants.items.some(p => p.id === subConductorId)).toBe(true)
       expect(afterApplyParticipants.items.some(p => p.id === workerAId)).toBe(true)
+      expect(afterApplyParticipants.items.some(p => p.id === workerBId)).toBe(true)
 
       const afterApplyTemplates = unwrapOk(await ownerClient.organization.query('listTemplates', {}))
       expect(afterApplyTemplates.applied.some(a => a.templateId === TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID)).toBe(true)
@@ -338,8 +341,46 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
       trace.push({ step: 'templateConflictExplicit', conflictCodes: previewConflict.conflicts.map(c => c.code) })
 
       // ------------------------------------------------------------------
+      // 5b. Restart persistence (ADR-0015 §6): dispose and recompose on the
+      //     same runtime-data directory, re-authenticate, and verify applied
+      //     template history, team state, and user-edited worker name survive.
+      // ------------------------------------------------------------------
+      await composed.dispose()
+      composed = await composeCordisPlugins({
+        order: ['session', 'organization', 'messaging', 'agent-tools'],
+        dataDir: runtimeDataDir,
+      })
+      access = composed.ctx.get('conductableAccessV1') as AccessServiceHandle & AccessServiceV1
+      ownerClient = unwrapOk(
+        await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+      )
+
+      const restartedTemplates = unwrapOk(await ownerClient.organization.query('listTemplates', {}))
+      expect(restartedTemplates.applied.some(a => a.templateId === TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID)).toBe(true)
+      const restartedScopes = unwrapOk(await ownerClient.organization.query('scopes', {}))
+      expect(restartedScopes.items.map(s => s.id)).toEqual(
+        expect.arrayContaining([DEFAULT_PERSONAL_SCOPE_ID, 'team', 'delivery']),
+      )
+      const restartedParticipants = unwrapOk(await ownerClient.organization.query('participants', {}))
+      expect(restartedParticipants.items.find(p => p.id === workerAId)?.name).toBe(customWorkerName)
+      expect(restartedParticipants.items.some(p => p.id === workerBId)).toBe(true)
+      expect(restartedParticipants.items.some(p => p.id === subConductorId)).toBe(true)
+      expect(restartedParticipants.items.some(p => p.id === topConductorId)).toBe(true)
+      const restartedPreview = unwrapOk(
+        await ownerClient.organization.query('previewTemplate', {
+          templateId: TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID,
+        }),
+      )
+      expect(restartedPreview.conflicts).toEqual([])
+      expect(restartedPreview.diff.some(d => d.action === 'keep-user-edit')).toBe(true)
+
+      logs.push('sub-criterion restartPersistence: PASS (applied template history, team state, and custom worker name survived restart)')
+      trace.push({ step: 'restartPersistence', appliedTemplates: restartedTemplates.applied.length, preservedName: customWorkerName })
+
+      // ------------------------------------------------------------------
       // 6. Third-party provider, policy, and custom-client tarballs:
-      //    pack -> install into isolated dir -> load -> reload -> uninstall
+      //    pack -> install into isolated dir -> resolve via package name ->
+      //    load -> reload -> uninstall
       // ------------------------------------------------------------------
       const apiTar = packWorkspacePackage('packages/api-v1', '@conductable/api-v1', tarDir)
       const providerTar = packWorkspacePackage('examples/provider', '@conductable/example-provider', tarDir)
@@ -351,12 +392,42 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
       const installedPolicyDir = extractTarballToNodeModules(policyTar.tarballPath, installDir, policyTar.packageName)
       const installedClientDir = extractTarballToNodeModules(clientTar.tarballPath, installDir, clientTar.packageName)
 
+      // Resolve and import each installed extension strictly by bare package name from a module
+      // inside `installDir` so Node ESM exercises each package's `exports["."]` map and stays
+      // inside `installDir` (never falling back to workspace `examples/`).
+      writeFileSync(
+        join(installDir, 'package.json'),
+        `${JSON.stringify({ name: 'e06-isolated-install', private: true, type: 'module' }, null, 2)}\n`,
+        'utf8',
+      )
+      const installLoaderPath = join(installDir, 'loader.mjs')
+      writeFileSync(
+        installLoaderPath,
+        [
+          'export const resolvePkg = (specifier) => import.meta.resolve(specifier)',
+          'export const importPkg = (specifier) => import(specifier)',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const installLoader = (await import(pathToFileURL(installLoaderPath).href)) as {
+        resolvePkg: (specifier: string) => string
+        importPkg: (specifier: string) => Promise<unknown>
+      }
+      const realInstallDir = realpathSync(installDir)
+      const resolveAndImportInstalled = async <T>(pkgName: string): Promise<T> => {
+        const resolvedUrl = installLoader.resolvePkg(pkgName)
+        const resolvedPath = realpathSync(fileURLToPath(resolvedUrl))
+        expect(resolvedPath.startsWith(`${realInstallDir}/`) || resolvedPath.startsWith(`${realInstallDir}\\`)).toBe(true)
+        return (await installLoader.importPkg(pkgName)) as T
+      }
+
       // 6a. Provider tarball: install -> load -> exercise -> reload -> uninstall
-      const providerMod = (await import(pathToFileURL(join(installedProviderDir, 'lib/index.js')).href)) as {
+      const providerMod = await resolveAndImportInstalled<{
         name: string
         inject: readonly string[]
         apply: (ctx: Context, config?: { id?: string }) => void
-      }
+      }>('@conductable/example-provider')
       const exampleProviderId = asProviderInstanceId('example:e06')
       let providerFork = composed.ctx.plugin(
         { name: providerMod.name, inject: [...providerMod.inject], apply: providerMod.apply },
@@ -454,11 +525,11 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
         }),
       )
 
-      const policyMod = (await import(pathToFileURL(join(installedPolicyDir, 'lib/index.js')).href)) as {
+      const policyMod = await resolveAndImportInstalled<{
         name: string
         inject: readonly string[]
         apply: (ctx: Context, config?: { id?: string; deniedScopes?: readonly string[] }) => void
-      }
+      }>('@conductable/example-policy')
       let policyFork = composed.ctx.plugin(
         { name: policyMod.name, inject: [...policyMod.inject], apply: policyMod.apply },
         {
@@ -529,10 +600,8 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
       )
 
       // 6c. Custom-client tarball: install -> load -> handshake/query/command -> reload -> uninstall
-      const clientMod = (await import(
-        pathToFileURL(join(installedClientDir, 'lib/index.js')).href
-      )) as unknown as CustomClientModule
-      let transportCommands = 0
+      const clientMod = await resolveAndImportInstalled<CustomClientModule>('@conductable/example-custom-client')
+      const capturedCommands: Array<{ readonly path: string; readonly payload: Readonly<Record<string, unknown>> }> = []
       const remoteTransport = {
         async handshake(authToken: string | null) {
           expect(authToken).toBe('e06-remote-session-handle')
@@ -552,7 +621,7 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
         },
         async command<T = unknown>(path: string, authToken: string | null, payload: Readonly<Record<string, unknown>>) {
           expect(authToken).toBe('e06-remote-session-handle')
-          transportCommands += 1
+          capturedCommands.push({ path, payload: { ...payload } })
           return ok({ path, accepted: true, action: payload['action'] } as T)
         },
       }
@@ -567,15 +636,16 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
         await customClient.queryState<{ builtin: readonly { id: string }[] }>('/organization/templates'),
       )
       expect(remoteTemplates.builtin.map(t => t.id)).toContain(TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID)
+      const expectedPayload = {
+        action: 'approve',
+        reason: 'E06 verified',
+        requestId: 'e06-client-cmd-1',
+      }
       const cmdOk = unwrapOk(
-        await customClient.submitCommand<{ accepted: boolean }>('/decisions/respond', {
-          action: 'approve',
-          reason: 'E06 verified',
-          requestId: 'e06-client-cmd-1',
-        }),
+        await customClient.submitCommand<{ accepted: boolean }>('/decisions/respond', expectedPayload),
       )
       expect(cmdOk.accepted).toBe(true)
-      expect(transportCommands).toBe(1)
+      expect(capturedCommands).toEqual([{ path: '/decisions/respond', payload: expectedPayload }])
 
       // Identity-free guard rejects caller-supplied actorId before touching transport.
       const spoofErr = unwrapErr(
@@ -585,7 +655,7 @@ describe('E06 (fake tier): personal default mode, declarative team template, and
         }),
       )
       expect(spoofErr.code).toBe('INVALID')
-      expect(transportCommands).toBe(1)
+      expect(capturedCommands).toHaveLength(1)
 
       // Reload & uninstall custom client
       customClient.disconnect()
