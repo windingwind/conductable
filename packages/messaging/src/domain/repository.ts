@@ -401,7 +401,12 @@ export class MessagingRepository {
     })
   }
 
-  /** Claim additional due `batch` outbox items below `maxHops` for the same recipient. */
+  /**
+   * Claim additional pending `batch` outbox items below `maxHops` for the same recipient.
+   * Includes peers deferred for batching (`last_error_code IS NULL`) whose own batch window
+   * expires slightly after the primary item's window, while still respecting retry backoff
+   * (`next_attempt_at <= nowTs`) for items that previously failed.
+   */
   claimDueBatchForRecipient(
     recipientId: string,
     excludeOutboxId: string,
@@ -418,7 +423,8 @@ export class MessagingRepository {
            JOIN messages m ON m.id = d.message_id
            WHERE o.status = 'pending' AND o.id != ? AND d.recipient_id = ? AND m.delivery_mode = 'batch'
              AND m.hop_count < ?
-             AND o.next_attempt_at <= ? AND (o.claimed_until IS NULL OR o.claimed_until <= ?)
+             AND (o.next_attempt_at <= ? OR d.last_error_code IS NULL)
+             AND (o.claimed_until IS NULL OR o.claimed_until <= ?)
            ORDER BY o.priority DESC, o.next_attempt_at ASC, o.id ASC`,
         )
         .all(excludeOutboxId, recipientId, maxHops, nowTs, nowTs) as Array<{ outbox_id: string; delivery_id: string }>
