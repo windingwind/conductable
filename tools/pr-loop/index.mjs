@@ -42,6 +42,7 @@ export function resolveCiHeld(env = process.env) {
   return env['CONDUCTABLE_PRLOOP_CI_HELD']?.trim() === '1'
 }
 export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable-pr-loop')
+export const DEFAULT_TRAIN_DATA_DIR = join(homedir(), '.local', 'share', 'conductable', 'merge-train')
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
 export const DEFAULT_LOG_FILE = join(DEFAULT_STATE_DIR, 'pr-loop.log')
 export const DEFAULT_OFF_FILE = join(DEFAULT_STATE_DIR, 'OFF')
@@ -720,14 +721,13 @@ export function evaluatePrLoop(
       nextMergeReadySinceByPr[readyKey] = null
     }
 
-    // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
-    // (or hold self-merge if baseBranch push CI is red)
-    // While CI is held, merges are held too (owner decision): no merge prompts.
+    // (c) Green + clean + authorized base + no coordinator-only files -> auto-enqueue for merge train
+    // (and ping idle lane with `enqueue <N>` instead of `gh pr merge`, or hold if baseBranch push CI is red).
+    // Coordinator-only paths are excluded and wait for the coordinator.
+    // While CI is held, merges/enqueues are held too (owner decision).
     if (
       !ciHeld &&
       baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
-      laneTitle &&
-      laneIdle &&
       allReviewersApprovedCurrentHead &&
       latestFindingsAt === 0 &&
       areChecksGreen(pr.checks) &&
@@ -735,22 +735,34 @@ export function evaluatePrLoop(
       !touchesCoordinatorOnlyPaths(pr.files)
     ) {
       if (activeHoldSha) {
-        const shortBaseSha = activeHoldSha.slice(0, 7)
-        rawActions.push({
-          action: 'ping-lane-continue',
-          key: `hold-merge:pr#${pr.number}:${laneTitle}:${shortBaseSha}`,
-          target: laneTitle,
-          message: `Hold self-merge on PR #${pr.number}: ${baseBranch} push CI is held after failure at ${shortBaseSha}. Wait until ${baseBranch} is explicitly green.`,
-          reason: `holding self-merge on PR #${pr.number} because ${baseBranch} hold is active (${shortBaseSha})`,
-        })
+        if (laneTitle && laneIdle) {
+          const shortBaseSha = activeHoldSha.slice(0, 7)
+          rawActions.push({
+            action: 'ping-lane-continue',
+            key: `hold-merge:pr#${pr.number}:${laneTitle}:${shortBaseSha}`,
+            target: laneTitle,
+            message: `Hold merge-train enqueue on PR #${pr.number}: ${baseBranch} push CI is held after failure at ${shortBaseSha}. Wait until ${baseBranch} is explicitly green.`,
+            reason: `holding enqueue on PR #${pr.number} because ${baseBranch} hold is active (${shortBaseSha})`,
+          })
+        }
       } else {
         rawActions.push({
-          action: 'ping-lane-merge',
-          key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
-          target: laneTitle,
-          message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Please self-merge with gh pr merge ${pr.number} --squash --match-head-commit ${pr.headRefOid} if all D303 checks hold.`,
-          reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
+          action: 'enqueue-pr',
+          prNumber: pr.number,
+          key: `enqueue:pr#${pr.number}:${shortHead}`,
+          target: 'merge-train',
+          message: `enqueue ${pr.number}`,
+          reason: `PR #${pr.number} is green and approved; auto-enqueue for merge train`,
         })
+        if (laneTitle && laneIdle) {
+          rawActions.push({
+            action: 'ping-lane-merge',
+            key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
+            target: laneTitle,
+            message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Enqueue it for the merge train with: node tools/merge-pr/cli.mjs enqueue ${pr.number}`,
+            reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
+          })
+        }
       }
     }
   }
@@ -1140,8 +1152,40 @@ export function appendLog(logFile, record) {
 }
 
 /**
- * Runs one complete pr-loop pass: checks OFF flag, evaluates, sends pings with one ETIMEDOUT
- * retry, updates cooldown state, and logs JSON lines.
+ * Idempotently enqueues a non-coordinator PR into the local merge-train queue directory
+ * (`~/.local/share/conductable/merge-train/queue/pr-<N>.json`), matching `tools/merge-pr/queue.mjs`
+ * `conductable-merge-train-entry/v1` format. Uses `O_CREAT | O_EXCL` (`wx`) so any existing
+ * queue entry is preserved without race conditions.
+ * @param {{ prNumber: number, trainDir?: string, nowMs?: number }} opts
+ * @returns {{ status: 'enqueued' | 'already-queued', filePath: string }}
+ */
+export function enqueuePrForTrain({ prNumber, trainDir = DEFAULT_TRAIN_DATA_DIR, nowMs = Date.now() }) {
+  const qDir = join(trainDir, 'queue')
+  mkdirSync(qDir, { recursive: true })
+  const filePath = join(qDir, `pr-${prNumber}.json`)
+  const entry = {
+    kind: 'conductable-merge-train-entry/v1',
+    prNumber,
+    coordinator: false,
+    confirmNeedsResolved: false,
+    enqueuedAt: new Date(nowMs).toISOString(),
+    enqueuedAtMs: nowMs,
+    enqueuedSeq: 0,
+  }
+  try {
+    writeFileSync(filePath, `${JSON.stringify(entry, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
+    return { status: 'enqueued', filePath }
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'EEXIST') {
+      return { status: 'already-queued', filePath }
+    }
+    throw err
+  }
+}
+
+/**
+ * Runs one complete pr-loop pass: checks OFF flag, evaluates, auto-enqueues green+approved
+ * non-coordinator PRs, sends pings with one ETIMEDOUT retry, updates cooldown state, and logs JSON lines.
  * @param {{
  *   dryRun?: boolean,
  *   repo?: string,
@@ -1149,6 +1193,7 @@ export function appendLog(logFile, record) {
  *   stateFile?: string,
  *   logFile?: string,
  *   offFile?: string,
+ *   trainDir?: string,
  *   nowMs?: number,
  *   cooldownMs?: number,
  *   dedupeMs?: number,
@@ -1158,6 +1203,7 @@ export function appendLog(logFile, record) {
  *   fetchSessions?: () => ReturnType<typeof fetchLiveLaneSessions>,
  *   fetchBasePushCi?: () => { headSha: string, status?: string, conclusion?: string | null } | null,
  *   sendPing?: (target: string, message: string) => void,
+ *   enqueuePr?: typeof enqueuePrForTrain,
  *   coordinatorSession?: string | null,
  *   ciHeld?: boolean
  * }} [options] `coordinatorSession` defaults to `CONDUCTABLE_COORDINATOR_SESSION`; `ciHeld` to
@@ -1170,6 +1216,7 @@ export function runPrLoop(options = {}) {
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE
   const logFile = options.logFile ?? DEFAULT_LOG_FILE
   const offFile = options.offFile ?? DEFAULT_OFF_FILE
+  const trainDir = options.trainDir ?? (process.env.CONDUCTABLE_MERGE_TRAIN_DIR || DEFAULT_TRAIN_DATA_DIR)
   const nowMs = options.nowMs ?? Date.now()
   const cooldownMs = options.cooldownMs ?? options.dedupeMs ?? DEFAULT_COOLDOWN_MS
   const retryBackoffMs = options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
@@ -1187,6 +1234,7 @@ export function runPrLoop(options = {}) {
   const fetchSessions = options.fetchSessions ?? fetchLiveLaneSessions
   const fetchBasePushCi = options.fetchBasePushCi ?? (() => fetchLatestBasePushCi({ repo, baseBranch }))
   const sendPing = options.sendPing ?? sendAgentDeckPing
+  const enqueuePr = options.enqueuePr ?? enqueuePrForTrain
 
   const state = loadState(stateFile)
   const coordinatorSession =
@@ -1213,6 +1261,15 @@ export function runPrLoop(options = {}) {
     if (!decision.deduped) {
       if (dryRun) {
         status = 'dry-run'
+      } else if (decision.action === 'enqueue-pr') {
+        try {
+          const res = enqueuePr({ prNumber: decision.prNumber, trainDir, nowMs })
+          status = res.status
+          state.lastSentAt[decision.key] = nowMs
+        } catch (err) {
+          status = 'error'
+          errorMessage = err instanceof Error ? err.message : String(err)
+        }
       } else {
         const outcome = sendWithSingleTimeoutRetry(sendPing, decision.target, decision.message, retryBackoffMs, sleep)
         status = outcome.status

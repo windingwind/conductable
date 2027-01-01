@@ -2,7 +2,7 @@
  * Unit tests for `tools/pr-loop` using Node's built-in test runner (zero external deps).
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -1931,5 +1931,131 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
       wrongSignedReviewRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review3'),
       true,
     )
+  })
+
+  it('auto-enqueues green+approved non-coordinator PRs, uses enqueue text (never gh pr merge), excludes coordinator-only PRs, and respects dry-run', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-enqueue-'))
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const trainDir = join(tmp, 'merge-train')
+    const head1 = 'a111111000000000000000000000000000000000'
+    const head2 = 'b222222000000000000000000000000000000000'
+    const prs = [
+      {
+        number: 88,
+        title: 'lane PR',
+        headRefName: 'lane/L10-docs',
+        headRefOid: head1,
+        mergeable: 'MERGEABLE',
+        lastCommitAt: '2027-01-01T00:20:00Z',
+        files: ['tools/pr-loop/index.mjs'],
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${head1.slice(0, 7)}`,
+            commit: { oid: head1 },
+            submittedAt: '2027-01-01T00:30:00Z',
+          },
+        ],
+        comments: [],
+        checks: ALL_GREEN_CHECKS,
+      },
+      {
+        number: 89,
+        title: 'coordinator gate PR',
+        headRefName: 'lane/L6-gates',
+        headRefOid: head2,
+        mergeable: 'MERGEABLE',
+        lastCommitAt: '2027-01-01T00:20:00Z',
+        files: ['tests/pending-gates.json'],
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${head2.slice(0, 7)}`,
+            commit: { oid: head2 },
+            submittedAt: '2027-01-01T00:30:00Z',
+          },
+        ],
+        comments: [],
+        checks: ALL_GREEN_CHECKS,
+      },
+    ]
+    const sessions = [
+      { id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: '' },
+      { id: 's6', title: 'dsh-gem-6', status: 'waiting', lastOutput: '' },
+    ]
+    const sent = []
+    try {
+      // 1. Dry run must not write queue file
+      const dry = runPrLoop({
+        dryRun: true,
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => prs,
+        fetchSessions: () => sessions,
+        fetchBasePushCi: () => null,
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+      assert.equal(dry.records.some((r) => r.action === 'enqueue-pr' && r.key === 'enqueue:pr#88:a111111' && r.status === 'dry-run'), true)
+      assert.equal(dry.records.some((r) => r.key.includes('pr#89') && r.action === 'enqueue-pr'), false)
+      assert.equal(existsSync(join(trainDir, 'queue', 'pr-88.json')), false)
+
+      // 2. Live run writes pr-88.json (never pr-89.json) and ping-lane-merge says `enqueue 88`, never `gh pr merge`
+      const live1 = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => prs,
+        fetchSessions: () => sessions,
+        fetchBasePushCi: () => null,
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+      assert.equal(live1.records.some((r) => r.action === 'enqueue-pr' && r.status === 'enqueued'), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'pr-88.json')), true)
+      assert.equal(existsSync(join(trainDir, 'queue', 'pr-89.json')), false)
+      const qEntry = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
+      assert.equal(qEntry.kind, 'conductable-merge-train-entry/v1')
+      assert.equal(qEntry.prNumber, 88)
+      assert.equal(qEntry.coordinator, false)
+      assert.equal(qEntry.enqueuedAtMs, T0)
+
+      const laneMsg = sent.find((s) => s.target === 'dsh-gem-10')?.message ?? ''
+      assert.match(laneMsg, /enqueue 88/)
+      assert.doesNotMatch(laneMsg, /gh pr merge/)
+
+      // 3. After cooldown, re-running preserves original pr-88.json idempotently (already-queued)
+      const live2 = runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        trainDir,
+        nowMs: T0 + 31 * 60_000,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => prs,
+        fetchSessions: () => sessions,
+        fetchBasePushCi: () => null,
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+      assert.equal(live2.records.some((r) => r.action === 'enqueue-pr' && r.status === 'already-queued'), true)
+      const qEntry2 = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
+      assert.equal(qEntry2.enqueuedAtMs, T0)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
