@@ -1,6 +1,6 @@
 /**
  * `@conductable/session` — DSH (Cordis) plugin entry providing `conductableAccessV1` and
- * `conductableSessionV1` (ADR-0007 §2, §9; spec pp.16-17, 24).
+ * `conductableSessionV1` backed by profile-local SQLite (`node:sqlite`, ADR-0005, ADR-0007 §2, §9).
  * Uses only `@conductable/api-v1` across conductable package boundaries and never imports providers.
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -8,10 +8,26 @@ import { ACCESS_SERVICE_KEY } from '@conductable/api-v1/access'
 import { SESSION_SERVICE_KEY } from '@conductable/api-v1/session'
 import { createAccessService } from './access/access-service.js'
 import { FileOwnerSecretStore, InMemoryOwnerSecretStore, type OwnerSecretStore } from './access/owner-secret.js'
+import {
+  resolveSessionBackupDir,
+  resolveSessionDbPath,
+  type SessionJournalMode,
+} from './infra/sqlite-helpers.js'
+import { SqliteSessionRepository } from './infra/sqlite-repository.js'
 import { createSessionRegistry, type SessionLogger } from './public/service.js'
 
 /** Cordis plugin name for `@conductable/session`. */
 export const name = 'conductable-session'
+
+/** Optional plugin configuration (explicit `dbPath` overrides the profile-scoped ADR-0005 default). */
+export interface SessionPluginConfig {
+  /** Explicit SQLite file path or `':memory:'` override. */
+  readonly dbPath?: string
+  /** Optional explicit backup directory for pre-migration backups. */
+  readonly backupDir?: string
+  /** SQLite journal mode; defaults to `'WAL'`. */
+  readonly journalMode?: SessionJournalMode
+}
 
 const SAFE_PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -24,23 +40,40 @@ function resolveOwnerSecretStore(ctx: Context): OwnerSecretStore {
   return new InMemoryOwnerSecretStore()
 }
 
+function openPluginRepository(ctx: Context, config?: SessionPluginConfig): SqliteSessionRepository {
+  // ADR-0005: always fail closed unless an explicit dbPath (e.g. ':memory:' in standalone tests) is passed.
+  const dbPath = resolveSessionDbPath(ctx, config?.dbPath)
+  const backupDir = resolveSessionBackupDir(ctx, config?.backupDir, dbPath)
+  return new SqliteSessionRepository({
+    dbPath,
+    ...(backupDir !== undefined ? { backupDir } : {}),
+    ...(config?.journalMode !== undefined ? { journalMode: config.journalMode } : {}),
+  })
+}
+
 /** Activates `@conductable/session` in a Cordis host context, providing `conductableAccessV1` and `conductableSessionV1`. */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config?: SessionPluginConfig): void {
   const logger: SessionLogger | undefined =
     typeof (ctx as { logger?: { warn?: (m: string) => void } }).logger?.warn === 'function'
       ? { warn: msg => (ctx as { logger: { warn(m: string): void } }).logger.warn(msg) }
       : undefined
-  const access = createAccessService({ ownerSecretStore: resolveOwnerSecretStore(ctx) })
-  const session = createSessionRegistry(logger ? { logger } : undefined)
-  const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
+  const repository = openPluginRepository(ctx, config)
+  try {
+    const access = createAccessService({ ownerSecretStore: resolveOwnerSecretStore(ctx) })
+    const session = createSessionRegistry({ repository, ...(logger ? { logger } : {}) })
+    const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
 
-  ctx.provide(ACCESS_SERVICE_KEY, access)
-  ctx.provide(SESSION_SERVICE_KEY, session)
-  ctx.effect(() => () => {
-    disposeView()
-    session.dispose()
-    access.dispose()
-  })
+    ctx.provide(ACCESS_SERVICE_KEY, access)
+    ctx.provide(SESSION_SERVICE_KEY, session)
+    ctx.effect(() => () => {
+      disposeView()
+      session.dispose()
+      access.dispose()
+    })
+  } catch (err) {
+    repository.close()
+    throw err
+  }
 }
 
 export {
@@ -64,6 +97,31 @@ export {
   type SessionStartupPhase,
   type SessionStartupReport,
 } from './domain/startup.js'
+export {
+  InMemorySessionRepository,
+  makeLedgerKey,
+  type LedgerRecord,
+  type SessionRepository,
+} from './infra/repository.js'
+export {
+  createConsistentBackup,
+  mapSqliteError,
+  resolveSessionBackupDir,
+  resolveSessionDbPath,
+  restoreSessionBackup,
+  runVersionedMigrations,
+  verifySqliteIntegrity,
+  type ProfilePathContext,
+  type RestoreSessionBackupOptions,
+  type SessionJournalMode,
+  type SessionMigrationStep,
+} from './infra/sqlite-helpers.js'
+export {
+  SESSION_MIGRATIONS,
+  SESSION_SCHEMA_VERSION,
+  SqliteSessionRepository,
+  type SqliteSessionRepositoryOptions,
+} from './infra/sqlite-repository.js'
 export {
   createSessionRegistry,
   type SessionLogger,
