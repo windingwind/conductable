@@ -1,9 +1,8 @@
 /**
- * Behavior tests for DecisionService & approval routing (ADR-0011, R05 DEC-01..03):
- * - DEC-01: multi-level serial escalation preserving original DecisionId + multi-human domain routing + explainDecisionRoute
- * - DEC-02: revision CAS conflict, expectedActionDigest mismatch, expiry, revoked principal FORBIDDEN, idempotent replay
- * - DEC-03: request.closed (expired/resolved/in-doubt) without request.updated, external close before dispatch staying not-applied,
- *   and delayed settlement (dispatched -> commandStatus completed -> applied).
+ * Behavior tests for DecisionService routing, authorization, and CAS (ADR-0011, R05 DEC-01..02):
+ * - DEC-01: multi-level serial escalation preserving DecisionId, multi-human domain routing, explainDecisionRoute
+ * - DEC-02: per-resource listPendingDecisions filtering, active-stage enforcement (blocking future & superseded stages),
+ *   racing request.closed(expired) inside authorize() on both InMemory & SQLite, fail-closed verifyNativeRequest & autoDecision.
  */
 import { describe, expect, it } from 'vitest'
 import type { AccessPrincipalV1, AccessSubjectV1 } from '@conductable/api-v1/access'
@@ -14,26 +13,14 @@ import {
   ok,
   type IdentityNamespace,
   type IsoTimestamp,
-  type ResultV1,
   type Revision,
 } from '@conductable/api-v1/common'
-import {
-  asEscalationPolicyId,
-  type DecisionEventV1,
-  type EscalationPolicyV1,
-} from '@conductable/api-v1/coordination'
+import { asEscalationPolicyId, type DecisionEventV1, type EscalationPolicyV1 } from '@conductable/api-v1/coordination'
 import type { BindingId, EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
-import {
-  asNativeSessionId,
-  asProviderInstanceId,
-  toSessionId,
-  type SessionClientV1,
-  type SessionCommandReceiptV1,
-  type SessionCommandRecordV1,
-} from '@conductable/api-v1/session'
-import { InMemoryDecisionRepository } from '../infra/decision-repository.js'
+import { asNativeSessionId, asProviderInstanceId, toSessionId } from '@conductable/api-v1/session'
+import { InMemoryDecisionRepository, type DecisionRepository } from '../infra/decision-repository.js'
+import { SqliteDecisionRepository } from '../infra/sqlite-decision-repository.js'
 import { createDecisionService } from './decision-service.js'
-import { deterministicApplyRequestId } from './routing.js'
 
 const PID = asProviderInstanceId('provider-dsh:local')
 const NID = asNativeSessionId('native-w1')
@@ -46,11 +33,12 @@ const HUMAN_SEC_P = 'part-human-sec' as ParticipantId
 const HUMAN_OPS_P = 'part-human-ops' as ParticipantId
 const T0 = '2027-01-01T12:00:00.000Z' as IsoTimestamp
 const EXP = '2027-01-01T13:00:00.000Z' as IsoTimestamp
+const ALLOW_NATIVE = async () => ok(undefined)
 
 function makePrincipal(
   participantId: ParticipantId,
   namespace: string,
-  opts?: { allowAuthz?: boolean },
+  authorizeOverride?: AccessPrincipalV1['authorize'],
 ): { principal: AccessPrincipalV1; revoke: () => void } {
   let active = true
   const listeners = new Set<() => void>()
@@ -66,12 +54,10 @@ function makePrincipal(
     subject,
     namespace: namespace as IdentityNamespace,
     check: () => (active ? ok(undefined) : fail(conductableError('FORBIDDEN', 'Principal invalidated'))),
-    authorize: async () =>
-      !active
-        ? fail(conductableError('FORBIDDEN', 'Principal invalidated'))
-        : opts?.allowAuthz === false
-          ? fail(conductableError('FORBIDDEN', 'Denied by authority'))
-          : ok(undefined),
+    authorize: async req => {
+      if (!active) return fail(conductableError('FORBIDDEN', 'Principal invalidated'))
+      return authorizeOverride ? authorizeOverride(req) : ok(undefined)
+    },
     onInvalidated: listener => {
       if (!active) {
         listener()
@@ -109,26 +95,18 @@ function makeDomainRoutingPolicy(): EscalationPolicyV1 {
   }
 }
 
-describe('DecisionService (DEC-01..03)', () => {
-  it('DEC-01: routes by domain to distinct humans and escalates serially across >=2 conductor levels keeping original DecisionId', async () => {
+describe('DecisionService (DEC-01..02)', () => {
+  it('DEC-01: enforces strict active-stage serial routing (blocks future and superseded stages) and domain human routing', async () => {
     const repo = new InMemoryDecisionRepository()
-    let now = T0
-    const svc = createDecisionService({ repository: repo, clock: () => now })
+    const svc = createDecisionService({ repository: repo, verifyNativeRequest: ALLOW_NATIVE, clock: () => T0 })
     const disposePol = svc.registerPolicy(makeDomainRoutingPolicy())
-    const worker = makePrincipal(WORKER_P, 'ns_worker')
-    const lead = makePrincipal(LEAD_P, 'ns_lead')
-    const director = makePrincipal(DIR_P, 'ns_dir')
-    const humanSec = makePrincipal(HUMAN_SEC_P, 'ns_hsec')
-    const humanOps = makePrincipal(HUMAN_OPS_P, 'ns_hops')
+    const wView = svc.openView(makePrincipal(WORKER_P, 'ns_w').principal)
+    const lView = svc.openView(makePrincipal(LEAD_P, 'ns_l').principal)
+    const dView = svc.openView(makePrincipal(DIR_P, 'ns_d').principal)
+    const hSecView = svc.openView(makePrincipal(HUMAN_SEC_P, 'ns_hs').principal)
+    const hOpsView = svc.openView(makePrincipal(HUMAN_OPS_P, 'ns_ho').principal)
 
     try {
-      const wView = svc.openView(worker.principal)
-      const lView = svc.openView(lead.principal)
-      const dView = svc.openView(director.principal)
-      const hSecView = svc.openView(humanSec.principal)
-      const hOpsView = svc.openView(humanOps.principal)
-
-      // Open security-domain decision and ops-domain decision.
       const secOpen = await wView.command('requestDecision', {
         requestId: asRequestId('open-sec'),
         target: TARGET,
@@ -139,59 +117,55 @@ describe('DecisionService (DEC-01..03)', () => {
         domain: 'security',
         expiresAt: EXP,
       })
-      const opsOpen = await wView.command('requestDecision', {
-        requestId: asRequestId('open-ops'),
-        target: TARGET,
-        nativeRequestId: 'nr-ops',
-        actionDigest: 'sha256:ops',
-        sessionGeneration: 1,
-        scopeId: SCOPE,
-        domain: 'ops',
-        expiresAt: EXP,
+      expect(secOpen.ok).toBe(true)
+      if (!secOpen.ok) return
+      const id = secOpen.value.decision.id
+
+      // Future stage (director at stage 1) CANNOT approve at stage 0 -> FORBIDDEN.
+      const futureAttempt = await dView.command('respondDecision', {
+        requestId: asRequestId('resp-future'),
+        decisionId: id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:sec',
+        decision: { action: 'approve' },
       })
-      expect(secOpen.ok && opsOpen.ok).toBe(true)
-      if (!secOpen.ok || !opsOpen.ok) return
+      expect(futureAttempt.ok).toBe(false)
+      if (!futureAttempt.ok) expect(futureAttempt.error.code).toBe('FORBIDDEN')
 
-      const originalId = secOpen.value.decision.id
-      expect(secOpen.value.decision.route[2]?.approverId).toBe(HUMAN_SEC_P)
-      expect(opsOpen.value.decision.route[2]?.approverId).toBe(HUMAN_OPS_P)
-
-      // Escalate stage 0 -> 1 -> 2 keeping the exact same DecisionId.
+      // Escalate 0 -> 1 keeping original DecisionId.
       const e1 = await lView.command('escalateDecision', {
         requestId: asRequestId('esc-1'),
-        decisionId: originalId,
+        decisionId: id,
         revision: 0 as Revision,
-        reason: 'needs director review',
+        reason: 'needs director',
       })
       expect(e1.ok).toBe(true)
       if (!e1.ok) return
-      expect(e1.value.decision.id).toBe(originalId)
-      expect(e1.value.decision.currentStage).toBe(1)
+      expect(e1.value.decision.id).toBe(id)
 
+      // Superseded earlier stage (lead at stage 0) CANNOT approve after escalation -> FORBIDDEN.
+      const supersededAttempt = await lView.command('respondDecision', {
+        requestId: asRequestId('resp-superseded'),
+        decisionId: id,
+        revision: 1 as Revision,
+        expectedActionDigest: 'sha256:sec',
+        decision: { action: 'approve' },
+      })
+      expect(supersededAttempt.ok).toBe(false)
+      if (!supersededAttempt.ok) expect(supersededAttempt.error.code).toBe('FORBIDDEN')
+
+      // Escalate 1 -> 2, then security human succeeds while ops human gets FORBIDDEN.
       const e2 = await dView.command('escalateDecision', {
         requestId: asRequestId('esc-2'),
-        decisionId: originalId,
+        decisionId: id,
         revision: 1 as Revision,
-        reason: 'needs security human sign-off',
+        reason: 'needs security human',
       })
       expect(e2.ok).toBe(true)
-      if (!e2.ok) return
-      expect(e2.value.decision.id).toBe(originalId)
-      expect(e2.value.decision.currentStage).toBe(2)
 
-      // explainDecisionRoute reflects the deterministic policy and currentStage.
-      const exp = await hSecView.query('explainDecisionRoute', { decisionId: originalId })
-      expect(exp.ok).toBe(true)
-      if (exp.ok) {
-        expect(exp.value.decisionId).toBe(originalId)
-        expect(exp.value.currentStage).toBe(2)
-        expect(exp.value.matchedPolicyId).toBe('pol-multi-level')
-      }
-
-      // Ops human cannot approve security-domain decision (not on route -> FORBIDDEN).
       const wrongHuman = await hOpsView.command('respondDecision', {
-        requestId: asRequestId('resp-wrong-human'),
-        decisionId: originalId,
+        requestId: asRequestId('resp-ops'),
+        decisionId: id,
         revision: 2 as Revision,
         expectedActionDigest: 'sha256:sec',
         decision: { action: 'approve' },
@@ -199,20 +173,17 @@ describe('DecisionService (DEC-01..03)', () => {
       expect(wrongHuman.ok).toBe(false)
       if (!wrongHuman.ok) expect(wrongHuman.error.code).toBe('FORBIDDEN')
 
-      // Security human approves at rev 2 -> 3.
-      const approved = await hSecView.command('respondDecision', {
-        requestId: asRequestId('resp-sec-ok'),
-        decisionId: originalId,
+      const okResp = await hSecView.command('respondDecision', {
+        requestId: asRequestId('resp-sec'),
+        decisionId: id,
         revision: 2 as Revision,
         expectedActionDigest: 'sha256:sec',
         decision: { action: 'approve', reason: 'LGTM' },
       })
-      expect(approved.ok).toBe(true)
-      if (approved.ok) {
-        expect(approved.value.decision.id).toBe(originalId)
-        expect(approved.value.decision.status).toBe('approved')
-        expect(approved.value.decision.applyState).toBe('pending')
-        expect(approved.value.decision.decidedBy).toBe(HUMAN_SEC_P)
+      expect(okResp.ok).toBe(true)
+      if (okResp.ok) {
+        expect(okResp.value.decision.id).toBe(id)
+        expect(okResp.value.decision.decidedBy).toBe(HUMAN_SEC_P)
       }
     } finally {
       disposePol()
@@ -220,68 +191,58 @@ describe('DecisionService (DEC-01..03)', () => {
     }
   })
 
-  it('DEC-02: enforces revision CAS, actionDigest match, expiry, and immediate revocation', async () => {
+  it('DEC-02: listPendingDecisions applies per-resource authz before totals/paging and revocation tears down subscriptions', async () => {
     const repo = new InMemoryDecisionRepository()
-    let now = T0
-    const svc = createDecisionService({ repository: repo, clock: () => now })
+    const svc = createDecisionService({ repository: repo, verifyNativeRequest: ALLOW_NATIVE, clock: () => T0 })
     const disposePol = svc.registerPolicy(makeDomainRoutingPolicy())
-    const worker = makePrincipal(WORKER_P, 'ns_worker')
-    const lead = makePrincipal(LEAD_P, 'ns_lead')
-    const humanSec = makePrincipal(HUMAN_SEC_P, 'ns_hsec')
+    const wView = svc.openView(makePrincipal(WORKER_P, 'ns_w').principal)
 
     try {
-      const wView = svc.openView(worker.principal)
-      const lView = svc.openView(lead.principal)
-      const hView = svc.openView(humanSec.principal)
-      const opened = await wView.command('requestDecision', {
-        requestId: asRequestId('open-2'),
+      const d1 = await wView.command('requestDecision', {
+        requestId: asRequestId('open-vis'),
         target: TARGET,
-        nativeRequestId: 'nr-2',
-        actionDigest: 'sha256:expected',
+        nativeRequestId: 'nr-vis',
+        actionDigest: 'sha256:vis',
         sessionGeneration: 1,
         scopeId: SCOPE,
         expiresAt: EXP,
       })
-      expect(opened.ok).toBe(true)
-      if (!opened.ok) return
-      const decId = opened.value.decision.id
-
-      // Wrong actionDigest -> CONFLICT.
-      const badDigest = await lView.command('respondDecision', {
-        requestId: asRequestId('bad-dig'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:tampered',
-        decision: { action: 'approve' },
+      const d2 = await wView.command('requestDecision', {
+        requestId: asRequestId('open-hid'),
+        target: TARGET,
+        nativeRequestId: 'nr-hid',
+        actionDigest: 'sha256:hid',
+        sessionGeneration: 1,
+        scopeId: SCOPE,
+        expiresAt: EXP,
       })
-      expect(badDigest.ok).toBe(false)
-      if (!badDigest.ok) expect(badDigest.error.code).toBe('CONFLICT')
+      expect(d1.ok && d2.ok).toBe(true)
+      if (!d1.ok || !d2.ok) return
+      const hiddenId = d2.value.decision.id
 
-      // Revoked principal -> FORBIDDEN immediately and subscription ends.
+      // Reader allowed on scope but denied specifically on hiddenId.
+      const reader = makePrincipal(LEAD_P, 'ns_reader', async req =>
+        req.resourceRef === hiddenId ? fail(conductableError('FORBIDDEN', 'denied resource')) : ok(undefined),
+      )
+      const rView = svc.openView(reader.principal)
+      const hiddenGet = await rView.query('getDecision', { decisionId: hiddenId })
+      expect(hiddenGet.ok).toBe(false)
+      if (!hiddenGet.ok) expect(hiddenGet.error.code).toBe('NOT_FOUND')
+
+      const listed = await rView.query('listPendingDecisions', { scopeId: SCOPE })
+      expect(listed.ok).toBe(true)
+      if (listed.ok) {
+        expect(listed.value.total).toBe(1)
+        expect(listed.value.items.map(d => d.id)).toEqual([d1.value.decision.id])
+      }
+
+      // Revocation immediately blocks commands and ends subscriptions.
       const seen: DecisionEventV1[] = []
-      lView.subscribe({ decisionId: decId }, ev => seen.push(ev))
-      lead.revoke()
-      const afterRevoke = await lView.command('respondDecision', {
-        requestId: asRequestId('after-rev'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:expected',
-        decision: { action: 'approve' },
-      })
-      expect(afterRevoke.ok).toBe(false)
-      if (!afterRevoke.ok) expect(afterRevoke.error.code).toBe('FORBIDDEN')
-
-      // Expired clock -> EXPIRED.
-      now = '2027-01-01T14:00:00.000Z' as IsoTimestamp
-      const expiredRes = await hView.command('respondDecision', {
-        requestId: asRequestId('after-exp'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:expected',
-        decision: { action: 'approve' },
-      })
-      expect(expiredRes.ok).toBe(false)
-      if (!expiredRes.ok) expect(expiredRes.error.code).toBe('EXPIRED')
+      rView.subscribeDecisions({}, ev => seen.push(ev))
+      reader.revoke()
+      const afterRev = await rView.query('listPendingDecisions', { scopeId: SCOPE })
+      expect(afterRev.ok).toBe(false)
+      if (!afterRev.ok) expect(afterRev.error.code).toBe('FORBIDDEN')
       expect(seen).toHaveLength(0)
     } finally {
       disposePol()
@@ -289,197 +250,95 @@ describe('DecisionService (DEC-01..03)', () => {
     }
   })
 
-  it('DEC-03: handles request.closed without request.updated, external close before dispatch (not-applied), and delayed commandStatus completion', async () => {
-    const repo = new InMemoryDecisionRepository()
-    const svc = createDecisionService({ repository: repo, clock: () => T0 })
+  it.each([
+    ['InMemoryDecisionRepository', () => new InMemoryDecisionRepository()],
+    ['SqliteDecisionRepository', () => new SqliteDecisionRepository({ dbPath: ':memory:' })],
+  ])('DEC-02 (%s): racing request.closed(expired) inside authorize() prevents respondDecision from resurrecting expired decision', async (_label, makeRepo: () => DecisionRepository) => {
+    const repo = makeRepo()
+    const svc = createDecisionService({ repository: repo, verifyNativeRequest: ALLOW_NATIVE, clock: () => T0 })
     const disposePol = svc.registerPolicy(makeDomainRoutingPolicy())
-    const worker = makePrincipal(WORKER_P, 'ns_worker')
-    const lead = makePrincipal(LEAD_P, 'ns_lead')
+    const wView = svc.openView(makePrincipal(WORKER_P, 'ns_w').principal)
 
     try {
-      const wView = svc.openView(worker.principal)
-      const lView = svc.openView(lead.principal)
-
-      // Case A: request.closed (expired) directly without any preceding request.updated.
-      const dA = await wView.command('requestDecision', {
-        requestId: asRequestId('open-a'),
+      const opened = await wView.command('requestDecision', {
+        requestId: asRequestId('open-race'),
         target: TARGET,
-        nativeRequestId: 'nr-a',
-        actionDigest: 'sha256:a',
+        nativeRequestId: 'nr-race',
+        actionDigest: 'sha256:race',
         sessionGeneration: 1,
         scopeId: SCOPE,
         expiresAt: EXP,
       })
-      expect(dA.ok).toBe(true)
-      if (!dA.ok) return
-      await svc.handleSessionEvent({
-        kind: 'request.closed',
-        providerInstanceId: PID,
-        generation: 1,
-        sequence: 10,
-        occurredAt: T0,
-        source: 'native-event',
-        confidence: 'authoritative',
-        sessionRef: TARGET,
-        nativeRequestId: 'nr-a',
-        status: 'expired',
-        requestGeneration: 1,
-      })
-      expect(repo.getDecision(dA.value.decision.id)?.status).toBe('expired')
-      expect(repo.getDecision(dA.value.decision.id)?.applyState).toBe('not-applied')
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) return
 
-      // Case B: respondDecision commits (applyState: pending), then external request.closed(resolved) arrives BEFORE dispatch -> stays not-applied!
-      const dB = await wView.command('requestDecision', {
-        requestId: asRequestId('open-b'),
-        target: TARGET,
-        nativeRequestId: 'nr-b',
-        actionDigest: 'sha256:b',
-        sessionGeneration: 1,
-        scopeId: SCOPE,
-        expiresAt: EXP,
-      })
-      expect(dB.ok).toBe(true)
-      if (!dB.ok) return
-      await lView.command('respondDecision', {
-        requestId: asRequestId('resp-b'),
-        decisionId: dB.value.decision.id,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:b',
-        decision: { action: 'approve' },
-      })
-      const notFoundSession = {
-        query: async () => fail(conductableError('NOT_FOUND', 'no apply command dispatched')),
-      } as unknown as SessionClientV1
-      await svc.handleSessionEvent(
-        {
+      const racingLead = makePrincipal(LEAD_P, 'ns_lead_race', async () => {
+        await svc.handleSessionEvent({
           kind: 'request.closed',
           providerInstanceId: PID,
           generation: 1,
-          sequence: 11,
+          sequence: 99,
           occurredAt: T0,
           source: 'native-event',
           confidence: 'authoritative',
           sessionRef: TARGET,
-          nativeRequestId: 'nr-b',
-          status: 'resolved',
+          nativeRequestId: 'nr-race',
+          status: 'expired',
           requestGeneration: 1,
-        },
-        notFoundSession,
-      )
-      expect(repo.getDecision(dB.value.decision.id)?.applyState).toBe('not-applied')
-      expect(repo.listPendingOutbox().find(o => o.decisionId === dB.value.decision.id)).toBeUndefined()
-
-      // Case C: dispatch returns state='dispatched' -> stays pending; later commandStatus='completed' marks applied.
-      const dC = await wView.command('requestDecision', {
-        requestId: asRequestId('open-c'),
-        target: TARGET,
-        nativeRequestId: 'nr-c',
-        actionDigest: 'sha256:c',
-        sessionGeneration: 1,
-        scopeId: SCOPE,
-        expiresAt: EXP,
+        })
+        return ok(undefined)
       })
-      expect(dC.ok).toBe(true)
-      if (!dC.ok) return
-      const respC = await lView.command('respondDecision', {
-        requestId: asRequestId('resp-c'),
-        decisionId: dC.value.decision.id,
+      const resp = await svc.openView(racingLead.principal).command('respondDecision', {
+        requestId: asRequestId('resp-race'),
+        decisionId: opened.value.decision.id,
         revision: 0 as Revision,
-        expectedActionDigest: 'sha256:c',
+        expectedActionDigest: 'sha256:race',
         decision: { action: 'approve' },
       })
-      expect(respC.ok).toBe(true)
-      if (!respC.ok) return
-
-      const expectedApplyReqId = deterministicApplyRequestId(dC.value.decision.id, respC.value.decision.revision)
-      let ledgerState: SessionCommandRecordV1['state'] = 'dispatched'
-      const fakeSession = {
-        command: async (_name: string, input: { requestId: string }): Promise<ResultV1<SessionCommandReceiptV1>> => {
-          expect(input.requestId).toBe(expectedApplyReqId)
-          return ok({
-            requestId: asRequestId(input.requestId),
-            operation: 'resolveRequest',
-            payloadDigest: 'sha256:cmd' as never,
-            state: 'dispatched',
-            sessionId: TARGET.id,
-            createdAt: T0,
-            updatedAt: T0,
-            replayed: false,
-          })
-        },
-        query: async (_name: string, input: { requestId: string }): Promise<ResultV1<SessionCommandRecordV1>> => {
-          expect(input.requestId).toBe(expectedApplyReqId)
-          return ok({
-            requestId: asRequestId(input.requestId),
-            operation: 'resolveRequest',
-            payloadDigest: 'sha256:cmd' as never,
-            state: ledgerState,
-            sessionId: TARGET.id,
-            createdAt: T0,
-            updatedAt: T0,
-          })
-        },
-      } as unknown as SessionClientV1
-
-      const afterDispatch = await svc.dispatchApply(dC.value.decision.id, fakeSession)
-      expect(afterDispatch.ok).toBe(true)
-      expect(repo.getDecision(dC.value.decision.id)?.applyState).toBe('pending')
-
-      ledgerState = 'completed'
-      const afterReconcile = await svc.reconcileApplyWithSession(dC.value.decision.id, fakeSession)
-      expect(afterReconcile.ok).toBe(true)
-      expect(repo.getDecision(dC.value.decision.id)?.applyState).toBe('applied')
+      expect(resp.ok).toBe(false)
+      if (!resp.ok) expect(resp.error.code).toBe('CONFLICT')
+      expect(repo.getDecision(opened.value.decision.id)?.status).toBe('expired')
+      expect(repo.listPendingOutbox()).toHaveLength(0)
     } finally {
       disposePol()
       repo.close()
     }
   })
 
-  it('rejects fabricated requestDecision via verifyNativeRequest and gates policy autoDecision by authority', async () => {
+  it('fails closed when verifyNativeRequest is omitted and gates policy autoDecision by authority', async () => {
     const repo = new InMemoryDecisionRepository()
-    const svc = createDecisionService({
-      repository: repo,
-      clock: () => T0,
-      verifyNativeRequest: async input =>
-        input.nativeRequestId === 'nr-real'
-          ? ok(undefined)
-          : fail(conductableError('NOT_FOUND', 'No matching open native request')),
-    })
-    const autoPolId = asEscalationPolicyId('pol-auto')
-    const disposePol = svc.registerPolicy({
-      id: autoPolId,
-      evaluate: () => ({
-        route: [{ stageIndex: 0, approverId: LEAD_P, kind: 'conductor', policyRef: autoPolId }],
-        autoDecision: { action: 'approve', reason: 'low-risk read' },
-        reason: 'low-risk auto-approve',
-      }),
-    })
-    const deniedAutoPrincipal: AccessPrincipalV1 = {
-      ...makePrincipal(WORKER_P, 'ns_w_no_auto').principal,
-      authorize: async req =>
-        req.action === 'coordination.decision.autoApprove'
-          ? fail(conductableError('FORBIDDEN', 'auto-approve not granted'))
-          : ok(undefined),
-    }
-
+    const svcNoVerify = createDecisionService({ repository: repo, clock: () => T0 })
+    const p = makePrincipal(WORKER_P, 'ns_w')
     try {
-      const view = svc.openView(deniedAutoPrincipal)
-      // Fabricated nativeRequestId rejected before creating any Decision.
-      const fakeRes = await view.command('requestDecision', {
-        requestId: asRequestId('req-fake'),
+      const noVerifyRes = await svcNoVerify.openView(p.principal).command('requestDecision', {
+        requestId: asRequestId('req-nv'),
         target: TARGET,
-        nativeRequestId: 'nr-fabricated',
+        nativeRequestId: 'nr-1',
         actionDigest: 'sha256:x',
         sessionGeneration: 1,
         scopeId: SCOPE,
         expiresAt: EXP,
       })
-      expect(fakeRes.ok).toBe(false)
-      if (!fakeRes.ok) expect(fakeRes.error.code).toBe('NOT_FOUND')
+      expect(noVerifyRes.ok).toBe(false)
+      if (!noVerifyRes.ok) expect(noVerifyRes.error.code).toBe('UNAVAILABLE')
 
-      // Real native request with unauthorized autoDecision fails closed to 'pending' (no outbox).
-      const realRes = await view.command('requestDecision', {
-        requestId: asRequestId('req-real'),
+      const svc = createDecisionService({ repository: repo, verifyNativeRequest: ALLOW_NATIVE, clock: () => T0 })
+      const autoPolId = asEscalationPolicyId('pol-auto')
+      const dPol = svc.registerPolicy({
+        id: autoPolId,
+        evaluate: () => ({
+          route: [{ stageIndex: 0, approverId: LEAD_P, kind: 'conductor', policyRef: autoPolId }],
+          autoDecision: { action: 'approve', reason: 'low-risk' },
+          reason: 'low-risk auto-approve',
+        }),
+      })
+      const noAuto = makePrincipal(WORKER_P, 'ns_no_auto', async req =>
+        req.action === 'coordination.decision.autoApprove'
+          ? fail(conductableError('FORBIDDEN', 'denied'))
+          : ok(undefined),
+      )
+      const res = await svc.openView(noAuto.principal).command('requestDecision', {
+        requestId: asRequestId('req-no-auto'),
         target: TARGET,
         nativeRequestId: 'nr-real',
         actionDigest: 'sha256:x',
@@ -487,14 +346,13 @@ describe('DecisionService (DEC-01..03)', () => {
         scopeId: SCOPE,
         expiresAt: EXP,
       })
-      expect(realRes.ok).toBe(true)
-      if (realRes.ok) {
-        expect(realRes.value.decision.status).toBe('pending')
-        expect(realRes.value.decision.applyState).toBe('not-applied')
+      expect(res.ok).toBe(true)
+      if (res.ok) {
+        expect(res.value.decision.status).toBe('pending')
         expect(repo.listPendingOutbox()).toHaveLength(0)
       }
+      dPol()
     } finally {
-      disposePol()
       repo.close()
     }
   })

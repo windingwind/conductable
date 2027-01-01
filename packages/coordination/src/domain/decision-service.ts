@@ -1,7 +1,7 @@
 /**
  * Durable Decision service and approval-routing runtime (ADR-0007, ADR-0011, R05 DEC-01..03).
- * Enforces host-bound identity, caller-scoped idempotency, revision CAS, actionDigest binding,
- * strict `request.closed` handling, and `commandStatus`-verified apply state transitions.
+ * Enforces host-bound identity, per-resource read authz, active-stage serial routing,
+ * caller-scoped idempotency, transactional revision CAS, and fail-closed native-request verification.
  */
 import { randomUUID } from 'node:crypto'
 import type { AccessPrincipalV1 } from '@conductable/api-v1/access'
@@ -12,6 +12,7 @@ import {
   isConductableErrorV1,
   ok,
   toConductableError,
+  type Cursor,
   type Disposer,
   type IsoTimestamp,
   type PayloadDigest,
@@ -40,29 +41,15 @@ import {
 import type { ParticipantId } from '@conductable/api-v1/organization'
 import type { RuntimeEventV1, SessionClientV1 } from '@conductable/api-v1/session'
 import type { DecisionRepository } from '../infra/decision-repository.js'
+import {
+  computeResolveRequestDigest,
+  dispatchApplyForDecision,
+  handleSessionEventForDecisions,
+  reconcileApplyForDecision,
+  type BoundApplyContext,
+  type DecisionApplyRuntimeContext,
+} from './decision-apply.js'
 import { deterministicApplyRequestId, EscalationPolicyRegistry } from './routing.js'
-
-/** Live native-request verifier port preventing fabricated Decisions for absent/other-session requests. */
-export type NativeRequestVerifier = (input: {
-  readonly target: DecisionV1['target']
-  readonly nativeRequestId: string
-  readonly actionDigest: string
-  readonly sessionGeneration: number
-}) => Promise<ResultV1<void>>
-
-/** Configuration options for `createDecisionService`. */
-export interface DecisionServiceOptions {
-  /** Durable Decision repository (`SqliteDecisionRepository` in production, `InMemoryDecisionRepository` in tests). */
-  readonly repository: DecisionRepository
-  /** Optional live native-request verifier (recommended in production host wiring). */
-  readonly verifyNativeRequest?: NativeRequestVerifier
-  /** Optional injected wall-clock ISO timestamp source. */
-  readonly clock?: () => IsoTimestamp
-  /** Optional injected DecisionId generator. */
-  readonly idGenerator?: () => DecisionId
-  /** Optional warning logger for isolated subscriber failures. */
-  readonly warn?: (message: string) => void
-}
 
 /** Query names owned by the Decision slice on `CoordinationQueriesV1`. */
 export type DecisionQueryName = 'listPendingDecisions' | 'getDecision' | 'explainDecisionRoute'
@@ -88,7 +75,31 @@ export interface DecisionClientView {
     input: CoordinationCommandsV1[K]['input'],
   ): Promise<ResultV1<CoordinationCommandsV1[K]['output']>>
   /** Subscribes to authorized Decision events for the bound principal. */
-  subscribe(filter: DecisionEventFilterV1, listener: DecisionEventListenerV1): Disposer
+  subscribeDecisions(filter: DecisionEventFilterV1, listener: DecisionEventListenerV1): Disposer
+}
+
+/** Live native-request verifier port preventing fabricated Decisions for absent/other-session requests. */
+export type NativeRequestVerifier = (input: {
+  readonly target: DecisionV1['target']
+  readonly nativeRequestId: string
+  readonly actionDigest: string
+  readonly sessionGeneration: number
+}) => Promise<ResultV1<void>>
+
+/** Configuration options for `createDecisionService`. */
+export interface DecisionServiceOptions {
+  /** Durable Decision repository (`SqliteDecisionRepository` in production, `InMemoryDecisionRepository` in tests). */
+  readonly repository: DecisionRepository
+  /** Live native-request verifier; `requestDecision` fails closed (`UNAVAILABLE`) when omitted. */
+  readonly verifyNativeRequest?: NativeRequestVerifier
+  /** Optional session view resolver for same-principal `reconcileDecision` command execution. */
+  readonly resolveSessionClient?: (principal: AccessPrincipalV1) => SessionClientV1 | undefined
+  /** Optional injected wall-clock ISO timestamp source. */
+  readonly clock?: () => IsoTimestamp
+  /** Optional injected DecisionId generator. */
+  readonly idGenerator?: () => DecisionId
+  /** Optional warning logger for isolated subscriber failures. */
+  readonly warn?: (message: string) => void
 }
 
 /** Handle returned by `createDecisionService`. */
@@ -97,12 +108,12 @@ export interface DecisionServiceHandle {
   registerPolicy(policy: EscalationPolicyV1): Disposer
   /** Opens a bound `DecisionClientView` for `principal`. */
   openView(principal: AccessPrincipalV1): DecisionClientView
-  /** Reconciles incoming `RuntimeEventV1` (`request.updated`, `request.closed`) from `@conductable/session`. */
-  handleSessionEvent(event: RuntimeEventV1, sessionClient?: SessionClientV1): Promise<void>
-  /** Dispatches `session.command('resolveRequest', ...)` for a pending-apply Decision and updates `applyState`. */
-  dispatchApply(decisionId: DecisionId, sessionClient: SessionClientV1): Promise<ResultV1<DecisionV1>>
-  /** Confirms apply completion solely via `session.query('commandStatus', ...)` under the same principal. */
-  reconcileApplyWithSession(decisionId: DecisionId, sessionClient: SessionClientV1): Promise<ResultV1<DecisionV1>>
+  /** Reconciles incoming `RuntimeEventV1` (`request.closed`) from `@conductable/session`. */
+  handleSessionEvent(event: RuntimeEventV1, approver?: BoundApplyContext): Promise<void>
+  /** Dispatches `resolveRequest` for a pending-apply Decision after checking expiry and approver binding. */
+  dispatchApply(decisionId: DecisionId, approver: BoundApplyContext): Promise<ResultV1<DecisionV1>>
+  /** Confirms apply completion strictly via `commandStatus` under the approving principal. */
+  reconcileApplyWithSession(decisionId: DecisionId, approver: BoundApplyContext): Promise<ResultV1<DecisionV1>>
   /** Releases subscriptions and clears registered policies. */
   dispose(): void
 }
@@ -114,21 +125,14 @@ interface ActiveSub {
   readonly disposeInv: Disposer
 }
 
-function actorParticipantId(principal: AccessPrincipalV1): ParticipantId | undefined {
-  return principal.subject.participantId
+function actorParticipantId(principal: AccessPrincipalV1): ParticipantId {
+  return principal.subject.participantId ?? ('owner' as ParticipantId)
 }
 
-function isApproverOnRoute(principal: AccessPrincipalV1, decision: DecisionV1): boolean {
+function isActiveStageParticipant(principal: AccessPrincipalV1, decision: DecisionV1): boolean {
   if (principal.subject.kind === 'localOwner') return true
-  const pid = principal.subject.participantId
-  return decision.route.some(s => s.approverId === pid)
-}
-
-function canEscalate(principal: AccessPrincipalV1, decision: DecisionV1): boolean {
-  if (principal.subject.kind === 'localOwner') return true
-  const pid = principal.subject.participantId
   const activeStage = decision.route[decision.currentStage]
-  return activeStage?.approverId === pid || decision.route.some(s => s.approverId === pid)
+  return activeStage?.approverId === principal.subject.participantId
 }
 
 async function computeDigest(op: string, input: { readonly requestId: string }): Promise<ResultV1<PayloadDigest>> {
@@ -142,6 +146,7 @@ async function computeDigest(op: string, input: { readonly requestId: string }):
 class DecisionRuntime {
   private readonly repo: DecisionRepository
   private readonly verifyNativeRequest: NativeRequestVerifier | undefined
+  private readonly resolveSessionClient: ((principal: AccessPrincipalV1) => SessionClientV1 | undefined) | undefined
   private readonly clock: () => IsoTimestamp
   private readonly idGen: () => DecisionId
   private readonly warn: (msg: string) => void
@@ -152,9 +157,19 @@ class DecisionRuntime {
   constructor(options: DecisionServiceOptions) {
     this.repo = options.repository
     this.verifyNativeRequest = options.verifyNativeRequest
+    this.resolveSessionClient = options.resolveSessionClient
     this.clock = options.clock ?? (() => new Date().toISOString() as IsoTimestamp)
     this.idGen = options.idGenerator ?? (() => asDecisionId(`dec_${randomUUID()}`))
     this.warn = options.warn ?? (() => {})
+  }
+
+  private applyCtx(): DecisionApplyRuntimeContext {
+    return {
+      repo: this.repo,
+      clock: this.clock,
+      emit: (ev, scopeId) => this.emit(ev, scopeId),
+      nextBase: d => this.nextBase(d),
+    }
   }
 
   registerPolicy(policy: EscalationPolicyV1): Disposer {
@@ -171,8 +186,7 @@ class DecisionRuntime {
   }
 
   private async deliverToSub(sub: ActiveSub, event: DecisionEventV1, scopeId: DecisionV1['scopeId']): Promise<void> {
-    const valid = sub.principal.check()
-    if (!valid.ok) return
+    if (!sub.principal.check().ok) return
     const auth = await sub.principal.authorize({
       action: 'coordination.decision.read',
       scopeId,
@@ -207,22 +221,27 @@ class DecisionRuntime {
       if (name === 'listPendingDecisions') {
         const parsed = validateListPendingDecisionsQuery(input)
         if (!parsed.ok) return parsed
-        const auth = await principal.authorize({
-          action: 'coordination.decision.read',
-          ...(parsed.value.scopeId ? { scopeId: parsed.value.scopeId } : {}),
-        })
-        if (!auth.ok) return auth
-        return ok(this.repo.listDecisions(parsed.value)) as ResultV1<CoordinationQueriesV1[K]['output']>
+        const candidates = this.repo.listAllMatching(parsed.value)
+        const visible: DecisionV1[] = []
+        for (const d of candidates) {
+          const auth = await principal.authorize({ action: 'coordination.decision.read', scopeId: d.scopeId, resourceRef: d.id })
+          if (auth.ok) visible.push(d)
+        }
+        const offset = parsed.value.cursor ? Math.max(0, Number.parseInt(parsed.value.cursor, 10) || 0) : 0
+        const limit = parsed.value.limit ?? 50
+        const items = visible.slice(offset, offset + limit)
+        const nextOffset = offset + items.length
+        return ok({
+          items,
+          total: visible.length,
+          ...(nextOffset < visible.length ? { nextCursor: String(nextOffset) as Cursor } : {}),
+        }) as ResultV1<CoordinationQueriesV1[K]['output']>
       }
       const parsed = validateDecisionIdQuery(input, name)
       if (!parsed.ok) return parsed
       const dec = this.repo.getDecision(parsed.value.decisionId)
       if (!dec) return fail(conductableError('NOT_FOUND', `Decision not found: ${parsed.value.decisionId}`))
-      const auth = await principal.authorize({
-        action: 'coordination.decision.read',
-        scopeId: dec.scopeId,
-        resourceRef: dec.id,
-      })
+      const auth = await principal.authorize({ action: 'coordination.decision.read', scopeId: dec.scopeId, resourceRef: dec.id })
       if (!auth.ok) return fail(conductableError('NOT_FOUND', `Decision not found: ${parsed.value.decisionId}`))
       if (name === 'getDecision') return ok(dec) as ResultV1<CoordinationQueriesV1[K]['output']>
       const exp = this.repo.getRouteExplanation(dec.id)
@@ -252,7 +271,7 @@ class DecisionRuntime {
       }
     }
 
-    const subscribe = (filter: DecisionEventFilterV1, listener: DecisionEventListenerV1): Disposer => {
+    const subscribeDecisions = (filter: DecisionEventFilterV1, listener: DecisionEventListenerV1): Disposer => {
       if (!principal.check().ok) return () => {}
       let disposed = false
       const cleanup = (): void => {
@@ -261,17 +280,12 @@ class DecisionRuntime {
         this.subs.delete(sub)
         sub.disposeInv()
       }
-      const sub: ActiveSub = {
-        principal,
-        filter,
-        listener,
-        disposeInv: principal.onInvalidated(cleanup),
-      }
+      const sub: ActiveSub = { principal, filter, listener, disposeInv: principal.onInvalidated(cleanup) }
       this.subs.add(sub)
       return cleanup
     }
 
-    return { query, command, subscribe }
+    return { query, command, subscribeDecisions }
   }
 
   private async handleRequest(principal: AccessPrincipalV1, raw: unknown): Promise<ResultV1<DecisionCommandReceiptV1>> {
@@ -283,21 +297,22 @@ class DecisionRuntime {
     const cached = this.repo.lookupLedger(principal.namespace, v.requestId, digest.value)
     if (cached !== undefined) return cached
 
+    if (!this.verifyNativeRequest) {
+      return fail(conductableError('UNAVAILABLE', 'Native request verifier is not configured'))
+    }
     const auth = await principal.authorize({ action: 'coordination.decision.request', scopeId: v.scopeId, resourceRef: v.target.id })
     if (!auth.ok) return auth
-    if (this.verifyNativeRequest) {
-      const verified = await this.verifyNativeRequest({
-        target: v.target,
-        nativeRequestId: v.nativeRequestId,
-        actionDigest: v.actionDigest,
-        sessionGeneration: v.sessionGeneration,
-      })
-      if (!verified.ok) return verified
-    }
+    const verified = await this.verifyNativeRequest({
+      target: v.target,
+      nativeRequestId: v.nativeRequestId,
+      actionDigest: v.actionDigest,
+      sessionGeneration: v.sessionGeneration,
+    })
+    if (!verified.ok) return verified
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
-    const requester = actorParticipantId(principal) ?? ('local-owner' as ParticipantId)
+    const requester = actorParticipantId(principal)
     const id = this.idGen()
     let evaluated
     try {
@@ -349,20 +364,22 @@ class DecisionRuntime {
       ...(autoDecision ? { decidedBy: requester, decidedAt: now, decision: autoDecision } : {}),
     }
 
+    const autoApplyReqId = deterministicApplyRequestId(id, 0 as Revision)
+    const outbox = autoDecision
+      ? {
+          decisionId: id,
+          applyRequestId: autoApplyReqId,
+          approverNamespace: principal.namespace,
+          expectedPayloadDigest: await computeResolveRequestDigest(decision, autoApplyReqId),
+          dispatchable: true,
+          createdAt: now,
+        }
+      : undefined
     const res = this.repo.createDecisionAtomic({
       decision,
       explanation: evaluated.explanation,
       ledger: { namespace: principal.namespace, requestId: v.requestId, payloadDigest: digest.value },
-      ...(autoDecision
-        ? {
-            outbox: {
-              decisionId: id,
-              applyRequestId: deterministicApplyRequestId(id, 0 as Revision),
-              approverNamespace: principal.namespace,
-              createdAt: now,
-            },
-          }
-        : {}),
+      ...(outbox ? { outbox } : {}),
     })
     if (res.ok && !res.value.replayed && res.value.decision.id === id) {
       this.emit({ ...this.nextBase(res.value.decision), kind: 'decision.opened', decision: res.value.decision }, decision.scopeId)
@@ -379,16 +396,19 @@ class DecisionRuntime {
     const cached = this.repo.lookupLedger(principal.namespace, v.requestId, digest.value)
     if (cached !== undefined) return cached
 
-    const current = this.repo.getDecision(v.decisionId)
-    if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
-    if (!isApproverOnRoute(principal, current)) {
-      return fail(conductableError('FORBIDDEN', 'Principal is not an authorized approver on this Decision route'))
+    const preRead = this.repo.getDecision(v.decisionId)
+    if (!preRead) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
+    if (!isActiveStageParticipant(principal, preRead)) {
+      return fail(conductableError('FORBIDDEN', 'Principal is not the active stage approver for this Decision'))
     }
-    const auth = await principal.authorize({ action: 'coordination.decision.respond', scopeId: current.scopeId, resourceRef: current.id })
+    const auth = await principal.authorize({ action: 'coordination.decision.respond', scopeId: preRead.scopeId, resourceRef: preRead.id })
     if (!auth.ok) return auth
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
+    // Re-read after awaits so concurrent terminal transitions (e.g. request.closed) are observed before CAS.
+    const current = this.repo.getDecision(v.decisionId)
+    if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
     if (current.status !== 'pending') {
       return fail(conductableError('CONFLICT', `Decision '${current.id}' is already '${current.status}'`))
     }
@@ -399,10 +419,13 @@ class DecisionRuntime {
     if (current.actionDigest !== v.expectedActionDigest) {
       return fail(conductableError('CONFLICT', 'Decision expectedActionDigest mismatch'))
     }
+    if (!isActiveStageParticipant(principal, current)) {
+      return fail(conductableError('FORBIDDEN', 'Principal is not the active stage approver for this Decision'))
+    }
 
     const nextRev = (current.revision + 1) as Revision
     const nextStatus = v.decision.action === 'deny' ? 'denied' : 'approved'
-    const decidedBy = actorParticipantId(principal) ?? ('local-owner' as ParticipantId)
+    const decidedBy = actorParticipantId(principal)
     const next: DecisionV1 = {
       ...current,
       revision: nextRev,
@@ -413,6 +436,8 @@ class DecisionRuntime {
       decidedAt: now,
       decision: v.decision,
     }
+    const applyRequestId = deterministicApplyRequestId(current.id, nextRev)
+    const expectedPayloadDigest = await computeResolveRequestDigest(next, applyRequestId)
     const res = this.repo.updateDecisionCasAtomic({
       decisionId: current.id,
       expectedRevision: v.revision,
@@ -420,8 +445,10 @@ class DecisionRuntime {
       ledger: { namespace: principal.namespace, requestId: v.requestId, payloadDigest: digest.value },
       outbox: {
         decisionId: current.id,
-        applyRequestId: deterministicApplyRequestId(current.id, nextRev),
+        applyRequestId,
         approverNamespace: principal.namespace,
+        expectedPayloadDigest,
+        dispatchable: true,
         createdAt: now,
       },
     })
@@ -440,16 +467,18 @@ class DecisionRuntime {
     const cached = this.repo.lookupLedger(principal.namespace, v.requestId, digest.value)
     if (cached !== undefined) return cached
 
-    const current = this.repo.getDecision(v.decisionId)
-    if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
-    if (!canEscalate(principal, current)) {
-      return fail(conductableError('FORBIDDEN', 'Principal cannot escalate this Decision'))
+    const preRead = this.repo.getDecision(v.decisionId)
+    if (!preRead) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
+    if (!isActiveStageParticipant(principal, preRead)) {
+      return fail(conductableError('FORBIDDEN', 'Principal is not the active stage approver for this Decision'))
     }
-    const auth = await principal.authorize({ action: 'coordination.decision.escalate', scopeId: current.scopeId, resourceRef: current.id })
+    const auth = await principal.authorize({ action: 'coordination.decision.escalate', scopeId: preRead.scopeId, resourceRef: preRead.id })
     if (!auth.ok) return auth
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
+    const current = this.repo.getDecision(v.decisionId)
+    if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
     if (current.status !== 'pending') {
       return fail(conductableError('CONFLICT', `Decision '${current.id}' is not pending`))
     }
@@ -519,120 +548,40 @@ class DecisionRuntime {
   private async handleReconcileCommand(principal: AccessPrincipalV1, raw: unknown): Promise<ResultV1<DecisionCommandReceiptV1>> {
     const parsed = validateReconcileDecisionInput(raw)
     if (!parsed.ok) return parsed
-    const current = this.repo.getDecision(parsed.value.decisionId)
-    if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${parsed.value.decisionId}`))
+    const v = parsed.value
+    const digest = await computeDigest('reconcileDecision', v)
+    if (!digest.ok) return digest
+    const cached = this.repo.lookupLedger(principal.namespace, v.requestId, digest.value)
+    if (cached !== undefined) return cached
+
+    const current = this.repo.getDecision(v.decisionId)
+    if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
     const auth = await principal.authorize({ action: 'coordination.decision.reconcile', scopeId: current.scopeId, resourceRef: current.id })
     if (!auth.ok) return auth
-    return ok({ decision: current, replayed: false })
-  }
+    const stillValid = principal.check()
+    if (!stillValid.ok) return stillValid
 
-  async handleSessionEvent(event: RuntimeEventV1, sessionClient?: SessionClientV1): Promise<void> {
-    if (event.kind !== 'request.closed') return
-    const all = [
-      ...this.repo.listDecisions({ status: 'pending', limit: 500 }).items,
-      ...this.repo.listDecisions({ status: 'approved', limit: 500 }).items,
-      ...this.repo.listDecisions({ status: 'denied', limit: 500 }).items,
-    ]
-    const matched = all.filter(
-      d =>
-        d.target.id === event.sessionRef.id &&
-        d.nativeRequestId === event.nativeRequestId &&
-        d.sessionGeneration === event.requestGeneration,
+    const session = this.resolveSessionClient?.(principal)
+    if (session && this.repo.getApplyCorrelation(current.id)) {
+      const reconciled = await reconcileApplyForDecision(this.applyCtx(), current.id, { principal, session })
+      if (!reconciled.ok) return reconciled
+    }
+    return this.repo.recordLedgerAtomic(
+      { namespace: principal.namespace, requestId: v.requestId, payloadDigest: digest.value },
+      current.id,
     )
-    const now = this.clock()
-    for (const dec of matched) {
-      if (event.status === 'expired') {
-        const updated = this.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, 'expired')
-        if (updated) this.emit({ ...this.nextBase(updated), kind: 'decision.expired', reason: 'native request expired' }, updated.scopeId)
-      } else if (event.status === 'in-doubt') {
-        const updated = this.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now)
-        if (updated) this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
-      } else if (event.status === 'resolved') {
-        // Never mark 'applied' from request.closed alone: stop redispatch and reconcile via commandStatus.
-        if (sessionClient) {
-          await this.reconcileApplyWithSession(dec.id, sessionClient)
-        } else if (dec.status === 'pending') {
-          this.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, 'expired')
-        }
-      }
-    }
   }
 
-  async dispatchApply(decisionId: DecisionId, sessionClient: SessionClientV1): Promise<ResultV1<DecisionV1>> {
-    const dec = this.repo.getDecision(decisionId)
-    if (!dec) return fail(conductableError('NOT_FOUND', `Decision not found: ${decisionId}`))
-    if (dec.applyState !== 'pending' || !dec.decision) return ok(dec)
-
-    const applyRequestId = deterministicApplyRequestId(dec.id, dec.revision)
-    const res = await sessionClient.command('resolveRequest', {
-      sessionId: dec.target.id,
-      requestId: applyRequestId,
-      nativeRequestId: dec.nativeRequestId,
-      actionDigest: dec.actionDigest,
-      generation: dec.sessionGeneration,
-      decision: dec.decision,
-    })
-    const now = this.clock()
-    if (!res.ok) {
-      if (res.error.code === 'IN_DOUBT') {
-        const updated = this.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now) ?? dec
-        this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
-        return ok(updated)
-      }
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, 'expired') ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.expired', reason: res.error.message }, updated.scopeId)
-      return ok(updated)
-    }
-    // Map by SessionCommandReceiptV1.state: reserved/dispatched stay pending; only completed marks applied.
-    if (res.value.state === 'completed') {
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'applied', now) ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'applied' }, updated.scopeId)
-      return ok(updated)
-    }
-    if (res.value.state === 'in-doubt') {
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now) ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
-      return ok(updated)
-    }
-    if (res.value.state === 'failed') {
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, 'expired') ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.expired', reason: 'resolveRequest failed' }, updated.scopeId)
-      return ok(updated)
-    }
-    return ok(dec)
+  handleSessionEvent(event: RuntimeEventV1, approver?: BoundApplyContext): Promise<void> {
+    return handleSessionEventForDecisions(this.applyCtx(), event, approver)
   }
 
-  async reconcileApplyWithSession(decisionId: DecisionId, sessionClient: SessionClientV1): Promise<ResultV1<DecisionV1>> {
-    const dec = this.repo.getDecision(decisionId)
-    if (!dec) return fail(conductableError('NOT_FOUND', `Decision not found: ${decisionId}`))
-    const applyRequestId = deterministicApplyRequestId(dec.id, dec.revision)
-    const statusRes = await sessionClient.query('commandStatus', { requestId: applyRequestId })
-    const now = this.clock()
-    if (!statusRes.ok) {
-      if (statusRes.error.code === 'NOT_FOUND') {
-        const updated = this.repo.updateApplyStateAtomic(dec.id, 'not-applied', now) ?? dec
-        this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
-        return ok(updated)
-      }
-      return statusRes
-    }
-    const st = statusRes.value.state
-    if (st === 'completed') {
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'applied', now) ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'applied' }, updated.scopeId)
-      return ok(updated)
-    }
-    if (st === 'in-doubt') {
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now) ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
-      return ok(updated)
-    }
-    if (st === 'failed') {
-      const updated = this.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, 'expired') ?? dec
-      this.emit({ ...this.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
-      return ok(updated)
-    }
-    return ok(dec)
+  dispatchApply(decisionId: DecisionId, approver: BoundApplyContext): Promise<ResultV1<DecisionV1>> {
+    return dispatchApplyForDecision(this.applyCtx(), decisionId, approver)
+  }
+
+  reconcileApplyWithSession(decisionId: DecisionId, approver: BoundApplyContext): Promise<ResultV1<DecisionV1>> {
+    return reconcileApplyForDecision(this.applyCtx(), decisionId, approver)
   }
 
   dispose(): void {
@@ -648,9 +597,9 @@ export function createDecisionService(options: DecisionServiceOptions): Decision
   return {
     registerPolicy: policy => runtime.registerPolicy(policy),
     openView: principal => runtime.openView(principal),
-    handleSessionEvent: (event, sessionClient) => runtime.handleSessionEvent(event, sessionClient),
-    dispatchApply: (decisionId, sessionClient) => runtime.dispatchApply(decisionId, sessionClient),
-    reconcileApplyWithSession: (decisionId, sessionClient) => runtime.reconcileApplyWithSession(decisionId, sessionClient),
+    handleSessionEvent: (event, approver) => runtime.handleSessionEvent(event, approver),
+    dispatchApply: (decisionId, approver) => runtime.dispatchApply(decisionId, approver),
+    reconcileApplyWithSession: (decisionId, approver) => runtime.reconcileApplyWithSession(decisionId, approver),
     dispose: () => runtime.dispose(),
   }
 }

@@ -1,0 +1,247 @@
+/**
+ * Native-request apply dispatch, `request.closed` handling, and `commandStatus`-verified
+ * settlement reconciliation for Decisions (ADR-0011 §§2, 4, 5; R05 DEC-03).
+ */
+import type { AccessPrincipalV1 } from '@conductable/api-v1/access'
+import {
+  commandPayloadDigest,
+  conductableError,
+  fail,
+  ok,
+  type IsoTimestamp,
+  type PayloadDigest,
+  type RequestId,
+  type ResultV1,
+} from '@conductable/api-v1/common'
+import type { DecisionEventV1, DecisionId, DecisionV1 } from '@conductable/api-v1/coordination'
+import type { RuntimeEventV1, SessionClientCommandsV1, SessionClientV1 } from '@conductable/api-v1/session'
+import type { DecisionRepository } from '../infra/decision-repository.js'
+
+/** Bound principal + session view pair used for approver-authenticated apply and reconciliation. */
+export interface BoundApplyContext {
+  /** Principal of the approving identity; verified against the recorded `approverNamespace` and `check()`. */
+  readonly principal: AccessPrincipalV1
+  /** Session view bound to the same principal. */
+  readonly session: SessionClientV1
+}
+
+/** Internal runtime hooks passed into apply/reconciliation handlers. */
+export interface DecisionApplyRuntimeContext {
+  /** Durable Decision repository. */
+  readonly repo: DecisionRepository
+  /** Injected wall-clock timestamp source. */
+  readonly clock: () => IsoTimestamp
+  /** Emits a Decision event to authorized subscribers. */
+  readonly emit: (event: DecisionEventV1, scopeId: DecisionV1['scopeId']) => void
+  /** Builds the shared event envelope for `decision`. */
+  readonly nextBase: (decision: DecisionV1) => {
+    readonly source: string
+    readonly sequence: number
+    readonly occurredAt: IsoTimestamp
+    readonly decisionId: DecisionId
+    readonly revision: DecisionV1['revision']
+  }
+}
+
+/** Builds the canonical `resolveRequest` command input for a decided Decision. */
+export function buildResolveRequestInput(
+  decision: DecisionV1,
+  applyRequestId: RequestId,
+): SessionClientCommandsV1['resolveRequest']['input'] {
+  if (!decision.decision) {
+    throw conductableError('INVALID', `Decision '${decision.id}' has no decision payload`)
+  }
+  return {
+    sessionId: decision.target.id,
+    requestId: applyRequestId,
+    nativeRequestId: decision.nativeRequestId,
+    actionDigest: decision.actionDigest,
+    generation: decision.sessionGeneration,
+    decision: decision.decision,
+  }
+}
+
+/** Computes the canonical payload digest matching `SessionClientV1.command('resolveRequest', ...)`. */
+export async function computeResolveRequestDigest(
+  decision: DecisionV1,
+  applyRequestId: RequestId,
+): Promise<PayloadDigest> {
+  return commandPayloadDigest('resolveRequest', buildResolveRequestInput(decision, applyRequestId))
+}
+
+/** Handles incoming session `request.closed` events without pagination truncation. */
+export async function handleSessionEventForDecisions(
+  ctx: DecisionApplyRuntimeContext,
+  event: RuntimeEventV1,
+  approver?: BoundApplyContext,
+): Promise<void> {
+  if (event.kind !== 'request.closed') return
+  const matched = ctx.repo.findBySessionNativeRequest(
+    event.sessionRef.id,
+    event.nativeRequestId,
+    event.requestGeneration,
+  )
+  const now = ctx.clock()
+  for (const dec of matched) {
+    if (event.status === 'expired') {
+      const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, {
+        status: 'expired',
+        fenceDispatch: true,
+      })
+      if (updated) {
+        ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: 'native request expired' }, updated.scopeId)
+      }
+      continue
+    }
+    if (event.status === 'in-doubt') {
+      const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now, { fenceDispatch: true })
+      if (updated) {
+        ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
+      }
+      continue
+    }
+    // status === 'resolved': never mark 'applied' directly; fence further responses and dispatch immediately.
+    if (dec.status === 'pending') {
+      const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, {
+        status: 'expired',
+        fenceDispatch: true,
+      })
+      if (updated) {
+        ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: 'native request resolved externally' }, updated.scopeId)
+      }
+      continue
+    }
+    if (dec.applyState === 'pending') {
+      if (approver) {
+        ctx.repo.updateApplyStateAtomic(dec.id, 'pending', now, { fenceDispatch: true })
+        await reconcileApplyForDecision(ctx, dec.id, approver)
+      } else {
+        const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now, { fenceDispatch: true })
+        if (updated) {
+          ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
+        }
+      }
+    }
+  }
+}
+
+/** Dispatches `resolveRequest` for a pending-apply Decision after checking expiry and approver binding validity. */
+export async function dispatchApplyForDecision(
+  ctx: DecisionApplyRuntimeContext,
+  decisionId: DecisionId,
+  approver: BoundApplyContext,
+): Promise<ResultV1<DecisionV1>> {
+  const dec = ctx.repo.getDecision(decisionId)
+  if (!dec) return fail(conductableError('NOT_FOUND', `Decision not found: ${decisionId}`))
+  const corr = ctx.repo.getApplyCorrelation(decisionId)
+  if (!corr || !corr.dispatchable || dec.applyState !== 'pending' || !dec.decision) return ok(dec)
+
+  const now = ctx.clock()
+  if (Date.parse(dec.expiresAt) <= Date.parse(now)) {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, {
+      status: 'expired',
+      fenceDispatch: true,
+    }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: 'decision expired before apply dispatch' }, updated.scopeId)
+    return ok(updated)
+  }
+  if (approver.principal.namespace !== corr.approverNamespace) {
+    return fail(conductableError('FORBIDDEN', 'Apply session binding does not match approving principal namespace'))
+  }
+  const bindingCheck = approver.principal.check()
+  if (!bindingCheck.ok) {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, { fenceDispatch: true }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
+    return bindingCheck
+  }
+
+  const res = await approver.session.command('resolveRequest', buildResolveRequestInput(dec, corr.applyRequestId))
+  const after = ctx.clock()
+  if (!res.ok) {
+    if (res.error.code === 'IN_DOUBT') {
+      const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'in-doubt', after, { fenceDispatch: true }) ?? dec
+      ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
+      return ok(updated)
+    }
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', after, {
+      status: 'expired',
+      fenceDispatch: true,
+    }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: res.error.message }, updated.scopeId)
+    return ok(updated)
+  }
+  if (res.value.state === 'completed') {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'applied', after, { fenceDispatch: true }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'applied' }, updated.scopeId)
+    return ok(updated)
+  }
+  if (res.value.state === 'in-doubt') {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'in-doubt', after, { fenceDispatch: true }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
+    return ok(updated)
+  }
+  if (res.value.state === 'failed') {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', after, {
+      status: 'expired',
+      fenceDispatch: true,
+    }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: 'resolveRequest failed' }, updated.scopeId)
+    return ok(updated)
+  }
+  return ok(dec)
+}
+
+/** Confirms apply completion strictly via `commandStatus` under the approving principal with full correlation checks. */
+export async function reconcileApplyForDecision(
+  ctx: DecisionApplyRuntimeContext,
+  decisionId: DecisionId,
+  approver: BoundApplyContext,
+): Promise<ResultV1<DecisionV1>> {
+  const dec = ctx.repo.getDecision(decisionId)
+  if (!dec) return fail(conductableError('NOT_FOUND', `Decision not found: ${decisionId}`))
+  const corr = ctx.repo.getApplyCorrelation(decisionId)
+  if (!corr) return ok(dec)
+  if (approver.principal.namespace !== corr.approverNamespace) {
+    return fail(conductableError('FORBIDDEN', 'Reconciliation principal does not match approving principal namespace'))
+  }
+  const bindingCheck = approver.principal.check()
+  if (!bindingCheck.ok) return bindingCheck
+
+  const statusRes = await approver.session.query('commandStatus', { requestId: corr.applyRequestId })
+  const now = ctx.clock()
+  if (!statusRes.ok) {
+    if (statusRes.error.code === 'NOT_FOUND') {
+      const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, { fenceDispatch: true }) ?? dec
+      ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
+      return ok(updated)
+    }
+    return statusRes
+  }
+  const rec = statusRes.value
+  if (
+    rec.operation !== 'resolveRequest' ||
+    rec.sessionId !== dec.target.id ||
+    rec.payloadDigest !== corr.expectedPayloadDigest
+  ) {
+    return fail(conductableError('CONFLICT', 'Session commandStatus record does not match apply correlation'))
+  }
+  if (rec.state === 'completed') {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'applied', now, { fenceDispatch: true }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'applied' }, updated.scopeId)
+    return ok(updated)
+  }
+  if (rec.state === 'in-doubt') {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'in-doubt', now, { fenceDispatch: true }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'in-doubt' }, updated.scopeId)
+    return ok(updated)
+  }
+  if (rec.state === 'failed') {
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, {
+      status: 'expired',
+      fenceDispatch: true,
+    }) ?? dec
+    ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
+    return ok(updated)
+  }
+  return ok(dec)
+}

@@ -19,6 +19,7 @@ import {
   type PayloadDigest,
   type RequestId,
   type ResultV1,
+  type Revision,
 } from '@conductable/api-v1/common'
 import type {
   DecisionApplyState,
@@ -31,6 +32,7 @@ import type {
 import type { SessionId } from '@conductable/api-v1/session'
 import type {
   CreateDecisionAtomicInput,
+  DecisionLedgerWrite,
   DecisionOutboxEntry,
   DecisionRepository,
   ListDecisionsFilter,
@@ -75,6 +77,8 @@ function initSchema(db: DatabaseSync): void {
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_native_req
         ON decisions (session_id, native_request_id, session_generation, action_digest);
+      CREATE INDEX IF NOT EXISTS idx_decisions_session_native
+        ON decisions (session_id, native_request_id, session_generation);
       CREATE TABLE IF NOT EXISTS decision_explanations (
         decision_id TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL
@@ -90,11 +94,33 @@ function initSchema(db: DatabaseSync): void {
         decision_id TEXT PRIMARY KEY,
         apply_request_id TEXT NOT NULL,
         approver_namespace TEXT NOT NULL,
+        expected_payload_digest TEXT NOT NULL,
+        dispatchable INTEGER NOT NULL,
         created_at TEXT NOT NULL
       ) STRICT;
       PRAGMA user_version = ${DECISION_SCHEMA_VERSION};
       COMMIT;
     `)
+  }
+}
+
+interface OutboxRow {
+  decision_id: string
+  apply_request_id: string
+  approver_namespace: string
+  expected_payload_digest: string
+  dispatchable: number
+  created_at: string
+}
+
+function rowToOutbox(r: OutboxRow): DecisionOutboxEntry {
+  return {
+    decisionId: r.decision_id as DecisionId,
+    applyRequestId: r.apply_request_id as RequestId,
+    approverNamespace: r.approver_namespace as IdentityNamespace,
+    expectedPayloadDigest: r.expected_payload_digest as PayloadDigest,
+    dispatchable: r.dispatchable === 1,
+    createdAt: r.created_at as IsoTimestamp,
   }
 }
 
@@ -168,7 +194,24 @@ export class SqliteDecisionRepository implements DecisionRepository {
     }
   }
 
-  listDecisions(filter: ListDecisionsFilter): PageV1<DecisionV1> {
+  findBySessionNativeRequest(
+    sessionId: SessionId,
+    nativeRequestId: string,
+    sessionGeneration: number,
+  ): readonly DecisionV1[] {
+    try {
+      const rows = this.db
+        .prepare(
+          'SELECT payload_json FROM decisions WHERE session_id = ? AND native_request_id = ? AND session_generation = ?',
+        )
+        .all(sessionId, nativeRequestId, sessionGeneration) as Array<{ payload_json: string }>
+      return rows.map(r => JSON.parse(r.payload_json) as DecisionV1)
+    } catch (err) {
+      throw mapStorageError('findBySessionNativeRequest', err)
+    }
+  }
+
+  listAllMatching(filter: Pick<ListDecisionsFilter, 'scopeId' | 'approverId' | 'status'>): readonly DecisionV1[] {
     try {
       const status = filter.status ?? 'pending'
       const rows = (
@@ -180,20 +223,24 @@ export class SqliteDecisionRepository implements DecisionRepository {
               .prepare('SELECT payload_json FROM decisions WHERE status = ? ORDER BY updated_at DESC, decision_id ASC')
               .all(status)
       ) as Array<{ payload_json: string }>
-      const all = rows
+      return rows
         .map(r => JSON.parse(r.payload_json) as DecisionV1)
         .filter(d => filter.approverId === undefined || d.route.some(s => s.approverId === filter.approverId))
-      const offset = filter.cursor ? Math.max(0, Number.parseInt(filter.cursor, 10) || 0) : 0
-      const limit = filter.limit ?? 50
-      const items = all.slice(offset, offset + limit)
-      const nextOffset = offset + items.length
-      return {
-        items,
-        total: all.length,
-        ...(nextOffset < all.length ? { nextCursor: String(nextOffset) as Cursor } : {}),
-      }
     } catch (err) {
-      throw mapStorageError('listDecisions', err)
+      throw mapStorageError('listAllMatching', err)
+    }
+  }
+
+  listDecisions(filter: ListDecisionsFilter): PageV1<DecisionV1> {
+    const all = this.listAllMatching(filter)
+    const offset = filter.cursor ? Math.max(0, Number.parseInt(filter.cursor, 10) || 0) : 0
+    const limit = filter.limit ?? 50
+    const items = all.slice(offset, offset + limit)
+    const nextOffset = offset + items.length
+    return {
+      items,
+      total: all.length,
+      ...(nextOffset < all.length ? { nextCursor: String(nextOffset) as Cursor } : {}),
     }
   }
 
@@ -205,6 +252,19 @@ export class SqliteDecisionRepository implements DecisionRepository {
       return row ? (JSON.parse(row.payload_json) as DecisionRouteExplanationV1) : undefined
     } catch (err) {
       throw mapStorageError('getRouteExplanation', err)
+    }
+  }
+
+  getApplyCorrelation(decisionId: DecisionId): DecisionOutboxEntry | undefined {
+    try {
+      const row = this.db
+        .prepare(
+          'SELECT decision_id, apply_request_id, approver_namespace, expected_payload_digest, dispatchable, created_at FROM decision_outbox WHERE decision_id = ?',
+        )
+        .get(decisionId) as OutboxRow | undefined
+      return row ? rowToOutbox(row) : undefined
+    } catch (err) {
+      throw mapStorageError('getApplyCorrelation', err)
     }
   }
 
@@ -235,6 +295,36 @@ export class SqliteDecisionRepository implements DecisionRepository {
     } catch (err) {
       throw mapStorageError('lookupLedger', err)
     }
+  }
+
+  recordLedgerAtomic(ledger: DecisionLedgerWrite, decisionId: DecisionId): ResultV1<DecisionCommandReceiptV1> {
+    return this.runTx('recordLedgerAtomic', () => {
+      const hit = this.lookupLedgerInTx(ledger.namespace, ledger.requestId, ledger.payloadDigest)
+      if (hit !== undefined) return hit
+      const decision = this.getDecision(decisionId)
+      if (!decision) return fail(conductableError('NOT_FOUND', `Decision not found: ${decisionId}`))
+      this.db
+        .prepare('INSERT INTO decision_ledger (namespace, request_id, payload_digest, decision_id) VALUES (?, ?, ?, ?)')
+        .run(ledger.namespace, ledger.requestId, ledger.payloadDigest, decisionId)
+      return ok({ decision, replayed: false })
+    })
+  }
+
+  private upsertOutboxInTx(outbox: DecisionOutboxEntry): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO decision_outbox
+          (decision_id, apply_request_id, approver_namespace, expected_payload_digest, dispatchable, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        outbox.decisionId,
+        outbox.applyRequestId,
+        outbox.approverNamespace,
+        outbox.expectedPayloadDigest,
+        outbox.dispatchable ? 1 : 0,
+        outbox.createdAt,
+      )
   }
 
   createDecisionAtomic(input: CreateDecisionAtomicInput): ResultV1<DecisionCommandReceiptV1> {
@@ -278,14 +368,7 @@ export class SqliteDecisionRepository implements DecisionRepository {
       this.db
         .prepare('INSERT INTO decision_ledger (namespace, request_id, payload_digest, decision_id) VALUES (?, ?, ?, ?)')
         .run(input.ledger.namespace, input.ledger.requestId, input.ledger.payloadDigest, input.decision.id)
-      if (input.outbox) {
-        this.db
-          .prepare(
-            `INSERT OR REPLACE INTO decision_outbox (decision_id, apply_request_id, approver_namespace, created_at)
-             VALUES (?, ?, ?, ?)`,
-          )
-          .run(input.outbox.decisionId, input.outbox.applyRequestId, input.outbox.approverNamespace, input.outbox.createdAt)
-      }
+      if (input.outbox) this.upsertOutboxInTx(input.outbox)
       return ok({ decision: input.decision, replayed: false })
     })
   }
@@ -296,11 +379,14 @@ export class SqliteDecisionRepository implements DecisionRepository {
       if (hit !== undefined) return hit
       const current = this.getDecision(input.decisionId)
       if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${input.decisionId}`))
+      if (current.status !== 'pending') {
+        return fail(conductableError('CONFLICT', `Decision '${input.decisionId}' is already '${current.status}'`))
+      }
       const updated = this.db
         .prepare(
           `UPDATE decisions
              SET status = ?, apply_state = ?, revision = ?, payload_json = ?, updated_at = ?
-           WHERE decision_id = ? AND revision = ?`,
+           WHERE decision_id = ? AND revision = ? AND status = 'pending'`,
         )
         .run(
           input.next.status,
@@ -317,14 +403,7 @@ export class SqliteDecisionRepository implements DecisionRepository {
       this.db
         .prepare('INSERT INTO decision_ledger (namespace, request_id, payload_digest, decision_id) VALUES (?, ?, ?, ?)')
         .run(input.ledger.namespace, input.ledger.requestId, input.ledger.payloadDigest, input.decisionId)
-      if (input.outbox) {
-        this.db
-          .prepare(
-            `INSERT OR REPLACE INTO decision_outbox (decision_id, apply_request_id, approver_namespace, created_at)
-             VALUES (?, ?, ?, ?)`,
-          )
-          .run(input.outbox.decisionId, input.outbox.applyRequestId, input.outbox.approverNamespace, input.outbox.createdAt)
-      }
+      if (input.outbox) this.upsertOutboxInTx(input.outbox)
       return ok({ decision: input.next, replayed: false })
     })
   }
@@ -333,22 +412,25 @@ export class SqliteDecisionRepository implements DecisionRepository {
     decisionId: DecisionId,
     applyState: DecisionApplyState,
     updatedAt: IsoTimestamp,
-    status?: DecisionStatus,
+    options?: { readonly status?: DecisionStatus; readonly fenceDispatch?: boolean },
   ): DecisionV1 | undefined {
     return this.runTx('updateApplyStateAtomic', () => {
       const current = this.getDecision(decisionId)
       if (!current) return undefined
+      const statusChanged = options?.status !== undefined && options.status !== current.status
+      const nextRev = (statusChanged ? current.revision + 1 : current.revision) as Revision
       const next: DecisionV1 = {
         ...current,
+        revision: nextRev,
         applyState,
         updatedAt,
-        ...(status !== undefined ? { status } : {}),
+        ...(options?.status !== undefined ? { status: options.status } : {}),
       }
       this.db
-        .prepare('UPDATE decisions SET status = ?, apply_state = ?, payload_json = ?, updated_at = ? WHERE decision_id = ?')
-        .run(next.status, next.applyState, JSON.stringify(next), next.updatedAt, decisionId)
-      if (applyState !== 'pending') {
-        this.db.prepare('DELETE FROM decision_outbox WHERE decision_id = ?').run(decisionId)
+        .prepare('UPDATE decisions SET status = ?, apply_state = ?, revision = ?, payload_json = ?, updated_at = ? WHERE decision_id = ?')
+        .run(next.status, next.applyState, next.revision, JSON.stringify(next), next.updatedAt, decisionId)
+      if (applyState !== 'pending' || options?.fenceDispatch) {
+        this.db.prepare('UPDATE decision_outbox SET dispatchable = 0 WHERE decision_id = ?').run(decisionId)
       }
       return next
     })
@@ -357,19 +439,11 @@ export class SqliteDecisionRepository implements DecisionRepository {
   listPendingOutbox(): readonly DecisionOutboxEntry[] {
     try {
       const rows = this.db
-        .prepare('SELECT decision_id, apply_request_id, approver_namespace, created_at FROM decision_outbox ORDER BY created_at ASC')
-        .all() as Array<{
-        decision_id: string
-        apply_request_id: string
-        approver_namespace: string
-        created_at: string
-      }>
-      return rows.map(r => ({
-        decisionId: r.decision_id as DecisionId,
-        applyRequestId: r.apply_request_id as RequestId,
-        approverNamespace: r.approver_namespace as IdentityNamespace,
-        createdAt: r.created_at as IsoTimestamp,
-      }))
+        .prepare(
+          'SELECT decision_id, apply_request_id, approver_namespace, expected_payload_digest, dispatchable, created_at FROM decision_outbox WHERE dispatchable = 1 ORDER BY created_at ASC',
+        )
+        .all() as unknown as OutboxRow[]
+      return rows.map(rowToOutbox)
     } catch (err) {
       throw mapStorageError('listPendingOutbox', err)
     }

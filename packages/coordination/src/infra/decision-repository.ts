@@ -1,7 +1,7 @@
 /**
  * Durable Decision repository contract and deterministic in-memory implementation
  * (ADR-0005, ADR-0007 §7, ADR-0011 §4). Keeps business decisions, route explanations,
- * caller-scoped idempotency ledger, and apply outbox atomically consistent.
+ * caller-scoped idempotency ledger, and apply correlation/outbox atomically consistent.
  */
 import {
   conductableError,
@@ -37,7 +37,7 @@ export interface DecisionLedgerWrite {
   readonly payloadDigest: PayloadDigest
 }
 
-/** Pending native-request apply outbox row committed atomically with `respondDecision`. */
+/** Durable native-request apply outbox & correlation row committed atomically with `respondDecision`. */
 export interface DecisionOutboxEntry {
   /** Target Decision identifier. */
   readonly decisionId: DecisionId
@@ -45,6 +45,10 @@ export interface DecisionOutboxEntry {
   readonly applyRequestId: RequestId
   /** Identity namespace of the principal that approved/denied the Decision. */
   readonly approverNamespace: IdentityNamespace
+  /** Expected canonical payload digest of the `resolveRequest` command for settlement verification. */
+  readonly expectedPayloadDigest: PayloadDigest
+  /** True while this entry is still eligible to dispatch `resolveRequest`; false once fenced or settled. */
+  readonly dispatchable: boolean
   /** Timestamp when the outbox row was enqueued. */
   readonly createdAt: IsoTimestamp
 }
@@ -61,11 +65,11 @@ export interface CreateDecisionAtomicInput {
   readonly outbox?: DecisionOutboxEntry
 }
 
-/** Input for atomically updating a Decision under `revision` CAS + optional outbox enqueue. */
+/** Input for atomically updating a pending Decision under `revision` CAS + optional outbox enqueue. */
 export interface UpdateDecisionCasInput {
   /** Target Decision identifier. */
   readonly decisionId: DecisionId
-  /** Expected current revision (CAS precondition). */
+  /** Expected current revision (CAS precondition; target must also still be `'pending'`). */
   readonly expectedRevision: Revision
   /** Next Decision snapshot to persist (must carry `expectedRevision + 1`). */
   readonly next: DecisionV1
@@ -83,7 +87,7 @@ export interface ListDecisionsFilter {
   readonly approverId?: ParticipantId
   /** Optional status filter. */
   readonly status?: DecisionStatus
-  /** Optional pagination cursor (1-based offset encoded as string). */
+  /** Optional pagination cursor (0-based offset encoded as string). */
   readonly cursor?: Cursor
   /** Maximum items per page. */
   readonly limit?: number
@@ -93,35 +97,47 @@ export interface ListDecisionsFilter {
 export interface DecisionRepository {
   /** Fetches a Decision by ID. */
   getDecision(id: DecisionId): DecisionV1 | undefined
-  /** Finds a Decision correlated to a specific native request tuple. */
+  /** Finds a Decision correlated to a specific native request tuple (including digest). */
   findByNativeRequest(
     sessionId: SessionId,
     nativeRequestId: string,
     sessionGeneration: number,
     actionDigest: string,
   ): DecisionV1 | undefined
+  /** Finds all Decisions matching `(sessionId, nativeRequestId, sessionGeneration)` without pagination caps. */
+  findBySessionNativeRequest(
+    sessionId: SessionId,
+    nativeRequestId: string,
+    sessionGeneration: number,
+  ): readonly DecisionV1[]
+  /** Lists all Decisions matching `filter` (without truncation; callers apply authz before paging). */
+  listAllMatching(filter: Pick<ListDecisionsFilter, 'scopeId' | 'approverId' | 'status'>): readonly DecisionV1[]
   /** Lists Decisions matching `filter` with cursor pagination. */
   listDecisions(filter: ListDecisionsFilter): PageV1<DecisionV1>
   /** Fetches the deterministic route explanation for `id`. */
   getRouteExplanation(id: DecisionId): DecisionRouteExplanationV1 | undefined
+  /** Fetches the persisted apply correlation/outbox record for `decisionId`, if any. */
+  getApplyCorrelation(decisionId: DecisionId): DecisionOutboxEntry | undefined
   /** Looks up a caller-scoped idempotency receipt by `(namespace, requestId)`. */
   lookupLedger(
     namespace: IdentityNamespace,
     requestId: RequestId,
     payloadDigest: PayloadDigest,
   ): ResultV1<DecisionCommandReceiptV1> | undefined
+  /** Atomically records a caller-scoped ledger entry (e.g. for `reconcileDecision`). */
+  recordLedgerAtomic(ledger: DecisionLedgerWrite, decisionId: DecisionId): ResultV1<DecisionCommandReceiptV1>
   /** Atomically creates a Decision, its route explanation, and its ledger record. */
   createDecisionAtomic(input: CreateDecisionAtomicInput): ResultV1<DecisionCommandReceiptV1>
-  /** Atomically updates a Decision under `revision` CAS, writing ledger + optional outbox. */
+  /** Atomically updates a `pending` Decision under `revision` CAS, writing ledger + optional outbox. */
   updateDecisionCasAtomic(input: UpdateDecisionCasInput): ResultV1<DecisionCommandReceiptV1>
-  /** Atomically updates `applyState` (and optional `status`) and settles/removes the pending outbox row. */
+  /** Atomically updates `applyState` (and optional terminal `status`, bumping revision when status changes). */
   updateApplyStateAtomic(
     decisionId: DecisionId,
     applyState: DecisionApplyState,
     updatedAt: IsoTimestamp,
-    status?: DecisionStatus,
+    options?: { readonly status?: DecisionStatus; readonly fenceDispatch?: boolean },
   ): DecisionV1 | undefined
-  /** Lists all pending apply outbox rows in insertion order. */
+  /** Lists all currently dispatchable apply outbox rows in insertion order. */
   listPendingOutbox(): readonly DecisionOutboxEntry[]
   /** Closes the underlying storage handle. */
   close(): void
@@ -157,14 +173,31 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     return id ? this.decisions.get(id) : undefined
   }
 
-  listDecisions(filter: ListDecisionsFilter): PageV1<DecisionV1> {
+  findBySessionNativeRequest(
+    sessionId: SessionId,
+    nativeRequestId: string,
+    sessionGeneration: number,
+  ): readonly DecisionV1[] {
+    return Array.from(this.decisions.values()).filter(
+      d =>
+        d.target.id === sessionId &&
+        d.nativeRequestId === nativeRequestId &&
+        d.sessionGeneration === sessionGeneration,
+    )
+  }
+
+  listAllMatching(filter: Pick<ListDecisionsFilter, 'scopeId' | 'approverId' | 'status'>): readonly DecisionV1[] {
     const status = filter.status ?? 'pending'
-    const all = Array.from(this.decisions.values()).filter(d => {
+    return Array.from(this.decisions.values()).filter(d => {
       if (d.status !== status) return false
       if (filter.scopeId !== undefined && d.scopeId !== filter.scopeId) return false
       if (filter.approverId !== undefined && !d.route.some(s => s.approverId === filter.approverId)) return false
       return true
     })
+  }
+
+  listDecisions(filter: ListDecisionsFilter): PageV1<DecisionV1> {
+    const all = this.listAllMatching(filter)
     const offset = filter.cursor ? Math.max(0, Number.parseInt(filter.cursor, 10) || 0) : 0
     const limit = filter.limit ?? 50
     const items = all.slice(offset, offset + limit)
@@ -180,6 +213,10 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     return this.explanations.get(id)
   }
 
+  getApplyCorrelation(decisionId: DecisionId): DecisionOutboxEntry | undefined {
+    return this.outbox.get(decisionId)
+  }
+
   lookupLedger(
     namespace: IdentityNamespace,
     requestId: RequestId,
@@ -193,6 +230,18 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     const decision = this.decisions.get(existing.decisionId)
     if (!decision) return fail(conductableError('NOT_FOUND', 'Recorded decision no longer exists'))
     return ok({ decision, replayed: true })
+  }
+
+  recordLedgerAtomic(ledger: DecisionLedgerWrite, decisionId: DecisionId): ResultV1<DecisionCommandReceiptV1> {
+    const hit = this.lookupLedger(ledger.namespace, ledger.requestId, ledger.payloadDigest)
+    if (hit !== undefined) return hit
+    const decision = this.decisions.get(decisionId)
+    if (!decision) return fail(conductableError('NOT_FOUND', `Decision not found: ${decisionId}`))
+    this.ledger.set(ledgerKey(ledger.namespace, ledger.requestId), {
+      payloadDigest: ledger.payloadDigest,
+      decisionId,
+    })
+    return ok({ decision, replayed: false })
   }
 
   createDecisionAtomic(input: CreateDecisionAtomicInput): ResultV1<DecisionCommandReceiptV1> {
@@ -231,6 +280,9 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     if (hit !== undefined) return hit
     const current = this.decisions.get(input.decisionId)
     if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${input.decisionId}`))
+    if (current.status !== 'pending') {
+      return fail(conductableError('CONFLICT', `Decision '${input.decisionId}' is already '${current.status}'`))
+    }
     if (current.revision !== input.expectedRevision) {
       return fail(conductableError('CONFLICT', `Decision revision mismatch (expected ${input.expectedRevision}, actual ${current.revision})`))
     }
@@ -247,23 +299,29 @@ export class InMemoryDecisionRepository implements DecisionRepository {
     decisionId: DecisionId,
     applyState: DecisionApplyState,
     updatedAt: IsoTimestamp,
-    status?: DecisionStatus,
+    options?: { readonly status?: DecisionStatus; readonly fenceDispatch?: boolean },
   ): DecisionV1 | undefined {
     const current = this.decisions.get(decisionId)
     if (!current) return undefined
+    const statusChanged = options?.status !== undefined && options.status !== current.status
+    const nextRev = (statusChanged ? current.revision + 1 : current.revision) as Revision
     const next: DecisionV1 = {
       ...current,
+      revision: nextRev,
       applyState,
       updatedAt,
-      ...(status !== undefined ? { status } : {}),
+      ...(options?.status !== undefined ? { status: options.status } : {}),
     }
     this.decisions.set(decisionId, next)
-    if (applyState !== 'pending') this.outbox.delete(decisionId)
+    const corr = this.outbox.get(decisionId)
+    if (corr && (applyState !== 'pending' || options?.fenceDispatch)) {
+      this.outbox.set(decisionId, { ...corr, dispatchable: false })
+    }
     return next
   }
 
   listPendingOutbox(): readonly DecisionOutboxEntry[] {
-    return Array.from(this.outbox.values())
+    return Array.from(this.outbox.values()).filter(o => o.dispatchable)
   }
 
   close(): void {

@@ -18,12 +18,18 @@ export function apply(_ctx: Context): void {
 }
 
 export {
+  buildResolveRequestInput,
+  computeResolveRequestDigest,
+  type BoundApplyContext,
+} from './domain/decision-apply.js'
+export {
   createDecisionService,
   type DecisionClientView,
   type DecisionCommandName,
   type DecisionQueryName,
   type DecisionServiceHandle,
   type DecisionServiceOptions,
+  type NativeRequestVerifier,
 } from './domain/decision-service.js'
 export {
   deterministicApplyRequestId,

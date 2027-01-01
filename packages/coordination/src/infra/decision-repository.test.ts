@@ -181,6 +181,8 @@ function runRepositorySuite(name: string, createRepo: () => { repo: DecisionRepo
             decisionId: d1.id,
             applyRequestId: asRequestId('apply-dec-cas-2'),
             approverNamespace: NS_B,
+            expectedPayloadDigest: 'sha256:apply-payload' as PayloadDigest,
+            dispatchable: true,
             createdAt: T1,
           },
         })
@@ -221,7 +223,14 @@ describe('SqliteDecisionRepository (file-backed durability & error mapping)', ()
         expectedRevision: 0 as Revision,
         next: { ...d1, status: 'approved', applyState: 'pending', revision: 1 as Revision, decidedBy: LEAD_P, decidedAt: T1, updatedAt: T1, decision: { action: 'approve' } },
         ledger: { namespace: NS_B, requestId: asRequestId('req-p2'), payloadDigest: 'sha256:p2' as PayloadDigest },
-        outbox: { decisionId: d1.id, applyRequestId: asRequestId('apply-dec-persist-1'), approverNamespace: NS_B, createdAt: T1 },
+        outbox: {
+          decisionId: d1.id,
+          applyRequestId: asRequestId('apply-dec-persist-1'),
+          approverNamespace: NS_B,
+          expectedPayloadDigest: 'sha256:apply-persist' as PayloadDigest,
+          dispatchable: true,
+          createdAt: T1,
+        },
       })
       repo1.close()
 
