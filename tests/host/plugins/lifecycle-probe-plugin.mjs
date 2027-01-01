@@ -138,7 +138,7 @@ async function runOrderCheck(ctx, tracePath, replies) {
   record(tracePath, 'probe/done', { phase: 'order-check', ok: true })
 }
 
-function makeReloadablePlugin(packedProviderDsh, providerId, state) {
+function makeReloadablePlugin(packedProviderDsh, packedAgentTools, providerId, state) {
   return {
     name: 'conductable-reload-gate-unit',
     inject: ['agents', 'sessions', 'sessionPersistence', 'conductableSessionV1', 'conductableMessagingV1'],
@@ -148,26 +148,9 @@ function makeReloadablePlugin(packedProviderDsh, providerId, state) {
         defaultLlmProvider: SCRIPTED_PROVIDER,
         defaultLlmModel: SCRIPTED_MODEL,
       })
-      const session = subCtx.get('conductableSessionV1')
+      subCtx.plugin(packedAgentTools)
       const messaging = subCtx.get('conductableMessagingV1')
       const generationIndex = state.generationIndex
-      let forkDisposed = false
-      const resolver = {
-        resolve: () => {
-          if (forkDisposed) {
-            return { ok: false, error: { code: 'UNAVAILABLE', message: 'fork disposed' } }
-          }
-          const handle = {
-            generation: generationIndex,
-            isUsable: () => !forkDisposed,
-          }
-          state.attachmentsByGeneration[generationIndex].push(handle)
-          return { ok: true, value: { kind: 'none', handle } }
-        },
-      }
-      state.resolversByGeneration[generationIndex] = resolver
-      subCtx.effect(() => () => { forkDisposed = true })
-      subCtx.effect(() => session.register('toolAttachmentResolver', resolver))
       subCtx.effect(() =>
         messaging.register('endpoint', {
           id: 'reload-gate-ep',
@@ -209,7 +192,9 @@ async function runReloadCheck(ctx, tracePath, replies) {
   const dshHome = process.env.DSH_HOME
   if (!dshHome) throw new Error('DSH_HOME missing in reload-check')
   const packedProviderPath = join(dshHome, 'profiles', 'web', 'node_modules', '@conductable', 'provider-dsh', 'lib', 'index.js')
+  const packedAgentToolsPath = join(dshHome, 'profiles', 'web', 'node_modules', '@conductable', 'agent-tools', 'lib', 'index.js')
   const packedProviderDsh = await import(pathToFileURL(packedProviderPath).href)
+  const packedAgentTools = await import(pathToFileURL(packedAgentToolsPath).href)
 
   const session = ctx.get('conductableSessionV1')
   const messaging = ctx.get('conductableMessagingV1')
@@ -221,12 +206,10 @@ async function runReloadCheck(ctx, tracePath, replies) {
     sessionClient,
     generationIndex: 0,
     eventsByGeneration: [[], []],
-    resolversByGeneration: [null, null],
-    attachmentsByGeneration: [[], []],
   }
 
-  // Mount fork 1 of the packed plugin + toolAttachmentResolver + messaging endpoint + session subscription.
-  const fork1 = ctx.plugin(makeReloadablePlugin(packedProviderDsh, providerId, state))
+  // Mount fork 1 of the packed provider-dsh + real packed agent-tools + messaging endpoint + session subscription.
+  const fork1 = ctx.plugin(makeReloadablePlugin(packedProviderDsh, packedAgentTools, providerId, state))
   await waitUntil(async () => {
     const res = await sessionClient.query('capabilities', { providerInstanceId: providerId })
     return res.ok
@@ -240,9 +223,6 @@ async function runReloadCheck(ctx, tracePath, replies) {
     () => messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
     'messaging endpoint before unload',
   )
-  const fork1AttachmentRes = state.resolversByGeneration[0].resolve()
-  const fork1AttachmentUsableBeforeUnload =
-    fork1AttachmentRes.ok && fork1AttachmentRes.value.handle.isUsable()
 
   replies.push('scripted-before-unload')
   const created = await sessionClient.command('create', {
@@ -270,8 +250,6 @@ async function runReloadCheck(ctx, tracePath, replies) {
   const toolResolverReleasedAfterUnload = assertRegistrationSlotReleased(() =>
     session.register('toolAttachmentResolver', { resolve: () => ({ ok: true, value: { kind: 'none' } }) }),
   )
-  const fork1AttachmentUnusableAfterUnload =
-    !fork1AttachmentRes.value.handle.isUsable() && !state.resolversByGeneration[0].resolve().ok
   const endpointReleasedAfterUnload = assertRegistrationSlotReleased(() =>
     messaging.register('endpoint', { id: 'reload-gate-ep', deliver: async () => ({ status: 'delivered' }) }),
   )
@@ -279,7 +257,7 @@ async function runReloadCheck(ctx, tracePath, replies) {
 
   // Runtime reload via ctx.plugin(...) with a fresh generation slot.
   state.generationIndex = 1
-  const fork2 = ctx.plugin(makeReloadablePlugin(packedProviderDsh, providerId, state))
+  const fork2 = ctx.plugin(makeReloadablePlugin(packedProviderDsh, packedAgentTools, providerId, state))
   await waitUntil(async () => {
     const res = await sessionClient.query('capabilities', { providerInstanceId: providerId })
     return res.ok
@@ -347,18 +325,14 @@ async function runReloadCheck(ctx, tracePath, replies) {
   record(tracePath, 'probe/reload-summary', {
     mode: 'scripted',
     scriptedModel: `${SCRIPTED_PROVIDER}/${SCRIPTED_MODEL}`,
-    agentToolsAttachmentCleanup: 'NOT_VERIFIED',
-    agentToolsAttachmentNote: '@conductable/agent-tools is W0 scaffold and DSH advertises session.toolAttachment=false',
     sessionId,
     nativeId,
     beforeOwnership: beforeObs.value.ownership,
     send1Outcome: settled1.state,
     toolBoundBeforeUnload,
-    fork1AttachmentUsableBeforeUnload,
     endpointBoundBeforeUnload,
     providerUnavailableAfterUnload: !capsAfterUnload.ok && capsAfterUnload.error.code === 'UNAVAILABLE',
     toolResolverReleasedAfterUnload,
-    fork1AttachmentUnusableAfterUnload,
     endpointReleasedAfterUnload,
     restoredOwnership: restoredObs.ownership,
     restoredNativeId: restoredObs.ref.nativeId,
