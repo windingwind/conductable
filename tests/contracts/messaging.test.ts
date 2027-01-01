@@ -1300,7 +1300,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         repository: repo,
         clock: () => 30_000,
         resolveAddress: () => ({ providerId: 'reval-ep', accountId: 'acc-1' }),
-        revalidateSender: () => senderStillAuthorized,
+        revalidateSender: msgs => new Set(senderStillAuthorized ? msgs.map(m => m.id) : []),
       })
       const access = createTestAccessService()
       access.register('view', runtime.viewProvider)
@@ -1481,7 +1481,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
           if (revokeDuringRoute) senderOk = false
           return { providerId: 'primary-ep', accountId: 'p-1' }
         },
-        revalidateSender: () => senderOk,
+        revalidateSender: msgs => new Set(senderOk ? msgs.map(m => m.id) : []),
       })
       const acc3 = createTestAccessService()
       acc3.register('view', rt3.viewProvider)
@@ -1569,7 +1569,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
     applyMessagingPlugin(fakeCtx, {
       dbPath: ':memory:',
       pollIntervalMs: 10,
-      revalidateSender: () => false,
+      revalidateSender: () => new Set(),
       lookupActiveBindings: () => [{ id: 'b_p', participantId: 'owner', endpointRef: 'plug-ep:acc1', primary: true, epoch: 1, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never }],
     })
     try {
@@ -1638,9 +1638,8 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       db1.close()
     }
 
-    // 2. Cross-member async revocation: revoking scope 'personal' while awaiting scope 'other' excludes 'personal' while 'other' still delivers
+    // 2. Single synchronous batch snapshot: denies 'personal' while allowing 'other' in one atomic call
     const deliveredScopes: string[] = []
-    let personalAllowed = true
     const db2 = openMessagingDb(':memory:')
     try {
       const repo2 = new MessagingRepository(db2, () => 80_000)
@@ -1648,13 +1647,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         repository: repo2,
         clock: () => 80_000,
         resolveAddress: () => ({ providerId: 'shared-ep', accountId: 'acc-1' }),
-        revalidateSender: msg => {
-          if (msg.scopeId === 'other') {
-            personalAllowed = false
-            return true
-          }
-          return personalAllowed
-        },
+        revalidateSender: msgs => new Set(msgs.filter(m => m.scopeId === 'other').map(m => m.id)),
       })
       const acc2 = createTestAccessService()
       acc2.register('view', rt2.viewProvider)
@@ -1749,11 +1742,11 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       const rt4 = createMessagingRuntime({
         repository: repo4,
         clock: () => 95_000,
-        revalidateSender: () => {
+        revalidateSender: msgs => {
           revalCount += 1
           if (mode4 === 'dispose-prim') disposePrim4?.()
           if (mode4 === 'dispose-back-on-second' && revalCount === 2) disposeBack4?.()
-          return true
+          return new Set(msgs.map(m => m.id))
         },
       })
       const acc4 = createTestAccessService()
@@ -1824,6 +1817,38 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       db4.close()
+    }
+
+    // 5. Untyped JS async callback returning a Promise fails closed with zero transport calls
+    let asyncCallbackCalls = 0
+    const db5 = openMessagingDb(':memory:')
+    try {
+      const repo5 = new MessagingRepository(db5, () => 99_000)
+      const rt5 = createMessagingRuntime({
+        repository: repo5,
+        clock: () => 99_000,
+        resolveAddress: () => ({ providerId: 'js-ep', accountId: '1' }),
+        revalidateSender: (async () => false) as unknown as (msgs: readonly unknown[]) => ReadonlySet<string>,
+      })
+      const acc5 = createTestAccessService()
+      acc5.register('view', rt5.viewProvider)
+      const owner5 = unwrapOk(await acc5.authenticate(OWNER_CRED)).messaging
+      const dT5 = rt5.registry.register('endpoint', {
+        id: 'js-ep',
+        async deliver(_a, out) {
+          asyncCallbackCalls += 1
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      try {
+        const m = unwrapOk(await owner5.command('send', { requestId: asRequestId('w2-js-async'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'async' }], delivery: 'wake' }))
+        expect(await rt5.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: m.deliveryId, errorCode: 'sender-authority-revoked' })
+        expect(asyncCallbackCalls).toBe(0)
+      } finally {
+        dT5()
+      }
+    } finally {
+      db5.close()
     }
   })
 })

@@ -16,6 +16,7 @@ import type {
   EndpointProviderId,
   EndpointTransportV1,
   MemberReceiptV1,
+  MessageId,
   MessageRecordV1,
   WakeupPolicyV1,
 } from '@conductable/api-v1/messaging'
@@ -32,8 +33,12 @@ export type EndpointCandidateResolver = (
   message: MessageRecordV1,
 ) => readonly EndpointCandidateV1[] | undefined | Promise<readonly EndpointCandidateV1[] | undefined>
 
-/** Point-of-use synchronous sender authority revalidation immediately before external dispatch (ADR-0012 §1). */
-export type SenderRevalidator = (message: MessageRecordV1) => boolean
+/**
+ * Point-of-use synchronous batch sender-authority snapshot immediately before external dispatch (ADR-0012 §1).
+ * Evaluates all `messages` in one atomic snapshot and returns the `ReadonlySet<MessageId>` of authorized messages;
+ * any non-`Set` return value (e.g. a `Promise` from an untyped JS async callback) fails closed for the whole batch.
+ */
+export type SenderRevalidator = (messages: readonly MessageRecordV1[]) => ReadonlySet<MessageId>
 
 /** Reports whether a recipient participant currently has an active running execution. */
 export type TargetRunningProbe = (participantId: string) => boolean
@@ -188,34 +193,20 @@ export class DeliveryWorker {
   }
 
   private filterAuthorizedItems(items: readonly ClaimedOutboxItem[], ts: number): ClaimedOutboxItem[] {
-    if (!this.revalidateSender) return [...items]
-    let survivors = [...items]
-    let changed = true
-    // Synchronous fixed-point pass: zero awaits between members or before transport lookup/dispatch,
-    // and re-checks survivors if a side effect during one check invalidated an earlier member.
-    while (survivors.length > 0 && changed) {
-      changed = false
-      const next: ClaimedOutboxItem[] = []
-      for (const item of survivors) {
-        if (this.revalidateSender(item.message)) {
-          next.push(item)
-        } else {
-          changed = true
-          this.repository.failOrDeadLetter(item.delivery.id, item.outboxId, false, 'sender-authority-revoked', item.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
-        }
-      }
-      survivors = next
-      if (!changed && survivors.length > 1) {
-        const confirmed: ClaimedOutboxItem[] = []
-        for (const item of survivors) {
-          if (this.revalidateSender(item.message)) {
-            confirmed.push(item)
-          } else {
-            changed = true
-            this.repository.failOrDeadLetter(item.delivery.id, item.outboxId, false, 'sender-authority-revoked', item.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
-          }
-        }
-        survivors = confirmed
+    if (!this.revalidateSender || items.length === 0) return [...items]
+    let allowed: unknown
+    try {
+      allowed = this.revalidateSender(items.map(item => item.message))
+    } catch {
+      allowed = undefined
+    }
+    const allowedSet = allowed instanceof Set ? allowed : undefined
+    const survivors: ClaimedOutboxItem[] = []
+    for (const item of items) {
+      if (allowedSet?.has(item.message.id) === true) {
+        survivors.push(item)
+      } else {
+        this.repository.failOrDeadLetter(item.delivery.id, item.outboxId, false, 'sender-authority-revoked', item.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
       }
     }
     return survivors
