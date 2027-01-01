@@ -47,6 +47,15 @@ function makeProvider(workspace: string, configDir: string | null): ClaudeRuntim
   })
 }
 
+async function waitForIdle(provider: ClaudeRuntimeProvider, ref: SessionRef, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if ((await provider.snapshot(ref)).activity === 'idle') return
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  throw new Error(`Session ${ref.id} did not become idle within ${timeoutMs}ms`)
+}
+
 async function sendAndAwaitSettled(
   provider: ClaudeRuntimeProvider,
   ref: SessionRef,
@@ -180,9 +189,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       const ref = created.data?.sessionRef
       if (!ref) throw new Error('Expected sessionRef from create')
-      for (let i = 0; i < 60 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
-        await new Promise((r) => setTimeout(r, 100))
-      }
+      await waitForIdle(provider, ref)
 
       armedForTargetSend = true
       const sendReceipt = await provider.execute(ref, {
@@ -243,9 +250,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       const ref = created.data?.sessionRef
       if (!ref) throw new Error('Expected sessionRef')
-      for (let i = 0; i < 60 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
-        await new Promise((r) => setTimeout(r, 100))
-      }
+      await waitForIdle(provider, ref)
       const beforeHistory = await provider.history(ref)
       const detachReceipt = await provider.execute(ref, { kind: 'detach', requestId: asRequestId('l3-res-detach') })
       const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('l3-res-resume') })
@@ -367,9 +372,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       const ref = created.data?.sessionRef
       if (!ref) throw new Error('Expected sessionRef')
-      for (let i = 0; i < 120 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
-        await new Promise((r) => setTimeout(r, 250))
-      }
+      await waitForIdle(provider, ref)
       const allowContent = existsSync(allowPath) ? readFileSync(allowPath, 'utf8') : null
       const denyExists = existsSync(denyPath)
       const actual = {
@@ -464,9 +467,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       const ref = created.data?.sessionRef
       if (!ref) throw new Error('Expected sessionRef')
-      for (let i = 0; i < 60 && (await provider.snapshot(ref)).activity !== 'idle'; i += 1) {
-        await new Promise((r) => setTimeout(r, 100))
-      }
+      await waitForIdle(provider, ref)
       const turn1History = await provider.history(ref)
       const turn1Assistant = turn1History.items.filter((m) => m.role === 'assistant').map((m) => m.content).join('\n').trim()
       const turn1CompletedWithoutSecret = turn1Assistant.length > 0 && !turn1Assistant.includes(secret)
