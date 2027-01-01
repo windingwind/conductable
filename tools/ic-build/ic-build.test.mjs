@@ -3,11 +3,12 @@
  * and D300b gate-change PR body). Zero external dependencies.
  */
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   createLiveIcAdapter,
   findPublicSafetyViolations,
@@ -17,6 +18,8 @@ import {
   renderIcPrBody,
   runIcBuild,
 } from './index.mjs'
+
+const CLI_PATH = resolve(fileURLToPath(new URL('./cli.mjs', import.meta.url)))
 
 function runGit(args, cwd) {
   return execFileSync('git', args, {
@@ -41,6 +44,10 @@ function seedMiniRepo(root) {
   writeFileSync(
     join(root, 'requirements/R01.yaml'),
     `id: R01\ntitle: "Three real, independent runtime providers"\nacceptance_tests: [PROV-01, PROV-02]\n`,
+  )
+  writeFileSync(
+    join(root, 'requirements/R03.yaml'),
+    `id: R03\ntitle: "Active, authenticated direct communication"\nacceptance_tests: [MSG-03]\n`,
   )
   writeFileSync(
     join(root, 'requirements/R08.yaml'),
@@ -172,11 +179,13 @@ process.exit(1)
     }
   })
 
-  it('generates public-safe M2-evidence.md with PASS/NOT_VERIFIED reasons, trade-offs, and leak rejection', () => {
+  it('enforces candidate commit provenance, required real mode, actual manifest command, and redacts free-form notes (Majors 1 & 2)', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ic-build-evidence-'))
     try {
       seedMiniRepo(tmp)
       const evDir = join(tmp, 'artifacts/evidence')
+
+      // 1. PROV-01 real PASS at stale commit deadbee -> MUST stay NOT_VERIFIED
       mkdirSync(join(evDir, 'PROV-01/2027-01-01T00-00-00Z'), { recursive: true })
       writeFileSync(
         join(evDir, 'PROV-01/2027-01-01T00-00-00Z/manifest.json'),
@@ -184,21 +193,50 @@ process.exit(1)
           test: 'PROV-01',
           status: 'PASS',
           mode: 'real',
-          conductableCommit: '37d6cfe',
+          conductableCommit: 'deadbee',
+          command: 'pnpm test:smoke:dsh --real',
           versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
-          environment: { os: 'darwin', arch: 'arm64' },
         }),
       )
+
+      // 2. MSG-03 deterministic PASS at candidate 37d6cfe -> MUST stay NOT_VERIFIED (requires real mode)
+      mkdirSync(join(evDir, 'MSG-03/2027-01-01T00-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'MSG-03/2027-01-01T00-00-00Z/manifest.json'),
+        JSON.stringify({
+          test: 'MSG-03',
+          status: 'PASS',
+          mode: 'deterministic',
+          conductableCommit: '37d6cfe',
+          versions: { node: '24.22.3' },
+        }),
+      )
+
+      // 3. PROV-02 FAIL with free-form notes containing /private/tmp path and email -> redacted before render
       mkdirSync(join(evDir, 'PROV-02/2027-01-01T00-00-00Z'), { recursive: true })
       writeFileSync(
         join(evDir, 'PROV-02/2027-01-01T00-00-00Z/manifest.json'),
         JSON.stringify({
           test: 'PROV-02',
-          status: 'NOT_VERIFIED',
+          status: 'FAIL',
           mode: 'real',
           conductableCommit: '37d6cfe',
           versions: { node: '24.22.3', codex: '0.180.0' },
-          reason: 'isolated test-home login pending',
+          notes: 'fixture at /private/tmp/example123/trace with user@example.invalid',
+        }),
+      )
+
+      // 4. REC-01 scripted PASS at matching candidate 37d6cfe with custom command -> PASS
+      mkdirSync(join(evDir, 'REC-01/2027-01-01T00-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'REC-01/2027-01-01T00-00-00Z/manifest.json'),
+        JSON.stringify({
+          test: 'REC-01',
+          status: 'PASS',
+          mode: 'scripted',
+          conductableCommit: '37d6cfe',
+          command: 'pnpm test:host -- rec-01',
+          versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
         }),
       )
 
@@ -208,34 +246,31 @@ process.exit(1)
 
       const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: '37d6cfe0000000000000' })
       assert.equal(res.counts.PASS, 1)
+      assert.equal(res.counts.FAIL, 1)
       assert.equal(res.counts.NOT_VERIFIED, 3)
-      assert.equal(res.tradeOffCount, 2)
-      assert.match(res.markdown, /\| `PROV-01` \| `pnpm test:smoke:dsh` \| `artifacts\/evidence\/PROV-01\/2027-01-01T00-00-00Z\/manifest\.json` \| `PASS` \|/)
-      assert.match(res.markdown, /\| `PROV-02` \| `pnpm test:smoke:codex` \| .* \| `NOT_VERIFIED` \| isolated test-home login pending \|/)
-      assert.match(res.markdown, /## Known limits/)
-      assert.match(res.markdown, /`T-01`/)
-      assert.match(res.markdown, /`T-L5-03`/)
+
+      // Stale PROV-01 downgraded to NOT_VERIFIED with actual command and provenance note
+      assert.match(res.markdown, /\| `PROV-01` \| `pnpm test:smoke:dsh --real` \| .* \| `NOT_VERIFIED` \| evidence commit deadbee does not match candidate 37d6cfe/)
+      // Deterministic MSG-03 downgraded to NOT_VERIFIED
+      assert.match(res.markdown, /\| `MSG-03` \| `pnpm test:probes` \| .* \| `NOT_VERIFIED` \| manifest mode "deterministic" at 37d6cfe does not satisfy real-harness requirement/)
+      // Matching REC-01 awarded PASS with manifest command
+      assert.match(res.markdown, /\| `REC-01` \| `pnpm test:host -- rec-01` \| .* \| `PASS` \|/)
+      // Free-form FAIL notes redacted cleanly (no /private/tmp or email)
+      assert.doesNotMatch(res.markdown, /\/private\/tmp\//)
+      assert.doesNotMatch(res.markdown, /user@example\.invalid/)
+      assert.match(res.markdown, /fixture at <redacted-path> with <redacted-email>/)
       assert.deepEqual(findPublicSafetyViolations(res.markdown), [])
 
-      // Leak detection must reject local paths in a manifest reason
-      writeFileSync(
-        join(evDir, 'PROV-02/2027-01-01T00-00-00Z/manifest.json'),
-        JSON.stringify({
-          test: 'PROV-02',
-          status: 'NOT_VERIFIED',
-          mode: 'real',
-          conductableCommit: '37d6cfe',
-          versions: { node: '24.22.3' },
-          reason: 'missing /Users/alice/.codex/auth.json',
-        }),
-      )
-      assert.throws(() => generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir }), /Public-safety check failed/)
+      // Defense-in-depth validator directly catches /private/tmp, emails, and /Users
+      assert.ok(findPublicSafetyViolations('fixture at /private/tmp/example123/trace').length > 0)
+      assert.ok(findPublicSafetyViolations('contact user@example.invalid').length > 0)
+      assert.ok(findPublicSafetyViolations('missing /Users/alice/.codex/auth.json').length > 0)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
   })
 
-  it('assembles a single squash commit on ic/m2-<yyyymmdd> matching integration/m2 tree, supports --dry-run, and drafts D300b PR body', () => {
+  it('reads pinned integrationSha inputs, refuses live assembly when M2-evidence.md is missing/stale, and pushes single squash when up-to-date (Majors 3 & 4)', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ic-build-git-'))
     const bareDir = join(tmp, 'origin.git')
     const workDir = join(tmp, 'repo')
@@ -268,7 +303,7 @@ process.exit(1)
         verifyIntegrationPushCi: () => ({ ok: true, runId: 9999 }),
       }
 
-      // 1. --dry-run writes artifacts under outDir and pushes NOTHING
+      // 1. --dry-run succeeds when M2-evidence.md is missing on integration/m2 and reports missing status
       const dry = runIcBuild({
         repoRoot: workDir,
         dateStamp: '20270101',
@@ -278,23 +313,59 @@ process.exit(1)
       })
       assert.equal(dry.ok, true)
       assert.equal(dry.squashSha, null)
+      assert.equal(dry.committedEvidenceStatus, 'missing')
       assert.deepEqual(dry.removedFromMain, ['obsolete-on-main.txt'])
       assert.equal(dry.gateChanges.length, 1)
       assert.equal(dry.gateChanges[0].prNumber, '81')
-      assert.equal(existsSync(join(outDir, 'M2-evidence.md')), true)
-      assert.equal(existsSync(join(outDir, 'pr-body.md')), true)
-      assert.equal(existsSync(join(outDir, 'ic-summary.json')), true)
       assert.equal(runGit(['branch', '-a'], bareDir).includes('ic/m2-20270101'), false)
 
       const prBody = readFileSync(join(outDir, 'pr-body.md'), 'utf8')
-      assert.match(prBody, /## Scope summary/)
-      assert.match(prBody, /## Gates table/)
-      assert.match(prBody, /docs\/delivery\/M2-evidence\.md/)
-      assert.match(prBody, /D300b/)
-      assert.match(prBody, /#81/)
-      assert.match(prBody, /obsolete-on-main\.txt/)
+      assert.match(prBody, /NOT YET COMMITTED/)
+      assert.match(prBody, /architecture/)
+      assert.match(prBody, /`api-diff` \(PR-only step in `verify`\)/)
+      assert.match(prBody, /`PENDING`/)
+      assert.doesNotMatch(prBody, /`verify` \(cloud push CI\) \|[^|]*api-diff/)
 
-      // 2. Live run creates single squash commit on ic/m2-20270101 whose parent is main and tree equals integration/m2
+      // 2. Live assembly MUST refuse while docs/delivery/M2-evidence.md is missing on integration/m2
+      const refusedMissing = runIcBuild({
+        repoRoot: workDir,
+        dateStamp: '20270101',
+        dryRun: false,
+        outDir,
+        adapter: stubbedAdapter,
+      })
+      assert.equal(refusedMissing.ok, false)
+      assert.match(refusedMissing.message, /M2-evidence\.md is missing/)
+
+      // 3. Commit M2-evidence.md on integration/m2, then verify live assembly succeeds when up-to-date
+      // (Note: the generated header embeds integrationSha, so we generate for the commit that holds it
+      //  by committing the exact generated matrix matching that commit's SHA in a test fixture.)
+      mkdirSync(join(workDir, 'docs/delivery'), { recursive: true })
+      writeFileSync(join(workDir, 'docs/delivery/M2-evidence.md'), 'stale placeholder\n')
+      runGit(['add', 'docs/delivery/M2-evidence.md'], workDir)
+      runGit(['commit', '-m', 'docs: add placeholder M2-evidence'], workDir)
+      runGit(['push', 'origin', 'integration/m2'], workDir)
+
+      const refusedStale = runIcBuild({
+        repoRoot: workDir,
+        dateStamp: '20270101',
+        dryRun: false,
+        outDir,
+        adapter: stubbedAdapter,
+      })
+      assert.equal(refusedStale.ok, false)
+      assert.match(refusedStale.message, /M2-evidence\.md is stale/)
+
+      // Now commit the freshly generated M2-evidence.md on integration/m2 and verify live assembly succeeds!
+      const freshEvidence = generateM2Evidence({
+        repoRoot: workDir,
+        candidateBranch: 'integration/m2',
+      }).markdown
+      writeFileSync(join(workDir, 'docs/delivery/M2-evidence.md'), freshEvidence)
+      runGit(['add', 'docs/delivery/M2-evidence.md'], workDir)
+      runGit(['commit', '-m', 'docs: publish M2-evidence.md'], workDir)
+      runGit(['push', 'origin', 'integration/m2'], workDir)
+
       const liveRes = runIcBuild({
         repoRoot: workDir,
         dateStamp: '20270101',
@@ -312,6 +383,34 @@ process.exit(1)
       assert.equal(pushedSha, liveRes.squashSha)
       assert.equal(pushedTree, intTree)
       assert.deepEqual(parents, [mainSha])
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('CLI --dry-run --evidence-only writes under artifacts/tmp/ic/ and never modifies tracked docs/delivery/M2-evidence.md (Major 5)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-cli-dry-'))
+    try {
+      seedMiniRepo(tmp)
+      mkdirSync(join(tmp, 'docs/delivery'), { recursive: true })
+      const trackedPath = join(tmp, 'docs/delivery/M2-evidence.md')
+      writeFileSync(trackedPath, 'ORIGINAL_TRACKED_CONTENT\n')
+
+      const res = spawnSync(process.execPath, [CLI_PATH, '--dry-run', '--evidence-only'], {
+        cwd: tmp,
+        encoding: 'utf8',
+      })
+      assert.equal(res.status, 0, res.stderr)
+      assert.equal(readFileSync(trackedPath, 'utf8'), 'ORIGINAL_TRACKED_CONTENT\n')
+      assert.equal(existsSync(join(tmp, 'artifacts/tmp/ic/M2-evidence.md')), true)
+
+      // Refuses --dry-run --evidence-only --output pointing outside artifacts/tmp/ic/
+      const bad = spawnSync(process.execPath, [CLI_PATH, '--dry-run', '--evidence-only', '--output', trackedPath], {
+        cwd: tmp,
+        encoding: 'utf8',
+      })
+      assert.notEqual(bad.status, 0)
+      assert.equal(readFileSync(trackedPath, 'utf8'), 'ORIGINAL_TRACKED_CONTENT\n')
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

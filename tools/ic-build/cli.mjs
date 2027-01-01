@@ -4,18 +4,17 @@
  *
  * Usage:
  *   node tools/ic-build/cli.mjs [--dry-run] [--date YYYYMMDD] [--out-dir <path>] [--repo owner/name]
- *   node tools/ic-build/cli.mjs --evidence-only [--output docs/delivery/M2-evidence.md]
+ *   node tools/ic-build/cli.mjs --evidence-only [--dry-run] [--out-dir <path>] [--output docs/delivery/M2-evidence.md]
  */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { generateM2Evidence, runIcBuild } from './index.mjs'
 
 /** @param {readonly string[]} argv */
 function parseArgs(argv) {
   let dryRun = false
   let evidenceOnly = false
-  let writeEvidence = false
   let dateStamp
   let outDir
   let output
@@ -29,8 +28,6 @@ function parseArgs(argv) {
       dryRun = true
     } else if (arg === '--evidence-only') {
       evidenceOnly = true
-    } else if (arg === '--write-evidence') {
-      writeEvidence = true
     } else if (arg === '--date' && argv[i + 1]) {
       dateStamp = argv[i + 1]
       i += 1
@@ -53,13 +50,22 @@ function parseArgs(argv) {
       throw new RangeError(`Unknown argument: ${arg}`)
     }
   }
-  return { dryRun, evidenceOnly, writeEvidence, dateStamp, outDir, output, repo, mainBranch, integrationBranch }
+  return { dryRun, evidenceOnly, dateStamp, outDir, output, repo, mainBranch, integrationBranch }
 }
 
 try {
   const opts = parseArgs(process.argv.slice(2))
   if (opts.evidenceOnly) {
     const repoRoot = process.cwd()
+    const dryRunOutDir = opts.outDir ?? resolve(repoRoot, 'artifacts/tmp/ic')
+    if (opts.dryRun && opts.output) {
+      const rel = relative(dryRunOutDir, opts.output)
+      if (rel.startsWith('..')) {
+        throw new RangeError(
+          `Refusing --dry-run --evidence-only with --output outside ${dryRunOutDir} (${opts.output}); omit --output to write under artifacts/tmp/ic/`,
+        )
+      }
+    }
     let candidateSha = 'unknown'
     try {
       candidateSha = execFileSync('git', ['rev-parse', `origin/${opts.integrationBranch}`], {
@@ -71,7 +77,9 @@ try {
       // Fallback to unknown if git ref is unavailable
     }
     const res = generateM2Evidence({ repoRoot, candidateSha, candidateBranch: opts.integrationBranch })
-    const target = opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md')
+    const target = opts.dryRun
+      ? (opts.output ?? join(dryRunOutDir, 'M2-evidence.md'))
+      : (opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md'))
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, res.markdown, 'utf8')
     process.stdout.write(

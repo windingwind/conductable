@@ -1,10 +1,10 @@
 # M2 Integration Candidate — Acceptance Evidence
 
-Generated deterministically by `node tools/ic-build/cli.mjs` for `integration/m2` (`37d6cfe`).
+Generated deterministically by `node tools/ic-build/cli.mjs` for `integration/m2`.
 
 - Evidence index: [evidence-index.md](evidence-index.md)
 - Status vocabulary: `PASS` | `FAIL` | `BLOCKED` | `NOT_VERIFIED` | `NOT_APPLICABLE`
-- Missing credentials or unrun release-candidate manifests are recorded as `NOT_VERIFIED` with their reason, never `PASS`.
+- Missing credentials, stale-commit runs, or non-real mode runs on real-harness criteria are recorded as `NOT_VERIFIED` with their reason, never `PASS`.
 
 ## R01: Three real, independent runtime providers
 
