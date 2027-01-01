@@ -11,6 +11,7 @@ import {
   fail,
   nowIsoTimestamp,
   ok,
+  toConductableError,
   type ConductableErrorV1,
   type IsoTimestamp,
   type RequestId,
@@ -110,11 +111,7 @@ export async function runSessionStartup(
     try {
       await run()
     } catch (err) {
-      const error =
-        err && typeof err === 'object' && 'code' in err && 'message' in err
-          ? (err as ConductableErrorV1)
-          : conductableError('UNAVAILABLE', `Startup phase '${phase}' failed`)
-      return { completed: gate.completedPhases(), failedPhase: phase, error }
+      return { completed: gate.completedPhases(), failedPhase: phase, error: toConductableError(err) }
     }
     gate.markCompleted(phase)
   }
@@ -154,15 +151,58 @@ export interface RecoveryGuardContext {
   readonly clock?: () => IsoTimestamp
 }
 
+function checkExpiryAndLedger(
+  ctx: RecoveryGuardContext,
+  input: RecoverySideEffectCheckInput,
+): ResultV1<void> {
+  const now = (ctx.clock ?? nowIsoTimestamp)()
+  if (input.expiresAt !== undefined && Date.parse(input.expiresAt) <= Date.parse(now)) {
+    return fail(conductableError('EXPIRED', 'Restored command or request has expired'))
+  }
+  const existing = ctx.ledger.getRecord(input.principal.namespace, input.requestId)
+  if (existing?.state === 'in-doubt') {
+    return fail(conductableError('IN_DOUBT', 'Command is in-doubt after restart; reconcile via snapshot before retrying'))
+  }
+  return ok(undefined)
+}
+
+function checkTargetConfirmation(
+  ctx: RecoveryGuardContext,
+  input: RecoverySideEffectCheckInput,
+): ResultV1<void> {
+  let targetProviderId = input.providerInstanceId
+  const state = ctx.getState()
+  if (input.sessionId !== undefined) {
+    const obs = state.sessions.get(input.sessionId)
+    if (!obs) {
+      return fail(conductableError('UNAVAILABLE', `Session '${input.sessionId}' is not present in reconciled projection`))
+    }
+    if (targetProviderId !== undefined && targetProviderId !== obs.ref.providerInstanceId) {
+      return fail(conductableError('CONFLICT', `Session '${input.sessionId}' does not belong to provider '${targetProviderId}'`))
+    }
+    targetProviderId = obs.ref.providerInstanceId
+  }
+  if (targetProviderId !== undefined) {
+    const provider = ctx.registry.get(targetProviderId)
+    if (!provider || !ctx.isProviderReconciled(targetProviderId)) {
+      return fail(conductableError('UNAVAILABLE', `Provider '${targetProviderId}' is not reconciled`))
+    }
+    if (input.sessionId !== undefined && state.confirmedEpochs.get(input.sessionId) !== provider.epoch) {
+      return fail(conductableError('UNAVAILABLE', `Session '${input.sessionId}' is not confirmed in current epoch`))
+    }
+  }
+  return ok(undefined)
+}
+
 /**
  * Re-checks R08 recovery invariants immediately before any side effect of a restored or `in-doubt`
  * command (spec p.32):
  * 1. `reconcile` phase has completed (outbox never runs early).
  * 2. Principal binding is not revoked and its binding epoch is still active (`principal.check()`).
- * 3. Command has not expired (`expiresAt` vs `clock()`).
- * 4. Existing ledger entry is not `in-doubt` (never blindly retry uncertain external effects).
- * 5. Live authorization succeeds (`principal.authorize(...)`).
- * 6. Target provider/session (when specified) is reconciled and confirmed in the current epoch.
+ * 3. Command has not expired (`expiresAt` vs `clock()`) and ledger entry is not `in-doubt`.
+ * 4. Live authorization succeeds (`principal.authorize(...)`).
+ * 5. Synchronously re-checks binding validity, clock expiry, `in-doubt` ledger status, and target
+ *    provider/session confirmation after the authorization await.
  */
 export async function checkRecoverySideEffect(
   ctx: RecoveryGuardContext,
@@ -172,38 +212,20 @@ export async function checkRecoverySideEffect(
     return fail(conductableError('CONFLICT', 'Cannot execute recovery side effect before reconcile phase completes'))
   }
 
-  // 1. Revocation & binding epoch check (fail closed).
+  // 1-3. Pre-authorization checks: binding, expiry, IN_DOUBT.
   const active = input.principal.check()
   if (!active.ok) return active
+  const preCheck = checkExpiryAndLedger(ctx, input)
+  if (!preCheck.ok) return preCheck
 
-  // 2. Expiry check via injected clock.
-  const now = (ctx.clock ?? nowIsoTimestamp)()
-  if (input.expiresAt !== undefined && Date.parse(input.expiresAt) <= Date.parse(now)) {
-    return fail(conductableError('EXPIRED', 'Restored command or request has expired'))
-  }
-
-  // 3. Never blindly retry an IN_DOUBT ledger record (spec p.32).
-  const existing = ctx.ledger.getRecord(input.principal.namespace, input.requestId)
-  if (existing?.state === 'in-doubt') {
-    return fail(conductableError('IN_DOUBT', 'Command is in-doubt after restart; reconcile via snapshot before retrying'))
-  }
-
-  // 4. Re-authorize against live restored grants/authority, then re-verify binding synchronously.
+  // 4. Re-authorize against live restored grants/authority.
   const authorized = await input.principal.authorize(input.authorityRequest)
   if (!authorized.ok) return authorized
+
+  // 5. Synchronous post-await re-checks: binding, expiry, IN_DOUBT, and target confirmation.
   const stillActive = input.principal.check()
   if (!stillActive.ok) return stillActive
-
-  // 5. Verify provider & session confirmation in current reconciled epoch.
-  if (input.providerInstanceId !== undefined) {
-    const provider = ctx.registry.get(input.providerInstanceId)
-    if (!provider || !ctx.isProviderReconciled(input.providerInstanceId)) {
-      return fail(conductableError('UNAVAILABLE', `Provider '${input.providerInstanceId}' is not reconciled`))
-    }
-    if (input.sessionId !== undefined && ctx.getState().confirmedEpochs.get(input.sessionId) !== provider.epoch) {
-      return fail(conductableError('UNAVAILABLE', `Session '${input.sessionId}' is not confirmed in current epoch`))
-    }
-  }
-
-  return ok(undefined)
+  const postCheck = checkExpiryAndLedger(ctx, input)
+  if (!postCheck.ok) return postCheck
+  return checkTargetConfirmation(ctx, input)
 }

@@ -121,18 +121,165 @@ describe('R08 session startup order and recovery re-checks (spec p.32)', () => {
     expect(okReport.failedPhase).toBeUndefined()
     expect(order).toEqual(['identity', 'providers', 'reconcile', 'outbox'])
 
-    // Failure during reconcile prevents outbox from ever running.
+    // Failure during reconcile maps raw non-v1 database errors through toConductableError -> safe UNAVAILABLE and skips outbox.
     let outboxRan = false
+    const rawDbErr = Object.assign(new Error('raw database diagnostic'), {
+      code: 'ERR_SQLITE_ERROR',
+      detail: { raw: 'sentinel' },
+    })
     const failReport = await runSessionStartup({
       restoreIdentity: () => undefined,
       registerProviders: () => undefined,
-      reconcileSnapshots: async () => { throw conductableError('UNAVAILABLE', 'discover failed') },
+      reconcileSnapshots: async () => { throw rawDbErr },
       drainOutbox: () => { outboxRan = true },
     })
     expect(failReport.completed).toEqual(['identity', 'providers'])
     expect(failReport.failedPhase).toBe('reconcile')
     expect(failReport.error?.code).toBe('UNAVAILABLE')
+    expect(JSON.stringify(failReport.error)).not.toContain('sentinel')
+    expect(JSON.stringify(failReport.error)).not.toContain('ERR_SQLITE_ERROR')
     expect(outboxRan).toBe(false)
+  })
+
+  it('re-checks expiry, IN_DOUBT after deferred authorize() and enforces session-only confirmation without providerInstanceId', async () => {
+    let nowMs = 1_700_000_000_000
+    const clock = () => toIsoTimestamp(nowMs)
+    const repo = new InMemorySessionRepository()
+    const obs: SessionObservation = {
+      ref: makeSessionRef(PID, asNativeSessionId('s-deferred')),
+      ownership: 'managed',
+      nativeState: 'created',
+      lifecycle: 'live',
+      activity: 'idle',
+      connectivity: 'connected',
+      pendingRequests: [],
+      observedAt: clock(),
+      source: 'snapshot',
+      confidence: 'authoritative',
+      generation: 1,
+    }
+    repo.putSession(obs)
+
+    let releaseAuth: (() => void) | null = null
+    let onAuthEntered: (() => void) | null = null
+    const authority: AuthorityAdapterV1 = {
+      resolveBinding: async () => ok({ bindingId: BIND_A, participantId: PART_A, epoch: 1 }),
+      isBindingActive: () => true,
+      ownerParticipant: () => undefined,
+      authorize: async () => {
+        onAuthEntered?.()
+        await new Promise<void>(r => { releaseAuth = r })
+        return ok(undefined)
+      },
+      onBindingInvalidated: () => () => undefined,
+    }
+
+    const access = createAccessService()
+    const dAuth = access.register('authority', authority)
+    const dIng = access.register('ingress', {
+      id: INGRESS,
+      accepts: ['endpointBinding'],
+      verify: async () => ({ endpointRef: EP_A, epoch: 1 }),
+    })
+    let capturedPrincipal: AccessPrincipalV1 | null = null
+    const dView = access.register('view', {
+      kind: 'session',
+      open: p => {
+        capturedPrincipal = p
+        return {} as never
+      },
+    })
+
+    const ledger = new CommandLedger(repo, clock)
+    const registry = new ProviderRegistry('1.0.0', repo)
+    const spies = { createCalls: 0, executeCalls: 0, restoreCalls: 0, discoverCalls: 0 }
+    const dProv = registry.register(
+      { id: PID, apiRange: '^1.0.0', capabilities: [...SESSION_CAPABILITIES], implementation: makeStubProvider(obs, spies) },
+      () => undefined,
+    )
+    const gate = new SessionStartupGate()
+    gate.markCompleted('identity')
+    gate.markCompleted('providers')
+    gate.markCompleted('reconcile')
+
+    let state = createProjectionState([obs])
+    state = { ...state, confirmedEpochs: new Map([[obs.ref.id, registry.getEpoch(PID)]]) }
+    const guardCtx = {
+      gate,
+      ledger,
+      registry,
+      getState: () => state,
+      isProviderReconciled: () => true,
+      clock,
+    }
+
+    try {
+      const auth = await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS, token: 'tok' })
+      const principal = capturedPrincipal as AccessPrincipalV1 | null
+      if (!auth.ok || !principal) throw new TypeError('expected principal')
+
+      // 1. Deferred authorize(): clock advances past expiresAt before authorize resolves -> EXPIRED.
+      const authEntered1 = new Promise<void>(r => { onAuthEntered = r })
+      const pExp = checkRecoverySideEffect(guardCtx, {
+        principal,
+        authorityRequest: { action: 'session.send', resourceRef: obs.ref.id },
+        requestId: asRequestId('def-exp'),
+        expiresAt: toIsoTimestamp(nowMs + 1000),
+        sessionId: obs.ref.id,
+      })
+      await authEntered1
+      nowMs += 2000
+      const wake1 = releaseAuth as (() => void) | null
+      wake1?.()
+      const expRes = await pExp
+      expect(!expRes.ok && expRes.error.code === 'EXPIRED').toBe(true)
+
+      // 2. Deferred authorize(): ledger transitions to in-doubt during authorize wait -> IN_DOUBT.
+      const digest = await commandPayloadDigest('send', { requestId: 'def-indoubt', content: 'hi' })
+      const authEntered2 = new Promise<void>(r => { onAuthEntered = r })
+      const pInDoubt = checkRecoverySideEffect(guardCtx, {
+        principal,
+        authorityRequest: { action: 'session.send', resourceRef: obs.ref.id },
+        requestId: asRequestId('def-indoubt'),
+        sessionId: obs.ref.id,
+      })
+      await authEntered2
+      const claim = ledger.reserve({
+        namespace: principal.namespace,
+        requestId: asRequestId('def-indoubt'),
+        operation: 'send',
+        providerInstanceId: PID,
+        dispatchEpoch: registry.getEpoch(PID),
+        payloadDigest: digest,
+        sessionId: obs.ref.id,
+      })
+      if (claim.kind === 'reserved') claim.handle.finishInDoubt(conductableError('IN_DOUBT', 'lost'))
+      const wake2 = releaseAuth as (() => void) | null
+      wake2?.()
+      const inDoubtRes = await pInDoubt
+      expect(!inDoubtRes.ok && inDoubtRes.error.code === 'IN_DOUBT').toBe(true)
+
+      // 3. Session-only input (no providerInstanceId) for a missing/unconfirmed session -> UNAVAILABLE.
+      state = createProjectionState([])
+      const authEntered3 = new Promise<void>(r => { onAuthEntered = r })
+      const pMissing = checkRecoverySideEffect(guardCtx, {
+        principal,
+        authorityRequest: { action: 'session.send', resourceRef: obs.ref.id },
+        requestId: asRequestId('sess-only-missing'),
+        sessionId: obs.ref.id,
+      })
+      await authEntered3
+      const wake3 = releaseAuth as (() => void) | null
+      wake3?.()
+      const missingRes = await pMissing
+      expect(!missingRes.ok && missingRes.error.code === 'UNAVAILABLE').toBe(true)
+    } finally {
+      dProv()
+      dView()
+      dIng()
+      dAuth()
+      access.dispose()
+    }
   })
 
   it('re-checks reconcile gate, revocation, binding epoch, expiry, and IN_DOUBT before any recovery side effect', async () => {
