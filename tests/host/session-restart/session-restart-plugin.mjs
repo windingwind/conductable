@@ -4,16 +4,18 @@
  *
  * Scenarios driven via `CONDUCTABLE_SR_PHASE`:
  * - `clean-boot1`: creates a managed session + adopts an observed session on `dsh:local`, completes
- *   a `send` command, and signals ready for clean shutdown.
+ *   a `send` command, saves original receipt fields, and signals ready for graceful shutdown.
  * - `clean-boot2`: verifies managed & adopted ownership + native IDs restored (not `'observed'`),
- *   and same-`requestId` retry returns the stored receipt (`replayed: true`) with zero second dispatch.
+ *   and same-`requestId` retries return the exact stored receipts (`replayed: true`) with zero new dispatch.
  * - `sigkill-reserved`: holds `ToolAttachmentResolverV1.resolve` AFTER `reserveLedger()` commits
  *   `state: 'reserved'` in SQLite and BEFORE provider I/O, emitting `ready-for-sigkill-reserved`.
- * - `sigkill-dispatched`: dispatches a `send` on `dsh:local` that opens a native approval request
- *   (leaving the command `'dispatched'` with a pending request), emitting `ready-for-sigkill-dispatched`.
+ * - `sigkill-dispatched`: resumes the managed session and dispatches a `send` on `dsh:local` whose
+ *   scripted LLM `stream()` emits `stream-holding-for-sigkill` and hangs until `SIGKILL`, leaving
+ *   `command_ledger.state = 'dispatched'` on disk.
  * - `sigkill-verify`: after both SIGKILL crashes, verifies `sr-kill-reserved` and `sr-kill-dispatched`
- *   are `in-doubt` with zero blind resends, and verifies subscriber notification (`request.closed`
- *   `status: 'expired'`) on reload.
+ *   are `in-doubt`, verifies `sr-kill-dispatched` replay matches every saved receipt field with zero
+ *   additional LLM calls compared to the pre-kill baseline, and runs separate same-process provider
+ *   reload coverage (`fake:sub-notify`) verifying subscriber `request.closed` (`expired`) delivery.
  */
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -27,8 +29,6 @@ export const inject = [
   'sessions',
   'sessionPersistence',
   'llm',
-  'tools',
-  'approval',
   'conductableAccessV1',
   'conductableSessionV1',
 ]
@@ -43,7 +43,7 @@ function emit(tracePath, event, data = {}) {
 function readState(statePath) {
   return existsSync(statePath)
     ? JSON.parse(readFileSync(statePath, 'utf8'))
-    : { llmCalls: 0, gatedToolCalls: 0 }
+    : { llmCalls: 0 }
 }
 
 function writeState(statePath, st) {
@@ -55,6 +55,37 @@ function unwrapOk(res, label) {
     throw new Error(`${label} failed: ${res?.error?.code ?? 'UNKNOWN'} ${res?.error?.message ?? ''}`)
   }
   return res.value
+}
+
+function pickStableReceipt(receipt) {
+  return {
+    requestId: receipt.requestId,
+    operation: receipt.operation,
+    payloadDigest: receipt.payloadDigest,
+    sessionId: receipt.sessionId,
+    createdAt: receipt.createdAt,
+    ...(receipt.created ? { created: receipt.created } : {}),
+  }
+}
+
+function receiptMatchesSaved(actual, saved) {
+  if (!saved) return false
+  const baseMatch =
+    actual.requestId === saved.requestId &&
+    actual.operation === saved.operation &&
+    actual.payloadDigest === saved.payloadDigest &&
+    actual.sessionId === saved.sessionId &&
+    actual.createdAt === saved.createdAt
+  if (!baseMatch) return false
+  if (saved.created) {
+    return (
+      actual.created?.sessionRef?.id === saved.created.sessionRef?.id &&
+      actual.created?.sessionRef?.providerInstanceId === saved.created.sessionRef?.providerInstanceId &&
+      actual.created?.sessionRef?.nativeId === saved.created.sessionRef?.nativeId &&
+      actual.created?.nativeState === saved.created.nativeState
+    )
+  }
+  return true
 }
 
 function textChunks(text) {
@@ -125,28 +156,6 @@ export function apply(ctx) {
   }
   ctx.effect(() => ctx.llm.registerAdapter(['probe'], adapter))
 
-  ctx.effect(() => ctx.tools.register({
-    name: 'conductable_sr_gated',
-    description: 'Requires native approval so the turn stays open across SIGKILL.',
-    parameters: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'] },
-    output: {
-      schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
-      render(_args, value) { return [{ type: 'text', text: JSON.stringify(value) }] },
-    },
-    async execute(args, toolCtx) {
-      await ctx.approval.requestApproval({
-        sessionId: toolCtx.sessionId,
-        toolName: 'conductable_sr_gated',
-        summary: `Approve gated op ${args.tag}`,
-        arguments: args,
-      })
-      const st = readState(statePath)
-      st.gatedToolCalls = (st.gatedToolCalls ?? 0) + 1
-      writeState(statePath, st)
-      return { ok: true }
-    },
-  }))
-
   const run = async () => {
     try {
       const access = ctx.get('conductableAccessV1')
@@ -170,7 +179,7 @@ export function apply(ctx) {
         const managedId = created.sessionId
         const managedObs = unwrapOk(await owner.session.query('get', { sessionId: managedId }), 'get managed')
 
-        // 2. Create an external/observed DSH session directly via ctx.agents, dispose handle so it's cold/observed, reconcile, and adopt it.
+        // 2. Create an external/observed DSH session via ctx.agents, dispose handle so it's cold/observed, reconcile, and adopt it.
         const obsHandle = await ctx.agents.create({ llmProvider: 'probe', model: 'sr-scripted-1' })
         const nativeObservedId = obsHandle.agent.session.id
         await obsHandle.dispose()
@@ -185,7 +194,7 @@ export function apply(ctx) {
 
         // 3. Dispatch a send command on the managed session and wait for completion.
         script.push(textChunks('send-turn-2'))
-        unwrapOk(
+        const sent = unwrapOk(
           await owner.session.command('send', { sessionId: managedId, requestId: 'sr-send-1', content: 'ping' }),
           'send managed',
         )
@@ -200,6 +209,8 @@ export function apply(ctx) {
           managedNativeId: managedObs.ref.nativeId,
           adoptedId: obsEntry.ref.id,
           adoptedNativeId: obsEntry.ref.nativeId,
+          savedCreateReceipt: pickStableReceipt(created),
+          savedSendReceipt: pickStableReceipt(sent),
         })
         emit(tracePath, 'clean-boot1-ready', {
           managedId,
@@ -222,7 +233,7 @@ export function apply(ctx) {
           adoptedObs.ownership === 'adopted' &&
           adoptedObs.ref.nativeId === st.adoptedNativeId
 
-        // Same-requestId retries must return stored receipts with zero second dispatch.
+        // Same-requestId retries must return exact stored receipts with zero second dispatch.
         const replayCreate = unwrapOk(
           await owner.session.command('create', {
             providerInstanceId: DSH_PROVIDER_ID,
@@ -240,13 +251,23 @@ export function apply(ctx) {
           'replay send',
         )
         const llmAfter = readState(statePath).llmCalls
-        const replayOk = replayCreate.replayed === true && replaySend.replayed === true && llmAfter === llmBefore
+        const createMatches =
+          replayCreate.replayed === true &&
+          replayCreate.state === 'completed' &&
+          receiptMatchesSaved(replayCreate, st.savedCreateReceipt)
+        const sendMatches =
+          replaySend.replayed === true &&
+          replaySend.state === 'completed' &&
+          receiptMatchesSaved(replaySend, st.savedSendReceipt)
+        const replayOk = createMatches && sendMatches && llmAfter === llmBefore
 
         emit(tracePath, 'clean-boot2-done', {
           status: ownershipRestored && replayOk && secretHash === st.secretHash ? 'PASS' : 'FAIL',
           ownershipRestored,
           managedOwnership: managedObs.ownership,
           adoptedOwnership: adoptedObs.ownership,
+          createMatches,
+          sendMatches,
           replayOk,
           sameSecret: secretHash === st.secretHash,
         })
@@ -254,12 +275,11 @@ export function apply(ctx) {
       }
 
       if (phase === 'sigkill-reserved') {
-        // Register a tool-attachment provider + resolver that blocks AFTER SQLite reservation and BEFORE provider.create.
+        // Hold ToolAttachmentResolverV1.resolve AFTER SQLite reserveLedger() commits state='reserved' and BEFORE provider.create.
         const caps = ['session.discover', 'session.create', 'session.createEmpty', 'session.toolAttachment']
         const dRes = session.register('toolAttachmentResolver', {
           resolve: async () => {
             emit(tracePath, 'ready-for-sigkill-reserved', { requestId: 'sr-kill-reserved' })
-            // Hold indefinitely until the test runner sends SIGKILL.
             await new Promise(() => {})
             return undefined
           },
@@ -298,7 +318,7 @@ export function apply(ctx) {
       if (phase === 'sigkill-dispatched') {
         await session.reconcileProvider(DSH_PROVIDER_ID)
         const st = readState(statePath)
-        // Resume the cold managed session after boot3's SIGKILL so dsh:local has a live handle for send.
+        // Resume the cold managed session so dsh:local has a live handle for send.
         unwrapOk(
           await owner.session.command('resume', {
             sessionId: st.managedId,
@@ -317,6 +337,11 @@ export function apply(ctx) {
         if (sent.state !== 'dispatched') {
           throw new Error(`expected sr-kill-dispatched to be dispatched, got ${sent.state} (${sent.error?.code ?? ''})`)
         }
+        const latest = readState(statePath)
+        writeState(statePath, {
+          ...latest,
+          savedDispatchedReceipt: pickStableReceipt(sent),
+        })
         emit(tracePath, 'ready-for-sigkill-dispatched', {
           requestId: 'sr-kill-dispatched',
           state: sent.state,
@@ -325,14 +350,13 @@ export function apply(ctx) {
       }
 
       if (phase === 'sigkill-verify') {
+        const expectedLlmCalls = Number(process.env.CONDUCTABLE_SR_EXPECTED_LLM_CALLS ?? '-1')
         const st = readState(statePath)
-        const llmBefore = st.llmCalls
         const expiredEvents = []
         const dSub = owner.session.subscribe({ kinds: ['request.closed'] }, (ev) => {
           expiredEvents.push({ nativeRequestId: ev.nativeRequestId, status: ev.status })
         })
 
-        // Trigger a provider re-registration/reconcile to verify subscriber notification on reload as well as recovered states.
         await session.reconcileProvider(DSH_PROVIDER_ID)
         const reservedStatus = unwrapOk(
           await owner.session.query('commandStatus', { requestId: 'sr-kill-reserved' }),
@@ -342,7 +366,7 @@ export function apply(ctx) {
           await owner.session.query('commandStatus', { requestId: 'sr-kill-dispatched' }),
           'status dispatched',
         )
-        // Retrying the in-doubt command returns stored in-doubt receipt with NO blind resend.
+        // Retrying the in-doubt command returns exact stored in-doubt receipt with NO blind resend.
         const retryDispatched = unwrapOk(
           await owner.session.command('send', {
             sessionId: st.managedId,
@@ -353,7 +377,7 @@ export function apply(ctx) {
         )
         const obsAfter = unwrapOk(await owner.session.query('get', { sessionId: st.managedId }), 'get after crash')
 
-        // Also register a temporary provider with a persisted pending request and re-register to verify subscriber request.closed notification.
+        // Separate same-process provider reload coverage verifying subscriber request.closed (expired) delivery.
         const notifyPid = 'fake:sub-notify'
         const notifyCaps = ['session.discover']
         const notifyRef = { id: 'sess_v1_notify_pending', providerInstanceId: notifyPid, nativeId: 'nat-notify' }
@@ -415,14 +439,17 @@ export function apply(ctx) {
         dSub()
 
         const stAfter = readState(statePath)
+        const dispatchedReplayMatches =
+          retryDispatched.replayed === true &&
+          retryDispatched.state === 'in-doubt' &&
+          receiptMatchesSaved(retryDispatched, st.savedDispatchedReceipt)
+        const llmUnchanged = expectedLlmCalls >= 0 && stAfter.llmCalls === expectedLlmCalls
         const pass =
           reservedStatus.state === 'in-doubt' &&
           (stAfter.reservedProviderCalls ?? 0) === 0 &&
           dispatchedStatus.state === 'in-doubt' &&
-          retryDispatched.replayed === true &&
-          retryDispatched.state === 'in-doubt' &&
-          stAfter.llmCalls === llmBefore &&
-          (stAfter.gatedToolCalls ?? 0) === 0 &&
+          dispatchedReplayMatches &&
+          llmUnchanged &&
           obsAfter.pendingRequests.length === 0 &&
           expiredEvents.some((e) => e.nativeRequestId === 'nr-reload-exp' && e.status === 'expired')
 
@@ -430,9 +457,9 @@ export function apply(ctx) {
           status: pass ? 'PASS' : 'FAIL',
           reservedState: reservedStatus.state,
           dispatchedState: dispatchedStatus.state,
-          retryReplayed: retryDispatched.replayed,
-          llmDelta: stAfter.llmCalls - llmBefore,
-          gatedToolCalls: stAfter.gatedToolCalls ?? 0,
+          dispatchedReplayMatches,
+          expectedLlmCalls,
+          actualLlmCalls: stAfter.llmCalls,
           pendingAfterCrash: obsAfter.pendingRequests.length,
           expiredNotified: expiredEvents.length,
         })
