@@ -86,9 +86,11 @@ afterAll(() => {
       detectedNodeVersion: process.versions.node,
       platform: process.platform,
     },
-    notes: dshCliChecked
-      ? 'Host support matrix alignment (including installed DSH CLI --version) and structured UNSUPPORTED validator checks passed.'
-      : 'Host support matrix alignment and structured UNSUPPORTED validator checks passed; local DSH CLI binary not present on this runner (dshCliChecked=false).',
+    notes: status === 'PASS'
+      ? (dshCliChecked
+        ? 'Host support matrix alignment (including installed DSH CLI --version) and structured UNSUPPORTED validator checks passed.'
+        : 'Host support matrix alignment and structured UNSUPPORTED validator checks passed; local DSH CLI binary not present on this runner (dshCliChecked=false).')
+      : `Host support matrix compatibility check failed (${comp03Passed}/${COMP03_EXPECTED} cases passed; dshCliChecked=${String(dshCliChecked)}).`,
   })
 })
 

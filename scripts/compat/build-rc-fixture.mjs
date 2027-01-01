@@ -50,7 +50,7 @@ export function loadRcFixtureSpec(repoRoot) {
  * against the pinned RC descriptor, writes `SHA256SUMS` + `fixture-manifest.json`, and compiles
  * the external RC consumer against the extracted packed tarball.
  *
- * @param {{ repoRoot: string, outDir: string, specOverride?: Record<string, unknown> }} opts
+ * @param {{ repoRoot: string, outDir: string, specOverride?: Record<string, unknown>, packFn?: (apiPkgDir: string, tarDir: string) => string }} opts
  */
 export function buildFrozenRcFixture(opts) {
   const repoRoot = resolve(opts.repoRoot)
@@ -88,12 +88,29 @@ export function buildFrozenRcFixture(opts) {
 
   const tarDir = join(outDir, 'tarballs')
   mkdirSync(tarDir, { recursive: true })
-  const packOut = runPnpm(['pack', '--pack-destination', tarDir, '--json'], { cwd: apiPkgDir })
-  const packInfo = JSON.parse(packOut)
-  const tarballName = String(packInfo.filename).split(/[\\/]/).pop()
-  if (!tarballName) throw new Error(`pnpm pack did not report a tarball filename: ${packOut}`)
+  let tarballPath
+  let tarballName
+  if (opts.packFn) {
+    tarballPath = resolve(opts.packFn(apiPkgDir, tarDir))
+    tarballName = tarballPath.split(/[\\/]/).pop() ?? ''
+  } else {
+    const packOut = runPnpm(['pack', '--pack-destination', tarDir, '--json'], { cwd: apiPkgDir })
+    const packInfo = JSON.parse(packOut)
+    tarballName = String(packInfo.filename).split(/[\\/]/).pop() ?? ''
+    tarballPath = join(tarDir, tarballName)
+  }
+  if (!tarballName) throw new Error('pnpm pack did not report a tarball filename')
 
-  const tarballPath = join(tarDir, tarballName)
+  const consumerDir = join(outDir, 'consumer')
+  cpSync(join(repoRoot, spec.consumerDir), consumerDir, { recursive: true })
+  const extractedDir = extractTarballToNodeModules(tarballPath, consumerDir, spec.packageName)
+  const extractedPkg = JSON.parse(readFileSync(join(extractedDir, 'package.json'), 'utf8'))
+  if (extractedPkg.name !== spec.packageName || extractedPkg.version !== spec.packageVersion) {
+    throw new Error(
+      `Extracted tarball manifest mismatch: expected ${spec.packageName}@${spec.packageVersion}, got ${extractedPkg.name}@${extractedPkg.version}`,
+    )
+  }
+
   const tarballBytes = statSync(tarballPath).size
   const tarballSha256 = sha256Hex(readFileSync(tarballPath))
 
@@ -108,16 +125,6 @@ export function buildFrozenRcFixture(opts) {
     reportSha256: actualReportSha256,
   }
   writeFileSync(join(tarDir, 'fixture-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
-
-  const consumerDir = join(outDir, 'consumer')
-  cpSync(join(repoRoot, spec.consumerDir), consumerDir, { recursive: true })
-  const extractedDir = extractTarballToNodeModules(tarballPath, consumerDir, spec.packageName)
-  const extractedPkg = JSON.parse(readFileSync(join(extractedDir, 'package.json'), 'utf8'))
-  if (extractedPkg.name !== spec.packageName || extractedPkg.version !== spec.packageVersion) {
-    throw new Error(
-      `Extracted tarball manifest mismatch: expected ${spec.packageName}@${spec.packageVersion}, got ${extractedPkg.name}@${extractedPkg.version}`,
-    )
-  }
 
   const tscBin = join(repoRoot, 'node_modules/.bin/tsc')
   const tscRes = spawnSync(tscBin, ['-p', join(consumerDir, 'tsconfig.json')], { encoding: 'utf8' })

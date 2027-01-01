@@ -93,7 +93,7 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
   afterAll(() => {
     // Current-build packed-tarball round trip is development evidence; true frozen-RC compatibility
     // without recompiling against a previously frozen RC baseline remains NOT_VERIFIED until R1 freeze.
-    const roundTripPassed = comp01Passed === 3
+    const roundTripPassed = comp01Passed === 4
     const status = roundTripPassed ? 'NOT_VERIFIED' : 'FAIL'
     emitCompatEvidence({
       requirement: 'R07',
@@ -110,10 +110,12 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
         frozenBaselinePresent: false,
         devRoundTripStatus: roundTripPassed ? 'PASS' : 'FAIL',
         passedCases: comp01Passed,
-        expectedCases: 3,
+        expectedCases: 4,
         ...comp01Meta,
       },
-      notes: 'Development round-trip against freshly packed @conductable/api-v1@0.0.0 passed (SHA-256 + version/name checks + deep-import rejection). Frozen-RC status stays NOT_VERIFIED until an independently frozen RC baseline tarball and pre-compiled consumer exist.',
+      notes: roundTripPassed
+        ? 'Development round-trip against freshly packed @conductable/api-v1@0.0.0 passed (SHA-256, version/name checks, and deep-import rejection). Frozen-RC status remains NOT_VERIFIED until an independently frozen RC baseline tarball and pre-compiled consumer exist.'
+        : `Development round-trip failed (${comp01Passed}/4 cases passed); frozen-RC compatibility failed.`,
     })
   })
 
@@ -202,6 +204,35 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
         specOverride: { packageVersion: '0.0.1' },
       }),
     ).toThrow(/Frozen RC package version mismatch: expected 0\.0\.1, got 0\.0\.0/)
+    comp01Passed += 1
+  })
+
+  it('rejects a packed tarball whose extracted package.json version mismatches without publishing SHA256SUMS or fixture-manifest.json', () => {
+    mkdirSync(TMP_BASE, { recursive: true })
+    const outDir = mkdtempSync(join(TMP_BASE, 'compat-extracted-mismatch-'))
+    const stageDir = mkdtempSync(join(TMP_BASE, 'compat-bad-tar-'))
+    createdDirs.push(outDir, stageDir)
+
+    mkdirSync(join(stageDir, 'package'), { recursive: true })
+    writeFileSync(
+      join(stageDir, 'package/package.json'),
+      JSON.stringify({ name: '@conductable/api-v1', version: '0.0.1' }),
+    )
+
+    expect(() =>
+      buildFrozenRcFixture({
+        repoRoot: ROOT,
+        outDir,
+        packFn: (_apiPkgDir, tarDir) => {
+          const badTar = join(tarDir, 'conductable-api-v1-0.0.1.tgz')
+          execFileSync('tar', ['-czf', badTar, '-C', stageDir, 'package'])
+          return badTar
+        },
+      }),
+    ).toThrow(/Extracted tarball manifest mismatch: expected @conductable\/api-v1@0\.0\.0, got @conductable\/api-v1@0\.0\.1/)
+
+    expect(existsSync(join(outDir, 'tarballs/SHA256SUMS'))).toBe(false)
+    expect(existsSync(join(outDir, 'tarballs/fixture-manifest.json'))).toBe(false)
     comp01Passed += 1
   })
 })
