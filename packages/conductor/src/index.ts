@@ -19,20 +19,37 @@ export interface ConductorPluginConfig {
   readonly bindings?: readonly ConductorBindingConfig[]
   /** When `false`, conductor stays inactive and manual approvals continue unaffected (spec p.28). */
   readonly enabled?: boolean
-  /** When `true`, starts subscriptions immediately on activation; defaults to `false` (R08 startup order). */
-  readonly autoStart?: boolean
+  /**
+   * R08 Stage 5 readiness gate (spec p.32, ADR-0011 §4): when provided and `enabled !== false`,
+   * `apply()` awaits this promise before calling `runtime.start()`, cancelling if disposed first.
+   */
+  readonly awaitOutboxReady?: () => Promise<void>
 }
 
-/** Activates `@conductable/conductor` inside a Cordis host and registers cleanup on dispose. */
+/** Activates `@conductable/conductor` inside a Cordis host, starting only after Stage 5 readiness. */
 export function apply(ctx: Context, config?: ConductorPluginConfig): void {
   const logger = (ctx as { logger?: { warn?: (msg: string) => void } }).logger
+  const warn = typeof logger?.warn === 'function' ? (msg: string) => logger.warn?.(msg) : undefined
   const runtime: ConductorRuntimeHandle = createConductorRuntime({
     bindings: config?.bindings ?? [],
     ...(config?.enabled !== undefined ? { enabled: config.enabled } : {}),
-    ...(typeof logger?.warn === 'function' ? { warn: msg => logger.warn?.(msg) } : {}),
+    ...(warn ? { warn } : {}),
   })
-  if (config?.autoStart === true) runtime.start()
+  let disposed = false
+
+  if (config?.enabled !== false && config?.awaitOutboxReady) {
+    void config
+      .awaitOutboxReady()
+      .then(() => {
+        if (!disposed) runtime.start()
+      })
+      .catch(() => {
+        warn?.('conductable-conductor: Stage 5 outbox readiness wait failed; automation stays inactive')
+      })
+  }
+
   ctx.effect(() => () => {
+    disposed = true
     runtime.dispose()
   })
 }

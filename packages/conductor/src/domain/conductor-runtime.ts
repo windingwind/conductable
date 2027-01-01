@@ -7,11 +7,20 @@ import type { BoundClientV1 } from '@conductable/api-v1/access'
 import {
   asRequestId,
   type Disposer,
+  type IsoTimestamp,
   type RequestId,
 } from '@conductable/api-v1/common'
 import type { DecisionEventV1, DecisionV1 } from '@conductable/api-v1/coordination'
-import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
-import type { ProviderInstanceId, SessionId, ToolAttachmentRef, WorkspaceRef } from '@conductable/api-v1/session'
+import type { EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type {
+  ProviderInstanceId,
+  SessionId,
+  SessionRef,
+  ToolAttachmentRef,
+  WorkspaceRef,
+} from '@conductable/api-v1/session'
+
+const SAFE_DOMAIN_LABEL = /^[A-Za-z0-9._-]{1,64}$/
 
 /** One configured conductor level binding (ordinary DSH session acting as manager/worker). */
 export interface ConductorBindingConfig {
@@ -23,6 +32,8 @@ export interface ConductorBindingConfig {
   readonly providerInstanceId: ProviderInstanceId
   /** Optional existing session ID to resume/adopt instead of creating a new DSH session. */
   readonly sessionId?: SessionId
+  /** When `true` with `sessionId`, passes `adopt: true` on `session.command('resume', ...)`. */
+  readonly adopt?: boolean
   /** Optional ADR-0006 tool attachment ref granting scoped decision/session tools. */
   readonly toolAttachmentRef?: ToolAttachmentRef
   /** Optional workspace reference for newly created conductor sessions. */
@@ -39,13 +50,15 @@ export interface ConductorRuntimeOptions {
   readonly bindings: readonly ConductorBindingConfig[]
   /** Initial enabled state; defaults to `true`. Disabling leaves manual approvals fully functional. */
   readonly enabled?: boolean
+  /** Optional injected wall-clock ISO timestamp source for expiry checks before waking. */
+  readonly clock?: () => IsoTimestamp
   /** Optional warning logger for non-fatal wake/session errors. */
   readonly warn?: (message: string) => void
 }
 
 /** Runtime handle returned by `createConductorRuntime`. */
 export interface ConductorRuntimeHandle {
-  /** Activates Decision subscriptions (call last in R08 startup order, after reconciliation). */
+  /** Activates Decision subscriptions (call last in R08 startup order, after Stage 5 outbox readiness). */
   start(): void
   /** Enables or disables conductor automation without touching durable Decisions, tasks, or messages. */
   setEnabled(enabled: boolean): void
@@ -57,7 +70,7 @@ export interface ConductorRuntimeHandle {
   dispose(): void
 }
 
-/** Builds a secret-free wake prompt carrying only opaque identifiers and digests (ADR-0011 §5). */
+/** Builds a secret-free wake prompt carrying only opaque IDs, digests, and sanitized labels (ADR-0011 §5). */
 export function formatConductorWakePrompt(decision: DecisionV1): string {
   const parts = [
     `Pending decision requires review.`,
@@ -68,12 +81,22 @@ export function formatConductorWakePrompt(decision: DecisionV1): string {
     `targetSessionId=${decision.target.id}`,
     `actionDigest=${decision.actionDigest}`,
   ]
-  if (decision.domain !== undefined) parts.push(`domain=${decision.domain}`)
+  if (decision.domain !== undefined && SAFE_DOMAIN_LABEL.test(decision.domain)) {
+    parts.push(`domain=${decision.domain}`)
+  }
   return parts.join(' ')
 }
 
-function deterministicSessionInitRequestId(participantId: ParticipantId): RequestId {
-  return asRequestId(`conductor_v1_session_${participantId}`)
+function sessionEndpointRef(ref: SessionRef): EndpointRef {
+  return `${ref.providerInstanceId}:${ref.nativeId}` as EndpointRef
+}
+
+function deterministicSessionInitRequestId(participantId: ParticipantId, op: 'create' | 'resume'): RequestId {
+  return asRequestId(`conductor_v1_${op}_${participantId}`)
+}
+
+function deterministicBindRequestId(participantId: ParticipantId, endpointRef: EndpointRef): RequestId {
+  return asRequestId(`conductor_v1_bind_${participantId}_${endpointRef}`)
 }
 
 function deterministicWakeRequestId(decision: DecisionV1): RequestId {
@@ -82,11 +105,13 @@ function deterministicWakeRequestId(decision: DecisionV1): RequestId {
 
 class ConductorRuntime {
   private readonly bindings: readonly ConductorBindingConfig[]
+  private readonly clock: () => IsoTimestamp
   private readonly warn: (msg: string) => void
-  private readonly sessionIds = new Map<ParticipantId, SessionId>()
-  private readonly inFlightSessions = new Map<ParticipantId, Promise<SessionId | undefined>>()
+  private readonly confirmedEndpoints = new Map<ParticipantId, { readonly sessionRef: SessionRef; readonly endpointRef: EndpointRef }>()
+  private readonly inFlightSessions = new Map<ParticipantId, Promise<EndpointRef | undefined>>()
   private readonly pendingWork = new Set<Promise<void>>()
   private disposers: Disposer[] = []
+  private subscriptionGeneration = 0
   private started = false
   private enabled: boolean
   private disposed = false
@@ -94,10 +119,8 @@ class ConductorRuntime {
   constructor(options: ConductorRuntimeOptions) {
     this.bindings = [...options.bindings]
     this.enabled = options.enabled ?? true
+    this.clock = options.clock ?? (() => new Date().toISOString() as IsoTimestamp)
     this.warn = options.warn ?? (() => {})
-    for (const b of this.bindings) {
-      if (b.sessionId) this.sessionIds.set(b.participantId, b.sessionId)
-    }
   }
 
   start(): void {
@@ -132,11 +155,15 @@ class ConductorRuntime {
     this.disposed = true
     this.unsubscribeAll()
     this.inFlightSessions.clear()
+    this.confirmedEndpoints.clear()
   }
 
   private subscribeAll(): void {
     this.unsubscribeAll()
+    this.subscriptionGeneration += 1
+    const gen = this.subscriptionGeneration
     for (const binding of this.bindings) {
+      if (!binding.client.check().ok) continue
       const coord = binding.client.coordination
       if (!coord) continue
       const filter = {
@@ -144,10 +171,11 @@ class ConductorRuntime {
         ...(binding.scopeId !== undefined ? { scopeId: binding.scopeId } : {}),
       }
       const unsub = coord.subscribeDecisions(filter, event => {
-        this.enqueueWork(this.handleEvent(binding, event))
+        this.enqueueWork(this.handleEvent(binding, event, gen))
       })
       const unsubInv = binding.client.onInvalidated(() => {
         unsub()
+        this.confirmedEndpoints.delete(binding.participantId)
       })
       this.disposers.push(() => {
         unsub()
@@ -157,8 +185,13 @@ class ConductorRuntime {
   }
 
   private unsubscribeAll(): void {
+    this.subscriptionGeneration += 1
     for (const dispose of this.disposers) dispose()
     this.disposers = []
+  }
+
+  private isCurrentGeneration(gen: number): boolean {
+    return this.isActive() && this.subscriptionGeneration === gen
   }
 
   private enqueueWork(work: Promise<void>): void {
@@ -172,25 +205,39 @@ class ConductorRuntime {
     this.pendingWork.add(tracked)
   }
 
-  private async handleEvent(binding: ConductorBindingConfig, event: DecisionEventV1): Promise<void> {
-    if (!this.isActive() || !binding.client.check().ok) return
-    const decision = await this.resolveDecision(binding, event)
-    if (!decision || decision.status !== 'pending') return
+  private isTargetStageActive(binding: ConductorBindingConfig, decision: DecisionV1): boolean {
+    if (decision.status !== 'pending') return false
+    if (Date.parse(decision.expiresAt) <= Date.parse(this.clock())) return false
+    const stage = decision.route[decision.currentStage]
+    return stage?.kind === 'conductor' && stage.approverId === binding.participantId
+  }
 
-    const activeStage = decision.route[decision.currentStage]
-    if (!activeStage || activeStage.kind !== 'conductor' || activeStage.approverId !== binding.participantId) {
+  private async handleEvent(binding: ConductorBindingConfig, event: DecisionEventV1, gen: number): Promise<void> {
+    if (!this.isCurrentGeneration(gen) || !binding.client.check().ok) return
+    const initial = await this.fetchLiveDecision(binding, event.decisionId)
+    if (!this.isCurrentGeneration(gen) || !initial || !this.isTargetStageActive(binding, initial)) return
+
+    const endpointRef = await this.ensureConfirmedEndpoint(binding)
+    if (!endpointRef || !this.isCurrentGeneration(gen) || !binding.client.check().ok) return
+
+    // Re-read live Decision after session/binding I/O to ensure it has not escalated, expired, or settled.
+    const latest = await this.fetchLiveDecision(binding, event.decisionId)
+    if (
+      !this.isCurrentGeneration(gen) ||
+      !latest ||
+      latest.revision !== initial.revision ||
+      latest.currentStage !== initial.currentStage ||
+      !this.isTargetStageActive(binding, latest)
+    ) {
       return
     }
 
-    const sessionId = await this.ensureConductorSession(binding)
-    if (!sessionId || !this.isActive()) return
-
     const sendRes = await binding.client.messaging.command('send', {
-      requestId: deterministicWakeRequestId(decision),
+      requestId: deterministicWakeRequestId(latest),
       to: binding.participantId,
-      scopeId: decision.scopeId,
+      scopeId: latest.scopeId,
       kind: 'request',
-      content: [{ kind: 'text', text: formatConductorWakePrompt(decision) }],
+      content: [{ kind: 'text', text: formatConductorWakePrompt(latest) }],
       delivery: 'wake',
     })
     if (!sendRes.ok) {
@@ -198,38 +245,29 @@ class ConductorRuntime {
     }
   }
 
-  private async resolveDecision(binding: ConductorBindingConfig, event: DecisionEventV1): Promise<DecisionV1 | undefined> {
-    if (event.kind === 'decision.opened') return event.decision
+  private async fetchLiveDecision(binding: ConductorBindingConfig, decisionId: DecisionV1['id']): Promise<DecisionV1 | undefined> {
     const coord = binding.client.coordination
     if (!coord) return undefined
-    const res = await coord.query('getDecision', { decisionId: event.decisionId })
+    const res = await coord.query('getDecision', { decisionId })
     return res.ok ? res.value : undefined
   }
 
-  private ensureConductorSession(binding: ConductorBindingConfig): Promise<SessionId | undefined> {
-    const known = this.sessionIds.get(binding.participantId)
-    if (known) return Promise.resolve(known)
+  private ensureConfirmedEndpoint(binding: ConductorBindingConfig): Promise<EndpointRef | undefined> {
+    const known = this.confirmedEndpoints.get(binding.participantId)
+    if (known) return Promise.resolve(known.endpointRef)
     const existing = this.inFlightSessions.get(binding.participantId)
     if (existing) return existing
 
     const flight = Promise.resolve()
       .then(async () => {
         if (!this.isActive() || !binding.client.check().ok) return undefined
-        const reqId = deterministicSessionInitRequestId(binding.participantId)
-        const res = await binding.client.session.command('create', {
-          providerInstanceId: binding.providerInstanceId,
-          requestId: reqId,
-          ...(binding.workspace !== undefined ? { workspace: binding.workspace } : {}),
-          ...(binding.title !== undefined ? { title: binding.title } : {}),
-          ...(binding.toolAttachmentRef !== undefined ? { toolAttachmentRef: binding.toolAttachmentRef } : {}),
-        })
-        if (!res.ok) {
-          this.warn(`conductable-conductor: failed to create DSH session for ${binding.participantId} (${res.error.code})`)
-          return undefined
-        }
-        const sid = res.value.sessionId ?? res.value.created?.sessionRef.id
-        if (sid) this.sessionIds.set(binding.participantId, sid)
-        return sid
+        const sessionRef = await this.createOrResumeSession(binding)
+        if (!sessionRef || !this.isActive() || !binding.client.check().ok) return undefined
+        const endpointRef = sessionEndpointRef(sessionRef)
+        const bound = await this.ensureOrganizationBinding(binding, endpointRef)
+        if (!bound) return undefined
+        this.confirmedEndpoints.set(binding.participantId, { sessionRef, endpointRef })
+        return endpointRef
       })
       .finally(() => {
         if (this.inFlightSessions.get(binding.participantId) === flight) {
@@ -239,6 +277,54 @@ class ConductorRuntime {
 
     this.inFlightSessions.set(binding.participantId, flight)
     return flight
+  }
+
+  private async createOrResumeSession(binding: ConductorBindingConfig): Promise<SessionRef | undefined> {
+    if (binding.sessionId !== undefined) {
+      const res = await binding.client.session.command('resume', {
+        sessionId: binding.sessionId,
+        requestId: deterministicSessionInitRequestId(binding.participantId, 'resume'),
+        ...(binding.adopt !== undefined ? { adopt: binding.adopt } : {}),
+        ...(binding.toolAttachmentRef !== undefined ? { toolAttachmentRef: binding.toolAttachmentRef } : {}),
+      })
+      if (!res.ok || res.value.state !== 'completed') return undefined
+      const got = await binding.client.session.query('get', { sessionId: binding.sessionId })
+      return got.ok ? got.value.ref : undefined
+    }
+
+    const res = await binding.client.session.command('create', {
+      providerInstanceId: binding.providerInstanceId,
+      requestId: deterministicSessionInitRequestId(binding.participantId, 'create'),
+      ...(binding.workspace !== undefined ? { workspace: binding.workspace } : {}),
+      ...(binding.title !== undefined ? { title: binding.title } : {}),
+      ...(binding.toolAttachmentRef !== undefined ? { toolAttachmentRef: binding.toolAttachmentRef } : {}),
+    })
+    if (!res.ok || res.value.state !== 'completed') return undefined
+    if (res.value.created?.sessionRef) return res.value.created.sessionRef
+    if (res.value.sessionId) {
+      const got = await binding.client.session.query('get', { sessionId: res.value.sessionId })
+      return got.ok ? got.value.ref : undefined
+    }
+    return undefined
+  }
+
+  private async ensureOrganizationBinding(binding: ConductorBindingConfig, endpointRef: EndpointRef): Promise<boolean> {
+    const listed = await binding.client.organization.query('bindings', {
+      participantId: binding.participantId,
+      endpointRef,
+      status: 'active',
+    })
+    if (listed.ok && listed.value.items.some(b => b.endpointRef === endpointRef && b.primary && b.status === 'active')) {
+      return true
+    }
+    const bound = await binding.client.organization.command('bindEndpoint', {
+      requestId: deterministicBindRequestId(binding.participantId, endpointRef),
+      participantId: binding.participantId,
+      endpointRef,
+      primary: true,
+      replaceActiveExecution: true,
+    })
+    return bound.ok
   }
 }
 
