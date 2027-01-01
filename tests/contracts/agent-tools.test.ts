@@ -58,6 +58,7 @@ import {
   type DshToolRegistrationSpec,
 } from '../../packages/agent-tools/src/index.js'
 import {
+  DeliveryWorker,
   MessagingRepository,
   createMessagingRuntime,
   openMessagingDb,
@@ -985,18 +986,182 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         expect(recA).toEqual({ kind: 'delivered', externalReceiptId: capturedWakeReqId })
         expect(recB).toEqual({ kind: 'delivered', externalReceiptId: capturedWakeReqId })
         expect(sendCount).toBe(1)
+        // reconcile() does NOT delete before messaging commits settlement; confirmSettled() clears post-commit
+        expect(store2.size()).toBe(2)
+        transport2.confirmSettled(['del_batch_a', 'del_batch_b'])
         expect(store2.size()).toBe(0)
 
-        // Minor: normal successful wake does not retain entries in the correlation store
+        // Normal successful wake retains correlation until messaging commits via confirmSettled()
         commandStates.set('wake_del_clean', 'completed')
         const cleanReceipts = await transport2.deliver(addr, {
           wake: true,
           members: [{ deliveryId: 'del_clean', message: makeMsg('m_clean', 'hello') }],
         })
         expect(cleanReceipts[0]?.receipt.kind).toBe('delivered')
+        expect(store2.size()).toBe(1)
+        transport2.confirmSettled(['del_clean'])
         expect(store2.size()).toBe(0)
       } finally {
         store2.close()
+      }
+
+      // --- Post-commit durability regression: successful batch with peer settlement rollback recovers on reopen without resend ---
+      const crashMsgPath = join(tmpDir, 'crash-messaging.sqlite')
+      const crashCorrPath = join(tmpDir, 'crash-correlations.sqlite')
+      const crashAddr = { providerId: 'codex', accountId: 'local', conversationId: 'crash-sess-1' }
+      const crashCmdStates = new Map<string, 'completed'>()
+      let crashSendCount = 0
+      const crashSessionClient = {
+        async command(_name: string, req: { requestId: string }) {
+          crashSendCount += 1
+          crashCmdStates.set(req.requestId, 'completed')
+          return ok({
+            command: 'send' as const,
+            requestId: asRequestId(req.requestId),
+            state: 'completed' as const,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        },
+        async query(_name: string, req: { requestId: string }) {
+          const state = crashCmdStates.get(req.requestId)
+          if (!state) return { ok: false as const, error: conductableError('NOT_FOUND', 'unknown command') }
+          return ok({
+            command: 'send' as const,
+            requestId: asRequestId(req.requestId),
+            state,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+        },
+      } as unknown as SessionClientV1
+
+      let crashDelA = ''
+      let crashDelB = ''
+      const noCooldownPolicy = {
+        id: 'crash-test-policy',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: true,
+      }
+      const crashMsgDb1 = openMessagingDb(crashMsgPath)
+      const crashCorr1 = createSqliteWakeCorrelationStore(crashCorrPath)
+      try {
+        const repo1 = new MessagingRepository(crashMsgDb1, () => 10_000)
+        const ownerNs = 'owner:local' as IdentityNamespace
+        const sA = repo1.send(ownerNs, 'owner', 0, undefined, {
+          requestId: asRequestId('crash-batch-a'),
+          to: 'p_agent',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'crash peer A' }],
+          delivery: 'batch',
+          priority: 1,
+        })
+        const sB = repo1.send(ownerNs, 'owner', 0, undefined, {
+          requestId: asRequestId('crash-batch-b'),
+          to: 'p_agent',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'crash peer B' }],
+          delivery: 'batch',
+          priority: 0,
+        })
+        crashDelA = sA.deliveryId
+        crashDelB = sB.deliveryId
+
+        const transport1 = createAgentEndpointTransport({
+          id: 'codex',
+          getSessionClient: () => crashSessionClient,
+          correlationStore: crashCorr1,
+        })
+        const worker1 = new DeliveryWorker({
+          repository: repo1,
+          getTransport: () => transport1,
+          getWakeupPolicy: () => noCooldownPolicy,
+          resolveAddress: () => crashAddr,
+          clock: () => 10_000,
+          onBeforeBatchPeerSettle: () => {
+            throw new Error('simulated-peer-settlement-rollback')
+          },
+        })
+        await expect(worker1.processOnce()).rejects.toThrow('simulated-peer-settlement-rollback')
+        expect(crashSendCount).toBe(1)
+        expect(repo1.deliveryStatus(crashDelA)?.state).toBe('IN_DOUBT')
+        expect(repo1.deliveryStatus(crashDelB)?.state).toBe('IN_DOUBT')
+        expect(crashCorr1.size()).toBe(2)
+      } finally {
+        crashCorr1.close()
+        crashMsgDb1.close()
+      }
+
+      // Reopen BOTH messaging DB and correlation store into fresh worker + fresh transport
+      const crashMsgDb2 = openMessagingDb(crashMsgPath)
+      const crashCorr2 = createSqliteWakeCorrelationStore(crashCorrPath)
+      try {
+        const repo2 = new MessagingRepository(crashMsgDb2, () => 20_000)
+        const transport2 = createAgentEndpointTransport({
+          id: 'codex',
+          getSessionClient: () => crashSessionClient,
+          correlationStore: crashCorr2,
+        })
+        const worker2 = new DeliveryWorker({
+          repository: repo2,
+          getTransport: () => transport2,
+          getWakeupPolicy: () => noCooldownPolicy,
+          resolveAddress: () => crashAddr,
+          clock: () => 20_000,
+        })
+        expect(await worker2.reconcileInDoubt()).toBe(2)
+        expect(repo2.deliveryStatus(crashDelA)?.state).toBe('delivered')
+        expect(repo2.deliveryStatus(crashDelB)?.state).toBe('delivered')
+        expect(crashSendCount).toBe(1)
+        expect(crashCorr2.size()).toBe(0)
+
+        // Minor: exhausting maxAttempts on retryable CONFLICT dead-letters and cleans up correlation row post-commit
+        const alwaysBusyClient = {
+          async command() {
+            return { ok: false as const, error: conductableError('CONFLICT', 'always busy') }
+          },
+          async query() {
+            return { ok: false as const, error: conductableError('NOT_FOUND', 'no entry') }
+          },
+        } as unknown as SessionClientV1
+        const busyTransport = createAgentEndpointTransport({
+          id: 'codex',
+          getSessionClient: () => alwaysBusyClient,
+          correlationStore: crashCorr2,
+        })
+        let nowMs = 30_000
+        const busyWorker = new DeliveryWorker({
+          repository: repo2,
+          getTransport: () => busyTransport,
+          getWakeupPolicy: () => noCooldownPolicy,
+          resolveAddress: () => crashAddr,
+          clock: () => nowMs,
+          maxAttempts: 2,
+          retryDelayMs: 100,
+        })
+        const dl = repo2.send('owner:local' as IdentityNamespace, 'owner', 0, undefined, {
+          requestId: asRequestId('crash-dead-letter'),
+          to: 'p_agent',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'will dead-letter' }],
+          delivery: 'wake',
+        })
+        expect(await busyWorker.processOnce()).toMatchObject({ kind: 'retried', deliveryId: dl.deliveryId })
+        expect(crashCorr2.size()).toBe(1)
+        nowMs += 200
+        expect(await busyWorker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: dl.deliveryId })
+        expect(repo2.deliveryStatus(dl.deliveryId)?.state).toBe('dead_letter')
+        expect(crashCorr2.size()).toBe(0)
+      } finally {
+        crashCorr2.close()
+        crashMsgDb2.close()
       }
 
       // --- Major 2: busy CONFLICT through real SessionRegistry + CommandLedger retries with a new persisted attempt ID ---
@@ -1091,6 +1256,7 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
         })
         expect(providerSendCalls).toBe(2)
         expect(secondAttempt[0]?.receipt).toEqual({ kind: 'delivered', externalReceiptId: 'wake_del_busy_1_a2' })
+        claudeTransport.confirmSettled(['del_busy_1'])
         expect(ledgerStore.size()).toBe(0)
       } finally {
         ledgerStore.close()

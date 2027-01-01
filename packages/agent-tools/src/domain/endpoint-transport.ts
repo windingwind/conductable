@@ -136,21 +136,21 @@ function updateCorrelationAfterDeliver(
   attempt: number,
   receipt: DeliveryReceiptV1,
 ): void {
-  if (receipt.kind === 'delivered') {
-    store.clear(memberIds)
-    return
-  }
-  if (receipt.kind === 'failed') {
-    if (receipt.retryable) {
-      store.markRetryableFailed(memberIds, requestId, attempt)
-    } else {
-      store.clear(memberIds)
-    }
+  // Never delete correlation rows here: messaging commits settlement AFTER deliver() returns.
+  // Post-commit cleanup happens via confirmSettled() once messaging durably settles the delivery.
+  if (receipt.kind === 'failed' && receipt.retryable) {
+    store.markRetryableFailed(memberIds, requestId, attempt)
   }
 }
 
+/** Agent `EndpointTransportV1` with post-commit correlation cleanup hook. */
+export interface AgentEndpointTransportV1 extends EndpointTransportV1 {
+  /** Remove persisted correlation rows after messaging durably commits terminal settlement. */
+  confirmSettled(deliveryIds: readonly DeliveryId[]): void
+}
+
 /** Create an `EndpointTransportV1` that wakes agent sessions via `SessionClientV1` and reconciles via `commandStatus`. */
-export function createAgentEndpointTransport(options: AgentEndpointTransportOptions): EndpointTransportV1 {
+export function createAgentEndpointTransport(options: AgentEndpointTransportOptions): AgentEndpointTransportV1 {
   const store = options.correlationStore ?? createInMemoryWakeCorrelationStore()
 
   return {
@@ -210,17 +210,19 @@ export function createAgentEndpointTransport(options: AgentEndpointTransportOpti
           return { kind: 'in_doubt', reason: res.error.code }
         }
         if (res.value.state === 'dispatched' || res.value.state === 'completed') {
-          store.clear([deliveryId])
           return { kind: 'delivered', externalReceiptId: res.value.requestId }
         }
         if (res.value.state === 'failed') {
-          store.clear([deliveryId])
           return { kind: 'failed', retryable: false, errorCode: res.value.error?.code ?? 'SESSION_COMMAND_FAILED' }
         }
         return { kind: 'in_doubt', reason: res.value.error?.message ?? 'session-command-in-doubt' }
       } catch {
         return { kind: 'in_doubt', reason: 'reconcile-query-exception' }
       }
+    },
+
+    confirmSettled(deliveryIds: readonly DeliveryId[]): void {
+      store.clear(deliveryIds)
     },
   }
 }
