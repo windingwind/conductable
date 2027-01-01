@@ -46,7 +46,9 @@ export interface BootOptions {
   readyPattern?: RegExp
   /** Stream inspected for `readyPattern`; defaults to `'stdout'`. */
   readyStream?: 'stdout' | 'stderr'
-  /** Timeout in milliseconds waiting for readiness or early exit; defaults to `20_000`. */
+  /** When `true`, ignores `readyPattern` and waits explicitly for process exit within `timeoutMs`. */
+  expectExit?: boolean
+  /** Timeout in milliseconds waiting for readiness or exit; defaults to `30_000`. */
   timeoutMs?: number
   /** When `true`, returns the handle on activation failure instead of throwing `DshActivationError`. */
   allowActivationFailure?: boolean
@@ -58,7 +60,7 @@ export interface BootOptions {
 export interface ShutdownOptions {
   /** Initial signal sent to trigger Cordis disposal; defaults to `'SIGTERM'`. */
   signal?: NodeJS.Signals
-  /** Milliseconds to wait after the initial signal before escalating; defaults to `8_000`. */
+  /** Milliseconds to wait after the initial signal before escalating; defaults to `15_000`. */
   timeoutMs?: number
 }
 
@@ -319,7 +321,9 @@ export async function bootDshProcess(params: BootParams): Promise<BootedDshProce
   const { cliPath, homeDir, profile, options, onShutdown, deps } = params
   const env = mergeIsolatedChildEnv(params.env, options.extraEnv)
   const priorLogs = new Set((deps?.listStartupLogs ?? listStartupLogNamesSync)(homeDir))
-  const readyPattern = options.readyPattern ?? (profile === 'web' ? /dsh web:\s+(https?:\/\/\S+)/ : null)
+  const readyPattern = options.expectExit
+    ? null
+    : (options.readyPattern ?? (profile === 'web' ? /dsh web:\s+(https?:\/\/\S+)/ : null))
   const timeoutMs = options.timeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
   const graceMs = deps?.stderrFlushGraceMs ?? STDERR_FLUSH_GRACE_MS
 

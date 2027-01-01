@@ -418,4 +418,34 @@ describe('isolated DSH host support (deterministic)', () => {
     expect(exit.elapsedMs).toBeGreaterThanOrEqual(150)
     expect(booted.isRunning()).toBe(false)
   })
+
+  it('waits for a delayed fatal exit when expectExit is true and collects startup logs', async () => {
+    const dir = await makeTempDir('fake-delayed-fatal')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      const fs = require('node:fs')
+      const path = require('node:path')
+      setTimeout(() => {
+        const logsDir = path.join(process.env.DSH_HOME, 'logs')
+        fs.mkdirSync(logsDir, { recursive: true })
+        fs.writeFileSync(path.join(logsDir, 'startup-delayed.log'), 'fatal webserver port invalid\\n')
+        process.exit(1)
+      }, 250)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'delayed-fatal' })
+    hosts.push(host)
+
+    const failed = await host.boot({
+      allowActivationFailure: true,
+      expectExit: true,
+      timeoutMs: 5_000,
+    })
+    expect(failed.activation.ok).toBe(false)
+    expect(failed.activation.exitCode).toBe(1)
+    expect(failed.activation.startupLogs.map((l) => l.name)).toEqual(['startup-delayed.log'])
+  })
 })

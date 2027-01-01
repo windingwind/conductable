@@ -172,6 +172,8 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     const failed = await host.boot({
       patches: [patchPath],
       allowActivationFailure: true,
+      expectExit: true,
+      timeoutMs: 60_000,
     })
     expect(failed.activation.ok).toBe(false)
     expect(failed.activation.exitCode).toBe(1)
@@ -184,5 +186,5 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
     expect(healthy.activation.ok).toBe(true)
     expect(healthy.activation.startupLogs).toEqual([])
     await healthy.shutdown()
-  }, 60_000)
+  }, 120_000)
 })
