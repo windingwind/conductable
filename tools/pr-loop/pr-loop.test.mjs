@@ -134,6 +134,148 @@ describe('tools/pr-loop', () => {
     )
   })
 
+  it('withholds merge and requests review when approval is on an older commit.oid (Major 1)', () => {
+    const snapshot = {
+      prs: [
+        {
+          number: 50,
+          title: 'tools update',
+          headRefName: 'lane/L10-tools',
+          headRefOid: 'bbbbbbb000000000000000000000000000000000',
+          mergeable: 'MERGEABLE',
+          lastCommitAt: '2027-01-01T00:50:00Z',
+          files: ['tools/evidence-index/index.mjs'],
+          reviews: [
+            {
+              author: { login: 'windingwind' },
+              state: 'COMMENTED',
+              body: 'VERDICT: APPROVE',
+              commit: { oid: 'aaaaaaa000000000000000000000000000000000' },
+              submittedAt: '2027-01-01T01:00:00Z',
+            },
+          ],
+          checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+        },
+      ],
+      sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }],
+    }
+    const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
+    assert.equal(decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
+  })
+
+  it('does not let a single unnamed verdict satisfy multiple reviewers, while keeping ambiguous findings visible (Major 2)', () => {
+    const basePr = {
+      number: 51,
+      title: 'codex + tests',
+      headRefName: 'lane/L2-codex-fix',
+      headRefOid: 'ccccccc000000000000000000000000000000000',
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:30:00Z',
+      files: ['packages/provider-codex/src/index.ts', 'tests/test.ts'],
+      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+    }
+    const sessions = [{ id: 's2', title: 'dsh-gem-2', status: 'waiting', lastOutput: 'done' }]
+
+    // Single unnamed APPROVE must not trigger merge for a 2-reviewer PR
+    const approvedOne = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: APPROVE',
+                commit: { oid: basePr.headRefOid },
+                submittedAt: '2027-01-01T00:40:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(approvedOne.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // Ambiguous REQUEST-CHANGES still notifies the waiting lane
+    const findingsOne = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: REQUEST-CHANGES',
+                commit: { oid: basePr.headRefOid },
+                submittedAt: '2027-01-01T00:45:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(findingsOne.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-2'), true)
+  })
+
+  it('blocks self-merge reminders for coordinator-only files, mergeable=UNKNOWN, missing required checks, and non-integration/m2 base (Major 3 + Minor)', () => {
+    const cleanPr = {
+      number: 52,
+      title: 'clean',
+      headRefName: 'lane/L10-clean',
+      headRefOid: 'ddddddd000000000000000000000000000000000',
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:20:00Z',
+      files: ['tools/pr-loop/index.mjs'],
+      reviews: [
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: 'VERDICT: APPROVE',
+          commit: { oid: 'ddddddd000000000000000000000000000000000' },
+          submittedAt: '2027-01-01T00:30:00Z',
+        },
+      ],
+      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+    }
+    const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: 'done' }]
+
+    // 1. Coordinator-only file tests/suites.json
+    const coordOnly = evaluatePrLoop({ prs: [{ ...cleanPr, files: ['tests/suites.json'] }], sessions }, { lastSentAt: {} }, T0)
+    assert.equal(coordOnly.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // 2. mergeable === 'UNKNOWN'
+    const unknownMerge = evaluatePrLoop({ prs: [{ ...cleanPr, mergeable: 'UNKNOWN' }], sessions }, { lastSentAt: {} }, T0)
+    assert.equal(unknownMerge.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // 3. Only main-via-pr SKIPPED (missing required checks + host)
+    const onlySkipped = evaluatePrLoop(
+      { prs: [{ ...cleanPr, checks: [{ name: 'main-via-pr', conclusion: 'SKIPPED' }] }], sessions },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(onlySkipped.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+
+    // 4. Non-integration/m2 base (e.g. main) never emits self-merge reminder and renders queried base in reviewer ping
+    const mainBase = evaluatePrLoop(
+      { prs: [{ ...cleanPr, reviews: [] }], sessions },
+      { lastSentAt: {} },
+      T0,
+      DEFAULT_DEDUPE_MS,
+      'main',
+    )
+    assert.equal(mainBase.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.match(mainBase.decisions[0]?.message ?? '', /-> main\)/)
+  })
+
   it('dedupes identical conditions for 30 minutes and respects --dry-run without mutating state', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-test-'))
     const stateFile = join(tmp, 'state.json')

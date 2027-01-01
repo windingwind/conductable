@@ -21,6 +21,19 @@ const LANE_TITLE_RE = /^dsh-gem-(\d+)$/
 const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
+const COORDINATOR_ONLY_PATH_RE = /^(?:tests\/pending-gates\.json|tests\/suites\.json|\.github\/|tests\/architecture\/|packages\/api-v1\/)$/
+const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|packages\/api-v1\/)/
+const REQUIRED_CHECKS = ['checks', 'host']
+const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
+
+/**
+ * Returns true if any changed file is coordinator-only (D303 / PROCESS.md §5).
+ * @param {readonly string[]} files
+ * @returns {boolean}
+ */
+export function touchesCoordinatorOnlyPaths(files) {
+  return files.some((f) => COORDINATOR_ONLY_PATH_RE.test(f) || COORDINATOR_ONLY_PREFIX_RE.test(f))
+}
 
 /**
  * Maps a lane branch name (`lane/L<n>-*`) to its agent-deck session title (`dsh-gem-<n>`).
@@ -68,7 +81,8 @@ export function classifyReviewVerdict(review) {
 }
 
 /**
- * Returns true if a review entry belongs to the given reviewer handle.
+ * Returns true if a review entry is attributable to the given reviewer handle.
+ * For multi-reviewer PRs, an unnamed shared-account verdict is never credited to multiple reviewers.
  * @param {{ author?: { login?: string }, body?: string }} review
  * @param {string} reviewer
  * @param {readonly string[]} applicableReviewers
@@ -87,31 +101,48 @@ function reviewMatchesReviewer(review, reviewer, applicableReviewers) {
     body.includes('dsh-claude-review')
   if (namesExplicitReviewer) return false
 
-  // Shared GitHub account reviews with an explicit VERDICT count for applicable Codex reviewers
-  // (Claude reviews must explicitly identify Claude when required alongside Codex).
+  // Only credit an unnamed shared-account verdict when there is a single unambiguous reviewer.
   const verdict = classifyReviewVerdict(review)
   if (verdict === 'comment') return false
-  if (reviewer === 'dsh-claude-review') {
-    return applicableReviewers.length === 1 && applicableReviewers[0] === 'dsh-claude-review'
-  }
-  return reviewer === 'dsh-codex-review3' || reviewer === 'dsh-codex-review4'
+  return applicableReviewers.length === 1 && applicableReviewers[0] === reviewer
 }
 
 /**
- * Checks whether all CI checks on the PR head are green (`SUCCESS`, or `SKIPPED` for non-applicable checks).
+ * Returns true if a review applies to the PR's current head commit.
+ * When `review.commit.oid` is present, it MUST equal `headRefOid` regardless of timestamp.
+ * @param {{ commit?: { oid?: string } | null, submittedAt: string }} review
+ * @param {string} headRefOid
+ * @param {number} lastCommitMs
+ * @returns {boolean}
+ */
+function reviewCoversCurrentHead(review, headRefOid, lastCommitMs) {
+  const reviewOid = typeof review.commit?.oid === 'string' ? review.commit.oid.trim() : ''
+  if (reviewOid.length > 0 && headRefOid.length > 0) {
+    return reviewOid === headRefOid
+  }
+  const submittedMs = Date.parse(review.submittedAt)
+  return Number.isFinite(submittedMs) && (!Number.isFinite(lastCommitMs) || submittedMs >= lastCommitMs)
+}
+
+/**
+ * Checks whether all CI checks on the PR head are green and required checks (`checks`, `host`) succeeded.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
  * @returns {boolean}
  */
 export function areChecksGreen(checks) {
   if (!Array.isArray(checks) || checks.length === 0) return false
+  const succeeded = new Set()
   for (const check of checks) {
     const outcome = String(check.conclusion || check.status || '').toUpperCase()
     const name = String(check.name || check.context || '')
-    if (outcome === 'SUCCESS') continue
+    if (outcome === 'SUCCESS') {
+      succeeded.add(name)
+      continue
+    }
     if (outcome === 'SKIPPED' && name === 'main-via-pr') continue
     return false
   }
-  return true
+  return REQUIRED_CHECKS.every((req) => succeeded.has(req))
 }
 
 /**
@@ -159,7 +190,13 @@ export function endsWithNeedNextBrief(output) {
  *   }>
  * }}
  */
-export function evaluatePrLoop(snapshot, state, nowMs, dedupeMs = DEFAULT_DEDUPE_MS) {
+export function evaluatePrLoop(
+  snapshot,
+  state,
+  nowMs,
+  dedupeMs = DEFAULT_DEDUPE_MS,
+  baseBranch = AUTHORIZED_SELF_MERGE_BASE,
+) {
   const lastSentAt = state.lastSentAt ?? {}
   const sessionByTitle = new Map(snapshot.sessions.map((s) => [s.title, s]))
   const lanesWithOpenPr = new Set()
@@ -178,53 +215,60 @@ export function evaluatePrLoop(snapshot, state, nowMs, dedupeMs = DEFAULT_DEDUPE
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
 
+    // Keep unattributed/ambiguous REQUEST-CHANGES findings visible for rule (b)
+    for (const review of pr.reviews) {
+      if (classifyReviewVerdict(review) !== 'request-changes') continue
+      if (!reviewCoversCurrentHead(review, pr.headRefOid, lastCommitMs)) continue
+      const ms = Date.parse(review.submittedAt)
+      if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
+    }
+
     for (const reviewer of reviewers) {
       const matching = pr.reviews
-        .filter((r) => reviewMatchesReviewer(r, reviewer, reviewers))
+        .filter((r) => reviewMatchesReviewer(r, reviewer, reviewers) && reviewCoversCurrentHead(r, pr.headRefOid, lastCommitMs))
         .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
       const latest = matching.at(-1)
-      const latestMs = latest ? Date.parse(latest.submittedAt) : 0
 
-      if (!latest || (Number.isFinite(lastCommitMs) && lastCommitMs > latestMs)) {
+      if (!latest) {
         allReviewersApprovedCurrentHead = false
         const prefix = reviewer.startsWith('dsh-codex-') ? 'New task, ignore earlier task context. ' : ''
         rawActions.push({
           action: 'ping-reviewer',
           key: `review:pr#${pr.number}:${reviewer}:${shortHead}`,
           target: reviewer,
-          message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> integration/m2) has commits awaiting review.`,
-          reason: `PR #${pr.number} head ${shortHead} newer than latest review by ${reviewer}`,
+          message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.`,
+          reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}`,
         })
       } else {
         const verdict = classifyReviewVerdict(latest)
-        if (verdict === 'request-changes') {
-          allReviewersApprovedCurrentHead = false
-          if (latestMs > latestFindingsAt) latestFindingsAt = latestMs
-        } else if (verdict !== 'approve') {
+        if (verdict !== 'approve') {
           allReviewersApprovedCurrentHead = false
         }
       }
     }
 
     // (b) Findings newer than last commit while lane session is idle -> ping lane
-    if (laneTitle && laneIdle && latestFindingsAt > 0 && (!Number.isFinite(lastCommitMs) || latestFindingsAt >= lastCommitMs)) {
+    if (laneTitle && laneIdle && latestFindingsAt > 0) {
       const iso = new Date(latestFindingsAt).toISOString()
       rawActions.push({
         action: 'ping-lane-findings',
         key: `findings:pr#${pr.number}:${laneTitle}:${iso}`,
         target: laneTitle,
-        message: `Reminder: PR #${pr.number} (head ${shortHead}) has review findings newer than your last commit. Please address and request re-review.`,
+        message: `Reminder: PR #${pr.number} (head ${shortHead}) has review findings on the current head. Please address and request re-review.`,
         reason: `PR #${pr.number} has REQUEST-CHANGES at ${iso} and ${laneTitle} is waiting`,
       })
     }
 
-    // (c) Green + clean + lane idle -> ping lane to merge
+    // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
     if (
+      baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
       laneTitle &&
       laneIdle &&
       allReviewersApprovedCurrentHead &&
+      latestFindingsAt === 0 &&
       areChecksGreen(pr.checks) &&
-      pr.mergeable !== 'CONFLICTING'
+      pr.mergeable === 'MERGEABLE' &&
+      !touchesCoordinatorOnlyPaths(pr.files)
     ) {
       rawActions.push({
         action: 'ping-lane-merge',
@@ -420,7 +464,7 @@ export function runPrLoop(options = {}) {
 
   const state = loadState(stateFile)
   const snapshot = { prs: fetchPrs(), sessions: fetchSessions() }
-  const { decisions } = evaluatePrLoop(snapshot, state, nowMs, dedupeMs)
+  const { decisions } = evaluatePrLoop(snapshot, state, nowMs, dedupeMs, baseBranch)
   const timestamp = new Date(nowMs).toISOString()
   const records = []
 
