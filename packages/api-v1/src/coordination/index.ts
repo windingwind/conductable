@@ -10,6 +10,7 @@
 export const COORDINATION_SERVICE_KEY = 'conductableCoordinationV1' as const
 
 export * from './types.js'
+export * from './validation.js'
 export * from './records.js'
 export * from './requests.js'
 export * from './client.js'

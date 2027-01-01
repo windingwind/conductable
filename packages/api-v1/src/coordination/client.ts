@@ -115,8 +115,17 @@ export interface ReportingPolicyV1 {
   resolveRecipients(task: TaskRecordV1, requestedRecipients: readonly ParticipantId[]): readonly ParticipantId[]
 }
 
+/** Extensible map of coordination registry kinds (other slices extend via declaration merging, e.g. `escalationPolicy`). */
+export interface CoordinationRegistryMapV1 {
+  /** Custom task report routing policy (`spec p.14`). */
+  readonly reportingPolicy: ReportingPolicyV1
+}
+
 /** Registrations accepted under `COORDINATION_SERVICE_KEY`; operations go through `BoundClientV1.coordination`. */
 export interface CoordinationRegistryV1 {
-  /** Registers a reporting policy; duplicate active IDs throw `ConductableErrorV1('CONFLICT')`. */
-  register(kind: 'reportingPolicy', policy: ReportingPolicyV1): Disposer
+  /** Registers a coordination policy by discriminated kind; duplicate active IDs throw `ConductableErrorV1('CONFLICT')`. */
+  register<K extends keyof CoordinationRegistryMapV1>(
+    kind: K,
+    policy: CoordinationRegistryMapV1[K],
+  ): Disposer
 }

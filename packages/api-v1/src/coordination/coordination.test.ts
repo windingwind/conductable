@@ -15,10 +15,16 @@ import {
   asRunId,
   asTaskId,
   taskResourceRef,
+  validateBrandedId,
   validateCompleteTaskInput,
   validateCreateTaskInput,
   validateEvidenceRef,
+  validateNonNegativeSafeInt,
+  validatePositiveSafeInt,
   validateRetryAttemptInput,
+  validateRfc3339Timestamp,
+  validateStrictKeys,
+  validateUnicodeText,
 } from './index.js'
 
 describe('@conductable/api-v1/coordination', () => {
@@ -111,5 +117,20 @@ describe('@conductable/api-v1/coordination', () => {
       reason: 'Blind retry',
     })
     expect(retryMissingEvidence.ok).toBe(false)
+  })
+
+  it('shared validation primitives enforce branded IDs, RFC 3339, strict keys, Unicode, and safe ints', () => {
+    expect(validateBrandedId('task-1', 'id').ok).toBe(true)
+    expect(validateBrandedId('bad\u0000id', 'id').ok).toBe(false)
+    expect(validateUnicodeText('valid café 🚀', 'text').ok).toBe(true)
+    expect(validateUnicodeText('lone-\uD800-surrogate', 'text').ok).toBe(false)
+    expect(validateRfc3339Timestamp('2027-01-01T18:00:00.000Z', 'expiresAt').ok).toBe(true)
+    expect(validateRfc3339Timestamp('2027-02-30T00:00:00Z', 'expiresAt').ok).toBe(false)
+    expect(validateStrictKeys({ a: 1 }, ['a'], 'obj').ok).toBe(true)
+    expect(validateStrictKeys({ a: 1, b: 2 }, ['a'], 'obj').ok).toBe(false)
+    expect(validatePositiveSafeInt(1, 'n').ok).toBe(true)
+    expect(validatePositiveSafeInt(0, 'n').ok).toBe(false)
+    expect(validateNonNegativeSafeInt(0, 'stage').ok).toBe(true)
+    expect(validateNonNegativeSafeInt(-1, 'stage').ok).toBe(false)
   })
 })

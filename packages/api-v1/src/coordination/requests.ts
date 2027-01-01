@@ -8,9 +8,7 @@
 import {
   conductableError,
   fail,
-  isNonEmptyString,
   ok,
-  validateStrictObject,
   type IsoTimestamp,
   type PageQueryV1,
   type RequestId,
@@ -18,6 +16,12 @@ import {
 } from '../common/index.js'
 import type { ParticipantId, ScopeId } from '../organization/types.js'
 import type { ExecutionRef, SessionRef } from '../session/index.js'
+import {
+  validateBrandedId,
+  validatePositiveSafeInt,
+  validateStrictKeys,
+  validateUnicodeText,
+} from './validation.js'
 import type {
   AssignmentRecordV1,
   AttemptRecordV1,
@@ -270,50 +274,64 @@ export type AttemptCommandReceiptV1 = CoordinationCommandReceiptV1<AttemptRecord
 /** Result payload for `submitReport` receipts. */
 export type ReportCommandReceiptV1 = CoordinationCommandReceiptV1<TaskReportRecordV1>
 
-function isPositiveSafeInt(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-}
-
-/** Validates a structured `EvidenceRefV1` strictly (rejecting unknown keys or empty required fields). */
+/** Validates a structured `EvidenceRefV1` strictly (rejecting unknown keys, invalid Unicode, or empty required fields). */
 export function validateEvidenceRef(value: unknown, label = 'evidence'): ResultV1<EvidenceRefV1> {
-  const checked = validateStrictObject(value, ['kind', 'summary', 'refId', 'digest'], label)
+  const checked = validateStrictKeys(value, ['kind', 'summary', 'refId', 'digest'], label)
   if (!checked.ok) return checked
   const rec = checked.value
-  if (!isNonEmptyString(rec['kind'])) return fail(conductableError('INVALID', `${label}.kind must be a non-empty string`))
-  if (!isNonEmptyString(rec['summary'])) return fail(conductableError('INVALID', `${label}.summary must be a non-empty string`))
-  if (rec['refId'] !== undefined && !isNonEmptyString(rec['refId'])) {
-    return fail(conductableError('INVALID', `${label}.refId must be a non-empty string`))
+  const kind = validateUnicodeText(rec['kind'], `${label}.kind`)
+  if (!kind.ok) return kind
+  const summary = validateUnicodeText(rec['summary'], `${label}.summary`)
+  if (!summary.ok) return summary
+  if (rec['refId'] !== undefined) {
+    const refId = validateBrandedId(rec['refId'], `${label}.refId`)
+    if (!refId.ok) return refId
   }
-  if (rec['digest'] !== undefined && !isNonEmptyString(rec['digest'])) {
-    return fail(conductableError('INVALID', `${label}.digest must be a non-empty string`))
+  if (rec['digest'] !== undefined) {
+    const digest = validateUnicodeText(rec['digest'], `${label}.digest`)
+    if (!digest.ok) return digest
   }
   return ok(rec as unknown as EvidenceRefV1)
 }
 
 /** Validates `CreateTaskInputV1` strictly (rejecting caller/owner/unknown keys and invalid modes). */
 export function validateCreateTaskInput(value: unknown): ResultV1<CreateTaskInputV1> {
-  const checked = validateStrictObject(
+  const checked = validateStrictKeys(
     value,
     ['requestId', 'scopeId', 'parentTaskId', 'title', 'goal', 'mode', 'completionCriteria', 'reportRoutes'],
     'createTask',
   )
   if (!checked.ok) return checked
   const rec = checked.value
-  if (!isNonEmptyString(rec['requestId'])) return fail(conductableError('INVALID', 'createTask.requestId must be non-empty'))
-  if (!isNonEmptyString(rec['scopeId'])) return fail(conductableError('INVALID', 'createTask.scopeId must be non-empty'))
-  if (!isNonEmptyString(rec['title'])) return fail(conductableError('INVALID', 'createTask.title must be non-empty'))
-  if (!isNonEmptyString(rec['goal'])) return fail(conductableError('INVALID', 'createTask.goal must be non-empty'))
+  const reqId = validateBrandedId(rec['requestId'], 'createTask.requestId')
+  if (!reqId.ok) return reqId
+  const scopeId = validateBrandedId(rec['scopeId'], 'createTask.scopeId')
+  if (!scopeId.ok) return scopeId
+  if (rec['parentTaskId'] !== undefined) {
+    const parentId = validateBrandedId(rec['parentTaskId'], 'createTask.parentTaskId')
+    if (!parentId.ok) return parentId
+  }
+  const title = validateUnicodeText(rec['title'], 'createTask.title')
+  if (!title.ok) return title
+  const goal = validateUnicodeText(rec['goal'], 'createTask.goal')
+  if (!goal.ok) return goal
   if (rec['mode'] !== 'exclusive' && rec['mode'] !== 'collaborative') {
     return fail(conductableError('INVALID', 'createTask.mode must be exclusive or collaborative'))
   }
-  const criteria = validateStrictObject(rec['completionCriteria'], ['summary', 'requiresReviewer'], 'createTask.completionCriteria')
+  const criteria = validateStrictKeys(rec['completionCriteria'], ['summary', 'requiresReviewer'], 'createTask.completionCriteria')
   if (!criteria.ok) return criteria
-  if (!isNonEmptyString(criteria.value['summary']) || typeof criteria.value['requiresReviewer'] !== 'boolean') {
-    return fail(conductableError('INVALID', 'createTask.completionCriteria requires summary and boolean requiresReviewer'))
+  const criteriaSummary = validateUnicodeText(criteria.value['summary'], 'createTask.completionCriteria.summary')
+  if (!criteriaSummary.ok) return criteriaSummary
+  if (typeof criteria.value['requiresReviewer'] !== 'boolean') {
+    return fail(conductableError('INVALID', 'createTask.completionCriteria.requiresReviewer must be a boolean'))
   }
   if (rec['reportRoutes'] !== undefined) {
-    if (!Array.isArray(rec['reportRoutes']) || !rec['reportRoutes'].every(isNonEmptyString)) {
-      return fail(conductableError('INVALID', 'createTask.reportRoutes must be an array of non-empty strings'))
+    if (!Array.isArray(rec['reportRoutes'])) {
+      return fail(conductableError('INVALID', 'createTask.reportRoutes must be an array'))
+    }
+    for (const route of rec['reportRoutes']) {
+      const checkedRoute = validateBrandedId(route, 'createTask.reportRoutes[]')
+      if (!checkedRoute.ok) return checkedRoute
     }
   }
   return ok(rec as unknown as CreateTaskInputV1)
@@ -321,39 +339,44 @@ export function validateCreateTaskInput(value: unknown): ResultV1<CreateTaskInpu
 
 /** Validates `CompleteTaskInputV1` strictly (requiring `expectedRevision` and structured `evidence`). */
 export function validateCompleteTaskInput(value: unknown): ResultV1<CompleteTaskInputV1> {
-  const checked = validateStrictObject(
+  const checked = validateStrictKeys(
     value,
     ['requestId', 'taskId', 'expectedRevision', 'evidence', 'reviewerEvidence'],
     'completeTask',
   )
   if (!checked.ok) return checked
   const rec = checked.value
-  if (!isNonEmptyString(rec['requestId'])) return fail(conductableError('INVALID', 'completeTask.requestId must be non-empty'))
-  if (!isNonEmptyString(rec['taskId'])) return fail(conductableError('INVALID', 'completeTask.taskId must be non-empty'))
-  if (!isPositiveSafeInt(rec['expectedRevision'])) {
-    return fail(conductableError('INVALID', 'completeTask.expectedRevision must be a positive safe integer'))
-  }
+  const reqId = validateBrandedId(rec['requestId'], 'completeTask.requestId')
+  if (!reqId.ok) return reqId
+  const taskId = validateBrandedId(rec['taskId'], 'completeTask.taskId')
+  if (!taskId.ok) return taskId
+  const rev = validatePositiveSafeInt(rec['expectedRevision'], 'completeTask.expectedRevision')
+  if (!rev.ok) return rev
   const evidence = validateEvidenceRef(rec['evidence'], 'completeTask.evidence')
   if (!evidence.ok) return evidence
   if (rec['reviewerEvidence'] !== undefined) {
-    const rev = validateEvidenceRef(rec['reviewerEvidence'], 'completeTask.reviewerEvidence')
-    if (!rev.ok) return rev
+    const reviewer = validateEvidenceRef(rec['reviewerEvidence'], 'completeTask.reviewerEvidence')
+    if (!reviewer.ok) return reviewer
   }
   return ok(rec as unknown as CompleteTaskInputV1)
 }
 
 /** Validates `RetryAttemptInputV1` strictly (requiring auditable `reason` and structured `evidence`). */
 export function validateRetryAttemptInput(value: unknown): ResultV1<RetryAttemptInputV1> {
-  const checked = validateStrictObject(value, ['requestId', 'runId', 'reason', 'evidence', 'leaseTtlMs'], 'retryAttempt')
+  const checked = validateStrictKeys(value, ['requestId', 'runId', 'reason', 'evidence', 'leaseTtlMs'], 'retryAttempt')
   if (!checked.ok) return checked
   const rec = checked.value
-  if (!isNonEmptyString(rec['requestId'])) return fail(conductableError('INVALID', 'retryAttempt.requestId must be non-empty'))
-  if (!isNonEmptyString(rec['runId'])) return fail(conductableError('INVALID', 'retryAttempt.runId must be non-empty'))
-  if (!isNonEmptyString(rec['reason'])) return fail(conductableError('INVALID', 'retryAttempt.reason must be non-empty'))
+  const reqId = validateBrandedId(rec['requestId'], 'retryAttempt.requestId')
+  if (!reqId.ok) return reqId
+  const runId = validateBrandedId(rec['runId'], 'retryAttempt.runId')
+  if (!runId.ok) return runId
+  const reason = validateUnicodeText(rec['reason'], 'retryAttempt.reason')
+  if (!reason.ok) return reason
   const evidence = validateEvidenceRef(rec['evidence'], 'retryAttempt.evidence')
   if (!evidence.ok) return evidence
-  if (rec['leaseTtlMs'] !== undefined && !isPositiveSafeInt(rec['leaseTtlMs'])) {
-    return fail(conductableError('INVALID', 'retryAttempt.leaseTtlMs must be a positive safe integer'))
+  if (rec['leaseTtlMs'] !== undefined) {
+    const ttl = validatePositiveSafeInt(rec['leaseTtlMs'], 'retryAttempt.leaseTtlMs')
+    if (!ttl.ok) return ttl
   }
   return ok(rec as unknown as RetryAttemptInputV1)
 }
