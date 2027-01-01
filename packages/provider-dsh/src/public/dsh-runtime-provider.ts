@@ -168,6 +168,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       const persisted = await this.port.listPersistedSessions()
       for (const snap of persisted) {
         const restored = this.restoredOwnership.get(snap.id)
+        if (restored && restored.nativeState === 'reserved') {
+          this.restoredOwnership.set(snap.id, { ownership: restored.ownership, nativeState: 'created' })
+        }
         byId.set(snap.id, projectColdObservation({
           providerId: this.providerId,
           generation: this.generation,
@@ -210,6 +213,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       if (live) return this.observeLive(live, persisted)
       const restored = this.restoredOwnership.get(ref.nativeId)
       if (persisted) {
+        if (restored && restored.nativeState === 'reserved') {
+          this.restoredOwnership.set(ref.nativeId, { ownership: restored.ownership, nativeState: 'created' })
+        }
         return projectColdObservation({
           providerId: this.providerId,
           generation: this.generation,
@@ -253,7 +259,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
           continue
         }
         const live = this.port.getLiveAgent(entry.nativeId)
-        if (live) {
+        if (live && !this.inFlightResume.has(entry.nativeId)) {
           this.owned.set(entry.nativeId, { ownership: entry.ownership, agent: live })
         }
       }
@@ -413,6 +419,9 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     } catch {
       return makeRejectedReceipt(cmd.requestId, 'NOT_FOUND', `Session "${ref.nativeId}" not found`)
     }
+    if (this.disposed) {
+      return makeRejectedReceipt(cmd.requestId, 'UNAVAILABLE', 'DSH provider is disposed')
+    }
     if (cmd.kind === 'resume') return await this.handleResume(ref, obs, cmd.requestId, cmd.adopt === true)
     if (obs.ownership === 'observed') {
       return makeRejectedReceipt(cmd.requestId, 'FORBIDDEN', 'Observed DSH session is read-only; adopt before mutating')
@@ -529,7 +538,12 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
         }
       }
       if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider disposed during resume')
-      if (this.owned.has(ref.nativeId)) {
+      const existingOwned = this.owned.get(ref.nativeId)
+      if (existingOwned) {
+        if (!existingOwned.handle) {
+          this.owned.set(ref.nativeId, { ...existingOwned, agent: handle.agent, handle })
+          registered = true
+        }
         this.emitSettled(requestId, ref, 'completed')
         return makeAcceptedReceipt(requestId)
       }
@@ -563,6 +577,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   }
 
   private handleSend(ref: SessionRef, live: DshAgent, requestId: RequestId, content: string): CommandReceiptV1 {
+    if (this.disposed) return makeRejectedReceipt(requestId, 'UNAVAILABLE', 'DSH provider is disposed')
     const baselineSeq = live.session.seq
     const sendRec: ActiveSendRecord = { requestId, sessionRef: ref, aborted: false, settled: false }
     let sends = this.activeSends.get(ref.nativeId)

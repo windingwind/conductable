@@ -60,9 +60,13 @@ function makeReconcilePort() {
   const persistedEvents = new Map<string, DshSessionEvent[]>()
   const approvalHandlers = new Set<(req: DshApprovalRequest) => Promise<DshApprovalOutcome> | undefined>()
 
+  let onDispose: ((id: string) => Promise<void> | void) | undefined
+  let onResumeAfterRegister: ((id: string) => Promise<void> | void) | undefined
+
   const makeHandle = (rec: ReconcileFakeAgent): DshAgentHandle => ({
     agent: makeView(rec),
     async dispose() {
+      if (onDispose) await onDispose(rec.id)
       rec.disposedCount += 1
       live.delete(rec.id)
     },
@@ -89,6 +93,7 @@ function makeReconcilePort() {
         disposedCount: 0,
       }
       live.set(sessionId, rec)
+      if (onResumeAfterRegister) await onResumeAfterRegister(sessionId)
       return makeHandle(rec)
     },
     getLiveAgent: (id) => {
@@ -118,6 +123,8 @@ function makeReconcilePort() {
     persistedEvents,
     getCreateCalls: () => createCalls,
     getResumeCalls: () => resumeCalls,
+    setOnDispose(hook: ((id: string) => Promise<void> | void) | undefined) { onDispose = hook },
+    setOnResumeAfterRegister(hook: ((id: string) => Promise<void> | void) | undefined) { onResumeAfterRegister = hook },
     seedPersisted(id: string) {
       persisted.set(id, { id, eventCount: 0 })
       persistedEvents.set(id, [])
@@ -153,13 +160,17 @@ describe('DshRuntimeProvider restart reconcile (spec p.32)', () => {
     const c2 = await p1.create({ requestId: asRequestId('cr-2') })
     const ref1 = c1.data?.sessionRef
     const ref2 = c2.data?.sessionRef
-    if (!ref1 || !ref2) return
+    expect(ref1).toBeDefined()
+    expect(ref2).toBeDefined()
+    if (!ref1 || !ref2) throw new Error('expected created session refs')
 
     let releaseTurn1!: () => void
     let releaseTurn2!: () => void
     const rec1 = fake.live.get(ref1.nativeId)
     const rec2 = fake.live.get(ref2.nativeId)
-    if (!rec1 || !rec2) return
+    expect(rec1).toBeDefined()
+    expect(rec2).toBeDefined()
+    if (!rec1 || !rec2) throw new Error('expected live fake agents')
     rec1.whenIdleGate = new Promise<void>((r) => { releaseTurn1 = r })
     rec2.whenIdleGate = new Promise<void>((r) => { releaseTurn2 = r })
 
@@ -195,7 +206,8 @@ describe('DshRuntimeProvider restart reconcile (spec p.32)', () => {
 
     const created = await p1.create({ requestId: asRequestId('r-c1') })
     const managedRef = created.data?.sessionRef
-    if (!managedRef) return
+    expect(managedRef).toBeDefined()
+    if (!managedRef) throw new Error('expected created managed session ref')
     const extRec = fake.seedExternalLive('ext-adopted-1')
     const extRef = makeSessionRef(providerId, asNativeSessionId('ext-adopted-1'))
     await p1.execute(extRef, { kind: 'resume', requestId: asRequestId('r-adopt'), adopt: true })
@@ -259,19 +271,113 @@ describe('DshRuntimeProvider restart reconcile (spec p.32)', () => {
 
     // Stale pre-restart approval decision cannot replay after restart.
     await p2.execute(managedRef, { kind: 'resume', requestId: asRequestId('r-m-after') })
-    if (stalePending) {
-      const replay = await p2.execute(managedRef, {
-        kind: 'resolveRequest',
-        requestId: asRequestId('r-stale-replay'),
-        nativeRequestId: stalePending.nativeRequestId,
-        actionDigest: stalePending.actionDigest,
-        generation: stalePending.generation,
-        decision: { action: 'approve' },
-      })
-      expect(replay.status).toBe('rejected')
-      expect(replay.error?.code).toBe('EXPIRED')
-    }
+    expect(stalePending).toBeDefined()
+    if (!stalePending) throw new Error('expected stale pending approval before restart')
+    const replay = await p2.execute(managedRef, {
+      kind: 'resolveRequest',
+      requestId: asRequestId('r-stale-replay'),
+      nativeRequestId: stalePending.nativeRequestId,
+      actionDigest: stalePending.actionDigest,
+      generation: stalePending.generation,
+      decision: { action: 'approve' },
+    })
+    expect(replay.status).toBe('rejected')
+    expect(replay.error?.code).toBe('EXPIRED')
 
     await p2.dispose()
+  })
+
+  it('rejects a send racing with dispose() after snapshot without dispatching followup', async () => {
+    const fake = makeReconcilePort()
+    const providerId = asProviderInstanceId('dsh:reconcile-dispose-race')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: providerId })
+
+    const cA = await provider.create({ requestId: asRequestId('race-cA') })
+    const cB = await provider.create({ requestId: asRequestId('race-cB') })
+    const refA = cA.data?.sessionRef
+    const refB = cB.data?.sessionRef
+    expect(refA).toBeDefined()
+    expect(refB).toBeDefined()
+    if (!refA || !refB) throw new Error('expected created refs A and B')
+    const recB = fake.live.get(refB.nativeId)
+    expect(recB).toBeDefined()
+    if (!recB) throw new Error('expected live fake agent B')
+
+    // Delay A's disposal so B's snapshot resolves while dispose() is in progress.
+    fake.setOnDispose(async (id) => {
+      if (id === refA.nativeId) await new Promise<void>((resolve) => setImmediate(resolve))
+    })
+
+    const sendPromise = provider.execute(refB, {
+      kind: 'send',
+      requestId: asRequestId('race-send-B'),
+      content: 'must not dispatch after dispose',
+    })
+    const disposePromise = provider.dispose()
+    const [receipt] = await Promise.all([sendPromise, disposePromise])
+
+    expect(receipt.status).toBe('rejected')
+    expect(receipt.error?.code).toBe('UNAVAILABLE')
+    expect(recB.events).toHaveLength(0)
+  })
+
+  it('persists reserved-to-created promotion once storage is observed so later disappearance does not recreate', async () => {
+    const fake = makeReconcilePort()
+    const providerId = asProviderInstanceId('dsh:reconcile-promoted-vanished')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: providerId })
+    const nativeId = asNativeSessionId('reserved-then-vanished-x')
+    const ref = makeSessionRef(providerId, nativeId)
+
+    fake.seedPersisted(nativeId)
+    await provider.restoreOwnership([{ nativeId, ownership: 'managed', nativeState: 'reserved' }])
+
+    const firstDiscover = await provider.discover()
+    expect(firstDiscover.items.find((i) => i.ref.nativeId === nativeId)?.nativeState).toBe('created')
+    expect((await provider.snapshot(ref)).nativeState).toBe('created')
+
+    // Native storage disappears later: must stay vanished and never recreate under the same nativeId.
+    fake.persisted.delete(nativeId)
+    const secondDiscover = await provider.discover()
+    expect(secondDiscover.items.some((i) => i.ref.nativeId === nativeId)).toBe(false)
+
+    const createsBefore = fake.getCreateCalls()
+    const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('res-vanished') })
+    expect(resumeReceipt.status).toBe('rejected')
+    expect(resumeReceipt.error?.code).toBe('NOT_FOUND')
+    expect(fake.getCreateCalls()).toBe(createsBefore)
+
+    await provider.dispose()
+  })
+
+  it('preserves the acquired owning handle when restoreOwnership runs mid-resume', async () => {
+    const fake = makeReconcilePort()
+    const providerId = asProviderInstanceId('dsh:reconcile-restore-during-resume')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: providerId })
+    const nativeId = asNativeSessionId('managed-mid-restore')
+    const ref = makeSessionRef(providerId, nativeId)
+
+    fake.seedPersisted(nativeId)
+    await provider.restoreOwnership([{ nativeId, ownership: 'managed', nativeState: 'created' }])
+
+    fake.setOnResumeAfterRegister(async (id) => {
+      if (id === nativeId) {
+        await provider.restoreOwnership([{ nativeId, ownership: 'managed', nativeState: 'created' }])
+      }
+    })
+
+    const res = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('res-mid-restore') })
+    expect(res.status).toBe('accepted')
+    const liveRec = fake.live.get(nativeId)
+    expect(liveRec).toBeDefined()
+    if (!liveRec) throw new Error('expected live agent to remain registered after resume')
+    expect(liveRec.disposedCount).toBe(0)
+
+    const det = await provider.execute(ref, { kind: 'detach', requestId: asRequestId('det-mid-restore') })
+    expect(det.status).toBe('accepted')
+    expect(liveRec.disposedCount).toBe(1)
+    expect(fake.live.has(nativeId)).toBe(false)
+
+    await provider.dispose()
+    expect(liveRec.disposedCount).toBe(1)
   })
 })
