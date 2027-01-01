@@ -63,11 +63,11 @@ const LANE_OWNERSHIP = {
   3: ['packages/provider-claude/', 'tests/contracts/provider-claude.test.ts', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/'],
   4: ['packages/provider-dsh/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
   5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts', 'tests/host/agent-tools/'],
-  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/'],
+  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/', 'tests/compat/', 'scripts/compat/', 'fixtures/legacy-plugins/'],
   7: ['tests/e2e/', 'tests/security/', 'tests/host/credentials/'],
   8: ['tests/e2e/', 'tests/host/e2e/'],
   9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
-  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
+  10: ['docs/delivery/', 'docs/adr/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
 }
 
 /**
@@ -153,12 +153,54 @@ export function hasUnresolvedNeed(pr) {
  * @param {{ allowSkippedHost?: boolean }} [opts]
  * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
+/**
+ * Parses a check-run timestamp, returning NaN for empty or zero-value sentinel timestamps.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseCheckTimestamp(value) {
+  const s = String(value ?? '').trim()
+  if (!s || s.startsWith('0001-01-01')) return Number.NaN
+  return Date.parse(s)
+}
+
+/**
+ * Deduplicates `statusCheckRollup` entries by check name, retaining the latest run per name
+ * (comparing `startedAt`, then `completedAt`, breaking ties by later array position).
+ * Prevents an earlier draft-PR `verify:SKIPPED` or cancelled run from poisoning a newer `SUCCESS`.
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null, startedAt?: string, completedAt?: string }[]} checks
+ */
+function latestChecksByName(checks) {
+  const byName = new Map()
+  const list = checks ?? []
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const check = list[idx]
+    const name = String(check.name || check.context || 'unknown')
+    const startedMs = parseCheckTimestamp(check.startedAt)
+    const completedMs = parseCheckTimestamp(check.completedAt)
+    const rankMs = Number.isFinite(startedMs) ? startedMs : completedMs
+    const prev = byName.get(name)
+    if (!prev) {
+      byName.set(name, { check, rankMs, completedMs, idx })
+      continue
+    }
+    const newerByRank =
+      Number.isFinite(rankMs) && Number.isFinite(prev.rankMs)
+        ? rankMs > prev.rankMs || (rankMs === prev.rankMs && idx > prev.idx)
+        : idx > prev.idx
+    if (newerByRank) {
+      byName.set(name, { check, rankMs, completedMs, idx })
+    }
+  }
+  return [...byName.values()].map((entry) => entry.check)
+}
+
 export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const succeeded = new Set()
   const skipped = new Set()
   const failed = []
   const pending = []
-  for (const check of checks ?? []) {
+  for (const check of latestChecksByName(checks)) {
     const name = String(check.name || check.context || 'unknown')
     const conclusion = String(check.conclusion ?? '').trim().toUpperCase()
     const status = String(check.status ?? '').trim().toUpperCase()

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { acquireTrainLock, checkLaneOwnership, runMergePr } from './index.mjs'
+import { acquireTrainLock, checkLaneOwnership, evaluateChecks, runMergePr } from './index.mjs'
 
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
 const MERGE_B = 'bbbbbbb000000000000000000000000000000000'
@@ -938,5 +938,52 @@ describe('tools/merge-pr', () => {
     assert.equal(checkLaneOwnership('lane/L2-codex-host', ['tests/host/claude/claude-host.test.ts']).ok, false)
     assert.equal(checkLaneOwnership('lane/L5-host-tools', ['tests/host/support/helpers.ts']).ok, false)
     assert.equal(checkLaneOwnership('lane/L7-host-creds', ['tests/host/e2e/matrix.test.ts']).ok, false)
+
+    // L6 compat fixture/script/test paths and L10 docs/adr/
+    for (const file of [
+      'tests/compat/api-v1-consumer.test.ts',
+      'scripts/compat/build-rc-fixture.mjs',
+      'fixtures/legacy-plugins/api-v1-rc-fixture.json',
+    ]) {
+      assert.equal(checkLaneOwnership('lane/L6-compat-rc-fixture-v2', [file]).ok, true, `L6 should own ${file}`)
+      assert.equal(checkLaneOwnership('lane/L5-other', [file]).ok, false, `L5 must not own ${file}`)
+    }
+    assert.equal(checkLaneOwnership('lane/L10-adr', ['docs/adr/0008-ui-and-examples.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L2-other', ['docs/adr/0008-ui-and-examples.md']).ok, false)
+  })
+
+  it('deduplicates statusCheckRollup by check name using the latest run so earlier draft verify:SKIPPED does not poison newer verify:SUCCESS', () => {
+    // Repro of PR #92: draft-PR verify:SKIPPED followed by ready-for-review verify:SUCCESS
+    const draftThenReady = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:00:00Z', completedAt: '2027-01-01T16:00:05Z' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T16:10:00Z', completedAt: '2027-01-01T16:11:30Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:00:00Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:11:31Z' },
+    ]
+    assert.equal(evaluateChecks(draftThenReady, { allowSkippedHost: true }).ok, true)
+
+    // Reverse order in array (newer timestamp appears earlier) must still pick the newer SUCCESS
+    const outOfOrder = [draftThenReady[1], draftThenReady[0], draftThenReady[3], draftThenReady[2]]
+    assert.equal(evaluateChecks(outOfOrder, { allowSkippedHost: true }).ok, true)
+
+    // Newer FAILURE must override older SUCCESS
+    const successThenFail = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T16:00:00Z' },
+      { name: 'verify', status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2027-01-01T16:10:00Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:10:01Z' },
+    ]
+    const rFail = evaluateChecks(successThenFail, { allowSkippedHost: true })
+    assert.equal(rFail.ok, false)
+    assert.match(rFail.failed.join(','), /verify:FAILURE/)
+
+    // Newer IN_PROGRESS (completedAt sentinel 0001-01-01) must override older SUCCESS
+    const successThenPending = [
+      { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T16:00:00Z', completedAt: '2027-01-01T16:01:00Z' },
+      { name: 'verify', status: 'IN_PROGRESS', conclusion: '', startedAt: '2027-01-01T16:10:00Z', completedAt: '0001-01-01T00:00:00Z' },
+      { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', startedAt: '2027-01-01T16:01:01Z' },
+    ]
+    const rPend = evaluateChecks(successThenPending, { allowSkippedHost: true })
+    assert.equal(rPend.ok, false)
+    assert.match(rPend.pending.join(','), /verify:IN_PROGRESS/)
   })
 })
