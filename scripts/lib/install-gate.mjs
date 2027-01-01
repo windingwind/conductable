@@ -1,6 +1,6 @@
 /**
- * Core isolation, verification, launch-spec, and profile snapshot/rollback helpers for
- * ADR-0014 (`INSTALL-01`, R08) on the unmodified packaged DeepSeek Harness Desktop.
+ * Core isolation, verification, launch-spec, fresh-activity, plugin-ID, snapshot/rollback, and
+ * diagnostic-sanitization helpers for ADR-0014 (`INSTALL-01`, R08) on packaged DSH Desktop.
  *
  * All host-binary invocations are injectable so decision logic is unit-tested deterministically.
  */
@@ -15,6 +15,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -62,27 +63,37 @@ function forbiddenRoots(homeDir) {
 }
 
 /**
+ * Validates that a target path (including nested profile/mutation paths) resolves strictly inside
+ * `workDir` and never enters owner home or default Electron `userData` directories.
+ * @param {string} targetPath
+ * @param {string} workDir
+ * @param {string} label
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function assertPathContainedIn(targetPath, workDir, label, deps = {}) {
+  const realWork = resolveTarget(workDir)
+  const realTarget = resolveTarget(targetPath)
+  for (const root of forbiddenRoots(deps.homeDir ?? homedir())) {
+    if (isInsideOrEqual(realTarget, root)) {
+      throw new Error(`Refusing owner/forbidden directory "${root}" for isolated ${label}`)
+    }
+  }
+  if (!isInsideOrEqual(realTarget, realWork)) {
+    throw new Error(`Isolated ${label} (${realTarget}) must be inside workDir (${realWork})`)
+  }
+}
+
+/**
  * Verifies that `dshHome` and `userDataDir` are distinct paths strictly inside `workDir`
  * and never resolve into owner home or default Electron `userData` directories.
  * @param {{ workDir: string, dshHome: string, userDataDir: string }} paths
  * @param {{ homeDir?: string }} [deps]
  */
 export function assertIsolatedDesktopPaths({ workDir, dshHome, userDataDir }, deps = {}) {
-  const realWork = resolveTarget(workDir)
+  assertPathContainedIn(dshHome, workDir, 'dshHome', deps)
+  assertPathContainedIn(userDataDir, workDir, 'userDataDir', deps)
   const realDsh = resolveTarget(dshHome)
   const realUserData = resolveTarget(userDataDir)
-  const forbidden = forbiddenRoots(deps.homeDir ?? homedir())
-
-  for (const [label, target] of [['dshHome', realDsh], ['userDataDir', realUserData]]) {
-    for (const root of forbidden) {
-      if (isInsideOrEqual(target, root)) {
-        throw new Error(`Refusing owner/forbidden directory "${root}" for isolated ${label}`)
-      }
-    }
-    if (!isInsideOrEqual(target, realWork)) {
-      throw new Error(`Isolated ${label} (${target}) must be inside workDir (${realWork})`)
-    }
-  }
   if (isInsideOrEqual(realDsh, realUserData) || isInsideOrEqual(realUserData, realDsh)) {
     throw new Error('Isolated dshHome and userDataDir must be distinct directories')
   }
@@ -90,11 +101,13 @@ export function assertIsolatedDesktopPaths({ workDir, dshHome, userDataDir }, de
 
 /**
  * Fails closed before any destructive step if isolation cannot be confirmed on disk and in env.
- * @param {{ workDir: string, dshHome: string, userDataDir: string, env: Record<string, string | undefined> }} state
+ * Validates `profileDir` as well when provided so nested escaping symlinks are rejected.
+ * @param {{ workDir: string, dshHome: string, userDataDir: string, profileDir?: string, env: Record<string, string | undefined> }} state
  * @param {{ homeDir?: string }} [deps]
  */
-export function verifyEffectiveIsolation({ workDir, dshHome, userDataDir, env }, deps = {}) {
+export function verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env }, deps = {}) {
   assertIsolatedDesktopPaths({ workDir, dshHome, userDataDir }, deps)
+  if (profileDir) assertPathContainedIn(profileDir, workDir, 'profileDir', deps)
   if (!existsSync(dshHome)) throw new Error(`Isolated dshHome does not exist: ${dshHome}`)
   if (!existsSync(userDataDir)) throw new Error(`Isolated userDataDir does not exist: ${userDataDir}`)
   if (env.DSH_HOME !== dshHome) {
@@ -132,7 +145,7 @@ export function verifyPackagedDesktopApp(appPath, options = {}, deps = {}) {
 
   const plistPath = join(appPath, 'Contents', 'Info.plist')
   if (!fileExists(appPath) || !fileExists(plistPath)) {
-    throw new Error(`Packaged Desktop .app or Info.plist not found at ${appPath}`)
+    throw new Error(`Packaged Desktop .app or Info.plist not found`)
   }
   const version = run('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', plistPath]).trim()
   if (version !== expectedVersion) {
@@ -141,8 +154,8 @@ export function verifyPackagedDesktopApp(appPath, options = {}, deps = {}) {
   const bundleExec = run('plutil', ['-extract', 'CFBundleExecutable', 'raw', plistPath]).trim()
   const executable = join(appPath, 'Contents', 'MacOS', bundleExec)
   const dshCli = join(appPath, 'Contents', 'Resources', 'runtime', 'cli', 'bin', 'dsh')
-  if (!fileExists(executable)) throw new Error(`Packaged Desktop executable missing: ${executable}`)
-  if (!fileExists(dshCli)) throw new Error(`Packaged DSH CLI missing: ${dshCli}`)
+  if (!fileExists(executable)) throw new Error('Packaged Desktop executable missing')
+  if (!fileExists(dshCli)) throw new Error('Packaged DSH CLI missing')
 
   run('codesign', ['--verify', '--deep', '--strict', appPath])
   const signInfo = run('codesign', ['-dv', appPath])
@@ -181,6 +194,69 @@ export function parseDevToolsReadyLine(line) {
   return match?.[1] ?? null
 }
 
+/**
+ * Captures a map of relative file paths to `size:mtimeMs` signatures under `rootDir` so a
+ * subsequent launch can prove fresh writes happened during that boot (not stale prior files).
+ * @param {string} rootDir
+ * @returns {Map<string, string>}
+ */
+export function captureDirFreshness(rootDir) {
+  const out = new Map()
+  if (!existsSync(rootDir)) return out
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile()) {
+        try {
+          const st = statSync(full)
+          out.set(relative(rootDir, full), `${st.size}:${Math.trunc(st.mtimeMs)}`)
+        } catch { /* transient lock/temp file disappeared */ }
+      }
+    }
+  }
+  walk(rootDir)
+  return out
+}
+
+/**
+ * Returns true iff at least one file in `rootDir` was added or modified since `before`.
+ * @param {string} rootDir
+ * @param {Map<string, string>} before
+ */
+export function hasFreshActivity(rootDir, before) {
+  const after = captureDirFreshness(rootDir)
+  for (const [rel, sig] of after.entries()) {
+    if (before.get(rel) !== sig) return true
+  }
+  return false
+}
+
+/**
+ * Verifies that every expected plugin ID is declared in the installed `cordis.patch.yml` manifests
+ * of the profile's top-level `@conductable/*` dependencies (and that bundle-referenced packages
+ * exist in `node_modules`).
+ * @param {string} profileDir
+ * @param {string[]} expectedIds
+ */
+export function verifyInstalledPluginIds(profileDir, expectedIds) {
+  const pkgPath = join(profileDir, 'package.json')
+  if (!existsSync(pkgPath)) return { ok: false, missing: [...expectedIds] }
+  const deps = Object.keys(JSON.parse(readFileSync(pkgPath, 'utf8')).dependencies ?? {})
+  const foundIds = new Set()
+  for (const dep of deps) {
+    if (!dep.startsWith('@conductable/')) continue
+    const patchPath = join(profileDir, 'node_modules', ...dep.split('/'), 'cordis.patch.yml')
+    if (!existsSync(patchPath)) continue
+    const yaml = readFileSync(patchPath, 'utf8')
+    for (const match of yaml.matchAll(/^\s*-?\s*id:\s*([A-Za-z0-9._-]+)\s*$/gm)) {
+      if (match[1]) foundIds.add(match[1])
+    }
+  }
+  const missing = expectedIds.filter((id) => !foundIds.has(id))
+  return { ok: missing.length === 0, missing }
+}
+
 function sha256File(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex')
 }
@@ -197,7 +273,9 @@ function collectDurableFiles(profileDir) {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = join(dir, entry.name)
         if (entry.isDirectory()) walk(full)
-        else if (entry.isFile()) files.push(relative(profileDir, full))
+        else if (entry.isFile() && !entry.name.endsWith('-wal') && !entry.name.endsWith('-shm')) {
+          files.push(relative(profileDir, full))
+        }
       }
     }
     walk(dataDir)
@@ -207,11 +285,15 @@ function collectDurableFiles(profileDir) {
 
 /**
  * Seeds a profile-local SQLite record and user config file to verify upgrade and rollback survival.
- * @param {{ profileDir: string, markerKey: string, markerValue: string }} params
+ * Validates `profileDir` containment inside `workDir` when `workDir` is supplied.
+ * @param {{ profileDir: string, workDir?: string, markerKey: string, markerValue: string }} params
+ * @param {{ homeDir?: string }} [deps]
  */
-export function seedUserProfileData({ profileDir, markerKey, markerValue }) {
+export function seedUserProfileData({ profileDir, workDir, markerKey, markerValue }, deps = {}) {
+  if (workDir) assertPathContainedIn(profileDir, workDir, 'profileDir', deps)
   const dbPath = join(profileDir, SEED_DB_REL)
   mkdirSync(dirname(dbPath), { recursive: true })
+  if (workDir) assertPathContainedIn(dbPath, workDir, 'seedDb', deps)
   const db = new DatabaseSync(dbPath)
   try {
     db.exec('CREATE TABLE IF NOT EXISTS install_seed (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -219,7 +301,9 @@ export function seedUserProfileData({ profileDir, markerKey, markerValue }) {
   } finally {
     db.close()
   }
-  writeFileSync(join(profileDir, SEED_CONFIG_REL), `${JSON.stringify({ markerKey, markerValue }, null, 2)}\n`, 'utf8')
+  const cfgPath = join(profileDir, SEED_CONFIG_REL)
+  if (workDir) assertPathContainedIn(cfgPath, workDir, 'seedConfig', deps)
+  writeFileSync(cfgPath, `${JSON.stringify({ markerKey, markerValue }, null, 2)}\n`, 'utf8')
 }
 
 /**
@@ -229,8 +313,8 @@ export function seedUserProfileData({ profileDir, markerKey, markerValue }) {
 export function verifyUserProfileData({ profileDir, markerKey, markerValue }) {
   const dbPath = join(profileDir, SEED_DB_REL)
   const cfgPath = join(profileDir, SEED_CONFIG_REL)
-  if (!existsSync(dbPath)) throw new Error(`Seeded SQLite database missing: ${dbPath}`)
-  if (!existsSync(cfgPath)) throw new Error(`Seeded user config missing: ${cfgPath}`)
+  if (!existsSync(dbPath)) throw new Error('Seeded SQLite database missing')
+  if (!existsSync(cfgPath)) throw new Error('Seeded user config missing')
   const db = new DatabaseSync(dbPath, { readOnly: true })
   let sqliteValue = null
   try {
@@ -241,20 +325,25 @@ export function verifyUserProfileData({ profileDir, markerKey, markerValue }) {
   }
   const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'))
   const configPreserved = cfg.markerKey === markerKey && cfg.markerValue === markerValue
-  const ok = sqliteValue === markerValue && configPreserved
-  return { ok, sqliteValue, configPreserved }
+  return { ok: sqliteValue === markerValue && configPreserved, sqliteValue, configPreserved }
 }
 
 /**
  * Snapshots durable profile files (SQLite DBs, `cordis.patch.yml`, user config) with SHA-256 digests.
- * @param {{ profileDir: string, snapshotDir: string }} params
+ * @param {{ profileDir: string, snapshotDir: string, workDir?: string }} params
+ * @param {{ homeDir?: string }} [deps]
  */
-export function snapshotProfileState({ profileDir, snapshotDir }) {
+export function snapshotProfileState({ profileDir, snapshotDir, workDir }, deps = {}) {
+  if (workDir) {
+    assertPathContainedIn(profileDir, workDir, 'profileDir', deps)
+    assertPathContainedIn(snapshotDir, workDir, 'snapshotDir', deps)
+  }
   mkdirSync(snapshotDir, { recursive: true })
   const relFiles = collectDurableFiles(profileDir)
   const entries = relFiles.map((relPath) => {
     const src = join(profileDir, relPath)
     const dst = join(snapshotDir, 'files', relPath)
+    if (workDir) assertPathContainedIn(src, workDir, `snapshot source ${relPath}`, deps)
     mkdirSync(dirname(dst), { recursive: true })
     cpSync(src, dst)
     return { path: relPath, sha256: sha256File(dst) }
@@ -265,20 +354,46 @@ export function snapshotProfileState({ profileDir, snapshotDir }) {
 }
 
 /**
- * Restores a pre-upgrade profile snapshot and verifies restored SHA-256 digests match.
- * @param {{ profileDir: string, snapshotDir: string }} params
+ * Restores a pre-upgrade profile snapshot, removing any post-upgrade SQLite `-wal`/`-shm` sidecars
+ * before copying back base DB files, and verifies restored SHA-256 digests match.
+ * @param {{ profileDir: string, snapshotDir: string, workDir?: string }} params
+ * @param {{ homeDir?: string }} [deps]
  */
-export function restoreProfileSnapshot({ profileDir, snapshotDir }) {
+export function restoreProfileSnapshot({ profileDir, snapshotDir, workDir }, deps = {}) {
+  if (workDir) {
+    assertPathContainedIn(profileDir, workDir, 'profileDir', deps)
+    assertPathContainedIn(snapshotDir, workDir, 'snapshotDir', deps)
+  }
   const manifest = JSON.parse(readFileSync(join(snapshotDir, SNAPSHOT_MANIFEST), 'utf8'))
   for (const entry of manifest.files) {
     const src = join(snapshotDir, 'files', entry.path)
     const dst = join(profileDir, entry.path)
+    if (workDir) assertPathContainedIn(dst, workDir, `restore target ${entry.path}`, deps)
+    if (/\.(?:sqlite|db)$/i.test(dst)) {
+      rmSync(`${dst}-wal`, { force: true })
+      rmSync(`${dst}-shm`, { force: true })
+    }
     mkdirSync(dirname(dst), { recursive: true })
     cpSync(src, dst, { force: true })
-    const actual = sha256File(dst)
-    if (actual !== entry.sha256) {
+    if (sha256File(dst) !== entry.sha256) {
       throw new Error(`Snapshot restore SHA-256 mismatch for ${entry.path}`)
     }
   }
   return manifest
+}
+
+/**
+ * Strips absolute local paths, sensitive path strings, and token-like secrets from diagnostics
+ * before writing evidence manifests.
+ * @param {string} text
+ * @param {readonly string[]} [sensitivePaths]
+ */
+export function sanitizeDiagnostic(text, sensitivePaths = []) {
+  let out = String(text ?? '')
+  for (const p of sensitivePaths) {
+    if (p) out = out.split(p).join('<redacted-path>')
+  }
+  out = out.replace(/(?:\/(?:Users|Volumes|tmp|var|private|home|Applications)\/[^\s"'`<>|;:,)]+|[A-Za-z]:\\[^\s"'`<>|;:,)]+)/g, '<redacted-path>')
+  out = out.replace(/\b(?:Bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, '<redacted-token>')
+  return out
 }

@@ -11,15 +11,21 @@ import {
   PINNED_DSH_TEAM_ID,
   PINNED_DSH_VERSION,
   assertIsolatedDesktopPaths,
+  assertPathContainedIn,
   buildDesktopLaunchSpec,
+  captureDirFreshness,
+  hasFreshActivity,
   parseDevToolsReadyLine,
   restoreProfileSnapshot,
+  sanitizeDiagnostic,
   seedUserProfileData,
   snapshotProfileState,
   verifyEffectiveIsolation,
+  verifyInstalledPluginIds,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
 } from './install-gate.mjs'
+import { DatabaseSync } from 'node:sqlite'
 
 const tempDirs: string[] = []
 
@@ -101,6 +107,110 @@ describe('assertIsolatedDesktopPaths and verifyEffectiveIsolation', () => {
       userDataDir,
       env: { DSH_HOME: '/wrong/path' },
     })).toThrow(/DSH_HOME mismatch/i)
+  })
+
+  it('rejects symlinked nested profile directory escaping workDir before writes or restores', () => {
+    const fakeHome = makeTempDir('install-gate-nested-home-')
+    const fakeOwnerDsh = join(fakeHome, '.dsh')
+    mkdirSync(fakeOwnerDsh, { recursive: true })
+    const workDir = makeTempDir('install-gate-nested-work-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataDir = join(workDir, 'user-data')
+    mkdirSync(join(dshHome, 'profiles'), { recursive: true })
+    mkdirSync(userDataDir, { recursive: true })
+    const escapedProfile = join(dshHome, 'profiles', 'desktop')
+    symlinkSync(fakeOwnerDsh, escapedProfile)
+
+    expect(() => assertPathContainedIn(escapedProfile, workDir, 'profileDir', { homeDir: fakeHome }))
+      .toThrow(/refusing owner|forbidden/i)
+    expect(() => seedUserProfileData({ profileDir: escapedProfile, workDir, markerKey: 'k', markerValue: 'v' }, { homeDir: fakeHome }))
+      .toThrow(/refusing owner|forbidden/i)
+  })
+})
+
+describe('fresh per-boot activity, plugin-ID verification, WAL rollback, and sanitization', () => {
+  it('detects stale prepopulated directory with no fresh per-boot writes', () => {
+    const dir = makeTempDir('install-gate-fresh-')
+    writeFileSync(join(dir, 'old-cache.bin'), 'stale', 'utf8')
+    const before = captureDirFreshness(dir)
+    expect(hasFreshActivity(dir, before)).toBe(false)
+
+    writeFileSync(join(dir, 'new-state.bin'), 'fresh', 'utf8')
+    expect(hasFreshActivity(dir, before)).toBe(true)
+  })
+
+  it('verifies installed plugin IDs from bundle and independent package patch manifests', () => {
+    const profileDir = makeTempDir('install-gate-plugins-')
+    const bundleDir = join(profileDir, 'node_modules', '@conductable', 'bundle')
+    const sessDir = join(profileDir, 'node_modules', '@conductable', 'session')
+    const exDir = join(profileDir, 'node_modules', '@conductable', 'example-provider')
+    mkdirSync(bundleDir, { recursive: true })
+    mkdirSync(sessDir, { recursive: true })
+    mkdirSync(exDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      dependencies: { '@conductable/bundle': '0.0.0', '@conductable/example-provider': '0.0.0' },
+    }))
+    writeFileSync(join(bundleDir, 'cordis.patch.yml'), '- id: conductable-session\n  use: "@conductable/session"\n')
+    writeFileSync(join(sessDir, 'package.json'), JSON.stringify({ name: '@conductable/session', version: '0.0.0' }))
+    writeFileSync(join(exDir, 'cordis.patch.yml'), '- id: conductable-example-provider\n')
+
+    expect(verifyInstalledPluginIds(profileDir, ['conductable-session', 'conductable-example-provider'])).toEqual({
+      ok: true,
+      missing: [],
+    })
+    expect(verifyInstalledPluginIds(profileDir, ['conductable-session', 'conductable-missing'])).toEqual({
+      ok: false,
+      missing: ['conductable-missing'],
+    })
+  })
+
+  it('removes post-upgrade WAL sidecars on snapshot restore so reopened DB returns base value', () => {
+    const workDir = makeTempDir('install-gate-wal-')
+    const profileDir = join(workDir, 'profile')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(join(profileDir, 'data'), { recursive: true })
+    const dbPath = join(profileDir, 'data', 'conductable-install-seed.sqlite')
+
+    const db1 = new DatabaseSync(dbPath)
+    try {
+      db1.exec('PRAGMA journal_mode=WAL; CREATE TABLE install_seed (key TEXT PRIMARY KEY, value TEXT NOT NULL);')
+      db1.prepare('INSERT INTO install_seed (key, value) VALUES (?, ?)').run('k', 'base-val')
+    } finally {
+      db1.close()
+    }
+    writeFileSync(join(profileDir, 'conductable.user.json'), JSON.stringify({ markerKey: 'k', markerValue: 'base-val' }))
+    snapshotProfileState({ profileDir, snapshotDir, workDir })
+
+    // Simulate upgraded write with retained WAL sidecar (as after an interrupted shutdown)
+    const db2 = new DatabaseSync(dbPath)
+    try {
+      db2.exec('PRAGMA wal_autocheckpoint=0;')
+      db2.prepare('INSERT OR REPLACE INTO install_seed (key, value) VALUES (?, ?)').run('k', 'upgraded-val')
+      // Copy WAL bytes aside before close so we can leave an uncheckpointed WAL after close
+      const walPath = `${dbPath}-wal`
+      const walBytes = readFileSync(walPath)
+      db2.close()
+      writeFileSync(walPath, walBytes)
+    } catch {
+      db2.close()
+    }
+
+    restoreProfileSnapshot({ profileDir, snapshotDir, workDir })
+    expect(verifyUserProfileData({ profileDir, markerKey: 'k', markerValue: 'base-val' })).toEqual({
+      ok: true,
+      sqliteValue: 'base-val',
+      configPreserved: true,
+    })
+  })
+
+  it('redacts absolute paths and token-like strings from diagnostics', () => {
+    const raw = 'Failed at /tmp/install-review-canary/Missing.app with Bearer secret_tok_12345 and sk-testcanary987654321'
+    const clean = sanitizeDiagnostic(raw, ['/tmp/install-review-canary/Missing.app'])
+    expect(clean).not.toContain('/tmp/install-review-canary')
+    expect(clean).not.toContain('secret_tok_12345')
+    expect(clean).not.toContain('sk-testcanary987654321')
+    expect(clean).toContain('<redacted-path>')
+    expect(clean).toContain('<redacted-token>')
   })
 })
 
