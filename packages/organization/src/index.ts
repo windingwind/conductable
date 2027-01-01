@@ -14,6 +14,13 @@ import {
   DEFAULT_PERSONAL_SCOPE_ID,
   OrganizationRepository,
 } from './domain/repository.js'
+import {
+  PERSONAL_DEFAULT_TEMPLATE_V1,
+  TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_V1,
+  getBuiltinTemplate,
+  listBuiltinTemplateSummaries,
+  previewOrganizationTemplate,
+} from './domain/templates/index.js'
 import { openOrganizationDb, resolveOrganizationDbPath, type JournalMode } from './infra/sqlite.js'
 import {
   createOrganizationRuntime,
@@ -40,8 +47,13 @@ export {
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
   OrganizationRepository,
+  PERSONAL_DEFAULT_TEMPLATE_V1,
+  TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_V1,
   createOrganizationRuntime,
+  getBuiltinTemplate,
+  listBuiltinTemplateSummaries,
   openOrganizationDb,
+  previewOrganizationTemplate,
   resolveOrganizationDbPath,
   type OrganizationRuntime,
   type OrganizationRuntimeOptions,
