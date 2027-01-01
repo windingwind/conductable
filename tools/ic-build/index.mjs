@@ -781,7 +781,7 @@ export function readManifestDetails(repoRoot, manifestRelPath) {
       models: Array.isArray(parsed?.models) ? parsed.models : [],
       logFile: typeof parsed?.logFile === 'string' && parsed.logFile.trim().length > 0 ? parsed.logFile.trim() : null,
       traceFile: typeof parsed?.traceFile === 'string' && parsed.traceFile.trim().length > 0 ? parsed.traceFile.trim() : null,
-      traceCount: Number.isFinite(Number(parsed?.traceCount)) ? Number(parsed.traceCount) : 0,
+      traceCount: parsed?.traceCount ?? null,
       trace: Array.isArray(parsed?.trace) ? parsed.trace : [],
     }
   } catch {

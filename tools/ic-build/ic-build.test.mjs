@@ -1451,6 +1451,64 @@ process.exit(1)
       assert.match(w2Neg.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| manifest mode "real-l3" at 389ddda is not in accepted modes \[real\] for E01 \|/)
       assert.match(w2Neg.markdown, /\| `E02` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: traceFile not found on disk \|/)
 
+      // (h) traceCount type-coercion negative controls (true, "1", [1]) vs numeric 1 positive control
+      for (const badTraceCount of [true, '1', [1]]) {
+        const tcDir = join(tmp, `artifacts/evidence-tc-${typeof badTraceCount}-${Array.isArray(badTraceCount) ? 'arr' : String(badTraceCount)}`)
+        const runDir = join(tcDir, 'E01/2027-01-02T00-00-30Z')
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, 'redacted.log'), 'log\n')
+        writeFileSync(join(runDir, 'trace.jsonl'), '{"ev":1}\n')
+        writeFileSync(
+          join(runDir, 'manifest.json'),
+          JSON.stringify({
+            requirement: 'R01',
+            test: 'E01',
+            status: 'PASS',
+            mode: 'real',
+            command: 'pnpm test:probes',
+            conductableCommit: sha,
+            gitDirty: false,
+            credentialsPresent: true,
+            models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+            logFile: 'redacted.log',
+            traceFile: 'trace.jsonl',
+            traceCount: badTraceCount,
+            versions: { node: '24.21.0' },
+          }),
+        )
+        const tcRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: tcDir, candidateSha: sha })
+        assert.match(
+          tcRes.markdown,
+          /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: positive integer traceCount \|/,
+          `traceCount=${JSON.stringify(badTraceCount)} must be rejected`,
+        )
+      }
+      const tcOkDir = join(tmp, 'artifacts/evidence-tc-ok')
+      const tcOkRunDir = join(tcOkDir, 'E01/2027-01-02T00-00-31Z')
+      mkdirSync(tcOkRunDir, { recursive: true })
+      writeFileSync(join(tcOkRunDir, 'redacted.log'), 'log\n')
+      writeFileSync(join(tcOkRunDir, 'trace.jsonl'), '{"ev":1}\n')
+      writeFileSync(
+        join(tcOkRunDir, 'manifest.json'),
+        JSON.stringify({
+          requirement: 'R01',
+          test: 'E01',
+          status: 'PASS',
+          mode: 'real',
+          command: 'pnpm test:probes',
+          conductableCommit: sha,
+          gitDirty: false,
+          credentialsPresent: true,
+          models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+          logFile: 'redacted.log',
+          traceFile: 'trace.jsonl',
+          traceCount: 1,
+          versions: { node: '24.21.0' },
+        }),
+      )
+      const tcOkRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: tcOkDir, candidateSha: sha })
+      assert.match(tcOkRes.markdown, /\| `E01` \| .* \| `W2: PASS` \|/)
+
       // 3. runW2IcBuild dry-run creates ic/w2-20270102 branch name, writes W2-evidence.md + pr-body.md, pushes nothing
       const bareDir = join(tmp, 'origin.git')
       const workDir = join(tmp, 'repo')
