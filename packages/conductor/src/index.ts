@@ -5,11 +5,6 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  MESSAGING_SERVICE_KEY,
-  type EndpointRoutingPolicyV1,
-  type MessagingRegistryV1,
-} from '@conductable/api-v1/messaging'
-import {
   createConductorRuntime,
   type ConductorBindingConfig,
   type ConductorRuntimeHandle,
@@ -29,27 +24,16 @@ export interface ConductorPluginConfig {
    * `apply()` awaits this promise before calling `runtime.start()`, cancelling if disposed first.
    */
   readonly awaitOutboxReady?: () => Promise<void>
-  /** Optional messaging registry override; defaults to `ctx[MESSAGING_SERVICE_KEY]` when present. */
-  readonly messagingRegistry?: MessagingRegistryV1
-  /** Optional fallback `EndpointRoutingPolicyV1` for non-conductor participants. */
-  readonly fallbackEndpointPolicy?: EndpointRoutingPolicyV1
 }
 
 /** Activates `@conductable/conductor` inside a Cordis host, starting only after Stage 5 readiness. */
 export function apply(ctx: Context, config?: ConductorPluginConfig): void {
   const logger = (ctx as { logger?: { warn?: (msg: string) => void } }).logger
   const warn = typeof logger?.warn === 'function' ? (msg: string) => logger.warn?.(msg) : undefined
-  const ctxMessaging = (ctx as unknown as Record<string, unknown>)[MESSAGING_SERVICE_KEY] as
-    | MessagingRegistryV1
-    | undefined
-  const messagingRegistry =
-    config?.messagingRegistry ?? (typeof ctxMessaging?.register === 'function' ? ctxMessaging : undefined)
   const runtime: ConductorRuntimeHandle = createConductorRuntime({
     bindings: config?.bindings ?? [],
     ...(config?.enabled !== undefined ? { enabled: config.enabled } : {}),
     ...(warn ? { warn } : {}),
-    ...(messagingRegistry ? { messagingRegistry } : {}),
-    ...(config?.fallbackEndpointPolicy ? { fallbackEndpointPolicy: config.fallbackEndpointPolicy } : {}),
   })
   let disposed = false
 

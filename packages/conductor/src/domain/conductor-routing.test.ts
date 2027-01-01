@@ -1,15 +1,18 @@
 /**
- * Dispatch-time endpoint-pinning and rotation regression tests for `@conductable/conductor`
- * (ADR-0011 §§2-5, R05 DEC-01..03):
+ * Routing and post-rotation decision-fencing regression tests for `@conductable/conductor`
+ * (ADR-0011 §§2-5, R05 DEC-01..03, A-L1-09):
  * - Fails closed when multiple active primary bindings exist (NEW at epoch 1 + OTHER at epoch 2)
  * - Re-verifies sole active primary binding after the final `getDecision` read
- * - Registers an `EndpointRoutingPolicyV1` via `MessagingRegistryV1` so a post-enqueue rotation
- *   (after `messaging.command('send')` commits, before worker dispatch) parks the wake (`deferred`)
- *   and never delivers to `OTHER` on the transport.
+ * - Does not hijack global `MessagingRegistryV1` routing; when a participant's active primary
+ *   rotates after enqueue, a wake delivered to the new primary cannot complete a stale decision
+ *   because `respondDecision` is fenced by live `(revision, currentStage, status)`.
  */
 import { describe, expect, it } from 'vitest'
 import type { BoundClientV1 } from '@conductable/api-v1/access'
 import {
+  asRequestId,
+  conductableError,
+  fail,
   ok,
   type IsoTimestamp,
   type RequestId,
@@ -22,13 +25,9 @@ import {
   type DecisionEventListenerV1,
   type DecisionEventV1,
   type DecisionV1,
+  type RespondDecisionInputV1,
 } from '@conductable/api-v1/coordination'
-import type {
-  EndpointAddressV1,
-  EndpointRoutingPolicyV1,
-  MessagingRegistryV1,
-  SendRequestV1,
-} from '@conductable/api-v1/messaging'
+import type { SendRequestV1 } from '@conductable/api-v1/messaging'
 import type { BindingId, BindingRecordV1, EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import {
   asNativeSessionId,
@@ -48,6 +47,7 @@ const WORKER_TARGET: SessionRef = {
 const SCOPE = 'scope-eng' as ScopeId
 const WORKER_P = 'part-worker' as ParticipantId
 const LEAD_P = 'part-lead' as ParticipantId
+const HUMAN_P = 'part-human-sec' as ParticipantId
 const T0 = '2027-01-01T12:00:00.000Z' as IsoTimestamp
 const EXP = '2027-01-01T13:00:00.000Z' as IsoTimestamp
 
@@ -63,7 +63,7 @@ function makeBindingRecord(participantId: ParticipantId, endpointRef: EndpointRe
   }
 }
 
-function makeDecision(id: string): DecisionV1 {
+function makeDecision(id: string, stage = 0, revision = 0): DecisionV1 {
   return {
     id: asDecisionId(id),
     requester: WORKER_P,
@@ -72,9 +72,12 @@ function makeDecision(id: string): DecisionV1 {
     nativeRequestId: 'nr-1',
     actionDigest: 'sha256:safe-digest',
     sessionGeneration: 1,
-    route: [{ stageIndex: 0, approverId: LEAD_P, kind: 'conductor', domain: 'security' }],
-    currentStage: 0,
-    revision: 0 as Revision,
+    route: [
+      { stageIndex: 0, approverId: LEAD_P, kind: 'conductor', domain: 'security' },
+      { stageIndex: 1, approverId: HUMAN_P, kind: 'human', domain: 'security' },
+    ],
+    currentStage: stage,
+    revision: revision as Revision,
     expiresAt: EXP,
     status: 'pending',
     applyState: 'not-applied',
@@ -88,12 +91,11 @@ interface RoutingHarness {
   readonly decisions: Map<string, DecisionV1>
   readonly activeBindings: Map<ParticipantId, BindingRecordV1[]>
   readonly outbox: SendRequestV1[]
-  readonly transportDeliveries: Array<{ readonly address: EndpointAddressV1; readonly wake: boolean }>
-  readonly messagingRegistry: MessagingRegistryV1
+  readonly deliveries: Array<{ readonly endpointRef: EndpointRef; readonly message: SendRequestV1 }>
   readonly client: BoundClientV1
   beforeGetDecision?: (callIndex: number) => Promise<void>
   emitDecisionEvent(ev: DecisionEventV1): void
-  processOnce(): 'idle' | 'deferred' | 'delivered'
+  deliverNextToCurrentPrimary(): EndpointRef | undefined
 }
 
 function createRoutingHarness(): RoutingHarness {
@@ -102,29 +104,15 @@ function createRoutingHarness(): RoutingHarness {
   const activeBindings = new Map<ParticipantId, BindingRecordV1[]>()
   const listeners = new Set<DecisionEventListenerV1>()
   const outbox: SendRequestV1[] = []
-  const transportDeliveries: Array<{ readonly address: EndpointAddressV1; readonly wake: boolean }> = []
-  let activePolicy: EndpointRoutingPolicyV1 | undefined
+  const deliveries: Array<{ readonly endpointRef: EndpointRef; readonly message: SendRequestV1 }> = []
   let getDecisionCalls = 0
   let seq = 0
-
-  const messagingRegistry: MessagingRegistryV1 = {
-    register(kind: string, item: unknown) {
-      if (kind === 'endpointPolicy') {
-        activePolicy = item as EndpointRoutingPolicyV1
-        return () => {
-          if (activePolicy === item) activePolicy = undefined
-        }
-      }
-      return () => {}
-    },
-  } as MessagingRegistryV1
 
   const harness: RoutingHarness = {
     decisions,
     activeBindings,
     outbox,
-    transportDeliveries,
-    messagingRegistry,
+    deliveries,
     client: {
       check: () => ok(undefined),
       onInvalidated: () => () => {},
@@ -144,7 +132,7 @@ function createRoutingHarness(): RoutingHarness {
         query: async (name: string, input: { sessionId?: string }) => {
           if (name === 'get' && input.sessionId) {
             const ref = sessions.get(input.sessionId)
-            return ref ? ok({ ref }) : { ok: false, error: { code: 'NOT_FOUND', message: 'missing' } }
+            return ref ? ok({ ref }) : fail(conductableError('NOT_FOUND', 'missing'))
           }
           return ok({ items: [], total: 0 })
         },
@@ -193,11 +181,33 @@ function createRoutingHarness(): RoutingHarness {
             getDecisionCalls += 1
             if (harness.beforeGetDecision) await harness.beforeGetDecision(getDecisionCalls)
             const d = decisions.get(input.decisionId)
-            return d ? ok(d) : { ok: false, error: { code: 'NOT_FOUND', message: 'missing' } }
+            return d ? ok(d) : fail(conductableError('NOT_FOUND', 'missing'))
           }
           return ok({ items: [], total: 0 })
         },
-        command: async () => ok({ replayed: false }),
+        command: async (name: string, input: RespondDecisionInputV1) => {
+          if (name === 'respondDecision') {
+            const current = decisions.get(input.decisionId)
+            if (!current) return fail(conductableError('NOT_FOUND', 'decision not found'))
+            if (current.status !== 'pending' || current.revision !== input.revision) {
+              return fail(conductableError('CONFLICT', 'stale decision revision or status'))
+            }
+            const stage = current.route[current.currentStage]
+            if (!stage || stage.approverId !== LEAD_P) {
+              return fail(conductableError('FORBIDDEN', 'caller is not active stage approver'))
+            }
+            const updated: DecisionV1 = {
+              ...current,
+              status: input.decision.action === 'approve' ? 'approved' : 'denied',
+              revision: ((current.revision as number) + 1) as Revision,
+              decidedBy: LEAD_P,
+              decidedAt: T0,
+            }
+            decisions.set(current.id, updated)
+            return ok({ decision: updated, replayed: false })
+          }
+          return ok({ replayed: false })
+        },
         subscribe: () => () => {},
         subscribeDecisions: (_filter: DecisionEventFilterV1, listener: DecisionEventListenerV1) => {
           listeners.add(listener)
@@ -208,28 +218,22 @@ function createRoutingHarness(): RoutingHarness {
     emitDecisionEvent(ev: DecisionEventV1) {
       for (const l of Array.from(listeners)) l(ev)
     },
-    processOnce() {
+    deliverNextToCurrentPrimary() {
       const msg = outbox.shift()
-      if (!msg) return 'idle'
-      const bindings = activeBindings.get(msg.to) ?? []
-      const candidates = activePolicy
-        ? activePolicy.select({
-            participantId: msg.to,
-            scopeId: msg.scopeId,
-            activeBindings: bindings,
-            urgency: msg.delivery,
-          })
-        : []
-      const chosen = candidates[0]
-      if (!chosen) return 'deferred'
-      transportDeliveries.push({ address: chosen.address, wake: msg.delivery === 'wake' })
-      return 'delivered'
+      if (!msg) return undefined
+      const primaries = (activeBindings.get(msg.to) ?? [])
+        .filter(b => b.status === 'active' && b.primary)
+        .toSorted((a, b) => b.epoch - a.epoch)
+      const chosen = primaries[0]
+      if (!chosen) return undefined
+      deliveries.push({ endpointRef: chosen.endpointRef, message: msg })
+      return chosen.endpointRef
     },
   }
   return harness
 }
 
-describe('ConductorRuntime dispatch-time endpoint pinning & rotation guards', () => {
+describe('ConductorRuntime routing and post-rotation decision fencing', () => {
   it('fails closed when multiple active primary bindings exist (NEW epoch 1 + OTHER epoch 2)', async () => {
     const h = createRoutingHarness()
     const epNew = 'provider-dsh:local:cond-new-1' as EndpointRef
@@ -240,7 +244,6 @@ describe('ConductorRuntime dispatch-time endpoint pinning & rotation guards', ()
     ])
     const rt = createConductorRuntime({
       bindings: [{ participantId: LEAD_P, client: h.client, providerInstanceId: DSH_PID }],
-      messagingRegistry: h.messagingRegistry,
       clock: () => T0,
     })
     try {
@@ -258,8 +261,6 @@ describe('ConductorRuntime dispatch-time endpoint pinning & rotation guards', ()
       })
       await rt.whenIdle()
       expect(h.outbox).toHaveLength(0)
-      expect(h.processOnce()).toBe('idle')
-      expect(h.transportDeliveries).toHaveLength(0)
     } finally {
       rt.dispose()
     }
@@ -285,7 +286,6 @@ describe('ConductorRuntime dispatch-time endpoint pinning & rotation guards', ()
 
     const rt = createConductorRuntime({
       bindings: [{ participantId: LEAD_P, client: h.client, providerInstanceId: DSH_PID }],
-      messagingRegistry: h.messagingRegistry,
       clock: () => T0,
     })
     try {
@@ -302,18 +302,16 @@ describe('ConductorRuntime dispatch-time endpoint pinning & rotation guards', ()
         decision: d,
       })
       await enteredSecondGet
-      // Rotate NEW -> OTHER while second getDecision is pending.
       h.activeBindings.set(LEAD_P, [makeBindingRecord(LEAD_P, epOther, 2)])
       releaseSecondGet()
       await rt.whenIdle()
       expect(h.outbox).toHaveLength(0)
-      expect(h.transportDeliveries).toHaveLength(0)
     } finally {
       rt.dispose()
     }
   })
 
-  it('parks a committed wake at worker dispatch if NEW is replaced by OTHER after enqueue, and delivers to NEW when unchanged', async () => {
+  it('prevents a wake delivered to a rotated primary binding from completing a stale decision', async () => {
     const h = createRoutingHarness()
     const epNew = 'provider-dsh:local:cond-new-1' as EndpointRef
     const epOther = 'provider-dsh:local:OTHER' as EndpointRef
@@ -321,47 +319,46 @@ describe('ConductorRuntime dispatch-time endpoint pinning & rotation guards', ()
 
     const rt = createConductorRuntime({
       bindings: [{ participantId: LEAD_P, client: h.client, providerInstanceId: DSH_PID }],
-      messagingRegistry: h.messagingRegistry,
       clock: () => T0,
     })
     try {
       rt.start()
-      const d1 = makeDecision('dec-post-enqueue-ok')
-      h.decisions.set(d1.id, d1)
+      const d = makeDecision('dec-post-rotate-fence', 0, 0)
+      h.decisions.set(d.id, d)
       h.emitDecisionEvent({
         kind: 'decision.opened',
         source: 'conductable-coordination',
         sequence: 1,
         occurredAt: T0,
-        decisionId: d1.id,
+        decisionId: d.id,
         revision: 0 as Revision,
-        decision: d1,
-      })
-      await rt.whenIdle()
-      expect(h.outbox).toHaveLength(1)
-      expect(h.processOnce()).toBe('delivered')
-      expect(h.transportDeliveries).toHaveLength(1)
-      expect(h.transportDeliveries[0]?.address.conversationId).toBe('cond-new-1')
-
-      // Enqueue a second wake while NEW is sole primary, then rotate NEW -> OTHER before worker.processOnce().
-      const d2 = makeDecision('dec-post-enqueue-rotate')
-      h.decisions.set(d2.id, d2)
-      h.emitDecisionEvent({
-        kind: 'decision.opened',
-        source: 'conductable-coordination',
-        sequence: 2,
-        occurredAt: T0,
-        decisionId: d2.id,
-        revision: 0 as Revision,
-        decision: d2,
+        decision: d,
       })
       await rt.whenIdle()
       expect(h.outbox).toHaveLength(1)
 
+      // Rotate active primary NEW -> OTHER after enqueue and advance the decision to human stage (rev 1).
       h.activeBindings.set(LEAD_P, [makeBindingRecord(LEAD_P, epOther, 2)])
-      expect(h.processOnce()).toBe('deferred')
-      // Recording transport must still have only the first delivery to cond-new-1, zero deliveries to OTHER.
-      expect(h.transportDeliveries).toHaveLength(1)
+      h.decisions.set(d.id, makeDecision('dec-post-rotate-fence', 1, 1))
+
+      // Participant-addressed messaging delivers the wake to the participant's new primary binding (OTHER).
+      expect(h.deliverNextToCurrentPrimary()).toBe(epOther)
+      expect(h.deliveries).toHaveLength(1)
+
+      // Attempting to respond with the wake prompt's stale revision is rejected by decision fencing (CONFLICT).
+      const coord = h.client.coordination
+      if (!coord) throw new Error('expected coordination view')
+      const staleAttempt = await coord.command('respondDecision', {
+        decisionId: d.id,
+        revision: 0 as Revision,
+        expectedActionDigest: d.actionDigest,
+        decision: { action: 'approve' },
+        requestId: asRequestId('req-stale-after-rotate'),
+      })
+      expect(staleAttempt.ok).toBe(false)
+      if (!staleAttempt.ok) expect(staleAttempt.error.code).toBe('CONFLICT')
+      expect(h.decisions.get(d.id)?.status).toBe('pending')
+      expect(h.decisions.get(d.id)?.currentStage).toBe(1)
     } finally {
       rt.dispose()
     }
