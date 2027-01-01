@@ -1578,3 +1578,37 @@ describe('tools/pr-loop check sets', () => {
     assert.equal(areCloudChecksGreen([{ name: 'verify', conclusion: 'FAILURE' }]), false)
   })
 })
+
+describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
+  it('raises no base hold/alert and no red-check continue ping while CI is held', () => {
+    const head = 'd00d000000000000000000000000000000000000'
+    const red = [{ name: 'verify', conclusion: 'FAILURE' }]
+    const snap = (ciHeld) => ({
+      prs: [{ number: 91, title: 't', headRefName: 'lane/L2-x', headRefOid: head, mergeable: 'MERGEABLE',
+        lastCommitAt: '2027-01-01T00:55:00Z', files: ['packages/provider-codex/src/a.ts'], reviews: [], comments: [], checks: red }],
+      sessions: [{ id: 's2', title: 'dsh-gem-2', status: 'waiting', lastOutput: '' }],
+      coordinatorSession: 'coord-session',
+      basePushCi: { headSha: 'e'.repeat(40), status: 'completed', conclusion: 'FAILURE' },
+      ciHeld,
+    })
+    const live = evaluatePrLoop(snap(false), { lastSentAt: {} }, T0)
+    assert.equal(live.decisions.some((d) => d.key.startsWith('base-ci-failed:')), true)
+    assert.equal(live.decisions.some((d) => d.key === 'continue:pr#91:dsh-gem-2:d00d000'), true)
+    const held = evaluatePrLoop(snap(true), { lastSentAt: {} }, T0)
+    assert.equal(held.decisions.some((d) => d.key.startsWith('base-ci-failed:') || d.key.startsWith('continue:pr#91')), false)
+    assert.deepEqual(held.nextBaseCiHoldByBranch, {})
+  })
+
+  it('sends no merge prompt while CI is held, even for a green approved PR', () => {
+    const head = 'c0ffee0000000000000000000000000000000000'
+    const pr = { number: 92, title: 't', headRefName: 'lane/L10-docs', headRefOid: head, mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:30:00Z', files: ['docs/architecture.md'], comments: [], checks: ALL_GREEN_CHECKS,
+      reviews: [{ author: { login: 'windingwind' }, state: 'COMMENTED', body: 'dsh-codex-review4\nVERDICT: APPROVE',
+        commit: { oid: head }, submittedAt: '2027-01-01T00:35:00Z' }] }
+    const sessions = [{ id: 's10', title: 'dsh-gem-10', status: 'waiting', lastOutput: '' }]
+    const merge = (ciHeld) => evaluatePrLoop({ prs: [pr], sessions, ciHeld }, { lastSentAt: {} }, T0)
+      .decisions.some((d) => d.action === 'ping-lane-merge')
+    assert.equal(merge(false), true)
+    assert.equal(merge(true), false)
+  })
+})

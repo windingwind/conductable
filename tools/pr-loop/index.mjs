@@ -32,8 +32,9 @@ export const STALL_BASE_MS = 45 * 60 * 1000
 
 /**
  * True when `CONDUCTABLE_PRLOOP_CI_HELD=1`: cloud CI is deliberately unavailable, so reviewers are
- * pinged on every new head regardless of check state, and merge stall alarms (which need green CI) are
- * off. Local operator setting only; unset it as soon as CI runs again.
+ * pinged on every new head regardless of check state; red checks (base or PR) are treated as the outage,
+ * so they neither hold merges nor prompt lanes to fix them; lanes get no merge prompts (merges are
+ * held with CI); merge stall alarms are off. Local operator setting only; unset it as soon as CI runs again.
  *
  * @param {Record<string, string | undefined>} [env]
  */
@@ -435,7 +436,8 @@ export function evaluatePrLoop(
   // Also track base SHA advances to remind L10 to refresh docs/delivery/M2-audit-response.md.
   const baseCi = snapshot.basePushCi ?? null
   const baseCiOutcome = String(baseCi?.conclusion ?? '').toUpperCase()
-  const baseCiRed = Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
+  // While CI is held, red base CI reflects the outage, not the code: no hold, no alert.
+  const baseCiRed = !ciHeld && Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
   if (baseCi && baseCi.headSha) {
     const seen = baseAdvancedAtByBranch[baseBranch]
     if (!seen || seen.sha !== baseCi.headSha) baseAdvancedAtByBranch[baseBranch] = { sha: baseCi.headSha, at: nowMs }
@@ -604,7 +606,7 @@ export function evaluatePrLoop(
     }
 
     // (3a) Lane idle with an open PR whose non-host checks are red -> ping lane to continue/fix
-    if (laneTitle && laneIdle && hasRedNonHostChecks(pr.checks)) {
+    if (!ciHeld && laneTitle && laneIdle && hasRedNonHostChecks(pr.checks)) {
       rawActions.push({
         action: 'ping-lane-continue',
         key: `continue:pr#${pr.number}:${laneTitle}:${shortHead}`,
@@ -632,7 +634,9 @@ export function evaluatePrLoop(
 
     // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
     // (or hold self-merge if baseBranch push CI is red)
+    // While CI is held, merges are held too (owner decision): no merge prompts.
     if (
+      !ciHeld &&
       baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
       laneTitle &&
       laneIdle &&
