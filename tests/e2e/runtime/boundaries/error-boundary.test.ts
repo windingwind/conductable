@@ -1,5 +1,5 @@
 /**
- * M2 Integration Candidate joint gate for audit m4 (`tests/e2e/runtime/boundaries/`):
+ * M2 Integration Candidate runtime joint gate (`tests/e2e/runtime/boundaries/`):
  * Error boundary enforcement across `@conductable/organization`, `@conductable/messaging`,
  * `@conductable/session`, and `@conductable/agent-tools` / `AccessServiceV1`.
  *
@@ -51,7 +51,7 @@ const SENTINEL_SQL = 'SELECT secret_col FROM internal_vault_table'
 const SENTINEL_RPC = 'ECONNREFUSED unix:///private/harness-rpc.sock'
 const FORBIDDEN_SNIPPETS = [SENTINEL_MARKER, SENTINEL_SQL, SENTINEL_RPC] as const
 
-describe('M2 runtime joint gate: audit m4 error boundaries', () => {
+describe('M2 runtime joint gate: error boundaries', () => {
   it('maps real SQLite trigger/constraint aborts and SQLITE_BUSY in organization without leaking SQL or secrets', async () => {
     const stack: ComposedM2Stack = await composeM2Stack({ dirPrefix: 'l8-m4-org' })
     const lockDir = makeE2eTempDir('l8-m4-org-busy')

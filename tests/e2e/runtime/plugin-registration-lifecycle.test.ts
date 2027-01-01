@@ -1,5 +1,5 @@
 /**
- * M2 Integration Candidate joint gate (directive §10, L8):
+ * M2 Integration Candidate runtime joint gate:
  * (4) Plugin registration order and unload/reload over the composed real packages
  * (`session`, `organization`, `messaging`, `agent-tools`) with contract fake providers.
  *
