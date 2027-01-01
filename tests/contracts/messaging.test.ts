@@ -1593,4 +1593,146 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       for (const fn of cleanups) await fn()
     }
   })
+
+  it('W2 round-2 regressions: empty policy defers inbox mode until routed, cross-member async revocation excludes revoked member, and backup disposed during primary is skipped', async () => {
+    // 1. Active policy returning [] MUST defer even for delivery='inbox', and later deliver once routed
+    let now = 70_000
+    let routeReady = false
+    let inboxDeliverCalls = 0
+    const db1 = openMessagingDb(':memory:')
+    try {
+      const repo1 = new MessagingRepository(db1, () => now)
+      const rt1 = createMessagingRuntime({
+        repository: repo1,
+        clock: () => now,
+        retryDelayMs: 100,
+        resolveAddress: () => ({ providerId: 'def-ep', accountId: 'acc-1' }),
+      })
+      const acc1 = createTestAccessService()
+      acc1.register('view', rt1.viewProvider)
+      const owner1 = unwrapOk(await acc1.authenticate(OWNER_CRED)).messaging
+      const dT = rt1.registry.register('endpoint', {
+        id: 'def-ep',
+        async deliver(_a, out) {
+          inboxDeliverCalls++
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const dP = rt1.registry.register('endpointPolicy', {
+        id: 'inbox-defer-pol',
+        select: () => (routeReady ? [{ endpointRef: 'def-ep:1:1', address: { providerId: 'def-ep', accountId: '1' } }] : []),
+      })
+      try {
+        const m = unwrapOk(await owner1.command('send', { requestId: asRequestId('w2-inbox-defer'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'inbox deferred' }], delivery: 'inbox' }))
+        expect(await rt1.worker.processOnce()).toMatchObject({ kind: 'deferred', deliveryId: m.deliveryId })
+        expect(inboxDeliverCalls).toBe(0)
+        routeReady = true
+        now += 150
+        expect(await rt1.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m.deliveryId })
+        expect(inboxDeliverCalls).toBe(1)
+      } finally {
+        dP()
+        dT()
+      }
+    } finally {
+      db1.close()
+    }
+
+    // 2. Cross-member async revocation: revoking scope 'personal' while awaiting scope 'other' excludes 'personal' while 'other' still delivers
+    const deliveredScopes: string[] = []
+    let personalAllowed = true
+    const db2 = openMessagingDb(':memory:')
+    try {
+      const repo2 = new MessagingRepository(db2, () => 80_000)
+      const rt2 = createMessagingRuntime({
+        repository: repo2,
+        clock: () => 80_000,
+        resolveAddress: () => ({ providerId: 'shared-ep', accountId: 'acc-1' }),
+        revalidateSender: async msg => {
+          if (msg.scopeId === 'other') {
+            personalAllowed = false
+            return true
+          }
+          return personalAllowed
+        },
+      })
+      const acc2 = createTestAccessService()
+      acc2.register('view', rt2.viewProvider)
+      const owner2 = unwrapOk(await acc2.authenticate(OWNER_CRED)).messaging
+      const dW = rt2.registry.register('wakeupPolicy', {
+        id: 'batch-reval',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dT = rt2.registry.register('endpoint', {
+        id: 'shared-ep',
+        async deliver(_a, out) {
+          for (const m of out.members) deliveredScopes.push(m.message.scopeId)
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      try {
+        const m1 = unwrapOk(await owner2.command('send', { requestId: asRequestId('w2-xrev-1'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'p' }], delivery: 'batch' }))
+        const m2 = unwrapOk(await owner2.command('send', { requestId: asRequestId('w2-xrev-2'), to: 'owner', scopeId: 'other', kind: 'direct', content: [{ kind: 'text', text: 'o' }], delivery: 'batch' }))
+        expect(await rt2.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m2.deliveryId })
+        expect(deliveredScopes).toEqual(['other'])
+        expect(unwrapOk(await owner2.query('delivery', { deliveryId: m1.deliveryId })).state).toBe('dead_letter')
+        expect(unwrapOk(await owner2.query('delivery', { deliveryId: m2.deliveryId })).state).toBe('delivered')
+      } finally {
+        dT()
+        dW()
+      }
+    } finally {
+      db2.close()
+    }
+
+    // 3. Backup transport disposed while awaiting primary rejection is NOT called; primary dead-letter preserved
+    let disposedBackupCalls = 0
+    const db3 = openMessagingDb(':memory:')
+    try {
+      const repo3 = new MessagingRepository(db3, () => 90_000)
+      const rt3 = createMessagingRuntime({ repository: repo3, clock: () => 90_000 })
+      const acc3 = createTestAccessService()
+      acc3.register('view', rt3.viewProvider)
+      const owner3 = unwrapOk(await acc3.authenticate(OWNER_CRED)).messaging
+      let disposeBackup: (() => void) | undefined
+      const dPrim = rt3.registry.register('endpoint', {
+        id: 'prim-ep',
+        async deliver(_a, out) {
+          disposeBackup?.()
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: false, errorCode: 'USER_BLOCKED' } }))
+        },
+      })
+      disposeBackup = rt3.registry.register('endpoint', {
+        id: 'back-ep',
+        async deliver(_a, out) {
+          disposedBackupCalls++
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const dEp = rt3.registry.register('endpointPolicy', {
+        id: 'dispose-during-prim',
+        select: () => [
+          { endpointRef: 'prim-ep:1:1', address: { providerId: 'prim-ep', accountId: '1' } },
+          { endpointRef: 'back-ep:1:1', address: { providerId: 'back-ep', accountId: '1' } },
+        ],
+      })
+      try {
+        const m = unwrapOk(await owner3.command('send', { requestId: asRequestId('w2-disp-back'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'disp' }], delivery: 'wake' }))
+        expect(await rt3.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: m.deliveryId, errorCode: 'USER_BLOCKED' })
+        expect(disposedBackupCalls).toBe(0)
+        expect(unwrapOk(await owner3.query('delivery', { deliveryId: m.deliveryId })).state).toBe('dead_letter')
+      } finally {
+        dEp()
+        disposeBackup?.()
+        dPrim()
+      }
+    } finally {
+      db3.close()
+    }
+  })
 })
