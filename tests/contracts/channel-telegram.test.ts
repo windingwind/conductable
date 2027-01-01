@@ -521,9 +521,14 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     const callbackPayloads: TelegramDecisionCallbackInput[] = []
     let holdGate: Promise<void> | undefined
     let failHeldRequestId: string | undefined
+    let failAuthUnavailable = false
+    let failForbiddenRequestId: string | undefined
 
     access.register('authority', {
       async resolveBinding(endpoint) {
+        if (failAuthUnavailable) {
+          return fail(conductableError('UNAVAILABLE', 'authority temporarily unavailable'))
+        }
         if (endpoint.endpointRef === 'telegram:bot_42:10001') {
           return ok({ bindingId: 'b_tg_1', participantId: 'p_human_a', epoch: 1 })
         }
@@ -544,6 +549,9 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
             if (failHeldRequestId === req.requestId && holdGate) {
               await holdGate
               return fail(conductableError('UNAVAILABLE', 'transient outbox failure'))
+            }
+            if (failForbiddenRequestId === req.requestId) {
+              return fail(conductableError('FORBIDDEN', 'terminal policy denial'))
             }
             await new Promise(r => setTimeout(r, 15))
             const first = req.content[0]
@@ -717,6 +725,39 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     // Replaying 103 after resume is deduplicated (not dispatched twice).
     expect((await reopened.handleInboundUpdate(laterUpdate)).kind).toBe('duplicate')
     expect(sentTexts).toHaveLength(countBeforeReopen + 1)
+
+    // 4. Transient UNAVAILABLE during authentication on 104 blocks 105 from advancing cursor;
+    //    terminal FORBIDDEN on retry of 104 unblocks cursor to 105 (never wedged).
+    failAuthUnavailable = true
+    const authFail104: TelegramInboundUpdate = {
+      updateId: 104,
+      message: {
+        messageId: 4,
+        from: { id: '10001', isBot: false },
+        chat: { id: '10001', type: 'private' },
+        text: 'auth unavailable then forbidden',
+      },
+    }
+    expect((await reopened.handleInboundUpdate(authFail104)).kind).toBe('rejected')
+    failAuthUnavailable = false
+    const ok105: TelegramInboundUpdate = {
+      updateId: 105,
+      message: {
+        messageId: 5,
+        from: { id: '10001', isBot: false },
+        chat: { id: '10001', type: 'private' },
+        text: 'ok 105 behind 104',
+      },
+    }
+    expect((await reopened.handleInboundUpdate(ok105)).kind).toBe('dispatched')
+    expect(reopened.getLastUpdateId()).toBe(103)
+
+    // Retry 104 hits terminal FORBIDDEN -> clears pending 104 and advances cursor to 105.
+    failForbiddenRequestId = 'ch:tg:104'
+    expect((await reopened.handleInboundUpdate(authFail104)).kind).toBe('rejected')
+    failForbiddenRequestId = undefined
+    expect(reopened.getLastUpdateId()).toBe(105)
+
     unreg2()
     reopened.dispose()
   })

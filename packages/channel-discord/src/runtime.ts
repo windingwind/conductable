@@ -452,6 +452,11 @@ export function createDiscordChannelRuntime(
       event.kind === 'interaction'
         ? `ch:dc:int:${effectiveInteractionId!}`
         : `ch:dc:${event.messageId}`
+    // Webhook interactions never advance the gateway sequence cursor; only gateway messages do.
+    const cursor =
+      event.kind === 'message' && event.sequence !== undefined
+        ? { key: 'last_sequence', value: event.sequence }
+        : undefined
 
     // Serialize concurrent calls for the same eventId so only one command can be emitted.
     while (inFlight.has(eventId)) {
@@ -489,6 +494,11 @@ export function createDiscordChannelRuntime(
         }
       }
 
+      const now = clock()
+      // Record pending cursor BEFORE any async auth/dispatch so concurrent later successes
+      // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
+      store.recordInboundPending(eventId, now, cursor)
+
       if (!options.access) {
         return {
           kind: 'rejected',
@@ -505,6 +515,9 @@ export function createDiscordChannelRuntime(
         assertion,
       })
       if (!authRes.ok) {
+        if (authRes.error.code !== 'UNAVAILABLE' && authRes.error.code !== 'IN_DOUBT') {
+          store.clearInboundPending(now, cursor)
+        }
         const externalNotice =
           authRes.error.code === 'NOT_FOUND' || authRes.error.code === 'FORBIDDEN'
             ? GENERIC_AUTH_REFUSAL
@@ -518,12 +531,6 @@ export function createDiscordChannelRuntime(
       }
 
       const client = authRes.value
-      const now = clock()
-      // Webhook interactions never advance the gateway sequence cursor; only gateway messages do.
-      const cursor =
-        event.kind === 'message' && event.sequence !== undefined
-          ? { key: 'last_sequence', value: event.sequence }
-          : undefined
 
       if (event.kind === 'interaction') {
         const parsed = parseDecisionCustomId(requestId, effectiveCustomId!)
@@ -573,6 +580,7 @@ export function createDiscordChannelRuntime(
       }
 
       if (event.content.length === 0) {
+        store.clearInboundPending(now, cursor)
         return {
           kind: 'rejected',
           code: 'INVALID',
@@ -589,7 +597,6 @@ export function createDiscordChannelRuntime(
         }
       }
 
-      store.recordInboundPending(eventId, now, cursor)
       const sendRes = await client.messaging.command('send', {
         requestId: asRequestId(requestId),
         to: options.defaultTargetParticipantId,

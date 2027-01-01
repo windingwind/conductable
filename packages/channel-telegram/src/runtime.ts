@@ -347,6 +347,7 @@ export function createTelegramChannelRuntime(
     const isCallback = update.callbackQuery !== undefined
     const eventId = isCallback ? `cb:${update.callbackQuery!.id}` : `upd:${update.updateId}`
     const requestId = isCallback ? `ch:tg:cb:${update.callbackQuery!.id}` : `ch:tg:${update.updateId}`
+    const cursor = { key: 'last_update_id', value: update.updateId }
 
     // Serialize concurrent calls for the same eventId so only one command can be emitted.
     while (inFlight.has(eventId)) {
@@ -385,6 +386,11 @@ export function createTelegramChannelRuntime(
         }
       }
 
+      const now = clock()
+      // Record pending cursor BEFORE any async auth/dispatch so concurrent later successes
+      // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
+      store.recordInboundPending(eventId, now, cursor)
+
       if (!options.access) {
         return {
           kind: 'rejected',
@@ -401,6 +407,9 @@ export function createTelegramChannelRuntime(
         assertion,
       })
       if (!authRes.ok) {
+        if (authRes.error.code !== 'UNAVAILABLE' && authRes.error.code !== 'IN_DOUBT') {
+          store.clearInboundPending(now, cursor)
+        }
         const externalNotice =
           authRes.error.code === 'NOT_FOUND' || authRes.error.code === 'FORBIDDEN'
             ? GENERIC_AUTH_REFUSAL
@@ -414,13 +423,12 @@ export function createTelegramChannelRuntime(
       }
 
       const client = authRes.value
-      const now = clock()
-      const cursor = { key: 'last_update_id', value: update.updateId }
 
       if (isCallback) {
         const rawData = update.callbackQuery?.data ?? ''
         const parsed = parseDecisionCallbackData(requestId, rawData)
         if (!parsed) {
+          store.clearInboundPending(now, cursor)
           return {
             kind: 'rejected',
             code: 'INVALID',
@@ -440,6 +448,7 @@ export function createTelegramChannelRuntime(
           scrub(parsed.decisionId) !== parsed.decisionId ||
           scrub(parsed.actionDigest) !== parsed.actionDigest
         ) {
+          store.clearInboundPending(now, cursor)
           return {
             kind: 'rejected',
             code: 'INVALID',
@@ -452,7 +461,6 @@ export function createTelegramChannelRuntime(
           ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
           ...(parsed.reason !== undefined ? { reason: scrub(parsed.reason) } : {}),
         }
-        store.recordInboundPending(eventId, now, cursor)
         const cbRes = await options.onDecisionCallback(client, safeCallback)
         if (!cbRes.ok) {
           if (cbRes.error.code !== 'UNAVAILABLE' && cbRes.error.code !== 'IN_DOUBT') {
@@ -471,6 +479,7 @@ export function createTelegramChannelRuntime(
 
       const text = update.message?.text
       if (typeof text !== 'string' || text.length === 0) {
+        store.clearInboundPending(now, cursor)
         return {
           kind: 'rejected',
           code: 'INVALID',
@@ -487,7 +496,6 @@ export function createTelegramChannelRuntime(
         }
       }
 
-      store.recordInboundPending(eventId, now, cursor)
       const sendRes = await client.messaging.command('send', {
         requestId: asRequestId(requestId),
         to: options.defaultTargetParticipantId,

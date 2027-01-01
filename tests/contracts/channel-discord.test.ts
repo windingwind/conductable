@@ -569,9 +569,14 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     const callbackPayloads: DiscordDecisionCallbackInput[] = []
     let holdGate: Promise<void> | undefined
     let failHeldRequestId: string | undefined
+    let failAuthUnavailable = false
+    let failForbiddenRequestId: string | undefined
 
     access.register('authority', {
       async resolveBinding(endpoint) {
+        if (failAuthUnavailable) {
+          return fail(conductableError('UNAVAILABLE', 'authority temporarily unavailable'))
+        }
         if (endpoint.endpointRef === 'discord:120000000000000001:980000000000000002') {
           return ok({ bindingId: 'b_dc_1', participantId: 'p_human_b', epoch: 1 })
         }
@@ -592,6 +597,9 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
             if (failHeldRequestId === req.requestId && holdGate) {
               await holdGate
               return fail(conductableError('UNAVAILABLE', 'transient outbox failure'))
+            }
+            if (failForbiddenRequestId === req.requestId) {
+              return fail(conductableError('FORBIDDEN', 'terminal policy denial'))
             }
             await new Promise(r => setTimeout(r, 15))
             const first = req.content[0]
@@ -753,6 +761,37 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     expect(reopened.getLastSequence()).toBe(202)
     expect((await reopened.handleInboundEvent(laterEvent)).kind).toBe('duplicate')
     expect(sentTexts).toHaveLength(countBeforeReopen + 1)
+
+    // 4. Transient UNAVAILABLE during authentication on 203 blocks 204 from advancing cursor;
+    //    terminal FORBIDDEN on retry of 203 unblocks cursor to 204 (never wedged).
+    failAuthUnavailable = true
+    const authFail203: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 203,
+      messageId: 'dc_auth_fail_203',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'auth unavailable then forbidden',
+    }
+    expect((await reopened.handleInboundEvent(authFail203)).kind).toBe('rejected')
+    failAuthUnavailable = false
+    const ok204: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 204,
+      messageId: 'dc_ok_204',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'ok 204 behind 203',
+    }
+    expect((await reopened.handleInboundEvent(ok204)).kind).toBe('dispatched')
+    expect(reopened.getLastSequence()).toBe(202)
+
+    // Retry 203 hits terminal FORBIDDEN -> clears pending 203 and advances cursor to 204.
+    failForbiddenRequestId = 'ch:dc:dc_auth_fail_203'
+    expect((await reopened.handleInboundEvent(authFail203)).kind).toBe('rejected')
+    failForbiddenRequestId = undefined
+    expect(reopened.getLastSequence()).toBe(204)
+
     unreg2()
     reopened.dispose()
   })
