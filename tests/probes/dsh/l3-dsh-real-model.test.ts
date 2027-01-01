@@ -15,7 +15,7 @@
  * never `PASS`.
  */
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -41,7 +41,7 @@ const CITIES = ['Reykjavik', 'Valparaiso', 'Samarkand', 'Kanazawa', 'Oaxaca', 'B
 function buildL3DriverPluginCode(dshVersion: string): string {
   return `
 import { appendFileSync, writeFileSync } from 'node:fs'
-import { createCordisDshHostPort, createDshRuntimeProvider } from ${JSON.stringify(PROVIDER_DSH_ENTRY_URL)}
+import { computeActionDigest, createCordisDshHostPort, createDshRuntimeProvider } from ${JSON.stringify(PROVIDER_DSH_ENTRY_URL)}
 
 export const name = 'conductable-l3-dsh-probe'
 export const inject = ['agents', 'sessions', 'sessionPersistence', 'llm', 'tools', 'approval']
@@ -193,14 +193,27 @@ export function apply(ctx) {
         await new Promise((r) => setTimeout(r, 100))
       }
       if (!pendingReq) throw new Error('Real model did not trigger conductable_l3_echo approval')
+      const detailArgs = pendingReq.detail?.arguments ?? null
+      const expectedDetail = {
+        toolName: 'conductable_l3_echo',
+        ...(pendingReq.detail?.callId !== undefined ? { callId: pendingReq.detail.callId } : {}),
+        arguments: { code: 'L3-BIND-91', tag: 'alpha' },
+        ...(pendingReq.detail?.reason !== undefined ? { reason: pendingReq.detail.reason } : {}),
+      }
+      const expectedCanonicalDigest = computeActionDigest('approval', expectedDetail)
+      const mutatedTagDigest = computeActionDigest('approval', {
+        ...expectedDetail,
+        arguments: { code: 'L3-BIND-91', tag: 'beta' },
+      })
       const badDigest = await provider.execute(managedRef, {
         kind: 'resolveRequest',
         requestId: 'l3-appr-bad',
         nativeRequestId: pendingReq.nativeRequestId,
-        actionDigest: 'sha256:tampered-params',
+        actionDigest: mutatedTagDigest,
         generation: pendingReq.generation,
         decision: { action: 'approve' },
       })
+      const callsBeforeApprove = executedCalls.length
       const goodApprove = await provider.execute(managedRef, {
         kind: 'resolveRequest',
         requestId: 'l3-appr-good',
@@ -210,10 +223,12 @@ export function apply(ctx) {
         decision: { action: 'approve', decisionId: 'dec-l3-bind-91' },
       })
       const settledAppr = await waitForSettled(events, 'l3-appr-send', 60_000)
-      const detailArgs = pendingReq.detail?.arguments ?? null
       record(tracePath, 'l3/approval-param-binding', {
         argsBoundInDetail: detailArgs?.code === 'L3-BIND-91' && detailArgs?.tag === 'alpha',
+        digestMatchesCanonicalDetail: pendingReq.actionDigest === expectedCanonicalDigest,
+        mutatedTagDigestDiffers: mutatedTagDigest !== pendingReq.actionDigest,
         badDigestCode: badDigest.error?.code ?? null,
+        zeroCallsBeforeApprove: callsBeforeApprove === 0,
         approveStatus: goodApprove.status,
         settledOutcome: settledAppr.outcome,
         toolExecutedWithParams: executedCalls.some((c) => c.code === 'L3-BIND-91' && c.tag === 'alpha'),
@@ -399,22 +414,30 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
     const env = resolveDshL3Environment('/nonexistent/dsh-credentials-missing.yaml')
     expect(env.credentialsPath).toBeNull()
 
-    const { manifestPath } = writeProv01Evidence({
-      status: 'NOT_VERIFIED',
-      versions: {
-        dsh: env.dshVersion ?? 'unavailable',
-        node: process.version,
-      },
-      expected: { realModelProbe: 'requires logged-in DSH account credentials' },
-      actual: { credentialsAvailable: false },
-      notes: 'Missing DSH account credentials; L3 probe honestly records NOT_VERIFIED (directive §9).',
-    })
-    const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string; mode: string }
-    expect(written.status).toBe('NOT_VERIFIED')
-    expect(written.mode).toBe('real')
+    const tmpRoot = join(REPO_ROOT, 'artifacts', 'tmp')
+    mkdirSync(tmpRoot, { recursive: true })
+    const tempEvidenceRoot = mkdtempSync(join(tmpRoot, 'l3-missing-cred-evidence-'))
+    try {
+      const { manifestPath } = writeProv01Evidence({
+        status: 'NOT_VERIFIED',
+        versions: {
+          dsh: env.dshVersion ?? 'unavailable',
+          node: process.version,
+        },
+        expected: { realModelProbe: 'requires logged-in DSH account credentials' },
+        actual: { credentialsAvailable: false },
+        notes: 'Missing DSH account credentials; L3 probe honestly records NOT_VERIFIED (directive §9).',
+        evidenceRoot: tempEvidenceRoot,
+      })
+      const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string; mode: string }
+      expect(written.status).toBe('NOT_VERIFIED')
+      expect(written.mode).toBe('real')
+    } finally {
+      rmSync(tempEvidenceRoot, { recursive: true, force: true })
+    }
   })
 
-  it('verifies interrupt, parameter-bound approval, detach/resume, real restart restoreOwnership (managed/adopted/reserved), and non-trivial memory on real DeepSeek model', async () => {
+  it('verifies interrupt, parameter-bound approval, detach/resume, real restart restoreOwnership (managed/adopted/reserved), and non-trivial memory on real DeepSeek model', async (testCtx) => {
     const env = resolveDshL3Environment()
     if (!env.cliPath || !env.dshVersion) {
       const { manifestPath } = writeProv01Evidence({
@@ -426,6 +449,7 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
       })
       const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string }
       expect(written.status).toBe('BLOCKED')
+      testCtx.skip('Pinned DSH CLI not installed; cannot pass live L3 gate')
       return
     }
     expect(env.dshVersion).toBe(EXPECTED_DSH_VERSION)
@@ -440,6 +464,7 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
       })
       const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string }
       expect(written.status).toBe('NOT_VERIFIED')
+      testCtx.skip('No logged-in DSH account credentials; cannot pass live L3 gate')
       return
     }
 
@@ -487,6 +512,7 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
       })
       const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string }
       expect(written.status).toBe('NOT_VERIFIED')
+      testCtx.skip('Logged-in DeepSeek account unavailable during L3 probe; cannot pass live L3 gate')
       return
     }
 
@@ -531,7 +557,10 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
         interrupt?.['turnEndReason'] === 'aborted',
       approvalParamBinding:
         approval?.['argsBoundInDetail'] === true &&
+        approval?.['digestMatchesCanonicalDetail'] === true &&
+        approval?.['mutatedTagDigestDiffers'] === true &&
         approval?.['badDigestCode'] === 'CONFLICT' &&
+        approval?.['zeroCallsBeforeApprove'] === true &&
         approval?.['approveStatus'] === 'accepted' &&
         approval?.['settledOutcome'] === 'completed' &&
         approval?.['toolExecutedWithParams'] === true,

@@ -47,6 +47,8 @@ export interface Prov01EvidenceInput {
   readonly notes: string
   /** Command recorded in the manifest. */
   readonly command?: string
+  /** Optional root directory override (used by synthetic tests to avoid polluting real evidence). */
+  readonly evidenceRoot?: string
 }
 
 function readGitHead(): string | null {
@@ -68,7 +70,7 @@ export function writeProv01Evidence(input: Prov01EvidenceInput): {
 } {
   const runId = new Date().toISOString().replace(/[:.]/g, '-')
   const relDir = join('artifacts', 'evidence', 'PROV-01', runId)
-  const absDir = join(REPO_ROOT, relDir)
+  const absDir = input.evidenceRoot ? join(input.evidenceRoot, 'PROV-01', runId) : join(REPO_ROOT, relDir)
   mkdirSync(absDir, { recursive: true })
   const manifest = {
     requirement: 'R01',
