@@ -67,6 +67,9 @@ export interface RingEnvironment {
   readonly claudeAttachment: ResolvedToolAttachmentV1
   readonly secretsToRedact: readonly { readonly value: string; readonly label: string }[]
   readonly getDeliveryState: (deliveryId: string) => string | undefined
+  readonly listInboxFor: (participantId: 'p_dsh' | 'p_codex' | 'p_claude') => readonly InboxEntryV1[]
+  readonly bindDshNativeId: (nativeId: string) => Promise<void>
+  readonly addSecretToRedact: (value: string, label: string) => void
   readonly drainOutboxOnce: () => Promise<void>
   close(): Promise<void>
 }
@@ -252,6 +255,12 @@ export async function createRingEnvironment(sessionIds: {
     throw new Error('Expected distinct non-empty per-session bearer tokens for Codex and Claude')
   }
 
+  const secrets: { readonly value: string; readonly label: string }[] = [
+    { value: ownerSecret, label: 'OWNER_SECRET' },
+    { value: codexToken, label: 'CODEX_BINDING_TOKEN' },
+    { value: claudeToken, label: 'CLAUDE_BINDING_TOKEN' },
+  ]
+
   return {
     agentTools,
     ownerClient,
@@ -260,12 +269,23 @@ export async function createRingEnvironment(sessionIds: {
     claudeSessionRef,
     codexAttachment,
     claudeAttachment,
-    secretsToRedact: [
-      { value: ownerSecret, label: 'OWNER_SECRET' },
-      { value: codexToken, label: 'CODEX_BINDING_TOKEN' },
-      { value: claudeToken, label: 'CLAUDE_BINDING_TOKEN' },
-    ],
+    secretsToRedact: secrets,
     getDeliveryState: (deliveryId) => msgRepo.deliveryStatus(deliveryId)?.state,
+    listInboxFor: (participantId) => msgRepo.inbox(participantId),
+    bindDshNativeId: async (nativeId: string) => {
+      unwrap(
+        await ownerClient.organization.command('bindEndpoint', {
+          requestId: asRequestId(`ring-rebind-dsh-${nativeId}`),
+          participantId: 'p_dsh',
+          endpointRef: `dsh:${nativeId}`,
+          replaceActiveExecution: true,
+        }),
+        'rebind dsh',
+      )
+    },
+    addSecretToRedact: (value: string, label: string) => {
+      if (value) secrets.push({ value, label })
+    },
     drainOutboxOnce: async () => { await msgRuntime.worker.processOnce() },
     async close() {
       disposeMcp()

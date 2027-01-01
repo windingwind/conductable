@@ -100,6 +100,20 @@ const DSH_CREDENTIAL_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'r
 const CLAUDE_OAUTH_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token'] as const
 const CLAUDE_TOP_LEVEL_FIELDS = ['accessToken', 'access_token', 'oauthToken', 'apiKey', 'api_key', 'sessionKey'] as const
 
+/** Ambient Anthropic env vars forwarded by `@conductable/provider-claude`'s subprocess allowlist. */
+export const AMBIENT_CLAUDE_OVERRIDE_VARS = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_MODEL',
+] as const
+
+/** Returns any non-empty ambient Anthropic auth/endpoint override variables set in `env`. */
+export function findAmbientClaudeOverrideVars(env: NodeJS.ProcessEnv = process.env): readonly string[] {
+  return AMBIENT_CLAUDE_OVERRIDE_VARS.filter((key) => Boolean(env[key]?.trim()))
+}
+
 function runVersion(bin: string, args: readonly string[], env?: NodeJS.ProcessEnv): string | null {
   try {
     return execFileSync(bin, args, {
@@ -219,26 +233,18 @@ function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 }
 
 function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const apiKey = env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim()
-  if (apiKey) {
-    const version = runVersion('claude', ['--version'])
-    return {
-      harness: 'claude',
-      ready: Boolean(version),
-      homeDir: null,
-      cliVersion: version,
-      reason: version ? null : 'claude CLI not found',
-    }
-  }
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
   const version = runVersion('claude', ['--version'])
   if (!home.ok) {
+    const apiKeyOnly = Boolean(env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim())
     return {
       harness: 'claude',
       ready: false,
       homeDir: null,
       cliVersion: version,
-      reason: 'Neither CONDUCTABLE_TEST_ANTHROPIC_API_KEY nor CONDUCTABLE_TEST_CLAUDE_HOME is set (never ~/.claude).',
+      reason: apiKeyOnly
+        ? 'CONDUCTABLE_TEST_ANTHROPIC_API_KEY alone is not supported for isolated live Claude runs; set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated isolated Claude profile (never ~/.claude).'
+        : 'CONDUCTABLE_TEST_CLAUDE_HOME is not set (never ~/.claude).',
     }
   }
   if (!hasUsableClaudeHomeAuth(home.homeDir)) {
@@ -248,6 +254,16 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       homeDir: home.homeDir,
       cliVersion: version,
       reason: 'CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials (.credentials.json or auth.json).',
+    }
+  }
+  const ambientOverrides = findAmbientClaudeOverrideVars(env)
+  if (ambientOverrides.length > 0) {
+    return {
+      harness: 'claude',
+      ready: false,
+      homeDir: home.homeDir,
+      cliVersion: version,
+      reason: `Ambient Claude auth/endpoint override env vars present (${ambientOverrides.join(', ')}); unset them so isolated CONDUCTABLE_TEST_CLAUDE_HOME is used exclusively.`,
     }
   }
   return {
