@@ -13,7 +13,8 @@
  * - Validates both `W2-evidence.md` and `evidence-index.md` through `findPublicSafetyViolations`
  *   before returning.
  */
-import { join } from 'node:path'
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { renderEvidenceIndex, scanEvidenceDir } from '../evidence-index/index.mjs'
 import {
   ACCEPTANCE_TEST_META,
@@ -34,6 +35,8 @@ import {
 } from './index.mjs'
 
 const DEC03_MODES = ['deterministic', 'real', 'real-l3']
+const STRICT_REAL_ONLY_MODES = ['real']
+const SCRIPTED_MODEL_RE = /(?:^|[^a-z0-9])(probe-1|scripted|fake|mock|stub|synthetic)(?:$|[^a-z0-9])/i
 const EXPECTED_REC01_ORDER = [
   'migration-backup',
   'identity-grants',
@@ -43,15 +46,64 @@ const EXPECTED_REC01_ORDER = [
   'automation',
 ]
 
+/** @param {string} canonicalBase @param {string} candidate */
+function isContainedArtifactPath(canonicalBase, candidate) {
+  const rel = relative(canonicalBase, candidate)
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
 /**
- * Checks ADR-0008 §6 live-scenario release eligibility:
- * requires affirmative `credentialsPresent === true`, at least one real model
- * (`kind === 'real'` with non-empty `modelId`), non-empty trace/log evidence, and a
- * non-fake command (never `test:e2e:fake`).
- * @param {Record<string, unknown> | null} details
+ * Verifies a required regular artifact file inside `manifestDir` (matching `tests/probes/scenarios/release-gate.ts`).
+ * @param {string} manifestDir
+ * @param {string | null} relFile
+ * @param {string} label
+ * @param {boolean} requireNonEmpty
  * @returns {string | null}
  */
-function checkLiveScenarioEligibility(details) {
+function verifyRegularRunArtifact(manifestDir, relFile, label, requireNonEmpty) {
+  if (typeof relFile !== 'string' || relFile.trim().length === 0) {
+    return `${label} missing`
+  }
+  if (isAbsolute(relFile)) return `${label} must be relative`
+  if (!existsSync(manifestDir)) return `${label} manifestDir missing`
+  let canonicalBase
+  try {
+    canonicalBase = realpathSync(manifestDir)
+  } catch {
+    return `${label} manifestDir unreadable`
+  }
+  const candidate = resolve(canonicalBase, relFile)
+  if (!isContainedArtifactPath(canonicalBase, candidate)) {
+    return `${label} escapes manifestDir`
+  }
+  try {
+    const lst = lstatSync(candidate)
+    if (lst.isSymbolicLink()) return `${label} must not be a symlink`
+    const realTarget = realpathSync(candidate)
+    if (!isContainedArtifactPath(canonicalBase, realTarget)) {
+      return `${label} resolves outside manifestDir`
+    }
+    const st = statSync(realTarget)
+    if (!st.isFile()) return `${label} is not a regular file`
+    if (requireNonEmpty && readFileSync(realTarget, 'utf8').trim().length === 0) {
+      return `${label} is empty`
+    }
+    return null
+  } catch {
+    return `${label} not found on disk`
+  }
+}
+
+/**
+ * Checks ADR-0008 §6 live-scenario release eligibility (matching `tests/probes/scenarios/release-gate.ts`):
+ * requires affirmative `credentialsPresent === true`, non-empty `models[]` with `kind === 'real'`
+ * and non-blank real `provider` + `modelId`, positive safe integer `traceCount`, regular non-symlink
+ * `logFile` and non-empty `traceFile` on disk inside `manifestDir`, and a non-fake command.
+ * @param {Record<string, unknown> | null} details
+ * @param {string} manifestDir
+ * @returns {string | null}
+ */
+function checkLiveScenarioEligibility(details, manifestDir) {
   if (!details) return 'missing manifest details'
   const missing = []
   if (details.credentialsPresent !== true) missing.push('credentialsPresent=true')
@@ -63,16 +115,22 @@ function checkLiveScenarioEligibility(details) {
         m !== null &&
         typeof m === 'object' &&
         m.kind === 'real' &&
+        typeof m.provider === 'string' &&
+        m.provider.trim().length > 0 &&
         typeof m.modelId === 'string' &&
-        m.modelId.trim().length > 0,
+        m.modelId.trim().length > 0 &&
+        !SCRIPTED_MODEL_RE.test(m.provider) &&
+        !SCRIPTED_MODEL_RE.test(m.modelId),
     )
-  if (!hasRealModel) missing.push('real models[]')
-  const hasTraceOrLog =
-    Boolean(details.logFile) ||
-    Boolean(details.traceFile) ||
-    Number(details.traceCount) > 0 ||
-    (Array.isArray(details.trace) && details.trace.length > 0)
-  if (!hasTraceOrLog) missing.push('log/trace evidence')
+  if (!hasRealModel) missing.push('real models[] (provider + modelId)')
+  const tc = details.traceCount
+  if (typeof tc !== 'number' || !Number.isSafeInteger(tc) || tc <= 0) {
+    missing.push('positive integer traceCount')
+  }
+  const logErr = verifyRegularRunArtifact(manifestDir, /** @type {string | null} */ (details.logFile), 'logFile', false)
+  if (logErr) missing.push(logErr)
+  const traceErr = verifyRegularRunArtifact(manifestDir, /** @type {string | null} */ (details.traceFile), 'traceFile', true)
+  if (traceErr) missing.push(traceErr)
   const cmd = typeof details.command === 'string' ? details.command : ''
   if (!cmd || /test:e2e:fake/i.test(cmd)) missing.push('non-fake live command')
   if (missing.length === 0) return null
@@ -272,9 +330,13 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const e = asRecord(m.expected)
-              const isRealFrozen = a?.isRealFrozenRc === true || e?.isRealFrozenRc === true
+              // Observed actual fields take precedence; fall back to producer expected only when actual omits them.
+              const isRealFrozen =
+                typeof a?.isRealFrozenRc === 'boolean' ? a.isRealFrozenRc : e?.isRealFrozenRc === true
               const usedRetained =
-                a?.usedRetainedFrozenArtifacts === true || e?.usedRetainedFrozenArtifacts === true
+                typeof a?.usedRetainedFrozenArtifacts === 'boolean'
+                  ? a.usedRetainedFrozenArtifacts
+                  : e?.usedRetainedFrozenArtifacts === true
               const consumerMatches = a?.unmodifiedConsumerMatches === true
               return isRealFrozen && usedRetained && consumerMatches
             },
@@ -352,11 +414,9 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               if (!a) return false
+              if (a.generationFenced === false || a.generationFencingVerified === false) return false
               if (a.staleApprovalStatus === 'accepted' || a.staleStatus === 'accepted') return false
-              const fenced =
-                a.generationFenced === true ||
-                Number(a.rotatedEpoch) >= 2 ||
-                a.providerOwnershipRestored === true
+              const fenced = a.generationFenced === true || a.generationFencingVerified === true
               const staleRejected =
                 a.staleApprovalStatus === 'rejected' || a.staleApprovalRejected === true
               return fenced && staleRejected
@@ -558,7 +618,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     criterion: 'Provider install/reload/uninstall isolation without stopping other owners sessions',
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
-    allowedModes: REAL_MODES,
+    allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real three-provider E01 manifest',
   },
@@ -566,7 +626,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     criterion: 'End-to-end active multi-harness communication without conductor relay',
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
-    allowedModes: REAL_MODES,
+    allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real three-provider E02 manifest',
   },
@@ -627,7 +687,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
     command: 'pnpm test:e2e:fake',
     scope: 'w2',
-    allowedModes: REAL_MODES,
+    allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real-host E05 recovery manifest',
   },
@@ -790,10 +850,20 @@ export function generateW2Evidence({
           note = `same-commit FAIL run(s) present (${failedRuns.map((r) => `\`${escapeCell(r)}\``).join(', ')}); latest run \`${escapeCell(evidence.latestRun)}\` cannot override a failed run at the same commit`
         } else if (!allowedModes.includes(manifestMode)) {
           note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} is not in accepted modes [${allowedModes.join(', ')}] for ${testId}`
-        } else if (meta.requireLiveScenarioEligibility && checkLiveScenarioEligibility(details)) {
-          note = checkLiveScenarioEligibility(details)
+        } else if (
+          meta.requireLiveScenarioEligibility &&
+          checkLiveScenarioEligibility(details, join(evidenceDir, evidence.testId, evidence.latestRun))
+        ) {
+          note = checkLiveScenarioEligibility(details, join(evidenceDir, evidence.testId, evidence.latestRun))
         } else {
-          const companions = listCompanionPassingRuns(evidenceDir, primaryTestId, evidence.latestRun, acceptedShas, allowedModes)
+          const rawCompanions = listCompanionPassingRuns(evidenceDir, primaryTestId, evidence.latestRun, acceptedShas, allowedModes)
+          const companions = meta.requireLiveScenarioEligibility
+            ? rawCompanions.filter((c) => {
+                const compDir = join(evidenceDir, primaryTestId, c.runId)
+                const compDetails = readManifestDetails(evidenceDir, join(primaryTestId, c.runId, 'manifest.json'))
+                return checkLiveScenarioEligibility(compDetails, compDir) === null
+              })
+            : rawCompanions
           const incompleteReason =
             typeof meta.completenessCheck === 'function' ? meta.completenessCheck(details, companions) : null
           if (incompleteReason) {

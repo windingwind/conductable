@@ -1288,17 +1288,32 @@ process.exit(1)
         command: 'pnpm test:e2e:fake',
         actual: {},
       })
-      // Negative control: E04-feishu with mode="real", live eligibility fields, but empty actual={} -> W2: NOT_VERIFIED
+      // Negative control: E04-feishu two-run sequence (older ineligible companion with all flags true +
+      // newer live-eligible primary with actual={}) -> MUST stay W2: NOT_VERIFIED (companion filtered out)
+      writeM('E04-feishu', '2027-01-02T00-00-05Z-ineligible', {
+        requirement: 'R06',
+        mode: 'real',
+        command: 'pnpm test:e2e:fake',
+        actual: {
+          distinctHumanRoutingVerified: true,
+          cardCallbackVerified: true,
+          groupImpersonationRefused: true,
+          fourSecretIsolationVerified: true,
+        },
+      })
       writeM('E04-feishu', '2027-01-02T00-00-10Z', {
         requirement: 'R06',
         mode: 'real',
         command: 'pnpm test:smoke:channels -- feishu',
         credentialsPresent: true,
         models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+        logFile: 'redacted.log',
         traceFile: 'trace.jsonl',
         traceCount: 1,
         actual: {},
       })
+      writeFileSync(join(evDir, 'E04-feishu/2027-01-02T00-00-10Z/redacted.log'), 'ok\n')
+      writeFileSync(join(evDir, 'E04-feishu/2027-01-02T00-00-10Z/trace.jsonl'), '{"event":"feishu"}\n')
 
       const w2Res = generateW2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
       // All 8 newly-wired W2 IDs pass with affirmative subcriteria (incl. COMP-02 frozen RC producer shape)
@@ -1311,7 +1326,7 @@ process.exit(1)
       assert.match(w2Res.markdown, /\| Pre-migration SQLite backup.* \| `REC-02` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Decision bound to live native request ID.* \| `DEC-03` \| .* \| `W2: PASS` \|/)
       // E01 without live credentials/models/trace stays W2: NOT_VERIFIED
-      assert.match(w2Res.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: credentialsPresent=true, real models\[\], log\/trace evidence, non-fake live command \|/)
+      assert.match(w2Res.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: credentialsPresent=true, real models\[\] \(provider \+ modelId\), positive integer traceCount, logFile missing, traceFile missing, non-fake live command \|/)
       // E04-feishu with empty actual={} stays W2: NOT_VERIFIED naming all 3 ADR-0013 §A.7 controls
       assert.match(w2Res.markdown, /\| Real Feishu\/Lark channel adapter.* \| `E04-feishu` \| .* \| `W2: NOT_VERIFIED` \| proven: none; missing: distinct human routing and verified card callbacks, group-impersonation refusal, four-secret isolation \|/)
       assert.equal(w2Res.counts.PASS, 8)
@@ -1379,20 +1394,62 @@ process.exit(1)
         mode: 'real',
         actual: { openedDecisionCount: 1, decisionBound: false, staleDigestConflict: true, bridgeAppliedCount: 1, fileContentMatches: true, crossProviderDigestAligned: true },
       })
-      // (e) COMP-02 source-rebuilt (isRealFrozenRc=false) MUST stay W2: NOT_VERIFIED
+      // (e) COMP-02 contradictory fixture: expected true but actual.usedRetainedFrozenArtifacts=false MUST stay W2: NOT_VERIFIED
       writeW2Neg('COMP-01', '2027-01-02T00-00-24Z', {
         requirement: 'R07',
         mode: 'deterministic',
-        expected: { isRealFrozenRc: false, usedRetainedFrozenArtifacts: false },
-        actual: { unmodifiedConsumerMatches: true },
+        expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true },
+        actual: { usedRetainedFrozenArtifacts: false, unmodifiedConsumerMatches: true },
       })
+      // (f) REC-01 with exact order, generationFenced=false + providerOwnershipRestored=true MUST stay W2: NOT_VERIFIED
+      writeW2Neg('REC-01', '2027-01-02T00-00-25Z', {
+        actual: {
+          observedOrder: [
+            'migration-backup',
+            'identity-grants',
+            'provider-register-fence',
+            'native-snapshot-reconcile',
+            'outbox',
+            'automation',
+          ],
+          generationFenced: false,
+          providerOwnershipRestored: true,
+          staleApprovalStatus: 'rejected',
+          gatedSideEffects: 0,
+          stage5OutboxBarrier: true,
+        },
+      })
+      // (g) E01 with mode="real-l3" rejected (strict real-only), and E02 with deleted trace.jsonl on disk rejected
+      writeW2Neg('E01', '2027-01-02T00-00-26Z', {
+        requirement: 'R01',
+        mode: 'real-l3',
+        command: 'pnpm test:probes',
+        credentialsPresent: true,
+        models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+        logFile: 'redacted.log',
+        traceFile: 'trace.jsonl',
+        traceCount: 1,
+      })
+      writeW2Neg('E02', '2027-01-02T00-00-27Z', {
+        requirement: 'R03',
+        mode: 'real',
+        command: 'pnpm test:probes',
+        credentialsPresent: true,
+        models: [{ provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' }],
+        logFile: 'redacted.log',
+        traceFile: 'trace.jsonl',
+        traceCount: 1,
+      })
+      writeFileSync(join(evW2Neg, 'E02/2027-01-02T00-00-27Z/redacted.log'), 'log present\n')
 
       const w2Neg = generateW2Evidence({ repoRoot: tmp, evidenceDir: evW2Neg, candidateSha: sha })
       assert.match(w2Neg.markdown, /\| `PROV-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: defer\/resume \(PreToolUse defer across restart\) \|/)
-      assert.match(w2Neg.markdown, /\| `REC-01` \| .* \| `W2: NOT_VERIFIED` \| .*missing: exact spec p\.32 startup-gating order.*generation fencing and stale-approval rejection \|/)
+      assert.match(w2Neg.markdown, /\| `REC-01` \| .* \| `W2: NOT_VERIFIED` \| .*missing: generation fencing and stale-approval rejection \|/)
       assert.match(w2Neg.markdown, /\| `REC-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: pre-migration SQLite backup.*crash point 1.*crash point 2.* \|/)
       assert.match(w2Neg.markdown, /\| `DEC-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: decision bound to nativeRequestId, actionDigest, and sessionGeneration \|/)
       assert.match(w2Neg.markdown, /\| `COMP-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: real frozen RC baseline with retained artifacts and matching unmodified consumer \|/)
+      assert.match(w2Neg.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| manifest mode "real-l3" at 389ddda is not in accepted modes \[real\] for E01 \|/)
+      assert.match(w2Neg.markdown, /\| `E02` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: traceFile not found on disk \|/)
 
       // 3. runW2IcBuild dry-run creates ic/w2-20270102 branch name, writes W2-evidence.md + pr-body.md, pushes nothing
       const bareDir = join(tmp, 'origin.git')
