@@ -14,6 +14,7 @@
  *   durable messages preserved.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -69,6 +70,79 @@ async function waitForTraceEvent(tracePath: string, targetEvent: string, timeout
   throw new Error(`Timed out after ${timeoutMs}ms waiting for "${targetEvent}" in ${tracePath}`)
 }
 
+interface InMemoryTokenHandoff {
+  readonly url: string
+  readonly getCapturedTokens: () => { readonly boot1McpToken?: string; readonly boot1RevokedToken?: string }
+  close(): Promise<void>
+}
+
+async function startInMemoryTokenHandoff(): Promise<InMemoryTokenHandoff> {
+  let boot1McpToken: string | undefined
+  let boot1RevokedToken: string | undefined
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+    req.on('end', async () => {
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>
+        if (req.method === 'POST' && req.url === '/boot1-tokens') {
+          boot1McpToken = typeof body['boot1McpToken'] === 'string' ? body['boot1McpToken'] : undefined
+          boot1RevokedToken = typeof body['boot1RevokedToken'] === 'string' ? body['boot1RevokedToken'] : undefined
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end('{"ok":true}')
+          return
+        }
+        if (req.method === 'POST' && req.url === '/probe-boot2') {
+          const brokerUrl = typeof body['brokerUrl'] === 'string' ? body['brokerUrl'] : ''
+          const boot2McpToken = typeof body['boot2McpToken'] === 'string' ? body['boot2McpToken'] : ''
+          const staleRes = await fetch(brokerUrl, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${boot1McpToken ?? ''}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ tool: 'conductable_inbox', args: { scopeId: 's_host' } }),
+          })
+          const revokedRes = await fetch(brokerUrl, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${boot1RevokedToken ?? ''}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ tool: 'conductable_inbox', args: { scopeId: 's_host' } }),
+          })
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              staleTokenStatus: staleRes.status,
+              revokedTokenStatus: revokedRes.status,
+              tokenRotatedAcrossRestart: Boolean(boot2McpToken && boot1McpToken && boot2McpToken !== boot1McpToken),
+            }),
+          )
+          return
+        }
+        res.writeHead(404).end()
+      } catch {
+        res.writeHead(500).end()
+      }
+    })
+  })
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen)
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', rejectListen)
+      resolveListen()
+    })
+  })
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') {
+    server.close()
+    throw new Error('failed to bind in-memory token handoff server')
+  }
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    getCapturedTokens: () => ({
+      ...(boot1McpToken !== undefined ? { boot1McpToken } : {}),
+      ...(boot1RevokedToken !== undefined ? { boot1RevokedToken } : {}),
+    }),
+    close: () => new Promise<void>((resolveClose, rejectClose) => server.close((e) => (e ? rejectClose(e) : resolveClose()))),
+  }
+}
+
 describe('Real-DSH-host agent-tools lifecycle & restart (ADR-0006, D300c)', () => {
   const hosts: IsolatedDshHost[] = []
 
@@ -88,63 +162,84 @@ describe('Real-DSH-host agent-tools lifecycle & restart (ADR-0006, D300c)', () =
     const statePath = join(host.homeDir, 'at-host-state.json')
     const trace1Path = join(host.homeDir, 'at-host-boot1.jsonl')
     const trace2Path = join(host.homeDir, 'at-host-boot2.jsonl')
+    const handoff = await startInMemoryTokenHandoff()
 
     const commonEnv = {
       CONDUCTABLE_ORG_MODULE: ORG_MODULE,
       CONDUCTABLE_AGENT_TOOLS_MODULE: AGENT_TOOLS_MODULE,
       CONDUCTABLE_PROVIDER_DSH_MODULE: PROVIDER_DSH_MODULE,
       CONDUCTABLE_AT_HOST_STATE: statePath,
+      CONDUCTABLE_AT_HANDOFF_URL: handoff.url,
     }
 
-    // Boot 1: scripted provider-dsh turn, resolve -> confirm -> mcp-stdio call, release, revoke
-    const boot1 = await host.boot({
-      patches: [patchFile],
-      timeoutMs: 45_000,
-      extraEnv: {
-        ...commonEnv,
-        CONDUCTABLE_AT_HOST_PHASE: 'boot1',
-        CONDUCTABLE_AT_HOST_TRACE: trace1Path,
-      },
-    })
-    const boot1Events = await waitForTraceEvent(trace1Path, 'agent-tools-host/boot1-done', 30_000)
-    await boot1.shutdown()
+    try {
+      // Boot 1: scripted provider-dsh turn, resolve -> confirm -> mcp-stdio call, release, revoke
+      const boot1 = await host.boot({
+        patches: [patchFile],
+        timeoutMs: 45_000,
+        extraEnv: {
+          ...commonEnv,
+          CONDUCTABLE_AT_HOST_PHASE: 'boot1',
+          CONDUCTABLE_AT_HOST_TRACE: trace1Path,
+        },
+      })
+      const boot1Events = await waitForTraceEvent(trace1Path, 'agent-tools-host/boot1-done', 30_000)
+      await boot1.shutdown()
 
-    expect(boot1Events.find((e) => e.event === 'probe/error')).toBeUndefined()
-    const boot1Summary = boot1Events.find((e) => e.event === 'agent-tools-host/boot1-summary')
-    expect(boot1Summary).toBeDefined()
-    expect(['dispatched', 'completed']).toContain(boot1Summary?.dshScriptedSendState)
-    expect(boot1Summary?.jsonLeaksSecret).toBe(false)
-    expect(boot1Summary?.preConfirmCode).toBe('FORBIDDEN')
-    expect(boot1Summary?.mcpSendOk).toBe(true)
-    expect(boot1Summary?.revokedPreCallOk).toBe(true)
-    expect(boot1Summary?.revokedPostCallCode).toBe('FORBIDDEN')
-    // 1 default personal owner '*' grant + 4 explicit host-scope grants
-    expect(boot1Summary?.grantCount).toBe(5)
+      expect(boot1Events.find((e) => e.event === 'probe/error')).toBeUndefined()
+      const boot1Summary = boot1Events.find((e) => e.event === 'agent-tools-host/boot1-summary')
+      expect(boot1Summary).toBeDefined()
+      expect(boot1Summary?.dshScriptedSendState).toBe('completed')
+      expect(boot1Summary?.dshScriptedTurnCount).toBeGreaterThanOrEqual(1)
+      expect(boot1Summary?.dshScriptedReplyPresent).toBe(true)
+      expect(boot1Summary?.jsonLeaksSecret).toBe(false)
+      expect(boot1Summary?.preConfirmCode).toBe('FORBIDDEN')
+      expect(boot1Summary?.mcpSendOk).toBe(true)
+      expect(boot1Summary?.releasedResolveCode).toBe('FORBIDDEN')
+      expect(boot1Summary?.revokedPreCallOk).toBe(true)
+      expect(boot1Summary?.revokedPostCallCode).toBe('FORBIDDEN')
+      // 1 default personal owner '*' grant + 4 explicit host-scope grants
+      expect(boot1Summary?.grantCount).toBe(5)
 
-    // Boot 2: fresh host process verifies token expiry, binding restoration, revoked FORBIDDEN, no orphaned grants
-    const boot2 = await host.boot({
-      patches: [patchFile],
-      timeoutMs: 45_000,
-      extraEnv: {
-        ...commonEnv,
-        CONDUCTABLE_AT_HOST_PHASE: 'boot2',
-        CONDUCTABLE_AT_HOST_TRACE: trace2Path,
-      },
-    })
-    const boot2Events = await waitForTraceEvent(trace2Path, 'probe/done', 30_000)
-    await boot2.shutdown()
+      // Boot 2: fresh host process verifies token expiry, binding restoration, revoked FORBIDDEN, no orphaned grants
+      const boot2 = await host.boot({
+        patches: [patchFile],
+        timeoutMs: 45_000,
+        extraEnv: {
+          ...commonEnv,
+          CONDUCTABLE_AT_HOST_PHASE: 'boot2',
+          CONDUCTABLE_AT_HOST_TRACE: trace2Path,
+        },
+      })
+      const boot2Events = await waitForTraceEvent(trace2Path, 'probe/done', 30_000)
+      await boot2.shutdown()
 
-    expect(boot2Events.find((e) => e.event === 'probe/error')).toBeUndefined()
-    const boot2Summary = boot2Events.find((e) => e.event === 'agent-tools-host/boot2-summary')
-    expect(boot2Summary).toBeDefined()
-    expect(boot2Summary?.staleTokenStatus).toBe(403)
-    expect(boot2Summary?.tokenRotatedAcrossRestart).toBe(true)
-    expect(boot2Summary?.boot2McpSendOk).toBe(true)
-    expect(boot2Summary?.releasedAfterRestartIsUndefined).toBe(true)
-    expect(boot2Summary?.revokedResolveCode).toBe('FORBIDDEN')
-    expect(boot2Summary?.revokedTokenStatus).toBe(403)
-    expect(boot2Summary?.grantsUnchanged).toBe(true)
-    expect(boot2Summary?.boot1MsgPresent).toBe(true)
-    expect(boot2Summary?.boot2MsgPresent).toBe(true)
+      expect(boot2Events.find((e) => e.event === 'probe/error')).toBeUndefined()
+      const boot2Summary = boot2Events.find((e) => e.event === 'agent-tools-host/boot2-summary')
+      expect(boot2Summary).toBeDefined()
+      expect(boot2Summary?.staleTokenStatus).toBe(403)
+      expect(boot2Summary?.tokenRotatedAcrossRestart).toBe(true)
+      expect(boot2Summary?.boot2McpSendOk).toBe(true)
+      expect(boot2Summary?.releasedAfterRestartIsUndefined).toBe(true)
+      expect(boot2Summary?.revokedResolveCode).toBe('FORBIDDEN')
+      expect(boot2Summary?.revokedTokenStatus).toBe(403)
+      expect(boot2Summary?.grantsUnchanged).toBe(true)
+      expect(boot2Summary?.boot1MsgPresent).toBe(true)
+      expect(boot2Summary?.boot2MsgPresent).toBe(true)
+
+      // ADR-0006 §5: raw bearer tokens must NEVER appear in on-disk state or trace files
+      const { boot1McpToken, boot1RevokedToken } = handoff.getCapturedTokens()
+      expect(boot1McpToken).toBeTruthy()
+      expect(boot1RevokedToken).toBeTruthy()
+      const diskContents = [
+        readFileSync(statePath, 'utf8'),
+        readFileSync(trace1Path, 'utf8'),
+        readFileSync(trace2Path, 'utf8'),
+      ].join('\n')
+      if (boot1McpToken) expect(diskContents).not.toContain(boot1McpToken)
+      if (boot1RevokedToken) expect(diskContents).not.toContain(boot1RevokedToken)
+    } finally {
+      await handoff.close()
+    }
   }, 120_000)
 })

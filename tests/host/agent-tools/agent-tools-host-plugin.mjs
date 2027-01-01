@@ -118,6 +118,7 @@ async function runScenario(ctx, tracePath, statePath, phase) {
 
   // Register clearly labelled scripted LLM adapter for provider-dsh.
   const script = [textChunks('scripted-dsh-host-reply-1')]
+  let scriptedTurnCount = 0
   const scriptedAdapter = {
     providerInfo(provider) { return { id: provider, name: `${provider} (scripted)` } },
     providerRetryPolicy() { return undefined },
@@ -132,6 +133,7 @@ async function runScenario(ctx, tracePath, statePath, phase) {
     },
     async *stream(options) {
       const next = script.shift() ?? textChunks('scripted-default')
+      scriptedTurnCount += 1
       for (const chunk of next) {
         if (options.signal?.aborted) throw new Error('aborted')
         yield chunk
@@ -247,7 +249,7 @@ async function runScenario(ctx, tracePath, statePath, phase) {
         'commit org setup',
       )
 
-      // 1. Exercise provider-dsh scripted model via SessionClientV1
+      // 1. Exercise provider-dsh scripted model via SessionClientV1 and wait for completion
       const createdDsh = unwrapOk(
         await ownerClient.session.command('create', {
           providerInstanceId: 'dsh:host-scripted',
@@ -260,7 +262,7 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       if (!dshSessionRef) {
         throw new Error(`create did not return sessionRef: ${JSON.stringify(createdDsh)}`)
       }
-      const sentDsh = unwrapOk(
+      unwrapOk(
         await ownerClient.session.command('send', {
           sessionId: dshSessionRef.id,
           requestId: 'host-dsh-send-1',
@@ -268,6 +270,22 @@ async function runScenario(ctx, tracePath, statePath, phase) {
         }),
         'send scripted dsh turn',
       )
+      let dshSendState = 'dispatched'
+      const turnDeadline = Date.now() + 15_000
+      while (Date.now() < turnDeadline) {
+        const statusRes = unwrapOk(
+          await ownerClient.session.query('commandStatus', { requestId: 'host-dsh-send-1' }),
+          'query host-dsh-send-1 status',
+        )
+        dshSendState = statusRes.state
+        if (dshSendState === 'completed' && scriptedTurnCount >= 1) break
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      const dshHistory = unwrapOk(
+        await ownerClient.session.query('history', { sessionId: dshSessionRef.id }),
+        'query scripted dsh history',
+      )
+      const dshScriptedReplyPresent = JSON.stringify(dshHistory.items).includes('scripted-dsh-host-reply-1')
 
       // 2. Attachment resolve -> pending rejected -> confirm -> real mcp-stdio bridge call
       const ref1 = unwrapOk(
@@ -298,7 +316,7 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       })
       const sentReceipt = unwrapOk(mcpSendRes, 'mcp conductable_send')
 
-      // 3. Unconfirmed attachment released cleanly (no binding or grant created)
+      // 3. Unconfirmed attachment released cleanly -> immediate re-resolve MUST reject with FORBIDDEN
       const ref2 = unwrapOk(
         await agentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_released' }),
         'issue ref2',
@@ -310,6 +328,16 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       })
       if (!resolved2) throw new Error('expected resolved2 attachment')
       await agentTools.attachments.resolver.release(ref2)
+      let releasedResolveCode = 'NONE'
+      try {
+        await agentTools.attachments.resolver.resolve({
+          kind: 'attachmentRef',
+          attachmentRef: ref2,
+          requester: ownerPrincipal.namespace,
+        })
+      } catch (err) {
+        releasedResolveCode = err?.code ?? 'ERR'
+      }
 
       // 4. Third attachment confirmed, called via mcp-stdio, then revoked
       const ref3 = unwrapOk(
@@ -327,10 +355,10 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       const revokedPreCall = await callMcpBridge(resolved3, 'conductable_inbox', { scopeId: 's_host' })
 
       const revokedBindings = unwrapOk(
-        await ownerClient.organization.query('bindings', { participantId: 'p_revoked', activeOnly: true }),
+        await ownerClient.organization.query('bindings', { participantId: 'p_revoked', status: 'active' }),
         'query p_revoked bindings',
       )
-      const revokedBindingId = revokedBindings.items[0]?.id
+      const revokedBindingId = revokedBindings.items.find((b) => b.endpointRef === 'codex:local:host-revoked-1')?.id
       if (!revokedBindingId) throw new Error('expected active binding for p_revoked')
       unwrapOk(
         await ownerClient.organization.command('revoke', {
@@ -342,7 +370,19 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       const revokedPostCall = await callMcpBridge(resolved3, 'conductable_inbox', { scopeId: 's_host' })
 
       const boot1Grants = unwrapOk(await ownerClient.organization.query('grants', {}), 'query boot1 grants')
-      const expectedGrantIds = boot1Grants.items.map((g) => g.id).toSorted()
+      const expectedGrants = boot1Grants.items
+        .map((g) => `${g.id}|${g.principalId}|${g.scopeId}|${g.capability}|${g.effect}`)
+        .toSorted()
+
+      // Hand off Boot 1 bearer tokens strictly in-memory to parent test process (never written to disk)
+      const handoffUrl = process.env.CONDUCTABLE_AT_HANDOFF_URL
+      if (!handoffUrl) throw new Error('missing CONDUCTABLE_AT_HANDOFF_URL')
+      const handoffRes = await fetch(`${handoffUrl}/boot1-tokens`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ boot1McpToken, boot1RevokedToken }),
+      })
+      if (!handoffRes.ok) throw new Error(`boot1 token handoff failed: ${handoffRes.status}`)
 
       writeFileSync(
         statePath,
@@ -351,11 +391,9 @@ async function runScenario(ctx, tracePath, statePath, phase) {
             mcpSessionRef,
             releasedSessionRef,
             revokedSessionRef,
-            boot1McpToken,
-            boot1RevokedToken,
             sentMessageId: sentReceipt.messageId,
             sentDeliveryId: sentReceipt.deliveryId,
-            expectedGrantIds,
+            expectedGrants,
           },
           null,
           2,
@@ -364,13 +402,16 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       )
 
       emit(tracePath, 'agent-tools-host/boot1-summary', {
-        dshScriptedSendState: sentDsh.state,
+        dshScriptedSendState: dshSendState,
+        dshScriptedTurnCount: scriptedTurnCount,
+        dshScriptedReplyPresent,
         jsonLeaksSecret,
         preConfirmCode: preConfirmCall?.ok ? 'OK' : preConfirmCall?.error?.code,
         mcpSendOk: mcpSendRes.ok,
+        releasedResolveCode,
         revokedPreCallOk: revokedPreCall.ok,
         revokedPostCallCode: revokedPostCall?.ok ? 'OK' : revokedPostCall?.error?.code,
-        grantCount: expectedGrantIds.length,
+        grantCount: expectedGrants.length,
       })
       emit(tracePath, 'agent-tools-host/boot1-done', { status: 'PASS' })
       return
@@ -379,17 +420,7 @@ async function runScenario(ctx, tracePath, statePath, phase) {
     // --- Boot 2: fresh DSH host process after restart ---
     const state = JSON.parse(readFileSync(statePath, 'utf8'))
 
-    // 1. Boot 1 memory-only bearer token is cleanly expired after restart (HTTP 403)
-    const staleTokenRes = await fetch(agentTools.broker.url, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${state.boot1McpToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ tool: 'conductable_inbox', args: { scopeId: 's_host' } }),
-    })
-
-    // 2. Active binding restored across restart via sessionRef lookup and callable via mcp-stdio
+    // 1. Active binding restored across restart via sessionRef lookup and callable via mcp-stdio
     const restoredAttachment = await agentTools.attachments.resolver.resolve({
       kind: 'sessionRef',
       sessionRef: state.mcpSessionRef,
@@ -405,13 +436,24 @@ async function runScenario(ctx, tracePath, statePath, phase) {
       delivery: 'inbox',
     })
 
+    // 2. Ask parent test process (which holds Boot 1 tokens strictly in memory) to probe Boot 2's broker
+    const handoffUrl = process.env.CONDUCTABLE_AT_HANDOFF_URL
+    if (!handoffUrl) throw new Error('missing CONDUCTABLE_AT_HANDOFF_URL')
+    const probeRes = await fetch(`${handoffUrl}/probe-boot2`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ brokerUrl: agentTools.broker.url, boot2McpToken }),
+    })
+    if (!probeRes.ok) throw new Error(`boot2 probe handoff failed: ${probeRes.status}`)
+    const { staleTokenStatus, revokedTokenStatus, tokenRotatedAcrossRestart } = await probeRes.json()
+
     // 3. Released (unconfirmed) attachment has no binding after restart -> undefined
     const releasedAfterRestart = await agentTools.attachments.resolver.resolve({
       kind: 'sessionRef',
       sessionRef: state.releasedSessionRef,
     })
 
-    // 4. Revoked binding MUST reject with FORBIDDEN on cold sessionRef lookup AND cannot call broker
+    // 4. Revoked binding MUST reject with FORBIDDEN on cold sessionRef lookup
     let revokedResolveCode = 'NONE'
     try {
       await agentTools.attachments.resolver.resolve({
@@ -421,18 +463,12 @@ async function runScenario(ctx, tracePath, statePath, phase) {
     } catch (err) {
       revokedResolveCode = err?.code ?? 'ERR'
     }
-    const revokedTokenRes = await fetch(agentTools.broker.url, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${state.boot1RevokedToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ tool: 'conductable_inbox', args: { scopeId: 's_host' } }),
-    })
 
-    // 5. No orphaned grants across restart
+    // 5. No orphaned or mutated grants across restart (compare id + principal + scope + capability + effect)
     const boot2Grants = unwrapOk(await ownerClient.organization.query('grants', {}), 'query boot2 grants')
-    const boot2GrantIds = boot2Grants.items.map((g) => g.id).toSorted()
+    const boot2GrantTuples = boot2Grants.items
+      .map((g) => `${g.id}|${g.principalId}|${g.scopeId}|${g.capability}|${g.effect}`)
+      .toSorted()
 
     // 6. Boot 1 durable message survived restart in owner inbox
     const ownerInbox = unwrapOk(
@@ -447,13 +483,13 @@ async function runScenario(ctx, tracePath, statePath, phase) {
     )
 
     emit(tracePath, 'agent-tools-host/boot2-summary', {
-      staleTokenStatus: staleTokenRes.status,
-      tokenRotatedAcrossRestart: boot2McpToken !== state.boot1McpToken,
+      staleTokenStatus,
+      tokenRotatedAcrossRestart,
       boot2McpSendOk: boot2McpSend.ok,
       releasedAfterRestartIsUndefined: releasedAfterRestart === undefined,
       revokedResolveCode,
-      revokedTokenStatus: revokedTokenRes.status,
-      grantsUnchanged: JSON.stringify(boot2GrantIds) === JSON.stringify(state.expectedGrantIds),
+      revokedTokenStatus,
+      grantsUnchanged: JSON.stringify(boot2GrantTuples) === JSON.stringify(state.expectedGrants),
       boot1MsgPresent,
       boot2MsgPresent,
     })
