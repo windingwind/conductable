@@ -8,10 +8,14 @@
  * temporary grants, explicit deny precedence, stale epoch invalidation, untrusted
  * text grant-injection, auto-wakeup loop suppression, and fail-closed adapter absence.
  */
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { IngressId } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId, toIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
 import type { SendRequestV1 } from '../../packages/api-v1/src/messaging/index.js'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import {
   MessagingRepository,
   createMessagingRuntime,
@@ -29,10 +33,72 @@ import { createTestAccessService, unwrapOk } from '../contracts/access-fixture.j
 
 const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
 const TEST_INGRESS = 'ingress:test' as IngressId
+const SQLITE_VERSION = process.versions['sqlite'] ?? 'unknown'
+
+async function withSecurityEvidence(
+  spec: {
+    readonly testId: string
+    readonly expected: string
+    readonly notes: string
+    readonly rootDir?: string
+    readonly secondaryNotVerified?: { readonly testId: string; readonly expected: string; readonly notes: string }
+  },
+  run: () => Promise<Record<string, unknown>>,
+): Promise<void> {
+  let actual: Record<string, unknown> = {}
+  let passed = false
+  try {
+    actual = await run()
+    passed = true
+  } finally {
+    writeProbeEvidence({
+      requirement: 'R08',
+      testId: spec.testId,
+      status: passed ? 'PASS' : 'FAIL',
+      mode: 'deterministic',
+      command: 'corepack pnpm@11.28.5 test:security',
+      versions: { node: process.version, sqlite: SQLITE_VERSION },
+      expected: spec.expected,
+      actual: passed ? actual : { failed: true },
+      notes: spec.notes,
+      ...(spec.rootDir ? { rootDir: spec.rootDir } : {}),
+    })
+    if (spec.secondaryNotVerified) {
+      writeProbeEvidence({
+        requirement: 'R08',
+        testId: spec.secondaryNotVerified.testId,
+        status: 'NOT_VERIFIED',
+        mode: 'deterministic',
+        command: 'corepack pnpm@11.28.5 test:security',
+        versions: { node: process.version, sqlite: SQLITE_VERSION },
+        expected: spec.secondaryNotVerified.expected,
+        actual: {
+          hostBoundIngressVerified: passed,
+          realChannelIngressVerified: false,
+          ...(passed ? {} : { failed: true }),
+        },
+        notes: spec.secondaryNotVerified.notes,
+        ...(spec.rootDir ? { rootDir: spec.rootDir } : {}),
+      })
+    }
+  }
+}
 
 describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)', () => {
   it('AUTH-01/02, B1 & M8: blocks grant self-escalation, cross-scope access, expired/revoked grants, revoked-endpoint hijack, and allows managed-target bindEndpoint', async () => {
-    let now = 5_000
+    await withSecurityEvidence(
+      {
+        testId: 'AUTH-01',
+        expected: 'grant self-escalation blocked, cross-scope access denied, expired/revoked grants ineffective, revoked-endpoint hijack blocked, managed-target bindEndpoint allowed',
+        notes: 'Deterministic security suite for @conductable/organization (AUTH-01).',
+        secondaryNotVerified: {
+          testId: 'AUTH-02',
+          expected: 'scoped authorization enforced across real human channel ingresses (Telegram/Discord) and host-bound endpoints',
+          notes: 'Real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
+        },
+      },
+      async () => {
+        let now = 5_000
     const orgDb = openOrganizationDb(':memory:')
     try {
       const orgRepo = new OrganizationRepository(orgDb, () => now)
@@ -212,9 +278,38 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
       expect(denied.allowed).toBe(false)
       expect(denied.deniedByExplicitDeny).toBe(true)
 
-      // Temporary grant expires
+      // Grant expiry revokes authorization on an active binding (no competing deny)
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('sec-exp-only'),
+          changes: [{ kind: 'grantCapability', id: 'g_exp_only', principalId: 'p_alice', capability: 'messaging.read', scopeId: 's_a', effect: 'allow', expiresAt: toIsoTimestamp(6_000) }],
+        }),
+      )
+      expect(unwrapOk(await alice.query('explainAuthority', { action: 'messaging.read', scopeId: 's_a' })).allowed).toBe(true)
+
       now = 7_000
       expect(unwrapOk(await owner.query('grants', { principalId: 'p_alice', scopeId: 's_a' })).items.some(g => g.id === 'g_temp')).toBe(false)
+      const afterGrantExpiry = unwrapOk(await alice.query('explainAuthority', { action: 'messaging.read', scopeId: 's_a' }))
+      expect(afterGrantExpiry.allowed).toBe(false)
+      expect(afterGrantExpiry.deniedByExplicitDeny).not.toBe(true)
+
+      // Explicit grant revocation revokes authorization on an active binding (no competing deny)
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('sec-rev-only'),
+          changes: [{ kind: 'grantCapability', id: 'g_rev_only', principalId: 'p_alice', capability: 'messaging.reply', scopeId: 's_a', effect: 'allow' }],
+        }),
+      )
+      expect(unwrapOk(await alice.query('explainAuthority', { action: 'messaging.reply', scopeId: 's_a' })).allowed).toBe(true)
+      unwrapOk(
+        await owner.command('revoke', {
+          requestId: asRequestId('rev-grant-only'),
+          target: { kind: 'grant', grantId: 'g_rev_only' },
+        }),
+      )
+      const afterGrantRevoke = unwrapOk(await alice.query('explainAuthority', { action: 'messaging.reply', scopeId: 's_a' }))
+      expect(afterGrantRevoke.allowed).toBe(false)
+      expect(afterGrantRevoke.deniedByExplicitDeny).not.toBe(true)
 
       // Revoked binding immediately invalidates bound client
       unwrapOk(
@@ -226,13 +321,28 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
       const afterRevoke = await alice.query('explainAuthority', { action: 'delegate', scopeId: 's_a', targetParticipantId: 'p_bob' })
       expect(afterRevoke.ok).toBe(false)
       if (!afterRevoke.ok) expect(afterRevoke.error.code).toBe('FORBIDDEN')
+
+      return {
+        expiredGrantAllowed: afterGrantExpiry.allowed,
+        revokedGrantAllowed: afterGrantRevoke.allowed,
+        postBindingRevokeCode: afterRevoke.ok ? 'OK' : afterRevoke.error.code,
+      }
     } finally {
       orgDb.close()
     }
+      },
+    )
   })
 
   it('AUTH-03 & B2: blocks forged from, untrusted text grant-injection, cross-scope inbox/delivery reads, and fails closed when authority adapter is absent', async () => {
-    const orgDb = openOrganizationDb(':memory:')
+    await withSecurityEvidence(
+      {
+        testId: 'AUTH-03',
+        expected: 'forged from rejected, untrusted text cannot grant authority, cross-scope inbox/delivery reads denied, fail-closed when authority adapter absent',
+        notes: 'Deterministic security suite for @conductable/organization + @conductable/messaging (AUTH-03).',
+      },
+      async () => {
+        const orgDb = openOrganizationDb(':memory:')
     const msgDb = openMessagingDb(':memory:')
     try {
       const orgRepo = new OrganizationRepository(orgDb, () => 10_000)
@@ -359,9 +469,85 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         }),
       )
       expect(ownerAllowed.state).toBe('accepted')
+
+      return {
+        forgedFromBlocked: true,
+        untrustedTextIgnored: true,
+        absentAuthorityFailClosed: true,
+        localOwnerAllowed: true,
+      }
     } finally {
       msgDb.close()
       orgDb.close()
+    }
+      },
+    )
+  })
+
+  it('records FAIL on assertion error after a prior PASS without leaking raw exception text and keeps AUTH-02 NOT_VERIFIED', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-evidence-fail-'))
+    try {
+      const canary = 'syntheticTokenOnly12345'
+      const spec = {
+        testId: 'AUTH-01',
+        expected: 'security check',
+        notes: 'regression test',
+        rootDir: dir,
+        secondaryNotVerified: {
+          testId: 'AUTH-02',
+          expected: 'channel check',
+          notes: 'Real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
+        },
+      }
+      await withSecurityEvidence(spec, async () => ({ ok: true }))
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await expect(
+        withSecurityEvidence(spec, async () => {
+          throw Object.assign(new Error(`fixture failure bearer ${canary}`), { name: `bearer ${canary}` })
+        }),
+      ).rejects.toThrow(`fixture failure bearer ${canary}`)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      await expect(
+        withSecurityEvidence(spec, async () => {
+          throw Object.assign(new Error('null name failure'), { name: null as unknown as string })
+        }),
+      ).rejects.toThrow('null name failure')
+
+      const auth1Runs = readdirSync(join(dir, 'AUTH-01')).toSorted()
+      expect(auth1Runs).toHaveLength(3)
+      for (const runDir of auth1Runs.slice(1)) {
+        const raw = readFileSync(join(dir, 'AUTH-01', runDir, 'manifest.json'), 'utf8')
+        expect(raw).not.toContain(canary)
+        const parsed = JSON.parse(raw) as {
+          status: string
+          actual: { failed?: boolean }
+          versions: { sqlite?: string }
+        }
+        expect(parsed.status).toBe('FAIL')
+        expect(parsed.actual).toEqual({ failed: true })
+        expect(parsed.versions.sqlite).toBe(SQLITE_VERSION)
+      }
+
+      const auth2Runs = readdirSync(join(dir, 'AUTH-02')).toSorted()
+      expect(auth2Runs).toHaveLength(3)
+      for (const runDir of auth2Runs.slice(1)) {
+        const raw = readFileSync(join(dir, 'AUTH-02', runDir, 'manifest.json'), 'utf8')
+        expect(raw).not.toContain(canary)
+        const parsed = JSON.parse(raw) as {
+          status: string
+          notes: string
+          actual: { hostBoundIngressVerified?: boolean; realChannelIngressVerified?: boolean; failed?: boolean }
+        }
+        expect(parsed.status).toBe('NOT_VERIFIED')
+        expect(parsed.notes).not.toMatch(/pass/i)
+        expect(parsed.actual).toEqual({
+          hostBoundIngressVerified: false,
+          realChannelIngressVerified: false,
+          failed: true,
+        })
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

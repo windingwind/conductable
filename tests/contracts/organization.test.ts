@@ -13,6 +13,7 @@ import type { IngressId } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId, isIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
 import type { OrganizationEditV1 } from '../../packages/api-v1/src/organization/index.js'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import {
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
@@ -24,6 +25,31 @@ import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
 const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
 const TEST_INGRESS = 'ingress:test' as IngressId
+const SQLITE_VERSION = process.versions['sqlite'] ?? 'unknown'
+
+async function withOrgEvidence(
+  spec: { readonly testId: string; readonly expected: string; readonly notes: string },
+  run: () => Promise<Record<string, unknown>>,
+): Promise<void> {
+  let actual: Record<string, unknown> = {}
+  let passed = false
+  try {
+    actual = await run()
+    passed = true
+  } finally {
+    writeProbeEvidence({
+      requirement: 'R02',
+      testId: spec.testId,
+      status: passed ? 'PASS' : 'FAIL',
+      mode: 'deterministic',
+      command: 'corepack pnpm@11.28.5 test:contract',
+      versions: { node: process.version, sqlite: SQLITE_VERSION },
+      expected: spec.expected,
+      actual: passed ? actual : { failed: true },
+      notes: spec.notes,
+    })
+  }
+}
 
 function setupOrg(clock: () => number = () => 10_000) {
   const db = openOrganizationDb(':memory:')
@@ -38,7 +64,14 @@ function setupOrg(clock: () => number = () => 10_000) {
 
 describe('ORG-01..03: @conductable/organization public v1 contract', () => {
   it('ORG-03: creates default personal org, pages with cursors, uses ISO timestamps, canonicalizes JSON idempotency, and creates 0600 DBs', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'conductable-org-mode-'))
+    await withOrgEvidence(
+      {
+        testId: 'ORG-03',
+        expected: 'default personal org, cursor paging, ISO timestamps, canonical JSON idempotency, 0600 DBs, typed v1 storage error mapping',
+        notes: 'Deterministic contract suite for @conductable/organization (ORG-03).',
+      },
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'conductable-org-mode-'))
     const filePath = join(dir, 'org.sqlite')
     const fileDb = openOrganizationDb(filePath)
     try {
@@ -143,13 +176,24 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       const auditPage = unwrapOk(await owner.query('audit', {}))
       expect(auditPage.items.length).toBeGreaterThanOrEqual(1)
       expect(isIsoTimestamp(auditPage.items[0]?.at)).toBe(true)
+
+      return { auditEntries: auditPage.items.length, defaultPersonalOrg: true, dbMode: '0600' }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('ORG-01: keeps stable participant across session replacement while invalidating old binding epoch and ending subscriptions', async () => {
-    const { db, access, runtime } = setupOrg()
+    await withOrgEvidence(
+      {
+        testId: 'ORG-01',
+        expected: 'stable participant across session replacement, old epoch invalidated, subscriptions ended, new epoch authorized',
+        notes: 'Deterministic contract suite for @conductable/organization (ORG-01).',
+      },
+      async () => {
+        const { db, access, runtime } = setupOrg()
     try {
       const tokens = new Map<string, { endpointRef: string; epoch: number }>()
       access.register('ingress', {
@@ -234,13 +278,24 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       expect(
         unwrapOk(await leadClient2.organization.query('explainAuthority', { action: 'messaging.send', scopeId: 's_proj' })).allowed,
       ).toBe(true)
+
+      return { neverBoundCode: 'NOT_FOUND', replacedCode: 'FORBIDDEN', newEpochAuthorized: true }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('ORG-02: supports N-level acyclic management (>= 5 depth), rejects cycles, allows cross-group membership, and filters report recipients', async () => {
-    const { db, access } = setupOrg()
+    await withOrgEvidence(
+      {
+        testId: 'ORG-02',
+        expected: 'N-level acyclic management (>=5 depth), cycle rejection, cross-group membership, report recipient filtering',
+        notes: 'Deterministic contract suite for @conductable/organization (ORG-02).',
+      },
+      async () => {
+        const { db, access } = setupOrg()
     try {
       const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
       const depth = 5
@@ -326,9 +381,13 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         }),
       )
       expect(secRoute.recipients).toEqual([DEFAULT_OWNER_PARTICIPANT_ID])
+
+      return { managementDepthTested: 5, cycleRejected: true, securityRouteRecipients: secRoute.recipients }
     } finally {
       db.close()
     }
+      },
+    )
   })
 
   it('m4 & migration: maps BEGIN IMMEDIATE lock + public read errors, and migrates pre-PR user_version=1 DB with verified backup', async () => {
