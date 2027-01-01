@@ -1,20 +1,128 @@
 /**
- * @conductable/coordination — DSH (Cordis) plugin entry.
+ * @conductable/coordination — DSH (Cordis) plugin entry (R04; ADR-0005, ADR-0007, ADR-0010).
  *
- * W0 scaffold: this plugin activates and registers nothing. Implementation belongs to W4
- * (R04,R05). Do not report any capability of this package as PASS until real-host evidence exists.
- *
- * Rules (AGENTS.md, docs/architecture.md):
- * - Import conductable contracts only from '@conductable/api-v1' (and its declared subpaths).
- * - Resolve other conductable services at runtime through `inject`, never by importing their packages.
- * - Use only documented DSH/Cordis services for the pinned host version.
+ * Provides `CoordinationRegistryV1` under `conductableCoordinationV1`, registers the bound
+ * coordination view provider on `conductableAccessV1` when present, and registers the synchronous
+ * terminal-task authority fence on `conductableOrganizationV1` via `register('policy', ...)`.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { ACCESS_SERVICE_KEY, type AccessServiceV1 } from '@conductable/api-v1/access'
+import { COORDINATION_SERVICE_KEY, type CoordinationRegistryV1 } from '@conductable/api-v1/coordination'
+import { ORGANIZATION_SERVICE_KEY, type OrganizationRegistryV1 } from '@conductable/api-v1/organization'
+import type { ParticipantId } from '@conductable/api-v1/organization'
+import {
+  CoordinationRepository,
+  type CoordinationOutboxRow,
+  type LedgerContext,
+  type RestartReconcileOptions,
+  type RestartReconcileSummary,
+} from './domain/repository.js'
+import {
+  TERMINAL_TASK_FENCE_POLICY_ID,
+  createTerminalTaskFencePolicy,
+} from './domain/terminal-fence-policy.js'
+import {
+  CoordinationError,
+  openCoordinationDb,
+  resolveCoordinationDbPath,
+  type JournalMode,
+} from './infra/sqlite.js'
+import {
+  createCoordinationRuntime,
+  type CoordinationRuntime,
+  type CoordinationRuntimeOptions,
+  type DeliverTaskReportFn,
+  type IssueTaskGrantFn,
+  type RevokeTaskGrantFn,
+} from './public/service.js'
 
+/** Cordis plugin name for `@conductable/coordination`. */
 export const name = 'conductable-coordination'
 
-export function apply(_ctx: Context): void {
-  // Full Cordis facade composition wires Task + Decision slices together once api-v1 lands.
+/** Optional host service injections for bound view and terminal-task authority fence registration. */
+export const inject = {
+  [ACCESS_SERVICE_KEY]: { required: false },
+  [ORGANIZATION_SERVICE_KEY]: { required: false },
+} as const
+
+/** Optional plugin configuration (explicit `dbPath` overrides the profile-scoped default). */
+export interface CoordinationPluginConfig {
+  readonly dbPath?: string
+  readonly journalMode?: JournalMode
+  readonly standaloneOwnerId?: ParticipantId
+  readonly issueTaskGrant?: IssueTaskGrantFn
+  readonly revokeTaskGrant?: RevokeTaskGrantFn
+  readonly deliverTaskReport?: DeliverTaskReportFn
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    conductableCoordinationV1: CoordinationRegistryV1
+  }
+}
+
+/** Activates `@conductable/coordination` inside a Cordis host and registers cleanup on dispose. */
+export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
+  const dbPath = resolveCoordinationDbPath(ctx, config?.dbPath)
+  const db = openCoordinationDb(dbPath, config?.journalMode ?? 'WAL')
+  try {
+    let publishEvents: ((events: Parameters<CoordinationRuntime['publishEvents']>[0]) => void) | undefined
+    const repository = new CoordinationRepository(db, (events) => publishEvents?.(events))
+    const runtime = createCoordinationRuntime({
+      repository,
+      ...(config?.standaloneOwnerId ? { standaloneOwnerId: config.standaloneOwnerId } : {}),
+      ...(config?.issueTaskGrant ? { issueTaskGrant: config.issueTaskGrant } : {}),
+      ...(config?.revokeTaskGrant ? { revokeTaskGrant: config.revokeTaskGrant } : {}),
+      ...(config?.deliverTaskReport ? { deliverTaskReport: config.deliverTaskReport } : {}),
+    })
+    publishEvents = runtime.publishEvents
+
+    const services = ctx as unknown as {
+      [ACCESS_SERVICE_KEY]?: AccessServiceV1
+      [ORGANIZATION_SERVICE_KEY]?: OrganizationRegistryV1
+      provide?: (key: string, value: unknown) => void
+    }
+    services.provide?.(COORDINATION_SERVICE_KEY, runtime.registry)
+
+    const disposers: Array<() => void> = []
+    const orgRegistry = services[ORGANIZATION_SERVICE_KEY]
+    if (orgRegistry) {
+      disposers.push(orgRegistry.register('policy', runtime.terminalFencePolicy))
+    }
+    const accessService = services[ACCESS_SERVICE_KEY]
+    if (accessService) {
+      disposers.push(accessService.register('view', runtime.viewProvider))
+    }
+
+    ctx.effect(() => () => {
+      for (const dispose of disposers) dispose()
+      runtime.dispose()
+      db.close()
+    })
+  } catch (err) {
+    db.close()
+    throw err
+  }
+}
+
+export {
+  CoordinationError,
+  CoordinationRepository,
+  TERMINAL_TASK_FENCE_POLICY_ID,
+  createCoordinationRuntime,
+  createTerminalTaskFencePolicy,
+  openCoordinationDb,
+  resolveCoordinationDbPath,
+  type CoordinationOutboxRow,
+  type CoordinationRuntime,
+  type CoordinationRuntimeOptions,
+  type DeliverTaskReportFn,
+  type IssueTaskGrantFn,
+  type JournalMode,
+  type LedgerContext,
+  type RestartReconcileOptions,
+  type RestartReconcileSummary,
+  type RevokeTaskGrantFn,
 }
 
 export {
