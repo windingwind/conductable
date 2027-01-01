@@ -2,15 +2,18 @@
  * Preflight, credential-isolation, and trace-contract helpers for the real three-harness ring
  * probe (`MSG-03`, R03: DSH <-> Codex <-> Claude via `@conductable/agent-tools` without conductor).
  *
- * Strictly enforces credential isolation (never reads or copies `~/.dsh`, `~/.codex`, or
- * `~/.claude`) and verifies usable auth configuration in each isolated home before marking any
- * harness ready, so missing or empty fixtures always record `NOT_VERIFIED`, never `PASS`.
+ * Strictly enforces credential isolation: `~/.codex` and `~/.claude` are always rejected with
+ * `HarnessIsolationError`, while `CONDUCTABLE_TEST_DSH_HOME` is read strictly as a read-only
+ * `.credentials.yaml` source (copied `0600` into a disposable `artifacts/tmp/` host deleted in
+ * `finally`; see `docs/assumptions/L9.md` `A-L9-06`). Verifies usable auth configuration before
+ * marking any harness ready, so missing or empty fixtures always record `NOT_VERIFIED`, never `PASS`.
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import {
+  resolveCanonicalPath,
   resolveIsolatedHarnessHome,
   writeMissingCredentialsEvidence,
   writeProbeEvidence,
@@ -96,6 +99,7 @@ function hasAnyField(obj: Record<string, unknown> | null, keys: readonly string[
 }
 
 const DSH_PROVIDER_SECTIONS = ['deepseek-account', 'deepseek', 'anthropic', 'openai', 'openrouter'] as const
+const DSH_DRIVER_RECORD_TYPES = new Set(['deepseek-account-platform', 'deepseek-account'])
 const DSH_CREDENTIAL_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'apiKey', 'api_key', 'token'] as const
 const CLAUDE_OAUTH_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token'] as const
 const CLAUDE_TOP_LEVEL_FIELDS = ['accessToken', 'access_token', 'oauthToken', 'apiKey', 'api_key', 'sessionKey'] as const
@@ -139,6 +143,20 @@ function hasUsableDshCredentials(homeDir: string): boolean {
       if (hasAnyField(asRecord(root[section]), DSH_CREDENTIAL_FIELDS)) return true
       if (hasAnyField(asRecord(providers?.[section]), DSH_CREDENTIAL_FIELDS)) return true
     }
+    // DSH 0.4.x stores account tokens under `records["<recordType>/<account>"].payload.{token,...}`.
+    // Match exact record types usable by the live DSH driver (`deepseek-account`), never arbitrary prefixes.
+    const records = asRecord(root['records'])
+    if (records) {
+      for (const [key, entry] of Object.entries(records)) {
+        const slashIdx = key.indexOf('/')
+        if (slashIdx <= 0) continue
+        const recordType = key.slice(0, slashIdx)
+        if (!DSH_DRIVER_RECORD_TYPES.has(recordType)) continue
+        const rec = asRecord(entry)
+        const payload = asRecord(rec?.['payload'])
+        if (hasAnyField(payload, DSH_CREDENTIAL_FIELDS)) return true
+      }
+    }
     return false
   } catch {
     // Unreadable or malformed YAML credential file is treated as unusable.
@@ -164,37 +182,44 @@ function hasUsableClaudeHomeAuth(homeDir: string): boolean {
 }
 
 function checkCodexLoggedIn(codexHome: string): boolean {
-  try {
-    const out = execFileSync('codex', ['login', 'status'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        HOME: process.env.HOME ?? codexHome,
-        CODEX_HOME: codexHome,
-      },
-    })
-    return /logged in/i.test(out)
-  } catch {
-    // Non-zero exit indicates the isolated CODEX_HOME is not logged in.
-    return false
-  }
+  const result = spawnSync('codex', ['login', 'status'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 10_000,
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: process.env.HOME ?? codexHome,
+      CODEX_HOME: codexHome,
+    },
+  })
+  if (result.status !== 0) return false
+  const combined = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+  return /logged in/i.test(combined)
 }
 
 function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
+  const rawHome = env['CONDUCTABLE_TEST_DSH_HOME']?.trim()
   const dshCli =
     env.DSH_CLI ?? '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
   const version = existsSync(dshCli) ? runVersion(dshCli, ['--version']) : null
-  if (!home.ok) {
-    return { harness: 'dsh', ready: false, homeDir: null, cliVersion: version, reason: home.reason }
-  }
-  if (!hasUsableDshCredentials(home.homeDir)) {
+  if (!rawHome) {
     return {
       harness: 'dsh',
       ready: false,
-      homeDir: home.homeDir,
+      homeDir: null,
+      cliVersion: version,
+      reason: 'CONDUCTABLE_TEST_DSH_HOME is not set; DSH credentials source is required.',
+    }
+  }
+  // CONDUCTABLE_TEST_DSH_HOME is used strictly as a read-only .credentials.yaml source (A-L9-06):
+  // live sessions copy .credentials.yaml (0600) into a disposable artifacts/tmp/ DSH_HOME and
+  // never boot or write inside CONDUCTABLE_TEST_DSH_HOME.
+  const homeDir = resolveCanonicalPath(rawHome)
+  if (!hasUsableDshCredentials(homeDir)) {
+    return {
+      harness: 'dsh',
+      ready: false,
+      homeDir,
       cliVersion: version,
       reason: 'CONDUCTABLE_TEST_DSH_HOME/.credentials.yaml is missing or contains no credential entries.',
     }
@@ -202,7 +227,7 @@ function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
   return {
     harness: 'dsh',
     ready: Boolean(version),
-    homeDir: home.homeDir,
+    homeDir,
     cliVersion: version,
     reason: version ? null : 'DSH CLI not found',
   }
@@ -279,8 +304,8 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
 export async function checkRingPreflight(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<RingPreflightReport> {
-  // Validate all configured harness home paths before spawning any version probe subprocess.
-  resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
+  // Validate Codex and Claude home isolation before spawning any version probe subprocess.
+  // (CONDUCTABLE_TEST_DSH_HOME is used strictly as a read-only .credentials.yaml source; A-L9-06.)
   resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', env)
   resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
 
