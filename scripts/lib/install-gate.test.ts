@@ -8,14 +8,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  InstallGateError,
   PINNED_DSH_TEAM_ID,
   PINNED_DSH_VERSION,
   assertIsolatedDesktopPaths,
   assertPathContainedIn,
   buildDesktopLaunchSpec,
   captureDirFreshness,
+  formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  readIsolatedFile,
   restoreProfileSnapshot,
   sanitizeDiagnostic,
   seedUserProfileData,
@@ -24,6 +27,7 @@ import {
   verifyInstalledPluginIds,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
+  writeIsolatedFile,
 } from './install-gate.mjs'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -203,14 +207,64 @@ describe('fresh per-boot activity, plugin-ID verification, WAL rollback, and san
     })
   })
 
-  it('redacts absolute paths and token-like strings from diagnostics', () => {
-    const raw = 'Failed at /tmp/install-review-canary/Missing.app with Bearer secret_tok_12345 and sk-testcanary987654321'
-    const clean = sanitizeDiagnostic(raw, ['/tmp/install-review-canary/Missing.app'])
-    expect(clean).not.toContain('/tmp/install-review-canary')
-    expect(clean).not.toContain('secret_tok_12345')
-    expect(clean).not.toContain('sk-testcanary987654321')
-    expect(clean).toContain('<redacted-path>')
-    expect(clean).toContain('<redacted-token>')
+  it('redacts absolute paths (including spaces) and case-insensitive Bearer/Basic Authorization headers', () => {
+    const raw = 'Failed at /tmp/install canary dir/Missing.app with Authorization: bearer syntheticTokenOnly12345 and Authorization: Basic dXNlcjpwYXNz'
+    const clean = sanitizeDiagnostic(raw)
+    expect(clean).not.toContain('/tmp/install canary dir')
+    expect(clean).not.toContain('syntheticTokenOnly12345')
+    expect(clean).not.toContain('dXNlcjpwYXNz')
+
+    const rawErr = new Error('Authorization: bearer syntheticTokenOnly12345 at /tmp/private space/file')
+    const formatted = formatFailureDiagnostic(rawErr, 'verify-desktop-app')
+    expect(formatted).toBe('verify-desktop-app:UNEXPECTED_ERROR')
+    expect(formatted).not.toContain('syntheticTokenOnly12345')
+    expect(formatted).not.toContain('private space')
+
+    const structured = formatFailureDiagnostic(new InstallGateError('dsh-cli', 'DSH_CLI_FAILED', 'subcommand=plugin exit=1'))
+    expect(structured).toBe('dsh-cli:DSH_CLI_FAILED (subcommand=plugin exit=1)')
+  })
+
+  it('rejects symlinked leaf cordis.patch.yml and symlinked snapshot destination without mutating outside bytes', () => {
+    const outsideDir = makeTempDir('install-gate-leaf-outside-')
+    const outsideFile = join(outsideDir, 'owner-patch.yml')
+    writeFileSync(outsideFile, 'ORIGINAL_OWNER_BYTES', 'utf8')
+
+    const workDir = makeTempDir('install-gate-leaf-work-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(profileDir, { recursive: true })
+    const leafLink = join(profileDir, 'cordis.patch.yml')
+    symlinkSync(outsideFile, leafLink)
+
+    expect(() => writeIsolatedFile(leafLink, '# overwritten\n', workDir, 'cordis.patch.yml')).toThrow(/must be inside workDir/i)
+    expect(() => readIsolatedFile(leafLink, workDir, 'cordis.patch.yml')).toThrow(/must be inside workDir/i)
+    expect(readFileSync(outsideFile, 'utf8')).toBe('ORIGINAL_OWNER_BYTES')
+
+    // Now test symlinked snapshot destination leaving outside bytes intact
+    rmSync(leafLink)
+    writeFileSync(leafLink, '# safe local patch\n', 'utf8')
+    mkdirSync(join(snapshotDir, 'files'), { recursive: true })
+    symlinkSync(outsideFile, join(snapshotDir, 'files', 'cordis.patch.yml'))
+    expect(() => snapshotProfileState({ profileDir, snapshotDir, workDir })).toThrow(/must be inside workDir/i)
+    expect(readFileSync(outsideFile, 'utf8')).toBe('ORIGINAL_OWNER_BYTES')
+  })
+
+  it('treats a stale preexisting profile lock with userData-only writes as no fresh DSH_HOME activity', () => {
+    const workDir = makeTempDir('install-gate-stale-lock-')
+    const dshHome = join(workDir, 'dsh-home')
+    const userDataDir = join(workDir, 'user-data')
+    const lockPath = join(dshHome, 'profiles', 'desktop', 'lock')
+    mkdirSync(join(dshHome, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(userDataDir, { recursive: true })
+    writeFileSync(lockPath, 'stale-lock', 'utf8')
+
+    const beforeDsh = captureDirFreshness(dshHome)
+    const beforeUserData = captureDirFreshness(userDataDir)
+
+    // Stub writes only to userDataDir, leaving stale lock untouched
+    writeFileSync(join(userDataDir, 'cache.bin'), 'fresh-cache', 'utf8')
+    expect(hasFreshActivity(userDataDir, beforeUserData)).toBe(true)
+    expect(hasFreshActivity(dshHome, beforeDsh)).toBe(false)
   })
 })
 

@@ -16,18 +16,21 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { writeEvidence } from './lib/evidence.mjs'
 import {
+  InstallGateError,
   buildDesktopLaunchSpec,
   captureDirFreshness,
+  formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  readIsolatedFile,
   restoreProfileSnapshot,
-  sanitizeDiagnostic,
   seedUserProfileData,
   snapshotProfileState,
   verifyEffectiveIsolation,
   verifyInstalledPluginIds,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
+  writeIsolatedFile,
 } from './lib/install-gate.mjs'
 
 const execFileAsync = promisify(execFile)
@@ -124,6 +127,7 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
     doc.versions[pkgJson.version] = { ...pkgJson, _tarballFile: filename, _shasum: shasum, _integrity: integrity }
   }
 
+  const generatedUpgradeArtifacts = []
   for (const entry of manifest.packages) {
     const basePath = join(packagesDir, entry.file)
     const basePkg = readTarballPackageJson(basePath, scratchDir)
@@ -133,6 +137,13 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
     const upgPath = join(upgradeDir, upgFile)
     const upgPkg = rewriteTarballVersion(basePath, upgPath, BASE_VERSION, UPGRADE_VERSION, scratchDir)
     registerVersion(upgPkg, upgPath, upgFile)
+    generatedUpgradeArtifacts.push({
+      name: upgPkg.name,
+      version: upgPkg.version,
+      file: upgFile,
+      sha256: createHash('sha256').update(tarballs.get(upgFile)).digest('hex'),
+      generated: true,
+    })
   }
 
   const server = createServer((req, res) => {
@@ -170,18 +181,24 @@ async function startStagingRegistry(packagesDir, manifest, scratchDir) {
   const port = server.address().port
   return {
     url: `http://127.0.0.1:${port}`,
+    generatedUpgradeArtifacts,
     close: () => new Promise((resolvePromise) => server.close(resolvePromise)),
   }
 }
 
 async function runDsh(dshCli, env, args, timeoutMs = 120_000) {
-  const { stdout, stderr } = await execFileAsync(dshCli, args, {
-    env,
-    timeout: timeoutMs,
-    maxBuffer: 10 * 1024 * 1024,
-    encoding: 'utf8',
-  })
-  return { stdout, stderr }
+  try {
+    const { stdout, stderr } = await execFileAsync(dshCli, args, {
+      env,
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+      encoding: 'utf8',
+    })
+    return { stdout, stderr }
+  } catch (err) {
+    const exitCode = typeof err?.code === 'number' ? err.code : 'unknown'
+    throw new InstallGateError('dsh-cli', 'DSH_CLI_FAILED', `subcommand=${args[0] ?? 'unknown'} exit=${exitCode}`)
+  }
 }
 
 function stopProcessGroup(child) {
@@ -253,23 +270,27 @@ async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir,
     let freshDshHome = false
     while (Date.now() < activityDeadline) {
       if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`Packaged Desktop exited shortly after ready (code=${child.exitCode}, signal=${child.signalCode})`)
+        throw new InstallGateError('desktop-boot', 'DESKTOP_EXITED_EARLY', `code=${child.exitCode} signal=${child.signalCode}`)
       }
       freshUserData = hasFreshActivity(userDataDir, beforeUserData)
-      freshDshHome = existsSync(join(profileDir, 'lock')) || hasFreshActivity(dshHome, beforeDshHome)
+      freshDshHome = hasFreshActivity(dshHome, beforeDshHome)
       if (freshUserData && freshDshHome) break
       await new Promise((r) => setTimeout(r, 250))
     }
+    await new Promise((r) => setTimeout(r, 1_500))
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new InstallGateError('desktop-boot', 'DESKTOP_EXITED_EARLY', `code=${child.exitCode} signal=${child.signalCode}`)
+    }
     if (pendingWarnings.length > 0) {
-      throw new Error(`Unresolved Cordis service warnings during Desktop boot: ${pendingWarnings.length}`)
+      throw new InstallGateError('desktop-boot', 'UNRESOLVED_SERVICE_WARNINGS', `count=${pendingWarnings.length}`)
     }
     if (!freshUserData || !freshDshHome) {
-      throw new Error(`Packaged Desktop boot lacked fresh per-boot activity (freshUserData=${freshUserData}, freshDshHome=${freshDshHome})`)
+      throw new InstallGateError('desktop-boot', 'NO_FRESH_ACTIVITY', `freshUserData=${freshUserData} freshDshHome=${freshDshHome}`)
     }
     const afterLogs = existsSync(logsDir)
       ? readdirSync(logsDir).filter((f) => f.startsWith('startup-') && !beforeLogs.has(f))
       : []
-    if (afterLogs.length > 0) throw new Error(`Fatal startup logs emitted: ${afterLogs.join(', ')}`)
+    if (afterLogs.length > 0) throw new InstallGateError('desktop-boot', 'FATAL_STARTUP_LOGS', `count=${afterLogs.length}`)
     return { devToolsReady: Boolean(devToolsUrl), freshUserData, freshDshHome, durationMs: Date.now() - startedAt }
   } finally {
     lines.close()
@@ -290,15 +311,15 @@ function detectPnpmVersion() {
   return execFileSync('corepack', ['pnpm', '--version'], { encoding: 'utf8' }).trim()
 }
 
-function writeUserPatchMarker(profileDir, marker) {
+function writeUserPatchMarker(profileDir, workDir, marker) {
   const patchPath = join(profileDir, 'cordis.patch.yml')
-  const existing = existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : ''
-  writeFileSync(patchPath, `${marker}\n${existing}`, 'utf8')
+  const existing = existsSync(patchPath) ? readIsolatedFile(patchPath, workDir, 'cordis.patch.yml') : ''
+  writeIsolatedFile(patchPath, `${marker}\n${existing}`, workDir, 'cordis.patch.yml')
 }
 
-function hasUserPatchMarker(profileDir, marker) {
+function hasUserPatchMarker(profileDir, workDir, marker) {
   const patchPath = join(profileDir, 'cordis.patch.yml')
-  return existsSync(patchPath) && readFileSync(patchPath, 'utf8').includes(marker)
+  return existsSync(patchPath) && readIsolatedFile(patchPath, workDir, 'cordis.patch.yml').includes(marker)
 }
 
 async function main() {
@@ -336,12 +357,13 @@ async function main() {
 
   const trace = []
   let registry = null
-  const sensitivePaths = [appPath, workDir, dshHome, userDataDir, packagesDir]
+  let currentStage = 'verify-desktop-app'
   try {
     const t0 = Date.now()
     const desktopApp = verifyPackagedDesktopApp(appPath)
     trace.push({ step: 'verify-desktop-app', version: desktopApp.version, teamId: desktopApp.teamId, durationMs: Date.now() - t0 })
 
+    currentStage = 'pack'
     const tPack = Date.now()
     if (packagesArgIdx < 0) {
       execFileSync(process.execPath, [join(REPO_ROOT, 'scripts', 'pack-all.mjs'), `install-01-${stamp}`], {
@@ -353,8 +375,9 @@ async function main() {
     const verifiedArtifacts = packManifest.packages.map((p) => ({ name: p.name, version: p.version, file: p.file, sha256: p.sha256 }))
     trace.push({ step: 'pack', packageCount: verifiedArtifacts.length, sha256Verified: true, durationMs: Date.now() - tPack })
 
+    currentStage = 'staging-registry'
     registry = await startStagingRegistry(packagesDir, packManifest, workDir)
-    writeFileSync(npmrcPath, `@conductable:registry=${registry.url}\n`, 'utf8')
+    writeIsolatedFile(npmrcPath, `@conductable:registry=${registry.url}\n`, workDir, 'staging.npmrc')
     const env = buildIsolatedEnv(dshHome, npmrcPath)
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
 
@@ -362,6 +385,7 @@ async function main() {
     const pnpmVersion = detectPnpmVersion()
 
     // 0. First-launch packaged Desktop once to initialize the clean `desktop` profile
+    currentStage = 'init-desktop-profile'
     const initBoot = await bootDesktopAndVerify({
       executable: desktopApp.executable,
       workDir,
@@ -374,79 +398,84 @@ async function main() {
     trace.push({ step: 'init-desktop-profile', ...initBoot })
 
     // 1. Clean install of @conductable/bundle@0.0.0 + independent @conductable/example-provider@0.0.0
+    currentStage = 'install-and-seed'
     const tInstall = Date.now()
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${BASE_VERSION}`])
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
     const basePlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
-    if (!basePlugins.ok) throw new Error(`Missing plugin IDs after base install: ${basePlugins.missing.join(', ')}`)
+    if (!basePlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', basePlugins.missing.join(','))
     const baseBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const baseExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
     if (baseBundleVer !== BASE_VERSION || baseExVer !== BASE_VERSION) {
-      throw new Error(`Base install version mismatch: bundle=${baseBundleVer}, example=${baseExVer}`)
+      throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${baseBundleVer} example=${baseExVer}`)
     }
     const bootBase = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, profileDir, env })
     seedUserProfileData({ profileDir, workDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
-    writeUserPatchMarker(profileDir, USER_PATCH_MARKER)
+    writeUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
     const snap = snapshotProfileState({ profileDir, snapshotDir, workDir })
     trace.push({ step: 'install-and-seed', bundleVersion: baseBundleVer, exampleVersion: baseExVer, ...bootBase, snapshottedFiles: snap.files.length, durationMs: Date.now() - tInstall })
 
     // 2. Upgrade @conductable/bundle 0.0.0 -> 0.0.1 while holding @conductable/example-provider@0.0.0 frozen
+    currentStage = 'upgrade-with-frozen-example'
     const tUpgrade = Date.now()
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${UPGRADE_VERSION}`])
     const upgBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
     const frozenExVer = readInstalledVersion(dshHome, PROFILE, '@conductable/example-provider')
     if (upgBundleVer !== UPGRADE_VERSION || frozenExVer !== BASE_VERSION) {
-      throw new Error(`Upgrade version mismatch: bundle=${upgBundleVer}, frozenExample=${frozenExVer}`)
+      throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${upgBundleVer} frozenExample=${frozenExVer}`)
     }
     const upgPlugins = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
-    if (!upgPlugins.ok) throw new Error(`Missing plugin IDs after upgrade: ${upgPlugins.missing.join(', ')}`)
+    if (!upgPlugins.ok) throw new InstallGateError(currentStage, 'MISSING_PLUGIN_IDS', upgPlugins.missing.join(','))
     const bootUpg = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, profileDir, env })
     const upgData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
-    const upgPatchPreserved = hasUserPatchMarker(profileDir, USER_PATCH_MARKER)
+    const upgPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
     if (!upgData.ok || !upgPatchPreserved) {
-      throw new Error(`Seeded user data/patch did not survive upgrade (data=${upgData.ok}, patch=${upgPatchPreserved})`)
+      throw new InstallGateError(currentStage, 'USER_DATA_LOST', `data=${upgData.ok} patch=${upgPatchPreserved}`)
     }
     trace.push({ step: 'upgrade-with-frozen-example', bundleVersion: upgBundleVer, frozenExampleVersion: frozenExVer, ...bootUpg, userDataSurvived: upgData.ok, userPatchPreserved: upgPatchPreserved, durationMs: Date.now() - tUpgrade })
 
     // 3. Simulate post-upgrade mutation, then rollback @conductable/bundle 0.0.1 -> 0.0.0 + snapshot restore
+    currentStage = 'rollback'
     const tRollback = Date.now()
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
     seedUserProfileData({ profileDir, workDir, markerKey: SEED_KEY, markerValue: SEED_MUTATED_VALUE })
-    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# mutated-post-upgrade\n', 'utf8')
+    writeIsolatedFile(join(profileDir, 'cordis.patch.yml'), '# mutated-post-upgrade\n', workDir, 'cordis.patch.yml')
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/bundle@${BASE_VERSION}`])
     restoreProfileSnapshot({ profileDir, snapshotDir, workDir })
     const rbBundleVer = readInstalledVersion(dshHome, PROFILE, '@conductable/bundle')
-    if (rbBundleVer !== BASE_VERSION) throw new Error(`Rollback version mismatch: bundle=${rbBundleVer}`)
+    if (rbBundleVer !== BASE_VERSION) throw new InstallGateError(currentStage, 'VERSION_MISMATCH', `bundle=${rbBundleVer}`)
     const bootRb = await bootDesktopAndVerify({ executable: desktopApp.executable, workDir, dshHome, userDataDir, profileDir, env })
     const rbData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
-    const rbPatchRestored = hasUserPatchMarker(profileDir, USER_PATCH_MARKER)
+    const rbPatchRestored = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
     if (!rbData.ok || !rbPatchRestored) {
-      throw new Error(`Rollback did not restore pre-upgrade state (data=${rbData.ok}, patch=${rbPatchRestored})`)
+      throw new InstallGateError(currentStage, 'ROLLBACK_STATE_MISMATCH', `data=${rbData.ok} patch=${rbPatchRestored}`)
     }
     trace.push({ step: 'rollback', bundleVersion: rbBundleVer, ...bootRb, userDataRestored: rbData.ok, userPatchRestored: rbPatchRestored, durationMs: Date.now() - tRollback })
 
     // 4. Uninstall and reinstall independent example plugin, re-verifying plugin IDs & user data after reinstall
+    currentStage = 'uninstall-reinstall'
     const tUninstall = Date.now()
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'remove', '@conductable/example-provider'])
     const removedCheck = verifyInstalledPluginIds(profileDir, [EXAMPLE_PLUGIN_ID])
-    if (removedCheck.ok) throw new Error('conductable-example-provider still present after remove')
+    if (removedCheck.ok) throw new InstallGateError(currentStage, 'REMOVE_FAILED', EXAMPLE_PLUGIN_ID)
     const bundleStillPresent = verifyInstalledPluginIds(profileDir, BUNDLE_PLUGIN_IDS)
-    if (!bundleStillPresent.ok) throw new Error(`Bundle plugin IDs missing after example remove: ${bundleStillPresent.missing.join(', ')}`)
+    if (!bundleStillPresent.ok) throw new InstallGateError(currentStage, 'BUNDLE_DISTURBED', bundleStillPresent.missing.join(','))
     const afterRemoveData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
-    if (!afterRemoveData.ok) throw new Error('Uninstalling example plugin disturbed seeded user data')
+    if (!afterRemoveData.ok) throw new InstallGateError(currentStage, 'USER_DATA_DISTURBED', 'after-remove')
 
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
     const readdedCheck = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
-    if (!readdedCheck.ok) throw new Error(`Plugin IDs missing after reinstall: ${readdedCheck.missing.join(', ')}`)
+    if (!readdedCheck.ok) throw new InstallGateError(currentStage, 'REINSTALL_FAILED', readdedCheck.missing.join(','))
     const afterReinstallData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
-    if (!afterReinstallData.ok) throw new Error('Reinstalling example plugin disturbed seeded user data')
+    if (!afterReinstallData.ok) throw new InstallGateError(currentStage, 'USER_DATA_DISTURBED', 'after-reinstall')
     trace.push({ step: 'uninstall-reinstall', exampleReinstalled: true, userDataIntactAfterRemove: afterRemoveData.ok, userDataIntactAfterReinstall: afterReinstallData.ok, durationMs: Date.now() - tUninstall })
 
     // Aggregate INSTALL-01 stays NOT_VERIFIED until remaining ADR-0014 slices land
     const remainingChecks = [
-      'real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)',
+      'runtime activation readiness and effective Cordis plugin configuration beyond observed file activity and cordis.patch.yml declarations (ADR-0014 §1)',
+      'actual user config key override preservation and real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)',
       'negative engines.dsh and installable runtime ProviderRegistrationV1.apiRange refusal fixtures (ADR-0014 §2, Slice 2)',
     ]
     const { dir } = writeEvidence({
@@ -469,30 +498,31 @@ async function main() {
       },
       actual: {
         slice1ChecksPassed: true,
+        slice1Scope: 'packaged .app signature/version, dual-path isolation, fresh per-boot file activity, declared plugin IDs, seed SQLite + patch comment snapshot/rollback, frozen example upgrade',
         remainingChecks,
         isolationRoots: { dshHome: '<isolated-run>/dsh-home', userDataDir: '<isolated-run>/user-data', profile: PROFILE },
         artifacts: verifiedArtifacts,
+        generatedUpgradeArtifacts: registry.generatedUpgradeArtifacts,
         steps: trace,
       },
       trace,
-      notes: `ADR-0014 Slice 1 checks passed on real packaged DSH Desktop; aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
+      notes: `ADR-0014 Slice 1 checks (observed file activity and declared manifests) passed on real packaged DSH Desktop; aggregate INSTALL-01 remains NOT_VERIFIED pending: ${remainingChecks.join('; ')}.`,
     })
     console.log(`[test:install] NOT_VERIFIED (Slice 1 checks passed). Evidence: ${dir}`)
     process.exitCode = 3
   } catch (err) {
-    const rawMessage = err instanceof Error ? err.message : String(err)
-    const safeMessage = sanitizeDiagnostic(rawMessage, sensitivePaths)
+    const safeDiagnostic = formatFailureDiagnostic(err, currentStage)
     const { dir } = writeEvidence({
       requirement: 'R08',
       test: 'INSTALL-01',
       status: 'FAIL',
       mode: 'real',
       command,
-      actual: { error: safeMessage, steps: trace },
+      actual: { error: safeDiagnostic, stage: currentStage, steps: trace },
       trace,
-      notes: `INSTALL-01 failed: ${safeMessage}`,
+      notes: `INSTALL-01 failed at ${safeDiagnostic}`,
     })
-    console.error(`[test:install] FAIL: ${safeMessage}\nEvidence: ${dir}`)
+    console.error(`[test:install] FAIL: ${safeDiagnostic}\nEvidence: ${dir}`)
     process.exitCode = 1
   } finally {
     if (registry) await registry.close()

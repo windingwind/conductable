@@ -28,6 +28,65 @@ export const PINNED_DSH_VERSION = '0.4.1-alpha.1'
 /** Pinned Apple Developer ID TeamIdentifier for official DeepSeek Harness Desktop builds. */
 export const PINNED_DSH_TEAM_ID = 'NAN929V4UM'
 
+/** Structured, allowlisted failure error so raw child stderr/paths never leak into evidence. */
+export class InstallGateError extends Error {
+  /**
+   * @param {string} stage
+   * @param {string} code
+   * @param {string} summary
+   */
+  constructor(stage, code, summary) {
+    super(`[${stage}] ${code}: ${summary}`)
+    this.name = 'InstallGateError'
+    this.stage = stage
+    this.code = code
+    this.summary = summary
+  }
+}
+
+/**
+ * Formats an error into a safe, allowlisted diagnostic string for evidence manifests.
+ * Known `InstallGateError` values emit only their fixed stage, code, and safe summary;
+ * unknown errors emit only stage + generic error name without raw message or stderr.
+ * @param {unknown} err
+ * @param {string} [fallbackStage]
+ */
+export function formatFailureDiagnostic(err, fallbackStage = 'unknown') {
+  if (err instanceof InstallGateError) {
+    return `${err.stage}:${err.code} (${sanitizeDiagnostic(err.summary)})`
+  }
+  const name = err instanceof Error && err.name ? err.name : 'Error'
+  return `${fallbackStage}:UNEXPECTED_${name.toUpperCase()}`
+}
+
+/**
+ * Validates `filePath` and its parent directory against `workDir` before writing.
+ * Rejects leaf or parent symlinks escaping `workDir` or targeting owner directories.
+ * @param {string} filePath
+ * @param {string} content
+ * @param {string} workDir
+ * @param {string} label
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function writeIsolatedFile(filePath, content, workDir, label, deps = {}) {
+  assertPathContainedIn(dirname(filePath), workDir, `${label} parent`, deps)
+  assertPathContainedIn(filePath, workDir, label, deps)
+  mkdirSync(dirname(filePath), { recursive: true })
+  writeFileSync(filePath, content, 'utf8')
+}
+
+/**
+ * Validates `filePath` against `workDir` before reading.
+ * @param {string} filePath
+ * @param {string} workDir
+ * @param {string} label
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function readIsolatedFile(filePath, workDir, label, deps = {}) {
+  assertPathContainedIn(filePath, workDir, label, deps)
+  return readFileSync(filePath, 'utf8')
+}
+
 const DEVTOOLS_READY_RE = /^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)$/
 const SEED_DB_REL = join('data', 'conductable-install-seed.sqlite')
 const SEED_CONFIG_REL = 'conductable.user.json'
@@ -42,9 +101,15 @@ function resolveTarget(targetPath) {
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('Refusing unresolved symlink')) throw err
   }
-  const parent = dirname(targetPath)
-  const realParent = existsSync(parent) ? realpathSync(parent) : resolve(parent)
-  return resolve(realParent, targetPath.slice(parent.length).replace(/^[/\\]+/, ''))
+  const missing = []
+  let cur = resolve(targetPath)
+  while (!existsSync(cur)) {
+    const parent = dirname(cur)
+    if (parent === cur) return resolve(targetPath)
+    missing.unshift(cur.slice(parent.length).replace(/^[/\\]+/, ''))
+    cur = parent
+  }
+  return resolve(realpathSync(cur), ...missing)
 }
 
 function isInsideOrEqual(candidate, root) {
@@ -343,7 +408,11 @@ export function snapshotProfileState({ profileDir, snapshotDir, workDir }, deps 
   const entries = relFiles.map((relPath) => {
     const src = join(profileDir, relPath)
     const dst = join(snapshotDir, 'files', relPath)
-    if (workDir) assertPathContainedIn(src, workDir, `snapshot source ${relPath}`, deps)
+    if (workDir) {
+      assertPathContainedIn(src, workDir, `snapshot source ${relPath}`, deps)
+      assertPathContainedIn(dirname(dst), workDir, `snapshot dest parent ${relPath}`, deps)
+      assertPathContainedIn(dst, workDir, `snapshot dest ${relPath}`, deps)
+    }
     mkdirSync(dirname(dst), { recursive: true })
     cpSync(src, dst)
     return { path: relPath, sha256: sha256File(dst) }
@@ -383,7 +452,7 @@ export function restoreProfileSnapshot({ profileDir, snapshotDir, workDir }, dep
 }
 
 /**
- * Strips absolute local paths, sensitive path strings, and token-like secrets from diagnostics
+ * Strips absolute local paths, sensitive path strings, and token/header secrets from diagnostics
  * before writing evidence manifests.
  * @param {string} text
  * @param {readonly string[]} [sensitivePaths]
@@ -393,7 +462,9 @@ export function sanitizeDiagnostic(text, sensitivePaths = []) {
   for (const p of sensitivePaths) {
     if (p) out = out.split(p).join('<redacted-path>')
   }
-  out = out.replace(/(?:\/(?:Users|Volumes|tmp|var|private|home|Applications)\/[^\s"'`<>|;:,)]+|[A-Za-z]:\\[^\s"'`<>|;:,)]+)/g, '<redacted-path>')
-  out = out.replace(/\b(?:Bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, '<redacted-token>')
+  out = out.replace(/Authorization\s*:\s*(?:Bearer|Basic)\s+[^\s"'`<>|;:,)]+/gi, 'Authorization: <redacted-token>')
+  out = out.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '<redacted-token>')
+  out = out.replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, '<redacted-token>')
+  out = out.replace(/(?:\/(?:Users|Volumes|tmp|var|private|home|Applications)\/[^\n\r"'`<>|;:,)]+|[A-Za-z]:\\[^\n\r"'`<>|;:,)]+)/g, '<redacted-path>')
   return out
 }
