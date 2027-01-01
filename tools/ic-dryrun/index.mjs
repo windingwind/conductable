@@ -118,17 +118,6 @@ export function laneFromBranch(branchName) {
   return 'coordinator'
 }
 
-/**
- * Returns the agent-deck session name for a lane identifier (`L1` -> `dsh-gem-1`), or null.
- *
- * @param {string} lane
- * @returns {string | null}
- */
-export function sessionForLane(lane) {
-  const match = /^L(\d+)$/i.exec(lane)
-  return match && match[1] ? `dsh-gem-${match[1]}` : null
-}
-
 /** @type {ReadonlyArray<readonly [RegExp, string]>} */
 const FILE_OWNERSHIP_RULES = [
   [/^(packages\/session\/|tests\/contracts\/session)/, 'L1'],
@@ -179,6 +168,8 @@ export function parseVitestFailures(reportPath, worktreeDir) {
   try {
     report = JSON.parse(readFileSync(reportPath, 'utf8'))
   } catch {
+    // Deliberate fallback: Vitest may abort before finishing its JSON report on a failing suite;
+    // returning [] lets the caller fall back to `extractFilesFromOutput(stdout + stderr)`.
     return []
   }
   const failures = []
@@ -615,7 +606,7 @@ export function runIcDryRun(opts) {
         const [cmd, ...args] = check.command
         const res = execCmd(cmd, args, { cwd: worktreeDir, env: checkEnv })
         executedSuites.add(check.id)
-        if (check.vitestSuite) {
+        if (opts.gates && check.vitestSuite) {
           const reportPath = join(isolatedTmp, `vitest-${check.vitestSuite}.json`)
           for (const [k, v] of parseVitestFileStats(reportPath, worktreeDir, check.id)) {
             vitestFileStats.set(k, v)

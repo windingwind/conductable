@@ -8,6 +8,7 @@
  */
 import { conductableError, fail, ok, type ResultV1 } from '../../packages/api-v1/src/common/index.js'
 
+/** Parsed SemVer 2.0 components (major, minor, patch, and prerelease identifiers). */
 export interface ParsedSemVer {
   readonly major: number
   readonly minor: number
@@ -23,6 +24,7 @@ const SEMVER_RE = new RegExp(
   `^v?(${CORE_NUM})\\.(${CORE_NUM})\\.(${CORE_NUM})(?:-(${PRE_IDENT}(?:\\.${PRE_IDENT})*))?(?:\\+${BUILD_IDENT}(?:\\.${BUILD_IDENT})*)?$`,
 )
 
+/** Parses a strict SemVer 2.0 version string, returning `null` for malformed inputs. */
 export function parseSemVer(raw: string): ParsedSemVer | null {
   const match = SEMVER_RE.exec(raw.trim())
   if (!match) return null
@@ -37,6 +39,7 @@ export function parseSemVer(raw: string): ParsedSemVer | null {
   }
 }
 
+/** Compares two parsed SemVer 2.0 versions per SemVer precedence rules. */
 export function compareSemVer(a: ParsedSemVer, b: ParsedSemVer): number {
   if (a.major !== b.major) return a.major - b.major
   if (a.minor !== b.minor) return a.minor - b.minor
@@ -137,6 +140,7 @@ export function satisfiesHostRange(version: string, range: string): boolean {
   return true
 }
 
+/** Host version pins extracted from `docs/upstream-matrix.md`. */
 export interface DocumentedHostMatrix {
   readonly dshDesktopVersion: string
   readonly dshCliVersion: string
@@ -181,6 +185,7 @@ export function parseUpstreamMatrixDoc(markdown: string): DocumentedHostMatrix {
   }
 }
 
+/** Runtime host versions and manifest requirements evaluated by `checkHostCompatibility`. */
 export interface HostCompatibilityInput {
   readonly dshVersion: string
   readonly cordisVersion: string

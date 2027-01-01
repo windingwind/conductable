@@ -126,8 +126,11 @@ export function parseVitestFileStats(reportPath, worktreeDir, suiteId) {
   let report
   try {
     report = JSON.parse(readFileSync(reportPath, 'utf8'))
-  } catch {
-    return stats
+  } catch (err) {
+    throw new Error(
+      `Failed to parse Vitest JSON report ${reportPath}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    )
   }
 
   for (const suite of report.testResults ?? []) {

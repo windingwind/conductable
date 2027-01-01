@@ -35,6 +35,8 @@ import type {
   InboxEventV1,
   InboxPageQueryV1,
   InboxSubscriptionV1,
+  MessageId,
+  MessageRecordV1,
   MessagingClientV1,
   MessagingCommandsV1,
   MessagingQueriesV1,
@@ -57,6 +59,7 @@ import {
   DeliveryWorker,
   encodeEndpointKey,
   type EndpointAddressResolver,
+  type SenderRevalidationDecision,
   type SenderRevalidator,
   type TargetRunningProbe,
 } from '../domain/worker.js'
@@ -78,6 +81,8 @@ export interface MessagingRuntimeOptions {
   readonly standaloneOwnerId?: ParticipantId
   readonly resolveAddress?: EndpointAddressResolver
   readonly revalidateSender?: SenderRevalidator
+  readonly authorizeRestoredSender?: (message: MessageRecordV1) => Promise<SenderRevalidationDecision>
+  readonly requireSenderRevalidation?: boolean
   readonly isTargetRunning?: TargetRunningProbe
   readonly onWorkQueued?: () => void
   readonly clock?: () => number
@@ -119,6 +124,7 @@ interface RuntimeState {
   readonly wakeupPolicies: Map<string, WakeupPolicyV1>
   readonly endpointPolicies: Map<string, EndpointRoutingPolicyV1>
   readonly turnTriggers: Map<ParticipantId, HopTriggerV1>
+  readonly senderPrincipals: Map<MessageId, { readonly principal: AccessPrincipalV1; readonly scopeId: ScopeId }>
   readonly subscribers: Set<InboxSubscriber>
   readonly onWorkQueued?: () => void
   activeWakeupPolicy: WakeupPolicyV1
@@ -319,6 +325,7 @@ async function runCommand<K extends keyof MessagingCommandsV1>(
       if (!auth.ok) return auth
       const trigger = state.getTurnTrigger?.(actorId) ?? state.turnTriggers.get(actorId)
       const receipt = state.repository.send(principal.namespace, actorId, actorEpoch, trigger, req)
+      state.senderPrincipals.set(receipt.messageId, { principal, scopeId: req.scopeId })
       state.onWorkQueued?.()
       return ok(receipt) as ResultV1<MessagingCommandsV1[K]['output']>
     }
@@ -333,6 +340,7 @@ async function runCommand<K extends keyof MessagingCommandsV1>(
       if (!auth.ok) return auth
       const trigger = state.getTurnTrigger?.(actorId) ?? state.turnTriggers.get(actorId)
       const receipt = state.repository.reply(principal.namespace, actorId, actorEpoch, trigger, req)
+      state.senderPrincipals.set(receipt.messageId, { principal, scopeId: target.scopeId })
       state.onWorkQueued?.()
       return ok(receipt) as ResultV1<MessagingCommandsV1[K]['output']>
     }
@@ -388,6 +396,7 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     wakeupPolicies: new Map(),
     endpointPolicies: new Map(),
     turnTriggers: new Map(),
+    senderPrincipals: new Map(),
     subscribers: new Set(),
     ...(options.onWorkQueued !== undefined ? { onWorkQueued: options.onWorkQueued } : {}),
     activeWakeupPolicy: DEFAULT_WAKEUP_POLICY,
@@ -399,6 +408,11 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
         enqueueForSubscriber(sub, recorded)
       }
     }
+  }
+
+  const getSenderAuthorityKey = (message: MessageRecordV1): string => {
+    const kind = state.senderPrincipals.has(message.id) ? 'tracked' : 'restored'
+    return `${kind}\0${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
   }
 
   const worker = new DeliveryWorker({
@@ -425,7 +439,54 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
       if (!activeBindings) return selected
       return filterPolicyCandidatesByActiveBindings(selected, activeBindings)
     },
-    ...(options.revalidateSender !== undefined ? { revalidateSender: options.revalidateSender } : {}),
+    onMessageSettled: messageId => {
+      state.senderPrincipals.delete(messageId)
+    },
+    ...(options.revalidateSender !== undefined
+      ? { revalidateSender: options.revalidateSender }
+      : {
+          getSenderAuthorityKey,
+          revalidateSenderAsync: async messages => {
+            // Check EVERY tracked message's own principal synchronously before and after async
+            // authorization so separate AccessPrincipalV1 instances sharing the same binding/scope
+            // are never conflated, while homogeneous valid batches still share one authorize() call.
+            const tupleAuth = new Map<string, Promise<SenderRevalidationDecision>>()
+            const evaluate = async (message: MessageRecordV1): Promise<SenderRevalidationDecision> => {
+              const tracked = state.senderPrincipals.get(message.id)
+              if (tracked && !tracked.principal.check().ok) return 'revoke'
+              const key = getSenderAuthorityKey(message)
+              let authTask = tupleAuth.get(key)
+              if (!authTask) {
+                authTask = (async (): Promise<SenderRevalidationDecision> => {
+                  if (tracked) {
+                    const auth = await tracked.principal.authorize({
+                      action: 'messaging.send',
+                      scopeId: tracked.scopeId,
+                    })
+                    return auth.ok ? 'allow' : 'revoke'
+                  }
+                  if (message.from === state.standaloneOwnerId) return 'allow'
+                  if (options.authorizeRestoredSender) {
+                    return await options.authorizeRestoredSender(message)
+                  }
+                  if (options.requireSenderRevalidation) return 'defer'
+                  return 'allow'
+                })()
+                tupleAuth.set(key, authTask)
+              }
+              const decision = await authTask
+              if (decision === 'allow' && tracked && !tracked.principal.check().ok) return 'revoke'
+              return decision
+            }
+            const entries = await Promise.all(
+              messages.map(async (message): Promise<readonly [MessageId, SenderRevalidationDecision]> => [
+                message.id,
+                await evaluate(message),
+              ]),
+            )
+            return new Map(entries)
+          },
+        }),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
