@@ -24,6 +24,7 @@ import type {
   BindingRecordV1,
   CommitInputV1,
   CommitReceiptV1,
+  GrantId,
   GrantPageQueryV1,
   GrantRecordV1,
   ParticipantId,
@@ -492,6 +493,42 @@ export class OrganizationRepository {
         createdAt: toIsoTimestamp(r.created_at),
         ...(r.revoked_at !== null ? { revokedAt: toIsoTimestamp(r.revoked_at) } : {}),
       }))
+  }
+
+  /** Peek a previously committed `commit` receipt for `(namespace, requestId, payload)` so retries of deleted grants still replay. */
+  peekCommitReplay(namespace: IdentityNamespace, input: CommitInputV1): CommitReceiptV1 | undefined {
+    if (!input.requestId.trim()) return undefined
+    const payloadHash = hashPayload({ expectedRevision: input.expectedRevision ?? null, changes: input.changes })
+    const cached = this.checkIdempotency<CommitReceiptV1>(namespace, 'commit', input.requestId, payloadHash)
+    return cached ? { ...cached, replayed: true } : undefined
+  }
+
+  /** Peek a previously committed `revoke` receipt for `(namespace, requestId, payload)` so retries of deleted grants still replay. */
+  peekRevokeReplay(namespace: IdentityNamespace, input: RevokeInputV1): RevocationReceiptV1 | undefined {
+    if (!input.requestId.trim()) return undefined
+    const payloadHash = hashPayload({ target: input.target })
+    const cached = this.checkIdempotency<RevocationReceiptV1>(namespace, 'revoke', input.requestId, payloadHash)
+    return cached ? { ...cached, replayed: true } : undefined
+  }
+
+  /** Lookup a single grant by ID (including expired grants) for scoped revocation checks. */
+  getGrant(grantId: GrantId): GrantRecordV1 | undefined {
+    const r = this.db
+      .prepare('SELECT id, principal_id, capability, scope_id, resource_ref, effect, expires_at, granted_by, rev, created_at FROM grants WHERE id = ?')
+      .get(grantId) as { id: string; principal_id: string; capability: string; scope_id: string; resource_ref: string | null; effect: GrantRecordV1['effect']; expires_at: number | null; granted_by: string; rev: number; created_at: number } | undefined
+    if (!r) return undefined
+    return {
+      id: r.id,
+      principalId: r.principal_id,
+      capability: r.capability,
+      scopeId: r.scope_id,
+      ...(r.resource_ref !== null ? { resourceRef: r.resource_ref } : {}),
+      effect: r.effect,
+      ...(r.expires_at !== null ? { expiresAt: toIsoTimestamp(r.expires_at) } : {}),
+      grantedBy: r.granted_by,
+      rev: r.rev,
+      createdAt: toIsoTimestamp(r.created_at),
+    }
   }
 
   /** Query capability grants, omitting expired grants unless `includeExpired` is true. */
