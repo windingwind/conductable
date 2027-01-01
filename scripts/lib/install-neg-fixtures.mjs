@@ -22,11 +22,31 @@ export const NEG_APIRANGE_PKG_NAME = '@conductable/install-neg-apirange'
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
+const DSH_INCOMPAT_JSON_RE = /Plugin\s+(@?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?@[0-9A-Za-z._+-]+)\s+is\s+incompatible\s+with\s+dsh\s+([0-9A-Za-z._+-]+):\s+requirements\s+(\{[^}]+\})/i
+const DSH_INCOMPAT_PAREN_RE = /(@?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?@[0-9A-Za-z._+-]+)\s+(?:is\s+)?(?:not\s+compatible|incompatible)\s+with\s+DSH\s+([0-9A-Za-z._+-]+)\s*\((?:requires\s+)?engines\.dsh\s+([^)]+)\)/i
+
+function parseDshIncompatLine(line) {
+  if (/^\s*(?:WARN|INFO)\b/i.test(line)) return null
+  const jsonMatch = DSH_INCOMPAT_JSON_RE.exec(line)
+  if (jsonMatch) {
+    try {
+      const reqs = JSON.parse(jsonMatch[3])
+      if (typeof reqs?.['engines.dsh'] === 'string') {
+        return { spec: jsonMatch[1], dsh: jsonMatch[2], range: reqs['engines.dsh'].trim() }
+      }
+    } catch { return null }
+    return null
+  }
+  const parenMatch = DSH_INCOMPAT_PAREN_RE.exec(line)
+  if (!parenMatch) return null
+  return { spec: parenMatch[1], dsh: parenMatch[2], range: parenMatch[3].trim() }
+}
+
 /**
- * Returns true only when `output` contains an explicit DSH incompatibility diagnostic line naming
- * the specific fixture package, the expected running DSH version (when provided), and the
- * `engines.dsh` required range together (rejecting metadata/INFO/WARN lines, wrong DSH versions,
- * Node/pnpm engine errors, and mixed `ERR_PNPM_FETCH_*` failures).
+ * Returns true only when `output` contains an explicit non-`INFO`/non-`WARN` DSH incompatibility
+ * diagnostic line whose parsed fixture spec, running DSH version, and `engines.dsh` range each
+ * match the expected values by exact equality (rejecting prefix/suffix version mismatches,
+ * metadata lines, Node/pnpm engine errors, and mixed `ERR_PNPM_FETCH_*` failures).
  * @param {string} output
  * @param {{ pkgName?: string, pkgVersion?: string, requiredRange?: string, dshVersion?: string }} [expected]
  */
@@ -35,21 +55,18 @@ export function isDshHostEngineRefusal(output, expected = {}) {
   if (!text || /\bERR_PNPM_FETCH_\d+/i.test(text)) return false
   const pkgName = expected.pkgName ?? NEG_HOST_PKG_NAME
   const pkgVersion = expected.pkgVersion ?? '0.0.0'
-  const requiredRange = expected.requiredRange ?? '>=0.5.0'
+  const requiredRange = (expected.requiredRange ?? '>=0.5.0').trim()
   const dshVersion = expected.dshVersion
   const pkgSpec = `${pkgName}@${pkgVersion}`
-  const incompatRe = dshVersion
-    ? new RegExp(`(?:is\\s+)?(?:not\\s+compatible|incompatible)\\s+with\\s+DSH\\s+${dshVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
-    : /(?:is\s+)?(?:not\s+compatible|incompatible)\s+with\s+DSH\b/i
-  return text
-    .split(/\r?\n/)
-    .some((line) => (
-      !/^\s*(?:WARN|INFO)\b/i.test(line) &&
-      line.includes(pkgSpec) &&
-      incompatRe.test(line) &&
-      /engines\.dsh/i.test(line) &&
-      line.includes(requiredRange)
-    ))
+  return text.split(/\r?\n/).some((line) => {
+    const parsed = parseDshIncompatLine(line)
+    if (!parsed) return false
+    return (
+      parsed.spec === pkgSpec &&
+      (!dshVersion || parsed.dsh === dshVersion) &&
+      parsed.range === requiredRange
+    )
+  })
 }
 
 function parseSemver(raw) {
