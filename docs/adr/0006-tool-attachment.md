@@ -3,7 +3,7 @@
 Status: **Accepted** (approved in PR #20 with three coordinator amendments incorporated below).
 
 ## Context
-Requirement R03 (spec pp.13, 26; `docs/lanes/L5-agent-tools.md`) requires DSH, Codex, and Claude
+Requirement R03 (spec pp.13, 26) requires DSH, Codex, and Claude
 sessions to **actively** send, reply, ack, and query inbox/delivery status through host-authenticated
 tools without any Conductor or LLM relay, and without ever accepting sender or reader identity from
 tool inputs or leaking binding credentials into persisted/observable DTOs, command ledgers, traces,

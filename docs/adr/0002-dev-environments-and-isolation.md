@@ -3,8 +3,9 @@
 Status: Accepted.
 
 ## Decision
-- Workspace layout: `/Volumes/xyw/deepseek-harness/{fleet,upstream/deepseek-harness,worktrees}`; the
-  checkout directory `fleet/` keeps its historical path name (lane worktrees are bound to it).
+- Workspace layout: a local workspace root (any path; referred to as `<workspace>`) containing
+  `{fleet,upstream/deepseek-harness,worktrees}`; the checkout directory `fleet/` keeps its historical
+  path name (lane worktrees are bound to it).
   `upstream/deepseek-harness` is a read-only checkout at tag `dsh-v0.4.1-alpha.1`
   (`c66d0951`), matching the installed official Desktop build. It is never a conductable dependency.
 - Primary integration baseline: the installed, unmodified official `DeepSeek Harness.app`
