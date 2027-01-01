@@ -15,6 +15,9 @@ import {
   type JsonValue,
 } from '@conductable/api-v1/common'
 import type {
+  AppliedTemplateRecordV1,
+  ApplyTemplateInputV1,
+  ApplyTemplateReceiptV1,
   AuditEntryV1,
   AuditPageQueryV1,
   BindEndpointInputV1,
@@ -27,6 +30,7 @@ import type {
   GrantId,
   GrantPageQueryV1,
   GrantRecordV1,
+  OrganizationTemplateV1,
   ParticipantId,
   ParticipantPageQueryV1,
   ParticipantRecordV1,
@@ -35,10 +39,12 @@ import type {
   RevocationReceiptV1,
   RevokeInputV1,
   ScopeRecordV1,
+  TemplateId,
 } from '@conductable/api-v1/organization'
 import { withTransaction } from '../infra/sqlite.js'
 import { applyOrganizationChange } from './change-applier.js'
 import { OrganizationError } from './errors.js'
+import { previewOrganizationTemplate } from './templates/engine.js'
 
 /** Default personal scope ID created idempotently on first start (spec p.31). */
 export const DEFAULT_PERSONAL_SCOPE_ID = 'personal'
@@ -574,6 +580,155 @@ export class OrganizationRepository {
         reason: r.reason,
         ...(r.matched_rule_id !== null ? { matchedRuleId: r.matched_rule_id } : {}),
       }))
+  }
+
+  /** Return the current monotonic organization revision. */
+  getOrganizationRevision(): number {
+    const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+    return meta.rev
+  }
+
+  /** Return durable history of applied templates ordered most-recent-first. */
+  listAppliedTemplates(): AppliedTemplateRecordV1[] {
+    const rows = this.db
+      .prepare(
+        'SELECT template_id, template_revision, plan_digest, applied_at, applied_by, organization_revision FROM applied_templates ORDER BY applied_at DESC, id DESC',
+      )
+      .all() as Array<{
+      template_id: string
+      template_revision: number
+      plan_digest: string
+      applied_at: number
+      applied_by: string
+      organization_revision: number
+    }>
+    return rows.map(r => ({
+      templateId: r.template_id as TemplateId,
+      templateRevision: r.template_revision,
+      planDigest: r.plan_digest,
+      appliedAt: toIsoTimestamp(r.applied_at),
+      appliedBy: r.applied_by,
+      organizationRevision: r.organization_revision,
+    }))
+  }
+
+  /** Return the union of deterministic managed entity keys previously created by `templateId`. */
+  getManagedTemplateEntities(templateId: TemplateId): Set<string> {
+    const rows = this.db
+      .prepare('SELECT managed_entities_json FROM applied_templates WHERE template_id = ?')
+      .all(templateId) as Array<{ managed_entities_json: string }>
+    const keys = new Set<string>()
+    for (const row of rows) {
+      const parsed = JSON.parse(row.managed_entities_json) as unknown
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string') keys.add(item)
+        }
+      }
+    }
+    return keys
+  }
+
+  /**
+   * Atomically apply a previewed template inside one `BEGIN IMMEDIATE` transaction (ADR-0015 §§3, 7):
+   * checks idempotency ledger, enforces `expectedRevision` CAS + recomputed `planDigest` + zero conflicts
+   * against the locked snapshot, commits edits, and records `applied_templates`.
+   */
+  applyTemplateAtomic(
+    namespace: IdentityNamespace,
+    actorId: ParticipantId,
+    template: OrganizationTemplateV1,
+    input: ApplyTemplateInputV1,
+    registeredAuthorityPolicies: ReadonlySet<string>,
+    canReadParticipant: (participantId: ParticipantId) => boolean,
+  ): { readonly receipt: ApplyTemplateReceiptV1; readonly occurredAt: IsoTimestamp } {
+    if (!input.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
+    const payloadHash = hashPayload({
+      selector: input.templateId !== undefined ? 'templateId' : 'inline',
+      templateId: template.id,
+      templateRevision: template.revision,
+      inlineTemplate: input.template !== undefined ? template : null,
+      expectedRevision: input.expectedRevision,
+      planDigest: input.planDigest,
+      participantBindings: input.participantBindings ?? null,
+      providerBindings: input.providerBindings ?? null,
+    })
+
+    return withTransaction(this.db, () => {
+      const ts = this.now()
+      const cached = this.checkIdempotency<ApplyTemplateReceiptV1>(namespace, 'applyTemplate', input.requestId, payloadHash)
+      if (cached) return { receipt: { ...cached, replayed: true }, occurredAt: toIsoTimestamp(ts) }
+
+      const meta = this.db.prepare('SELECT rev FROM org_meta WHERE id = 1').get() as { rev: number }
+      if (meta.rev !== input.expectedRevision) {
+        throw new OrganizationError('CONFLICT', `organization revision mismatch: expected ${input.expectedRevision}, actual ${meta.rev}`, {
+          expectedRevision: input.expectedRevision,
+          actualRevision: meta.rev,
+        })
+      }
+
+      const plan = previewOrganizationTemplate(template, input, {
+        organizationRevision: meta.rev,
+        participants: new Map(this.listParticipants().map(p => [p.id, p])),
+        scopes: new Map(this.listScopes().map(s => [s.id, s])),
+        relations: this.listRelations(),
+        activeGrants: this.listGrants({ includeExpired: false }),
+        previouslyManagedEntities: this.getManagedTemplateEntities(template.id),
+        registeredAuthorityPolicies,
+        canReadParticipant,
+      })
+
+      if (plan.preview.planDigest !== input.planDigest) {
+        throw new OrganizationError('CONFLICT', 'template planDigest mismatch against current organization state')
+      }
+      if (plan.preview.conflicts.length > 0) {
+        throw new OrganizationError('CONFLICT', `template has ${plan.preview.conflicts.length} unresolved conflict(s)`, {
+          conflicts: plan.preview.conflicts,
+        })
+      }
+
+      const refs = new Map<string, string>()
+      for (const change of plan.preview.changes) {
+        applyOrganizationChange({ db: this.db, now: ts, actorId, refs }, change)
+      }
+
+      let nextRev = meta.rev
+      const alreadyApplied = plan.preview.changes.length === 0
+      if (!alreadyApplied) {
+        this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
+        nextRev = meta.rev + 1
+      }
+
+      this.db
+        .prepare(
+          'INSERT INTO applied_templates (id, template_id, template_revision, plan_digest, applied_at, applied_by, organization_revision, managed_entities_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          `atpl_${randomUUID()}`,
+          template.id,
+          template.revision,
+          plan.preview.planDigest,
+          ts,
+          actorId,
+          nextRev,
+          JSON.stringify(plan.managedEntityKeys),
+        )
+
+      const receipt: ApplyTemplateReceiptV1 = {
+        requestId: input.requestId,
+        templateId: template.id,
+        templateRevision: template.revision,
+        planDigest: plan.preview.planDigest,
+        organizationRevision: nextRev,
+        appliedCount: plan.preview.changes.length,
+        createdIds: Object.fromEntries(refs),
+        replayed: false,
+        alreadyApplied,
+      }
+      if (!alreadyApplied) this.appendOutbox('committed', receipt, ts)
+      this.saveIdempotencyReceipt(namespace, 'applyTemplate', input.requestId, payloadHash, receipt, ts)
+      return { receipt, occurredAt: toIsoTimestamp(ts) }
+    })
   }
 
   /** Read outbox rows for durability verification. */

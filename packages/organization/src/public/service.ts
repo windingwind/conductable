@@ -30,6 +30,7 @@ import {
 import {
   isChannelEndpointRef,
   isValidChannelEndpointRef,
+  type ApplyTemplateInputV1,
   type AuditPageQueryV1,
   type AuthorityDecisionV1,
   type AuthorityPolicyV1,
@@ -46,12 +47,14 @@ import {
   type OrganizationEditV1,
   type OrganizationQueriesV1,
   type OrganizationRegistryV1,
+  type OrganizationTemplateV1,
   type ParticipantId,
   type ParticipantPageQueryV1,
   type RelationPageQueryV1,
   type ResolveReportRecipientsQueryV1,
   type RevokeInputV1,
   type ScopeId,
+  type TemplatePreviewInputV1,
 } from '@conductable/api-v1/organization'
 import { evaluateAuthority, grantMatches } from '../domain/authority.js'
 import { OrganizationError } from '../domain/errors.js'
@@ -61,6 +64,11 @@ import {
   DEFAULT_PERSONAL_SCOPE_ID,
   type OrganizationRepository,
 } from '../domain/repository.js'
+import {
+  listBuiltinTemplateSummaries,
+  previewOrganizationTemplate,
+  resolveTemplateInput,
+} from '../domain/templates/index.js'
 import { mapSqliteError } from '../infra/sqlite.js'
 
 /** Options for constructing the v1 organization runtime. */
@@ -350,6 +358,54 @@ function runResolveReportRecipients(state: RuntimeState, params: ResolveReportRe
   return resolveReportRecipients({ ...params, scopes, relations, isAuthorizedRecipient })
 }
 
+async function prepareTemplateReadAccess(
+  state: RuntimeState,
+  principal: AccessPrincipalV1,
+  template: OrganizationTemplateV1,
+  input: TemplatePreviewInputV1,
+): Promise<ResultV1<(participantId: ParticipantId) => boolean>> {
+  const existingScopes = new Set(state.repository.listScopes().map(s => s.id))
+  const scopesToCheck = new Set<ScopeId>([DEFAULT_PERSONAL_SCOPE_ID])
+  for (const sc of template.scopes) {
+    if (existingScopes.has(sc.scopeId)) scopesToCheck.add(sc.scopeId)
+    if (sc.parentUnitId && existingScopes.has(sc.parentUnitId)) scopesToCheck.add(sc.parentUnitId)
+  }
+  for (const m of template.memberships) if (existingScopes.has(m.scopeId)) scopesToCheck.add(m.scopeId)
+  for (const e of template.managementEdges) if (existingScopes.has(e.scopeId)) scopesToCheck.add(e.scopeId)
+  for (const r of template.reportRoutes) if (existingScopes.has(r.scopeId)) scopesToCheck.add(r.scopeId)
+  for (const g of template.grants) if (existingScopes.has(g.scopeId)) scopesToCheck.add(g.scopeId)
+
+  for (const scopeId of scopesToCheck) {
+    const auth = await principal.authorize({ action: 'organization.read', scopeId })
+    if (!auth.ok) return auth
+  }
+
+  if (isOwnerSubject(principal.subject)) {
+    return ok(() => true)
+  }
+  const readable = new Set<ParticipantId>()
+  if (principal.subject.participantId) readable.add(principal.subject.participantId)
+  const candidateParticipantIds = new Set<ParticipantId>(Object.values(input.participantBindings ?? {}))
+  for (const role of template.roles) {
+    if (role.roleKey === 'owner') continue
+    candidateParticipantIds.add(role.defaultParticipantId ?? `tpl:${template.id}:${role.roleKey}`)
+  }
+  const relations = state.repository.listRelations({ kind: 'memberOf' })
+  for (const pid of candidateParticipantIds) {
+    if (readable.has(pid)) continue
+    const memberScopes = relations.filter(r => r.from === pid).map(r => r.scopeId)
+    const checkScopes = memberScopes.length > 0 ? memberScopes : [DEFAULT_PERSONAL_SCOPE_ID]
+    for (const s of checkScopes) {
+      const auth = await principal.authorize({ action: 'organization.read', scopeId: s, resourceRef: pid })
+      if (auth.ok) {
+        readable.add(pid)
+        break
+      }
+    }
+  }
+  return ok((pid: ParticipantId) => readable.has(pid))
+}
+
 async function runQuery<K extends keyof OrganizationQueriesV1>(
   state: RuntimeState,
   principal: AccessPrincipalV1,
@@ -409,6 +465,31 @@ async function runQuery<K extends keyof OrganizationQueriesV1>(
       case 'resolveReportRecipients': {
         const q = input as ResolveReportRecipientsQueryV1
         return ok(runResolveReportRecipients(state, q)) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'listTemplates': {
+        const auth = await principal.authorize({ action: 'organization.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID })
+        if (!auth.ok) return auth
+        return ok({
+          builtin: listBuiltinTemplateSummaries(),
+          applied: state.repository.listAppliedTemplates(),
+        }) as ResultV1<OrganizationQueriesV1[K]['output']>
+      }
+      case 'previewTemplate': {
+        const q = input as TemplatePreviewInputV1
+        const template = resolveTemplateInput(q)
+        const readAccess = await prepareTemplateReadAccess(state, principal, template, q)
+        if (!readAccess.ok) return readAccess
+        const plan = previewOrganizationTemplate(template, q, {
+          organizationRevision: state.repository.getOrganizationRevision(),
+          participants: new Map(state.repository.listParticipants().map(p => [p.id, p])),
+          scopes: new Map(state.repository.listScopes().map(s => [s.id, s])),
+          relations: state.repository.listRelations(),
+          activeGrants: state.repository.listGrants({ includeExpired: false }),
+          previouslyManagedEntities: state.repository.getManagedTemplateEntities(template.id),
+          registeredAuthorityPolicies: new Set(state.policies.keys()),
+          canReadParticipant: readAccess.value,
+        })
+        return ok(plan.preview) as ResultV1<OrganizationQueriesV1[K]['output']>
       }
       default:
         return fail(conductableError('INVALID', `unknown organization query: ${String(name)}`))
@@ -474,6 +555,41 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
           emitChange(state, { kind: 'revoked', sequence: res.sequence, occurredAt: res.occurredAt, target: req.target })
         }
         return ok(res.receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
+      }
+      case 'applyTemplate': {
+        const req = input as ApplyTemplateInputV1
+        const template = resolveTemplateInput(req)
+        const readAccess = await prepareTemplateReadAccess(state, principal, template, req)
+        if (!readAccess.ok) return readAccess
+        const registeredPolicies = new Set(state.policies.keys())
+        const prePlan = previewOrganizationTemplate(template, req, {
+          organizationRevision: state.repository.getOrganizationRevision(),
+          participants: new Map(state.repository.listParticipants().map(p => [p.id, p])),
+          scopes: new Map(state.repository.listScopes().map(s => [s.id, s])),
+          relations: state.repository.listRelations(),
+          activeGrants: state.repository.listGrants({ includeExpired: false }),
+          previouslyManagedEntities: state.repository.getManagedTemplateEntities(template.id),
+          registeredAuthorityPolicies: registeredPolicies,
+          canReadParticipant: readAccess.value,
+        })
+        const auth = await authorizeCommit(state, principal, {
+          requestId: req.requestId,
+          expectedRevision: req.expectedRevision,
+          changes: prePlan.preview.changes,
+        })
+        if (!auth.ok) return auth
+        const { receipt, occurredAt } = state.repository.applyTemplateAtomic(
+          principal.namespace,
+          actorIdOf(principal.subject),
+          template,
+          req,
+          registeredPolicies,
+          readAccess.value,
+        )
+        if (!receipt.replayed && !receipt.alreadyApplied) {
+          emitChange(state, { kind: 'committed', sequence: receipt.organizationRevision, occurredAt, requestId: receipt.requestId })
+        }
+        return ok(receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
       }
       default:
         return fail(conductableError('INVALID', `unknown organization command: ${String(name)}`))

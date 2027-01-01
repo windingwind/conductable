@@ -35,7 +35,7 @@ export interface OpenOrganizationDbOptions {
 }
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
 
 /** Supported SQLite journal modes per ADR-0005. */
 export type JournalMode = 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'
@@ -170,6 +170,18 @@ function applySchemaV1(db: DatabaseSync): void {
       created_at INTEGER NOT NULL,
       PRIMARY KEY (caller_id, operation, request_id)
     ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS applied_templates (
+      id TEXT PRIMARY KEY,
+      template_id TEXT NOT NULL,
+      template_revision INTEGER NOT NULL,
+      plan_digest TEXT NOT NULL,
+      applied_at INTEGER NOT NULL,
+      applied_by TEXT NOT NULL,
+      organization_revision INTEGER NOT NULL,
+      managed_entities_json TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_applied_templates_tid ON applied_templates(template_id, applied_at);
   `)
 }
 
@@ -194,8 +206,25 @@ function migrateV1ToV2(db: DatabaseSync): void {
   }
 }
 
+function migrateV2ToV3(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS applied_templates (
+      id TEXT PRIMARY KEY,
+      template_id TEXT NOT NULL,
+      template_revision INTEGER NOT NULL,
+      plan_digest TEXT NOT NULL,
+      applied_at INTEGER NOT NULL,
+      applied_by TEXT NOT NULL,
+      organization_revision INTEGER NOT NULL,
+      managed_entities_json TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_applied_templates_tid ON applied_templates(template_id, applied_at);
+  `)
+}
+
 const BUILTIN_ORGANIZATION_MIGRATIONS: readonly OrganizationMigrationStep[] = [
   { toVersion: 2, apply: migrateV1ToV2 },
+  { toVersion: 3, apply: migrateV2ToV3 },
 ]
 
 /** Open and migrate the organization SQLite database; takes a verified backup before any schema upgrade and rolls back on failure. */
