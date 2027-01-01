@@ -64,6 +64,17 @@ function cloneStrictJson(
     if (Object.getPrototypeOf(obj) !== Array.prototype) {
       return fail(conductableError('INVALID', `${path} must be a plain array`))
     }
+    if (Object.getOwnPropertySymbols(obj).length > 0) {
+      return fail(conductableError('INVALID', `${path} must not contain symbol properties`))
+    }
+    const ownNames = Object.getOwnPropertyNames(obj)
+    for (const k of ownNames) {
+      if (k === 'length') continue
+      const idx = Number(k)
+      if (!Number.isInteger(idx) || idx < 0 || idx >= obj.length || String(idx) !== k) {
+        return fail(conductableError('INVALID', `${path} must not contain non-index property '${k}'`))
+      }
+    }
     seen.add(obj)
     const out: unknown[] = []
     try {
@@ -95,6 +106,9 @@ function cloneStrictJson(
   const out: Record<string, unknown> = {}
   try {
     for (const key of Object.getOwnPropertyNames(obj)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        return fail(conductableError('INVALID', `forbidden prototype key '${key}' at ${path}.${key}`))
+      }
       const desc = Object.getOwnPropertyDescriptor(obj, key)
       if (!desc || !desc.enumerable || 'get' in desc || 'set' in desc) {
         return fail(conductableError('INVALID', `${path}.${key} must be an enumerable plain data property`))
@@ -104,7 +118,7 @@ function cloneStrictJson(
       }
       const child = cloneStrictJson(desc.value, `${path}.${key}`, depth + 1, seen)
       if (!child.ok) return child
-      out[key] = child.value
+      Object.defineProperty(out, key, { value: child.value, enumerable: true, writable: true, configurable: true })
     }
     return ok(out)
   } finally {

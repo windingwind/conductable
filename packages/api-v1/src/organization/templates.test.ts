@@ -77,11 +77,23 @@ describe('@conductable/api-v1/organization templates', () => {
     const sparseIds: unknown[] = []
     sparseIds.length = 1
 
+    const arrayWithNamedProp = Object.assign([], { script: 'fixture' })
+    const arrayWithSymbolProp = Object.assign([], { [Symbol('extra')]: 'x' })
+    const protoParsed = JSON.parse(
+      JSON.stringify({ ...base, description: undefined }).replace(
+        '"name":',
+        '"__proto__":{"description":"D"},"name":',
+      ),
+    ) as unknown
+
     for (const bad of [
       { ...base, policyRefs: undefined },
       { ...base, policyRefs: new Date() },
       { ...base, policyRefs: new Map() },
       { ...base, policyRefs: { authorityPolicyIds: sparseIds } },
+      { ...base, grants: arrayWithNamedProp },
+      { ...base, grants: arrayWithSymbolProp },
+      protoParsed,
       { ...base, policyRefs: cyclicPolicyRefs },
       throwingGetter,
       flippingGetter,
