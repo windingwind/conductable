@@ -1,8 +1,8 @@
-# ADR-0013: Channel Adapters (`channel-telegram`, `channel-discord`) — Ingress, Routing, and Approval Callbacks
+# ADR-0013: Channel Adapters (`channel-telegram`, `channel-discord`, `channel-feishu`) — Ingress, Routing, and Approval Callbacks
 
-Status: **Proposed** (Wave-2 design; no package implementation yet).
+Status: **Proposed** (Wave-2 design; Telegram & Discord core landed; Feishu/Lark amended per owner decision D315).
 Owner approval: **required** before freezing any new `@conductable/api-v1` additions (AGENTS.md, ADR-0004).
-Requirements: **R05** (channel contribution to `DEC-01..03`, `E04`), **R06** (`AUTH-02`, `E04-channels`, channel contribution to `E06`), **R08** (`P30-04`, credential isolation).
+Requirements: **R05** (channel contribution to `DEC-01..03`, `E04`), **R06** (`AUTH-02`, `E04-channels`, `E04-feishu`, channel contribution to `E06`), **R08** (`P30-04`, credential isolation).
 Spec references: `spec p.12`, `spec p.13`, `spec p.18`, `spec p.28`, `spec p.29`, `spec p.30`, `spec p.36`, `spec p.37`.
 
 ## Context
@@ -182,3 +182,171 @@ decision D298; additive-only after the R1 public freeze per ADR-0004):
    one-time owner-issued pairing code or explicit owner `bindEndpoint` command in UI/CLI.
 4. **API v1 contract additions**: Confirm adding `EndpointRoutingPolicyV1` (`register('endpointPolicy')`)
    and the canonical channel `EndpointRef` rule inside pre-freeze `@conductable/api-v1`.
+
+---
+
+## Amendment A: Feishu / Lark Channel Adapter (`@conductable/channel-feishu`, owner decision D315)
+
+Per owner scope decision **D315** (2027-01-01), conductable adds **Feishu / Lark** as a third
+independent human channel plugin alongside `@conductable/channel-telegram` and
+`@conductable/channel-discord`.
+
+### A.1 Package, app model, and configurable domain
+
+- **Independent plugin**: `@conductable/channel-feishu` is a separate workspace package, inserted
+  with `disabled: true` in `@conductable/bundle` so users opt in explicitly (`spec p.12`,
+  `docs/assumptions.md` A-07). Compile-time dependencies remain strictly `@conductable/api-v1`,
+  peer `@deepseek-ai/cordis`, and Node 24 built-ins (`node:crypto`, `node:sqlite`, `fetch`,
+  `WebSocket`) — zero imports from other conductable packages (ADR-0003).
+- **App model**: Feishu custom app (企业自建应用) with the **Bot** capability enabled.
+- **Single adapter for Feishu & Lark**: one package serves both Feishu (`https://open.feishu.cn`)
+  and Lark (`https://open.larksuite.com`) via a configurable `domain: 'feishu' | 'lark'` option
+  (default `'feishu'`). Only allowlisted official API base URLs are permitted unless an explicit
+  test override is injected into the HTTP/WS client.
+
+### A.2 Event intake, verification, and minimal app scopes
+
+- **Default transport — Long-connection (WebSocket) mode**: outbound-only persistent connection
+  from the local host to the Feishu/Lark event gateway so no public HTTP URL or tunnel is required
+  for normal operation (`spec p.29`).
+- **Optional transport — HTTP event subscription (webhook) mode**: behind TLS, enforcing all of:
+  1. **Request signature verification**: validate `X-Lark-Signature` against
+     `SHA-256(X-Lark-Request-Timestamp + X-Lark-Request-Nonce + encryptKey + rawBody)` using
+     constant-time comparison (`timingSafeEqual`), with a timestamp freshness window (`±300s` /
+     ±5 minutes) and bounded nonce replay rejection.
+  2. **Verification Token check**: constant-time comparison of the event payload's `header.token`
+     (v2) / `token` (v1) against the configured `Verification Token`.
+  3. **Payload decryption (`Encrypt Key`)**: when encrypted payloads are enabled (`{ encrypt }`),
+     decrypt using AES-256-CBC (`key = SHA-256(encryptKey)`, `iv = ciphertext[0..16]`) before
+     parsing event fields.
+  4. **Fail-closed parsing**: unsigned, expired, replayed, or mismatched requests are rejected with
+     `FORBIDDEN` before dedupe or cursor updates; identity and callback fields are extracted
+     exclusively from the verified/decrypted raw body.
+- **Bot-author filtering**: messages where `sender.sender_type` is `'app'` or `'bot'` (or where
+  `sender.sender_id.open_id` is absent) are dropped with `FORBIDDEN` before authentication.
+- **Subscribed events**:
+  - `im.message.receive_v1` (p2p direct messages and group `@bot` mentions).
+  - Interactive card action callbacks (`card.action.trigger`).
+- **Minimal app scopes**:
+  - `im:message:send_as_bot` (send notifications and cards),
+  - `im:message.p2p_msg:readonly` and `im:message.group_at_msg:readonly` (receive p2p and group `@` messages),
+  - `im:chat:readonly` (read chat metadata when routing replies),
+  - `contact:user.id:readonly` ONLY if explicitly needed for optional human pairing UX (not
+    required for runtime ingress, delivery, or card callbacks).
+
+### A.3 Message types, identity (`P30-04` / `AUTH-02`), and decision callbacks
+
+- **Identity (`open_id` only; `chat_id` never identity)**:
+  - Canonical `EndpointRef`: `feishu:<appId>:<openId>`, where `appId` is the custom app ID
+    (e.g. `cli_...`) and `openId` is the app-scoped user `open_id` matching
+    `/^ou_[A-Za-z0-9_-]{8,128}$/`.
+  - `chat_id` (`oc_...`), `message_id` (`om_...`), and `union_id` (`on_...`) are NEVER bound as
+    identity and are rejected both syntactically (`INVALID`) and at ingress.
+  - Bound as `ChannelIdentityCredentialV1` (`{ kind: 'channelIdentity', ingressId: 'channel-feishu', assertion }`)
+    through the same single-use, TTL-bounded, memory-only `FeishuAssertionStore` (scoped strictly
+    to `feishu:<appId>:<openId>`) → `AccessServiceV1.authenticate` → `BoundClientV1` flow as
+    Telegram and Discord.
+  - **`P30-04` / `AUTH-02` parity**:
+    1. Unbound Feishu user posting in an admin group (`oc_...`) fails at `authenticate` with
+       internal `NOT_FOUND` (no participant principal created) and receives the generic external
+       refusal `'Access denied.'`.
+    2. Bound non-admin posting in an admin group authenticates strictly as their own
+       `ParticipantId`; privileged actions are denied with `FORBIDDEN` and record a durable
+       `decision: 'deny'` authorization audit row with zero secrets.
+- **Outbound message types**: `text` and `post` (rich text) for notifications; `interactive` cards
+  for decisions (`DEC-01..03`).
+- **Interactive card callbacks & plain-text containment**:
+  - Card actions (`card.action.trigger`) extract the clicking user's `operator.open_id`, authenticate
+    via `ChannelIdentityCredentialV1`, and map the structured action payload to
+    `{ requestId: 'ch:fs:card:<eventOrTokenId>', decisionId, revision, actionDigest, action, answer?, reason? }`
+    with no caller/identity field. Callbacks whose `decisionId` or `actionDigest` contains any
+    configured secret are rejected (`INVALID`) before invoking the decision handler; `answer` and
+    `reason` are scrubbed.
+  - Plain chat text (e.g. `"APPROVE dec_1"`, `"GRANT *"`) is forwarded strictly as untrusted
+    `kind: 'text'` content via `BoundClientV1.messaging.command('send', ...)` and never approves
+    decisions or widens grants (`spec p.28`, `spec p.30`).
+
+### A.4 Credentials and secret isolation (`ADR-0006`, `spec p.30`)
+
+- **`tenant_access_token`**: acquired on demand from `App ID` + `App Secret` via
+  `POST /open-apis/auth/v3/tenant_access_token/internal`, kept **in memory only**, proactively
+  refreshed before expiry, and cleared on plugin `dispose()`. Never written to SQLite, traces, or
+  disk.
+- **Credential storage**: `App Secret`, `Verification Token`, and `Encrypt Key` live exclusively in
+  the DSH profile credential store (`ADR-0006`, mode `0600`) or isolated process env. They never
+  appear in `api-v1` DTOs, `EndpointRef`, `EndpointAddressV1`, command ledgers, SQLite tables,
+  prompts, tool schemas, traces, or logs.
+- **Redaction & canary coverage**: the adapter scrubs `appSecret`, `verificationToken`,
+  `encryptKey`, and the current in-memory `tenantAccessToken` (raw, URL-encoded, base64, base64url)
+  from all HTTP errors, receipt reasons, forwarded inbound text/callbacks, and SQLite rows; real-host
+  tests run `canary-scanner.ts` over all four secrets across every trace record and `DSH_HOME` file.
+
+### A.5 Delivery, `in_doubt` reconciliation, cursor safety, and rate limits
+
+- **Outbound transport (`EndpointTransportV1`, `id: 'feishu'`)**:
+  - Profile-scoped SQLite store at
+    `dshPath('data', 'profiles', profile.name, 'conductable-channel-feishu', 'channel.sqlite')`
+    (ADR-0005), using composite key `PRIMARY KEY (delivery_id, endpoint_ref)`, bounded
+    `inbound_dedupe`, `channel_cursor`, and `unresolved_cursors` watermark barrier (same crash/race
+    semantics as Telegram and Discord).
+  - `deliver(address, outbound)` settles every `OutboundMemberV1` into `readonly MemberReceiptV1[]`:
+    - Sends to `receive_id_type = 'chat_id'` when `address.conversationId` (`oc_...`) is set, or
+      `receive_id_type = 'open_id'` using `address.accountId` (`ou_...`).
+    - Validates Feishu `data.message_id` strictly against `/^om_[A-Za-z0-9_-]{8,128}$/`; malformed
+      or secret-bearing success IDs settle as `{ kind: 'in_doubt', reason }`.
+    - Timeouts and 5xx settle as `{ kind: 'in_doubt', reason }` (never blindly resending).
+    - **Rate-limit handling**: HTTP 429 and Feishu rate-limit codes (e.g. `99991400`, `230020`)
+      return `{ kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' }` (honoring
+      `Retry-After` backoff when present).
+    - Non-retryable 4xx (e.g. bot removed from chat, invalid `receive_id`) return
+      `{ kind: 'failed', retryable: false, errorCode }` so `EndpointRoutingPolicyV1` can fail over
+      to a backup endpoint (e.g. Telegram or Discord).
+  - `reconcile(deliveryId, address)` matches `(deliveryId, endpointRef)` in persisted SQLite and
+    returns a single `DeliveryReceiptV1` (cross-account mismatches return `in_doubt`).
+
+### A.6 Proposed `@conductable/api-v1` diff and L5 messaging seam (coordinator-merged)
+
+To support `feishu:<appId>:<openId>` cleanly in `@conductable/api-v1/organization` (and reuse L5's
+`@conductable/messaging` `parseChannelEndpointRef` mapping with zero duplicated logic), the
+following additive diff is proposed for `packages/api-v1/src/organization/endpoint-ref.ts`
+(coordinator-merged, separate PR touching only `packages/api-v1`):
+
+```diff
+-export const CHANNEL_ENDPOINT_PLATFORMS = ['telegram', 'discord'] as const
++export const CHANNEL_ENDPOINT_PLATFORMS = ['telegram', 'discord', 'feishu'] as const
+
+ /** Positive unsigned decimal ID (Telegram Bot API integer user ID or Discord snowflake). */
+ const POSITIVE_DECIMAL_ID_RE = /^[1-9]\d*$/
++/** App-scoped Feishu/Lark open_id (rejects oc_* chat_id, om_* message_id, on_* union_id). */
++const FEISHU_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{8,128}$/
+
+   if (!platformUserId) return undefined
+-  if (!POSITIVE_DECIMAL_ID_RE.test(platformUserId)) return undefined
++  const validUserId =
++    platform === 'feishu'
++      ? FEISHU_OPEN_ID_RE.test(platformUserId)
++      : POSITIVE_DECIMAL_ID_RE.test(platformUserId)
++  if (!validUserId) return undefined
+   return { platform, botOrAppId, platformUserId }
+```
+
+- **L5 messaging seam**: `@conductable/messaging` already maps canonical channel refs via
+  `parseChannelEndpointRef` to `{ providerId: platform, accountId: platformUserId }` with default
+  multi-endpoint failover. Once `'feishu'` is added to `api-v1`, `feishu:<appId>:<openId>` maps to
+  `{ providerId: 'feishu', accountId: openId }` automatically (confirmed with L5).
+
+### A.7 Test plan, acceptance rows (`E04-feishu`, `AUTH-02`), and coordinator-only gate updates
+
+| Layer | Suite / File | Coverage | Requirements / IDs |
+| --- | --- | --- | --- |
+| Contract (`test:contract`) | `tests/contracts/channel-feishu.test.ts` | Canonical `feishu:<appId>:<openId>` validation (rejecting `oc_*`, `om_*`, `on_*`); Feishu vs Lark domain selection; WebSocket + signed/encrypted HTTP webhook verification (SHA-256 signature, ±5 min freshness, nonce replay, Verification Token, AES-256-CBC decrypt); bot-author drop; `tenant_access_token` in-memory refresh & dispose clear; per-member `MemberReceiptV1[]` mixed `delivered` + `in_doubt` + rate-limit `retryable: true` + strict `om_*` validation; cross-account `reconcile`; concurrent dedupe & unresolved-cursor watermark; 4-secret redaction | `R06`, `AUTH-02` |
+| E2E (`test:e2e:fake`) | `tests/e2e/authz/scenarios/channel-group-impersonation.test.ts` | Extends `P30-04` / `AUTH-02` to Feishu over real `session` + `organization` + `messaging` + `channel-feishu`: `oc_*` `chat_id` rejected at `bindEndpoint` and never authenticates; unbound user in admin group → `NOT_FOUND` + generic `'Access denied.'`; bound non-admin → `FORBIDDEN` + durable `deny` audit row; plain text `"APPROVE dec_1"` contained as untrusted text; interactive card callback bound to `operator.open_id`; per-endpoint revocation; primary-to-backup failover across Feishu ↔ Telegram/Discord | `R06`, `R08`, `AUTH-02`, `P30-04`; channel contribution to `R05` (`DEC-01..03`) |
+| Real host (`test:host`) | `tests/host/channels/` | Pinned DSH host activation of `@conductable/channel-feishu` (`disabled: true` default in bundle); restart SQLite correlation/cursor/dedupe continuity; full `DSH_HOME` + trace canary scan covering `appSecret`, `verificationToken`, `encryptKey`, and `tenantAccessToken` | `R06`, `R08`; channel contribution to `E06` |
+| Live smoke (`test:smoke:channels`) | `tests/smoke/channels.mjs` | Dedicated owner-provided Feishu/Lark test app + two human test accounts sending notifications, receiving p2p & group `@` messages, and completing an interactive card decision callback; missing credentials report `NOT_VERIFIED` (never `PASS`) | `R06`, `E04-feishu` |
+
+**Coordinator-only gate / manifest files requiring update for Step 2**:
+1. `packages/api-v1/src/organization/endpoint-ref.ts` (and `endpoint-ref.test.ts`) — exact diff in §A.6.
+2. `requirements/R06.yaml` — add Feishu/Lark to `must`, add `E04-feishu` to `acceptance_tests`, and add the Feishu `oc_...` group-impersonation criterion to `AUTH-02`.
+3. `tests/architecture/boundaries.test.ts` — add `'channel-feishu'` to `REQUIRED_PACKAGES` (14 → 15 per D315) and `CHANNELS`.
+4. `packages/bundle/package.json` and `packages/bundle/cordis.patch.yml` — add `@conductable/channel-feishu` with `disabled: true`.
+5. `tools/merge-pr/index.mjs` — add `packages/channel-feishu/` and `tests/contracts/channel-feishu.test.ts` to L7 ownership.
