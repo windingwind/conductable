@@ -121,13 +121,21 @@ async function runInterruptStep(provider, ref, trace) {
   const reqId = asRequestId('prov03-turn-3-interrupt')
   let liveExecution = null
   let turnCompleted = null
+  let resolveRunning = null
   let resolveDone = null
+  const runningPromise = new Promise((r) => {
+    resolveRunning = r
+  })
   const donePromise = new Promise((r) => {
     resolveDone = r
   })
   const dispose = provider.subscribe((ev) => {
     if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution && !liveExecution) {
       liveExecution = ev.observation.execution
+      if (resolveRunning) {
+        resolveRunning()
+        resolveRunning = null
+      }
     }
     if (ev.kind === 'turn.completed' && liveExecution && ev.execution.nativeExecutionId === liveExecution.nativeExecutionId) {
       turnCompleted = ev
@@ -143,7 +151,7 @@ async function runInterruptStep(provider, ref, trace) {
       requestId: reqId,
       content: 'Write a 500-line numbered list from 1 to 500, one number per line. Do not use tools.',
     })
-    await new Promise((r) => setTimeout(r, 900))
+    await Promise.race([runningPromise, new Promise((r) => setTimeout(r, 15_000))])
     const intReceipt = await provider.execute(ref, {
       kind: 'interrupt',
       requestId: asRequestId('prov03-interrupt'),

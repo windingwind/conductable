@@ -103,18 +103,28 @@ async function handleInterrupt(
   requestId: RequestId,
   targetExecution?: ExecutionRef,
 ): Promise<CommandReceiptV1> {
-  if (!record.activeTurn || !record.execution) {
+  const targetTurn = record.activeTurn
+  const activeExecution = record.execution
+  if (!targetTurn || !activeExecution) {
     return rejectReceipt(requestId, 'UNAVAILABLE', 'No active Claude turn to interrupt.', {
       nativeId: record.ref.nativeId,
     })
   }
-  if (targetExecution && targetExecution.nativeExecutionId !== record.execution.nativeExecutionId) {
+  if (targetExecution && targetExecution.nativeExecutionId !== activeExecution.nativeExecutionId) {
     return rejectReceipt(requestId, 'CONFLICT', 'Target execution is not the active Claude turn.', {
       nativeId: record.ref.nativeId,
     })
   }
+  if (!record.activeTurnInitialized && record.activeTurnInitPromise) {
+    const initialized = await record.activeTurnInitPromise
+    if (!initialized || record.activeTurn !== targetTurn || record.execution !== activeExecution) {
+      return rejectReceipt(requestId, 'UNAVAILABLE', 'Active Claude turn ended before SDK initialization completed.', {
+        nativeId: record.ref.nativeId,
+      })
+    }
+  }
   try {
-    await record.activeTurn.interrupt()
+    await targetTurn.interrupt()
   } catch {
     return rejectReceipt(requestId, 'UNAVAILABLE', 'Failed to interrupt active Claude turn.', {
       nativeId: record.ref.nativeId,
@@ -136,6 +146,10 @@ function handleDetach(
     record.activeTurn.close()
     record.activeTurn = null
   }
+  record.activeTurnInitialized = false
+  record.resolveActiveTurnInit?.(false)
+  record.activeTurnInitPromise = null
+  record.resolveActiveTurnInit = null
   record.execution = null
   record.activeRequestId = null
   record.activity = 'idle'

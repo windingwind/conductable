@@ -506,6 +506,10 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         record.activeTurn.close()
         record.activeTurn = null
       }
+      record.activeTurnInitialized = false
+      record.resolveActiveTurnInit?.(false)
+      record.activeTurnInitPromise = null
+      record.resolveActiveTurnInit = null
       record.execution = null
       record.activeRequestId = null
       record.activity = 'idle'
