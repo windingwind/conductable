@@ -119,10 +119,13 @@ export function classifyCommentVerdict(comment) {
   return match[1]?.toUpperCase() === 'APPROVE' ? 'approve' : 'request-changes'
 }
 
+const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
+const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+
 /**
  * Assigns a review or verdict-comment entry to at most ONE explicit reviewer handle.
- * Never matches incidental topic words (e.g. "Tested Claude" in a Codex review) and never
- * credits one verdict to two reviewers.
+ * Requires a known reviewer login or an explicit reviewer handle on a trusted shared account.
+ * Untrusted logins are never credited; unnamed approvals on multi-reviewer PRs are never credited.
  * @param {{ author?: { login?: string }, body?: string, source?: 'review' | 'comment' }} entry
  * @param {readonly string[]} applicableReviewers
  * @returns {string | null}
@@ -130,25 +133,28 @@ export function classifyCommentVerdict(comment) {
 function attributeReviewer(entry, applicableReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
   const body = String(entry.body ?? '').toLowerCase()
-  const handles = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 
-  for (const handle of handles) {
+  for (const handle of REVIEWER_HANDLES) {
     if (login === handle || login.includes(handle)) return handle
   }
 
-  const bodyMatches = handles.filter((handle) => body.includes(handle))
+  if (!TRUSTED_SHARED_LOGINS.has(login)) {
+    return null
+  }
+
+  const bodyMatches = REVIEWER_HANDLES.filter((handle) => body.includes(handle))
   if (bodyMatches.length === 1) return bodyMatches[0] ?? null
   if (bodyMatches.length > 1) return null
 
-  // PR issue comments with first-line VERDICT are used by dsh-claude-review; attribute solely
-  // to dsh-claude-review when applicable, never to Codex reviewers.
-  if (entry.source === 'comment' && applicableReviewers.includes('dsh-claude-review')) {
-    return 'dsh-claude-review'
-  }
-
-  // Unnamed verdict is only attributable when there is a single unambiguous reviewer.
+  // Unnamed verdict on the trusted shared account is only attributable on a single-reviewer PR.
   if (applicableReviewers.length === 1) return applicableReviewers[0] ?? null
   return null
+}
+
+/** @param {{ author?: { login?: string } }} entry @returns {boolean} */
+function isTrustedAuthor(entry) {
+  const login = String(entry.author?.login ?? '').toLowerCase()
+  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLES.some((h) => login === h || login.includes(h))
 }
 
 /**
@@ -379,13 +385,15 @@ export function evaluatePrLoop(
       }
     }
 
-    // Retain unresolved unattributed/ambiguous REQUEST-CHANGES on the current head
-    const latestUnattributed = unattributedVerdicts
+    // Retain ANY unresolved unattributed REQUEST-CHANGES from a trusted author on the current head.
+    // An unnamed APPROVE never clears an ambiguous REQUEST-CHANGES.
+    const unattributedRequests = unattributedVerdicts
+      .filter((v) => v.verdict === 'request-changes' && isTrustedAuthor(v))
       .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-      .at(-1)
-    if (latestUnattributed && latestUnattributed.verdict === 'request-changes') {
+    const latestUnattributedReq = unattributedRequests.at(-1)
+    if (latestUnattributedReq) {
       allReviewersApprovedCurrentHead = false
-      const ms = Date.parse(latestUnattributed.submittedAt)
+      const ms = Date.parse(latestUnattributedReq.submittedAt)
       if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
     }
 

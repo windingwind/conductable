@@ -211,7 +211,7 @@ describe('tools/pr-loop', () => {
             comments: [
               {
                 author: { login: 'windingwind' },
-                body: `VERDICT: APPROVE\n\nReviewed head ${sha.slice(0, 7)} for identity/authz.`,
+                body: `VERDICT: APPROVE\n\ndsh-claude-review reviewed head ${sha.slice(0, 7)} for identity/authz.`,
                 createdAt: '2027-01-01T00:42:00Z',
               },
             ],
@@ -605,6 +605,99 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(wrongShaCommentRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.equal(wrongShaCommentRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
+
+    // 3. Unrelated user comment "VERDICT: APPROVE" must NOT credit dsh-claude-review or trigger merge
+    const unrelatedUserRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 64,
+            title: 'auth tests',
+            headRefName: 'lane/L7-auth',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tests/auth.test.ts'],
+            reviews: [
+              {
+                author: { login: 'dsh-codex-review4' },
+                state: 'COMMENTED',
+                body: 'VERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:30:00Z',
+              },
+            ],
+            comments: [
+              {
+                author: { login: 'unrelated-user' },
+                body: `VERDICT: APPROVE\nhead ${sha.slice(0, 7)}`,
+                createdAt: '2027-01-01T00:31:00Z',
+              },
+            ],
+            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(unrelatedUserRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(unrelatedUserRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'), true)
+
+    // 4. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES
+    const ambiguousClearRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 65,
+            title: 'auth tests',
+            headRefName: 'lane/L7-auth',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tests/auth.test.ts'],
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:30:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-claude-review\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:31:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: REQUEST-CHANGES',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:35:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:36:00Z',
+              },
+            ],
+            comments: [],
+            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(ambiguousClearRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(ambiguousClearRes.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-7'), true)
   })
 
   it('persists base push CI hold across pending/unavailable until explicit SUCCESS and alerts once per full SHA forever (PR #57 Major 1)', () => {
