@@ -44,6 +44,8 @@ describe('@conductable/api-v1/coordination', () => {
 
     expect(() => asTaskId('   ')).toThrow(TypeError)
     expect(() => asAttemptId('')).toThrow(TypeError)
+    expect(() => asTaskId('a\u0000b')).toThrow(TypeError)
+    expect(() => asTaskId('a\uD800b')).toThrow(TypeError)
   })
 
   it('validates createTask strictly and rejects identity fields or unknown keys', () => {
@@ -132,5 +134,59 @@ describe('@conductable/api-v1/coordination', () => {
     expect(validatePositiveSafeInt(0, 'n').ok).toBe(false)
     expect(validateNonNegativeSafeInt(0, 'stage').ok).toBe(true)
     expect(validateNonNegativeSafeInt(-1, 'stage').ok).toBe(false)
+  })
+
+  it('validators return cloned snapshots immune to getter flips and post-validation caller mutation', () => {
+    let reads = 0
+    const completeRes = validateCompleteTaskInput({
+      requestId: 'r-snap',
+      taskId: 't-snap',
+      expectedRevision: 1,
+      evidence: {
+        kind: 'report',
+        get summary() {
+          reads += 1
+          return reads === 1 ? 'done' : ''
+        },
+      },
+      reviewerEvidence: { kind: 'review', summary: 'lgtm' },
+    })
+    expect(completeRes.ok).toBe(true)
+    if (completeRes.ok) {
+      expect(completeRes.value.evidence.summary).toBe('done')
+      expect(completeRes.value.reviewerEvidence?.summary).toBe('lgtm')
+    }
+
+    const mutableCriteria = { summary: 'tests pass', requiresReviewer: true }
+    const mutableRoutes: Array<string | null> = ['lead-1']
+    const createRes = validateCreateTaskInput({
+      requestId: 'r-create-snap',
+      scopeId: 'scope-1',
+      title: 'Immutable snapshot',
+      goal: 'Protect against post-validation mutation',
+      mode: 'exclusive',
+      completionCriteria: mutableCriteria,
+      reportRoutes: mutableRoutes,
+    })
+    mutableCriteria.requiresReviewer = false
+    mutableRoutes.push(null)
+    expect(createRes.ok).toBe(true)
+    if (createRes.ok) {
+      expect(createRes.value.completionCriteria.requiresReviewer).toBe(true)
+      expect(createRes.value.reportRoutes).toEqual(['lead-1'])
+    }
+
+    const mutableRetryEvidence = { kind: 'diagnostic', summary: 'exit 143' }
+    const retryRes = validateRetryAttemptInput({
+      requestId: 'r-retry-snap',
+      runId: 'run-1',
+      reason: 'confirmed terminated',
+      evidence: mutableRetryEvidence,
+    })
+    mutableRetryEvidence.summary = ''
+    expect(retryRes.ok).toBe(true)
+    if (retryRes.ok) {
+      expect(retryRes.value.evidence.summary).toBe('exit 143')
+    }
   })
 })

@@ -5,6 +5,7 @@
  * Pure browser-safe types, constants, and branded constructors — no Node built-ins.
  */
 import { type Brand, isNonEmptyString } from '../common/index.js'
+import { isWellFormedUnicodeString } from './validation.js'
 
 /** Semantic version of the v1 coordination contract served by this package build. */
 export const COORDINATION_API_VERSION = '1.0.0' as const
@@ -30,46 +31,46 @@ export type LeaseId = Brand<string, 'LeaseId'>
 /** Stable registered reporting policy identifier. */
 export type ReportingPolicyId = Brand<string, 'ReportingPolicyId'>
 
-/** Brands a non-empty string as a `TaskId`. */
+function brandId<T extends string>(value: string, name: string): T {
+  if (!isNonEmptyString(value) || !isWellFormedUnicodeString(value)) {
+    throw new TypeError(`${name} must be a non-empty well-formed Unicode string`)
+  }
+  return value as T
+}
+
+/** Brands a non-empty well-formed Unicode string as a `TaskId`. */
 export function asTaskId(value: string): TaskId {
-  if (!isNonEmptyString(value)) throw new TypeError('TaskId must be a non-empty string')
-  return value as TaskId
+  return brandId<TaskId>(value, 'TaskId')
 }
 
-/** Brands a non-empty string as an `AssignmentId`. */
+/** Brands a non-empty well-formed Unicode string as an `AssignmentId`. */
 export function asAssignmentId(value: string): AssignmentId {
-  if (!isNonEmptyString(value)) throw new TypeError('AssignmentId must be a non-empty string')
-  return value as AssignmentId
+  return brandId<AssignmentId>(value, 'AssignmentId')
 }
 
-/** Brands a non-empty string as a `RunId`. */
+/** Brands a non-empty well-formed Unicode string as a `RunId`. */
 export function asRunId(value: string): RunId {
-  if (!isNonEmptyString(value)) throw new TypeError('RunId must be a non-empty string')
-  return value as RunId
+  return brandId<RunId>(value, 'RunId')
 }
 
-/** Brands a non-empty string as an `AttemptId`. */
+/** Brands a non-empty well-formed Unicode string as an `AttemptId`. */
 export function asAttemptId(value: string): AttemptId {
-  if (!isNonEmptyString(value)) throw new TypeError('AttemptId must be a non-empty string')
-  return value as AttemptId
+  return brandId<AttemptId>(value, 'AttemptId')
 }
 
-/** Brands a non-empty string as a `ReportId`. */
+/** Brands a non-empty well-formed Unicode string as a `ReportId`. */
 export function asReportId(value: string): ReportId {
-  if (!isNonEmptyString(value)) throw new TypeError('ReportId must be a non-empty string')
-  return value as ReportId
+  return brandId<ReportId>(value, 'ReportId')
 }
 
-/** Brands a non-empty string as a `LeaseId`. */
+/** Brands a non-empty well-formed Unicode string as a `LeaseId`. */
 export function asLeaseId(value: string): LeaseId {
-  if (!isNonEmptyString(value)) throw new TypeError('LeaseId must be a non-empty string')
-  return value as LeaseId
+  return brandId<LeaseId>(value, 'LeaseId')
 }
 
-/** Brands a non-empty string as a `ReportingPolicyId`. */
+/** Brands a non-empty well-formed Unicode string as a `ReportingPolicyId`. */
 export function asReportingPolicyId(value: string): ReportingPolicyId {
-  if (!isNonEmptyString(value)) throw new TypeError('ReportingPolicyId must be a non-empty string')
-  return value as ReportingPolicyId
+  return brandId<ReportingPolicyId>(value, 'ReportingPolicyId')
 }
 
 /** Task assignment mode: exclusive (single atomic CAS claim) or collaborative (multiple explicit assignees). */

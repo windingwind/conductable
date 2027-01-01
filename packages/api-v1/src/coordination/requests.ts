@@ -274,7 +274,7 @@ export type AttemptCommandReceiptV1 = CoordinationCommandReceiptV1<AttemptRecord
 /** Result payload for `submitReport` receipts. */
 export type ReportCommandReceiptV1 = CoordinationCommandReceiptV1<TaskReportRecordV1>
 
-/** Validates a structured `EvidenceRefV1` strictly (rejecting unknown keys, invalid Unicode, or empty required fields). */
+/** Validates a structured `EvidenceRefV1` strictly, returning a fresh snapshot decoupled from caller objects/getters. */
 export function validateEvidenceRef(value: unknown, label = 'evidence'): ResultV1<EvidenceRefV1> {
   const checked = validateStrictKeys(value, ['kind', 'summary', 'refId', 'digest'], label)
   if (!checked.ok) return checked
@@ -283,18 +283,27 @@ export function validateEvidenceRef(value: unknown, label = 'evidence'): ResultV
   if (!kind.ok) return kind
   const summary = validateUnicodeText(rec['summary'], `${label}.summary`)
   if (!summary.ok) return summary
+  let refId: string | undefined
   if (rec['refId'] !== undefined) {
-    const refId = validateBrandedId(rec['refId'], `${label}.refId`)
-    if (!refId.ok) return refId
+    const validatedRefId = validateBrandedId(rec['refId'], `${label}.refId`)
+    if (!validatedRefId.ok) return validatedRefId
+    refId = validatedRefId.value
   }
+  let digest: string | undefined
   if (rec['digest'] !== undefined) {
-    const digest = validateUnicodeText(rec['digest'], `${label}.digest`)
-    if (!digest.ok) return digest
+    const validatedDigest = validateUnicodeText(rec['digest'], `${label}.digest`)
+    if (!validatedDigest.ok) return validatedDigest
+    digest = validatedDigest.value
   }
-  return ok(rec as unknown as EvidenceRefV1)
+  return ok({
+    kind: kind.value,
+    summary: summary.value,
+    ...(refId !== undefined ? { refId } : {}),
+    ...(digest !== undefined ? { digest } : {}),
+  })
 }
 
-/** Validates `CreateTaskInputV1` strictly (rejecting caller/owner/unknown keys and invalid modes). */
+/** Validates `CreateTaskInputV1` strictly, returning a fresh snapshot decoupled from caller objects/arrays. */
 export function validateCreateTaskInput(value: unknown): ResultV1<CreateTaskInputV1> {
   const checked = validateStrictKeys(
     value,
@@ -303,41 +312,61 @@ export function validateCreateTaskInput(value: unknown): ResultV1<CreateTaskInpu
   )
   if (!checked.ok) return checked
   const rec = checked.value
-  const reqId = validateBrandedId(rec['requestId'], 'createTask.requestId')
+  const reqId = validateBrandedId<RequestId>(rec['requestId'], 'createTask.requestId')
   if (!reqId.ok) return reqId
-  const scopeId = validateBrandedId(rec['scopeId'], 'createTask.scopeId')
+  const scopeId = validateBrandedId<ScopeId>(rec['scopeId'], 'createTask.scopeId')
   if (!scopeId.ok) return scopeId
+  let parentTaskId: TaskId | undefined
   if (rec['parentTaskId'] !== undefined) {
-    const parentId = validateBrandedId(rec['parentTaskId'], 'createTask.parentTaskId')
+    const parentId = validateBrandedId<TaskId>(rec['parentTaskId'], 'createTask.parentTaskId')
     if (!parentId.ok) return parentId
+    parentTaskId = parentId.value
   }
   const title = validateUnicodeText(rec['title'], 'createTask.title')
   if (!title.ok) return title
   const goal = validateUnicodeText(rec['goal'], 'createTask.goal')
   if (!goal.ok) return goal
-  if (rec['mode'] !== 'exclusive' && rec['mode'] !== 'collaborative') {
+  const mode = rec['mode']
+  if (mode !== 'exclusive' && mode !== 'collaborative') {
     return fail(conductableError('INVALID', 'createTask.mode must be exclusive or collaborative'))
   }
   const criteria = validateStrictKeys(rec['completionCriteria'], ['summary', 'requiresReviewer'], 'createTask.completionCriteria')
   if (!criteria.ok) return criteria
   const criteriaSummary = validateUnicodeText(criteria.value['summary'], 'createTask.completionCriteria.summary')
   if (!criteriaSummary.ok) return criteriaSummary
-  if (typeof criteria.value['requiresReviewer'] !== 'boolean') {
+  const requiresReviewer = criteria.value['requiresReviewer']
+  if (typeof requiresReviewer !== 'boolean') {
     return fail(conductableError('INVALID', 'createTask.completionCriteria.requiresReviewer must be a boolean'))
   }
+  let reportRoutes: readonly ParticipantId[] | undefined
   if (rec['reportRoutes'] !== undefined) {
     if (!Array.isArray(rec['reportRoutes'])) {
       return fail(conductableError('INVALID', 'createTask.reportRoutes must be an array'))
     }
+    const routes: ParticipantId[] = []
     for (const route of rec['reportRoutes']) {
-      const checkedRoute = validateBrandedId(route, 'createTask.reportRoutes[]')
+      const checkedRoute = validateBrandedId<ParticipantId>(route, 'createTask.reportRoutes[]')
       if (!checkedRoute.ok) return checkedRoute
+      routes.push(checkedRoute.value)
     }
+    reportRoutes = routes
   }
-  return ok(rec as unknown as CreateTaskInputV1)
+  return ok({
+    requestId: reqId.value,
+    scopeId: scopeId.value,
+    ...(parentTaskId !== undefined ? { parentTaskId } : {}),
+    title: title.value,
+    goal: goal.value,
+    mode,
+    completionCriteria: {
+      summary: criteriaSummary.value,
+      requiresReviewer,
+    },
+    ...(reportRoutes !== undefined ? { reportRoutes } : {}),
+  })
 }
 
-/** Validates `CompleteTaskInputV1` strictly (requiring `expectedRevision` and structured `evidence`). */
+/** Validates `CompleteTaskInputV1` strictly, returning a fresh snapshot decoupled from caller objects/getters. */
 export function validateCompleteTaskInput(value: unknown): ResultV1<CompleteTaskInputV1> {
   const checked = validateStrictKeys(
     value,
@@ -346,37 +375,53 @@ export function validateCompleteTaskInput(value: unknown): ResultV1<CompleteTask
   )
   if (!checked.ok) return checked
   const rec = checked.value
-  const reqId = validateBrandedId(rec['requestId'], 'completeTask.requestId')
+  const reqId = validateBrandedId<RequestId>(rec['requestId'], 'completeTask.requestId')
   if (!reqId.ok) return reqId
-  const taskId = validateBrandedId(rec['taskId'], 'completeTask.taskId')
+  const taskId = validateBrandedId<TaskId>(rec['taskId'], 'completeTask.taskId')
   if (!taskId.ok) return taskId
   const rev = validatePositiveSafeInt(rec['expectedRevision'], 'completeTask.expectedRevision')
   if (!rev.ok) return rev
   const evidence = validateEvidenceRef(rec['evidence'], 'completeTask.evidence')
   if (!evidence.ok) return evidence
+  let reviewerEvidence: EvidenceRefV1 | undefined
   if (rec['reviewerEvidence'] !== undefined) {
     const reviewer = validateEvidenceRef(rec['reviewerEvidence'], 'completeTask.reviewerEvidence')
     if (!reviewer.ok) return reviewer
+    reviewerEvidence = reviewer.value
   }
-  return ok(rec as unknown as CompleteTaskInputV1)
+  return ok({
+    requestId: reqId.value,
+    taskId: taskId.value,
+    expectedRevision: rev.value,
+    evidence: evidence.value,
+    ...(reviewerEvidence !== undefined ? { reviewerEvidence } : {}),
+  })
 }
 
-/** Validates `RetryAttemptInputV1` strictly (requiring auditable `reason` and structured `evidence`). */
+/** Validates `RetryAttemptInputV1` strictly, returning a fresh snapshot decoupled from caller objects/getters. */
 export function validateRetryAttemptInput(value: unknown): ResultV1<RetryAttemptInputV1> {
   const checked = validateStrictKeys(value, ['requestId', 'runId', 'reason', 'evidence', 'leaseTtlMs'], 'retryAttempt')
   if (!checked.ok) return checked
   const rec = checked.value
-  const reqId = validateBrandedId(rec['requestId'], 'retryAttempt.requestId')
+  const reqId = validateBrandedId<RequestId>(rec['requestId'], 'retryAttempt.requestId')
   if (!reqId.ok) return reqId
-  const runId = validateBrandedId(rec['runId'], 'retryAttempt.runId')
+  const runId = validateBrandedId<RunId>(rec['runId'], 'retryAttempt.runId')
   if (!runId.ok) return runId
   const reason = validateUnicodeText(rec['reason'], 'retryAttempt.reason')
   if (!reason.ok) return reason
   const evidence = validateEvidenceRef(rec['evidence'], 'retryAttempt.evidence')
   if (!evidence.ok) return evidence
+  let leaseTtlMs: number | undefined
   if (rec['leaseTtlMs'] !== undefined) {
     const ttl = validatePositiveSafeInt(rec['leaseTtlMs'], 'retryAttempt.leaseTtlMs')
     if (!ttl.ok) return ttl
+    leaseTtlMs = ttl.value
   }
-  return ok(rec as unknown as RetryAttemptInputV1)
+  return ok({
+    requestId: reqId.value,
+    runId: runId.value,
+    reason: reason.value,
+    evidence: evidence.value,
+    ...(leaseTtlMs !== undefined ? { leaseTtlMs } : {}),
+  })
 }
