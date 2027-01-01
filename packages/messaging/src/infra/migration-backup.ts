@@ -9,7 +9,7 @@
  * before advancing `user_version`, and rolls back atomically on failure.
  */
 import { randomUUID } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, renameSync, unlinkSync } from 'node:fs'
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, openSync, renameSync, unlinkSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { MessagingError } from '../domain/errors.js'
 
@@ -131,10 +131,15 @@ function validateMigrationPlan(
   return ordered
 }
 
+function createPrivateEmptyFile(filePath: string): void {
+  const fd = openSync(filePath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600)
+  closeSync(fd)
+}
+
 /**
- * Create a consistent `VACUUM INTO` backup of `db` before migration, enforce `0o600`
- * permissions, and verify that the backup opens cleanly with `PRAGMA integrity_check`
- * and identical per-table row counts.
+ * Create a consistent `VACUUM INTO` backup of `db` before migration into a pre-created
+ * `0o600` file (closing any umask window before `chmod`), and verify that the backup
+ * opens cleanly with `PRAGMA integrity_check` and identical per-table row counts.
  */
 export function createVerifiedMessagingBackup(
   db: DatabaseSync,
@@ -144,10 +149,22 @@ export function createVerifiedMessagingBackup(
   const expectedCounts = collectMessagingRowCounts(db)
   const backupPath = `${dbPath}.v${fromVersion}-${Date.now()}-${randomUUID().slice(0, 8)}.bak`
   const escaped = backupPath.replace(/'/g, "''")
-  db.exec(`VACUUM INTO '${escaped}'`)
-  chmodSync(backupPath, 0o600)
-  const verified = verifySqliteFile(backupPath, fromVersion, expectedCounts)
-  return { backupPath, schemaVersion: verified.schemaVersion, rowCounts: verified.rowCounts }
+  createPrivateEmptyFile(backupPath)
+  try {
+    db.exec(`VACUUM INTO '${escaped}'`)
+    chmodSync(backupPath, 0o600)
+    const verified = verifySqliteFile(backupPath, fromVersion, expectedCounts)
+    return { backupPath, schemaVersion: verified.schemaVersion, rowCounts: verified.rowCounts }
+  } catch (err) {
+    if (existsSync(backupPath)) {
+      try {
+        unlinkSync(backupPath)
+      } catch {
+        // Ignore cleanup failure when propagating original backup error.
+      }
+    }
+    throw err
+  }
 }
 
 /**
@@ -173,6 +190,7 @@ export function restoreMessagingBackup(
   const source = verifySqliteFile(backupPath, undefined, expectedCounts)
   const tmpPath = `${targetDbPath}.restore-${randomUUID().slice(0, 8)}.tmp`
   try {
+    createPrivateEmptyFile(tmpPath)
     copyFileSync(backupPath, tmpPath)
     chmodSync(tmpPath, 0o600)
     verifySqliteFile(tmpPath, source.schemaVersion, source.rowCounts)

@@ -52,8 +52,10 @@ import {
   createAgentEndpointTransport,
   createAgentToolsRuntime,
   createSqliteWakeCorrelationStore,
+  executeAgentTool,
   inject as agentToolsInject,
   name as agentToolsName,
+  startLoopbackBroker,
   type AgentToolsRuntime,
   type DshToolRegistrationSpec,
 } from '../../packages/agent-tools/src/index.js'
@@ -1265,6 +1267,137 @@ describe('@conductable/agent-tools L1 contract & three-harness ring gate', () =>
       }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces broker auth-before-body + typed 413, tool requestId validation/retry, and late authority invalidation wiring', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    const access = createTestAccessService()
+    const orgRepo = new OrganizationRepository(orgDb)
+    orgRepo.ensureDefaultPersonalOrg()
+    const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+    const msgRuntime = createMessagingRuntime({
+      repository: new MessagingRepository(msgDb),
+    })
+    access.register('authority', orgRuntime.authority)
+    access.register('view', orgRuntime.viewProvider)
+    access.register('view', msgRuntime.viewProvider)
+
+    let lateAuthority: typeof orgRuntime.authority | undefined
+    const lateCtx = new Context()
+    lateCtx.provide(ACCESS_SERVICE_KEY, access)
+    let registeredResolver: ToolAttachmentResolverV1 | undefined
+    lateCtx.provide(SESSION_SERVICE_KEY, {
+      register(kind: string, impl: ToolAttachmentResolverV1) {
+        if (kind === 'toolAttachmentResolver') registeredResolver = impl
+        return () => {}
+      },
+    })
+    const fork = lateCtx.plugin(
+      { name: agentToolsName, inject: agentToolsInject, apply: applyAgentToolsPlugin },
+      { getAuthority: () => lateAuthority },
+    )
+    const broker = await startLoopbackBroker(() => access, AGENT_TOOLS_MCP_INGRESS_ID, 128)
+    try {
+      await new Promise(r => setTimeout(r, 40))
+      const ownerClient = unwrapOk(await access.authenticate(OWNER_CRED))
+      unwrapOk(
+        await ownerClient.organization.command('commit', {
+          requestId: asRequestId('cleanup-org-setup'),
+          changes: [
+            { kind: 'createParticipant', id: 'p_c', participantKind: 'agent', name: 'Cleanup Agent' },
+            { kind: 'addMember', memberId: 'p_c', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+            { kind: 'grantCapability', principalId: 'p_c', capability: 'messaging.send', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+          ],
+        }),
+      )
+
+      // 1. Tool requestId validation + same-ID retry idempotency
+      const emptyReqId = await executeAgentTool(ownerClient.messaging, 'conductable_send', {
+        requestId: '   ',
+        to: 'p_c',
+        scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+        kind: 'direct',
+        content: [{ kind: 'text', text: 'bad' }],
+        delivery: 'inbox',
+      })
+      expect(emptyReqId.ok).toBe(false)
+      if (!emptyReqId.ok) expect(emptyReqId.error.code).toBe('INVALID')
+
+      const firstSend = unwrapOk(
+        (await executeAgentTool(ownerClient.messaging, 'conductable_send', {
+          requestId: 'cleanup-retry-1',
+          to: 'p_c',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'retryable' }],
+          delivery: 'inbox',
+        })) as ResultV1<SendReceiptV1>,
+      )
+      const secondSend = unwrapOk(
+        (await executeAgentTool(ownerClient.messaging, 'conductable_send', {
+          requestId: 'cleanup-retry-1',
+          to: 'p_c',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'retryable' }],
+          delivery: 'inbox',
+        })) as ResultV1<SendReceiptV1>,
+      )
+      expect(firstSend.replayed).toBe(false)
+      expect(secondSend.replayed).toBe(true)
+      expect(secondSend.deliveryId).toBe(firstSend.deliveryId)
+
+      // 2. Late-appearing authority wires onBindingInvalidated when first observed
+      const lateSess = makeSessionRef('codex:local' as ProviderInstanceId, 'late-sess-1' as NativeSessionId)
+      const lateBind = unwrapOk(
+        await ownerClient.organization.command('bindEndpoint', {
+          requestId: asRequestId('cleanup-bind-late'),
+          participantId: 'p_c',
+          endpointRef: 'codex:local:late-sess-1',
+        }),
+      )
+      lateAuthority = orgRuntime.authority
+      const resolved = await registeredResolver?.resolve({ kind: 'sessionRef', sessionRef: lateSess })
+      const validToken = resolved?.launch.env['CONDUCTABLE_BINDING_TOKEN']
+      if (!validToken) throw new Error('expected token after late authority appears')
+
+      // 3. Broker auth-before-body: unauthenticated oversized body -> 403; authenticated oversized body -> 413
+      const hugePayload = JSON.stringify({ tool: 'conductable_inbox', args: { pad: 'x'.repeat(512) } })
+      const unauthRes = await fetch(broker.url, {
+        method: 'POST',
+        headers: { authorization: 'Bearer bogus-token', 'content-type': 'application/json' },
+        body: hugePayload,
+      })
+      expect(unauthRes.status).toBe(403)
+
+      const tooLargeRes = await fetch(broker.url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${validToken}`, 'content-type': 'application/json' },
+        body: hugePayload,
+      })
+      expect(tooLargeRes.status).toBe(413)
+
+      // Revoking binding invalidates the token via the lazily wired subscription
+      unwrapOk(
+        await ownerClient.organization.command('revoke', {
+          requestId: asRequestId('cleanup-revoke-late'),
+          target: { kind: 'binding', bindingId: lateBind.bindingId },
+        }),
+      )
+      const afterRevoke = await access.authenticate({
+        kind: 'endpointBinding',
+        ingressId: AGENT_TOOLS_MCP_INGRESS_ID,
+        token: validToken,
+      })
+      expect(afterRevoke.ok).toBe(false)
+      if (!afterRevoke.ok) expect(afterRevoke.error.code).toBe('FORBIDDEN')
+    } finally {
+      await broker.close()
+      await fork.dispose()
+      msgDb.close()
+      orgDb.close()
     }
   })
 })
