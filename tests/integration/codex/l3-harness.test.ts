@@ -15,6 +15,7 @@ import {
   verifyNativeApprovalPayloadAndDigest,
   writeL3Evidence,
 } from '../../probes/codex/l3-codex-harness.js'
+import { EvidenceValidationError } from '../../probes/support/index.js'
 
 describe('L3(codex) harness preflight, approval binding check, and evidence redaction', () => {
   it('rejects unset or ~/.codex home independent of ambient CONDUCTABLE_TEST_CODEX_HOME and strips ambient API keys', () => {
@@ -106,6 +107,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
       const { manifestPath, tracePath } = writeL3Evidence({
         caseId: 'l3-unit-check',
         status: 'NOT_VERIFIED',
+        credentialsPresent: false,
         command: 'pnpm test:probes',
         versions: { node: process.version, codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' },
         testCodexHome: '/Volumes/xyw/deepseek-harness/test-homes/codex',
@@ -138,6 +140,72 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
       const traceRaw = readFileSync(tracePath, 'utf8')
       expect(traceRaw).not.toContain(secret)
       expect(traceRaw).toContain('<REDACTED_L3_SECRET>')
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects real PASS without affirmative credentials or reported model ID, and records reported model ID when present', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'conductable-l3-pass-guard-'))
+    try {
+      // Negative control 1: null testCodexHome / missing credentials cannot write PASS.
+      expect(() =>
+        writeL3Evidence({
+          caseId: 'l3-no-creds-pass',
+          status: 'PASS',
+          credentialsPresent: true,
+          command: 'pnpm test:probes',
+          versions: { node: process.version, codex: null, conductableCommit: 'abc1234' },
+          testCodexHome: null,
+          expected: {},
+          actual: {},
+          notes: 'should reject',
+          rootDir: tmp,
+        }),
+      ).toThrowError(EvidenceValidationError)
+
+      // Negative control 2: credentials present but no reported model ID cannot write PASS.
+      expect(() =>
+        writeL3Evidence({
+          caseId: 'l3-no-model-pass',
+          status: 'PASS',
+          credentialsPresent: true,
+          command: 'pnpm test:probes',
+          versions: { node: process.version, codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' },
+          testCodexHome: '/Volumes/xyw/deepseek-harness/test-homes/codex',
+          expected: { ok: true },
+          actual: { ok: true },
+          notes: 'should reject without model',
+          rootDir: tmp,
+        }),
+      ).toThrowError(EvidenceValidationError)
+
+      // Positive control: reported model from thread/start response + affirmative credentials succeeds.
+      const { manifestPath } = writeL3Evidence({
+        caseId: 'l3-valid-pass',
+        status: 'PASS',
+        credentialsPresent: true,
+        command: 'CONDUCTABLE_TEST_CODEX_HOME=<TEST_CODEX_HOME> pnpm test:probes',
+        versions: { node: process.version, codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' },
+        testCodexHome: '/Volumes/xyw/deepseek-harness/test-homes/codex',
+        expected: { ok: true },
+        actual: { ok: true },
+        notes: 'verified',
+        rawTraces: [
+          {
+            dir: 'in',
+            generation: 1,
+            ts: '2027-01-01T00:00:00.000Z',
+            frame: { id: 1, result: { model: 'gpt-5.4', thread: { id: 't-1' } } },
+          },
+        ],
+        rootDir: tmp,
+      })
+
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+      expect(manifest['status']).toBe('PASS')
+      expect(manifest['credentialsPresent']).toBe(true)
+      expect(manifest['models']).toEqual([{ provider: 'codex', modelId: 'gpt-5.4', kind: 'real' }])
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

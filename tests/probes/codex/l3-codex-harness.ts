@@ -31,6 +31,7 @@ import {
   HarnessIsolationError,
   resolveIsolatedHarnessHome,
   writeProbeEvidence,
+  type ModelIdentity,
   type WrittenProbeEvidence,
 } from '../support/index.js'
 
@@ -79,12 +80,15 @@ export type L3PreflightResult =
 export interface L3EvidenceInput {
   readonly caseId: string
   readonly status: 'PASS' | 'FAIL' | 'NOT_VERIFIED'
+  /** Affirmative credential status from preflight (`preflight.ready`), never derived from `status`. */
+  readonly credentialsPresent: boolean
   readonly command: string
   readonly versions: L3VersionInfo
   readonly testCodexHome: string | null
   readonly expected: Record<string, unknown>
   readonly actual: Record<string, unknown>
   readonly notes: string
+  readonly models?: readonly ModelIdentity[]
   readonly rawTraces?: readonly TraceFrame[]
   readonly redactionCtx?: RedactionContext
   readonly rootDir?: string
@@ -274,6 +278,24 @@ export function verifyNativeApprovalPayloadAndDigest(
   }
 }
 
+/** Extracts unique real model IDs reported in Codex `thread/start` or `thread/resume` responses. */
+export function extractReportedCodexModels(rawTraces: readonly TraceFrame[]): readonly ModelIdentity[] {
+  const seen = new Set<string>()
+  const models: ModelIdentity[] = []
+  for (const entry of rawTraces) {
+    if (entry.dir !== 'in' || !entry.frame || typeof entry.frame !== 'object') continue
+    const result = (entry.frame as Record<string, unknown>)['result']
+    if (!result || typeof result !== 'object') continue
+    const model = (result as Record<string, unknown>)['model']
+    if (typeof model !== 'string') continue
+    const trimmed = model.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    models.push({ provider: 'codex', modelId: trimmed, kind: 'real' })
+  }
+  return models
+}
+
 /** Writes `manifest.json` and optional redacted `trace.jsonl` via shared `writeProbeEvidence`. */
 export function writeL3Evidence(input: L3EvidenceInput): WrittenProbeEvidence {
   const redactionCtx: RedactionContext = input.redactionCtx ?? { secrets: [] }
@@ -292,7 +314,9 @@ export function writeL3Evidence(input: L3EvidenceInput): WrittenProbeEvidence {
     }
   }
 
-  const credentialsPresent = input.status !== 'NOT_VERIFIED'
+  // Never synthesize credentialsPresent or modelId from status: require affirmative preflight + reported model.
+  const credentialsPresent = input.credentialsPresent && input.testCodexHome !== null
+  const models = input.models ?? extractReportedCodexModels(input.rawTraces ?? [])
   return writeProbeEvidence({
     requirement: 'R01',
     testId: 'PROV-02',
@@ -300,9 +324,7 @@ export function writeL3Evidence(input: L3EvidenceInput): WrittenProbeEvidence {
     status: input.status,
     mode: 'real',
     credentialsPresent,
-    models: credentialsPresent
-      ? [{ provider: 'codex', modelId: 'codex-app-server', kind: 'real' }]
-      : [],
+    models,
     command: input.command,
     versions: {
       node: input.versions.node,
