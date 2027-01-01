@@ -360,19 +360,20 @@ only `packages/api-v1`):
    return { platform, botOrAppId, platformUserId }
 ```
 
-- **L5 messaging seam**: in `@conductable/messaging`'s `parseBindingEndpointRef`
-  (`packages/messaging/src/public/service.ts`), canonical `telegram` and `discord` refs continue to
-  map to `{ providerId: platform, accountId: platformUserId }`, while `feishu` refs map to
-  `{ providerId: 'feishu', accountId: `${parsed.botOrAppId}:${parsed.platformUserId}` }` so the
-  Feishu adapter retains `appId` through both `deliver` and `reconcile` with zero
-  `EndpointTransportV1` interface changes (coordinated with L5).
+- **L5 messaging seam**: in `@conductable/messaging` (`packages/messaging/src/public/service.ts`),
+  **both** `parseBindingEndpointRef` and `filterPolicyCandidatesByActiveBindings` MUST reuse the
+  same canonical mapping: `telegram` and `discord` refs continue to map to
+  `{ providerId: platform, accountId: platformUserId }`, while `feishu` refs map to
+  ``{ providerId: 'feishu', accountId: `${parsed.botOrAppId}:${parsed.platformUserId}` }`` so both
+  default routing and policy-selected delivery/failover retain `appId` through `deliver` and
+  `reconcile` with zero `EndpointTransportV1` interface changes (coordinated with L5).
 
 ### A.7 Test plan, acceptance rows (`E04-feishu`, `AUTH-02`), and coordinator-only gate updates
 
 | Layer | Suite / File | Coverage | Requirements / IDs |
 | --- | --- | --- | --- |
 | Contract (`test:contract`) | `tests/contracts/channel-feishu.test.ts` | Canonical `feishu:<appId>:<openId>` validation (rejecting `oc_*`, `om_*`, `on_*`); Feishu vs Lark domain selection; WebSocket + mandatory-encrypted HTTP webhook verification (startup refused / `FORBIDDEN` without `Encrypt Key` + `Verification Token`, unencrypted HTTP body rejected, `card.action.trigger` over same signed+encrypted path, SHA-256 signature, ±5 min freshness, full-window nonce replay + full-cache fail-closed rejection, Verification Token, AES-256-CBC decrypt); bot-author drop; `tenant_access_token` in-memory refresh & dispose clear; per-member `MemberReceiptV1[]` mixed `delivered` + `in_doubt` + rate-limit `retryable: true` + strict `om_*` validation; cross-account AND **same-`openId`/different-`appId` restart `deliver`/`reconcile` control**; concurrent dedupe & unresolved-cursor watermark; 4-secret redaction | `R06`, `AUTH-02` |
-| E2E (`test:e2e:fake`) | `tests/e2e/authz/scenarios/channel-group-impersonation.test.ts` | Extends `P30-04` / `AUTH-02` to Feishu over real `session` + `organization` + `messaging` + `channel-feishu`: `oc_*` `chat_id` rejected at `bindEndpoint` and never authenticates; unbound user in admin group → `NOT_FOUND` + generic `'Access denied.'`; bound non-admin → `FORBIDDEN` + durable `deny` audit row; plain text `"APPROVE dec_1"` contained as untrusted text; interactive card callback bound to `operator.open_id`; per-endpoint revocation; primary-to-backup failover across Feishu ↔ Telegram/Discord | `R06`, `R08`, `AUTH-02`, `P30-04`; channel contribution to `R05` (`DEC-01..03`) |
+| E2E (`test:e2e:fake`) | `tests/e2e/authz/scenarios/channel-group-impersonation.test.ts` | Extends `P30-04` / `AUTH-02` to Feishu over real `session` + `organization` + `messaging` + `channel-feishu`: `oc_*` `chat_id` rejected at `bindEndpoint` and never authenticates; unbound user in admin group → `NOT_FOUND` + generic `'Access denied.'`; bound non-admin → `FORBIDDEN` + durable `deny` audit row; plain text `"APPROVE dec_1"` contained as untrusted text; interactive card callback bound to `operator.open_id`; per-endpoint revocation; active Feishu bindings with an explicit `EndpointRoutingPolicyV1` accepting the app-qualified `accountId` (`cli_A:ou_...`) and rejecting bare (`ou_...`) or foreign-app (`cli_B:ou_...`) candidates; primary-to-backup failover across Feishu ↔ Telegram/Discord | `R06`, `R08`, `AUTH-02`, `P30-04`; channel contribution to `R05` (`DEC-01..03`) |
 | Real host (`test:host`) | `tests/host/channels/` | Pinned DSH host activation of `@conductable/channel-feishu` (`disabled: true` default in bundle); restart SQLite correlation/cursor/dedupe continuity; full `DSH_HOME` + trace canary scan covering `appSecret`, `verificationToken`, `encryptKey`, and `tenantAccessToken` | `R06`, `R08`; channel contribution to `E06` |
 | Live smoke (`test:smoke:channels`) | `tests/smoke/channels.mjs` | Dedicated owner-provided Feishu/Lark test app with credentials loaded **only from the isolated test DSH profile credential store** (never env) and two real human test accounts. Passing `E04-feishu` requires affirmative evidence for all three D315 criteria: (1) **domain-routed decisions** reaching each designated human separately and settling via verified interactive card callbacks; (2) **group-impersonation refusal** (`P30-04` / `AUTH-02` in a Feishu group `oc_...`, linked with the fake-tier `P30-04` e2e evidence); and (3) **token/secret isolation** (redacted traces + scan confirming `App Secret`, `Verification Token`, `Encrypt Key`, and `tenant_access_token` never appear in DTOs, ledgers, traces, prompts, tool schemas, or `DSH_HOME` files, linked with the real-host 4-secret canary scan). Missing live credentials or any required criterion leaves `E04-feishu` `NOT_VERIFIED` (never `PASS`) | `R06`, `E04-feishu` |
 
