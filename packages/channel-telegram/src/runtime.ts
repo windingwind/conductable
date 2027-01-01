@@ -436,6 +436,17 @@ export function createTelegramChannelRuntime(
             message: 'coordination decision handler is not configured',
           }
         }
+        if (
+          scrub(parsed.decisionId) !== parsed.decisionId ||
+          scrub(parsed.actionDigest) !== parsed.actionDigest
+        ) {
+          return {
+            kind: 'rejected',
+            code: 'INVALID',
+            externalNotice: 'Invalid action payload.',
+            message: 'callback identifier or digest contains a configured secret value',
+          }
+        }
         const safeCallback: TelegramDecisionCallbackInput = {
           ...parsed,
           ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
@@ -443,6 +454,9 @@ export function createTelegramChannelRuntime(
         }
         const cbRes = await options.onDecisionCallback(client, safeCallback)
         if (!cbRes.ok) {
+          if (cbRes.error.code === 'UNAVAILABLE' || cbRes.error.code === 'IN_DOUBT') {
+            store.recordInboundFailure(eventId, now, cursor)
+          }
           return {
             kind: 'rejected',
             code: cbRes.error.code,
@@ -481,6 +495,9 @@ export function createTelegramChannelRuntime(
         delivery: 'wake',
       })
       if (!sendRes.ok) {
+        if (sendRes.error.code === 'UNAVAILABLE' || sendRes.error.code === 'IN_DOUBT') {
+          store.recordInboundFailure(eventId, now, cursor)
+        }
         return {
           kind: 'rejected',
           code: sendRes.error.code,

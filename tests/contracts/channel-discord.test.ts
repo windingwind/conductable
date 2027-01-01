@@ -566,7 +566,7 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     const botToken = `dc-canary-inbound-${randomBytes(8).toString('hex')}`
     const access = createTestAccessService()
     const sentTexts: string[] = []
-    const callbackReasons: string[] = []
+    const callbackPayloads: DiscordDecisionCallbackInput[] = []
     let failSendNext = false
 
     access.register('authority', {
@@ -623,7 +623,7 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       defaultScopeId: 'scope_team',
       onDecisionCallback: async (_client, input) => {
         await new Promise(r => setTimeout(r, 15))
-        callbackReasons.push(input.reason ?? '')
+        callbackPayloads.push(input)
         return ok(undefined)
       },
     })
@@ -665,11 +665,39 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       runtime.handleInboundEvent(intEvent),
     ])
     expect([c1.kind, c2.kind].toSorted()).toEqual(['dispatched', 'duplicate'])
-    expect(callbackReasons).toHaveLength(1)
-    expect(callbackReasons[0]).not.toContain(botToken)
+    expect(callbackPayloads).toHaveLength(1)
+    expect(JSON.stringify(callbackPayloads[0])).not.toContain(botToken)
     expect(runtime.getLastSequence()).toBe(200)
 
-    // 3. Transient failure on sequence 201 must NOT advance cursor across reopen, and retry succeeds.
+    // 2b. Callbacks containing configured secrets in decisionId or actionDigest are rejected before handler invocation.
+    const badDecisionIdInt = await runtime.handleInboundEvent({
+      kind: 'interaction',
+      interactionId: 'dc_secret_dec_id',
+      user: { id: '980000000000000002', bot: false },
+      customId: JSON.stringify({
+        decisionId: botToken,
+        revision: 1,
+        actionDigest: 'sha256:ok',
+        action: 'approve',
+      }),
+    })
+    expect(badDecisionIdInt.kind).toBe('rejected')
+    const badDigestInt = await runtime.handleInboundEvent({
+      kind: 'interaction',
+      interactionId: 'dc_secret_digest',
+      user: { id: '980000000000000002', bot: false },
+      customId: JSON.stringify({
+        decisionId: 'dec_ok',
+        revision: 1,
+        actionDigest: botToken,
+        action: 'approve',
+      }),
+    })
+    expect(badDigestInt.kind).toBe('rejected')
+    expect(callbackPayloads).toHaveLength(1)
+
+    // 3. Transient failure on sequence 201 followed by success on 202 must NOT advance resume cursor past 200
+    //    across reopen; retrying 201 advances cursor to 202 while replaying 202 returns duplicate.
     failSendNext = true
     const failedEvent: DiscordInboundEvent = {
       kind: 'message',
@@ -682,10 +710,22 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     const failRes = await runtime.handleInboundEvent(failedEvent)
     expect(failRes.kind).toBe('rejected')
     expect(runtime.getLastSequence()).toBe(200)
+
+    failSendNext = false
+    const laterEvent: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 202,
+      messageId: 'dc_later_ok_1',
+      channelId: 'dm_77',
+      author: { id: '980000000000000002', bot: false },
+      content: 'later message succeeds while 201 unresolved',
+    }
+    expect((await runtime.handleInboundEvent(laterEvent)).kind).toBe('dispatched')
+    expect(runtime.getLastSequence()).toBe(200)
+    const countBeforeReopen = sentTexts.length
     unreg()
     runtime.dispose()
 
-    failSendNext = false
     const reopened = createDiscordChannelRuntime({
       appId: '120000000000000001',
       dbPath,
@@ -698,7 +738,9 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     const unreg2 = access.register('ingress', reopened.ingressVerifier)
     expect(reopened.getLastSequence()).toBe(200)
     expect((await reopened.handleInboundEvent(failedEvent)).kind).toBe('dispatched')
-    expect(reopened.getLastSequence()).toBe(201)
+    expect(reopened.getLastSequence()).toBe(202)
+    expect((await reopened.handleInboundEvent(laterEvent)).kind).toBe('duplicate')
+    expect(sentTexts).toHaveLength(countBeforeReopen + 1)
     unreg2()
     reopened.dispose()
   })

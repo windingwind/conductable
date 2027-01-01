@@ -237,6 +237,40 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     )
     expect(httpReceipts[0]?.receipt.kind).toBe('in_doubt')
     expect(JSON.stringify(httpReceipts)).not.toContain(botToken)
+
+    // Non-scalar ([123]) and unsafe-integer HTTP 200 message_id payloads must also settle as in_doubt across reopen.
+    for (const [idx, badRawId] of ([[123], Number.MAX_SAFE_INTEGER + 10] as const).entries()) {
+      const badClient = createTelegramHttpClient({
+        botToken,
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ ok: true, result: { message_id: badRawId } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })) as typeof fetch,
+      })
+      const badDb = join(dir, `telegram-bad-id-${idx}.sqlite`)
+      const badRt = createTelegramChannelRuntime({
+        botId: 'bot_42',
+        dbPath: badDb,
+        apiClient: badClient,
+        botTokenForRedaction: botToken,
+      })
+      const addr: EndpointAddressV1 = { providerId: 'telegram', accountId: '10001', conversationId: '10001' }
+      const res = await badRt.transport.deliver(addr, {
+        wake: false,
+        members: [{ deliveryId: `del_bad_${idx}`, message: makeMessage(`m_b_${idx}`, 'hi') }],
+      })
+      expect(res[0]?.receipt.kind).toBe('in_doubt')
+      badRt.dispose()
+      const badReopened = createTelegramChannelRuntime({
+        botId: 'bot_42',
+        dbPath: badDb,
+        apiClient: new FakeTelegramApiClient(),
+      })
+      expect((await badReopened.transport.reconcile!(`del_bad_${idx}`, addr)).kind).toBe('in_doubt')
+      badReopened.dispose()
+    }
+
     rt2.dispose()
     expect(readFileSync(dbPath2).includes(Buffer.from(botToken))).toBe(false)
   })
@@ -484,7 +518,7 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     const botToken = `tg-canary-inbound-${randomBytes(8).toString('hex')}`
     const access = createTestAccessService()
     const sentTexts: string[] = []
-    const callbackReasons: string[] = []
+    const callbackPayloads: TelegramDecisionCallbackInput[] = []
     let failSendNext = false
 
     access.register('authority', {
@@ -541,7 +575,7 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
       defaultScopeId: 'scope_team',
       onDecisionCallback: async (_client, input) => {
         await new Promise(r => setTimeout(r, 15))
-        callbackReasons.push(input.reason ?? '')
+        callbackPayloads.push(input)
         return ok(undefined)
       },
     })
@@ -586,11 +620,43 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
       runtime.handleInboundUpdate(cbUpdate),
     ])
     expect([c1.kind, c2.kind].toSorted()).toEqual(['dispatched', 'duplicate'])
-    expect(callbackReasons).toHaveLength(1)
-    expect(callbackReasons[0]).not.toContain(botToken)
+    expect(callbackPayloads).toHaveLength(1)
+    expect(JSON.stringify(callbackPayloads[0])).not.toContain(botToken)
     expect(runtime.getLastUpdateId()).toBe(101)
 
-    // 3. Transient failure on update 102 must NOT advance cursor across reopen, and retry succeeds.
+    // 2b. Callbacks containing configured secrets in decisionId or actionDigest are rejected before handler invocation.
+    const badDecisionIdCb = await runtime.handleInboundUpdate({
+      updateId: 101,
+      callbackQuery: {
+        id: 'cb_secret_dec_id',
+        from: { id: '10001', isBot: false },
+        data: JSON.stringify({
+          decisionId: botToken,
+          revision: 1,
+          actionDigest: 'sha256:ok',
+          action: 'approve',
+        }),
+      },
+    })
+    expect(badDecisionIdCb.kind).toBe('rejected')
+    const badDigestCb = await runtime.handleInboundUpdate({
+      updateId: 101,
+      callbackQuery: {
+        id: 'cb_secret_digest',
+        from: { id: '10001', isBot: false },
+        data: JSON.stringify({
+          decisionId: 'dec_ok',
+          revision: 1,
+          actionDigest: botToken,
+          action: 'approve',
+        }),
+      },
+    })
+    expect(badDigestCb.kind).toBe('rejected')
+    expect(callbackPayloads).toHaveLength(1)
+
+    // 3. Transient failure on update 102 followed by success on 103 must NOT advance resume cursor past 101
+    //    across reopen; retrying 102 advances cursor to 103 while replaying 103 returns duplicate.
     failSendNext = true
     const failedUpdate: TelegramInboundUpdate = {
       updateId: 102,
@@ -604,10 +670,23 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     const failRes = await runtime.handleInboundUpdate(failedUpdate)
     expect(failRes.kind).toBe('rejected')
     expect(runtime.getLastUpdateId()).toBe(101)
+
+    failSendNext = false
+    const laterUpdate: TelegramInboundUpdate = {
+      updateId: 103,
+      message: {
+        messageId: 3,
+        from: { id: '10001', isBot: false },
+        chat: { id: '10001', type: 'private' },
+        text: 'later update succeeds while 102 unresolved',
+      },
+    }
+    expect((await runtime.handleInboundUpdate(laterUpdate)).kind).toBe('dispatched')
+    expect(runtime.getLastUpdateId()).toBe(101)
+    const countBeforeReopen = sentTexts.length
     unreg()
     runtime.dispose()
 
-    failSendNext = false
     const reopened = createTelegramChannelRuntime({
       botId: 'bot_42',
       dbPath,
@@ -619,8 +698,12 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     })
     const unreg2 = access.register('ingress', reopened.ingressVerifier)
     expect(reopened.getLastUpdateId()).toBe(101)
+    // Retrying 102 resolves the gap and advances the safe cursor to 103.
     expect((await reopened.handleInboundUpdate(failedUpdate)).kind).toBe('dispatched')
-    expect(reopened.getLastUpdateId()).toBe(102)
+    expect(reopened.getLastUpdateId()).toBe(103)
+    // Replaying 103 after resume is deduplicated (not dispatched twice).
+    expect((await reopened.handleInboundUpdate(laterUpdate)).kind).toBe('duplicate')
+    expect(sentTexts).toHaveLength(countBeforeReopen + 1)
     unreg2()
     reopened.dispose()
   })

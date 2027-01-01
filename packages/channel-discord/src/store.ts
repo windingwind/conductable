@@ -97,6 +97,14 @@ export class DiscordChannelStore {
         value TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS unresolved_cursors (
+        cursor_key TEXT NOT NULL,
+        cursor_value INTEGER NOT NULL,
+        event_id TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL,
+        PRIMARY KEY (cursor_key, cursor_value)
+      ) STRICT;
     `)
   }
 
@@ -175,8 +183,27 @@ export class DiscordChannelStore {
   }
 
   /**
-   * Atomically record a processed inbound event ID and (optionally) advance a monotonic numeric
-   * cursor inside a single SQLite transaction. Called only after command dispatch succeeds.
+   * Record an unresolved inbound event at `cursor` so later out-of-order successes cannot advance
+   * the durable resume cursor past this gap until it is retried and settled.
+   */
+  recordInboundFailure(
+    eventId: string,
+    recordedAt: number,
+    cursor?: { readonly key: string; readonly value: number },
+  ): void {
+    if (cursor === undefined) return
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO unresolved_cursors (cursor_key, cursor_value, event_id, recorded_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(cursor.key, cursor.value, eventId, recordedAt)
+  }
+
+  /**
+   * Atomically record a processed inbound event ID and (optionally) advance the safe monotonic
+   * resume cursor inside a single SQLite transaction, never advancing past any unresolved earlier
+   * cursor in `unresolved_cursors`. Called only after command dispatch succeeds.
    */
   recordInboundSuccess(
     eventId: string,
@@ -188,9 +215,22 @@ export class DiscordChannelStore {
     try {
       this.recordInboundEvent(eventId, requestId, processedAt)
       if (cursor !== undefined) {
-        const prev = Number(this.getCursor(cursor.key) ?? '-1')
-        if (cursor.value > prev) {
-          this.setCursor(cursor.key, String(cursor.value), processedAt)
+        this.db
+          .prepare('DELETE FROM unresolved_cursors WHERE cursor_key = ? AND cursor_value = ?')
+          .run(cursor.key, cursor.value)
+        const maxKey = `max_settled:${cursor.key}`
+        const prevMax = Number(this.getCursor(maxKey) ?? '-1')
+        const nextMax = Math.max(prevMax, cursor.value)
+        this.setCursor(maxKey, String(nextMax), processedAt)
+
+        const minRow = this.db
+          .prepare('SELECT MIN(cursor_value) AS min_unres FROM unresolved_cursors WHERE cursor_key = ?')
+          .get(cursor.key) as { min_unres: number | null }
+        const safeTarget =
+          minRow.min_unres === null ? nextMax : Math.min(nextMax, minRow.min_unres - 1)
+        const prevSafe = Number(this.getCursor(cursor.key) ?? '-1')
+        if (safeTarget > prevSafe) {
+          this.setCursor(cursor.key, String(safeTarget), processedAt)
         }
       }
       this.db.exec('COMMIT')

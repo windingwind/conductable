@@ -92,10 +92,15 @@ export function createTelegramHttpClient(options: TelegramHttpClientOptions): Te
             message: redactTelegramSecrets(`telegram sendMessage HTTP ${response.status}: ${bodyText}`, secrets),
           }
         }
-        const json = (await response.json()) as { ok?: boolean; result?: { message_id?: number | string } }
+        const json = (await response.json()) as { ok?: boolean; result?: { message_id?: unknown } }
         const rawId = json.result?.message_id
-        const msgIdStr = rawId === undefined ? '' : String(rawId)
-        if (!json.ok || !/^[1-9][0-9]{0,19}$/.test(msgIdStr)) {
+        let msgIdStr: string | undefined
+        if (typeof rawId === 'number') {
+          if (Number.isSafeInteger(rawId) && rawId > 0) msgIdStr = String(rawId)
+        } else if (typeof rawId === 'string' && /^[1-9][0-9]{0,19}$/.test(rawId)) {
+          msgIdStr = rawId
+        }
+        if (!json.ok || msgIdStr === undefined) {
           return { kind: 'error', status: 502, message: 'telegram sendMessage returned malformed message_id' }
         }
         return { kind: 'ok', messageId: msgIdStr }
