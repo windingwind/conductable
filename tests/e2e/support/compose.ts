@@ -12,7 +12,7 @@ import { mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Context } from '@deepseek-ai/cordis'
-import type { BoundClientV1 } from '../../../packages/api-v1/src/access/index.js'
+import type { AccessPrincipalV1, BoundClientV1 } from '../../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
   conductableError,
@@ -618,6 +618,8 @@ export interface ComposedM2Stack {
   readonly agentTools?: AgentToolsRuntime
   /** Pre-authenticated local owner client bound to this stack's `AccessServiceV1`. */
   readonly owner: BoundClientV1
+  /** Returns the real `AccessPrincipalV1` minted by `AccessServiceV1` for `client`. */
+  principalOf(client: BoundClientV1): AccessPrincipalV1
   /** Returns the local owner secret persisted in `ownerSecretPath` (mode 0600). */
   ownerSecret(): string
   /** Authenticates a fresh local owner client using the file-backed secret. */
@@ -647,8 +649,18 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
   const access = createAccessService({ ownerSecretStore })
   const session = createSessionRegistry({ repository: sessionRepo, clock: clock.nowIso })
   const disposers = new Set<Disposer>()
+  const principalsBySessionView = new WeakMap<BoundClientV1['session'], AccessPrincipalV1>()
 
-  disposers.add(access.register('view', { kind: 'session', open: principal => session.openView(principal) }))
+  disposers.add(
+    access.register('view', {
+      kind: 'session',
+      open: principal => {
+        const view = session.openView(principal)
+        principalsBySessionView.set(view, principal)
+        return view
+      },
+    }),
+  )
 
   let orgDb: ReturnType<typeof openOrganizationDb> | undefined
   let orgRepo: OrganizationRepository | undefined
@@ -744,6 +756,13 @@ export async function composeM2Stack(options?: ComposeM2StackOptions): Promise<C
     msgRegistry: msgRuntime.registry,
     ...(agentTools ? { agentTools } : {}),
     owner,
+    principalOf(client: BoundClientV1): AccessPrincipalV1 {
+      const principal = principalsBySessionView.get(client.session)
+      if (!principal) {
+        throw new Error('BoundClientV1 was not issued by this stack AccessServiceV1')
+      }
+      return principal
+    },
     ownerSecret: () => access.getOwnerSecret(),
     authenticateOwner: async () =>
       unwrapOk(await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })),

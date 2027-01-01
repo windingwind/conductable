@@ -14,11 +14,11 @@
  */
 import { statSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import type { AccessPrincipalV1 } from '../../../packages/api-v1/src/access/index.js'
-import { asRequestId, ok, type IdentityNamespace } from '../../../packages/api-v1/src/common/index.js'
+import type { BoundClientV1 } from '../../../packages/api-v1/src/access/index.js'
+import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
 import type { InboxEventV1, SendReceiptV1 } from '../../../packages/api-v1/src/messaging/index.js'
 import type { OrganizationChangeEventV1 } from '../../../packages/api-v1/src/organization/index.js'
-import type { RuntimeEventV1 } from '../../../packages/api-v1/src/session/index.js'
+import type { RuntimeEventV1, SessionCommandReceiptV1, ToolAttachmentRef } from '../../../packages/api-v1/src/session/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../packages/organization/src/index.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -31,18 +31,6 @@ import {
   type ComposedM2Stack,
   type E2eMcpClient,
 } from '../support/compose.js'
-
-const LOCAL_OWNER_NAMESPACE = 'ns_local_owner' as IdentityNamespace
-
-function makeOwnerPrincipalForAttachment(): AccessPrincipalV1 {
-  return {
-    subject: { kind: 'localOwner', participantId: 'owner' },
-    namespace: LOCAL_OWNER_NAMESPACE,
-    check: () => ok(undefined),
-    authorize: async () => ok(undefined),
-    onInvalidated: () => () => {},
-  }
-}
 
 function dumpSqliteTables(dbPath: string): string {
   const db = new DatabaseSync(dbPath, { readOnly: true })
@@ -107,8 +95,8 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
     )
 
     // Issue a real ToolAttachmentRef and create a session through SessionServiceV1
-    const attachmentRef = unwrapOk(
-      await stack.agentTools!.attachments.issueAttachmentRef(makeOwnerPrincipalForAttachment(), {
+    const attachmentRef: ToolAttachmentRef = unwrapOk(
+      await stack.agentTools!.attachments.issueAttachmentRef(stack.principalOf(owner), {
         participantId: 'p_codex',
       }),
     )
@@ -230,11 +218,11 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
     )
 
     // Create two attached sessions: one to revoke, one to remain active
-    const ownerPrincipal = makeOwnerPrincipalForAttachment()
-    const refRevoked = unwrapOk(
+    const ownerPrincipal = stack.principalOf(owner1)
+    const refRevoked: ToolAttachmentRef = unwrapOk(
       await stack.agentTools!.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_revoked' }),
     )
-    const refActive = unwrapOk(
+    const refActive: ToolAttachmentRef = unwrapOk(
       await stack.agentTools!.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_active' }),
     )
 
@@ -400,5 +388,157 @@ describe('E2E Authz A.3: credential isolation and revoked-binding persistence ac
     await mcpActive2.request('initialize')
     const inboxAfterRestart = unwrapOk(await mcpActive2.callTool<{ items: unknown[] }>('conductable_inbox', {}))
     expect(inboxAfterRestart.items.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('enforces session.attachTools scope authorization and requester-namespace binding on toolAttachmentRef through real entry points', async () => {
+    const stack = await composeM2Stack({ dirPrefix: 'authz-attach-tools' })
+    stacks.push(stack)
+    const fakeProvider = createE2eFakeProvider({ id: 'fake:attach-authz', harness: 'codex', clock: stack.clock })
+    await stack.registerProvider(fakeProvider.provider)
+
+    const owner = stack.owner
+
+    unwrapOk(
+      await owner.organization.command('commit', {
+        requestId: asRequestId('attach-authz-setup'),
+        changes: [
+          { kind: 'createScope', id: 's_team', name: 'Team Scope', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+          { kind: 'createScope', id: 's_child', name: 'Child Scope', parentUnitId: 's_team' },
+          { kind: 'createScope', id: 's_other', name: 'Other Scope', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+          { kind: 'createParticipant', id: 'p_attacher', participantKind: 'agent', name: 'Authorized Attacher' },
+          { kind: 'createParticipant', id: 'p_unauth', participantKind: 'agent', name: 'Unprivileged Caller' },
+          { kind: 'createParticipant', id: 'p_thief', participantKind: 'agent', name: 'Cross-Requester Thief' },
+          { kind: 'createParticipant', id: 'p_target', participantKind: 'agent', name: 'Attached Target' },
+          // p_attacher has session.attachTools ONLY in s_child, plus session.create on fakeProvider
+          { kind: 'grantCapability', id: 'g_att_tools', principalId: 'p_attacher', capability: 'session.attachTools', scopeId: 's_child' },
+          { kind: 'grantCapability', id: 'g_att_create', principalId: 'p_attacher', capability: 'session.create', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+          // p_thief has session.create (can create sessions) but must NEVER redeem p_attacher's toolAttachmentRef
+          { kind: 'grantCapability', id: 'g_thief_create', principalId: 'p_thief', capability: 'session.create', scopeId: DEFAULT_PERSONAL_SCOPE_ID },
+        ],
+      }),
+    )
+
+    for (const [id, ep] of [
+      ['p_attacher', 'dsh:attacher-1'],
+      ['p_unauth', 'dsh:unauth-att-1'],
+      ['p_thief', 'dsh:thief-1'],
+    ] as const) {
+      unwrapOk(
+        await owner.organization.command('bindEndpoint', {
+          requestId: asRequestId(`bind-${id}`),
+          participantId: id,
+          endpointRef: ep,
+        }),
+      )
+    }
+
+    const attacher: BoundClientV1 = unwrapOk(
+      await stack.access.authenticate({
+        kind: 'hostCall',
+        ingressId: stack.agentTools!.dshIngress.id,
+        context: { agent: 'attacher-1' },
+      }),
+    )
+    const unauth: BoundClientV1 = unwrapOk(
+      await stack.access.authenticate({
+        kind: 'hostCall',
+        ingressId: stack.agentTools!.dshIngress.id,
+        context: { agent: 'unauth-att-1' },
+      }),
+    )
+    const thief: BoundClientV1 = unwrapOk(
+      await stack.access.authenticate({
+        kind: 'hostCall',
+        ingressId: stack.agentTools!.dshIngress.id,
+        context: { agent: 'thief-1' },
+      }),
+    )
+
+    // 1. Unauthorized caller cannot issue a toolAttachmentRef -> FORBIDDEN
+    const unauthIssue = await stack.agentTools!.attachments.issueAttachmentRef(stack.principalOf(unauth), {
+      participantId: 'p_target',
+      scopeId: 's_child',
+    })
+    expect(unwrapErr(unauthIssue).code).toBe('FORBIDDEN')
+
+    // 2. Scope widening on session.attachTools refused (s_child grant does not authorize parent s_team or sibling s_other)
+    expect(
+      unwrapErr(
+        await stack.agentTools!.attachments.issueAttachmentRef(stack.principalOf(attacher), {
+          participantId: 'p_target',
+          scopeId: 's_team',
+        }),
+      ).code,
+    ).toBe('FORBIDDEN')
+    expect(
+      unwrapErr(
+        await stack.agentTools!.attachments.issueAttachmentRef(stack.principalOf(attacher), {
+          participantId: 'p_target',
+          scopeId: 's_other',
+        }),
+      ).code,
+    ).toBe('FORBIDDEN')
+
+    // 3. Authorized caller issues a toolAttachmentRef in s_child
+    const stolenCandidateRef: ToolAttachmentRef = unwrapOk(
+      await stack.agentTools!.attachments.issueAttachmentRef(stack.principalOf(attacher), {
+        participantId: 'p_target',
+        scopeId: 's_child',
+      }),
+    )
+
+    // 4. Cross-requester hijack via real session.command('create') -> fails with FORBIDDEN before provider dispatch
+    const dispatchesBeforeHijack = fakeProvider.dispatches.length
+    const thiefReceipt: SessionCommandReceiptV1 = unwrapOk(
+      await thief.session.command('create', {
+        providerInstanceId: fakeProvider.providerId,
+        requestId: asRequestId('thief-hijack-create'),
+        toolAttachmentRef: stolenCandidateRef,
+      }),
+    )
+    expect(thiefReceipt.state).toBe('failed')
+    expect(thiefReceipt.error?.code).toBe('FORBIDDEN')
+    expect(fakeProvider.dispatches.length).toBe(dispatchesBeforeHijack)
+
+    // Failed create also releases the compromised ref so even the original requester cannot reuse it
+    const afterReleaseReceipt: SessionCommandReceiptV1 = unwrapOk(
+      await attacher.session.command('create', {
+        providerInstanceId: fakeProvider.providerId,
+        requestId: asRequestId('attacher-after-release'),
+        toolAttachmentRef: stolenCandidateRef,
+      }),
+    )
+    expect(afterReleaseReceipt.state).toBe('failed')
+    expect(afterReleaseReceipt.error?.code).toBe('FORBIDDEN')
+
+    // 5. Legitimate requester issues a fresh ref and redeems it via real session.command('create') -> succeeds
+    const validRef: ToolAttachmentRef = unwrapOk(
+      await stack.agentTools!.attachments.issueAttachmentRef(stack.principalOf(attacher), {
+        participantId: 'p_target',
+        scopeId: 's_child',
+      }),
+    )
+    const okCreate: SessionCommandReceiptV1 = unwrapOk(
+      await attacher.session.command('create', {
+        providerInstanceId: fakeProvider.providerId,
+        requestId: asRequestId('attacher-valid-create'),
+        toolAttachmentRef: validRef,
+      }),
+    )
+    expect(['dispatched', 'accepted', 'completed']).toContain(okCreate.state)
+    expect(okCreate.toolBinding?.participantId).toBe('p_target')
+
+    // 6. Replaying an already-confirmed ref on a second create -> FORBIDDEN before provider dispatch
+    const dispatchesBeforeReplay = fakeProvider.dispatches.length
+    const replayRefReceipt: SessionCommandReceiptV1 = unwrapOk(
+      await attacher.session.command('create', {
+        providerInstanceId: fakeProvider.providerId,
+        requestId: asRequestId('attacher-replay-ref'),
+        toolAttachmentRef: validRef,
+      }),
+    )
+    expect(replayRefReceipt.state).toBe('failed')
+    expect(replayRefReceipt.error?.code).toBe('FORBIDDEN')
+    expect(fakeProvider.dispatches.length).toBe(dispatchesBeforeReplay)
   })
 })
