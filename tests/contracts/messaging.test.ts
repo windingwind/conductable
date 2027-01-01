@@ -1170,4 +1170,173 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       db.close()
     }
   })
+
+  it('W2 (ADR-0013): supports endpointPolicy registration, duplicate CONFLICT, disposal, and primary-to-backup failover without blind IN_DOUBT failover', async () => {
+    const deliveredTo: string[] = []
+    let primaryBehavior: 'non-retryable' | 'in-doubt' = 'non-retryable'
+    const db = openMessagingDb(':memory:')
+    try {
+      const repo = new MessagingRepository(db, () => 20_000)
+      const runtime = createMessagingRuntime({
+        repository: repo,
+        clock: () => 20_000,
+      })
+      const access = createTestAccessService()
+      access.register('view', runtime.viewProvider)
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+      const disposeWakeup = runtime.registry.register('wakeupPolicy', {
+        id: 'failover-no-cooldown',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const disposeEpPolicy = runtime.registry.register('endpointPolicy', {
+        id: 'channel-failover',
+        select() {
+          return [
+            { endpointRef: 'telegram:bot1:1001', address: { providerId: 'telegram', accountId: '1001' } },
+            { endpointRef: 'discord:app1:2002', address: { providerId: 'discord', accountId: '2002' } },
+          ]
+        },
+      })
+      // Duplicate endpointPolicy id throws CONFLICT
+      expect(() =>
+        runtime.registry.register('endpointPolicy', { id: 'channel-failover', select: () => [] }),
+      ).toThrow(/already registered/)
+
+      const disposeDiscord = runtime.registry.register('endpoint', {
+        id: 'discord',
+        async deliver(addr, outbound) {
+          deliveredTo.push(`${addr.providerId}:${addr.accountId}`)
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const, externalReceiptId: `dc-${m.deliveryId}` } }))
+        },
+      })
+
+      try {
+        // 1. Primary transport ('telegram') unregistered -> fails over automatically to backup ('discord')
+        const m1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('w2-fo-1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'failover unregistered' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m1.deliveryId })
+        expect(deliveredTo).toEqual(['discord:2002'])
+
+        // 2. Primary transport registered and returns confirmed non-retryable failure -> fails over to backup ('discord')
+        const disposeTelegram = runtime.registry.register('endpoint', {
+          id: 'telegram',
+          async deliver(addr, outbound) {
+            deliveredTo.push(`${addr.providerId}:${addr.accountId}`)
+            if (primaryBehavior === 'non-retryable') {
+              return outbound.members.map(m => ({
+                deliveryId: m.deliveryId,
+                receipt: { kind: 'failed' as const, retryable: false, errorCode: 'USER_BLOCKED_BOT' },
+              }))
+            }
+            return outbound.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'in_doubt' as const, reason: 'network-timeout' },
+            }))
+          },
+        })
+        try {
+          const m2 = unwrapOk(
+            await owner.command('send', {
+              requestId: asRequestId('w2-fo-2'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'failover non-retryable' }],
+              delivery: 'wake',
+            }),
+          )
+          expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: m2.deliveryId })
+          expect(deliveredTo).toEqual(['discord:2002', 'telegram:1001', 'discord:2002'])
+
+          // 3. Primary transport returns IN_DOUBT -> MUST NOT blindly fail over to backup!
+          primaryBehavior = 'in-doubt'
+          const m3 = unwrapOk(
+            await owner.command('send', {
+              requestId: asRequestId('w2-fo-3'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'no blind failover on in-doubt' }],
+              delivery: 'wake',
+            }),
+          )
+          expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'in_doubt', deliveryId: m3.deliveryId })
+          expect(deliveredTo).toEqual(['discord:2002', 'telegram:1001', 'discord:2002', 'telegram:1001'])
+          expect(unwrapOk(await owner.query('delivery', { deliveryId: m3.deliveryId })).state).toBe('IN_DOUBT')
+        } finally {
+          disposeTelegram()
+        }
+      } finally {
+        disposeDiscord()
+        disposeEpPolicy()
+        disposeWakeup()
+      }
+    } finally {
+      db.close()
+    }
+  })
+
+  it('W2 (ADR-0012): revalidates sender authority immediately before external dispatch and dead-letters revoked senders with zero side effects', async () => {
+    let senderStillAuthorized = true
+    let transportCalls = 0
+    const db = openMessagingDb(':memory:')
+    try {
+      const repo = new MessagingRepository(db, () => 30_000)
+      const runtime = createMessagingRuntime({
+        repository: repo,
+        clock: () => 30_000,
+        resolveAddress: () => ({ providerId: 'reval-ep', accountId: 'acc-1' }),
+        revalidateSender: () => senderStillAuthorized,
+      })
+      const access = createTestAccessService()
+      access.register('view', runtime.viewProvider)
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+      const disposeTransport = runtime.registry.register('endpoint', {
+        id: 'reval-ep',
+        async deliver(_addr, outbound) {
+          transportCalls++
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      try {
+        const m1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('w2-reval-1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'enqueued while authorized' }],
+            delivery: 'wake',
+          }),
+        )
+        // Sender's grant expires or is revoked before DeliveryWorker dispatches
+        senderStillAuthorized = false
+        expect(await runtime.worker.processOnce()).toMatchObject({
+          kind: 'dead_letter',
+          deliveryId: m1.deliveryId,
+          errorCode: 'sender-authority-revoked',
+        })
+        expect(transportCalls).toBe(0)
+        expect(unwrapOk(await owner.query('delivery', { deliveryId: m1.deliveryId })).state).toBe('dead_letter')
+      } finally {
+        disposeTransport()
+      }
+    } finally {
+      db.close()
+    }
+  })
 })

@@ -12,9 +12,11 @@ import type {
   DeliveryId,
   DeliveryReceiptV1,
   EndpointAddressV1,
+  EndpointCandidateV1,
   EndpointProviderId,
   EndpointTransportV1,
   MemberReceiptV1,
+  MessageRecordV1,
   WakeupPolicyV1,
 } from '@conductable/api-v1/messaging'
 import type { BatchSettlementEntry, ClaimedOutboxItem, MessagingRepository } from './repository.js'
@@ -25,6 +27,14 @@ export type EndpointAddressResolver = (
   participantId: string,
 ) => EndpointAddressV1 | undefined | Promise<EndpointAddressV1 | undefined>
 
+/** Resolves ordered primary/backup endpoint candidates for a message (ADR-0013 §1). */
+export type EndpointCandidateResolver = (
+  message: MessageRecordV1,
+) => readonly EndpointCandidateV1[] | undefined | Promise<readonly EndpointCandidateV1[] | undefined>
+
+/** Point-of-use sender authority revalidation immediately before external dispatch (ADR-0012 §1). */
+export type SenderRevalidator = (message: MessageRecordV1) => boolean | Promise<boolean>
+
 /** Reports whether a recipient participant currently has an active running execution. */
 export type TargetRunningProbe = (participantId: string) => boolean
 
@@ -34,6 +44,8 @@ export interface DeliveryWorkerOptions {
   readonly getTransport: (providerId: EndpointProviderId) => EndpointTransportV1 | undefined
   readonly getWakeupPolicy: () => WakeupPolicyV1
   readonly resolveAddress?: EndpointAddressResolver
+  readonly resolveCandidates?: EndpointCandidateResolver
+  readonly revalidateSender?: SenderRevalidator
   readonly isTargetRunning?: TargetRunningProbe
   readonly clock?: () => number
   readonly leaseMs?: number
@@ -87,6 +99,8 @@ export class DeliveryWorker {
   private readonly getTransport: (providerId: EndpointProviderId) => EndpointTransportV1 | undefined
   private readonly getWakeupPolicy: () => WakeupPolicyV1
   private readonly resolveAddress: EndpointAddressResolver
+  private readonly resolveCandidates?: EndpointCandidateResolver
+  private readonly revalidateSender?: SenderRevalidator
   private readonly isTargetRunning: TargetRunningProbe
   private readonly now: () => number
   private readonly leaseMs: number
@@ -100,6 +114,8 @@ export class DeliveryWorker {
     this.getTransport = options.getTransport
     this.getWakeupPolicy = options.getWakeupPolicy
     this.resolveAddress = options.resolveAddress ?? (() => undefined)
+    if (options.resolveCandidates !== undefined) this.resolveCandidates = options.resolveCandidates
+    if (options.revalidateSender !== undefined) this.revalidateSender = options.revalidateSender
     this.isTargetRunning = options.isTargetRunning ?? (() => false)
     this.now = options.clock ?? (() => Date.now())
     this.leaseMs = options.leaseMs ?? 10_000
@@ -146,46 +162,74 @@ export class DeliveryWorker {
     return this.dispatchClaimed(claimed, batchPeers, decision.kind === 'wake', ts)
   }
 
+  private async resolveOrderedCandidates(message: MessageRecordV1): Promise<readonly EndpointCandidateV1[]> {
+    const policyCandidates = this.resolveCandidates ? await this.resolveCandidates(message) : undefined
+    if (policyCandidates && policyCandidates.length > 0) return policyCandidates
+    const single = await this.resolveAddress(message.to)
+    return single ? [{ endpointRef: encodeEndpointKey(single), address: single }] : []
+  }
+
   private async dispatchClaimed(
     primary: ClaimedOutboxItem,
     peers: readonly ClaimedOutboxItem[],
     shouldWake: boolean,
     ts: number,
   ): Promise<ProcessOutcome> {
-    const address = await this.resolveAddress(primary.delivery.recipientId)
-    if (!address) {
+    // ADR-0012 §1: revalidate sender grant/epoch immediately before any external side effect.
+    let eligiblePeers = peers
+    if (this.revalidateSender) {
+      if (!(await this.revalidateSender(primary.message))) {
+        this.repository.failOrDeadLetter(primary.delivery.id, primary.outboxId, false, 'sender-authority-revoked', primary.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
+        return { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: 'sender-authority-revoked' }
+      }
+      const checked: ClaimedOutboxItem[] = []
+      for (const peer of peers) {
+        if (await this.revalidateSender(peer.message)) {
+          checked.push(peer)
+        } else {
+          this.repository.failOrDeadLetter(peer.delivery.id, peer.outboxId, false, 'sender-authority-revoked', peer.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
+        }
+      }
+      eligiblePeers = checked
+    }
+
+    const candidates = await this.resolveOrderedCandidates(primary.message)
+    if (candidates.length === 0) {
       // M6: unresolved non-inbox deliveries (wake/batch) defer until a transport registers,
       // independently of shouldWake (e.g. even when targetRunning downgrades wake to false).
       if (primary.message.delivery !== 'inbox') {
         const deferUntil = ts + this.retryDelayMs
         this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
-        for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+        for (const peer of eligiblePeers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
         return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
       }
       if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
         return { kind: 'idle' }
       }
-      for (const peer of peers) {
+      for (const peer of eligiblePeers) {
         this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)
       }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
-    const transport = this.getTransport(address.providerId)
-    if (!transport) {
+    const available = candidates
+      .map(candidate => ({ candidate, transport: this.getTransport(candidate.address.providerId) }))
+      .filter((entry): entry is { candidate: EndpointCandidateV1; transport: EndpointTransportV1 } => entry.transport !== undefined)
+    const first = available[0]
+    if (!first) {
       const deferUntil = ts + this.retryDelayMs
       this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
-      for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+      for (const peer of eligiblePeers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
       return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
     }
 
-    const epKey = encodeEndpointKey(address)
-    if (this.repository.hasSentToEndpoint(primary.delivery.id, epKey)) {
-      if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, undefined, ts)) {
+    const initialEpKey = encodeEndpointKey(first.candidate.address)
+    if (this.repository.hasSentToEndpoint(primary.delivery.id, initialEpKey)) {
+      if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, initialEpKey, undefined, ts)) {
         return { kind: 'idle' }
       }
-      for (const peer of peers) {
-        this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, epKey, undefined, ts)
+      for (const peer of eligiblePeers) {
+        this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, initialEpKey, undefined, ts)
       }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
@@ -193,25 +237,47 @@ export class DeliveryWorker {
     // Persist every member's IN_DOUBT state + wake batch metadata BEFORE external I/O,
     // so every member is independently reconcilable and a confirmed wake counts once per batch.
     const wakeBatchId = shouldWake ? `wkb_${randomUUID()}` : undefined
-    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts, undefined, shouldWake, wakeBatchId)) {
+    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, initialEpKey, ts, undefined, shouldWake, wakeBatchId)) {
       return { kind: 'idle' }
     }
-    const activePeers = peers.filter(p =>
-      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts, undefined, shouldWake, wakeBatchId),
+    const activePeers = eligiblePeers.filter(p =>
+      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, initialEpKey, ts, undefined, shouldWake, wakeBatchId),
     )
     const activeItems = [primary, ...activePeers]
 
-    let memberReceipts: readonly MemberReceiptV1[]
-    try {
-      memberReceipts = await transport.deliver(address, {
-        members: activeItems.map(item => ({ deliveryId: item.delivery.id, message: item.message })),
-        wake: shouldWake,
+    let chosen = first
+    let chosenEpKey = initialEpKey
+    let memberReceipts: readonly MemberReceiptV1[] = []
+    for (let i = 0; i < available.length; i += 1) {
+      const entry = available[i]
+      if (!entry) break
+      chosen = entry
+      chosenEpKey = encodeEndpointKey(entry.candidate.address)
+      if (i > 0) {
+        const failoverTs = this.now()
+        for (const item of activeItems) {
+          this.repository.updateInDoubtEndpoint(item.delivery.id, chosenEpKey, failoverTs)
+        }
+      }
+      try {
+        memberReceipts = await entry.transport.deliver(entry.candidate.address, {
+          members: activeItems.map(item => ({ deliveryId: item.delivery.id, message: item.message })),
+          wake: shouldWake,
+        })
+      } catch {
+        return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: 'transport-exception' }
+      }
+      // Fail over to the next backup endpoint ONLY on confirmed non-retryable failure for every member;
+      // never fail over on IN_DOUBT or partial settlement (R03).
+      const byId = new Map<DeliveryId, DeliveryReceiptV1>(memberReceipts.map(r => [r.deliveryId, r.receipt]))
+      const allNonRetryableFailed = activeItems.every(item => {
+        const r = byId.get(item.delivery.id)
+        return r !== undefined && r.kind === 'failed' && !r.retryable
       })
-    } catch {
-      return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: 'transport-exception' }
+      if (!allNonRetryableFailed || i === available.length - 1) break
     }
 
-    return this.settleMemberReceipts(activeItems, transport, epKey, shouldWake, wakeBatchId, memberReceipts)
+    return this.settleMemberReceipts(activeItems, chosen.transport, chosenEpKey, shouldWake, wakeBatchId, memberReceipts)
   }
 
   private settleMemberReceipts(
