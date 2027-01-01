@@ -212,6 +212,7 @@ process.exit(1)
           status: 'PASS',
           mode: 'deterministic',
           conductableCommit: '37d6cfe',
+          gitDirty: false,
           versions: { node: '24.22.3' },
         }),
       )
@@ -266,6 +267,7 @@ process.exit(1)
           status: 'PASS',
           mode: 'scripted',
           conductableCommit: '37d6cfe',
+          gitDirty: false,
           command: 'pnpm test:host -- rec-01',
           versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
         }),
@@ -410,6 +412,7 @@ process.exit(1)
           status: 'PASS',
           mode: 'scripted',
           conductableCommit: testedParentSha,
+          gitDirty: false,
           versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
         }),
       )
@@ -421,6 +424,7 @@ process.exit(1)
           status: 'PASS',
           mode: 'real',
           conductableCommit: 'deadbee',
+          gitDirty: false,
           versions: { node: '24.22.3', dsh: '0.4.1-alpha.1' },
         }),
       )
@@ -661,49 +665,178 @@ process.exit(1)
     }
   })
 
-  it('aligns COMP-01..03 criteria with their actual producers, lists companion same-commit runs, and sanitizes internal ownership phrases', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-comp-map-'))
+  it('enforces B1 completeness (REC-02/PROV-03/MSG-02), spec p.36 COMP mapping + supplementary COMP-02, ORG-01/03 -> ORG-02 citation, gitDirty rejection, failed same-commit runs, strict docs/delivery reuse, and gate-adjacent paths', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-audit-fixes-'))
     const evDir = join(tmp, 'artifacts/evidence')
     try {
       seedMiniRepo(tmp)
       writeFileSync(
+        join(tmp, 'requirements/R02.yaml'),
+        'id: R02\ntitle: "Organization"\nacceptance_tests: [ORG-01, ORG-02, ORG-03]\n',
+      )
+      writeFileSync(
+        join(tmp, 'requirements/R03.yaml'),
+        'id: R03\ntitle: "Messaging"\nacceptance_tests: [MSG-01, MSG-02, MSG-03]\n',
+      )
+      writeFileSync(
         join(tmp, 'requirements/R07.yaml'),
         'id: R07\ntitle: "Compatibility"\nacceptance_tests: [COMP-01, COMP-02, COMP-03]\n',
+      )
+      writeFileSync(
+        join(tmp, 'requirements/R08.yaml'),
+        'id: R08\ntitle: "Recovery"\nacceptance_tests: [REC-01, REC-02]\n',
       )
       writeFileSync(
         join(tmp, 'docs/assumptions/L5.md'),
         '# L5\n\n## Trade-offs\n\n| ID | Trade-off | Alternative rejected |\n| --- | --- | --- |\n| T-L5-04 | Scoped grant check. | Editing tests outside L5 ownership in a cleanup PR; tracked for next update. |\n',
       )
       const sha = 'c3054d7f3c10592a0f021cb4dd908a0cd6dddaf6'
-      const writeM = (testId, runId, status, mode, command, notes) => {
+      const writeM = (testId, runId, extra) => {
         mkdirSync(join(evDir, testId, runId), { recursive: true })
         writeFileSync(
           join(evDir, testId, runId, 'manifest.json'),
           JSON.stringify({
             requirement: testId.startsWith('PROV') ? 'R01' : 'R07',
             test: testId,
-            status,
-            mode,
-            command,
-            notes,
+            status: 'PASS',
+            mode: 'deterministic',
+            command: 'corepack pnpm test:compat',
             conductableCommit: sha,
+            gitDirty: false,
             versions: { node: '24.21.0' },
+            ...extra,
           }),
         )
       }
-      writeM('COMP-01', '2027-01-01T19-33-50Z', 'NOT_VERIFIED', 'deterministic', 'corepack pnpm test:compat', 'Frozen-RC baseline pending.')
-      writeM('COMP-02', '2027-01-01T19-33-51Z', 'PASS', 'deterministic', 'corepack pnpm test:compat', 'Browser safety passed.')
-      writeM('COMP-03', '2027-01-01T19-33-48Z', 'PASS', 'deterministic', 'corepack pnpm test:compat', 'Host support matrix passed.')
-      writeM('PROV-02', '2027-01-01T19-35-42Z', 'PASS', 'real', 'pnpm test:smoke:codex', 'Codex smoke')
-      writeM('PROV-02', '2027-01-01T19-40-25Z-l3-approval-binding', 'PASS', 'real', 'pnpm test:probes', 'Codex approval')
-      writeM('PROV-02', '2027-01-01T19-40-43Z-l3-interrupt-resume', 'PASS', 'real', 'pnpm test:probes', 'Codex interrupt')
+
+      // COMP-01..03: COMP-01 NOT_VERIFIED, COMP-02 wave-2 + supplementary check, COMP-03 PASS citing own manifest
+      writeM('COMP-01', '2027-01-01T19-33-50Z', { status: 'NOT_VERIFIED', notes: 'Frozen-RC baseline pending.' })
+      writeM('COMP-02', '2027-01-01T19-33-51Z', { notes: 'Browser safety passed.' })
+      writeM('COMP-03', '2027-01-01T19-33-48Z', { notes: 'Host support matrix passed.' })
+
+      // PROV-01: clean real PASS, but has an earlier same-commit FAIL run -> MUST force M2: NOT_VERIFIED
+      writeM('PROV-01', '2027-01-01T19-30-00Z', { status: 'FAIL', mode: 'real', command: 'pnpm test:smoke:dsh', notes: 'first attempt failed' })
+      writeM('PROV-01', '2027-01-01T19-35-00Z', { status: 'PASS', mode: 'real', command: 'pnpm test:smoke:dsh', notes: 'retry passed' })
+
+      // PROV-02: clean real PASS with companion runs -> M2: PASS
+      writeM('PROV-02', '2027-01-01T19-35-42Z', { mode: 'real', command: 'pnpm test:smoke:codex' })
+      writeM('PROV-02', '2027-01-01T19-40-25Z-l3-approval-binding', { mode: 'real', command: 'pnpm test:probes' })
+
+      // PROV-03: real PASS without deferExercised -> M2: NOT_VERIFIED naming proven vs missing
+      writeM('PROV-03', '2027-01-01T19-36-08Z', { mode: 'real', command: 'pnpm test:smoke:claude', actual: { resume: true } })
+
+      // ORG-01/02/03: all clean PASS; ORG-01 and ORG-03 must cite ORG-02 manifest
+      writeM('ORG-01', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract' })
+      writeM('ORG-02', '2027-01-01T19-33-46Z', { command: 'pnpm test:contract' })
+      writeM('ORG-03', '2027-01-01T19-33-47Z', { command: 'pnpm test:contract' })
+
+      // MSG-01: dirty manifest -> MUST be rejected as M2: NOT_VERIFIED
+      writeM('MSG-01', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract', gitDirty: true })
+      // MSG-02: missing cooldown/hop-limit attestation -> M2: NOT_VERIFIED
+      writeM('MSG-02', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract', actual: { inDoubtPreserved: true } })
+      // MSG-03: missing gitDirty field entirely -> MUST be rejected as M2: NOT_VERIFIED
+      writeM('MSG-03', '2027-01-01T19-39-29Z', { mode: 'real', command: 'pnpm test:probes', gitDirty: undefined })
+
+      // REC-01: clean PASS; REC-02: missing backup/crashPoints/deterministicNoResend -> M2: NOT_VERIFIED
+      writeM('REC-01', '2027-01-01T19-34-48Z', { mode: 'scripted', command: 'pnpm test:host' })
+      writeM('REC-02', '2027-01-01T19-34-55Z', { mode: 'scripted', command: 'pnpm test:host', actual: { rotatedEpoch: 2 } })
 
       const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      assert.match(res.markdown, /Frozen-RC consumer compatibility.*`COMP-01`.*`M2: NOT_VERIFIED`/)
-      assert.match(res.markdown, /browser safety, declaration portability, and deep-import rejection.*`COMP-02`.*`M2: PASS`/)
-      assert.match(res.markdown, /Host support matrix alignment.*tests\/contracts\/session\.contract\.test\.ts.*`COMP-03`.*`M2: PASS`/)
-      assert.match(res.markdown, /`PROV-02`.*companion runs: `2027-01-01T19-35-42Z`, `2027-01-01T19-40-25Z-l3-approval-binding`/)
+
+      // Header states per-row mode rule, clean-tree rule, and failed-same-commit rule
+      assert.match(res.markdown, /Per-row mode rule \(spec p\.36\)/)
+      assert.match(res.markdown, /gitDirty=false/)
+      assert.match(res.markdown, /zero same-commit `FAIL` runs/)
+
+      // B1 rows
+      assert.match(res.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| proven: epoch rotation.*missing: pre-migration SQLite backup/)
+      assert.match(res.markdown, /\| `PROV-03` \| .* \| `M2: NOT_VERIFIED` \| proven \(real\): native session smoke.*missing: defer\/resume/)
+      assert.match(res.markdown, /\| `MSG-02` \| .* \| `M2: NOT_VERIFIED` \| proven: IN_DOUBT parking.*missing: cooldown and hop-limit attestation/)
+
+      // COMP-01..03 reverted to spec p.36; COMP-02 is wave-2 + supplementary check (not counted in PASS)
+      assert.match(res.markdown, /Host support matrix and api-v1 public\/browser consumer compatibility gate \| `COMP-01` \| .* \| `M2: NOT_VERIFIED` \|/)
+      assert.match(res.markdown, /Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .* \| `Out of M2 scope \(wave 2\)` \|/)
+      assert.match(res.markdown, /API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .* \| `M2: PASS` \|/)
+      assert.doesNotMatch(res.markdown, /session\.contract\.test\.ts/)
+      assert.match(res.markdown, /## Supplementary checks \(not counted in R01–R08 PASS totals\)/)
+      assert.match(res.markdown, /`Supplementary: PASS`/)
+
+      // ORG-01 and ORG-03 cite ORG-02 manifest
+      assert.match(res.markdown, /\| `ORG-01` \| .*artifacts\/evidence\/ORG-02\/2027-01-01T19-33-46Z\/manifest\.json.* \| `M2: PASS` \| .*also cites ORG-02/)
+      assert.match(res.markdown, /\| `ORG-03` \| .*artifacts\/evidence\/ORG-02\/2027-01-01T19-33-46Z\/manifest\.json.* \| `M2: PASS` \| .*also cites ORG-02/)
+
+      // Failed same-commit run on PROV-01 forces NOT_VERIFIED citing the failed run
+      assert.match(res.markdown, /\| `PROV-01` \| .* \| `M2: NOT_VERIFIED` \| same-commit FAIL run\(s\) present \(`2027-01-01T19-30-00Z`\)/)
+
+      // Dirty / missing gitDirty rejected
+      assert.match(res.markdown, /\| `MSG-01` \| .* \| `M2: NOT_VERIFIED` \| evidence manifest recorded dirty working tree \(gitDirty=true\)/)
+      assert.match(res.markdown, /\| `MSG-03` \| .* \| `M2: NOT_VERIFIED` \| evidence manifest missing clean-tree attestation \(gitDirty!==false\)/)
+
+      // PASS count = PROV-02, ORG-01, ORG-02, ORG-03, COMP-03, REC-01 (6 total; COMP-02 supplementary is NOT counted)
+      assert.equal(res.counts.PASS, 6)
+      assert.equal(res.counts.OUT_OF_M2_SCOPE, 1)
       assert.doesNotMatch(res.markdown, /outside L5 ownership/i)
+
+      // Major 5: tools/ic-build changes MUST NOT be treated as delivery-only reuse
+      const { collectAcceptedCandidateShas } = await import('./index.mjs')
+      const mockAdapter = {
+        getParents: (s) => (s === 'head2' ? ['head1'] : s === 'head1' ? ['base0'] : []),
+        listChangedFiles: (from, to) =>
+          from === 'head1' && to === 'head2'
+            ? ['docs/delivery/M2-evidence.md']
+            : from === 'base0' && to === 'head1'
+              ? ['tools/ic-build/index.mjs', 'docs/delivery/M2-evidence.md']
+              : [],
+      }
+      assert.deepEqual(collectAcceptedCandidateShas(mockAdapter, 'head2'), ['head2', 'head1'])
+
+      // Major 4 helper check: scripts/lib/evidence.mjs isGitDirty on clean vs dirty temp git repo
+      const { isGitDirty } = await import('../../scripts/lib/evidence.mjs')
+      const gitTmp = mkdtempSync(join(tmpdir(), 'ic-build-dirty-check-'))
+      try {
+        runGit(['init', '-b', 'main'], gitTmp)
+        writeFileSync(join(gitTmp, '.gitignore'), 'artifacts/\n')
+        writeFileSync(join(gitTmp, 'tracked.txt'), 'clean\n')
+        runGit(['add', '.'], gitTmp)
+        runGit(['commit', '-m', 'init'], gitTmp)
+        mkdirSync(join(gitTmp, 'artifacts/evidence'), { recursive: true })
+        writeFileSync(join(gitTmp, 'artifacts/evidence/ignored.json'), '{}')
+        assert.equal(isGitDirty(gitTmp), false, 'gitignored artifacts must not mark tree dirty')
+        writeFileSync(join(gitTmp, 'tracked.txt'), 'dirty\n')
+        assert.equal(isGitDirty(gitTmp), true, 'modified tracked file must mark tree dirty')
+      } finally {
+        rmSync(gitTmp, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('includes gate-adjacent paths (scripts/run-suite.mjs, scripts/lib/suite-runner.mjs, tools/merge-pr/) in D300b gateChanges', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-gate-paths-'))
+    try {
+      runGit(['init', '-b', 'main'], tmp)
+      writeFileSync(join(tmp, 'README.md'), 'init\n')
+      runGit(['add', '.'], tmp)
+      runGit(['commit', '-m', 'init'], tmp)
+      const mainSha = runGit(['rev-parse', 'HEAD'], tmp)
+
+      mkdirSync(join(tmp, 'scripts/lib'), { recursive: true })
+      mkdirSync(join(tmp, 'tools/merge-pr'), { recursive: true })
+      writeFileSync(join(tmp, 'scripts/run-suite.mjs'), '// suite runner\n')
+      runGit(['add', '.'], tmp)
+      runGit(['commit', '-m', 'test: suite runner gate (#95)'], tmp)
+      writeFileSync(join(tmp, 'tools/merge-pr/batch.mjs'), '// host-skip\n')
+      runGit(['add', '.'], tmp)
+      runGit(['commit', '-m', 'tools(merge-pr): host-skip handling (#77)'], tmp)
+      const intSha = runGit(['rev-parse', 'HEAD'], tmp)
+
+      const adapter = createLiveIcAdapter({ repo: 'windingwind/conductable', repoRoot: tmp })
+      const changes = adapter.listGateChangeCommits(mainSha, intSha)
+      assert.deepEqual(
+        changes.map((c) => c.prNumber),
+        ['77', '95'],
+      )
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
