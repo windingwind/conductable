@@ -74,21 +74,97 @@ export interface LiveMsg03Result {
 }
 
 const DEFAULT_CLAUDE_MODEL = 'claude-haiku-4-5-20251001'
+const ALLOWED_RING_TOOLS = new Set([
+  'conductable_send',
+  'conductable_reply',
+  'conductable_inbox',
+  'conductable_ack',
+])
 const REQUIRED_STATES: readonly ('accepted' | 'delivered' | 'processed')[] = [
   'accepted',
   'delivered',
   'processed',
 ]
 
+/**
+ * Checks whether a `request.opened` detail targets one of the four `conductable_*` ring tools
+ * strictly on the attached conductable MCP server (`serverName`). Denies missing or foreign
+ * server provenance so tools on unrelated MCP servers are never auto-approved.
+ */
+export function isAllowedRingToolRequest(
+  harness: 'codex' | 'claude',
+  expectedServerName: string,
+  detail: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  const server = expectedServerName.trim()
+  if (!server || !detail) return false
+  const rawTool = typeof detail['toolName'] === 'string' ? detail['toolName'].trim() : ''
+  if (!rawTool) return false
+
+  if (harness === 'codex') {
+    const reqServer = typeof detail['serverName'] === 'string' ? detail['serverName'].trim() : ''
+    return reqServer === server && ALLOWED_RING_TOOLS.has(rawTool)
+  }
+
+  // Claude Code qualifies MCP tools as `mcp__<serverName>__<toolName>`.
+  const prefix = `mcp__${server}__`
+  if (!rawTool.startsWith(prefix)) return false
+  return ALLOWED_RING_TOOLS.has(rawTool.slice(prefix.length))
+}
+
+function installConductableToolApprover(
+  provider: {
+    subscribe(cb: (ev: RuntimeEventV1) => void): () => void
+    execute(
+      ref: SessionRef,
+      command: {
+        readonly kind: 'resolveRequest'
+        readonly requestId: ReturnType<typeof asRequestId>
+        readonly nativeRequestId: string
+        readonly actionDigest: string
+        readonly generation: number
+        readonly decision: { readonly action: 'approve' | 'deny'; readonly reason: string }
+      },
+    ): Promise<unknown>
+  },
+  harness: 'codex' | 'claude',
+  expectedServerName: string,
+): () => void {
+  let seq = 0
+  return provider.subscribe((ev) => {
+    if (ev.kind !== 'request.opened') return
+    const req = ev.request
+    const toolName = String(req.detail?.['toolName'] ?? '')
+    const allowed = isAllowedRingToolRequest(harness, expectedServerName, req.detail)
+    seq += 1
+    const reqId = asRequestId(`ring-${harness}-resolve-${seq}`)
+    void provider
+      .execute(req.sessionRef, {
+        kind: 'resolveRequest',
+        requestId: reqId,
+        nativeRequestId: req.nativeRequestId,
+        actionDigest: req.actionDigest,
+        generation: req.generation,
+        decision: allowed
+          ? { action: 'approve', reason: `Approved conductable ring tool ${toolName} on ${expectedServerName}` }
+          : { action: 'deny', reason: `Denied non-ring or foreign-server tool ${toolName || 'unknown'}` },
+      })
+      .catch(() => {
+        // Provider may have already disposed or settled this request.
+      })
+  })
+}
+
 function waitForSettledEvent(
   subscribe: (cb: (ev: RuntimeEventV1) => void) => () => void,
   match: (ev: RuntimeEventV1) => boolean,
+  label: string,
   timeoutMs = 120_000,
 ): Promise<RuntimeEventV1> {
   return new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
       dispose()
-      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for live harness turn`))
+      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for live harness turn (${label})`))
     }, timeoutMs)
     const dispose = subscribe((ev) => {
       if (!match(ev)) return
@@ -149,6 +225,12 @@ export async function createRealClaudeLiveSession(params: {
     throw new Error(`Claude live create failed: ${created.error?.code ?? 'UNKNOWN'}`)
   }
 
+  const disposeApprover = installConductableToolApprover(
+    provider,
+    'claude',
+    params.attachment.launch.serverName,
+  )
+
   return {
     harness: 'claude',
     nativeId: ref.nativeId,
@@ -158,6 +240,7 @@ export async function createRealClaudeLiveSession(params: {
       const settled = waitForSettledEvent(
         (cb) => provider.subscribe(cb),
         (ev) => ev.kind === 'command.settled' && ev.requestId === reqId,
+        `claude:${requestId}`,
       )
       const receipt = await provider.execute(
         ref,
@@ -170,6 +253,7 @@ export async function createRealClaudeLiveSession(params: {
       await settled
     },
     async dispose(): Promise<void> {
+      disposeApprover()
       provider.dispose()
       rmSync(workspace, { recursive: true, force: true })
     },
@@ -218,6 +302,12 @@ export async function createRealCodexLiveSession(params: {
     )
   }
 
+  const disposeApprover = installConductableToolApprover(
+    provider,
+    'codex',
+    params.attachment.launch.serverName,
+  )
+
   return {
     harness: 'codex',
     nativeId: ref.nativeId,
@@ -227,6 +317,7 @@ export async function createRealCodexLiveSession(params: {
       const done = waitForSettledEvent(
         (cb) => provider.subscribe(cb),
         (ev) => ev.kind === 'turn.completed' && ev.sessionRef.id === ref.id,
+        `codex:${requestId}`,
       )
       const receipt = await provider.execute(
         ref,
@@ -239,6 +330,7 @@ export async function createRealCodexLiveSession(params: {
       await done
     },
     async dispose(): Promise<void> {
+      disposeApprover()
       await provider.dispose()
       rmSync(workspace, { recursive: true, force: true })
     },
