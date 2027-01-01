@@ -14,6 +14,7 @@ import {
   resolveDshCli,
   type IsolatedDshHost,
 } from '../../integration/support/index.js'
+import { writeProbeEvidence } from '../support/index.js'
 
 /** One redacted JSONL event emitted by an in-host L3 probe plugin. */
 export interface L3TraceEvent {
@@ -112,4 +113,52 @@ export async function waitForL3Trace(
       message: `Timed out after ${timeoutMs}ms waiting for L3 trace in ${tracePath}`,
     },
   ]
+}
+
+/** Input for checking either boot's trace for `probe/not-verified` and writing `NOT_VERIFIED` evidence. */
+export interface RecordBootNotVerifiedInput {
+  /** Events collected from the boot under inspection (e.g. `boot1Events` or `boot2Events`). */
+  readonly bootEvents: readonly L3TraceEvent[]
+  /** Full trace to persist in `trace.jsonl` (may include both boots when Boot 2 failed). */
+  readonly trace: readonly L3TraceEvent[]
+  /** Boot label for notes and case slug (e.g. `'boot1'` or `'boot2'`). */
+  readonly phase: 'boot1' | 'boot2'
+  /** Observed DSH version string. */
+  readonly dshVersion: string
+  /** Expected pinned DSH version string. */
+  readonly expectedDshVersion: string
+  /** LLM provider name. */
+  readonly llmProvider: string
+  /** Reproducible CLI command recorded in the manifest. */
+  readonly command: string
+  /** Optional evidence root override for deterministic tests. */
+  readonly rootDir?: string
+}
+
+/**
+ * Checks `bootEvents` for `probe/not-verified`; if present, writes a `NOT_VERIFIED` evidence
+ * manifest (`credentialsPresent: false`) via `tests/probes/support` and returns its path and reason.
+ */
+export function recordBootNotVerifiedIfPresent(
+  input: RecordBootNotVerifiedInput,
+): { readonly manifestPath: string; readonly reason: string } | null {
+  const notVerified = input.bootEvents.find((e) => e.event === 'probe/not-verified')
+  if (!notVerified) return null
+  const reason = String(notVerified['reason'] ?? 'account unavailable')
+  const { manifestPath } = writeProbeEvidence({
+    requirement: 'R01',
+    testId: 'PROV-01',
+    status: 'NOT_VERIFIED',
+    mode: 'real',
+    command: input.command,
+    credentialsPresent: false,
+    versions: { dsh: input.dshVersion, llmProvider: input.llmProvider, node: process.version },
+    expected: { dshVersion: input.expectedDshVersion, llmProvider: input.llmProvider },
+    actual: { phase: input.phase, reason },
+    trace: input.trace,
+    caseSlug: `dsh-l3-${input.phase}-account-unavailable`,
+    notes: `Logged-in DeepSeek account or model unavailable during ${input.phase}; recorded NOT_VERIFIED.`,
+    ...(input.rootDir ? { rootDir: input.rootDir } : {}),
+  })
+  return { manifestPath, reason }
 }
