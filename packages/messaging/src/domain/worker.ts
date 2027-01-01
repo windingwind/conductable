@@ -45,6 +45,14 @@ export type DefaultEndpointCandidateResolver = (
  */
 export type SenderRevalidator = (messages: readonly MessageRecordV1[]) => ReadonlySet<MessageId>
 
+/** Point-of-use async revalidation decision per message immediately before external dispatch (ADR-0012 §1). */
+export type SenderRevalidationDecision = 'allow' | 'revoke' | 'defer'
+
+/** Async point-of-use sender authority revalidator (used for bound principals and restored senders). */
+export type AsyncSenderRevalidator = (
+  messages: readonly MessageRecordV1[],
+) => Promise<ReadonlyMap<MessageId, SenderRevalidationDecision>>
+
 /** Reports whether a recipient participant currently has an active running execution. */
 export type TargetRunningProbe = (participantId: string) => boolean
 
@@ -57,6 +65,7 @@ export interface DeliveryWorkerOptions {
   readonly resolveDefaultCandidates?: DefaultEndpointCandidateResolver
   readonly resolveCandidates?: EndpointCandidateResolver
   readonly revalidateSender?: SenderRevalidator
+  readonly revalidateSenderAsync?: AsyncSenderRevalidator
   readonly isTargetRunning?: TargetRunningProbe
   readonly clock?: () => number
   readonly leaseMs?: number
@@ -129,6 +138,7 @@ export class DeliveryWorker {
   private readonly resolveDefaultCandidates?: DefaultEndpointCandidateResolver
   private readonly resolveCandidates?: EndpointCandidateResolver
   private readonly revalidateSender?: SenderRevalidator
+  private readonly revalidateSenderAsync?: AsyncSenderRevalidator
   private readonly isTargetRunning: TargetRunningProbe
   private readonly now: () => number
   private readonly leaseMs: number
@@ -145,6 +155,7 @@ export class DeliveryWorker {
     if (options.resolveDefaultCandidates !== undefined) this.resolveDefaultCandidates = options.resolveDefaultCandidates
     if (options.resolveCandidates !== undefined) this.resolveCandidates = options.resolveCandidates
     if (options.revalidateSender !== undefined) this.revalidateSender = options.revalidateSender
+    if (options.revalidateSenderAsync !== undefined) this.revalidateSenderAsync = options.revalidateSenderAsync
     this.isTargetRunning = options.isTargetRunning ?? (() => false)
     this.now = options.clock ?? (() => Date.now())
     this.leaseMs = options.leaseMs ?? 10_000
@@ -227,6 +238,50 @@ export class DeliveryWorker {
     return survivors
   }
 
+  private async filterAuthorizedItemsAsync(
+    items: readonly ClaimedOutboxItem[],
+    ts: number,
+  ): Promise<{ readonly survivors: ClaimedOutboxItem[]; readonly deferredCount: number }> {
+    if (!this.revalidateSenderAsync || items.length === 0) {
+      return { survivors: [...items], deferredCount: 0 }
+    }
+    let decisions: ReadonlyMap<MessageId, SenderRevalidationDecision> | undefined
+    try {
+      decisions = await this.revalidateSenderAsync(items.map(item => item.message))
+    } catch {
+      decisions = undefined
+    }
+    const survivors: ClaimedOutboxItem[] = []
+    let deferredCount = 0
+    for (const item of items) {
+      const decision = decisions?.get(item.message.id) ?? 'revoke'
+      if (decision === 'allow') {
+        survivors.push(item)
+      } else if (decision === 'defer') {
+        deferredCount += 1
+        this.repository.deferOutbox(
+          item.delivery.id,
+          item.outboxId,
+          ts + this.retryDelayMs,
+          ts,
+          'sender-revalidation-unavailable',
+        )
+      } else {
+        this.repository.failOrDeadLetter(
+          item.delivery.id,
+          item.outboxId,
+          false,
+          'sender-authority-revoked',
+          item.delivery.attempts,
+          this.maxAttempts,
+          this.retryDelayMs,
+          ts,
+        )
+      }
+    }
+    return { survivors, deferredCount }
+  }
+
   private async dispatchClaimed(
     primary: ClaimedOutboxItem,
     peers: readonly ClaimedOutboxItem[],
@@ -283,11 +338,18 @@ export class DeliveryWorker {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
-    // ADR-0012 §1: revalidate sender authority synchronously AFTER routing and BEFORE selecting the live transport.
+    // ADR-0012 §1: revalidate sender authority AFTER routing and BEFORE selecting the live transport.
     const revalTs = this.now()
-    const authorizedBatch = this.filterAuthorizedItems([primary, ...compatiblePeers], revalTs)
-    if (authorizedBatch.length === 0) {
+    const syncAuthorized = this.filterAuthorizedItems([primary, ...compatiblePeers], revalTs)
+    if (syncAuthorized.length === 0) {
       return { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: 'sender-authority-revoked' }
+    }
+    const asyncResult = await this.filterAuthorizedItemsAsync(syncAuthorized, revalTs)
+    const authorizedBatch = asyncResult.survivors
+    if (authorizedBatch.length === 0) {
+      return asyncResult.deferredCount > 0
+        ? { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'sender-revalidation-unavailable' }
+        : { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: 'sender-authority-revoked' }
     }
     const primaryItem = authorizedBatch[0]
     if (!primaryItem) return { kind: 'idle' }

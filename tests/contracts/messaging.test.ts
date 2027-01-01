@@ -23,6 +23,10 @@ import {
   type OutboundDeliveryV1,
   type SendRequestV1,
 } from '../../packages/api-v1/src/messaging/index.js'
+import {
+  RECOVERY_GATE_SERVICE_KEY,
+  type RecoveryGateObserverV1,
+} from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import { writeProbeEvidence } from '../probes/support/index.js'
 import {
@@ -34,9 +38,11 @@ import {
 } from '../../packages/messaging/src/index.js'
 import {
   OrganizationRepository,
+  apply as applyOrganizationPlugin,
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
+import { apply as applySessionPlugin, type AccessServiceHandle } from '../../packages/session/src/index.js'
 import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
 class SimulatedTransportDropError extends Error {
@@ -1930,6 +1936,119 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       db.close()
+    }
+  })
+
+  it('default session + organization + messaging profile advances Stages 1–5 without standalone flags, delivers wakes, and supports messaging hot-reload', async () => {
+    const provided = new Map<string, unknown>()
+    const sessionOrgDisposers: Array<() => Promise<void> | void> = []
+    let msgDisposers: Array<() => Promise<void> | void> = []
+    let activeTarget: 'sessionOrg' | 'msg' = 'sessionOrg'
+
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        const d = fn()
+        if (activeTarget === 'msg') msgDisposers.push(d)
+        else sessionOrgDisposers.push(d)
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    // Mount session + organization + messaging with ALL DEFAULTS (zero standalone flags).
+    applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+    applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+    activeTarget = 'msg'
+    applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+    try {
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceHandle
+      const registry1 = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+
+      const delivered: string[] = []
+      registry1.register('endpoint', {
+        id: 'default-ep',
+        async deliver(_addr, outbound) {
+          for (const m of outbound.members) delivered.push(m.deliveryId)
+          return outbound.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `ok-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      const stage5 = await gate.waitFor('outbox')
+      expect(stage5.status).toBe('ready')
+      expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+        'ready',
+        'ready',
+        'ready',
+        'ready',
+        'ready',
+        'pending',
+      ])
+
+      const owner = unwrapOk(
+        await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+      ).messaging
+      const first = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('default-profile-wake-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          delivery: 'wake',
+          content: [{ kind: 'text', text: 'default profile delivery' }],
+        }),
+      )
+      for (let i = 0; i < 30; i += 1) {
+        if (delivered.includes(first.deliveryId)) break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(delivered).toContain(first.deliveryId)
+
+      // Hot-reload messaging against the SAME live session gate (outbox is already ready).
+      for (const d of msgDisposers) await d()
+      msgDisposers = []
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      const registry2 = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+      registry2.register('endpoint', {
+        id: 'default-ep-reloaded',
+        async deliver(_addr, outbound) {
+          for (const m of outbound.members) delivered.push(m.deliveryId)
+          return outbound.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `ok2-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      const owner2 = unwrapOk(
+        await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+      ).messaging
+      const second = unwrapOk(
+        await owner2.command('send', {
+          requestId: asRequestId('default-profile-wake-2'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          delivery: 'wake',
+          content: [{ kind: 'text', text: 'hot reloaded delivery' }],
+        }),
+      )
+      for (let i = 0; i < 30; i += 1) {
+        if (delivered.includes(second.deliveryId)) break
+        await new Promise(r => setTimeout(r, 10))
+      }
+      expect(delivered).toContain(second.deliveryId)
+    } finally {
+      for (const d of msgDisposers) await d()
+      for (const d of sessionOrgDisposers) await d()
     }
   })
 })

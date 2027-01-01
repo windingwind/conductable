@@ -7,9 +7,24 @@
  * clean shutdown, and delivers durable inbox events to live subscribers.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { ACCESS_SERVICE_KEY, type AccessServiceV1 } from '@conductable/api-v1/access'
-import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
-import { RECOVERY_GATE_SERVICE_KEY, type RecoveryGateObserverV1 } from '@conductable/api-v1/session'
+import {
+  ACCESS_SERVICE_KEY,
+  type AccessServiceV1,
+  type AccessSubjectV1,
+  type AuthorityRequestV1,
+  type IngressId,
+} from '@conductable/api-v1/access'
+import type { ResultV1 } from '@conductable/api-v1/common'
+import {
+  MESSAGING_SERVICE_KEY,
+  type MessageRecordV1,
+  type MessagingRegistryV1,
+} from '@conductable/api-v1/messaging'
+import {
+  RECOVERY_GATE_SERVICE_KEY,
+  type RecoveryGateObserverV1,
+  type RestartRecoveryStageV1,
+} from '@conductable/api-v1/session'
 import { MessagingRepository, type RecordedInboxEvent } from './domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY, decideWakeup } from './domain/wakeup.js'
 import { DeliveryWorker, type SenderRevalidator, type TargetRunningProbe } from './domain/worker.js'
@@ -60,17 +75,41 @@ export interface MessagingPluginConfig {
 
 const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
 
+interface InternalRecoveryStageHandle {
+  start(stage: RestartRecoveryStageV1, detail?: Readonly<Record<string, unknown>>): void
+  complete(
+    stage: RestartRecoveryStageV1,
+    outcome: 'ready' | 'degraded' | 'failed',
+    detail?: Readonly<Record<string, unknown>>,
+  ): void
+}
+
 interface InternalRecoveryReporterRegistry {
   readonly registerOwner: (
     ownerId: string,
-    stages: readonly ['outbox'],
-  ) => {
-    start(stage: 'outbox', detail?: Readonly<Record<string, unknown>>): void
-    complete(
-      stage: 'outbox',
-      outcome: 'ready' | 'failed',
-      detail?: Readonly<Record<string, unknown>>,
-    ): void
+    stages: readonly RestartRecoveryStageV1[],
+  ) => InternalRecoveryStageHandle
+}
+
+interface AccessWithSubjectAuthorizer extends AccessServiceV1 {
+  authorizeSubject?(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>>
+}
+
+function isGateCancellationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { code?: unknown; name?: unknown }
+  return e.code === 'UNAVAILABLE' || e.name === 'AbortError'
+}
+
+function safeCompleteOutbox(
+  reporter: MessagingRecoveryReporter,
+  outcome: 'ready' | 'failed',
+  detail?: Readonly<Record<string, unknown>>,
+): void {
+  try {
+    reporter.completeOutbox(outcome, detail)
+  } catch {
+    // Isolate reporter errors (e.g. gate disposed concurrently) from detached startup promises.
   }
 }
 
@@ -174,9 +213,53 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       timer.unref()
     }
 
+    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessWithSubjectAuthorizer | undefined
+    const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
+    const internalRegistry = (
+      ctx as unknown as { get(key: string): InternalRecoveryReporterRegistry | undefined }
+    ).get(RECOVERY_GATE_REPORTER_REGISTRY_KEY)
+
+    const authorizeRestoredSender =
+      typeof access?.authorizeSubject === 'function'
+        ? async (message: MessageRecordV1): Promise<'allow' | 'revoke' | 'defer'> => {
+            const authFn = access.authorizeSubject!
+            if (config?.lookupActiveBindings) {
+              const bindings = await config.lookupActiveBindings(message.from)
+              const matching = bindings.find(b => b.epoch === message.fromBindingEpoch)
+              if (!matching) return 'revoke'
+              const res = await authFn(
+                {
+                  kind: 'participant',
+                  participantId: message.from,
+                  endpointRef: matching.endpointRef,
+                  bindingId: matching.id,
+                  epoch: matching.epoch,
+                  ingressId: 'recovery-revalidation' as IngressId,
+                },
+                { action: 'messaging.send', scopeId: message.scopeId },
+              )
+              return res.ok ? 'allow' : res.error.code === 'UNAVAILABLE' ? 'defer' : 'revoke'
+            }
+            const res = await authFn(
+              {
+                kind: 'participant',
+                participantId: message.from,
+                endpointRef: `restored:${message.from}`,
+                bindingId: `restored:${message.from}:${message.fromBindingEpoch}`,
+                epoch: message.fromBindingEpoch,
+                ingressId: 'recovery-revalidation' as IngressId,
+              },
+              { action: 'messaging.send', scopeId: message.scopeId },
+            )
+            return res.ok ? 'allow' : res.error.code === 'UNAVAILABLE' ? 'defer' : 'revoke'
+          }
+        : undefined
+
     const runtime = createMessagingRuntime({
       repository,
       onWorkQueued: kickDrain,
+      requireSenderRevalidation: Boolean(gate),
+      ...(authorizeRestoredSender !== undefined ? { authorizeRestoredSender } : {}),
       ...(config?.standaloneOwnerId !== undefined ? { standaloneOwnerId: config.standaloneOwnerId } : {}),
       ...(config?.lookupActiveBindings !== undefined ? { lookupActiveBindings: config.lookupActiveBindings } : {}),
       ...(config?.getTurnTrigger !== undefined ? { getTurnTrigger: config.getTurnTrigger } : {}),
@@ -186,59 +269,31 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     })
     notifyEvents = runtime.notifyInboxEvents
 
-    const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
-    if (config?.allowStandaloneWithoutGate) {
-      armWorkerLoop()
-    } else if (gate) {
-      // ADR-0012 §2: messaging MUST register as a counted Stage 5 owner before Stage 5 can complete.
-      let reporter = config?.recoveryReporter
-      if (!reporter) {
-        const internalRegistry = (
-          ctx as unknown as { get(key: string): InternalRecoveryReporterRegistry | undefined }
-        ).get(RECOVERY_GATE_REPORTER_REGISTRY_KEY)
-        if (internalRegistry) {
-          const handle = internalRegistry.registerOwner('conductable-messaging', ['outbox'])
-          reporter = {
-            startOutbox: () => handle.start('outbox'),
-            completeOutbox: (outcome, detail) => handle.complete('outbox', outcome, detail),
-          }
-        }
-      }
-      if (!reporter) {
-        ctx.logger?.warn?.(
-          'conductable-messaging failed closed: conductableRecoveryGateV1 is present without a Stage 5 reporter handle',
-        )
-      } else {
-        const boundReporter = reporter
-        // ADR-0012 Stage 5: wait for Stage 4 (`native-snapshot-reconcile`), run reconcileInDoubt +
-        // full initial drain pass over eligible due restored work, report Stage 5 ready, then arm timer.
-        let startupPromise: Promise<void> | undefined
-        startupPromise = (async () => {
+    // ADR-0012 §2: a present recovery gate ALWAYS controls startup (allowStandaloneWithoutGate
+    // applies only when conductableRecoveryGateV1 is absent).
+    if (gate) {
+      const snap = gate.snapshot()
+      const stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
+      const outboxStatus = snap.stages.find(s => s.stage === 'outbox')?.status
+
+      const runHotReloadStartup = () => {
+        let reloadPromise: Promise<void> | undefined
+        reloadPromise = (async () => {
           let shouldArm = false
           try {
-            const stage4 = await gate.waitFor('native-snapshot-reconcile', { signal: abortController.signal })
-            if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
-            boundReporter.startOutbox()
+            if (stopped) return
             await runtime.worker.reconcileInDoubt()
             await drainStartupBacklog()
             if (stopped) return
-            boundReporter.completeOutbox('ready')
-            // ADR-0012 §1 row 5: wait for aggregate Stage 5 (`outbox`) readiness across all enabled
-            // Stage 5 owners (e.g., messaging + coordination) before arming the recurring timer.
-            const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
-            if (stopped || stage5.status !== 'ready') return
             shouldArm = true
           } catch (err) {
             if (!stopped) {
-              boundReporter.completeOutbox('failed', {
-                error: err instanceof Error ? err.name : 'unknown',
-              })
               ctx.logger?.warn?.(
-                `conductable-messaging Stage 5 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                `conductable-messaging hot-reload reconcile aborted: ${err instanceof Error ? err.name : 'unknown'}`,
               )
             }
           } finally {
-            if (draining === startupPromise) {
+            if (draining === reloadPromise) {
               draining = undefined
             }
           }
@@ -247,8 +302,94 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
             kickDrain()
           }
         })()
-        draining = startupPromise
+        draining = reloadPromise
       }
+
+      if (outboxStatus === 'ready') {
+        // Hot-reload path against an already-recovered live session gate: reconcile and drain
+        // the replacement worker before arming, without attempting to reopen terminal Stage 5.
+        runHotReloadStartup()
+      } else if (outboxStatus === 'failed') {
+        ctx.logger?.warn?.('conductable-messaging failed closed: Stage 5 (outbox) is already failed')
+      } else {
+        // Normal boot path: register as a counted Stage 5 owner (and Stage 1 if still open).
+        let reporter = config?.recoveryReporter
+        let fellBackToReload = false
+        if (!reporter && internalRegistry) {
+          const ownStage1 = stage1Status === 'pending' || stage1Status === 'running'
+          const stagesToOwn: RestartRecoveryStageV1[] = ownStage1
+            ? ['migration-backup', 'outbox']
+            : ['outbox']
+          try {
+            const handle = internalRegistry.registerOwner('conductable-messaging', stagesToOwn)
+            if (ownStage1) {
+              handle.start('migration-backup')
+              handle.complete('migration-backup', 'ready')
+            }
+            reporter = {
+              startOutbox: () => handle.start('outbox'),
+              completeOutbox: (outcome, detail) => handle.complete('outbox', outcome, detail),
+            }
+          } catch (err) {
+            const currentOutbox = gate.snapshot().stages.find(s => s.stage === 'outbox')?.status
+            if (currentOutbox === 'ready') {
+              fellBackToReload = true
+              runHotReloadStartup()
+            } else {
+              ctx.logger?.warn?.(
+                `conductable-messaging failed closed: could not register Stage 5 owner (${err instanceof Error ? err.name : 'unknown'})`,
+              )
+            }
+          }
+        }
+        if (!fellBackToReload && !reporter) {
+          ctx.logger?.warn?.(
+            'conductable-messaging failed closed: conductableRecoveryGateV1 is present without a Stage 5 reporter handle',
+          )
+        } else if (!fellBackToReload && reporter) {
+          const boundReporter = reporter
+          // ADR-0012 Stage 5: wait for Stage 4 (`native-snapshot-reconcile`), run reconcileInDoubt +
+          // full initial drain pass over eligible due restored work, report Stage 5 ready, then arm timer.
+          let startupPromise: Promise<void> | undefined
+          startupPromise = (async () => {
+            let shouldArm = false
+            try {
+              const stage4 = await gate.waitFor('native-snapshot-reconcile', { signal: abortController.signal })
+              if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
+              boundReporter.startOutbox()
+              await runtime.worker.reconcileInDoubt()
+              await drainStartupBacklog()
+              if (stopped) return
+              safeCompleteOutbox(boundReporter, 'ready')
+              // ADR-0012 §1 row 5: wait for aggregate Stage 5 (`outbox`) readiness across all enabled
+              // Stage 5 owners (e.g., messaging + coordination) before arming the recurring timer.
+              const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
+              if (stopped || stage5.status !== 'ready') return
+              shouldArm = true
+            } catch (err) {
+              if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
+                safeCompleteOutbox(boundReporter, 'failed', {
+                  error: err instanceof Error ? err.name : 'unknown',
+                })
+                ctx.logger?.warn?.(
+                  `conductable-messaging Stage 5 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                )
+              }
+            } finally {
+              if (draining === startupPromise) {
+                draining = undefined
+              }
+            }
+            if (shouldArm && !stopped) {
+              armWorkerLoop()
+              kickDrain()
+            }
+          })()
+          draining = startupPromise
+        }
+      }
+    } else if (config?.allowStandaloneWithoutGate) {
+      armWorkerLoop()
     } else {
       // ADR-0012 §2: fail closed by default when conductableRecoveryGateV1 is absent.
       ctx.logger?.warn?.('conductable-messaging failed closed: conductableRecoveryGateV1 is absent')
@@ -256,7 +397,6 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
 
     ctx.provide(MESSAGING_SERVICE_KEY, runtime.registry)
 
-    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
     const disposers: Array<() => void> = []
     if (access) {
       disposers.push(access.register('view', runtime.viewProvider))

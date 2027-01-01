@@ -49,8 +49,6 @@ function writeCredIsolationPatch(homeDir: string): string {
     '- insert:',
     '    - id: conductable-session',
     `      name: ${JSON.stringify(PLUGIN_PATHS.session)}`,
-    '      config:',
-    '        allowStandaloneRecovery: true',
     '    - id: conductable-organization',
     `      name: ${JSON.stringify(PLUGIN_PATHS.org)}`,
     '    - id: conductable-messaging',

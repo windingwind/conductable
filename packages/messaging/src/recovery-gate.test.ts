@@ -642,4 +642,314 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('does not allow allowStandaloneWithoutGate=true to bypass a present recovery gate', async () => {
+    const { access, openOwnerMessagingView } = createMinimalAccess()
+    const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+    const provided = new Map<string, unknown>([
+      [ACCESS_SERVICE_KEY, access],
+      [RECOVERY_GATE_SERVICE_KEY, observer],
+    ])
+    const disposers: Array<() => Promise<void> | void> = []
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        disposers.push(fn())
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    let deliveredCount = 0
+    applyMessaging(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      allowStandaloneWithoutGate: true,
+      recoveryReporter: {
+        startOutbox: () => {},
+        completeOutbox: () => releaseStage5('ready'),
+      },
+    })
+
+    const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+    registry.register('endpoint', {
+      id: 'fake-live',
+      async deliver(_addr, outbound) {
+        deliveredCount += outbound.members.length
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `ext-${m.deliveryId}` },
+        }))
+      },
+    })
+
+    try {
+      const owner = openOwnerMessagingView()
+      await owner.command('send', {
+        requestId: asRequestId('present-gate-wins-1'),
+        to: 'owner',
+        scopeId: 'personal',
+        kind: 'direct',
+        delivery: 'wake',
+        content: [{ kind: 'text', text: 'must wait for present gate even with allowStandaloneWithoutGate' }],
+      })
+
+      await new Promise((r) => setTimeout(r, 80))
+      expect(deliveredCount).toBe(0)
+
+      releaseStage4('ready')
+      await new Promise((r) => setTimeout(r, 80))
+      expect(deliveredCount).toBe(1)
+    } finally {
+      for (const d of disposers) await d()
+    }
+  })
+
+  it('revalidates bound-view sender authority at dispatch time for revocation and expiry without epoch rotation', async () => {
+    let openFn: ((principal: AccessPrincipalV1) => MessagingClientV1) | undefined
+    const access = {
+      register(kind: string, provider: unknown) {
+        const p = provider as { kind?: string; open?: (principal: AccessPrincipalV1) => MessagingClientV1 }
+        if (kind === 'view' && p?.kind === 'messaging' && typeof p.open === 'function') {
+          openFn = p.open
+        }
+        return () => {}
+      },
+    } as unknown as AccessServiceV1
+
+    const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+    const provided = new Map<string, unknown>([
+      [ACCESS_SERVICE_KEY, access],
+      [RECOVERY_GATE_SERVICE_KEY, observer],
+    ])
+    const disposers: Array<() => Promise<void> | void> = []
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        disposers.push(fn())
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    let deliveredCount = 0
+    applyMessaging(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      recoveryReporter: {
+        startOutbox: () => {},
+        completeOutbox: () => releaseStage5('ready'),
+      },
+    })
+
+    const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+    registry.register('endpoint', {
+      id: 'fake-live',
+      async deliver(_addr, outbound) {
+        deliveredCount += outbound.members.length
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `ext-${m.deliveryId}` },
+        }))
+      },
+    })
+
+    try {
+      let checkAllowed = true
+      let grantActive = true
+      const revokedPrincipal = {
+        namespace: 'ns_p_revoked',
+        subject: { kind: 'participant', participantId: 'p_revoked', endpointRef: 'fake:1', bindingId: 'b1', epoch: 1 },
+        check: () =>
+          checkAllowed
+            ? { ok: true as const, value: undefined }
+            : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 'principal revoked' } },
+        authorize: async () =>
+          grantActive
+            ? { ok: true as const, value: undefined }
+            : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 'grant expired/revoked' } },
+        onInvalidated: () => () => {},
+      } as unknown as AccessPrincipalV1
+
+      const client = openFn!(revokedPrincipal)
+      const sentRevoked = await client.command('send', {
+        requestId: asRequestId('reval-revoked-1'),
+        to: 'p_target_1',
+        scopeId: 'personal',
+        kind: 'direct',
+        delivery: 'wake',
+        content: [{ kind: 'text', text: 'sent before grant expiry without epoch rotation' }],
+      })
+      expect(sentRevoked.ok).toBe(true)
+
+      // Revoke/expire grant WITHOUT rotating binding epoch while Stage 4 is still held.
+      grantActive = false
+      releaseStage4('ready')
+      await new Promise((r) => setTimeout(r, 80))
+      expect(deliveredCount).toBe(0)
+
+      // Also verify principal.check() refusal blocks dispatch.
+      grantActive = true
+      const sentCheckFail = await client.command('send', {
+        requestId: asRequestId('reval-check-fail-1'),
+        to: 'p_target_2',
+        scopeId: 'personal',
+        kind: 'direct',
+        delivery: 'wake',
+        content: [{ kind: 'text', text: 'sent before check() flips' }],
+      })
+      expect(sentCheckFail.ok).toBe(true)
+      checkAllowed = false
+      await new Promise((r) => setTimeout(r, 80))
+      expect(deliveredCount).toBe(0)
+    } finally {
+      for (const d of disposers) await d()
+    }
+  })
+
+  it('reloads cleanly against a live session gate whose outbox stage is already ready without CONFLICT', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-reload-'))
+    const dbPath = join(dir, 'messaging.sqlite')
+    try {
+      const { access, openOwnerMessagingView } = createMinimalAccess()
+      const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+      releaseStage4('ready')
+      releaseStage5('ready')
+
+      const provided = new Map<string, unknown>([
+        [ACCESS_SERVICE_KEY, access],
+        [RECOVERY_GATE_SERVICE_KEY, observer],
+        [
+          '__conductableRecoveryGateReporterRegistry',
+          {
+            registerOwner: () => {
+              throw new Error('CONFLICT: outbox stage already terminal')
+            },
+          },
+        ],
+      ])
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      let deliveredCount = 0
+      // Apply messaging against a live gate where outbox is ALREADY ready (hot-reload path).
+      expect(() =>
+        applyMessaging(fakeCtx, {
+          dbPath,
+          pollIntervalMs: 10,
+        }),
+      ).not.toThrow()
+
+      const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+      registry.register('endpoint', {
+        id: 'fake-reload',
+        async deliver(_addr, outbound) {
+          deliveredCount += outbound.members.length
+          return outbound.members.map((m) => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered', externalReceiptId: `ext-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      try {
+        const owner = openOwnerMessagingView()
+        const sent = await owner.command('send', {
+          requestId: asRequestId('reload-msg-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          delivery: 'wake',
+          content: [{ kind: 'text', text: 'delivered on hot-reloaded worker' }],
+        })
+        expect(sent.ok).toBe(true)
+        await new Promise((r) => setTimeout(r, 80))
+        expect(deliveredCount).toBe(1)
+      } finally {
+        for (const d of disposers) await d()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('absorbs session-first gate disposal while awaiting Stage 4 without unhandledRejection', async () => {
+    const { access } = createMinimalAccess()
+    let rejectStage4!: (err: unknown) => void
+    const disposedObserver: RecoveryGateObserverV1 = {
+      snapshot: () => ({
+        stages: RESTART_RECOVERY_STAGES.map((stage) => ({
+          stage,
+          status: 'pending' as RecoveryStageStatusV1,
+          startSeq: null,
+          completeSeq: null,
+          startedAt: null,
+          completedAt: null,
+        })),
+        transitions: [],
+      }),
+      waitFor: () =>
+        new Promise<RecoveryStageRecordV1>((_resolve, reject) => {
+          rejectStage4 = reject
+        }),
+      subscribe: () => () => {},
+    }
+
+    const provided = new Map<string, unknown>([
+      [ACCESS_SERVICE_KEY, access],
+      [RECOVERY_GATE_SERVICE_KEY, disposedObserver],
+    ])
+    const disposers: Array<() => Promise<void> | void> = []
+    const fakeCtx = {
+      get: (k: string) => provided.get(k),
+      provide: (k: string, v: unknown) => {
+        provided.set(k, v)
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        disposers.push(fn())
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+
+    let completeCalls = 0
+    applyMessaging(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      recoveryReporter: {
+        startOutbox: () => {},
+        completeOutbox: () => {
+          completeCalls += 1
+          throw Object.assign(new Error('Recovery gate disposed'), { code: 'UNAVAILABLE' })
+        },
+      },
+    })
+
+    try {
+      // Simulate session disposing first while messaging awaits Stage 4.
+      rejectStage4(Object.assign(new Error('Recovery gate disposed'), { code: 'UNAVAILABLE' }))
+      await new Promise((r) => setTimeout(r, 50))
+      expect(unhandled).toEqual([])
+      expect(completeCalls).toBe(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      for (const d of disposers) await d()
+    }
+  })
 })

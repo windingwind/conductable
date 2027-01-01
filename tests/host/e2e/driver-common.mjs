@@ -77,7 +77,7 @@ export async function waitForCondition(predicate, timeoutMs = 15_000) {
 
 /** Mount real built `session`, `organization`, `messaging`, and `agent-tools` plugins on `ctx`. */
 export async function mountConductableStack(ctx, mods, turnTriggers, pollIntervalMs = 30) {
-  const fSess = ctx.plugin(mods.session, { allowStandaloneRecovery: true })
+  const fSess = ctx.plugin(mods.session)
   await fSess.await()
   const fOrg = ctx.plugin(mods.organization)
   await fOrg.await()

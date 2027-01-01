@@ -32,8 +32,6 @@ export function writeRecoveryPatchFile(homeDir: string): string {
     '- insert:',
     '    - id: conductable-session',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.session)}`,
-    '      config:',
-    '        allowStandaloneRecovery: true',
     '    - id: conductable-organization',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.org)}`,
     '    - id: conductable-messaging',

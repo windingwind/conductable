@@ -172,7 +172,26 @@ describe('RecoveryGateRuntime (ADR-0012)', () => {
     await expect(pendingWait).rejects.toThrow(/disposed/i)
   })
 
-  it('default session apply() completes only migration-backup and leaves identity-grants through automation pending for their owners', () => {
+  it('rejects invalid runtime outcomes in complete() without marking the stage ready', () => {
+    const gate = createRecoveryGate()
+    try {
+      const ownerA = gate.registerOwner('session', ['migration-backup'])
+      const ownerB = gate.registerOwner('organization', ['migration-backup'])
+      ownerA.start('migration-backup')
+      ownerA.complete('migration-backup', 'ready')
+      ownerB.start('migration-backup')
+      expect(() =>
+        ownerB.complete('migration-backup', 'invalid' as unknown as 'ready'),
+      ).toThrow(/invalid recovery stage outcome/i)
+      const snap = gate.observer.snapshot()
+      expect(snap.stages[0]?.status).toBe('running')
+      expect(hasStrictStageOrdering(snap)).toBe(false)
+    } finally {
+      gate.dispose()
+    }
+  })
+
+  it('default session apply() publishes reporter registry before completing migration-backup and leaves stages 2–6 pending without a Stage 2 owner', async () => {
     const provided = new Map<string, unknown>()
     const disposers: Array<() => void> = []
     const fakeCtx = {
@@ -188,7 +207,24 @@ describe('RecoveryGateRuntime (ADR-0012)', () => {
     applySession(fakeCtx, { dbPath: ':memory:' })
     try {
       const observer = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const registry = provided.get('__conductableRecoveryGateReporterRegistry') as {
+        registerOwner: (
+          id: string,
+          stages: readonly string[],
+        ) => { start(s: string): void; complete(s: string, o: 'ready' | 'failed'): void }
+      }
       expect(observer).toBeDefined()
+      expect(registry).toBeDefined()
+
+      // Immediately after session.apply(), Stage 1 is running (not terminal) so sibling stores
+      // can register for migration-backup without CONFLICT.
+      expect(observer.snapshot().stages[0]?.status).toBe('running')
+      const sibling = registry.registerOwner('sibling-store', ['migration-backup'])
+      sibling.start('migration-backup')
+      sibling.complete('migration-backup', 'ready')
+
+      // After microtask flush, Stage 1 completes ready while Stages 2-6 remain pending.
+      await new Promise((r) => setTimeout(r, 10))
       const snap = observer.snapshot()
       expect(snap.stages[0]?.stage).toBe('migration-backup')
       expect(snap.stages[0]?.status).toBe('ready')

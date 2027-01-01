@@ -75,6 +75,20 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
     const session = createSessionRegistry({ repository, ...(logger ? { logger } : {}) })
     const ownsGate = config?.recoveryGate === undefined
     const recoveryGate = config?.recoveryGate ?? createRecoveryGate()
+    const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
+    const abortController = new AbortController()
+    let disposed = false
+
+    // Publish services and internal reporter registry BEFORE advancing any recovery stage so
+    // sibling plugins applied in the same boot turn can register as Stage 1–5 owners without CONFLICT.
+    ctx.provide(ACCESS_SERVICE_KEY, access)
+    ctx.provide(SESSION_SERVICE_KEY, session)
+    ctx.provide(RECOVERY_GATE_SERVICE_KEY, recoveryGate.observer)
+    ;(ctx as unknown as { provide(key: string, value: unknown): void }).provide(
+      RECOVERY_GATE_REPORTER_REGISTRY_KEY,
+      Object.freeze({ registerOwner: recoveryGate.registerOwner }),
+    )
+
     if (ownsGate && config?.allowStandaloneRecovery) {
       const standaloneOwner = recoveryGate.registerOwner('conductable-session-standalone', [
         'migration-backup',
@@ -87,22 +101,45 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
         standaloneOwner.complete(stage, 'ready')
       }
     } else if (ownsGate) {
-      // Session owns only its own SQLite migration/backup stage; identity-grants and provider
-      // stages remain pending for their actual owners (ADR-0012 §1, §3).
+      // ADR-0012 §§1–2: session owns its own Stage 1 SQLite migration/backup and coordinates
+      // Stages 3–4 (provider registration/fencing and native snapshot reconciliation) once
+      // Stage 2 (`identity-grants`) completes. Stage 2 stays pending until `@conductable/organization`
+      // (or another Stage 2 owner) registers and completes it.
       const sessionMigrationOwner = recoveryGate.registerOwner('conductable-session', ['migration-backup'])
+      const providerStageOwner = recoveryGate.registerOwner('conductable-session-providers', [
+        'provider-register-fence',
+        'native-snapshot-reconcile',
+      ])
       sessionMigrationOwner.start('migration-backup')
-      sessionMigrationOwner.complete('migration-backup', 'ready')
-    }
-    const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
 
-    ctx.provide(ACCESS_SERVICE_KEY, access)
-    ctx.provide(SESSION_SERVICE_KEY, session)
-    ctx.provide(RECOVERY_GATE_SERVICE_KEY, recoveryGate.observer)
-    ;(ctx as unknown as { provide(key: string, value: unknown): void }).provide(
-      RECOVERY_GATE_REPORTER_REGISTRY_KEY,
-      Object.freeze({ registerOwner: recoveryGate.registerOwner }),
-    )
+      queueMicrotask(() => {
+        if (disposed) return
+        try {
+          sessionMigrationOwner.complete('migration-backup', 'ready')
+        } catch {
+          return
+        }
+        void (async () => {
+          try {
+            const stage2 = await recoveryGate.observer.waitFor('identity-grants', {
+              signal: abortController.signal,
+            })
+            if (disposed || stage2.status !== 'ready') return
+            providerStageOwner.start('provider-register-fence')
+            providerStageOwner.complete('provider-register-fence', 'ready')
+            if (disposed) return
+            providerStageOwner.start('native-snapshot-reconcile')
+            providerStageOwner.complete('native-snapshot-reconcile', 'ready')
+          } catch {
+            // Cleanly absorb abort/disposal without unhandled rejections.
+          }
+        })()
+      })
+    }
+
     ctx.effect(() => () => {
+      disposed = true
+      abortController.abort()
       disposeView()
       if (ownsGate) recoveryGate.dispose()
       session.dispose()

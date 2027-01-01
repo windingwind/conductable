@@ -60,6 +60,7 @@ const DEGRADABLE_STAGES: ReadonlySet<RestartRecoveryStageV1> = new Set([
   'provider-register-fence',
   'native-snapshot-reconcile',
 ])
+const VALID_OUTCOMES: ReadonlySet<string> = new Set(['ready', 'degraded', 'failed'])
 
 const SENSITIVE_KEY_RE = /secret|token|password|passwd|apikey|api_key|auth|cookie|credential/i
 const SECRET_VALUE_RE =
@@ -344,6 +345,12 @@ export function createRecoveryGate(options: { readonly now?: () => IsoTimestamp 
         }
         if (!ownedStages.has(stage)) {
           throw conductableError('FORBIDDEN', `Owner '${trimmedOwner}' is not registered for stage '${stage}'`)
+        }
+        if (typeof outcome !== 'string' || !VALID_OUTCOMES.has(outcome)) {
+          throw conductableError(
+            'INVALID',
+            `Invalid recovery stage outcome '${String(outcome)}' (expected 'ready', 'degraded', or 'failed')`,
+          )
         }
         if (outcome === 'degraded' && !DEGRADABLE_STAGES.has(stage)) {
           throw conductableError(
