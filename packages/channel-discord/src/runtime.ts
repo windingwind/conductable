@@ -589,6 +589,7 @@ export function createDiscordChannelRuntime(
         }
       }
 
+      store.recordInboundPending(eventId, now, cursor)
       const sendRes = await client.messaging.command('send', {
         requestId: asRequestId(requestId),
         to: options.defaultTargetParticipantId,
@@ -598,8 +599,8 @@ export function createDiscordChannelRuntime(
         delivery: 'wake',
       })
       if (!sendRes.ok) {
-        if (sendRes.error.code === 'UNAVAILABLE' || sendRes.error.code === 'IN_DOUBT') {
-          store.recordInboundFailure(eventId, now, cursor)
+        if (sendRes.error.code !== 'UNAVAILABLE' && sendRes.error.code !== 'IN_DOUBT') {
+          store.clearInboundPending(now, cursor)
         }
         return {
           kind: 'rejected',

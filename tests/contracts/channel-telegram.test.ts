@@ -519,7 +519,8 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     const access = createTestAccessService()
     const sentTexts: string[] = []
     const callbackPayloads: TelegramDecisionCallbackInput[] = []
-    let failSendNext = false
+    let holdGate: Promise<void> | undefined
+    let failHeldRequestId: string | undefined
 
     access.register('authority', {
       async resolveBinding(endpoint) {
@@ -539,11 +540,12 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
         query: async () => fail(conductableError('UNAVAILABLE', 'not used')),
         command: async (name, input) => {
           if (name === 'send') {
-            await new Promise(r => setTimeout(r, 15))
-            if (failSendNext) {
+            const req = input as SendRequestV1
+            if (failHeldRequestId === req.requestId && holdGate) {
+              await holdGate
               return fail(conductableError('UNAVAILABLE', 'transient outbox failure'))
             }
-            const req = input as SendRequestV1
+            await new Promise(r => setTimeout(r, 15))
             const first = req.content[0]
             sentTexts.push(first?.kind === 'text' ? first.text : '')
             return ok({
@@ -655,34 +657,45 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     expect(badDigestCb.kind).toBe('rejected')
     expect(callbackPayloads).toHaveLength(1)
 
-    // 3. Transient failure on update 102 followed by success on 103 must NOT advance resume cursor past 101
-    //    across reopen; retrying 102 advances cursor to 103 while replaying 103 returns duplicate.
-    failSendNext = true
+    // 3. Concurrent in-flight race: hold update 102 until update 103 succeeds, then fail 102 with UNAVAILABLE.
+    //    Resume cursor must stay at 101 across reopen; retrying 102 advances cursor to 103 while 103 is deduplicated.
+    let releaseHeld!: () => void
+    holdGate = new Promise<void>(resolve => {
+      releaseHeld = resolve
+    })
+    failHeldRequestId = 'ch:tg:102'
+
     const failedUpdate: TelegramInboundUpdate = {
       updateId: 102,
       message: {
         messageId: 2,
         from: { id: '10001', isBot: false },
         chat: { id: '10001', type: 'private' },
-        text: 'will fail transiently',
+        text: 'held then fails transiently',
       },
     }
-    const failRes = await runtime.handleInboundUpdate(failedUpdate)
-    expect(failRes.kind).toBe('rejected')
-    expect(runtime.getLastUpdateId()).toBe(101)
-
-    failSendNext = false
     const laterUpdate: TelegramInboundUpdate = {
       updateId: 103,
       message: {
         messageId: 3,
         from: { id: '10001', isBot: false },
         chat: { id: '10001', type: 'private' },
-        text: 'later update succeeds while 102 unresolved',
+        text: 'later update succeeds while 102 is still in flight',
       },
     }
+
+    const p102 = runtime.handleInboundUpdate(failedUpdate)
+    // Let 102 enter messaging.send and block on holdGate, then run 103 to completion.
+    await new Promise(r => setTimeout(r, 10))
     expect((await runtime.handleInboundUpdate(laterUpdate)).kind).toBe('dispatched')
     expect(runtime.getLastUpdateId()).toBe(101)
+    releaseHeld()
+    const failRes = await p102
+    expect(failRes.kind).toBe('rejected')
+    expect(runtime.getLastUpdateId()).toBe(101)
+
+    failHeldRequestId = undefined
+    holdGate = undefined
     const countBeforeReopen = sentTexts.length
     unreg()
     runtime.dispose()

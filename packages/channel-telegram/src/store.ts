@@ -183,10 +183,11 @@ export class TelegramChannelStore {
   }
 
   /**
-   * Record an unresolved inbound event at `cursor` so later out-of-order successes cannot advance
-   * the durable resume cursor past this gap until it is retried and settled.
+   * Record an in-flight / unresolved inbound event at `cursor` BEFORE awaiting dispatch so
+   * concurrent later successes (or host crashes mid-flight) cannot advance the resume cursor past
+   * this event until it settles.
    */
-  recordInboundFailure(
+  recordInboundPending(
     eventId: string,
     recordedAt: number,
     cursor?: { readonly key: string; readonly value: number },
@@ -198,6 +199,40 @@ export class TelegramChannelStore {
          VALUES (?, ?, ?, ?)`,
       )
       .run(cursor.key, cursor.value, eventId, recordedAt)
+  }
+
+  /**
+   * Clear a pending cursor entry for a permanently rejected (non-retryable) event and advance
+   * the safe resume cursor if later settled events were waiting behind it.
+   */
+  clearInboundPending(
+    processedAt: number,
+    cursor?: { readonly key: string; readonly value: number },
+  ): void {
+    if (cursor === undefined) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db
+        .prepare('DELETE FROM unresolved_cursors WHERE cursor_key = ? AND cursor_value = ?')
+        .run(cursor.key, cursor.value)
+      const maxKey = `max_settled:${cursor.key}`
+      const maxSettled = Number(this.getCursor(maxKey) ?? '-1')
+      if (maxSettled >= 0) {
+        const minRow = this.db
+          .prepare('SELECT MIN(cursor_value) AS min_unres FROM unresolved_cursors WHERE cursor_key = ?')
+          .get(cursor.key) as { min_unres: number | null }
+        const safeTarget =
+          minRow.min_unres === null ? maxSettled : Math.min(maxSettled, minRow.min_unres - 1)
+        const prevSafe = Number(this.getCursor(cursor.key) ?? '-1')
+        if (safeTarget > prevSafe) {
+          this.setCursor(cursor.key, String(safeTarget), processedAt)
+        }
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
   }
 
   /**

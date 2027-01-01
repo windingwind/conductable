@@ -567,7 +567,8 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     const access = createTestAccessService()
     const sentTexts: string[] = []
     const callbackPayloads: DiscordDecisionCallbackInput[] = []
-    let failSendNext = false
+    let holdGate: Promise<void> | undefined
+    let failHeldRequestId: string | undefined
 
     access.register('authority', {
       async resolveBinding(endpoint) {
@@ -587,11 +588,12 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
         query: async () => fail(conductableError('UNAVAILABLE', 'not used')),
         command: async (name, input) => {
           if (name === 'send') {
-            await new Promise(r => setTimeout(r, 15))
-            if (failSendNext) {
+            const req = input as SendRequestV1
+            if (failHeldRequestId === req.requestId && holdGate) {
+              await holdGate
               return fail(conductableError('UNAVAILABLE', 'transient outbox failure'))
             }
-            const req = input as SendRequestV1
+            await new Promise(r => setTimeout(r, 15))
             const first = req.content[0]
             sentTexts.push(first?.kind === 'text' ? first.text : '')
             return ok({
@@ -696,32 +698,42 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     expect(badDigestInt.kind).toBe('rejected')
     expect(callbackPayloads).toHaveLength(1)
 
-    // 3. Transient failure on sequence 201 followed by success on 202 must NOT advance resume cursor past 200
-    //    across reopen; retrying 201 advances cursor to 202 while replaying 202 returns duplicate.
-    failSendNext = true
+    // 3. Concurrent in-flight race: hold sequence 201 until sequence 202 succeeds, then fail 201 with UNAVAILABLE.
+    //    Resume cursor must stay at 200 across reopen; retrying 201 advances cursor to 202 while 202 is deduplicated.
+    let releaseHeld!: () => void
+    holdGate = new Promise<void>(resolve => {
+      releaseHeld = resolve
+    })
+    failHeldRequestId = 'ch:dc:dc_transient_fail_1'
+
     const failedEvent: DiscordInboundEvent = {
       kind: 'message',
       sequence: 201,
       messageId: 'dc_transient_fail_1',
       channelId: 'dm_77',
       author: { id: '980000000000000002', bot: false },
-      content: 'will fail transiently',
+      content: 'held then fails transiently',
     }
-    const failRes = await runtime.handleInboundEvent(failedEvent)
-    expect(failRes.kind).toBe('rejected')
-    expect(runtime.getLastSequence()).toBe(200)
-
-    failSendNext = false
     const laterEvent: DiscordInboundEvent = {
       kind: 'message',
       sequence: 202,
       messageId: 'dc_later_ok_1',
       channelId: 'dm_77',
       author: { id: '980000000000000002', bot: false },
-      content: 'later message succeeds while 201 unresolved',
+      content: 'later message succeeds while 201 is still in flight',
     }
+
+    const p201 = runtime.handleInboundEvent(failedEvent)
+    await new Promise(r => setTimeout(r, 10))
     expect((await runtime.handleInboundEvent(laterEvent)).kind).toBe('dispatched')
     expect(runtime.getLastSequence()).toBe(200)
+    releaseHeld()
+    const failRes = await p201
+    expect(failRes.kind).toBe('rejected')
+    expect(runtime.getLastSequence()).toBe(200)
+
+    failHeldRequestId = undefined
+    holdGate = undefined
     const countBeforeReopen = sentTexts.length
     unreg()
     runtime.dispose()

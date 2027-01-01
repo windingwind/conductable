@@ -452,10 +452,11 @@ export function createTelegramChannelRuntime(
           ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
           ...(parsed.reason !== undefined ? { reason: scrub(parsed.reason) } : {}),
         }
+        store.recordInboundPending(eventId, now, cursor)
         const cbRes = await options.onDecisionCallback(client, safeCallback)
         if (!cbRes.ok) {
-          if (cbRes.error.code === 'UNAVAILABLE' || cbRes.error.code === 'IN_DOUBT') {
-            store.recordInboundFailure(eventId, now, cursor)
+          if (cbRes.error.code !== 'UNAVAILABLE' && cbRes.error.code !== 'IN_DOUBT') {
+            store.clearInboundPending(now, cursor)
           }
           return {
             kind: 'rejected',
@@ -486,6 +487,7 @@ export function createTelegramChannelRuntime(
         }
       }
 
+      store.recordInboundPending(eventId, now, cursor)
       const sendRes = await client.messaging.command('send', {
         requestId: asRequestId(requestId),
         to: options.defaultTargetParticipantId,
@@ -495,8 +497,8 @@ export function createTelegramChannelRuntime(
         delivery: 'wake',
       })
       if (!sendRes.ok) {
-        if (sendRes.error.code === 'UNAVAILABLE' || sendRes.error.code === 'IN_DOUBT') {
-          store.recordInboundFailure(eventId, now, cursor)
+        if (sendRes.error.code !== 'UNAVAILABLE' && sendRes.error.code !== 'IN_DOUBT') {
+          store.clearInboundPending(now, cursor)
         }
         return {
           kind: 'rejected',
