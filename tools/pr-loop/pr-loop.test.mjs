@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
-  COORDINATOR_SESSION_ID,
+  resolveCoordinatorSession,
   DEFAULT_DEDUPE_MS,
   evaluatePrLoop,
   mapBranchToLaneSession,
@@ -38,7 +38,7 @@ describe('tools/pr-loop', () => {
     assert.equal(mapBranchToLaneSession('lane/L2-codex-l3'), 'dsh-gem-2')
     assert.equal(mapBranchToLaneSession('chore/docs-drift'), null)
 
-    assert.deepEqual(selectApplicableReviewers(['docs/delivery/M2-audit-response.md']), ['dsh-codex-review4'])
+    assert.deepEqual(selectApplicableReviewers(['docs/delivery/evidence-index.md']), ['dsh-codex-review4'])
     assert.deepEqual(selectApplicableReviewers(['packages/provider-codex/src/index.ts']), ['dsh-codex-review3'])
     assert.deepEqual(
       selectApplicableReviewers(['packages/organization/src/public/service.ts', 'tests/security/audit/b1.test.ts']),
@@ -119,6 +119,7 @@ describe('tools/pr-loop', () => {
         // (d2) Idle lane whose last output ends with NEED: next brief -> ping coordinator
         { id: 's9', title: 'dsh-gem-9', status: 'waiting', lastOutput: 'All set.\nNEED: next brief\n===AGENTDECK_DONE=== status=ok' },
       ],
+      coordinatorSession: 'coord-session',
     }
 
     const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
@@ -129,11 +130,20 @@ describe('tools/pr-loop', () => {
     assert.equal(byAction.get('ping-lane-findings:dsh-gem-2')?.key, 'findings:pr#31:dsh-gem-2:2027-01-01T00:45:00.000Z')
     assert.equal(byAction.get('ping-lane-merge:dsh-gem-4')?.key, 'merge:pr#32:dsh-gem-4:13f473e')
 
-    const coordPings = decisions.filter((d) => d.action === 'ping-coordinator' && d.target === COORDINATOR_SESSION_ID)
+    const coordPings = decisions.filter((d) => d.action === 'ping-coordinator' && d.target === 'coord-session')
     assert.deepEqual(
       coordPings.map((d) => d.key),
       ['idle:dsh-gem-8:no-open-pr', 'idle:dsh-gem-9:need-next-brief'],
     )
+  })
+
+  it('skips coordinator pings when no coordinator session is configured', () => {
+    assert.equal(resolveCoordinatorSession({}), null)
+    assert.equal(resolveCoordinatorSession({ CONDUCTABLE_COORDINATOR_SESSION: '  ' }), null)
+    assert.equal(resolveCoordinatorSession({ CONDUCTABLE_COORDINATOR_SESSION: ' coord ' }), 'coord')
+    const snapshot = { prs: [], sessions: [{ id: 's8', title: 'dsh-gem-8', status: 'waiting', lastOutput: 'idle' }] }
+    const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
+    assert.equal(decisions.some((d) => d.action === 'ping-coordinator'), false)
   })
 
   it('withholds merge and requests review when approval is on an older commit.oid (Major 1)', () => {

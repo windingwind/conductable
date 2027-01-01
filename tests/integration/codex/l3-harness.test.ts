@@ -38,8 +38,8 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
       expect(preflightUserHome.ready).toBe(false)
       if (!preflightUserHome.ready) expect(preflightUserHome.status).toBe('NOT_VERIFIED')
 
-      const childEnv = buildIsolatedCodexEnv('/Volumes/xyw/deepseek-harness/test-homes/codex')
-      expect(childEnv['CODEX_HOME']).toBe('/Volumes/xyw/deepseek-harness/test-homes/codex')
+      const childEnv = buildIsolatedCodexEnv('/tmp/conductable-test-homes/codex')
+      expect(childEnv['CODEX_HOME']).toBe('/tmp/conductable-test-homes/codex')
       expect(childEnv['OPENAI_API_KEY']).toBeUndefined()
       expect(formatProbeCommand('tests/probes/codex/l3-interrupt-resume.test.ts', null)).toBe(
         'pnpm test:probes tests/probes/codex/l3-interrupt-resume.test.ts',
@@ -110,7 +110,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
         credentialsPresent: false,
         command: 'pnpm test:probes',
         versions: { node: process.version, codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' },
-        testCodexHome: '/Volumes/xyw/deepseek-harness/test-homes/codex',
+        testCodexHome: '/tmp/conductable-test-homes/codex',
         expected: { ok: true },
         actual: { ready: false },
         notes: 'not logged in',
@@ -172,7 +172,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
           credentialsPresent: true,
           command: 'pnpm test:probes',
           versions: { node: process.version, codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' },
-          testCodexHome: '/Volumes/xyw/deepseek-harness/test-homes/codex',
+          testCodexHome: '/tmp/conductable-test-homes/codex',
           expected: { ok: true },
           actual: { ok: true },
           notes: 'should reject without model',
@@ -187,7 +187,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
         credentialsPresent: true,
         command: 'CONDUCTABLE_TEST_CODEX_HOME=<TEST_CODEX_HOME> pnpm test:probes',
         versions: { node: process.version, codex: 'codex-cli 0.180.0', conductableCommit: 'abc1234' },
-        testCodexHome: '/Volumes/xyw/deepseek-harness/test-homes/codex',
+        testCodexHome: '/tmp/conductable-test-homes/codex',
         expected: { ok: true },
         actual: { ok: true },
         notes: 'verified',
