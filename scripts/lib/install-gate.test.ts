@@ -19,6 +19,7 @@ import {
   formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  readCrossHostActivationProbeReport,
   readIsolatedFile,
   resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
@@ -29,8 +30,10 @@ import {
   verifyInstalledPluginIds,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
+  writeCrossHostActivationProbeOverlay,
   writeIsolatedFile,
 } from './install-gate.mjs'
+import { checkPackageHostEngine } from './install-neg-fixtures.mjs'
 import { DatabaseSync } from 'node:sqlite'
 
 const tempDirs: string[] = []
@@ -510,5 +513,126 @@ describe('profile user-data seeding, snapshot, and rollback', () => {
       configPreserved: true,
     })
     expect(readFileSync(join(profileDir, 'cordis.patch.yml'), 'utf8')).toBe('# user patch\nplugins: {}\n')
+  })
+
+  it('snapshots and restores profile package.json so a mutated bundle dependency version reverts on rollback', () => {
+    const workDir = makeTempDir('install-gate-pkg-snap-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const snapshotDir = join(workDir, 'snapshot')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-desktop',
+      dependencies: { '@conductable/bundle': '0.0.0', '@conductable/example-provider': '0.0.0' },
+    }, null, 2))
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# user patch\n', 'utf8')
+
+    const snap = snapshotProfileState({ profileDir, snapshotDir, workDir })
+    expect(snap.files.some((f) => f.path === 'package.json')).toBe(true)
+
+    // Mutate profile package.json dependency from 0.0.0 to 0.0.1 while leaving installed plugin files intact
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-desktop',
+      dependencies: { '@conductable/bundle': '0.0.1', '@conductable/example-provider': '0.0.0' },
+    }, null, 2))
+
+    restoreProfileSnapshot({ profileDir, snapshotDir, workDir })
+    const restored = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
+    expect(restored.dependencies['@conductable/bundle']).toBe('0.0.0')
+    expect(restored.dependencies['@conductable/example-provider']).toBe('0.0.0')
+  })
+})
+
+describe('cross-host Cordis peer control and fresh per-boot activation probe', () => {
+  it('refuses an exact alpha.1 Cordis peer on alpha.2 (4.3.1-alpha.3) while accepting ~4.3.1-alpha.1', () => {
+    const exactAlpha1PeerPkg = {
+      name: '@conductable/strict-alpha1-control',
+      engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
+      peerDependencies: { '@deepseek-ai/cordis': '4.3.1-alpha.1' },
+    }
+    const tildePeerPkg = {
+      name: '@conductable/example-provider',
+      engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
+      peerDependencies: { '@deepseek-ai/cordis': '~4.3.1-alpha.1' },
+    }
+
+    expect(checkPackageHostEngine(exactAlpha1PeerPkg, PINNED_DSH_VERSION, '4.3.1-alpha.1')).toEqual({ ok: true })
+    const refused = checkPackageHostEngine(exactAlpha1PeerPkg, PINNED_DSH_UPGRADE_VERSION, '4.3.1-alpha.3')
+    expect(refused.ok).toBe(false)
+    expect(refused.error?.code).toBe('UNSUPPORTED')
+    expect(refused.error?.component).toBe('@deepseek-ai/cordis')
+    expect(checkPackageHostEngine(tildePeerPkg, PINNED_DSH_UPGRADE_VERSION, '4.3.1-alpha.3')).toEqual({ ok: true })
+  })
+
+  it('rejects missing, stale-nonce, provider-inactive, and missing-Cordis reports even when plugin files are intact', () => {
+    const workDir = makeTempDir('install-gate-probe-')
+    const dshHome = join(workDir, 'dsh-home')
+    const profileDir = join(dshHome, 'profiles', 'desktop')
+    const bundleDir = join(profileDir, 'node_modules', '@conductable', 'bundle')
+    mkdirSync(bundleDir, { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ dependencies: { '@conductable/bundle': '0.0.0' } }))
+    writeFileSync(join(bundleDir, 'cordis.patch.yml'), '- id: conductable-session\n')
+
+    // Intact plugin files alone must NOT satisfy activation verification
+    expect(verifyInstalledPluginIds(profileDir, ['conductable-session']).ok).toBe(true)
+
+    const overlay = writeCrossHostActivationProbeOverlay({ workDir, dshHome })
+    expect(readFileSync(overlay.homePatchPath, 'utf8')).toContain('conductable-cross-host-activation-probe')
+
+    const reportPath = join(workDir, 'probe.json')
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'missing-report',
+    })
+
+    // Stale report from an earlier boot
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-1',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.3',
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'stale-nonce',
+    })
+
+    // Matching nonce but inactive provider
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-2',
+      activatedInHost: true,
+      dshProviderActive: false,
+      cordisVersion: '4.3.1-alpha.3',
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'provider-inactive',
+    })
+
+    // Matching nonce and active provider but missing Cordis version
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-2',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: null,
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toMatchObject({
+      ok: false,
+      reason: 'missing-cordis-version',
+    })
+
+    // Fresh valid report
+    writeFileSync(reportPath, JSON.stringify({
+      nonce: 'boot-2',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.3',
+    }))
+    expect(readCrossHostActivationProbeReport({ reportPath, expectedNonce: 'boot-2', workDir })).toEqual({
+      ok: true,
+      reason: 'ok',
+      activatedInHost: true,
+      dshProviderActive: true,
+      cordisVersion: '4.3.1-alpha.3',
+    })
   })
 })

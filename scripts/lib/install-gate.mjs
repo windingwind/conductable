@@ -279,6 +279,106 @@ export function resolveCrossHostUpgradeApp(baseAppPath, upgradeAppPath, options 
 }
 
 /**
+ * Writes a disposable Cordis activation probe module inside `workDir` and a home-level
+ * `$DSH_HOME/cordis.patch.yml` overlay so a packaged Desktop boot reports live `dsh:local`
+ * activation and bundled `@deepseek-ai/cordis` version for a unique per-boot `nonce`,
+ * without modifying the profile's `package.json` or `cordis.patch.yml`.
+ * @param {{ workDir: string, dshHome: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function writeCrossHostActivationProbeOverlay({ workDir, dshHome }, deps = {}) {
+  const probeModulePath = join(workDir, 'cross-host-activation-probe.mjs')
+  const homePatchPath = join(dshHome, 'cordis.patch.yml')
+  const probeSource = [
+    'import { writeFileSync } from "node:fs";',
+    'import { createRequire } from "node:module";',
+    'import { join } from "node:path";',
+    'export const name = "conductable-cross-host-activation-probe";',
+    'export const inject = ["conductableSessionV1", "agents", "sessions", "sessionPersistence"];',
+    'function resolveHostCordisVersion() {',
+    '  const candidates = [];',
+    '  if (typeof process.resourcesPath === "string" && process.resourcesPath) {',
+    '    candidates.push(join(process.resourcesPath, "app.asar", "package.json"));',
+    '  }',
+    '  if (typeof process.argv[1] === "string" && process.argv[1]) {',
+    '    candidates.push(process.argv[1]);',
+    '  }',
+    '  for (const base of candidates) {',
+    '    try {',
+    '      const req = createRequire(base);',
+    '      const pkg = req("@deepseek-ai/cordis/package.json");',
+    '      if (typeof pkg?.version === "string") return pkg.version;',
+    '    } catch { /* try next resolution base */ }',
+    '  }',
+    '  return null;',
+    '}',
+    'export function apply(ctx) {',
+    '  const session = ctx.conductableSessionV1;',
+    '  const outPath = process.env.CONDUCTABLE_CROSS_HOST_PROBE_OUT;',
+    '  const nonce = process.env.CONDUCTABLE_CROSS_HOST_PROBE_NONCE ?? "";',
+    '  if (!outPath || !nonce) return;',
+    '  return (async () => {',
+    '    const view = session.openView({',
+    '      namespace: "install-cross-host-probe",',
+    '      principalId: "owner:local",',
+    '      check: () => ({ ok: true, value: undefined }),',
+    '      authorize: async () => ({ ok: true, value: undefined }),',
+    '      onInvalidated: () => () => {},',
+    '    });',
+    '    let dshProviderActive = false;',
+    '    const deadline = Date.now() + 5_000;',
+    '    while (Date.now() < deadline) {',
+    '      const dshCaps = await view.query("capabilities", { providerInstanceId: "dsh:local" });',
+    '      if (dshCaps.ok === true) { dshProviderActive = true; break; }',
+    '      await new Promise((r) => setTimeout(r, 50));',
+    '    }',
+    '    const report = {',
+    '      nonce,',
+    '      activatedInHost: true,',
+    '      dshProviderActive,',
+    '      cordisVersion: resolveHostCordisVersion(),',
+    '    };',
+    '    writeFileSync(outPath, `${JSON.stringify(report)}\\n`, "utf8");',
+    '  })();',
+    '}',
+    '',
+  ].join('\n')
+  writeIsolatedFile(probeModulePath, probeSource, workDir, 'cross-host-activation-probe.mjs', deps)
+  const patchYaml = `- insert:\n    - id: conductable-cross-host-activation-probe\n      name: ${JSON.stringify(probeModulePath)}\n`
+  writeIsolatedFile(homePatchPath, patchYaml, workDir, 'dsh-home/cordis.patch.yml', deps)
+  return { probeModulePath, homePatchPath }
+}
+
+/**
+ * Reads and validates a fresh per-boot activation report produced by the cross-host probe overlay.
+ * Rejects missing files, stale nonces, inactive `dsh:local` providers, and missing Cordis versions.
+ * @param {{ reportPath: string, expectedNonce: string, workDir: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function readCrossHostActivationProbeReport({ reportPath, expectedNonce, workDir }, deps = {}) {
+  assertPathContainedIn(reportPath, workDir, 'cross-host-probe-report', deps)
+  if (!existsSync(reportPath)) {
+    return { ok: false, reason: 'missing-report', activatedInHost: false, dshProviderActive: false, cordisVersion: null }
+  }
+  const raw = JSON.parse(readIsolatedFile(reportPath, workDir, 'cross-host-probe-report', deps))
+  if (typeof raw?.nonce !== 'string' || raw.nonce !== expectedNonce) {
+    return { ok: false, reason: 'stale-nonce', activatedInHost: false, dshProviderActive: false, cordisVersion: null }
+  }
+  const activatedInHost = raw?.activatedInHost === true
+  const dshProviderActive = raw?.dshProviderActive === true
+  const cordisVersion = typeof raw?.cordisVersion === 'string' && raw.cordisVersion.trim() !== ''
+    ? raw.cordisVersion.trim()
+    : null
+  if (!activatedInHost || !dshProviderActive) {
+    return { ok: false, reason: 'provider-inactive', activatedInHost, dshProviderActive, cordisVersion }
+  }
+  if (!cordisVersion) {
+    return { ok: false, reason: 'missing-cordis-version', activatedInHost, dshProviderActive, cordisVersion: null }
+  }
+  return { ok: true, reason: 'ok', activatedInHost, dshProviderActive, cordisVersion }
+}
+
+/**
  * Builds the isolated launch command, args, and env for the packaged Desktop executable.
  * @param {{ executable: string, userDataDir: string, dshHome: string, env: Record<string, string | undefined> }} params
  */
@@ -369,7 +469,7 @@ function sha256File(filePath) {
 
 function collectDurableFiles(profileDir) {
   const files = []
-  for (const name of ['cordis.patch.yml', SEED_CONFIG_REL]) {
+  for (const name of ['package.json', 'cordis.patch.yml', SEED_CONFIG_REL]) {
     const full = join(profileDir, name)
     if (existsSync(full)) files.push(name)
   }
