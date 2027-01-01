@@ -27,6 +27,7 @@ import {
   evaluateDeferResumeObservation,
   runLiveDeferResumeProbe,
 } from './defer-resume.js'
+import { runLiveDecisionBridgeProbe } from './decision-bridge-probe.js'
 import {
   CLAUDE_PROBE_MODEL,
   EvidenceValidationError,
@@ -800,6 +801,40 @@ describe('PROV-03 L3 real Claude probes', () => {
         return
       }
       expect(evaluation.status).toBe('PASS')
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('decision-bridge: routes real canUseTool approval through createClaudeDecisionBridge with digest fencing', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials || !auth.configDir) {
+      recordMissingCredentials('decision-bridge')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('decision-bridge')
+    const expectedContent = `DEC_BRIDGE_OK_${randomBytes(3).toString('hex').toUpperCase()}`
+    try {
+      const result = await runLiveDecisionBridgeProbe({
+        configDir: auth.configDir,
+        workspace,
+        model: CLAUDE_PROBE_MODEL,
+        expectedContent,
+      })
+      writeClaudeProbeEvidence(
+        {
+          probeName: 'decision-bridge',
+          status: result.passed ? 'PASS' : 'FAIL',
+          authMode: auth.authMode,
+          expected:
+            'Real canUseTool request opens Decision bound to (nativeRequestId, actionDigest, sessionGeneration); stale digest fails with CONFLICT; approved Decision applies and writes exact content',
+          actual: result.actual,
+          traceEvents: result.traceEvents,
+        },
+        [expectedContent],
+      )
+      expect(result.passed).toBe(true)
     } finally {
       rmSync(workspace, { recursive: true, force: true })
     }
