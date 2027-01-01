@@ -21,20 +21,65 @@ export function resolveCoordinatorSession(env = process.env) {
   const value = env['CONDUCTABLE_COORDINATOR_SESSION']?.trim()
   return value ? value : null
 }
-export const DEFAULT_DEDUPE_MS = 30 * 60 * 1000
+export const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000
+/** Backwards-compatible alias for `DEFAULT_COOLDOWN_MS`. */
+export const DEFAULT_DEDUPE_MS = DEFAULT_COOLDOWN_MS
+export const DEFAULT_RETRY_BACKOFF_MS = 2_000
+/** Stall alarm: a reviewable head without a verdict, or a green+approved PR left unmerged, this long. */
+export const STALL_PR_MS = 20 * 60 * 1000
+/** Stall alarm: the base branch has not advanced this long while an open PR is green and approved. */
+export const STALL_BASE_MS = 45 * 60 * 1000
+
+/**
+ * True when `CONDUCTABLE_PRLOOP_CI_HELD=1`: cloud CI is deliberately unavailable, so reviewers are
+ * pinged on every new head regardless of check state; red checks (base or PR) are treated as the outage,
+ * so they neither hold merges nor prompt lanes to fix them; lanes get no merge prompts (merges are
+ * held with CI); merge stall alarms are off. Local operator setting only; unset it as soon as CI runs again.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function resolveCiHeld(env = process.env) {
+  return env['CONDUCTABLE_PRLOOP_CI_HELD']?.trim() === '1'
+}
 export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable-pr-loop')
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
 export const DEFAULT_LOG_FILE = join(DEFAULT_STATE_DIR, 'pr-loop.log')
+export const DEFAULT_OFF_FILE = join(DEFAULT_STATE_DIR, 'OFF')
+export const DEFAULT_GIT_CACHE_DIR = join(DEFAULT_STATE_DIR, 'repo.git')
+export const CONTINUE_MESSAGE = 'continue: fix your red checks / next queued brief, or reply NEED: next brief'
 
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
 const LANE_TITLE_RE = /^dsh-gem-(\d+)$/
 const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
-const COORDINATOR_ONLY_PATH_RE = /^(?:tests\/pending-gates\.json|tests\/suites\.json|\.github\/|tests\/architecture\/|packages\/api-v1\/)$/
-const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|packages\/api-v1\/)/
-const REQUIRED_CHECKS = ['checks', 'host']
+const COORDINATOR_ONLY_PATH_RE = /^(?:tests\/pending-gates\.json|tests\/suites\.json|\.github\/|tests\/architecture\/|scripts\/architecture\/|packages\/api-v1\/)$/
+const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|scripts\/architecture\/|packages\/api-v1\/)/
+const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
+const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
+const RED_CHECK_OUTCOMES = new Set(['FAILURE', 'TIMED_OUT', 'ERROR', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
+// Required cloud check sets: the single `verify` job (ci.yml since #81) or, for heads whose CI ran
+// before #81, the legacy per-job set. One complete set suffices.
+const REQUIRED_CLOUD_CHECK_SETS = [
+  ['verify'],
+  [
+    'checks',
+    'gates (test:integration)',
+    'gates (test:contract)',
+    'gates (test:security)',
+    'gates (test:e2e:fake)',
+    'gates (test:compat)',
+    'api-diff',
+    'secret-scan',
+  ],
+]
+/** @param {Set<string>} satisfied @param {readonly string[]} [extra] */
+function hasCompleteCheckSet(satisfied, extra = []) {
+  return REQUIRED_CLOUD_CHECK_SETS.some((set) => [...set, ...extra].every((req) => satisfied.has(req)))
+}
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
+const EXEC_TIMEOUT_MS = 15_000
+const AGENT_DECK_TIMEOUT_MS = 10_000
 
 /**
  * Returns true if any changed file is coordinator-only (owner decision D303; AGENTS.md rule 6).
@@ -56,25 +101,37 @@ export function mapBranchToLaneSession(branchName) {
 }
 
 /**
- * Determines which reviewers apply to a PR based on its changed file paths.
+ * Determines which reviewers apply to a PR based on its changed file paths and any
+ * single Codex reviewer explicitly requested. Never selects both `dsh-codex-review3`
+ * and `dsh-codex-review4` for the same PR.
  * @param {readonly string[]} files
+ * @param {string | null} [requestedCodexReviewer=null]
  * @returns {string[]}
  */
-export function selectApplicableReviewers(files) {
+export function selectApplicableReviewers(files, requestedCodexReviewer = null) {
   const reviewers = new Set()
-  for (const file of files) {
-    if (CODEX3_PATH_RE.test(file)) reviewers.add('dsh-codex-review3')
-    if (CODEX4_PATH_RE.test(file)) reviewers.add('dsh-codex-review4')
-    if (CLAUDE_PATH_RE.test(file)) reviewers.add('dsh-claude-review')
-  }
-  if (reviewers.size === 0 && files.length > 0) {
+  const hasCodex3Path = files.some((f) => CODEX3_PATH_RE.test(f))
+  const hasCodex4Path = files.some((f) => CODEX4_PATH_RE.test(f))
+  const hasClaudePath = files.some((f) => CLAUDE_PATH_RE.test(f))
+
+  if (requestedCodexReviewer === 'dsh-codex-review3' || requestedCodexReviewer === 'dsh-codex-review4') {
+    reviewers.add(requestedCodexReviewer)
+  } else if (hasCodex3Path) {
     reviewers.add('dsh-codex-review3')
+  } else if (hasCodex4Path) {
+    reviewers.add('dsh-codex-review4')
+  } else if (files.length > 0) {
+    reviewers.add('dsh-codex-review3')
+  }
+
+  if (hasClaudePath) {
+    reviewers.add('dsh-claude-review')
   }
   return [...reviewers].toSorted()
 }
 
 /**
- * Classifies a review's verdict as `'approve'`, `'request-changes'`, or `'comment'`.
+ * Classifies a GitHub PR review's verdict as `'approve'`, `'request-changes'`, or `'comment'`.
  * @param {{ state?: string, body?: string }} review
  * @returns {'approve' | 'request-changes' | 'comment'}
  */
@@ -91,63 +148,252 @@ export function classifyReviewVerdict(review) {
 }
 
 /**
- * Returns true if a review entry is attributable to the given reviewer handle.
- * For multi-reviewer PRs, an unnamed shared-account verdict is never credited to multiple reviewers.
- * @param {{ author?: { login?: string }, body?: string }} review
- * @param {string} reviewer
+ * Classifies a PR issue comment as a verdict only when its first non-empty line is
+ * `VERDICT: APPROVE` or `VERDICT: REQUEST-CHANGES`.
+ * @param {{ body?: string }} comment
+ * @returns {'approve' | 'request-changes' | 'comment'}
+ */
+export function classifyCommentVerdict(comment) {
+  const firstLine =
+    String(comment.body ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? ''
+  const match = FIRST_LINE_VERDICT_RE.exec(firstLine)
+  if (!match) return 'comment'
+  return match[1]?.toUpperCase() === 'APPROVE' ? 'approve' : 'request-changes'
+}
+
+const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
+const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
+const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
+const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
+const SIGNED_REVIEWER_LINE_RE = /^Reviewer:\s*(dsh-[a-z0-9-]+)\s+at\s+([0-9a-f]{7,40})\b/i
+
+/**
+ * Parses an authoritative line-2 signature `Reviewer: <handle> at <sha>` from a verdict body.
+ * Line 2 is the second non-empty line of the body.
+ * @param {string | undefined} body
+ * @returns {{ reviewer: string, sha: string } | null}
+ */
+function parseSignedReviewerLine(body) {
+  const nonEmptyLines = String(body ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const line2 = nonEmptyLines[1] ?? ''
+  const match = SIGNED_REVIEWER_LINE_RE.exec(line2)
+  if (!match || !match[1] || !match[2]) return null
+  return { reviewer: match[1].toLowerCase(), sha: match[2].toLowerCase() }
+}
+
+/**
+ * Assigns a review or verdict-comment entry to at most ONE explicit reviewer handle.
+ * When line 2 matches `Reviewer: <handle> at <sha>` on a trusted shared account, that
+ * signature is authoritative. Otherwise requires exact normalized login membership for
+ * known reviewer accounts, or a complete handle token on a trusted shared account.
+ * @param {{ author?: { login?: string }, body?: string, source?: 'review' | 'comment' }} entry
  * @param {readonly string[]} applicableReviewers
- * @returns {boolean}
+ * @returns {{ reviewer: string, explicit: boolean } | null}
  */
-function reviewMatchesReviewer(review, reviewer, applicableReviewers) {
-  const login = String(review.author?.login ?? '').toLowerCase()
-  const body = String(review.body ?? '').toLowerCase()
-  const target = reviewer.toLowerCase()
+function attributeReviewer(entry, applicableReviewers) {
+  const login = String(entry.author?.login ?? '').toLowerCase()
+  const body = String(entry.body ?? '')
 
-  if (login.includes(target) || body.includes(target)) return true
+  if (REVIEWER_HANDLE_SET.has(login)) {
+    return { reviewer: login, explicit: true }
+  }
 
-  const namesExplicitReviewer =
-    body.includes('dsh-codex-review3') ||
-    body.includes('dsh-codex-review4') ||
-    body.includes('dsh-claude-review')
-  if (namesExplicitReviewer) return false
+  if (!TRUSTED_SHARED_LOGINS.has(login)) {
+    return null
+  }
 
-  // Only credit an unnamed shared-account verdict when there is a single unambiguous reviewer.
-  const verdict = classifyReviewVerdict(review)
-  if (verdict === 'comment') return false
-  return applicableReviewers.length === 1 && applicableReviewers[0] === reviewer
+  const signed = parseSignedReviewerLine(body)
+  if (signed) {
+    return REVIEWER_HANDLE_SET.has(signed.reviewer) ? { reviewer: signed.reviewer, explicit: true } : null
+  }
+
+  const mentionedTokens = new Set(
+    Array.from(body.matchAll(WORD_TOKEN_RE), (m) => m[0].toLowerCase()).filter((word) =>
+      REVIEWER_SUBSTRING_RE.test(word),
+    ),
+  )
+  if (mentionedTokens.size > 0) {
+    if (mentionedTokens.size === 1) {
+      const [onlyToken] = mentionedTokens
+      if (onlyToken && REVIEWER_HANDLE_SET.has(onlyToken)) {
+        return { reviewer: onlyToken, explicit: true }
+      }
+    }
+    return null
+  }
+
+  // Genuinely unnamed verdict on the trusted shared account is only attributable on a single-reviewer PR.
+  if (applicableReviewers.length === 1 && applicableReviewers[0]) {
+    return { reviewer: applicableReviewers[0], explicit: false }
+  }
+  return null
+}
+
+/** @param {{ author?: { login?: string } }} entry @returns {boolean} */
+function isTrustedAuthor(entry) {
+  const login = String(entry.author?.login ?? '').toLowerCase()
+  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLE_SET.has(login)
 }
 
 /**
- * Returns true if a review applies to the PR's exact current head commit.
- * Requires a non-empty `review.commit.oid === headRefOid` (no timestamp fallback when commit is null).
- * @param {{ commit?: { oid?: string } | null }} review
- * @param {string} headRefOid
+ * Walks backwards from `headSha` across conflict-free merges of `baseRef`
+ * (`git show --format= --remerge-diff <merge>` prints nothing, per PROCESS.md §4),
+ * returning all commit SHAs whose reviewer verdicts carry over to `headSha`.
+ * Fails closed to `[headSha]` on any git error or non-empty remerge diff.
+ * @param {string} headSha
+ * @param {string} baseRef
+ * @param {{
+ *   getParents: (sha: string) => string[],
+ *   isAncestor: (ancestor: string, descendant: string) => boolean,
+ *   getRemergeDiff: (sha: string) => string,
+ * }} gitOps
+ * @returns {string[]}
+ */
+export function collectAcceptedHeads(headSha, baseRef, gitOps) {
+  if (!headSha) return []
+  const accepted = new Set([headSha])
+  let current = headSha
+  for (let depth = 0; depth < 20; depth += 1) {
+    let parents
+    try {
+      parents = gitOps.getParents(current)
+    } catch {
+      break
+    }
+    if (!Array.isArray(parents) || parents.length !== 2) break
+    const [firstParent, secondParent] = parents
+    if (!firstParent || !secondParent || accepted.has(firstParent)) break
+    let isBaseMerge = false
+    let remergeDiff = 'non-empty'
+    try {
+      isBaseMerge = gitOps.isAncestor(secondParent, baseRef)
+      if (isBaseMerge) {
+        remergeDiff = gitOps.getRemergeDiff(current)
+      }
+    } catch {
+      break
+    }
+    if (!isBaseMerge || remergeDiff.trim() !== '') break
+    accepted.add(firstParent)
+    current = firstParent
+  }
+  return [...accepted]
+}
+
+/**
+ * Returns true if a GitHub PR review applies to any accepted head commit
+ * (current head or first-parent across conflict-free `integration/m2` merges).
+ * When line 2 matches `Reviewer: <handle> at <sha>`, that SHA is authoritative (other hex tokens ignored).
+ * Otherwise requires a non-empty `review.commit.oid` in `acceptedHeads` (no timestamp fallback).
+ * @param {{ commit?: { oid?: string } | null, body?: string }} review
+ * @param {ReadonlySet<string>} acceptedHeads
  * @returns {boolean}
  */
-function reviewCoversCurrentHead(review, headRefOid) {
+function reviewCoversAcceptedHead(review, acceptedHeads) {
+  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase()).filter((s) => s.length >= 7)
+  if (acceptedLower.length === 0) return false
+  const signed = parseSignedReviewerLine(review.body)
+  if (signed) {
+    return acceptedLower.some((sha) => sha.startsWith(signed.sha))
+  }
   const reviewOid = typeof review.commit?.oid === 'string' ? review.commit.oid.trim() : ''
-  return reviewOid.length > 0 && headRefOid.length > 0 && reviewOid === headRefOid
+  return reviewOid.length > 0 && acceptedHeads.has(reviewOid)
 }
 
 /**
- * Checks whether all CI checks on the PR head are green and required checks (`checks`, `host`) succeeded.
+ * Returns true if a PR verdict comment unambiguously references an accepted head SHA.
+ * When line 2 matches `Reviewer: <handle> at <sha>`, that SHA is authoritative and other
+ * hex-looking tokens in the body (e.g. GitHub review URLs) are ignored.
+ * Otherwise requires explicit 7-40 char hex SHA matching `acceptedHeads` with no conflicting SHA.
+ * @param {{ body?: string }} comment
+ * @param {ReadonlySet<string>} acceptedHeads
+ * @returns {boolean}
+ */
+function commentCoversAcceptedHead(comment, acceptedHeads) {
+  const body = String(comment.body ?? '')
+  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase()).filter((s) => s.length >= 7)
+  if (acceptedLower.length === 0) return false
+  const signed = parseSignedReviewerLine(body)
+  if (signed) {
+    return acceptedLower.some((sha) => sha.startsWith(signed.sha))
+  }
+  const hexTokens = []
+  for (const match of body.matchAll(HEX_SHA_RE)) {
+    if (match[1]) hexTokens.push(match[1].toLowerCase())
+  }
+  if (hexTokens.length === 0) return false
+  const matchesAccepted = (tok) => acceptedLower.some((sha) => sha.startsWith(tok))
+  const hasMatch = hexTokens.some(matchesAccepted)
+  const hasConflict = hexTokens.some((tok) => !matchesAccepted(tok))
+  return hasMatch && !hasConflict
+}
+
+/**
+ * Checks whether the complete set of cloud CI jobs (`checks`, all 5 `gates (...)` matrix jobs,
+ * `api-diff`, `secret-scan`) are green on the PR head. `host` does NOT gate review (#73).
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @returns {boolean}
+ */
+export function areCloudChecksGreen(checks) {
+  if (!Array.isArray(checks) || checks.length === 0) return false
+  const succeeded = new Set()
+  for (const check of checks) {
+    const name = String(check.name || check.context || '')
+    if (name === 'host' || name === 'main-via-pr' || name === 'host-scope') continue
+    const outcome = String(check.conclusion || check.status || '').toUpperCase()
+    if (outcome !== 'SUCCESS') return false
+    succeeded.add(name)
+  }
+  return hasCompleteCheckSet(succeeded)
+}
+
+/**
+ * Checks whether all CI checks on the PR head are green and the complete cloud check set
+ * plus `host` are satisfied. Per #73, a PR-level `host` check that was `SKIPPED` counts as
+ * satisfied; a red or pending `host` check does NOT.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
  * @returns {boolean}
  */
 export function areChecksGreen(checks) {
   if (!Array.isArray(checks) || checks.length === 0) return false
-  const succeeded = new Set()
+  const satisfied = new Set()
   for (const check of checks) {
     const outcome = String(check.conclusion || check.status || '').toUpperCase()
     const name = String(check.name || check.context || '')
     if (outcome === 'SUCCESS') {
-      succeeded.add(name)
+      satisfied.add(name)
       continue
     }
-    if (outcome === 'SKIPPED' && name === 'main-via-pr') continue
+    if (outcome === 'SKIPPED' && (name === 'main-via-pr' || name === 'host' || name === 'host-scope')) {
+      satisfied.add(name)
+      continue
+    }
     return false
   }
-  return REQUIRED_CHECKS.every((req) => succeeded.has(req))
+  return hasCompleteCheckSet(satisfied, ['host'])
+}
+
+/**
+ * Returns true if any non-host check on the PR head has a failing outcome.
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @returns {boolean}
+ */
+export function hasRedNonHostChecks(checks) {
+  if (!Array.isArray(checks)) return false
+  for (const check of checks) {
+    const name = String(check.name || check.context || '')
+    if (name === 'host' || name === 'main-via-pr') continue
+    const outcome = String(check.conclusion || check.status || '').toUpperCase()
+    if (RED_CHECK_OUTCOMES.has(outcome)) return true
+  }
+  return false
 }
 
 /**
@@ -165,7 +411,7 @@ export function endsWithNeedNextBrief(output) {
 }
 
 /**
- * Pure decision function evaluating all four D303 §2 reminder rules.
+ * Pure decision function evaluating all D303 §2 + pr-loop v2 reminder rules.
  *
  * @param {{
  *   prs: readonly {
@@ -176,18 +422,23 @@ export function endsWithNeedNextBrief(output) {
  *     mergeable?: string,
  *     lastCommitAt: string,
  *     files: readonly string[],
- *     reviews: readonly { author?: { login?: string }, state?: string, body?: string, submittedAt: string }[],
+ *     requestedCodexReviewer?: string | null,
+ *     reviews: readonly { author?: { login?: string }, state?: string, body?: string, commit?: { oid?: string } | null, submittedAt: string }[],
+ *     comments?: readonly { author?: { login?: string }, body?: string, createdAt: string }[],
  *     checks: readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]
  *   }[],
  *   sessions: readonly { id: string, title: string, status: string, lastOutput?: string }[],
- *   coordinatorSession?: string | null
+ *   basePushCi?: { headSha: string, status?: string, conclusion?: string | null } | null
+ *   coordinatorSession?: string | null,
+ *   ciHeld?: boolean
  * }} snapshot
  * @param {{ lastSentAt?: Record<string, number> }} state
  * @param {number} nowMs
- * @param {number} [dedupeMs=DEFAULT_DEDUPE_MS]
+ * @param {number} [cooldownMs=DEFAULT_COOLDOWN_MS]
+ * @param {string} [baseBranch='integration/m2']
  * @returns {{
  *   decisions: Array<{
- *     action: 'ping-reviewer' | 'ping-lane-findings' | 'ping-lane-merge' | 'ping-coordinator',
+ *     action: 'ping-reviewer' | 'ping-lane-findings' | 'ping-lane-merge' | 'ping-lane-continue' | 'ping-coordinator',
  *     key: string,
  *     target: string,
  *     message: string,
@@ -200,13 +451,66 @@ export function evaluatePrLoop(
   snapshot,
   state,
   nowMs,
-  dedupeMs = DEFAULT_DEDUPE_MS,
+  cooldownMs = DEFAULT_COOLDOWN_MS,
   baseBranch = AUTHORIZED_SELF_MERGE_BASE,
 ) {
   const lastSentAt = state.lastSentAt ?? {}
+  const baseCiHoldByBranch = { ...state.baseCiHoldByBranch }
+  const alertedBaseFailKeys = { ...state.alertedBaseFailKeys }
+  const lastSeenBaseShaByBranch = { ...state.lastSeenBaseShaByBranch }
+  const baseAdvancedAtByBranch = { ...state.baseAdvancedAtByBranch }
+  const prevMergeReadySinceByPr = state.mergeReadySinceByPr ?? {}
+  const nextMergeReadySinceByPr = {}
+  const coordinatorSession = snapshot.coordinatorSession ?? null
+  const ciHeld = snapshot.ciHeld === true
+  let anyMergeReady = false
   const sessionByTitle = new Map(snapshot.sessions.map((s) => [s.title, s]))
   const lanesWithOpenPr = new Set()
   const rawActions = []
+
+  // (B) Per-branch base push CI hold: set on failure, persists across in_progress/unavailable,
+  // cleared ONLY on explicit SUCCESS. Coordinator alert is deduped permanently once per full SHA.
+  // Also track base SHA advances to remind L10 to refresh docs/delivery/M2-audit-response.md.
+  const baseCi = snapshot.basePushCi ?? null
+  const baseCiOutcome = String(baseCi?.conclusion ?? '').toUpperCase()
+  // While CI is held, red base CI reflects the outage, not the code: no hold, no alert.
+  const baseCiRed = !ciHeld && Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
+  if (baseCi && baseCi.headSha) {
+    const seen = baseAdvancedAtByBranch[baseBranch]
+    if (!seen || seen.sha !== baseCi.headSha) baseAdvancedAtByBranch[baseBranch] = { sha: baseCi.headSha, at: nowMs }
+    const prevBaseSha = lastSeenBaseShaByBranch[baseBranch]
+    if (!prevBaseSha) {
+      // Seed initial baseline without emitting a reminder.
+      lastSeenBaseShaByBranch[baseBranch] = baseCi.headSha
+    } else if (prevBaseSha !== baseCi.headSha) {
+      // Emit reminder; caller advances lastSeenBaseShaByBranch ONLY on successful delivery (or already delivered).
+      rawActions.push({
+        action: 'ping-lane-audit-refresh',
+        key: `audit-refresh:${baseBranch}:${baseCi.headSha}`,
+        onceForever: true,
+        advanceBaseSha: baseCi.headSha,
+        target: 'dsh-gem-10',
+        message: `Reminder: ${baseBranch} advanced to ${baseCi.headSha.slice(0, 7)}. Run tools/audit-matrix (CONDUCTABLE_AUDIT_MATRIX) to refresh the audit matrix.`,
+        reason: `${baseBranch} advanced from ${prevBaseSha.slice(0, 7)} to ${baseCi.headSha.slice(0, 7)}`,
+      })
+    }
+  }
+  if (baseCiRed && baseCi && baseCi.headSha) {
+    baseCiHoldByBranch[baseBranch] = baseCi.headSha
+    const fullBaseSha = baseCi.headSha
+    const shortBaseSha = fullBaseSha.slice(0, 7)
+    if (coordinatorSession) rawActions.push({
+      action: 'ping-coordinator',
+      key: `base-ci-failed:${baseBranch}:${fullBaseSha}`,
+      onceForever: true,
+      target: coordinatorSession,
+      message: `Alert: latest push CI on ${baseBranch} (${shortBaseSha}) failed (${baseCiOutcome}). Holding lane self-merges until ${baseBranch} is green.`,
+      reason: `latest push CI on ${baseBranch} (${shortBaseSha}) concluded ${baseCiOutcome}`,
+    })
+  } else if (baseCiOutcome === 'SUCCESS') {
+    delete baseCiHoldByBranch[baseBranch]
+  }
+  const activeHoldSha = baseCiHoldByBranch[baseBranch] ?? null
 
   for (const pr of snapshot.prs) {
     const shortHead = pr.headRefOid.slice(0, 7)
@@ -214,64 +518,119 @@ export function evaluatePrLoop(
     if (laneTitle) lanesWithOpenPr.add(laneTitle)
     const laneSession = laneTitle ? sessionByTitle.get(laneTitle) : undefined
     const laneIdle = laneSession?.status === 'waiting'
-    const reviewers = selectApplicableReviewers(pr.files)
+    const reviewers = selectApplicableReviewers(pr.files, pr.requestedCodexReviewer ?? null)
+
+    const acceptedHeads = new Set(
+      [pr.headRefOid, ...(Array.isArray(pr.acceptedHeads) ? pr.acceptedHeads : [])].filter(
+        (s) => typeof s === 'string' && s.length > 0,
+      ),
+    )
+
+    // Combine current-head (or conflict-free sync-merge carried-over) PR reviews and VERDICT comments
+    const currentHeadVerdicts = [
+      ...pr.reviews
+        .filter((r) => classifyReviewVerdict(r) !== 'comment' && reviewCoversAcceptedHead(r, acceptedHeads))
+        .map((r) => ({
+          source: /** @type {'review'} */ ('review'),
+          author: r.author,
+          body: r.body,
+          verdict: classifyReviewVerdict(r),
+          submittedAt: r.submittedAt,
+        })),
+      ...(pr.comments ?? [])
+        .filter((c) => classifyCommentVerdict(c) !== 'comment' && commentCoversAcceptedHead(c, acceptedHeads))
+        .map((c) => ({
+          source: /** @type {'comment'} */ ('comment'),
+          author: c.author,
+          body: c.body,
+          verdict: classifyCommentVerdict(c),
+          submittedAt: c.createdAt,
+        })),
+    ]
+
+    // Assign each current-head verdict to at most ONE explicit reviewer
+    const byReviewer = new Map()
+    const unattributedVerdicts = []
+    for (const v of currentHeadVerdicts) {
+      const attribution = attributeReviewer(v, reviewers)
+      if (attribution && reviewers.includes(attribution.reviewer)) {
+        const list = byReviewer.get(attribution.reviewer) ?? []
+        list.push({ ...v, explicit: attribution.explicit })
+        byReviewer.set(attribution.reviewer, list)
+      } else {
+        unattributedVerdicts.push(v)
+      }
+    }
 
     // (a) Current head awaiting review from any applicable reviewer -> ping reviewer
+    //     once cloud checks (checks, gates, api-diff, secret-scan) are green (host does not gate review).
+    const cloudChecksGreen = areCloudChecksGreen(pr.checks)
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
-    const attributedReviews = new Set()
+    const latestApprovedByReviewer = new Map()
 
     for (const reviewer of reviewers) {
-      const matching = pr.reviews
-        .filter(
-          (r) =>
-            classifyReviewVerdict(r) !== 'comment' &&
-            reviewMatchesReviewer(r, reviewer, reviewers) &&
-            reviewCoversCurrentHead(r, pr.headRefOid),
-        )
-        .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-      for (const r of matching) attributedReviews.add(r)
+      const matching = (byReviewer.get(reviewer) ?? []).toSorted(
+        (a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt),
+      )
       const latest = matching.at(-1)
 
       if (!latest) {
         allReviewersApprovedCurrentHead = false
-        const prefix = reviewer.startsWith('dsh-codex-') ? 'New task, ignore earlier task context. ' : ''
-        rawActions.push({
-          action: 'ping-reviewer',
-          key: `review:pr#${pr.number}:${reviewer}:${shortHead}`,
-          target: reviewer,
-          message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.`,
-          reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}`,
-        })
-      } else {
-        const verdict = classifyReviewVerdict(latest)
-        if (verdict === 'request-changes') {
-          allReviewersApprovedCurrentHead = false
-          const ms = Date.parse(latest.submittedAt)
-          if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
-        } else if (verdict !== 'approve') {
-          allReviewersApprovedCurrentHead = false
+        if (cloudChecksGreen || ciHeld) {
+          const prefix = reviewer.startsWith('dsh-codex-') ? 'New task, ignore earlier task context. ' : ''
+          const heldNote = ciHeld && !cloudChecksGreen ? ' Cloud CI is held: review by reading plus local runs.' : ''
+          rawActions.push({
+            action: 'ping-reviewer',
+            key: `review:pr#${pr.number}:${reviewer}:${shortHead}`,
+            target: reviewer,
+            message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.${heldNote}`,
+            reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}${heldNote ? ' (CI held)' : ''}`,
+          })
+          const headAt = Date.parse(pr.lastCommitAt ?? '')
+          if (coordinatorSession && Number.isFinite(headAt) && nowMs - headAt >= STALL_PR_MS) {
+            rawActions.push({
+              action: 'ping-coordinator',
+              key: `stall-review:pr#${pr.number}:${reviewer}:${shortHead}`,
+              target: coordinatorSession,
+              message: `Stall: PR #${pr.number} head ${shortHead} has waited ${Math.floor((nowMs - headAt) / 60000)} min without a verdict from ${reviewer}.`,
+              reason: `PR #${pr.number} head ${shortHead} unreviewed by ${reviewer} for >= ${STALL_PR_MS / 60000} min`,
+            })
+          }
         }
+      } else if (latest.verdict === 'request-changes') {
+        allReviewersApprovedCurrentHead = false
+        const ms = Date.parse(latest.submittedAt)
+        if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
+      } else if (latest.verdict !== 'approve') {
+        allReviewersApprovedCurrentHead = false
+      } else {
+        latestApprovedByReviewer.set(reviewer, latest)
       }
     }
 
-    // Retain unresolved unattributed/ambiguous REQUEST-CHANGES on the current head (ignore non-verdict comments)
-    const unattributedVerdicts = pr.reviews
-      .filter(
-        (r) =>
-          !attributedReviews.has(r) &&
-          classifyReviewVerdict(r) !== 'comment' &&
-          reviewCoversCurrentHead(r, pr.headRefOid),
-      )
+    // Retain ANY unresolved unattributed REQUEST-CHANGES from a trusted author on the current head.
+    // An unnamed APPROVE never clears it; only explicit newer APPROVEs from every required reviewer do.
+    const unattributedRequests = unattributedVerdicts
+      .filter((v) => v.verdict === 'request-changes' && isTrustedAuthor(v))
       .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-    const latestUnattributed = unattributedVerdicts.at(-1)
-    if (latestUnattributed && classifyReviewVerdict(latestUnattributed) === 'request-changes') {
-      allReviewersApprovedCurrentHead = false
-      const ms = Date.parse(latestUnattributed.submittedAt)
-      if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
+    const latestUnattributedReq = unattributedRequests.at(-1)
+    if (latestUnattributedReq) {
+      const reqMs = Date.parse(latestUnattributedReq.submittedAt)
+      const allExplicitlyCleared =
+        allReviewersApprovedCurrentHead &&
+        reviewers.length > 0 &&
+        reviewers.every((reviewer) => {
+          const latest = latestApprovedByReviewer.get(reviewer)
+          return Boolean(latest?.explicit) && Date.parse(latest.submittedAt) > reqMs
+        })
+      if (!allExplicitlyCleared) {
+        allReviewersApprovedCurrentHead = false
+        if (Number.isFinite(reqMs) && reqMs > latestFindingsAt) latestFindingsAt = reqMs
+      }
     }
 
-    // (b) Findings newer than last commit while lane session is idle -> ping lane
+    // (b) Findings on current head while lane session is idle -> ping lane
     if (laneTitle && laneIdle && latestFindingsAt > 0) {
       const iso = new Date(latestFindingsAt).toISOString()
       rawActions.push({
@@ -283,8 +642,70 @@ export function evaluatePrLoop(
       })
     }
 
+    // (3a) Lane idle with an open PR whose non-host checks are red -> ping lane to continue/fix
+    if (!ciHeld && laneTitle && laneIdle && hasRedNonHostChecks(pr.checks)) {
+      rawActions.push({
+        action: 'ping-lane-continue',
+        key: `continue:pr#${pr.number}:${laneTitle}:${shortHead}`,
+        target: laneTitle,
+        message: CONTINUE_MESSAGE,
+        reason: `PR #${pr.number} has red non-host checks and ${laneTitle} is waiting`,
+      })
+    }
+
+    // Stall alarm: green + approved + MERGEABLE on the current head but still open after STALL_PR_MS
+    // (needs CI, so it is inactive while CI is held). Measures from the later of approval, last commit
+    // (for carried approvals), and final check completion (or persisted first-ready observation), and
+    // resets whenever eligibility is lost.
+    const isMergeReady =
+      !ciHeld &&
+      allReviewersApprovedCurrentHead &&
+      latestFindingsAt === 0 &&
+      areChecksGreen(pr.checks) &&
+      pr.mergeable === 'MERGEABLE'
+
+    const readyKey = `${pr.number}:${pr.headRefOid}`
+    if (isMergeReady) {
+      anyMergeReady = true
+      const approvedAt = Math.max(...[...latestApprovedByReviewer.values()].map((v) => Date.parse(v.submittedAt)))
+      const lastCommitAtMs = Date.parse(pr.lastCommitAt ?? '')
+      const checkCompletedTimes = (pr.checks ?? [])
+        .map((c) => Date.parse(String(c.completedAt ?? '')))
+        .filter(Number.isFinite)
+      const checksCompletedAt = checkCompletedTimes.length > 0 ? Math.max(...checkCompletedTimes) : Number.NaN
+      const candidates = [approvedAt, lastCommitAtMs, checksCompletedAt].filter(Number.isFinite)
+      const computedReadyAt = candidates.length > 0 ? Math.max(...candidates) : nowMs
+      const hasPrev = Object.hasOwn(prevMergeReadySinceByPr, readyKey)
+      const persistedSince = hasPrev ? prevMergeReadySinceByPr[readyKey] : undefined
+      // If previously observed ineligible on this head (persistedSince === null), start at nowMs on re-entry;
+      // if continuously eligible, preserve persistedSince; if unseen, infer from computedReadyAt.
+      const readySince =
+        persistedSince === null
+          ? nowMs
+          : typeof persistedSince === 'number' && Number.isFinite(persistedSince)
+            ? Math.max(persistedSince, computedReadyAt)
+            : computedReadyAt
+      nextMergeReadySinceByPr[readyKey] = readySince
+
+      if (coordinatorSession && Number.isFinite(readySince) && nowMs - readySince >= STALL_PR_MS) {
+        rawActions.push({
+          action: 'ping-coordinator',
+          key: `stall-merge:pr#${pr.number}:${shortHead}`,
+          target: coordinatorSession,
+          message: `Stall: PR #${pr.number} head ${shortHead} is green and approved but unmerged for ${Math.floor((nowMs - readySince) / 60000)} min.`,
+          reason: `PR #${pr.number} green+approved unmerged >= ${STALL_PR_MS / 60000} min`,
+        })
+      }
+    } else if (!ciHeld) {
+      // Explicit ineligible marker for this open head so re-entry starts at nowMs instead of backdating
+      nextMergeReadySinceByPr[readyKey] = null
+    }
+
     // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
+    // (or hold self-merge if baseBranch push CI is red)
+    // While CI is held, merges are held too (owner decision): no merge prompts.
     if (
+      !ciHeld &&
       baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
       laneTitle &&
       laneIdle &&
@@ -294,25 +715,56 @@ export function evaluatePrLoop(
       pr.mergeable === 'MERGEABLE' &&
       !touchesCoordinatorOnlyPaths(pr.files)
     ) {
-      rawActions.push({
-        action: 'ping-lane-merge',
-        key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
-        target: laneTitle,
-        message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Please self-merge with gh pr merge ${pr.number} --squash --match-head-commit ${pr.headRefOid} if all D303 checks hold.`,
-        reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
-      })
+      if (activeHoldSha) {
+        const shortBaseSha = activeHoldSha.slice(0, 7)
+        rawActions.push({
+          action: 'ping-lane-continue',
+          key: `hold-merge:pr#${pr.number}:${laneTitle}:${shortBaseSha}`,
+          target: laneTitle,
+          message: `Hold self-merge on PR #${pr.number}: ${baseBranch} push CI is held after failure at ${shortBaseSha}. Wait until ${baseBranch} is explicitly green.`,
+          reason: `holding self-merge on PR #${pr.number} because ${baseBranch} hold is active (${shortBaseSha})`,
+        })
+      } else {
+        rawActions.push({
+          action: 'ping-lane-merge',
+          key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
+          target: laneTitle,
+          message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Please self-merge with gh pr merge ${pr.number} --squash --match-head-commit ${pr.headRefOid} if all D303 checks hold.`,
+          reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
+        })
+      }
     }
   }
 
-  // (d) Idle lane with no open PR, or last output ends with 'NEED: next brief' -> ping coordinator
+  // (d) & (3b) Idle lanes with no open PR or ending with 'NEED: next brief'
   const laneSessions = snapshot.sessions
     .filter((s) => LANE_TITLE_RE.test(s.title) && s.status === 'waiting')
     .toSorted((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0))
 
-  const coordinatorSession = snapshot.coordinatorSession ?? null
+  // Stall alarm: mergeable work exists but the base has not advanced for STALL_BASE_MS.
+  const baseSeen = baseAdvancedAtByBranch[baseBranch]
+  if (coordinatorSession && anyMergeReady && baseSeen && nowMs - baseSeen.at >= STALL_BASE_MS) {
+    rawActions.push({
+      action: 'ping-coordinator',
+      key: `stall-base:${baseBranch}:${baseSeen.sha}`,
+      target: coordinatorSession,
+      message: `Stall: ${baseBranch} has not advanced for ${Math.floor((nowMs - baseSeen.at) / 60000)} min (at ${baseSeen.sha.slice(0, 7)}) while PRs are green and approved.`,
+      reason: `${baseBranch} idle >= ${STALL_BASE_MS / 60000} min with merge-ready PRs`,
+    })
+  }
+
   for (const lane of coordinatorSession ? laneSessions : []) {
     const needsBrief = endsWithNeedNextBrief(lane.lastOutput ?? '')
     const hasOpenPr = lanesWithOpenPr.has(lane.title)
+    if (!hasOpenPr && !needsBrief) {
+      rawActions.push({
+        action: 'ping-lane-continue',
+        key: `continue:${lane.title}:no-open-pr`,
+        target: lane.title,
+        message: CONTINUE_MESSAGE,
+        reason: `${lane.title} waiting with no open PR`,
+      })
+    }
     if (!hasOpenPr || needsBrief) {
       const cause = needsBrief ? 'need-next-brief' : 'no-open-pr'
       rawActions.push({
@@ -326,29 +778,109 @@ export function evaluatePrLoop(
   }
 
   const decisions = rawActions.map((item) => {
-    const prev = lastSentAt[item.key]
-    const deduped = typeof prev === 'number' && nowMs - prev < dedupeMs
+    const deduped = item.onceForever
+      ? typeof alertedBaseFailKeys[item.key] === 'number' || typeof lastSentAt[item.key] === 'number'
+      : typeof lastSentAt[item.key] === 'number' && nowMs - lastSentAt[item.key] < cooldownMs
     return { ...item, deduped }
   })
 
-  return { decisions }
+  return {
+    decisions,
+    nextBaseCiHoldByBranch: baseCiHoldByBranch,
+    nextLastSeenBaseShaByBranch: lastSeenBaseShaByBranch,
+    nextBaseAdvancedAtByBranch: baseAdvancedAtByBranch,
+    nextMergeReadySinceByPr,
+  }
 }
 
 /**
- * Fetches live open PRs targeting `baseBranch` via `gh`.
- * @param {{ repo: string, baseBranch: string }} opts
+ * Resolves conflict-free sync-merge carry-over SHAs for open PRs using a local bare git cache
+ * (stored off `/Volumes` under `DEFAULT_STATE_DIR/repo.git` for macOS launchd compatibility).
+ * Fails closed to `[pr.headRefOid]` on any git/network error.
+ * @param {{ repo: string, baseBranch: string, prs: readonly { number: number, headRefOid: string }[], gitDir?: string }} opts
+ * @returns {Map<number, string[]>}
  */
-export function fetchLivePrs({ repo, baseBranch }) {
+function resolveAcceptedHeadsLive({ repo, baseBranch, prs, gitDir = DEFAULT_GIT_CACHE_DIR }) {
+  const result = new Map()
+  if (prs.length === 0) return result
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  try {
+    if (!existsSync(gitDir)) {
+      mkdirSync(dirname(gitDir), { recursive: true })
+      execFileSync('gh', ['repo', 'clone', repo, gitDir, '--', '--bare'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 30_000,
+        env: gitEnv,
+      })
+    }
+    const baseRef = `refs/remotes/origin/${baseBranch}`
+    const refspecs = [
+      `+${baseBranch}:${baseRef}`,
+      ...prs.map((pr) => `+refs/pull/${pr.number}/head:refs/remotes/origin/pr-${pr.number}`),
+    ]
+    execFileSync('git', ['--git-dir', gitDir, 'fetch', '--quiet', 'origin', ...refspecs], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: EXEC_TIMEOUT_MS,
+      env: gitEnv,
+    })
+    const gitOps = {
+      getParents(sha) {
+        const out = execFileSync('git', ['--git-dir', gitDir, 'rev-list', '--parents', '-n', '1', sha], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+          env: gitEnv,
+        }).trim()
+        return out.split(/\s+/).slice(1)
+      },
+      isAncestor(ancestor, descendant) {
+        try {
+          execFileSync('git', ['--git-dir', gitDir, 'merge-base', '--is-ancestor', ancestor, descendant], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: EXEC_TIMEOUT_MS,
+            env: gitEnv,
+          })
+          return true
+        } catch {
+          return false
+        }
+      },
+      getRemergeDiff(sha) {
+        return execFileSync('git', ['--git-dir', gitDir, 'show', '--format=', '--remerge-diff', sha], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+          env: gitEnv,
+        })
+      },
+    }
+    for (const pr of prs) {
+      result.set(pr.number, collectAcceptedHeads(pr.headRefOid, baseRef, gitOps))
+    }
+  } catch {
+    // Fail closed: callers fall back to [pr.headRefOid]
+  }
+  return result
+}
+
+/**
+ * Fetches live open PRs targeting `baseBranch` via `gh` (including PR reviews, comments,
+ * and conflict-free sync-merge `acceptedHeads`).
+ * @param {{ repo: string, baseBranch: string, gitDir?: string }} opts
+ */
+export function fetchLivePrs({ repo, baseBranch, gitDir = DEFAULT_GIT_CACHE_DIR }) {
   const listRaw = execFileSync(
     'gh',
     ['pr', 'list', '--repo', repo, '--base', baseBranch, '--state', 'open', '--limit', '50', '--json', 'number'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
   )
   const prNumbers = JSON.parse(listRaw)
     .map((p) => Number(p.number))
     .filter((n) => Number.isInteger(n) && n > 0)
 
-  return prNumbers.map((num) => {
+  const prs = prNumbers.map((num) => {
     const viewRaw = execFileSync(
       'gh',
       [
@@ -358,9 +890,9 @@ export function fetchLivePrs({ repo, baseBranch }) {
         '--repo',
         repo,
         '--json',
-        'number,title,headRefName,headRefOid,mergeable,commits,files,reviews,statusCheckRollup',
+        'number,title,headRefName,headRefOid,mergeable,commits,files,reviews,comments,statusCheckRollup',
       ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
     )
     const pr = JSON.parse(viewRaw)
     const commits = Array.isArray(pr.commits) ? pr.commits : []
@@ -376,45 +908,82 @@ export function fetchLivePrs({ repo, baseBranch }) {
       lastCommitAt,
       files,
       reviews: Array.isArray(pr.reviews) ? pr.reviews : [],
+      comments: Array.isArray(pr.comments) ? pr.comments : [],
       checks: Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [],
     }
   })
+
+  const acceptedByPr = resolveAcceptedHeadsLive({ repo, baseBranch, prs, gitDir })
+  return prs.map((pr) => ({
+    ...pr,
+    acceptedHeads: acceptedByPr.get(pr.number) ?? [pr.headRefOid],
+  }))
+}
+
+/**
+ * Fetches the latest push workflow run on `baseBranch` via `gh`.
+ * @param {{ repo: string, baseBranch: string }} opts
+ * @returns {{ headSha: string, status: string, conclusion: string | null } | null}
+ */
+export function fetchLatestBasePushCi({ repo, baseBranch }) {
+  try {
+    const raw = execFileSync(
+      'gh',
+      [
+        'run',
+        'list',
+        '--repo',
+        repo,
+        '--branch',
+        baseBranch,
+        '--event',
+        'push',
+        '--limit',
+        '1',
+        '--json',
+        'headSha,status,conclusion',
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+    )
+    const runs = JSON.parse(raw)
+    const latest = Array.isArray(runs) ? runs[0] : null
+    if (!latest || typeof latest.headSha !== 'string') return null
+    return {
+      headSha: latest.headSha,
+      status: String(latest.status ?? ''),
+      conclusion: latest.conclusion ? String(latest.conclusion) : null,
+    }
+  } catch {
+    return null
+  }
 }
 
 /**
  * Fetches live `dsh-gem-*` lane sessions via `agent-deck`.
+ * Uses live `status` from `agent-deck list --json` directly and applies bounded timeouts.
  */
 export function fetchLiveLaneSessions() {
   const raw = execFileSync('agent-deck', ['list', '--json'], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: AGENT_DECK_TIMEOUT_MS,
   })
   const sessions = JSON.parse(raw)
   const laneSessions = []
   for (const s of sessions) {
     const title = String(s.title ?? '')
     if (!LANE_TITLE_RE.test(title)) continue
-    let status = String(s.status ?? 'unknown')
+    const status = String(s.status ?? 'unknown')
     let lastOutput = ''
-    try {
-      const shown = JSON.parse(
-        execFileSync('agent-deck', ['session', 'show', title, '--json'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }),
-      )
-      status = String(shown.status ?? status)
-    } catch {
-      // Fall back to list status if show fails for a transient session.
-    }
     if (status === 'waiting') {
       try {
         lastOutput = execFileSync('agent-deck', ['session', 'output', title], {
           encoding: 'utf8',
           stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: AGENT_DECK_TIMEOUT_MS,
         })
       } catch {
-        // Output unavailable; treat as empty.
+        // Output unavailable or timed out; treat as empty.
       }
     }
     laneSessions.push({ id: String(s.id ?? title), title, status, lastOutput })
@@ -431,21 +1000,75 @@ export function sendAgentDeckPing(target, message) {
   execFileSync('agent-deck', ['session', 'send', target, '--no-tag', '--no-wait', message], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: AGENT_DECK_TIMEOUT_MS,
   })
 }
 
-/** @param {string} stateFile @returns {{ lastSentAt: Record<string, number> }} */
+/** @param {unknown} err @returns {boolean} */
+export function isTimeoutError(err) {
+  if (!err || typeof err !== 'object') return false
+  const code = /** @type {{ code?: unknown }} */ (err).code
+  if (code === 'ETIMEDOUT') return true
+  const msg = err instanceof Error ? err.message : String(err)
+  return /ETIMEDOUT|timed out/i.test(msg)
+}
+
+/** Synchronous non-busy sleep for retry backoff without extra dependencies. @param {number} ms */
+export function sleepSync(ms) {
+  if (ms <= 0) return
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/** @param {string} stateFile @returns {{ lastSentAt: Record<string, number>, baseCiHoldByBranch: Record<string, string>, alertedBaseFailKeys: Record<string, number> }} */
 export function loadState(stateFile) {
-  if (!existsSync(stateFile)) return { lastSentAt: {} }
+  if (!existsSync(stateFile)) {
+    return {
+      lastSentAt: {},
+      baseCiHoldByBranch: {},
+      alertedBaseFailKeys: {},
+      lastSeenBaseShaByBranch: {},
+      baseAdvancedAtByBranch: {},
+      mergeReadySinceByPr: {},
+    }
+  }
   try {
     const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
-    if (parsed && typeof parsed === 'object' && parsed.lastSentAt && typeof parsed.lastSentAt === 'object') {
-      return { lastSentAt: { ...parsed.lastSentAt } }
+    if (parsed && typeof parsed === 'object') {
+      return {
+        lastSentAt: parsed.lastSentAt && typeof parsed.lastSentAt === 'object' ? { ...parsed.lastSentAt } : {},
+        baseCiHoldByBranch:
+          parsed.baseCiHoldByBranch && typeof parsed.baseCiHoldByBranch === 'object'
+            ? { ...parsed.baseCiHoldByBranch }
+            : {},
+        alertedBaseFailKeys:
+          parsed.alertedBaseFailKeys && typeof parsed.alertedBaseFailKeys === 'object'
+            ? { ...parsed.alertedBaseFailKeys }
+            : {},
+        lastSeenBaseShaByBranch:
+          parsed.lastSeenBaseShaByBranch && typeof parsed.lastSeenBaseShaByBranch === 'object'
+            ? { ...parsed.lastSeenBaseShaByBranch }
+            : {},
+        baseAdvancedAtByBranch:
+          parsed.baseAdvancedAtByBranch && typeof parsed.baseAdvancedAtByBranch === 'object'
+            ? { ...parsed.baseAdvancedAtByBranch }
+            : {},
+        mergeReadySinceByPr:
+          parsed.mergeReadySinceByPr && typeof parsed.mergeReadySinceByPr === 'object'
+            ? { ...parsed.mergeReadySinceByPr }
+            : {},
+      }
     }
   } catch {
     // Corrupted state resets cleanly rather than crashing the launchd loop.
   }
-  return { lastSentAt: {} }
+  return {
+    lastSentAt: {},
+    baseCiHoldByBranch: {},
+    alertedBaseFailKeys: {},
+    lastSeenBaseShaByBranch: {},
+    baseAdvancedAtByBranch: {},
+    mergeReadySinceByPr: {},
+  }
 }
 
 /** @param {string} stateFile @param {{ lastSentAt: Record<string, number> }} state */
@@ -461,19 +1084,28 @@ export function appendLog(logFile, record) {
 }
 
 /**
- * Runs one complete pr-loop pass: evaluate, optionally send pings, update dedupe state, and log JSON lines.
+ * Runs one complete pr-loop pass: checks OFF flag, evaluates, sends pings with one ETIMEDOUT
+ * retry, updates cooldown state, and logs JSON lines.
  * @param {{
  *   dryRun?: boolean,
  *   repo?: string,
  *   baseBranch?: string,
  *   stateFile?: string,
  *   logFile?: string,
+ *   offFile?: string,
  *   nowMs?: number,
+ *   cooldownMs?: number,
  *   dedupeMs?: number,
+ *   retryBackoffMs?: number,
+ *   sleep?: (ms: number) => void,
  *   fetchPrs?: () => ReturnType<typeof fetchLivePrs>,
  *   fetchSessions?: () => ReturnType<typeof fetchLiveLaneSessions>,
- *   sendPing?: (target: string, message: string) => void
- * }} [options]
+ *   fetchBasePushCi?: () => { headSha: string, status?: string, conclusion?: string | null } | null,
+ *   sendPing?: (target: string, message: string) => void,
+ *   coordinatorSession?: string | null,
+ *   ciHeld?: boolean
+ * }} [options] `coordinatorSession` defaults to `CONDUCTABLE_COORDINATOR_SESSION`; `ciHeld` to
+ *   `CONDUCTABLE_PRLOOP_CI_HELD=1`.
  */
 export function runPrLoop(options = {}) {
   const dryRun = options.dryRun === true
@@ -481,36 +1113,67 @@ export function runPrLoop(options = {}) {
   const baseBranch = options.baseBranch ?? 'integration/m2'
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE
   const logFile = options.logFile ?? DEFAULT_LOG_FILE
+  const offFile = options.offFile ?? DEFAULT_OFF_FILE
   const nowMs = options.nowMs ?? Date.now()
-  const dedupeMs = options.dedupeMs ?? DEFAULT_DEDUPE_MS
+  const cooldownMs = options.cooldownMs ?? options.dedupeMs ?? DEFAULT_COOLDOWN_MS
+  const retryBackoffMs = options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
+  const sleep = options.sleep ?? sleepSync
+  const timestamp = new Date(nowMs).toISOString()
+
+  if (existsSync(offFile)) {
+    if (!dryRun) {
+      appendLog(logFile, { timestamp, dryRun: false, action: 'noop', status: 'off', offFile })
+    }
+    return { timestamp, dryRun, off: true, prCount: 0, laneCount: 0, records: [] }
+  }
+
   const fetchPrs = options.fetchPrs ?? (() => fetchLivePrs({ repo, baseBranch }))
   const fetchSessions = options.fetchSessions ?? fetchLiveLaneSessions
+  const fetchBasePushCi = options.fetchBasePushCi ?? (() => fetchLatestBasePushCi({ repo, baseBranch }))
   const sendPing = options.sendPing ?? sendAgentDeckPing
 
   const state = loadState(stateFile)
   const coordinatorSession =
     options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
-  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), coordinatorSession }
-  const { decisions } = evaluatePrLoop(snapshot, state, nowMs, dedupeMs, baseBranch)
-  const timestamp = new Date(nowMs).toISOString()
+  const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
+  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi(), coordinatorSession, ciHeld }
+  const {
+    decisions,
+    nextBaseCiHoldByBranch,
+    nextLastSeenBaseShaByBranch,
+    nextBaseAdvancedAtByBranch,
+    nextMergeReadySinceByPr,
+  } = evaluatePrLoop(snapshot, state, nowMs, cooldownMs, baseBranch)
+  state.baseCiHoldByBranch = nextBaseCiHoldByBranch
+  state.lastSeenBaseShaByBranch = nextLastSeenBaseShaByBranch
+  state.baseAdvancedAtByBranch = nextBaseAdvancedAtByBranch
+  state.mergeReadySinceByPr = nextMergeReadySinceByPr
   const records = []
 
   for (const decision of decisions) {
     let status = 'deduped'
+    let retried = false
     let errorMessage
     if (!decision.deduped) {
       if (dryRun) {
         status = 'dry-run'
       } else {
-        try {
-          sendPing(decision.target, decision.message)
+        const outcome = sendWithSingleTimeoutRetry(sendPing, decision.target, decision.message, retryBackoffMs, sleep)
+        status = outcome.status
+        retried = outcome.retried
+        errorMessage = outcome.error
+        if (status === 'sent') {
           state.lastSentAt[decision.key] = nowMs
-          status = 'sent'
-        } catch (err) {
-          status = 'error'
-          errorMessage = err instanceof Error ? err.message : String(err)
+          if (decision.onceForever) {
+            state.alertedBaseFailKeys[decision.key] = nowMs
+          }
+          if (decision.advanceBaseSha) {
+            state.lastSeenBaseShaByBranch[baseBranch] = decision.advanceBaseSha
+          }
         }
       }
+    } else if (decision.advanceBaseSha) {
+      state.lastSeenBaseShaByBranch[baseBranch] = decision.advanceBaseSha
     }
 
     const record = {
@@ -521,6 +1184,7 @@ export function runPrLoop(options = {}) {
       target: decision.target,
       reason: decision.reason,
       status,
+      ...(retried ? { retried: true } : {}),
       ...(errorMessage ? { error: errorMessage } : {}),
     }
     records.push(record)
@@ -536,5 +1200,40 @@ export function runPrLoop(options = {}) {
     saveState(stateFile, state)
   }
 
-  return { timestamp, dryRun, prCount: snapshot.prs.length, laneCount: snapshot.sessions.length, records }
+  return { timestamp, dryRun, off: false, prCount: snapshot.prs.length, laneCount: snapshot.sessions.length, records }
+}
+
+/**
+ * Attempts `sendPing`, retrying once after `backoffMs` if the first failure is `ETIMEDOUT`.
+ * @param {(target: string, message: string) => void} sendPing
+ * @param {string} target
+ * @param {string} message
+ * @param {number} backoffMs
+ * @param {(ms: number) => void} sleep
+ * @returns {{ status: 'sent' | 'error', retried: boolean, error?: string }}
+ */
+function sendWithSingleTimeoutRetry(sendPing, target, message, backoffMs, sleep) {
+  try {
+    sendPing(target, message)
+    return { status: 'sent', retried: false }
+  } catch (firstErr) {
+    if (!isTimeoutError(firstErr)) {
+      return {
+        status: 'error',
+        retried: false,
+        error: firstErr instanceof Error ? firstErr.message : String(firstErr),
+      }
+    }
+    sleep(backoffMs)
+    try {
+      sendPing(target, message)
+      return { status: 'sent', retried: true }
+    } catch (secondErr) {
+      return {
+        status: 'error',
+        retried: true,
+        error: secondErr instanceof Error ? secondErr.message : String(secondErr),
+      }
+    }
+  }
 }
