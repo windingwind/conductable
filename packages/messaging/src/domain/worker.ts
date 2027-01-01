@@ -32,8 +32,8 @@ export type EndpointCandidateResolver = (
   message: MessageRecordV1,
 ) => readonly EndpointCandidateV1[] | undefined | Promise<readonly EndpointCandidateV1[] | undefined>
 
-/** Point-of-use sender authority revalidation immediately before external dispatch (ADR-0012 §1). */
-export type SenderRevalidator = (message: MessageRecordV1) => boolean | Promise<boolean>
+/** Point-of-use synchronous sender authority revalidation immediately before external dispatch (ADR-0012 §1). */
+export type SenderRevalidator = (message: MessageRecordV1) => boolean
 
 /** Reports whether a recipient participant currently has an active running execution. */
 export type TargetRunningProbe = (participantId: string) => boolean
@@ -187,40 +187,35 @@ export class DeliveryWorker {
     return { fromPolicy: false, candidates: single ? [{ endpointRef: encodeEndpointKey(single), address: single }] : [] }
   }
 
-  private async filterAuthorizedItems(items: readonly ClaimedOutboxItem[], ts: number): Promise<ClaimedOutboxItem[]> {
+  private filterAuthorizedItems(items: readonly ClaimedOutboxItem[], ts: number): ClaimedOutboxItem[] {
     if (!this.revalidateSender) return [...items]
     let survivors = [...items]
-    let confirmed = false
-    // For multi-member batches, run at least one full confirmation pass with zero revocations
-    // so an async check for item B cannot leave an earlier approval for item A stale.
-    while (survivors.length > 0 && !confirmed) {
+    let changed = true
+    // Synchronous fixed-point pass: zero awaits between members or before transport lookup/dispatch,
+    // and re-checks survivors if a side effect during one check invalidated an earlier member.
+    while (survivors.length > 0 && changed) {
+      changed = false
       const next: ClaimedOutboxItem[] = []
-      let revokedAny = false
       for (const item of survivors) {
-        if (await this.revalidateSender(item.message)) {
+        if (this.revalidateSender(item.message)) {
           next.push(item)
         } else {
-          revokedAny = true
+          changed = true
           this.repository.failOrDeadLetter(item.delivery.id, item.outboxId, false, 'sender-authority-revoked', item.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
         }
       }
-      const hadMultiple = survivors.length > 1
       survivors = next
-      if (!revokedAny && (!hadMultiple || confirmed)) break
-      if (!revokedAny && hadMultiple) {
-        // Confirm every survivor once more after all async checks have completed.
-        const finalSurvivors: ClaimedOutboxItem[] = []
-        let finalRevoked = false
+      if (!changed && survivors.length > 1) {
+        const confirmed: ClaimedOutboxItem[] = []
         for (const item of survivors) {
-          if (await this.revalidateSender(item.message)) {
-            finalSurvivors.push(item)
+          if (this.revalidateSender(item.message)) {
+            confirmed.push(item)
           } else {
-            finalRevoked = true
+            changed = true
             this.repository.failOrDeadLetter(item.delivery.id, item.outboxId, false, 'sender-authority-revoked', item.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
           }
         }
-        survivors = finalSurvivors
-        if (!finalRevoked) confirmed = true
+        survivors = confirmed
       }
     }
     return survivors
@@ -266,25 +261,27 @@ export class DeliveryWorker {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
-    const firstIndex = candidates.findIndex(c => this.getTransport(c.address.providerId) !== undefined)
-    const firstCandidate = firstIndex >= 0 ? candidates[firstIndex] : undefined
-    const firstTransport = firstCandidate ? this.getTransport(firstCandidate.address.providerId) : undefined
-    if (!firstCandidate || !firstTransport) {
-      const deferUntil = ts + this.retryDelayMs
-      this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
-      for (const peer of compatiblePeers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
-      return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
-    }
-
-    // ADR-0012 §1: revalidate sender authority for the whole batch AFTER routing and immediately before dispatch.
+    // ADR-0012 §1: revalidate sender authority synchronously AFTER routing and BEFORE selecting the live transport.
     const revalTs = this.now()
-    const authorizedBatch = await this.filterAuthorizedItems([primary, ...compatiblePeers], revalTs)
+    const authorizedBatch = this.filterAuthorizedItems([primary, ...compatiblePeers], revalTs)
     if (authorizedBatch.length === 0) {
       return { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: 'sender-authority-revoked' }
     }
     const primaryItem = authorizedBatch[0]
     if (!primaryItem) return { kind: 'idle' }
     const eligiblePeers = authorizedBatch.slice(1)
+
+    // Select the first currently-live transport AFTER revalidation so beginExternalAttempt records the exact endpoint used.
+    const firstIndex = candidates.findIndex(c => this.getTransport(c.address.providerId) !== undefined)
+    const firstCandidate = firstIndex >= 0 ? candidates[firstIndex] : undefined
+    const firstTransport = firstCandidate ? this.getTransport(firstCandidate.address.providerId) : undefined
+    if (!firstCandidate || !firstTransport) {
+      const deferUntil = revalTs + this.retryDelayMs
+      for (const item of authorizedBatch) {
+        this.repository.deferOutbox(item.delivery.id, item.outboxId, deferUntil, revalTs, 'endpoint-provider-missing')
+      }
+      return { kind: 'deferred', deliveryId: primaryItem.delivery.id, reason: 'endpoint-provider-missing' }
+    }
 
     const initialEpKey = encodeEndpointKey(firstCandidate.address)
     if (this.repository.hasSentToEndpoint(primaryItem.delivery.id, initialEpKey)) {
@@ -315,15 +312,18 @@ export class DeliveryWorker {
     for (let i = firstIndex; i < candidates.length; i += 1) {
       const candidate = candidates[i]
       if (!candidate) continue
-      // Re-read current transport registration right before every attempt (never invoke a disposed backup).
-      const transport = this.getTransport(candidate.address.providerId)
-      if (!transport) continue
-      if (attemptsMade > 0) {
+      let transport: EndpointTransportV1 | undefined
+      if (attemptsMade === 0) {
+        transport = firstTransport
+      } else {
         const failoverTs = this.now()
-        activeItems = await this.filterAuthorizedItems(activeItems, failoverTs)
+        // Revalidate synchronously BEFORE reading current backup transport registration.
+        activeItems = this.filterAuthorizedItems(activeItems, failoverTs)
         if (activeItems.length === 0) {
           return { kind: 'dead_letter', deliveryId: primaryItem.delivery.id, errorCode: 'sender-authority-revoked' }
         }
+        transport = this.getTransport(candidate.address.providerId)
+        if (!transport) continue
         chosenEpKey = encodeEndpointKey(candidate.address)
         for (const item of activeItems) {
           this.repository.updateInDoubtEndpoint(item.delivery.id, chosenEpKey, failoverTs)

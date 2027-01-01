@@ -1648,7 +1648,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         repository: repo2,
         clock: () => 80_000,
         resolveAddress: () => ({ providerId: 'shared-ep', accountId: 'acc-1' }),
-        revalidateSender: async msg => {
+        revalidateSender: msg => {
           if (msg.scopeId === 'other') {
             personalAllowed = false
             return true
@@ -1733,6 +1733,97 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       db3.close()
+    }
+
+    // 4. Primary disposed during initial revalidation persists backup endpoint for IN_DOUBT reconciliation,
+    //    and backup disposed during backup revalidation is skipped without calling it.
+    let reconciledBy: string[] = []
+    let backupCalledAfterRevalDispose = 0
+    const db4 = openMessagingDb(':memory:')
+    try {
+      const repo4 = new MessagingRepository(db4, () => 95_000)
+      let disposePrim4: (() => void) | undefined
+      let disposeBack4: (() => void) | undefined
+      let mode4: 'dispose-prim' | 'dispose-back-on-second' = 'dispose-prim'
+      let revalCount = 0
+      const rt4 = createMessagingRuntime({
+        repository: repo4,
+        clock: () => 95_000,
+        revalidateSender: () => {
+          revalCount += 1
+          if (mode4 === 'dispose-prim') disposePrim4?.()
+          if (mode4 === 'dispose-back-on-second' && revalCount === 2) disposeBack4?.()
+          return true
+        },
+      })
+      const acc4 = createTestAccessService()
+      acc4.register('view', rt4.viewProvider)
+      const owner4 = unwrapOk(await acc4.authenticate(OWNER_CRED)).messaging
+      const dW4 = rt4.registry.register('wakeupPolicy', {
+        id: 'w2-r3-pol',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      disposePrim4 = rt4.registry.register('endpoint', {
+        id: 'p4-ep',
+        async deliver(_a, out) {
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: false, errorCode: 'PRIM_FAIL' } }))
+        },
+        async reconcile() {
+          reconciledBy.push('p4-ep')
+          return { kind: 'in_doubt', reason: 'wrong-endpoint' }
+        },
+      })
+      disposeBack4 = rt4.registry.register('endpoint', {
+        id: 'b4-ep',
+        async deliver(_a, out) {
+          if (mode4 === 'dispose-back-on-second') backupCalledAfterRevalDispose += 1
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'in_doubt' as const, reason: 'backup-uncertain' } }))
+        },
+        async reconcile() {
+          reconciledBy.push('b4-ep')
+          return { kind: 'delivered', externalReceiptId: 'b4-reconciled' }
+        },
+      })
+      const dEp4 = rt4.registry.register('endpointPolicy', {
+        id: 'r3-ep-pol',
+        select: () => [
+          { endpointRef: 'p4-ep:1:1', address: { providerId: 'p4-ep', accountId: '1' } },
+          { endpointRef: 'b4-ep:1:1', address: { providerId: 'b4-ep', accountId: '1' } },
+        ],
+      })
+      try {
+        // Case A: primary disposed during initial revalidation -> backup selected AND persisted for IN_DOUBT reconciliation
+        const mA = unwrapOk(await owner4.command('send', { requestId: asRequestId('w2-r3-a'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'a' }], delivery: 'wake' }))
+        expect(await rt4.worker.processOnce()).toMatchObject({ kind: 'in_doubt', deliveryId: mA.deliveryId })
+        expect(await rt4.worker.reconcileInDoubt()).toBe(1)
+        expect(reconciledBy).toEqual(['b4-ep'])
+        expect(unwrapOk(await owner4.query('delivery', { deliveryId: mA.deliveryId })).externalReceiptId).toBe('b4-reconciled')
+
+        // Case B: re-register primary; dispose backup during second revalidation (before backup dispatch) -> backup never called
+        disposePrim4 = rt4.registry.register('endpoint', {
+          id: 'p4-ep',
+          async deliver(_a, out) {
+            return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: false, errorCode: 'PRIM_FAIL' } }))
+          },
+        })
+        mode4 = 'dispose-back-on-second'
+        revalCount = 0
+        const mB = unwrapOk(await owner4.command('send', { requestId: asRequestId('w2-r3-b'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'b' }], delivery: 'wake' }))
+        expect(await rt4.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: mB.deliveryId, errorCode: 'PRIM_FAIL' })
+        expect(backupCalledAfterRevalDispose).toBe(0)
+      } finally {
+        dEp4()
+        disposeBack4?.()
+        disposePrim4?.()
+        dW4()
+      }
+    } finally {
+      db4.close()
     }
   })
 })
