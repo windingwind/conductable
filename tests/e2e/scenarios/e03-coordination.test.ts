@@ -97,6 +97,8 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
         { kind: 'grantCapability', principalId: pLead, capability: 'organization.grant.revoke', scopeId: scopeA },
         { kind: 'grantCapability', principalId: pLead, capability: 'messaging.send', scopeId: scopeA },
         { kind: 'grantCapability', principalId: pDirector, capability: 'messaging.receive', scopeId: scopeA },
+        { kind: 'grantCapability', principalId: pDirector, capability: 'messaging.read', scopeId: scopeA },
+        { kind: 'grantCapability', principalId: pDirector, capability: COORDINATION_ACTIONS.taskRead, scopeId: scopeA },
         ...teamCaps.map(
           (cap): OrganizationEditV1 => ({
             kind: 'grantCapability',
@@ -191,6 +193,8 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
           )
         },
         deliverTaskReport: async ({ reportId, taskId, scopeId, recipients }) => {
+          const storedReport = coordRepo.listReports({ taskId }).items.find((r) => r.id === reportId)
+          const summaryText = storedReport ? `${storedReport.summary} (report ${reportId})` : `Task ${taskId} report ${reportId}`
           for (const recipient of recipients) {
             unwrapOk(
               await owner.messaging.command('send', {
@@ -200,7 +204,7 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
                 taskId,
                 kind: 'report',
                 delivery: 'inbox',
-                content: [{ kind: 'text', text: `Task ${taskId} report ${reportId}` }],
+                content: [{ kind: 'text', text: summaryText }],
               }),
             )
           }
@@ -229,20 +233,23 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
 
       // Authenticate real AccessPrincipalV1 instances through AccessService and open bound coordination views.
       const activeCoordRuntime = coordRuntime
-      const auth = async (agent: string) => {
-        const bound = unwrapOk(
+      const authBound = async (agent: string) =>
+        unwrapOk(
           await boot.access.authenticate({
             kind: 'hostCall',
             ingressId: AGENT_TOOLS_DSH_INGRESS_ID,
             context: { agent },
           }),
         )
-        return bound.coordination ?? activeCoordRuntime.viewProvider.open(boot.principalOf(bound))
-      }
-      const lead = await auth('e03-lead')
-      const worker1 = await auth('e03-worker1')
-      const worker2 = await auth('e03-worker2')
-      const ext = await auth('e03-ext')
+      const openCoord = (bound: Awaited<ReturnType<typeof authBound>>) =>
+        bound.coordination ?? activeCoordRuntime.viewProvider.open(boot.principalOf(bound))
+
+      const lead = openCoord(await authBound('e03-lead'))
+      const worker1 = openCoord(await authBound('e03-worker1'))
+      const worker2 = openCoord(await authBound('e03-worker2'))
+      const directorBound = await authBound('e03-director')
+      const directorCoord = openCoord(directorBound)
+      const ext = openCoord(await authBound('e03-ext'))
 
       const claudeRef = unwrapOk(
         await owner.session.command('create', {
@@ -368,6 +375,9 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
       expect(extGrantsBeforeDrain.length).toBeGreaterThan(0)
       const extReadGranted = await ext.query('getTask', { taskId: t2 })
       expect(extReadGranted.ok).toBe(true)
+      // Negative control: another task in the same scope remains hidden from the task-scoped grant.
+      const extOtherTaskDenied = await ext.query('getTask', { taskId: t1.id })
+      expect(!extOtherTaskDenied.ok && extOtherTaskDenied.error.code).toBe('NOT_FOUND')
 
       const extClaim = unwrapOk(
         await ext.command('claimAssignment', {
@@ -429,6 +439,11 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
         }),
       ).data
       expect(report.recipients).toContain(pDirector)
+      // Director can read the report through its own coordination client while the task is active.
+      const directorReportVisible = unwrapOk(await directorCoord.query('listReports', { taskId: t2 })).items.find(
+        (r) => r.id === report.id && r.summary === 'Independent report to director',
+      )
+      expect(directorReportVisible).toBeDefined()
 
       // Complete task while outbox is PAUSED: real org grants are still active,
       // yet synchronous terminalFencePolicy MUST immediately deny ext's read!
@@ -443,13 +458,32 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
       )
       const extDeniedAfterComplete = await ext.query('getTask', { taskId: t2 })
       expect(!extDeniedAfterComplete.ok && extDeniedAfterComplete.error.code).toBe('NOT_FOUND')
+      // Intermediate check: org grants are STILL active while outbox is paused, proving denial
+      // came from the synchronous terminalFencePolicy rather than synchronous grant revocation.
+      const extGrantsWhilePaused = unwrapOk(
+        await owner.organization.query('grants', { principalId: pExt, scopeId: scopeA }),
+      ).items
+      expect(extGrantsWhilePaused).toHaveLength(extGrantsBeforeDrain.length)
 
       // Drain outbox -> delivers report via real @conductable/messaging and revokes real org grants.
       while ((await coordRuntime.processOutboxOnce()) === 'processed') {
         // drain all outbox rows
       }
-      expect(deliveredReports).toHaveLength(1)
-      expect(deliveredReports[0]?.recipients).toContain(pDirector)
+      const directorInbox = unwrapOk(
+        await directorBound.messaging.query('inbox', { scopeId: scopeA }),
+      ).items
+      const directorInboxMatch = directorInbox.find(
+        (entry) =>
+          entry.message.taskId === t2 &&
+          entry.message.content.some(
+            (part) =>
+              part.kind === 'text' &&
+              part.text.includes('Independent report to director') &&
+              part.text.includes(report.id),
+          ),
+      )
+      expect(directorInboxMatch).toBeDefined()
+
       const extActiveGrantsAfterDrain = unwrapOk(
         await owner.organization.query('grants', { principalId: pExt, scopeId: scopeA }),
       ).items
@@ -457,7 +491,9 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
       trace.push({
         phase: 'task03_fence_and_outbox',
         taskId: t2,
-        deliveredRecipients: deliveredReports[0]?.recipients,
+        grantsActiveWhilePaused: extGrantsWhilePaused.length,
+        directorInboxMessageId: directorInboxMatch?.message.id ?? null,
+        directorReportId: directorReportVisible?.id ?? null,
         revokedGrantCount: extGrantsBeforeDrain.length,
       })
 
@@ -527,8 +563,9 @@ describe('Wave-2 scenario E03 (fake tier): cross-team coordination, reporting, a
         actual: {
           casSingleWinner: true,
           turnDoesNotCompleteTask: stillActive.state === 'active',
-          terminalFenceBeforeDrain: !extDeniedAfterComplete.ok,
-          independentReportDelivered: deliveredReports.length === 1,
+          terminalFenceBeforeDrain:
+            !extDeniedAfterComplete.ok && extGrantsWhilePaused.length === extGrantsBeforeDrain.length,
+          independentReportDelivered: Boolean(directorInboxMatch && directorReportVisible),
           restartLeaseFenced: true,
         },
         sideEffects: { revokedOrgGrants: extGrantsBeforeDrain.length, deliveredReports: deliveredReports.length },
