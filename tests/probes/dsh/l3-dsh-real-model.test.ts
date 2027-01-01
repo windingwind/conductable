@@ -22,17 +22,18 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { IsolatedDshHost } from '../../integration/support/index.js'
 import {
   createCredentialedIsolatedDshHost,
+  recordBootNotVerifiedIfPresent,
   resolveDshL3Environment,
   waitForL3Trace,
   writeL3ProbePlugin,
-  writeProv01Evidence,
-  writeRedactedL3Trace,
   type L3TraceEvent,
 } from './l3-support.js'
+import { writeMissingCredentialsEvidence, writeProbeEvidence } from '../support/index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const PROVIDER_DSH_DIR = join(REPO_ROOT, 'packages', 'provider-dsh')
 const PROVIDER_DSH_ENTRY_URL = pathToFileURL(join(PROVIDER_DSH_DIR, 'lib', 'index.js')).href
+const PROBE_COMMAND = 'pnpm test:probes tests/probes/dsh/l3-dsh-real-model.test.ts'
 const EXPECTED_DSH_VERSION = process.env['DSH_EXPECTED_VERSION'] ?? '0.4.1-alpha.1'
 const LLM_PROVIDER = 'deepseek-account'
 
@@ -172,14 +173,34 @@ export function apply(ctx) {
       await new Promise((r) => setTimeout(r, 200))
       const intReceipt = await provider.execute(managedRef, { kind: 'interrupt', requestId: 'l3-interrupt-cmd' })
       const settledInt = await waitForSettled(events, 'l3-interrupt-send', 30_000)
+      const postIntSnap = await provider.snapshot(managedRef)
       record(tracePath, 'l3/interrupt', {
         sendStatus: sendInt.status,
         interruptStatus: intReceipt.status,
         settledOutcome: settledInt.outcome,
         turnEndReason: settledInt.detail?.turnEndReason ?? null,
+        postInterruptActivity: postIntSnap.activity,
+        postInterruptLifecycle: postIntSnap.lifecycle,
+        postInterruptPendingCount: postIntSnap.pendingRequests.length,
       })
 
-      // 3. Real-model native approval round trip with parameter-bound actionDigest.
+      // 2b. Detach and resume immediately after interrupt, preserving nativeId and history.
+      const detach1 = await provider.execute(managedRef, { kind: 'detach', requestId: 'l3-detach-1' })
+      const coldSnap = await provider.snapshot(managedRef)
+      const coldHist = await provider.history(managedRef)
+      const resume1 = await provider.execute(managedRef, { kind: 'resume', requestId: 'l3-resume-1' })
+      const resumedSnap = await provider.snapshot(managedRef)
+      record(tracePath, 'l3/detach-resume', {
+        detachStatus: detach1.status,
+        coldLifecycle: coldSnap.lifecycle,
+        coldHistoryCount: coldHist.items.length,
+        resumeStatus: resume1.status,
+        resumedLifecycle: resumedSnap.lifecycle,
+        resumedOwnership: resumedSnap.ownership,
+        nativeIdPreserved: resumedSnap.ref.nativeId === managedRef.nativeId,
+      })
+
+      // 3. Real-model native approval round trip with parameter-bound actionDigest on the resumed session.
       await provider.execute(managedRef, {
         kind: 'send',
         requestId: 'l3-appr-send',
@@ -234,22 +255,6 @@ export function apply(ctx) {
         toolExecutedWithParams: executedCalls.some((c) => c.code === 'L3-BIND-91' && c.tag === 'alpha'),
       })
 
-      // 4. Same-process detach + cold history + resume preserving nativeId.
-      const detach1 = await provider.execute(managedRef, { kind: 'detach', requestId: 'l3-detach-1' })
-      const coldSnap = await provider.snapshot(managedRef)
-      const coldHist = await provider.history(managedRef)
-      const resume1 = await provider.execute(managedRef, { kind: 'resume', requestId: 'l3-resume-1' })
-      const resumedSnap = await provider.snapshot(managedRef)
-      record(tracePath, 'l3/detach-resume', {
-        detachStatus: detach1.status,
-        coldLifecycle: coldSnap.lifecycle,
-        coldHistoryCount: coldHist.items.length,
-        resumeStatus: resume1.status,
-        resumedLifecycle: resumedSnap.lifecycle,
-        resumedOwnership: resumedSnap.ownership,
-        nativeIdPreserved: resumedSnap.ref.nativeId === managedRef.nativeId,
-      })
-
       // Adopt the external live session in Boot 1 so Boot 2 can test restoreOwnership('adopted').
       const disc = await provider.discover()
       const extItem = disc.items.find((i) => i.ref.nativeId === externalHandle.agent.id)
@@ -275,6 +280,11 @@ export function apply(ctx) {
           modelId: chosen.id,
           modelName: chosen.name ?? chosen.id,
           boot1Pid: process.pid,
+          staleApproval: {
+            nativeRequestId: pendingReq.nativeRequestId,
+            actionDigest: pendingReq.actionDigest,
+            generation: pendingReq.generation,
+          },
         }),
       )
       record(tracePath, 'probe/done', { ok: true, phase: 'boot1' })
@@ -297,9 +307,13 @@ export function apply(ctx) {
       const managedNativeId = process.env.CONDUCTABLE_L3_MANAGED_ID
       const adoptedNativeId = process.env.CONDUCTABLE_L3_ADOPTED_ID
       const reservedNativeId = process.env.CONDUCTABLE_L3_RESERVED_ID
+      if (!managedNativeId || !adoptedNativeId || !reservedNativeId) {
+        record(tracePath, 'probe/error', { ok: false, phase: 'boot2', message: 'Missing boot1 session IDs for boot2' })
+        return
+      }
       const chosen = await selectRealModel(ctx)
-      if (!chosen || !managedNativeId || !adoptedNativeId || !reservedNativeId) {
-        record(tracePath, 'probe/not-verified', { reason: 'Missing model or boot1 session IDs for boot2' })
+      if (!chosen) {
+        record(tracePath, 'probe/not-verified', { phase: 'boot2', reason: 'No models available for ${LLM_PROVIDER} during boot2' })
         return
       }
 
@@ -359,6 +373,22 @@ export function apply(ctx) {
         reservedTurnOutcome: settledReserved.outcome,
       })
 
+      // 5b. Refuse a stale pre-restart approval decision after reboot.
+      const staleRaw = process.env.CONDUCTABLE_L3_STALE_APPROVAL
+      const staleApproval = staleRaw ? JSON.parse(staleRaw) : null
+      let staleRestartCode = null
+      if (staleApproval) {
+        const staleRes = await provider.execute(managedObs.ref, {
+          kind: 'resolveRequest',
+          requestId: 'l3-b2-stale-appr',
+          nativeRequestId: staleApproval.nativeRequestId,
+          actionDigest: staleApproval.actionDigest,
+          generation: staleApproval.generation,
+          decision: { action: 'approve', decisionId: 'dec-stale-replay' },
+        })
+        staleRestartCode = staleRes.status === 'rejected' ? (staleRes.error?.code ?? null) : staleRes.status
+      }
+
       // 6. Non-trivial memory recall across OS restart with strict pre-send history boundary.
       const histBefore = await provider.history(managedObs.ref)
       const beforeRecallCount = histBefore.items.length
@@ -376,6 +406,7 @@ export function apply(ctx) {
       const recalledCity = newAssistants.some((e) => e.content.toLowerCase().includes(city.toLowerCase()))
 
       record(tracePath, 'l3/restart-memory-recall', {
+        staleRestartCode,
         beforeRecallCount,
         newAssistantCount: newAssistants.length,
         recallSettledOutcome: settledRecall.outcome,
@@ -388,7 +419,11 @@ export function apply(ctx) {
       record(tracePath, 'probe/done', { ok: true, phase: 'boot2' })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      record(tracePath, 'probe/error', { ok: false, phase: 'boot2', message: msg })
+      if (msg.includes('ACCOUNT_SIGN_IN_REQUIRED') || msg.includes('Sign in to DeepSeek')) {
+        record(tracePath, 'probe/not-verified', { phase: 'boot2', reason: 'DeepSeek account sign-in required or expired during boot2' })
+      } else {
+        record(tracePath, 'probe/error', { ok: false, phase: 'boot2', message: msg })
+      }
     }
   }
 
@@ -418,33 +453,94 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
     mkdirSync(tmpRoot, { recursive: true })
     const tempEvidenceRoot = mkdtempSync(join(tmpRoot, 'l3-missing-cred-evidence-'))
     try {
-      const { manifestPath } = writeProv01Evidence({
-        status: 'NOT_VERIFIED',
+      const { manifestPath } = writeMissingCredentialsEvidence({
+        requirement: 'R01',
+        testId: 'PROV-01',
+        command: PROBE_COMMAND,
         versions: {
           dsh: env.dshVersion ?? 'unavailable',
           node: process.version,
         },
         expected: { realModelProbe: 'requires logged-in DSH account credentials' },
-        actual: { credentialsAvailable: false },
+        reason: 'Missing DSH account credentials file',
         notes: 'Missing DSH account credentials; L3 probe honestly records NOT_VERIFIED (directive §9).',
-        evidenceRoot: tempEvidenceRoot,
+        caseSlug: 'dsh-l3-missing-creds',
+        rootDir: tempEvidenceRoot,
       })
-      const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string; mode: string }
+      const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        status: string
+        mode: string
+        credentialsPresent: boolean
+      }
       expect(written.status).toBe('NOT_VERIFIED')
       expect(written.mode).toBe('real')
+      expect(written.credentialsPresent).toBe(false)
     } finally {
       rmSync(tempEvidenceRoot, { recursive: true, force: true })
     }
   })
 
-  it('verifies interrupt, parameter-bound approval, detach/resume, real restart restoreOwnership (managed/adopted/reserved), and non-trivial memory on real DeepSeek model', async (testCtx) => {
+  it('records NOT_VERIFIED with credentialsPresent=false when Boot 1 succeeds but Boot 2 reports account/model unavailable', () => {
+    const tmpRoot = join(REPO_ROOT, 'artifacts', 'tmp')
+    mkdirSync(tmpRoot, { recursive: true })
+    const tempEvidenceRoot = mkdtempSync(join(tmpRoot, 'l3-boot2-unavail-evidence-'))
+    try {
+      const boot1Events: L3TraceEvent[] = [
+        { ts: new Date().toISOString(), event: 'l3/model-selected', modelId: 'deepseek-flash' },
+        { ts: new Date().toISOString(), event: 'probe/done', ok: true, phase: 'boot1' },
+      ]
+      const boot2Events: L3TraceEvent[] = [
+        {
+          ts: new Date().toISOString(),
+          event: 'probe/not-verified',
+          phase: 'boot2',
+          reason: 'No models available for deepseek-account during boot2',
+        },
+      ]
+      const recorded = recordBootNotVerifiedIfPresent({
+        bootEvents: boot2Events,
+        trace: [...boot1Events, ...boot2Events],
+        phase: 'boot2',
+        dshVersion: EXPECTED_DSH_VERSION,
+        expectedDshVersion: EXPECTED_DSH_VERSION,
+        llmProvider: LLM_PROVIDER,
+        command: PROBE_COMMAND,
+        rootDir: tempEvidenceRoot,
+      })
+      expect(recorded).not.toBeNull()
+      if (!recorded) throw new Error('expected NOT_VERIFIED evidence for boot2 unavailability')
+      const written = JSON.parse(readFileSync(recorded.manifestPath, 'utf8')) as {
+        status: string
+        mode: string
+        credentialsPresent: boolean
+        actual: { phase: string; reason: string }
+        traceCount: number
+      }
+      expect(written.status).toBe('NOT_VERIFIED')
+      expect(written.mode).toBe('real')
+      expect(written.credentialsPresent).toBe(false)
+      expect(written.actual.phase).toBe('boot2')
+      expect(written.actual.reason).toContain('No models available')
+      expect(written.traceCount).toBe(3)
+    } finally {
+      rmSync(tempEvidenceRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('verifies interrupt, post-interrupt resume, parameter-bound and stale approval refusal, real restart restoreOwnership (managed/adopted/reserved), and non-trivial memory on real DeepSeek model', async (testCtx) => {
     const env = resolveDshL3Environment()
     if (!env.cliPath || !env.dshVersion) {
-      const { manifestPath } = writeProv01Evidence({
+      const { manifestPath } = writeProbeEvidence({
+        requirement: 'R01',
+        testId: 'PROV-01',
         status: 'BLOCKED',
+        mode: 'real',
+        command: PROBE_COMMAND,
+        credentialsPresent: false,
         versions: { node: process.version },
         expected: { dshVersion: EXPECTED_DSH_VERSION },
         actual: { dshInstalled: false },
+        caseSlug: 'dsh-l3-cli-missing',
         notes: 'Pinned DSH CLI not installed on this host.',
       })
       const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string }
@@ -455,11 +551,14 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
     expect(env.dshVersion).toBe(EXPECTED_DSH_VERSION)
 
     if (!env.credentialsPath) {
-      const { manifestPath } = writeProv01Evidence({
-        status: 'NOT_VERIFIED',
+      const { manifestPath } = writeMissingCredentialsEvidence({
+        requirement: 'R01',
+        testId: 'PROV-01',
+        command: PROBE_COMMAND,
         versions: { dsh: env.dshVersion, node: process.version },
         expected: { dshVersion: EXPECTED_DSH_VERSION, llmProvider: LLM_PROVIDER },
-        actual: { credentialsAvailable: false },
+        reason: 'No logged-in DSH account credentials found',
+        caseSlug: 'dsh-l3-missing-creds',
         notes: 'No logged-in DSH account credentials found; recording NOT_VERIFIED (never PASS).',
       })
       const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string }
@@ -499,20 +598,23 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
     const boot1Events = await waitForL3Trace(boot1TracePath, 180_000)
     await boot1.shutdown()
 
-    const notVerified = boot1Events.find((e) => e.event === 'probe/not-verified')
-    if (notVerified) {
-      const traceRel = writeRedactedL3Trace(env.dshVersion, 'l3-real-model', boot1Events)
-      const { manifestPath } = writeProv01Evidence({
-        status: 'NOT_VERIFIED',
-        versions: { dsh: env.dshVersion, llmProvider: LLM_PROVIDER, node: process.version },
-        expected: { dshVersion: EXPECTED_DSH_VERSION, llmProvider: LLM_PROVIDER },
-        actual: { reason: String(notVerified['reason'] ?? 'account unavailable') },
-        trace: [traceRel],
-        notes: 'Logged-in DeepSeek account unavailable during L3 probe; recorded NOT_VERIFIED.',
-      })
-      const written = JSON.parse(readFileSync(manifestPath, 'utf8')) as { status: string }
+    const boot1NotVerified = recordBootNotVerifiedIfPresent({
+      bootEvents: boot1Events,
+      trace: boot1Events,
+      phase: 'boot1',
+      dshVersion: env.dshVersion,
+      expectedDshVersion: EXPECTED_DSH_VERSION,
+      llmProvider: LLM_PROVIDER,
+      command: PROBE_COMMAND,
+    })
+    if (boot1NotVerified) {
+      const written = JSON.parse(readFileSync(boot1NotVerified.manifestPath, 'utf8')) as {
+        status: string
+        credentialsPresent: boolean
+      }
       expect(written.status).toBe('NOT_VERIFIED')
-      testCtx.skip('Logged-in DeepSeek account unavailable during L3 probe; cannot pass live L3 gate')
+      expect(written.credentialsPresent).toBe(false)
+      testCtx.skip('Logged-in DeepSeek account unavailable during Boot 1 L3 probe; cannot pass live L3 gate')
       return
     }
 
@@ -524,9 +626,10 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
       modelId: string
       modelName: string
       boot1Pid: number
+      staleApproval: { nativeRequestId: string; actionDigest: string; generation: number }
     }
 
-    // Boot 2: fresh OS process in the same isolated DSH_HOME -> restoreOwnership + memory recall.
+    // Boot 2: fresh OS process in the same isolated DSH_HOME -> restoreOwnership + stale refusal + memory recall.
     const boot2 = await host.boot({
       extraEnv: {
         CONDUCTABLE_L3_PHASE: 'boot2',
@@ -536,13 +639,33 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
         CONDUCTABLE_L3_MANAGED_ID: boot1State.managedNativeId,
         CONDUCTABLE_L3_ADOPTED_ID: boot1State.adoptedNativeId,
         CONDUCTABLE_L3_RESERVED_ID: reservedNativeId,
+        CONDUCTABLE_L3_STALE_APPROVAL: JSON.stringify(boot1State.staleApproval),
       },
     })
     const boot2Events = await waitForL3Trace(boot2TracePath, 150_000)
     await boot2.shutdown()
 
     const allEvents: L3TraceEvent[] = [...boot1Events, ...boot2Events]
-    const traceRel = writeRedactedL3Trace(env.dshVersion, 'l3-real-model', allEvents)
+
+    const boot2NotVerified = recordBootNotVerifiedIfPresent({
+      bootEvents: boot2Events,
+      trace: allEvents,
+      phase: 'boot2',
+      dshVersion: env.dshVersion,
+      expectedDshVersion: EXPECTED_DSH_VERSION,
+      llmProvider: LLM_PROVIDER,
+      command: PROBE_COMMAND,
+    })
+    if (boot2NotVerified) {
+      const written = JSON.parse(readFileSync(boot2NotVerified.manifestPath, 'utf8')) as {
+        status: string
+        credentialsPresent: boolean
+      }
+      expect(written.status).toBe('NOT_VERIFIED')
+      expect(written.credentialsPresent).toBe(false)
+      testCtx.skip('Logged-in DeepSeek account unavailable during Boot 2 L3 probe; cannot pass live L3 gate')
+      return
+    }
 
     const interrupt = boot1Events.find((e) => e.event === 'l3/interrupt')
     const approval = boot1Events.find((e) => e.event === 'l3/approval-param-binding')
@@ -554,7 +677,10 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
       interrupt:
         interrupt?.['interruptStatus'] === 'accepted' &&
         interrupt?.['settledOutcome'] === 'failed' &&
-        interrupt?.['turnEndReason'] === 'aborted',
+        interrupt?.['turnEndReason'] === 'aborted' &&
+        interrupt?.['postInterruptActivity'] === 'idle' &&
+        interrupt?.['postInterruptLifecycle'] === 'live' &&
+        interrupt?.['postInterruptPendingCount'] === 0,
       approvalParamBinding:
         approval?.['argsBoundInDetail'] === true &&
         approval?.['digestMatchesCanonicalDetail'] === true &&
@@ -563,7 +689,8 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
         approval?.['zeroCallsBeforeApprove'] === true &&
         approval?.['approveStatus'] === 'accepted' &&
         approval?.['settledOutcome'] === 'completed' &&
-        approval?.['toolExecutedWithParams'] === true,
+        approval?.['toolExecutedWithParams'] === true &&
+        memory?.['staleRestartCode'] === 'EXPIRED',
       detachResume:
         detachResume?.['detachStatus'] === 'accepted' &&
         detachResume?.['coldLifecycle'] === 'cold' &&
@@ -584,7 +711,8 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
         restoreOwn?.['reservedResumeStatus'] === 'accepted' &&
         restoreOwn?.['reservedLiveState'] === 'created' &&
         restoreOwn?.['reservedNativeIdPreserved'] === true &&
-        restoreOwn?.['reservedTurnOutcome'] === 'completed',
+        restoreOwn?.['reservedTurnOutcome'] === 'completed' &&
+        Number(memory?.['beforeRecallCount']) >= 4,
       nonTrivialMemory:
         Number(memory?.['newAssistantCount']) >= 1 &&
         memory?.['recallSettledOutcome'] === 'completed' &&
@@ -594,8 +722,14 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
     const allPassed =
       !allEvents.some((e) => e.event === 'probe/error') && Object.values(checks).every(Boolean)
 
-    writeProv01Evidence({
+    const evidence = writeProbeEvidence({
+      requirement: 'R01',
+      testId: 'PROV-01',
       status: allPassed ? 'PASS' : 'FAIL',
+      mode: 'real',
+      command: PROBE_COMMAND,
+      credentialsPresent: true,
+      models: [{ provider: LLM_PROVIDER, modelId: boot1State.modelId, kind: 'real' }],
       versions: {
         dsh: env.dshVersion,
         llmProvider: LLM_PROVIDER,
@@ -621,9 +755,12 @@ describe('L3 DSH real-model probes (R01, PROV-01, directive §9)', () => {
         boot2Pid: restoreOwn?.['boot2Pid'] ?? null,
         checks,
       },
-      trace: [traceRel],
+      trace: allEvents,
+      caseSlug: 'dsh-l3-real-model',
       notes: 'L3 two-boot real-model DSH probe in disposable isolated DSH_HOME under artifacts/tmp/; ~/.dsh never modified.',
     })
+    expect(existsSync(evidence.manifestPath)).toBe(true)
+    expect(evidence.tracePath && existsSync(evidence.tracePath)).toBe(true)
 
     expect(boot2Events.find((e) => e.event === 'probe/error')).toBeUndefined()
     expect(checks).toEqual({
