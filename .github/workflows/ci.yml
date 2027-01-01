@@ -145,11 +145,11 @@ jobs:
 
   # L2 host tests: the real pinned DSH CLI on a GitHub-hosted macOS runner (arm64). Tests only: no
   # secrets are provided, each test isolates DSH_HOME under artifacts/tmp/, and the checkout keeps no
-  # credentials. DSH is downloaded from the vendor on every run, pinned by version and SHA-256; the
-  # DMG is never cached, uploaded as an artifact or committed. If the pin is missing or the download
-  # or checksum fails, the job reports "host: SKIPPED (reason)" with a warning and exits 0 without
-  # running the suite. A skip is NOT a pass: release must treat it as NOT_VERIFIED (docs/assumptions.md
-  # A-16). No fallback to any self-hosted runner. Runs after verify, when verify's scope step says so
+  # credentials. DSH is downloaded on every run from the owner-provided mirror, pinned by version,
+  # SHA-256 and Developer ID team (A-17); the DMG is never cached, uploaded as an artifact or
+  # committed. A missing pin or an unavailable source skips: "host: SKIPPED (reason)" with a warning,
+  # exit 0, suite not run. A skip is NOT a pass: release must treat it as NOT_VERIFIED (A-16). Any
+  # local, checksum, bundle or signature failure fails the job. No fallback to any self-hosted runner. Runs after verify, when verify's scope step says so
   # (always on integration and merge-train pushes). It inherits the workflow concurrency group.
   host:
     needs: verify
@@ -200,8 +200,15 @@ jobs:
           # Total download budget stays well below the job timeout: at most 3 attempts x 280 s + delays,
           # capped at 900 s overall by --retry-max-time.
           curl -sSfL --retry 2 --retry-delay 5 --retry-max-time 900 --connect-timeout 20 --max-time 280 \
-            -o "$dmg" "$DSH_DMG_URL" \
-            || skip "vendor download failed: $DSH_DMG_URL"
+            -o "$dmg" "$DSH_DMG_URL" || {
+              rc=$?
+              # Skip only when the source is unavailable (DNS, connect, HTTP error, timeout, TLS or
+              # transfer errors). Local failures (e.g. 23 write error, full disk, bad option) fail.
+              case "$rc" in
+                5|6|7|22|28|35|47|52|55|56|92) skip "pinned download unavailable (curl exit $rc): $DSH_DMG_URL" ;;
+                *) fail "pinned download failed locally (curl exit $rc)" ;;
+              esac
+            }
           actual="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
           [ "$actual" = "$DSH_DMG_SHA256" ] || fail "SHA-256 mismatch for DSH ${DSH_VERSION}: got $actual"
           # A DMG fetched with curl carries no com.apple.quarantine attribute, so Gatekeeper does not
