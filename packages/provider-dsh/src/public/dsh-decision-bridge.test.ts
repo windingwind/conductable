@@ -696,6 +696,81 @@ describe('DSH decision bridge (ADR-0011 DEC-03)', () => {
     expect(retry.ok).toBe(true)
     if (retry.ok) expect(retry.value.kind).toBe('skipped')
     expect(fake.resolveCalls).toHaveLength(0)
+
+    // Minor control: direct intake of a previously unseen gen-1 pending request after gen-2 resync fails with EXPIRED
+    const staleIntake = await bridge.requestDecisionForPending(
+      makePending({ nativeRequestId: 'dsh-appr-unseen-g1', generation: 1 }),
+    )
+    expect(staleIntake.ok).toBe(false)
+    if (!staleIntake.ok) expect(staleIntake.error.code).toBe('EXPIRED')
+    expect(fake.requestInputs).toHaveLength(0)
+    bridge.dispose()
+  })
+
+  it('fences same-generation disconnect during failed approver lookup across immediate retries while allowing fresh gen-2 apply', async () => {
+    const fake = createFakePorts()
+    let releaseFirstLookup!: () => void
+    const firstLookupHeld = new Promise<void>((r) => { releaseFirstLookup = r })
+    let lookupCalls = 0
+    const bridge = createDshDecisionBridge({
+      providerInstanceId: PROVIDER_ID,
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: (p) => deriveStableExpiresAt(p),
+      coordination: fake.coordination,
+      session: fake.session,
+      resolveApproverApplyPort: async () => {
+        lookupCalls += 1
+        if (lookupCalls === 1) {
+          await firstLookupHeld
+          return fail(conductableError('UNAVAILABLE', 'Approver lookup failed'))
+        }
+        return ok(fake.applyPort)
+      },
+      now: () => NOW,
+    })
+
+    const restoredGen1 = makeDecision({ id: asDecisionId('dec-same-gen-fail'), sessionGeneration: 1 })
+    const firstAttempt = bridge.applyDecision(restoredGen1)
+    await Promise.resolve()
+
+    // Same-generation disconnect arrives while the failing resolver is pending
+    fake.emitSession({
+      kind: 'provider.connectivity',
+      generation: 1,
+      sequence: 1,
+      occurredAt: NOW,
+      source: 'native-event',
+      confidence: 'authoritative',
+      providerInstanceId: PROVIDER_ID,
+      connectivity: 'disconnected',
+    })
+    releaseFirstLookup()
+
+    const firstRes = await firstAttempt
+    expect(firstRes.ok).toBe(false)
+    if (!firstRes.ok) expect(firstRes.error.code).toBe('UNAVAILABLE')
+    expect(fake.resolveCalls).toHaveLength(0)
+
+    // Immediate retry with a now-succeeding resolver must still be fenced (zero resolveRequest calls)
+    const retryRes = await bridge.applyDecision(restoredGen1)
+    expect(retryRes.ok).toBe(true)
+    if (retryRes.ok) expect(retryRes.value.kind).toBe('skipped')
+    expect(fake.resolveCalls).toHaveLength(0)
+
+    // Fresh generation-2 live request succeeds cleanly
+    const freshPending = makePending({ nativeRequestId: 'dsh-appr-fresh-g2', generation: 2 })
+    const freshDec = makeDecision({
+      id: asDecisionId('dec-fresh-g2'),
+      nativeRequestId: freshPending.nativeRequestId,
+      actionDigest: freshPending.actionDigest,
+      sessionGeneration: 2,
+    })
+    const freshRes = await bridge.applyDecision(freshDec)
+    expect(freshRes.ok).toBe(true)
+    if (freshRes.ok) expect(freshRes.value.kind).toBe('applied')
+    expect(fake.resolveCalls).toHaveLength(1)
+    expect(fake.resolveCalls[0]?.generation).toBe(2)
+
     bridge.dispose()
   })
 })

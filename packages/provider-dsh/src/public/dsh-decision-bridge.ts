@@ -117,7 +117,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
       )
     }
     const key = nativeRequestKey(snap.sessionRef.id, snap.generation, snap.nativeRequestId)
-    if (closedNativeKeys.has(key)) {
+    if (snap.generation < minLiveGeneration || closedNativeKeys.has(key)) {
       return Promise.resolve(
         fail(conductableError('EXPIRED', 'Native DSH request is already closed or expired')),
       )
@@ -141,7 +141,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
     const promise = Promise.resolve()
       .then(async (): Promise<ResultV1<DecisionV1>> => {
         if (disposed) return fail(conductableError('UNAVAILABLE', 'DSH decision bridge is disposed'))
-        if (closedNativeKeys.has(key)) {
+        if (snap.generation < minLiveGeneration || closedNativeKeys.has(key)) {
           return fail(conductableError('EXPIRED', 'Native DSH request closed before intake dispatch'))
         }
         const res = await options.coordination.command('requestDecision', input)
@@ -192,10 +192,12 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
         : ok({ kind: 'skipped', reason: check.reason })
     }
 
-    // Advance the validated revision watermark BEFORE awaiting the approver resolver so a
-    // concurrently arriving lower revision for the same Decision is fenced immediately.
+    // Advance the validated revision watermark AND track `key` in `openNativeKeys` BEFORE awaiting
+    // the approver resolver so a same-generation disconnect/resync fences `key` even if the resolver
+    // returns an error or throws.
     const prevMax = highestRevisionByDecision.get(decision.id) ?? 0
     highestRevisionByDecision.set(decision.id, Math.max(prevMax, decision.revision))
+    openNativeKeys.add(key)
 
     const approverPortRes = await options.resolveApproverApplyPort(decision)
     if (!approverPortRes.ok) return approverPortRes
