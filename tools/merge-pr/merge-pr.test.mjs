@@ -8,6 +8,7 @@ import { runMergePr } from './index.mjs'
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
 const MERGE_B = 'bbbbbbb000000000000000000000000000000000'
 const BASE_TIP = 'ccccccc000000000000000000000000000000000'
+const OLD_PARENT = '9999999000000000000000000000000000000000'
 
 function makeStubAdapter(overrides = {}) {
   const calls = []
@@ -18,6 +19,7 @@ function makeStubAdapter(overrides = {}) {
     headRefName: 'lane/L10-pr-loop',
     headRefOid: HEAD_A,
     mergeable: 'MERGEABLE',
+    body: 'Clean PR body.',
     files: ['tools/pr-loop/index.mjs'],
     reviews: [
       {
@@ -51,9 +53,6 @@ function makeStubAdapter(overrides = {}) {
     getRemergeDiff(sha) {
       calls.push(['getRemergeDiff', sha])
       return ''
-    },
-    getCommitTimestampMs() {
-      return Date.parse('2027-01-01T01:50:00Z')
     },
     viewPr() {
       return { ...basePr, ...overrides.pr }
@@ -117,7 +116,6 @@ describe('tools/merge-pr', () => {
   })
 
   it('honors conflict-free sync-merge exception (empty --remerge-diff) and rejects conflicted sync merges (rule 3)', () => {
-    // Conflict-free merge of integration/m2: empty remerge-diff -> pre-merge APPROVE on HEAD_A still counts
     const cleanMerge = makeStubAdapter({
       pr: { headRefOid: MERGE_B },
       methods: {
@@ -130,7 +128,6 @@ describe('tools/merge-pr', () => {
     assert.equal(okRes.ok, true)
     assert.equal(okRes.action, 'dry-run-merge')
 
-    // Non-empty remerge-diff (conflict resolved in merge) -> pre-merge APPROVE no longer counts
     const conflictedMerge = makeStubAdapter({
       pr: { headRefOid: MERGE_B },
       methods: {
@@ -142,13 +139,75 @@ describe('tools/merge-pr', () => {
     const badRes = runMergePr({ prNumber: 57, dryRun: true, adapter: conflictedMerge.adapter })
     assert.equal(badRes.ok, false)
     assert.equal(badRes.action, 'refused')
-    assert.match(badRes.message, /no APPROVE verdict/)
+    assert.match(badRes.message, /stale-verdict/)
   })
 
-  it('counts first-line VERDICT: comments from dsh-claude-review and blocks on REQUEST-CHANGES (rule 3)', () => {
-    // Org PR approved by codex-review3 review + claude-review first-line VERDICT: APPROVE comment -> OK
-    const approvedStub = makeStubAdapter({
+  it('keeps asked reviewers across history and requires Codex + Claude with explicit attribution and exact SHA (Majors 2 & 3)', () => {
+    // (a) review3 REQUEST-CHANGES on non-equivalent parent + review4 APPROVE on head -> refused
+    const droppedReviewer = makeStubAdapter({
       pr: {
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-codex-review3\nVERDICT: REQUEST-CHANGES',
+            commit: { oid: OLD_PARENT },
+            submittedAt: '2027-01-01T01:50:00Z',
+          },
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: 'dsh-codex-review4\nVERDICT: APPROVE',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+      },
+    })
+    const r1 = runMergePr({ prNumber: 57, dryRun: true, adapter: droppedReviewer.adapter })
+    assert.equal(r1.ok, false)
+    assert.match(r1.message, /dsh-codex-review3:REQUEST-CHANGES/)
+
+    // (b) packages/agent-tools with only Claude verdict comment and zero Codex review -> refused
+    const missingCodex = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L5-agent-tools',
+        files: ['packages/agent-tools/src/index.ts'],
+        reviews: [],
+        comments: [
+          {
+            author: { login: 'windingwind' },
+            body: `VERDICT: APPROVE\n\ndsh-claude-review checked ${HEAD_A.slice(0, 7)}.`,
+            createdAt: '2027-01-01T02:01:00Z',
+          },
+        ],
+      },
+    })
+    const r2 = runMergePr({ prNumber: 57, dryRun: true, adapter: missingCodex.adapter })
+    assert.equal(r2.ok, false)
+    assert.match(r2.message, /dsh-codex-review3:no-verdict/)
+
+    // (c) Sole comment "VERDICT: APPROVE" mentioning wrong SHA 1234567 -> refused (never time alone)
+    const wrongShaComment = makeStubAdapter({
+      pr: {
+        reviews: [],
+        comments: [
+          {
+            author: { login: 'windingwind' },
+            body: 'VERDICT: APPROVE\n\ndsh-codex-review4 reviewed 1234567.',
+            createdAt: '2027-01-01T02:01:00Z',
+          },
+        ],
+      },
+    })
+    const r3 = runMergePr({ prNumber: 57, dryRun: true, adapter: wrongShaComment.adapter })
+    assert.equal(r3.ok, false)
+    assert.match(r3.message, /stale-verdict/)
+
+    // (d) Valid both Codex + Claude (explicitly attributed with matching SHA) -> OK
+    const bothApproved = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L5-org-fix',
         files: ['packages/organization/src/domain/authority.ts'],
         reviews: [
           {
@@ -162,47 +221,22 @@ describe('tools/merge-pr', () => {
         comments: [
           {
             author: { login: 'windingwind' },
-            body: `VERDICT: APPROVE\n\nClaude authz check passed on ${HEAD_A.slice(0, 7)}.`,
+            body: `VERDICT: APPROVE\n\ndsh-claude-review checked ${HEAD_A.slice(0, 7)}.`,
             createdAt: '2027-01-01T02:01:00Z',
           },
         ],
       },
     })
-    assert.equal(runMergePr({ prNumber: 57, dryRun: true, adapter: approvedStub.adapter }).ok, true)
-
-    // Same PR with VERDICT: REQUEST-CHANGES comment -> refused
-    const blockedStub = makeStubAdapter({
-      pr: {
-        files: ['packages/organization/src/domain/authority.ts'],
-        reviews: [
-          {
-            author: { login: 'windingwind' },
-            state: 'COMMENTED',
-            body: 'dsh-codex-review3\nVERDICT: APPROVE',
-            commit: { oid: HEAD_A },
-            submittedAt: '2027-01-01T02:00:00Z',
-          },
-        ],
-        comments: [
-          {
-            author: { login: 'windingwind' },
-            body: `VERDICT: REQUEST-CHANGES\n\nBlocker on ${HEAD_A.slice(0, 7)}.`,
-            createdAt: '2027-01-01T02:01:00Z',
-          },
-        ],
-      },
-    })
-    const blocked = runMergePr({ prNumber: 57, dryRun: true, adapter: blockedStub.adapter })
-    assert.equal(blocked.ok, false)
-    assert.match(blocked.message, /REQUEST-CHANGES/)
+    assert.equal(runMergePr({ prNumber: 57, dryRun: true, adapter: bothApproved.adapter }).ok, true)
   })
 
-  it('refuses with "coordinator merge" when gate/.github/api-v1 files changed (rule 4)', () => {
+  it('refuses coordinator-only files (incl. scripts/architecture/) and non-integration/m2 base (Major 1 & rule 4)', () => {
     for (const protectedFile of [
       'tests/suites.json',
       'tests/pending-gates.json',
       '.github/workflows/ci.yml',
       'tests/architecture/boundaries.test.ts',
+      'scripts/architecture/import-scanner.ts',
       'packages/api-v1/src/index.ts',
     ]) {
       const stub = makeStubAdapter({ pr: { files: [protectedFile] } })
@@ -210,5 +244,40 @@ describe('tools/merge-pr', () => {
       assert.equal(res.ok, false, protectedFile)
       assert.match(res.message, /coordinator merge/, protectedFile)
     }
+
+    const mainBase = makeStubAdapter({ pr: { baseRefName: 'main' } })
+    const resMain = runMergePr({ prNumber: 57, dryRun: true, baseBranch: 'main', adapter: mainBase.adapter })
+    assert.equal(resMain.ok, false)
+    assert.match(resMain.message, /coordinator merge/)
+  })
+
+  it('enforces lane ownership and blocks unresolved NEED: lines unless explicitly confirmed (Major 4)', () => {
+    // Out-of-ownership file on lane/L10-merge-pr
+    const outOfScope = makeStubAdapter({
+      pr: {
+        headRefName: 'lane/L10-merge-pr',
+        files: ['packages/session/src/index.ts'],
+      },
+    })
+    const rScope = runMergePr({ prNumber: 57, dryRun: true, adapter: outOfScope.adapter })
+    assert.equal(rScope.ok, false)
+    assert.match(rScope.message, /lane ownership violation/)
+
+    // Unresolved NEED: in body
+    const withNeed = makeStubAdapter({
+      pr: { body: 'Summary\nNEED: coordinator decision pending' },
+    })
+    const rNeed = runMergePr({ prNumber: 57, dryRun: true, adapter: withNeed.adapter })
+    assert.equal(rNeed.ok, false)
+    assert.match(rNeed.message, /unresolved NEED:/)
+
+    // Confirmed resolved NEED: passes
+    const rConfirmed = runMergePr({
+      prNumber: 57,
+      dryRun: true,
+      confirmNeedsResolved: true,
+      adapter: withNeed.adapter,
+    })
+    assert.equal(rConfirmed.ok, true)
   })
 })

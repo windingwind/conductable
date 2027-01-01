@@ -1,28 +1,56 @@
 /**
- * Deterministic guarded self-merge CLI engine (`tools/merge-pr`, PROCESS.md §4).
+ * Deterministic guarded self-merge CLI engine (`tools/merge-pr`, PROCESS.md §§4–6).
  *
- * Mechanically enforces all four D303 self-merge rules before running
+ * Mechanically enforces all D303 self-merge rules before running
  * `gh pr merge <N> --squash --match-head-commit <head>`:
- *   1. PR head contains current `origin/integration/m2` tip (`git merge-base --is-ancestor`);
- *      if behind, runs `gh pr update-branch <N>` and exits `updated, wait for CI`.
+ *   1. PR targets `integration/m2` and head contains current `origin/integration/m2` tip
+ *      (`git merge-base --is-ancestor`); if behind, runs `gh pr update-branch <N>` and
+ *      exits `updated, wait for CI`.
  *   2. Every required check on that head is `SUCCESS` (including `checks` and `host`).
- *   3. Latest verdict from each reviewer (PR reviews + first-line `VERDICT:` comments) has
- *      no `REQUEST-CHANGES` and approves the current head (or pre-sync head across a
- *      conflict-free `integration/m2` merge where `git show --format= --remerge-diff` is empty).
+ *   3. Every required/asked reviewer (PR reviews + first-line `VERDICT:` comments with an
+ *      explicit matching SHA and identifiable reviewer) has a latest verdict of `APPROVE`
+ *      on an accepted head (current head or parent across a conflict-free `integration/m2`
+ *      merge where `git show --format= --remerge-diff` prints nothing), with no open
+ *      `REQUEST-CHANGES`.
  *   4. No coordinator-only files (`tests/pending-gates.json`, `tests/suites.json`, `.github/`,
- *      `tests/architecture/`, `packages/api-v1/`) changed; otherwise refuses with `coordinator merge`.
+ *      `tests/architecture/`, `scripts/architecture/`, `packages/api-v1/`), all changed files
+ *      within the lane's ownership list, and no unresolved `NEED:` lines.
  *
  * Zero external dependencies; git/gh are injectable for deterministic unit testing.
  */
 import { execFileSync } from 'node:child_process'
 
+const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
 const COORDINATOR_ONLY_FILES = new Set(['tests/pending-gates.json', 'tests/suites.json'])
-const COORDINATOR_ONLY_PREFIXES = ['.github/', 'tests/architecture/', 'packages/api-v1/']
+const COORDINATOR_ONLY_PREFIXES = [
+  '.github/',
+  'tests/architecture/',
+  'scripts/architecture/',
+  'packages/api-v1/',
+]
 const REQUIRED_CHECKS = ['checks', 'host']
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
-const SHA_MENTION_RE = /\b(?:head|commit|on|at|@)\s+`?([0-9a-f]{7,40})`?\b/gi
+const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
+const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
+const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
 const CLAUDE_PATH_RE = /^(?:packages\/(?:session\/src\/access|organization|agent-tools)\/)|(?:credential|auth|secret|token|owner-secret|sdk-transport)/i
+const LANE_BRANCH_RE = /^lane\/L(\d+)-/
+const NEED_LINE_RE = /^\s*NEED:/m
 const EXEC_TIMEOUT_MS = 30_000
+
+/** Per-lane file ownership prefixes (AGENTS.md & lane briefs). */
+const LANE_OWNERSHIP = {
+  1: ['packages/session/', 'tests/contracts/session', 'tests/contracts/provider/'],
+  2: ['packages/provider-codex/', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/'],
+  3: ['packages/provider-claude/', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/'],
+  4: ['packages/provider-dsh/', 'tests/host/dsh/', 'tests/host/storage/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/'],
+  5: ['packages/organization/', 'packages/messaging/', 'packages/agent-tools/', 'tests/contracts/organization', 'tests/contracts/messaging', 'tests/contracts/agent-tools', 'tests/contracts/access-fixture', 'tests/security/org-messaging-security.test.ts'],
+  6: ['packages/api-v1/', 'tests/architecture/', 'scripts/architecture/'],
+  7: ['tests/e2e/', 'tests/security/'],
+  8: ['tests/e2e/'],
+  9: ['tests/probes/', 'tests/host/recovery/', 'scripts/test-install.mjs'],
+  10: ['docs/delivery/', 'tests/security/audit/', 'docs/PROGRESS.md', 'PROGRESS.md', 'tools/'],
+}
 
 /**
  * Returns coordinator-only files touched by the PR (empty array if none).
@@ -33,6 +61,34 @@ export function findCoordinatorOnlyFiles(files) {
   return files.filter(
     (f) => COORDINATOR_ONLY_FILES.has(f) || COORDINATOR_ONLY_PREFIXES.some((prefix) => f.startsWith(prefix)),
   )
+}
+
+/**
+ * Checks whether all changed files stay inside the lane's ownership list for `lane/L<n>-*` branches.
+ * @param {string} branchName
+ * @param {readonly string[]} files
+ * @returns {string[]} Disallowed files (empty if compliant or not a numbered lane branch).
+ */
+export function findOutOfOwnershipFiles(branchName, files) {
+  const match = LANE_BRANCH_RE.exec(branchName)
+  if (!match) return []
+  const laneNum = Number(match[1])
+  const allowed = LANE_OWNERSHIP[laneNum]
+  if (!allowed) return []
+  const laneAssumptions = `docs/assumptions/L${laneNum}.md`
+  return files.filter(
+    (file) => file !== laneAssumptions && !allowed.some((prefix) => file === prefix || file.startsWith(prefix)),
+  )
+}
+
+/**
+ * Returns true if the PR body or any comment contains a line starting with `NEED:`.
+ * @param {{ body?: string, comments?: readonly { body?: string }[] }} pr
+ * @returns {boolean}
+ */
+export function hasUnresolvedNeed(pr) {
+  if (NEED_LINE_RE.test(String(pr.body ?? ''))) return true
+  return (pr.comments ?? []).some((c) => NEED_LINE_RE.test(String(c.body ?? '')))
 }
 
 /**
@@ -79,6 +135,25 @@ export function classifyCommentVerdict(comment) {
 }
 
 /**
+ * Computes the required reviewer set for the PR (single Codex split + Claude if identity/authz/creds).
+ * @param {readonly string[]} files
+ * @returns {string[]}
+ */
+export function selectRequiredReviewers(files) {
+  const required = new Set()
+  const hasCodex3 = files.some((f) => CODEX3_PATH_RE.test(f))
+  const hasCodex4 = files.some((f) => CODEX4_PATH_RE.test(f))
+  const hasClaude = files.some((f) => CLAUDE_PATH_RE.test(f))
+
+  if (hasCodex3) required.add('dsh-codex-review3')
+  else if (hasCodex4) required.add('dsh-codex-review4')
+  else if (files.length > 0) required.add('dsh-codex-review3')
+
+  if (hasClaude) required.add('dsh-claude-review')
+  return [...required].toSorted()
+}
+
+/**
  * Resolves the set of SHAs accepted as equivalent to `headRefOid` under PROCESS.md §4:
  * always includes `headRefOid`, and walks back across any conflict-free sync merges of
  * `origin/<baseBranch>` where `git show --format= --remerge-diff <sha>` prints nothing.
@@ -109,61 +184,69 @@ export function collectAcceptedHeads(headRefOid, baseRef, git) {
 }
 
 /**
- * Identifies the logical reviewer bucket for a review or verdict comment.
- * @param {{ author?: { login?: string }, body?: string, source: 'review' | 'comment' }} entry
- * @returns {string}
+ * Assigns a review or verdict comment to at most ONE explicit reviewer handle.
+ * Never matches incidental topic words (like "Tested Claude") and never guesses on multi-reviewer PRs.
+ * @param {{ author?: { login?: string }, body?: string }} entry
+ * @param {readonly string[]} requiredReviewers
+ * @returns {string | null}
  */
-function reviewerBucket(entry) {
+function attributeReviewer(entry, requiredReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
   const body = String(entry.body ?? '').toLowerCase()
-  if (login.includes('claude') || body.includes('dsh-claude-review') || /\bclaude\b/.test(body)) {
-    return 'dsh-claude-review'
+  const handles = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+
+  for (const handle of handles) {
+    if (login === handle || login.includes(handle)) return handle
   }
-  if (login.includes('codex-review3') || body.includes('dsh-codex-review3')) return 'dsh-codex-review3'
-  if (login.includes('codex-review4') || body.includes('dsh-codex-review4')) return 'dsh-codex-review4'
-  if (entry.source === 'comment') return 'dsh-claude-review'
-  return login || 'reviewer'
+
+  const bodyMatches = handles.filter((handle) => body.includes(handle))
+  if (bodyMatches.length === 1) return bodyMatches[0] ?? null
+  if (bodyMatches.length > 1) return null
+
+  // Unnamed verdict is only attributable when there is a single required reviewer.
+  if (requiredReviewers.length === 1) return requiredReviewers[0] ?? null
+  return null
 }
 
 /**
- * Checks whether a review or verdict comment covers one of `acceptedHeads`.
- * @param {{ source: 'review' | 'comment', commitOid?: string, body?: string, submittedAt: string }} entry
+ * Checks whether a review or verdict comment unambiguously covers one of `acceptedHeads`.
+ * - PR reviews require exact `commitOid` membership in `acceptedHeads`.
+ * - PR `VERDICT:` comments require an explicit 7–40 char hex SHA in the body that matches
+ *   an accepted head, with no conflicting non-accepted SHA (never uses timestamp alone).
+ * @param {{ source: 'review' | 'comment', commitOid?: string, body?: string }} entry
  * @param {ReadonlySet<string>} acceptedHeads
- * @param {number} earliestAcceptedCommitMs
  * @returns {boolean}
  */
-function verdictCoversAcceptedHead(entry, acceptedHeads, earliestAcceptedCommitMs) {
+function verdictCoversAcceptedHead(entry, acceptedHeads) {
   if (entry.source === 'review') {
     const oid = String(entry.commitOid ?? '').trim()
     return oid.length > 0 && acceptedHeads.has(oid)
   }
-  const body = String(entry.body ?? '').toLowerCase()
-  for (const sha of acceptedHeads) {
-    if (sha.length >= 7 && body.includes(sha.slice(0, 7).toLowerCase())) return true
+  const body = String(entry.body ?? '')
+  const hexTokens = []
+  for (const match of body.matchAll(HEX_SHA_RE)) {
+    if (match[1]) hexTokens.push(match[1].toLowerCase())
   }
-  const mentioned = []
-  for (const match of body.matchAll(SHA_MENTION_RE)) {
-    if (match[1]) mentioned.push(match[1].toLowerCase())
-  }
-  if (mentioned.length > 0) {
-    return mentioned.some((m) => [...acceptedHeads].some((sha) => sha.toLowerCase().startsWith(m)))
-  }
-  const submittedMs = Date.parse(entry.submittedAt)
-  return Number.isFinite(submittedMs) && Number.isFinite(earliestAcceptedCommitMs) && submittedMs >= earliestAcceptedCommitMs
+  if (hexTokens.length === 0) return false
+  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase())
+  const matchesAccepted = (tok) => acceptedLower.some((sha) => sha.startsWith(tok))
+  const hasMatch = hexTokens.some(matchesAccepted)
+  const hasConflict = hexTokens.some((tok) => !matchesAccepted(tok))
+  return hasMatch && !hasConflict
 }
 
 /**
- * Evaluates reviewer verdicts on `acceptedHeads` from both PR reviews and first-line `VERDICT:` comments.
+ * Evaluates reviewer verdicts for every required and participating reviewer.
  * @param {{
  *   files: readonly string[],
  *   reviews: readonly { author?: { login?: string }, state?: string, body?: string, commit?: { oid?: string } | null, submittedAt: string }[],
  *   comments?: readonly { author?: { login?: string }, body?: string, createdAt: string }[]
  * }} pr
  * @param {ReadonlySet<string>} acceptedHeads
- * @param {number} earliestAcceptedCommitMs
  * @returns {{ ok: boolean, reason?: string, approvedReviewers: string[] }}
  */
-export function evaluateVerdicts(pr, acceptedHeads, earliestAcceptedCommitMs) {
+export function evaluateVerdicts(pr, acceptedHeads) {
+  const requiredReviewers = selectRequiredReviewers(pr.files)
   const entries = [
     ...(pr.reviews ?? [])
       .filter((r) => classifyReviewVerdict(r) !== 'comment')
@@ -187,29 +270,58 @@ export function evaluateVerdicts(pr, acceptedHeads, earliestAcceptedCommitMs) {
       })),
   ]
 
-  const currentEntries = entries.filter((e) => verdictCoversAcceptedHead(e, acceptedHeads, earliestAcceptedCommitMs))
+  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated
+  const askedSet = new Set(requiredReviewers)
   const byReviewer = new Map()
-  for (const entry of currentEntries) {
-    const bucket = reviewerBucket(entry)
-    const list = byReviewer.get(bucket) ?? []
-    list.push(entry)
-    byReviewer.set(bucket, list)
+  const unattributedCurrent = []
+
+  for (const entry of entries) {
+    const reviewer = attributeReviewer(entry, requiredReviewers)
+    if (reviewer) {
+      askedSet.add(reviewer)
+      const list = byReviewer.get(reviewer) ?? []
+      list.push(entry)
+      byReviewer.set(reviewer, list)
+    } else if (verdictCoversAcceptedHead(entry, acceptedHeads)) {
+      unattributedCurrent.push(entry)
+    }
+  }
+
+  // Any unresolved unattributed REQUEST-CHANGES on an accepted head blocks merge
+  const latestUnattributed = unattributedCurrent
+    .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
+    .at(-1)
+  if (latestUnattributed && latestUnattributed.verdict === 'request-changes') {
+    return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
   }
 
   const approvedReviewers = []
-  const blockingReviewers = []
-  for (const [bucket, list] of byReviewer.entries()) {
-    const sorted = list.toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-    const latest = sorted.at(-1)
-    if (!latest) continue
-    if (latest.verdict === 'request-changes') blockingReviewers.push(bucket)
-    else if (latest.verdict === 'approve') approvedReviewers.push(bucket)
+  const missingOrBlocked = []
+
+  for (const reviewer of [...askedSet].toSorted()) {
+    const list = (byReviewer.get(reviewer) ?? []).toSorted(
+      (a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt),
+    )
+    const latestOverall = list.at(-1)
+    if (!latestOverall) {
+      missingOrBlocked.push(`${reviewer}:no-verdict`)
+      continue
+    }
+    if (latestOverall.verdict === 'request-changes') {
+      missingOrBlocked.push(`${reviewer}:REQUEST-CHANGES`)
+      continue
+    }
+    if (!verdictCoversAcceptedHead(latestOverall, acceptedHeads)) {
+      missingOrBlocked.push(`${reviewer}:stale-verdict`)
+      continue
+    }
+    approvedReviewers.push(reviewer)
   }
 
-  if (blockingReviewers.length > 0) {
+  if (missingOrBlocked.length > 0) {
     return {
       ok: false,
-      reason: `open REQUEST-CHANGES from: ${blockingReviewers.toSorted().join(', ')}`,
+      reason: `unmet reviewer gates: ${missingOrBlocked.join(', ')}`,
       approvedReviewers,
     }
   }
@@ -222,16 +334,7 @@ export function evaluateVerdicts(pr, acceptedHeads, earliestAcceptedCommitMs) {
     }
   }
 
-  const needsClaude = pr.files.some((f) => CLAUDE_PATH_RE.test(f))
-  if (needsClaude && !approvedReviewers.includes('dsh-claude-review')) {
-    return {
-      ok: false,
-      reason: 'PR touches identity/authz/credentials and lacks an APPROVE from dsh-claude-review',
-      approvedReviewers,
-    }
-  }
-
-  return { ok: true, approvedReviewers: approvedReviewers.toSorted() }
+  return { ok: true, approvedReviewers }
 }
 
 /** Creates the real `git` + `gh` adapter backed by `execFileSync`. */
@@ -271,14 +374,6 @@ export function createLiveAdapter({ repo, baseBranch }) {
         timeout: EXEC_TIMEOUT_MS,
       })
     },
-    getCommitTimestampMs(sha) {
-      const iso = execFileSync('git', ['show', '-s', '--format=%cI', sha], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: EXEC_TIMEOUT_MS,
-      }).trim()
-      return Date.parse(iso)
-    },
     viewPr(prNumber) {
       const raw = execFileSync(
         'gh',
@@ -289,7 +384,7 @@ export function createLiveAdapter({ repo, baseBranch }) {
           '--repo',
           repo,
           '--json',
-          'number,state,baseRefName,headRefName,headRefOid,mergeable,files,reviews,comments,statusCheckRollup',
+          'number,state,baseRefName,headRefName,headRefOid,mergeable,body,files,reviews,comments,statusCheckRollup',
         ],
         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
       )
@@ -320,10 +415,11 @@ export function createLiveAdapter({ repo, baseBranch }) {
 }
 
 /**
- * Runs the 4 guarded self-merge checks and merges (or updates branch / refuses).
+ * Runs all guarded self-merge checks and merges (or updates branch / refuses).
  * @param {{
  *   prNumber: number,
  *   dryRun?: boolean,
+ *   confirmNeedsResolved?: boolean,
  *   repo?: string,
  *   baseBranch?: string,
  *   adapter?: ReturnType<typeof createLiveAdapter>
@@ -331,7 +427,22 @@ export function createLiveAdapter({ repo, baseBranch }) {
  * @returns {{ ok: boolean, action: 'merged' | 'dry-run-merge' | 'updated' | 'refused', message: string, headRefOid?: string }}
  */
 export function runMergePr(options) {
-  const { prNumber, dryRun = false, repo = 'windingwind/conductable', baseBranch = 'integration/m2' } = options
+  const {
+    prNumber,
+    dryRun = false,
+    confirmNeedsResolved = false,
+    repo = 'windingwind/conductable',
+    baseBranch = AUTHORIZED_SELF_MERGE_BASE,
+  } = options
+
+  if (baseBranch !== AUTHORIZED_SELF_MERGE_BASE) {
+    return {
+      ok: false,
+      action: 'refused',
+      message: `coordinator merge required (lane self-merge is only allowed into ${AUTHORIZED_SELF_MERGE_BASE}, got ${baseBranch})`,
+    }
+  }
+
   const adapter = options.adapter ?? createLiveAdapter({ repo, baseBranch })
   const baseRef = `origin/${baseBranch}`
 
@@ -341,18 +452,19 @@ export function runMergePr(options) {
   if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
     return { ok: false, action: 'refused', message: `PR #${prNumber} is ${pr.state}, not OPEN` }
   }
-  if (pr.baseRefName && pr.baseRefName !== baseBranch) {
+  if (pr.baseRefName !== AUTHORIZED_SELF_MERGE_BASE) {
     return {
       ok: false,
       action: 'refused',
-      message: `PR #${prNumber} targets ${pr.baseRefName}, expected ${baseBranch}`,
+      message: `coordinator merge required (PR #${prNumber} targets ${pr.baseRefName}, not ${AUTHORIZED_SELF_MERGE_BASE})`,
+      headRefOid: pr.headRefOid,
     }
   }
   if (pr.mergeable === 'CONFLICTING') {
     return { ok: false, action: 'refused', message: `PR #${prNumber} has merge conflicts` }
   }
 
-  // (4) Coordinator-only files check
+  // (4a) Coordinator-only files check
   const coordFiles = findCoordinatorOnlyFiles(pr.files)
   if (coordFiles.length > 0) {
     return {
@@ -363,7 +475,28 @@ export function runMergePr(options) {
     }
   }
 
-  // (1) Up to date with origin/<baseBranch>
+  // (4b) Lane ownership check
+  const outOfScope = findOutOfOwnershipFiles(String(pr.headRefName ?? ''), pr.files)
+  if (outOfScope.length > 0) {
+    return {
+      ok: false,
+      action: 'refused',
+      message: `lane ownership violation on ${pr.headRefName} (out-of-scope files: ${outOfScope.join(', ')})`,
+      headRefOid: pr.headRefOid,
+    }
+  }
+
+  // (4c) Unresolved NEED: check
+  if (!confirmNeedsResolved && hasUnresolvedNeed(pr)) {
+    return {
+      ok: false,
+      action: 'refused',
+      message: `unresolved NEED: found in PR #${prNumber} body/comments (re-run with --confirm-needs-resolved once coordinator resolves it)`,
+      headRefOid: pr.headRefOid,
+    }
+  }
+
+  // (1) Up to date with origin/integration/m2
   if (!adapter.isAncestor(baseRef, pr.headRefOid)) {
     if (!dryRun) {
       adapter.updateBranch(prNumber)
@@ -392,12 +525,7 @@ export function runMergePr(options) {
 
   // (3) Latest reviewer verdicts (reviews + VERDICT: comments) with conflict-free-merge exception
   const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
-  const commitTimestamps = [...acceptedHeads]
-    .map((sha) => adapter.getCommitTimestampMs(sha))
-    .filter((ms) => Number.isFinite(ms))
-  const earliestAcceptedMs = commitTimestamps.length > 0 ? Math.min(...commitTimestamps) : Number.NaN
-
-  const verdictResult = evaluateVerdicts(pr, acceptedHeads, earliestAcceptedMs)
+  const verdictResult = evaluateVerdicts(pr, acceptedHeads)
   if (!verdictResult.ok) {
     return {
       ok: false,
