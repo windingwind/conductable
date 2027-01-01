@@ -34,6 +34,7 @@ import {
   createLiveAdapter,
   evaluateChecks,
   evaluateVerdicts,
+  parseNameStatusDiff,
 } from './index.mjs'
 import { DEFAULT_TRAIN_DATA_DIR } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
@@ -153,6 +154,17 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
     getRemergeDiff(sha) {
       const res = git(['show', '--format=', '--remerge-diff', sha])
       return res.status === 0 ? res.stdout : 'remerge-diff-error'
+    },
+    fileExistsOnBase(relPath) {
+      const res = git(['ls-tree', '--name-only', `refs/remotes/origin/${baseBranch}`, '--', relPath])
+      // Fail closed on git errors or timeouts: accept absence ONLY on exit 0 with empty output.
+      if (res.status !== 0) return true
+      return res.stdout.trim().length > 0
+    },
+    listChangedFilesNoRenames(headRefOid) {
+      const res = git(['diff', '--name-status', '--no-renames', `refs/remotes/origin/${baseBranch}...${headRefOid}`])
+      if (res.status !== 0) return { ok: false, entries: [] }
+      return { ok: true, entries: parseNameStatusDiff(res.stdout) }
     },
     listOpenPrNumbers() {
       const raw = execFileSync(
@@ -413,6 +425,8 @@ export function validateBatchCandidate({ pr, baseBranch, baseRef, adapter, coord
     baseBranch,
     coordinator,
     confirmNeedsResolved,
+    fileExistsOnBase: adapter.fileExistsOnBase,
+    listChangedFilesNoRenames: adapter.listChangedFilesNoRenames,
   })
   if (staticFailure) return { ok: false, reason: staticFailure.message }
 
