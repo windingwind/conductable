@@ -15,8 +15,9 @@ per **ADR-0013** (R06, `AUTH-02`, `P30-04`). Disabled by default in `@conductabl
 - **Outbound delivery (`EndpointTransportV1`, id `'telegram'`)**: per-member `MemberReceiptV1[]`
   settlement (`delivered`, `in_doubt`, `failed`) and single-member `reconcile(deliveryId, address)`
   backed by a profile-scoped SQLite correlation/dedupe/cursor store (`ADR-0005`).
-- **Secret isolation**: bot tokens and webhook secrets are supplied only from DSH credential/secret
-  storage or isolated env and scrubbed from all errors, receipts, and SQLite records.
+- **Secret isolation**: callers must source bot tokens and webhook secrets only from DSH
+  credential/secret storage or isolated process env (never committed config); the adapter scrubs
+  configured secrets from all errors, receipts, and SQLite records.
 - **Untrusted text containment**: plain chat messages dispatch only as untrusted text via
   `BoundClientV1.messaging.command('send', ...)`; structured interactive `callback_query` payloads
   route to `onDecisionCallback` (or fail closed with `UNAVAILABLE` when coordination is absent).

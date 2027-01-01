@@ -17,7 +17,7 @@
  * - Cordis plugin registration, fail-closed missing profileContext, and clean disposal.
  */
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -60,6 +60,7 @@ const TEMP_ROOT = join(process.cwd(), 'artifacts', 'tmp')
 const dirsToClean: string[] = []
 
 function makeTempDir(prefix: string): string {
+  mkdirSync(TEMP_ROOT, { recursive: true })
   const dir = mkdtempSync(join(TEMP_ROOT, prefix))
   dirsToClean.push(dir)
   return dir
@@ -162,7 +163,10 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       kind: 'delivered',
       externalReceiptId: 'dc_msg_201',
     })
-    expect((await runtime.transport.reconcile!('del_dc_2', address)).kind).toBe('in_doubt')
+    expect(await runtime.transport.reconcile!('del_dc_2', address)).toEqual({
+      kind: 'in_doubt',
+      reason: 'discord gateway timeout',
+    })
 
     runtime.dispose()
     const restarted = createDiscordChannelRuntime({
@@ -174,7 +178,10 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       kind: 'delivered',
       externalReceiptId: 'dc_msg_201',
     })
-    expect((await restarted.transport.reconcile!('del_dc_2', address)).kind).toBe('in_doubt')
+    expect(await restarted.transport.reconcile!('del_dc_2', address)).toEqual({
+      kind: 'in_doubt',
+      reason: 'discord gateway timeout',
+    })
     restarted.dispose()
   })
 
@@ -283,22 +290,46 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
         return ok(undefined)
       },
     })
-    access.register('ingress', runtime.ingressVerifier)
+    const unregisterIngress = access.register('ingress', runtime.ingressVerifier)
 
-    // 0. Assertion store rejects foreign EndpointRefs and enforces single-use + TTL.
+    // 0. Assertion store rejects foreign EndpointRefs and enforces single-use replay + TTL expiry via verifier.
     const dcStore = new DiscordAssertionStore({
       appId: '120000000000000001',
       clock: () => now,
       ttlMs: 5_000,
     })
+    const dcVerifier = dcStore.createVerifier('channel-discord' as IngressId)
     expect(() => dcStore.mint('local:owner')).toThrow()
     expect(() => dcStore.mint('discord:999999999999999999:980000000000000002')).toThrow()
     expect(() => dcStore.mint('telegram:bot_42:10001')).toThrow()
-    const dcAssertion = dcStore.mint('discord:120000000000000001:980000000000000002')
-    expect(dcStore.consume(dcAssertion)).toEqual({
+    const dcAssertion1 = dcStore.mint('discord:120000000000000001:980000000000000002')
+    expect(
+      await dcVerifier.verify({
+        kind: 'channelIdentity',
+        ingressId: 'channel-discord' as IngressId,
+        assertion: dcAssertion1,
+      }),
+    ).toEqual({
       endpointRef: 'discord:120000000000000001:980000000000000002',
     })
-    expect(dcStore.consume(dcAssertion)).toBeUndefined()
+    // Replaying the same assertion is rejected.
+    expect(
+      await dcVerifier.verify({
+        kind: 'channelIdentity',
+        ingressId: 'channel-discord' as IngressId,
+        assertion: dcAssertion1,
+      }),
+    ).toBeUndefined()
+    // Expired assertion is rejected under the injected clock.
+    const dcAssertion2 = dcStore.mint('discord:120000000000000001:980000000000000002')
+    now += 6_000
+    expect(
+      await dcVerifier.verify({
+        kind: 'channelIdentity',
+        ingressId: 'channel-discord' as IngressId,
+        assertion: dcAssertion2,
+      }),
+    ).toBeUndefined()
     dcStore.dispose()
 
     // 1. Bot-authored message rejected.
@@ -453,15 +484,42 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       },
     ])
 
-    // 7. Sequence cursor survives restart.
+    // 7. Sequence cursor and inbound dedupe survive restart (with fresh event as positive control).
     expect(runtime.getLastSequence()).toBe(103)
+    unregisterIngress()
     runtime.dispose()
     const restarted = createDiscordChannelRuntime({
       appId: '120000000000000001',
       dbPath,
       apiClient: new FakeDiscordApiClient(),
+      access,
+      publicKeyHex: rawPubHex,
+      defaultTargetParticipantId: 'p_agent',
+      defaultScopeId: 'scope_team',
+      clock: () => now,
+      onDecisionCallback: async (_client, input) => {
+        decisionCalls.push(input)
+        return ok(undefined)
+      },
     })
+    const unregisterRestarted = access.register('ingress', restarted.ingressVerifier)
     expect(restarted.getLastSequence()).toBe(103)
+    expect((await restarted.handleInboundEvent(plainEvent)).kind).toBe('duplicate')
+    expect(sentMessages).toHaveLength(1)
+
+    const freshEvent: DiscordInboundEvent = {
+      kind: 'message',
+      sequence: 104,
+      messageId: 'msg_bound_2',
+      channelId: 'ch_admin_guild',
+      guildId: 'guild_admin',
+      author: { id: '980000000000000002', bot: false },
+      content: 'hello after restart',
+    }
+    expect((await restarted.handleInboundEvent(freshEvent)).kind).toBe('dispatched')
+    expect(sentMessages).toHaveLength(2)
+    expect(restarted.getLastSequence()).toBe(104)
+    unregisterRestarted()
     restarted.dispose()
   })
 

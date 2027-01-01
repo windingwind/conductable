@@ -15,7 +15,7 @@
  * - Bot token and webhook secret redaction in errors, receipts, DTOs, and SQLite.
  * - Cordis plugin registration, fail-closed missing profileContext, and clean disposal.
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -57,6 +57,7 @@ const TEMP_ROOT = join(process.cwd(), 'artifacts', 'tmp')
 const dirsToClean: string[] = []
 
 function makeTempDir(prefix: string): string {
+  mkdirSync(TEMP_ROOT, { recursive: true })
   const dir = mkdtempSync(join(TEMP_ROOT, prefix))
   dirsToClean.push(dir)
   return dir
@@ -148,9 +149,9 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
       externalReceiptId: 'tg_msg_101',
     })
     const rec2 = await runtime.transport.reconcile!('del_2', address)
-    expect(rec2.kind).toBe('in_doubt')
+    expect(rec2).toEqual({ kind: 'in_doubt', reason: 'upstream gateway timeout' })
 
-    // Re-opening SQLite after restart preserves correlation state for del_1 and del_2.
+    // Re-opening SQLite after restart preserves correlation state (including in_doubt reason) for del_1 and del_2.
     runtime.dispose()
     const restarted = createTelegramChannelRuntime({
       botId: 'bot_42',
@@ -161,7 +162,10 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
       kind: 'delivered',
       externalReceiptId: 'tg_msg_101',
     })
-    expect((await restarted.transport.reconcile!('del_2', address)).kind).toBe('in_doubt')
+    expect(await restarted.transport.reconcile!('del_2', address)).toEqual({
+      kind: 'in_doubt',
+      reason: 'upstream gateway timeout',
+    })
     restarted.dispose()
   })
 
