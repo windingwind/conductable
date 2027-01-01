@@ -8,10 +8,13 @@ import type { HistoryEntryV1, PendingRequestKind } from '@conductable/api-v1/ses
 import type { DshSessionEvent } from '../infra/dsh-host-port.js'
 
 function canonicalizeValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalizeValue)
+  if (typeof value === 'number') return Object.is(value, -0) ? 0 : value
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : canonicalizeValue(item)))
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {}
-    for (const key of Object.keys(value as Record<string, unknown>).toSorted()) {
+    // RFC 8785 §3.2.3: sort object property names by UTF-16 code unit order.
+    const keys = Object.keys(value as Record<string, unknown>).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    for (const key of keys) {
       const v = (value as Record<string, unknown>)[key]
       if (v !== undefined) out[key] = canonicalizeValue(v)
     }
@@ -20,12 +23,21 @@ function canonicalizeValue(value: unknown): unknown {
   return value
 }
 
+/**
+ * Serializes a JSON-compatible value into RFC 8785 (JCS) canonical JSON:
+ * UTF-16 code-unit sorted object keys, `-0` normalized to `0`, `undefined` omitted from objects
+ * (and serialized as `null` in arrays), and ES6 canonical number/string formatting.
+ */
+export function canonicalJsonRfc8785(value: unknown): string {
+  return JSON.stringify(canonicalizeValue(value))
+}
+
 /** Computes a deterministic SHA-256 digest binding a volatile native request's kind and payload. */
 export function computeActionDigest(
   kind: PendingRequestKind,
   payload: Readonly<Record<string, unknown>>,
 ): string {
-  const canonical = JSON.stringify(canonicalizeValue({ kind, payload }))
+  const canonical = canonicalJsonRfc8785({ kind, payload })
   return `sha256:${createHash('sha256').update(canonical).digest('hex')}`
 }
 
