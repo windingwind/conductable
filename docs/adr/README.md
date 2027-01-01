@@ -22,3 +22,4 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0011](0011-conductor-and-decisions.md) | Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`) | Proposed |
 | [0012](0012-restart-recovery-order.md) | Real-host restart recovery order and observable startup gates (REC-01) | Proposed |
 | [0014](0014-install-upgrade-packaged-desktop.md) | Packaged DSH Desktop install, upgrade, and rollback gate (INSTALL-01) | Proposed (owner approval required) |
+| [0015](0015-organization-templates.md) | Organization templates (`personal-default` and `team-two-level-conductor`, E06) | Proposed (owner approval required) |
