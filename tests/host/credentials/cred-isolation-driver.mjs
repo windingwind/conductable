@@ -117,13 +117,12 @@ export function apply(ctx) {
       if (!ownerAuth.ok) throw new Error(`owner authenticate failed: ${ownerAuth.error.code}`)
       const owner = ownerAuth.value
 
-      // Capture live events across all 3 domains
+      // Capture live events across session and organization on owner; recipient p_peer subscribes to inbox below
       const sessionEvents = []
       const orgEvents = []
       const inboxEvents = []
       disposers.push(owner.session.subscribe({}, ev => sessionEvents.push(ev)))
       disposers.push(owner.organization.subscribe(ev => orgEvents.push(ev)))
-      disposers.push(owner.messaging.subscribe({}, ev => inboxEvents.push(ev)))
 
       // Set up participants p_dsh (agent) and p_peer (recipient).
       // Broad '*' grants in personal are solely for this credential-isolation canary (not authz coverage).
@@ -176,15 +175,35 @@ export function apply(ctx) {
         ),
       )
 
-      // Wait for mounted agent-tools plugin async startup so dshIngress & native tools are registered
-      await waitFor(async () => {
+      // Register deterministic `dsh` endpoint transport so the mounted messaging worker settles deliveries
+      // and emits live `delivered` InboxEventV1 records to subscribed recipient `p_peer`.
+      const messagingRegistry = ctx.get('conductableMessagingV1')
+      if (messagingRegistry) {
+        disposers.push(
+          messagingRegistry.register('endpoint', {
+            id: 'dsh',
+            async deliver(_address, outbound) {
+              return outbound.members.map(m => ({
+                deliveryId: m.deliveryId,
+                receipt: { kind: 'delivered' },
+              }))
+            },
+          }),
+        )
+      }
+
+      // Wait for mounted agent-tools plugin async startup so dshIngress & native tools are registered,
+      // then authenticate and subscribe recipient `p_peer` BEFORE the send so live inboxEvents are captured.
+      const peerAuth = await waitFor(async () => {
         const probe = await access.authenticate({
           kind: 'hostCall',
           ingressId: agentToolsMod.AGENT_TOOLS_DSH_INGRESS_ID,
           context: { agent: 'peer-cred-agent' },
         })
-        return probe.ok
+        return probe.ok ? probe : undefined
       }, 10_000, 'agent-tools dshIngress registration')
+      const peer = peerAuth.value
+      disposers.push(peer.messaging.subscribe({}, ev => inboxEvents.push(ev)))
 
       // 1. Create managed DSH session through SessionClientV1
       const createRes = await owner.session.command('create', {
@@ -258,14 +277,15 @@ export function apply(ctx) {
       )
       record(tracePath, 'cred/turn-completed', { outcome: settledTurn.outcome })
 
-      // Collect every DTO, ledger record, error response, prompt, and tool schema
-      const peerAuth = await access.authenticate({
-        kind: 'hostCall',
-        ingressId: agentToolsMod.AGENT_TOOLS_DSH_INGRESS_ID,
-        context: { agent: 'peer-cred-agent' },
-      })
-      if (!peerAuth.ok) throw new Error(`peer auth failed: ${peerAuth.error.code}`)
-      const peerInbox = await peerAuth.value.messaging.query('inbox', { scopeId: 'personal' })
+      // Collect recipient inbox and wait for the live `delivered` InboxEventV1 matching the sent message
+      const peerInbox = await peer.messaging.query('inbox', { scopeId: 'personal' })
+      const sentMessageId = peerInbox.ok ? peerInbox.value.items[0]?.message?.id : undefined
+      if (!sentMessageId) throw new Error('expected at least one message in p_peer inbox')
+      await waitFor(
+        () => inboxEvents.some(ev => ev.kind === 'delivered' && ev.entry?.message?.id === sentMessageId),
+        10_000,
+        'peer delivered InboxEventV1',
+      )
 
       // Collect negative auth errors (must never echo secrets)
       const errWrongOwner = await access.authenticate({ kind: 'localOwner', secret: `${ownerSecret}-wrong` })
@@ -274,6 +294,7 @@ export function apply(ctx) {
         approved: true,
         turnOutcome: settledTurn.outcome,
         sessionId,
+        sentMessageId,
         peerInboxCount: peerInbox.ok ? peerInbox.value.items.length : 0,
         peerInboxFrom: peerInbox.ok ? peerInbox.value.items.map(i => i.message.from) : [],
         dtos: {

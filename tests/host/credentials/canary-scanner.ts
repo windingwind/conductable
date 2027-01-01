@@ -16,9 +16,11 @@ export interface CanaryForm {
   readonly encoding:
     | 'raw'
     | 'base64'
+    | 'base64-shift0'
     | 'base64-shift1'
     | 'base64-shift2'
     | 'base64url'
+    | 'base64url-shift0'
     | 'base64url-shift1'
     | 'base64url-shift2'
     | 'hex-lower'
@@ -34,10 +36,17 @@ export interface CanaryHit {
   readonly encoding: CanaryForm['encoding']
 }
 
-function shiftedBase64Inner(buf: Buffer, shift: 1 | 2, encoding: 'base64' | 'base64url'): string | undefined {
-  // Prepending `shift` filler bytes aligns `buf` at offset `shift mod 3`; dropping the first 4
-  // chars (3 bytes) and last 4 chars (trailing partial/padding bytes) yields the alignment-stable
-  // core substring present whenever `buf` is embedded inside a larger base64 payload.
+function shiftedBase64Inner(buf: Buffer, shift: 0 | 1 | 2, encoding: 'base64' | 'base64url'): string | undefined {
+  // Align `buf` at offset `shift mod 3`. For shift 0, drop only the trailing partial group/padding
+  // (last 4 chars) when `buf.length % 3 !== 0`; for shifts 1 and 2, drop both the leading 4 chars
+  // (covering the filler + leading partial group) and trailing 4 chars so the remaining core
+  // substring matches whenever `buf` is embedded inside a larger base64/base64url payload.
+  if (shift === 0) {
+    if (buf.length % 3 === 0) return undefined
+    const encoded = buf.toString(encoding)
+    if (encoded.length <= 8) return undefined
+    return encoded.slice(0, -4)
+  }
   const padded = Buffer.concat([Buffer.alloc(shift, 0x78), buf])
   const encoded = padded.toString(encoding)
   if (encoded.length <= 12) return undefined
@@ -55,7 +64,7 @@ export function expandCanaryForms(label: string, secret: string): readonly Canar
     { label, encoding: 'hex-lower', needle: buf.toString('hex') },
     { label, encoding: 'hex-upper', needle: buf.toString('hex').toUpperCase() },
   ]
-  for (const shift of [1, 2] as const) {
+  for (const shift of [0, 1, 2] as const) {
     const b64 = shiftedBase64Inner(buf, shift, 'base64')
     if (b64) forms.push({ label, encoding: `base64-shift${shift}`, needle: b64 })
     const b64u = shiftedBase64Inner(buf, shift, 'base64url')

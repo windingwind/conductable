@@ -111,10 +111,19 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
       label: 'unitCanary',
       encoding: 'base64url',
     })
-    // Embedded base64 at both non-zero byte alignments (e.g. `user:secret` or JSON blob before encoding)
-    for (const prefix of ['a', 'ab']) {
-      const embeddedB64 = Buffer.from(`${prefix}${sample}tail`, 'utf8').toString('base64')
-      expect(scanStringForCanaries('b64-unaligned', embeddedB64, forms).length).toBeGreaterThan(0)
+    // Embedded base64 & base64url at all 3 byte alignments (offsets 0, 1, 2 mod 3) with trailing bytes,
+    // including a 55-byte canary (55 mod 3 = 1, matching envCanary length).
+    const sample55 = `conductable-env-canary-${'ab'.repeat(16)}`
+    expect(Buffer.byteLength(sample55, 'utf8')).toBe(55)
+    const forms55 = expandCanaryForms('env55', sample55)
+    for (const prefix of ['', 'a', 'ab', 'abc']) {
+      for (const enc of ['base64', 'base64url'] as const) {
+        const embedded = Buffer.from(`${prefix}${sample55}xyz`, 'utf8').toString(enc)
+        expect(
+          scanStringForCanaries(`embedded-${enc}-${prefix.length}`, embedded, forms55).length,
+          `expected hit for ${enc} prefix len ${prefix.length}`,
+        ).toBeGreaterThan(0)
+      }
     }
     expect(scanStringForCanaries('hex-lo-surface', buf.toString('hex'), forms)).toEqual([
       { surface: 'hex-lo-surface', label: 'unitCanary', encoding: 'hex-lower' },
@@ -179,10 +188,15 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     const artifacts = JSON.parse(readFileSync(artifactsPath, 'utf8')) as {
       approved: boolean
       turnOutcome: string
+      sentMessageId: string
       peerInboxCount: number
       peerInboxFrom: string[]
       dtos: Record<string, unknown>
-      events: { sessionEvents: unknown[]; orgEvents: unknown[]; inboxEvents: unknown[] }
+      events: {
+        sessionEvents: unknown[]
+        orgEvents: unknown[]
+        inboxEvents: Array<{ kind?: string; entry?: { message?: { id?: string } } }>
+      }
       prompts: unknown[]
       toolSchemas: unknown[]
     }
@@ -190,12 +204,18 @@ describe('Real-host credential-isolation joint gate (R08, m6, ADR-0006, ADR-0007
     // Prove the full turn with approval + real conductable_send tool call actually executed
     expect(artifacts.approved).toBe(true)
     expect(artifacts.turnOutcome).toBe('completed')
+    expect(artifacts.sentMessageId).toBeTruthy()
     expect(artifacts.peerInboxCount).toBeGreaterThanOrEqual(1)
     expect(artifacts.peerInboxFrom).toContain('p_dsh')
     expect(artifacts.prompts.length).toBeGreaterThanOrEqual(2)
     expect(artifacts.toolSchemas.length).toBeGreaterThanOrEqual(4)
     expect(artifacts.events.sessionEvents.length).toBeGreaterThan(0)
     expect(artifacts.events.orgEvents.length).toBeGreaterThan(0)
+    expect(
+      artifacts.events.inboxEvents.some(
+        ev => ev.kind === 'delivered' && ev.entry?.message?.id === artifacts.sentMessageId,
+      ),
+    ).toBe(true)
 
     // Write probe evidence bundle (scripted model, clearly labeled) inside host.homeDir so it is scanned too
     const evidenceDir = join(host.homeDir, 'evidence')
