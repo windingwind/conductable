@@ -90,13 +90,15 @@ describe('probeIncompatibleHostInstall', () => {
     expect(res).toEqual({ refusedByHost: true, reason: 'engine-incompatible', cleanupOk: true })
   })
 
-  it('rejects generic Node/pnpm engine errors, mixed WARN+fetch errors, and unrelated range mentions', async () => {
+  it('rejects generic Node/pnpm engine errors, mixed WARN/INFO+error lines, wrong DSH version, and unrelated range mentions', async () => {
     const ambiguousOutputs = [
       'ECONNREFUSED 127.0.0.1',
       'ERR_PNPM_UNSUPPORTED_ENGINE Unsupported environment (bad pnpm and/or Node.js version)',
       'WARN Unsupported engine: wanted: {"node":">=26"}\nERR_PNPM_FETCH_503 Service Unavailable',
       'WARN engines.dsh >=0.5.0\nERR_PNPM_FETCH_503 Service Unavailable',
       'Unable to download dependency foo@>=0.5.0',
+      'INFO @conductable/install-neg-host@0.0.0 engines.dsh >=0.5.0\nERR_PNPM_UNSUPPORTED_ENGINE Unsupported environment (bad Node.js version)',
+      'dsh: @conductable/install-neg-host@0.0.0 is incompatible with DSH 0.3.0 (engines.dsh >=0.5.0)',
     ]
     for (const output of ambiguousOutputs) {
       const res = await probeIncompatibleHostInstall({

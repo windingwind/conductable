@@ -23,9 +23,10 @@ export const NEG_APIRANGE_PKG_NAME = '@conductable/install-neg-apirange'
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
 /**
- * Returns true only when `output` contains an unambiguous DSH host refusal diagnostic for the
- * specific incompatible fixture package and `engines.dsh` range (rejecting Node/pnpm engine
- * errors, generic range mentions, `WARN` lines, and mixed `ERR_PNPM_FETCH_*` failures).
+ * Returns true only when `output` contains an explicit DSH incompatibility diagnostic line naming
+ * the specific fixture package, the expected running DSH version (when provided), and the
+ * `engines.dsh` required range together (rejecting metadata/INFO/WARN lines, wrong DSH versions,
+ * Node/pnpm engine errors, and mixed `ERR_PNPM_FETCH_*` failures).
  * @param {string} output
  * @param {{ pkgName?: string, pkgVersion?: string, requiredRange?: string, dshVersion?: string }} [expected]
  */
@@ -37,15 +38,18 @@ export function isDshHostEngineRefusal(output, expected = {}) {
   const requiredRange = expected.requiredRange ?? '>=0.5.0'
   const dshVersion = expected.dshVersion
   const pkgSpec = `${pkgName}@${pkgVersion}`
-  if (!text.includes(pkgSpec)) return false
-  const hasAllowHint =
-    text.includes(`allow-version ${pkgSpec}`) &&
-    text.includes('--dsh-version') &&
-    (!dshVersion || text.includes(`--dsh-version ${dshVersion}`))
-  const hasNonWarnIncompat = text
+  const incompatRe = dshVersion
+    ? new RegExp(`(?:is\\s+)?(?:not\\s+compatible|incompatible)\\s+with\\s+DSH\\s+${dshVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+    : /(?:is\s+)?(?:not\s+compatible|incompatible)\s+with\s+DSH\b/i
+  return text
     .split(/\r?\n/)
-    .some((line) => !/^\s*WARN\b/i.test(line) && line.includes(pkgSpec) && /engines\.dsh/i.test(line) && line.includes(requiredRange))
-  return hasAllowHint || hasNonWarnIncompat
+    .some((line) => (
+      !/^\s*(?:WARN|INFO)\b/i.test(line) &&
+      line.includes(pkgSpec) &&
+      incompatRe.test(line) &&
+      /engines\.dsh/i.test(line) &&
+      line.includes(requiredRange)
+    ))
 }
 
 function parseSemver(raw) {
