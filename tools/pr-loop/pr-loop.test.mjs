@@ -226,6 +226,52 @@ describe('tools/pr-loop', () => {
       T0,
     )
     assert.equal(findingsOne.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-2'), true)
+
+    // Non-verdict comment after an unnamed REQUEST-CHANGES must NOT clear findings or emit ping-lane-merge
+    const commentAfterFindings = evaluatePrLoop(
+      {
+        prs: [
+          {
+            ...basePr,
+            reviews: [
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review3\nVERDICT: APPROVE',
+                commit: { oid: basePr.headRefOid },
+                submittedAt: '2027-01-01T00:40:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: APPROVE',
+                commit: { oid: basePr.headRefOid },
+                submittedAt: '2027-01-01T00:41:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'VERDICT: REQUEST-CHANGES',
+                commit: { oid: basePr.headRefOid },
+                submittedAt: '2027-01-01T00:45:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'Thanks for the context.',
+                commit: { oid: basePr.headRefOid },
+                submittedAt: '2027-01-01T00:46:00Z',
+              },
+            ],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(commentAfterFindings.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-2'), true)
+    assert.equal(commentAfterFindings.decisions.some((d) => d.action === 'ping-lane-merge'), false)
   })
 
   it('blocks self-merge reminders for coordinator-only files, mergeable=UNKNOWN, missing required checks, and non-integration/m2 base (Major 3 + Minor)', () => {

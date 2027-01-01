@@ -212,7 +212,12 @@ export function evaluatePrLoop(
 
     for (const reviewer of reviewers) {
       const matching = pr.reviews
-        .filter((r) => reviewMatchesReviewer(r, reviewer, reviewers) && reviewCoversCurrentHead(r, pr.headRefOid))
+        .filter(
+          (r) =>
+            classifyReviewVerdict(r) !== 'comment' &&
+            reviewMatchesReviewer(r, reviewer, reviewers) &&
+            reviewCoversCurrentHead(r, pr.headRefOid),
+        )
         .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
       for (const r of matching) attributedReviews.add(r)
       const latest = matching.at(-1)
@@ -239,11 +244,16 @@ export function evaluatePrLoop(
       }
     }
 
-    // Retain unresolved unattributed/ambiguous REQUEST-CHANGES on the current head
-    const unattributed = pr.reviews
-      .filter((r) => !attributedReviews.has(r) && reviewCoversCurrentHead(r, pr.headRefOid))
+    // Retain unresolved unattributed/ambiguous REQUEST-CHANGES on the current head (ignore non-verdict comments)
+    const unattributedVerdicts = pr.reviews
+      .filter(
+        (r) =>
+          !attributedReviews.has(r) &&
+          classifyReviewVerdict(r) !== 'comment' &&
+          reviewCoversCurrentHead(r, pr.headRefOid),
+      )
       .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
-    const latestUnattributed = unattributed.at(-1)
+    const latestUnattributed = unattributedVerdicts.at(-1)
     if (latestUnattributed && classifyReviewVerdict(latestUnattributed) === 'request-changes') {
       allReviewersApprovedCurrentHead = false
       const ms = Date.parse(latestUnattributed.submittedAt)
