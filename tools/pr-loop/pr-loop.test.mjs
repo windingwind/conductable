@@ -2350,4 +2350,80 @@ process.exit(1)
       rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('does not cache failed runs as clean so a rerun to SUCCESS with host-skipped warning still alerts once (Major)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-rerun-skip-'))
+    const binDir = join(tmp, 'bin')
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const stageFile = join(tmp, 'stage.txt')
+    mkdirSync(binDir, { recursive: true })
+
+    const sha401 = '4'.repeat(40)
+    const stubGh = join(binDir, 'gh')
+    writeFileSync(
+      stubGh,
+      `#!/usr/bin/env node
+import { readFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+const stage = readFileSync(${JSON.stringify(stageFile)}, 'utf8').trim()
+if (args[0] === 'run' && args[1] === 'list') {
+  const conclusion = stage === '1-failed' ? 'failure' : 'success'
+  process.stdout.write(JSON.stringify([{ databaseId: 401, headSha: ${JSON.stringify(sha401)}, status: 'completed', conclusion }]))
+  process.exit(0)
+}
+if (args[0] === 'run' && args[1] === 'view') {
+  process.stdout.write(JSON.stringify({ jobs: [{ name: 'host', databaseId: 9401 }] }))
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  process.stdout.write(JSON.stringify([
+    [{ title: 'notice', message: 'page 1' }],
+    [{ title: 'host skipped', message: 'DSH pin unavailable on rerun' }],
+  ]))
+  process.exit(0)
+}
+process.exit(1)
+`,
+    )
+    chmodSync(stubGh, 0o755)
+
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`
+    const sent = []
+    const runStage = (stage, nowMs) => {
+      writeFileSync(stageFile, stage)
+      return runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+    }
+    try {
+      // Poll 1: run 401 completed FAILURE -> must NOT be cached in checkedBaseHostSkipShas
+      runStage('1-failed', T0)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 0)
+
+      // Poll 2: run 401 reran to SUCCESS with page-2 host-skipped warning -> alerts once
+      runStage('2-rerun-success', T0 + 60_000)
+      const skipAlerts = sent.filter((s) => s.message.includes('host was skipped'))
+      assert.equal(skipAlerts.length, 1)
+      assert.match(skipAlerts[0].message, /DSH pin unavailable on rerun/)
+
+      // Poll 3: unchanged -> not duplicated
+      runStage('2-rerun-success', T0 + 120_000)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 1)
+    } finally {
+      process.env.PATH = prevPath
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

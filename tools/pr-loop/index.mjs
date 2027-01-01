@@ -1100,7 +1100,7 @@ export function fetchLatestBasePushCi({
           continue
         }
         if (conclusion !== 'SUCCESS') {
-          cleanCheckedShas.push(sha)
+          // Do not mark failed/cancelled runs as clean: a later rerun to SUCCESS must still be inspected.
           continue
         }
         inspectCompletedSuccessRun(databaseId, sha)
@@ -1127,7 +1127,7 @@ export function fetchLatestBasePushCi({
             continue
           }
           if (conclusion !== 'SUCCESS') {
-            cleanCheckedShas.push(sha)
+            // Do not mark failed/cancelled runs as clean: a later rerun to SUCCESS must still be inspected.
             continue
           }
           inspectCompletedSuccessRun(databaseId, sha, Array.isArray(details?.jobs) ? details.jobs : [])
