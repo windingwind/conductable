@@ -105,9 +105,13 @@ function readGitCommit(): string {
   }
 }
 
-function readCodexVersion(): string | null {
+function readCodexVersion(sourceEnv: NodeJS.ProcessEnv = process.env): string | null {
+  const env: NodeJS.ProcessEnv = { ...sourceEnv }
+  delete env['CODEX_HOME']
+  delete env['OPENAI_API_KEY']
+  delete env['CODEX_API_KEY']
   try {
-    return execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()
+    return execFileSync('codex', ['--version'], { encoding: 'utf8', env }).trim()
   } catch {
     return null
   }
@@ -155,7 +159,7 @@ export function checkL3CodexPreflight(
 ): L3PreflightResult {
   const versions: L3VersionInfo = {
     node: process.version,
-    codex: readCodexVersion(),
+    codex: readCodexVersion(sourceEnv),
     conductableCommit: readGitCommit(),
   }
 
