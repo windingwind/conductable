@@ -95,10 +95,6 @@ function deterministicSessionInitRequestId(participantId: ParticipantId, op: 'cr
   return asRequestId(`conductor_v1_${op}_${participantId}`)
 }
 
-function deterministicBindRequestId(participantId: ParticipantId, endpointRef: EndpointRef): RequestId {
-  return asRequestId(`conductor_v1_bind_${participantId}_${endpointRef}`)
-}
-
 function deterministicWakeRequestId(decision: DecisionV1): RequestId {
   return asRequestId(`conductor_v1_wake_${decision.id}_r${decision.revision}_s${decision.currentStage}`)
 }
@@ -108,7 +104,10 @@ class ConductorRuntime {
   private readonly clock: () => IsoTimestamp
   private readonly warn: (msg: string) => void
   private readonly confirmedEndpoints = new Map<ParticipantId, { readonly sessionRef: SessionRef; readonly endpointRef: EndpointRef }>()
-  private readonly inFlightSessions = new Map<ParticipantId, Promise<EndpointRef | undefined>>()
+  private readonly inFlightSessions = new Map<
+    ParticipantId,
+    { readonly generation: number; promise: Promise<EndpointRef | undefined> }
+  >()
   private readonly pendingWork = new Set<Promise<void>>()
   private disposers: Disposer[] = []
   private subscriptionGeneration = 0
@@ -186,6 +185,7 @@ class ConductorRuntime {
 
   private unsubscribeAll(): void {
     this.subscriptionGeneration += 1
+    this.inFlightSessions.clear()
     for (const dispose of this.disposers) dispose()
     this.disposers = []
   }
@@ -217,7 +217,7 @@ class ConductorRuntime {
     const initial = await this.fetchLiveDecision(binding, event.decisionId)
     if (!this.isCurrentGeneration(gen) || !initial || !this.isTargetStageActive(binding, initial)) return
 
-    const endpointRef = await this.ensureConfirmedEndpoint(binding)
+    const endpointRef = await this.resolveVerifiedEndpoint(binding, gen)
     if (!endpointRef || !this.isCurrentGeneration(gen) || !binding.client.check().ok) return
 
     // Re-read live Decision after session/binding I/O to ensure it has not escalated, expired, or settled.
@@ -252,31 +252,49 @@ class ConductorRuntime {
     return res.ok ? res.value : undefined
   }
 
-  private ensureConfirmedEndpoint(binding: ConductorBindingConfig): Promise<EndpointRef | undefined> {
+  private async resolveVerifiedEndpoint(binding: ConductorBindingConfig, gen: number): Promise<EndpointRef | undefined> {
     const known = this.confirmedEndpoints.get(binding.participantId)
-    if (known) return Promise.resolve(known.endpointRef)
-    const existing = this.inFlightSessions.get(binding.participantId)
-    if (existing) return existing
+    if (known) {
+      // Re-verify active primary binding on cache reuse so rotation to another session never misroutes a wake.
+      const stillBound = await this.verifyActivePrimaryBinding(binding, known.endpointRef)
+      if (!stillBound) {
+        if (this.confirmedEndpoints.get(binding.participantId)?.endpointRef === known.endpointRef) {
+          this.confirmedEndpoints.delete(binding.participantId)
+        }
+        return undefined
+      }
+      return this.isCurrentGeneration(gen) && binding.client.check().ok ? known.endpointRef : undefined
+    }
+    return this.ensureConfirmedEndpoint(binding, gen)
+  }
 
-    const flight = Promise.resolve()
+  private ensureConfirmedEndpoint(binding: ConductorBindingConfig, gen: number): Promise<EndpointRef | undefined> {
+    const existing = this.inFlightSessions.get(binding.participantId)
+    if (existing && existing.generation === gen) return existing.promise
+
+    const entry: { readonly generation: number; promise: Promise<EndpointRef | undefined> } = {
+      generation: gen,
+      promise: Promise.resolve(undefined),
+    }
+    entry.promise = Promise.resolve()
       .then(async () => {
-        if (!this.isActive() || !binding.client.check().ok) return undefined
+        if (!this.isCurrentGeneration(gen) || !binding.client.check().ok) return undefined
         const sessionRef = await this.createOrResumeSession(binding)
-        if (!sessionRef || !this.isActive() || !binding.client.check().ok) return undefined
+        if (!sessionRef || !this.isCurrentGeneration(gen) || !binding.client.check().ok) return undefined
         const endpointRef = sessionEndpointRef(sessionRef)
-        const bound = await this.ensureOrganizationBinding(binding, endpointRef)
-        if (!bound) return undefined
+        const bound = await this.verifyActivePrimaryBinding(binding, endpointRef)
+        if (!bound || !this.isCurrentGeneration(gen) || !binding.client.check().ok) return undefined
         this.confirmedEndpoints.set(binding.participantId, { sessionRef, endpointRef })
         return endpointRef
       })
       .finally(() => {
-        if (this.inFlightSessions.get(binding.participantId) === flight) {
+        if (this.inFlightSessions.get(binding.participantId) === entry) {
           this.inFlightSessions.delete(binding.participantId)
         }
       })
 
-    this.inFlightSessions.set(binding.participantId, flight)
-    return flight
+    this.inFlightSessions.set(binding.participantId, entry)
+    return entry.promise
   }
 
   private async createOrResumeSession(binding: ConductorBindingConfig): Promise<SessionRef | undefined> {
@@ -308,7 +326,7 @@ class ConductorRuntime {
     return undefined
   }
 
-  private async ensureOrganizationBinding(binding: ConductorBindingConfig, endpointRef: EndpointRef): Promise<boolean> {
+  private async verifyActivePrimaryBinding(binding: ConductorBindingConfig, endpointRef: EndpointRef): Promise<boolean> {
     const listed = await binding.client.organization.query('bindings', {
       participantId: binding.participantId,
       endpointRef,
@@ -317,14 +335,8 @@ class ConductorRuntime {
     if (listed.ok && listed.value.items.some(b => b.endpointRef === endpointRef && b.primary && b.status === 'active')) {
       return true
     }
-    const bound = await binding.client.organization.command('bindEndpoint', {
-      requestId: deterministicBindRequestId(binding.participantId, endpointRef),
-      participantId: binding.participantId,
-      endpointRef,
-      primary: true,
-      replaceActiveExecution: true,
-    })
-    return bound.ok
+    this.warn(`conductable-conductor: endpoint ${endpointRef} is not the active primary binding for ${binding.participantId}`)
+    return false
   }
 }
 
