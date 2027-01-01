@@ -59,7 +59,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
       const host = hosts.pop()
       if (host) await host.cleanup()
     }
-  }, 30_000)
+  }, 60_000)
 
   it('creates an isolated DSH_HOME under artifacts/tmp, adds @conductable/provider-dsh, dumps config, boots cleanly and shuts down', async () => {
     expect(getDshVersion()).toBe(EXPECTED_DSH_VERSION)
@@ -97,7 +97,7 @@ describe('isolated DSH host harness (real pinned dsh)', () => {
         exit.exitCode === 143,
       `unexpected shutdown result: ${JSON.stringify(exit)} stderr=${JSON.stringify(stderrTail)}`,
     ).toBe(true)
-  }, 60_000)
+  }, 90_000)
 
   it('detects activation failure for a throwing plugin and rejects by default without leaking error payloads', async () => {
     const host = await createIsolatedDshHost({ prefix: 'harness-broken' })

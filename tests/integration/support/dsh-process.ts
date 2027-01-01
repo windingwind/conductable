@@ -15,7 +15,14 @@ import {
 import { DshActivationError, type ActivationErrorSummary } from './errors.js'
 
 const DEFAULT_BOOT_TIMEOUT_MS = 30_000
-const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000
+/**
+ * Default grace after the initial shutdown signal before escalating.
+ * On macOS, libuv's `uv__fsevents_close` blocks the main thread synchronously on `uv_sem_wait`
+ * while tearing down Cordis `fs.watch` handles (~3.8s solo; 26-36s when 7 host test files shut
+ * down in parallel), preventing DSH's own 5s timer and second-signal handler from running until
+ * FSEvents teardown completes.
+ */
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 45_000
 const SECOND_SIGNAL_TIMEOUT_MS = 5_000
 /** Grace window after readiness output for concurrent stderr activation warnings (A-L4-02). */
 const STDERR_FLUSH_GRACE_MS = 100
@@ -60,7 +67,7 @@ export interface BootOptions {
 export interface ShutdownOptions {
   /** Initial signal sent to trigger Cordis disposal; defaults to `'SIGTERM'`. */
   signal?: NodeJS.Signals
-  /** Milliseconds to wait after the initial signal before escalating; defaults to `15_000`. */
+  /** Milliseconds to wait after the initial signal before escalating; defaults to `45_000`. */
   timeoutMs?: number
 }
 
