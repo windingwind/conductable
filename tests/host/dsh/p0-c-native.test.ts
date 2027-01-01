@@ -1,5 +1,5 @@
 /**
- * P0-C real-host probe (spec p.23; docs/lanes/L4-provider-dsh.md).
+ * P0-C real-host probe (spec p.23; lane L4).
  *
  * Runs inside the unmodified pinned DSH 0.4.1-alpha.1 host in an isolated DSH_HOME to prove:
  * create/send/interrupt/resume, approval & user-question round trips, ToolExecution.agent

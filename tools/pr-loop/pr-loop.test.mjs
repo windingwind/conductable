@@ -8,9 +8,10 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
   CONTINUE_MESSAGE,
-  COORDINATOR_SESSION_ID,
   DEFAULT_COOLDOWN_MS,
   collectAcceptedHeads,
+  resolveCoordinatorSession,
+  resolveCiHeld,
   evaluatePrLoop,
   mapBranchToLaneSession,
   runPrLoop,
@@ -162,6 +163,7 @@ describe('tools/pr-loop', () => {
         // (d2) Idle lane whose last output ends with NEED: next brief -> ping coordinator only
         { id: 's9', title: 'dsh-gem-9', status: 'waiting', lastOutput: 'All set.\nNEED: next brief\n===AGENTDECK_DONE=== status=ok' },
       ],
+      coordinatorSession: 'coord-session',
     }
 
     const { decisions } = evaluatePrLoop(snapshot, { lastSentAt: {} }, T0)
@@ -180,7 +182,9 @@ describe('tools/pr-loop', () => {
     assert.equal(byKey.get('continue:dsh-gem-8:no-open-pr')?.target, 'dsh-gem-8')
     assert.equal(decisions.some((d) => d.action === 'ping-lane-continue' && d.target === 'dsh-gem-9'), false)
 
-    const coordPings = decisions.filter((d) => d.action === 'ping-coordinator' && d.target === COORDINATOR_SESSION_ID)
+    const coordPings = decisions.filter(
+      (d) => d.action === 'ping-coordinator' && d.target === 'coord-session' && d.key.startsWith('idle:'),
+    )
     assert.deepEqual(
       coordPings.map((d) => d.key),
       ['idle:dsh-gem-8:no-open-pr', 'idle:dsh-gem-9:need-next-brief'],
@@ -957,6 +961,8 @@ describe('tools/pr-loop', () => {
         stateFile,
         logFile,
         offFile,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
         nowMs: T0,
         fetchPrs: readyPr,
         fetchSessions: WAITING_LANE_10,
@@ -971,6 +977,8 @@ describe('tools/pr-loop', () => {
         stateFile,
         logFile,
         offFile,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
         nowMs: T0 + 60 * 60 * 1000,
         fetchPrs: readyPr,
         fetchSessions: WAITING_LANE_10,
@@ -985,6 +993,8 @@ describe('tools/pr-loop', () => {
         stateFile,
         logFile,
         offFile,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
         nowMs: T0 + 65 * 60 * 1000,
         fetchPrs: readyPr,
         fetchSessions: WAITING_LANE_10,
@@ -997,6 +1007,8 @@ describe('tools/pr-loop', () => {
         stateFile,
         logFile,
         offFile,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
         nowMs: T0 + 70 * 60 * 1000,
         fetchPrs: readyPr,
         fetchSessions: WAITING_LANE_10,
@@ -1010,6 +1022,8 @@ describe('tools/pr-loop', () => {
         stateFile,
         logFile,
         offFile,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
         nowMs: T0 + 75 * 60 * 1000,
         fetchPrs: readyPr,
         fetchSessions: WAITING_LANE_10,
@@ -1479,5 +1493,88 @@ describe('tools/pr-loop', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+})
+
+describe('tools/pr-loop CI-held mode and stall alarm', () => {
+  const head = 'c0ffee0000000000000000000000000000000000'
+  const coord = 'coord-session'
+  const pr = (over = {}) => ({
+    number: 90,
+    title: 'docs',
+    headRefName: 'lane/L10-docs',
+    headRefOid: head,
+    mergeable: 'MERGEABLE',
+    lastCommitAt: '2027-01-01T00:30:00Z',
+    files: ['docs/architecture.md'],
+    reviews: [],
+    comments: [],
+    checks: [],
+    ...over,
+  })
+  const approved = {
+    author: { login: 'windingwind' },
+    state: 'COMMENTED',
+    body: 'dsh-codex-review4\nVERDICT: APPROVE',
+    commit: { oid: head },
+    submittedAt: '2027-01-01T00:35:00Z',
+  }
+  const keys = (r) => r.decisions.map((d) => d.key)
+
+  it('reads CONDUCTABLE_PRLOOP_CI_HELD strictly as "1"', () => {
+    assert.equal(resolveCiHeld({ CONDUCTABLE_PRLOOP_CI_HELD: '1' }), true)
+    assert.equal(resolveCiHeld({ CONDUCTABLE_PRLOOP_CI_HELD: 'true' }), false)
+    assert.equal(resolveCiHeld({}), false)
+  })
+
+  it('pings the reviewer on a new head without CI only while CI is held', () => {
+    const snap = (ciHeld) => ({ prs: [pr()], sessions: [], coordinatorSession: coord, ciHeld })
+    assert.equal(keys(evaluatePrLoop(snap(false), { lastSentAt: {} }, T0)).includes('review:pr#90:dsh-codex-review4:c0ffee0'), false)
+    const held = evaluatePrLoop(snap(true), { lastSentAt: {} }, T0)
+    const ping = held.decisions.find((d) => d.key === 'review:pr#90:dsh-codex-review4:c0ffee0')
+    assert.match(ping?.message ?? '', /Cloud CI is held/)
+  })
+
+  it('alarms the coordinator when a reviewable head waits >= 20 min without a verdict', () => {
+    const snap = { prs: [pr()], sessions: [], coordinatorSession: coord, ciHeld: true }
+    const early = evaluatePrLoop(snap, { lastSentAt: {} }, Date.parse('2027-01-01T00:45:00Z'))
+    assert.equal(keys(early).some((k) => k.startsWith('stall-review:')), false)
+    const late = evaluatePrLoop(snap, { lastSentAt: {} }, Date.parse('2027-01-01T00:50:00Z'))
+    const alarm = late.decisions.find((d) => d.key === 'stall-review:pr#90:dsh-codex-review4:c0ffee0')
+    assert.equal(alarm?.target, coord)
+    // No coordinator configured -> no alarm
+    const none = evaluatePrLoop({ ...snap, coordinatorSession: null }, { lastSentAt: {} }, T0)
+    assert.equal(keys(none).some((k) => k.startsWith('stall-')), false)
+  })
+
+  it('alarms on green+approved left unmerged >= 20 min, and on a base idle >= 45 min; both off while CI is held', () => {
+    const green = pr({ reviews: [approved], checks: ALL_GREEN_CHECKS })
+    const base = { headSha: 'b'.repeat(40), status: 'completed', conclusion: 'SUCCESS' }
+    const state = { lastSentAt: {}, baseAdvancedAtByBranch: { 'integration/m2': { sha: base.headSha, at: Date.parse('2027-01-01T00:00:00Z') } } }
+    const at = Date.parse('2027-01-01T00:56:00Z')
+    const r = evaluatePrLoop({ prs: [green], sessions: [], coordinatorSession: coord, basePushCi: base }, state, at)
+    assert.equal(keys(r).includes('stall-merge:pr#90:c0ffee0'), true)
+    assert.equal(keys(r).includes(`stall-base:integration/m2:${base.headSha}`), true)
+    const held = evaluatePrLoop({ prs: [green], sessions: [], coordinatorSession: coord, basePushCi: base, ciHeld: true }, state, at)
+    assert.equal(keys(held).some((k) => k.startsWith('stall-merge:') || k.startsWith('stall-base:')), false)
+    // A base advance resets the idle clock
+    const moved = evaluatePrLoop(
+      { prs: [green], sessions: [], coordinatorSession: coord, basePushCi: { ...base, headSha: 'c'.repeat(40) } },
+      state,
+      at,
+    )
+    assert.equal(keys(moved).some((k) => k.startsWith('stall-base:')), false)
+    assert.equal(moved.nextBaseAdvancedAtByBranch['integration/m2'].at, at)
+  })
+})
+
+describe('tools/pr-loop check sets', () => {
+  it('accepts the single verify job (ci.yml since #81) as the cloud check set', async () => {
+    const { areCloudChecksGreen, areChecksGreen } = await import('./index.mjs')
+    const v = [{ name: 'verify', conclusion: 'SUCCESS' }]
+    assert.equal(areCloudChecksGreen(v), true)
+    assert.equal(areChecksGreen([...v, { name: 'host', conclusion: 'SKIPPED' }]), true)
+    assert.equal(areChecksGreen(v), false)
+    assert.equal(areCloudChecksGreen([{ name: 'verify', conclusion: 'FAILURE' }]), false)
   })
 })

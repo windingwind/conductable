@@ -26,15 +26,15 @@ const PACKED_WORKSPACE_DIRS = [
   'packages/provider-dsh',
 ] as const
 
-const ORDER_FORWARD = [
-  '@conductable/session',
-  '@conductable/organization',
-  '@conductable/messaging',
-  '@conductable/agent-tools',
-  '@conductable/provider-dsh',
-] as const
+const ORDER_FORWARD_BATCHES: readonly (readonly string[])[] = [
+  ['@conductable/session', '@conductable/organization', '@conductable/messaging'],
+  ['@conductable/agent-tools', '@conductable/provider-dsh'],
+]
 
-const ORDER_REVERSE = ORDER_FORWARD.toReversed()
+const ORDER_REVERSE_BATCHES: readonly (readonly string[])[] = [
+  ['@conductable/provider-dsh', '@conductable/agent-tools'],
+  ['@conductable/messaging', '@conductable/organization', '@conductable/session'],
+]
 
 const EXPECTED_PLUGIN_IDS = [
   { id: 'conductable-session', name: '@conductable/session' },
@@ -51,40 +51,55 @@ function stripObservedAt(caps: unknown): unknown {
   return obj ? { providerInstanceId: obj.providerInstanceId, capabilities: obj.capabilities } : obj
 }
 
-function writeLifecyclePatch(homeDir: string): string {
-  const patchPath = join(homeDir, 'lifecycle-probe.patch.yml')
-  const yaml = [
+function writeLifecyclePatch(homeDir: string, options: { disableRootAgentTools?: boolean } = {}): string {
+  const filename = options.disableRootAgentTools ? 'lifecycle-reload.patch.yml' : 'lifecycle-probe.patch.yml'
+  const patchPath = join(homeDir, filename)
+  const lines = [
     '- id: conductable-provider-dsh',
     '  config:',
     '    defaultLlmProvider: scripted-plugin-gate',
     '    defaultLlmModel: scripted-plugin-gate-1',
+  ]
+  if (options.disableRootAgentTools) {
+    lines.push('- id: conductable-agent-tools', '  disabled: true')
+  }
+  lines.push(
     '- insert:',
     '    - id: conductable-plugin-lifecycle-probe',
     `      name: ${JSON.stringify(PROBE_PLUGIN_PATH)}`,
     '',
-  ].join('\n')
-  writeFileSync(patchPath, yaml, 'utf8')
+  )
+  writeFileSync(patchPath, lines.join('\n'), 'utf8')
   return patchPath
 }
 
-async function installPackedPluginsInOrder(
+async function installPackedPluginsInBatches(
   host: IsolatedDshHost,
   registry: PackedStagingRegistry,
-  order: readonly string[],
+  batches: readonly (readonly string[])[],
 ): Promise<void> {
-  for (const pkgName of order) {
-    const version = registry.versions[pkgName]
-    if (!version) throw new Error(`Missing packed version for ${pkgName}`)
-    await host.pluginAdd(`${pkgName}@${version}`, { timeoutMs: 120_000 })
+  for (const batch of batches) {
+    const specs = batch.map((pkgName) => {
+      const version = registry.versions[pkgName]
+      if (!version) throw new Error(`Missing packed version for ${pkgName}`)
+      return `${pkgName}@${version}`
+    })
+    await host.pluginCommand(['add', ...specs], { timeoutMs: 120_000 })
   }
 }
 
 describe('joint host gate: plugin registration order and runtime unload/reload (scripted model)', () => {
   let registry: PackedStagingRegistry
+  let forwardHost: IsolatedDshHost
   const hosts: IsolatedDshHost[] = []
 
   beforeAll(async () => {
     registry = await startPackedStagingRegistry(PACKED_WORKSPACE_DIRS)
+    forwardHost = await createIsolatedDshHost({
+      prefix: 'plugin-order-forward',
+      extraEnv: { NPM_CONFIG_USERCONFIG: registry.npmrcPath },
+    })
+    await installPackedPluginsInBatches(forwardHost, registry, ORDER_FORWARD_BATCHES)
   }, 120_000)
 
   afterEach(async () => {
@@ -95,20 +110,14 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
   }, 30_000)
 
   afterAll(async () => {
+    if (forwardHost) await forwardHost.cleanup()
     await registry.close()
   }, 30_000)
 
   it('boots all five packed conductable plugins in forward and reverse order with identical resolved services and zero activation errors', async () => {
     expect(getDshVersion()).toBe('0.4.1-alpha.1')
 
-    const runOrder = async (label: string, order: readonly string[]) => {
-      const host = await createIsolatedDshHost({
-        prefix: `plugin-order-${label}`,
-        extraEnv: { NPM_CONFIG_USERCONFIG: registry.npmrcPath },
-      })
-      hosts.push(host)
-
-      await installPackedPluginsInOrder(host, registry, order)
+    const bootAndCheckOrder = async (host: IsolatedDshHost, label: string) => {
       const dump = await host.dumpConfig()
       for (const expected of EXPECTED_PLUGIN_IDS) {
         assertHasPlugin(dump, expected)
@@ -142,8 +151,15 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
       }
     }
 
-    const forward = await runOrder('forward', ORDER_FORWARD)
-    const reverse = await runOrder('reverse', ORDER_REVERSE)
+    const reverseHost = await createIsolatedDshHost({
+      prefix: 'plugin-order-reverse',
+      extraEnv: { NPM_CONFIG_USERCONFIG: registry.npmrcPath },
+    })
+    hosts.push(reverseHost)
+    await installPackedPluginsInBatches(reverseHost, registry, ORDER_REVERSE_BATCHES)
+
+    const forward = await bootAndCheckOrder(forwardHost, 'forward')
+    const reverse = await bootAndCheckOrder(reverseHost, 'reverse')
 
     expect(forward.pluginOrder).not.toEqual(reverse.pluginOrder)
     expect(forward.pluginOrder.indexOf('conductable-session')).toBeLessThan(
@@ -171,18 +187,15 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
     expect(Number(reverse.summary?.orgParticipantCount)).toBeGreaterThanOrEqual(1)
   }, 180_000)
 
-  it('unloads and reloads a packed plugin at runtime via Cordis fork dispose/re-plugin, releasing subscriptions, bindings and tool-resolver registration and restoring ownership without duplicates', async () => {
-    const host = await createIsolatedDshHost({
-      prefix: 'plugin-reload-gate',
-      extraEnv: { NPM_CONFIG_USERCONFIG: registry.npmrcPath },
-    })
-    hosts.push(host)
+  it('unloads and reloads packed provider-dsh and agent-tools plugins at runtime via Cordis fork dispose/re-plugin, releasing subscriptions, bindings and tool-resolver registration and restoring ownership without duplicates', async () => {
+    // Reuse the forward-installed isolated DSH_HOME (cleanly shut down after Test 1) in a fresh
+    // host boot with its own providerInstanceId (`dsh:reload-gate`) and trace path. Root
+    // `conductable-agent-tools` is disabled in this boot so the reloadable Cordis fork owns its
+    // live lifecycle (register -> dispose -> re-register) without conflicting with the root row.
+    const patchPath = writeLifecyclePatch(forwardHost.homeDir, { disableRootAgentTools: true })
+    const tracePath = join(forwardHost.homeDir, 'reload-gate.jsonl')
 
-    await installPackedPluginsInOrder(host, registry, ORDER_FORWARD)
-    const patchPath = writeLifecyclePatch(host.homeDir)
-    const tracePath = join(host.homeDir, 'reload-gate.jsonl')
-
-    const booted = await host.boot({
+    const booted = await forwardHost.boot({
       patches: [patchPath],
       timeoutMs: 45_000,
       extraEnv: {
@@ -201,17 +214,14 @@ describe('joint host gate: plugin registration order and runtime unload/reload (
       expect(summary).toBeDefined()
 
       expect(summary?.mode).toBe('scripted')
-      expect(summary?.agentToolsAttachmentCleanup).toBe('NOT_VERIFIED')
       expect(summary?.beforeOwnership).toBe('managed')
       expect(summary?.send1Outcome).toBe('completed')
       expect(summary?.toolBoundBeforeUnload).toBe(true)
-      expect(summary?.fork1AttachmentUsableBeforeUnload).toBe(true)
       expect(summary?.endpointBoundBeforeUnload).toBe(true)
 
-      // Unload assertions: provider, toolAttachmentResolver slot + fork-scoped handle, and messaging binding released.
+      // Unload assertions: provider, real agent-tools toolAttachmentResolver, and messaging binding released.
       expect(summary?.providerUnavailableAfterUnload).toBe(true)
       expect(summary?.toolResolverReleasedAfterUnload).toBe(true)
-      expect(summary?.fork1AttachmentUnusableAfterUnload).toBe(true)
       expect(summary?.endpointReleasedAfterUnload).toBe(true)
 
       // Reload assertions: ownership restored, bindings rebound, zero duplicate registrations or deliveries.

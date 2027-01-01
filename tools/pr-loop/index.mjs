@@ -10,11 +10,36 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-export const COORDINATOR_SESSION_ID = '5a4a44ed-1798716333'
+/**
+ * Returns the coordinator's agent-deck session id or title from `CONDUCTABLE_COORDINATOR_SESSION`, or
+ * null. Without it, coordinator pings are skipped (no session id is ever hard-coded in the repo).
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string | null}
+ */
+export function resolveCoordinatorSession(env = process.env) {
+  const value = env['CONDUCTABLE_COORDINATOR_SESSION']?.trim()
+  return value ? value : null
+}
 export const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000
 /** Backwards-compatible alias for `DEFAULT_COOLDOWN_MS`. */
 export const DEFAULT_DEDUPE_MS = DEFAULT_COOLDOWN_MS
 export const DEFAULT_RETRY_BACKOFF_MS = 2_000
+/** Stall alarm: a reviewable head without a verdict, or a green+approved PR left unmerged, this long. */
+export const STALL_PR_MS = 20 * 60 * 1000
+/** Stall alarm: the base branch has not advanced this long while an open PR is green and approved. */
+export const STALL_BASE_MS = 45 * 60 * 1000
+
+/**
+ * True when `CONDUCTABLE_PRLOOP_CI_HELD=1`: cloud CI is deliberately unavailable, so reviewers are
+ * pinged on every new head regardless of check state, and merge stall alarms (which need green CI) are
+ * off. Local operator setting only; unset it as soon as CI runs again.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function resolveCiHeld(env = process.env) {
+  return env['CONDUCTABLE_PRLOOP_CI_HELD']?.trim() === '1'
+}
 export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable-pr-loop')
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
 export const DEFAULT_LOG_FILE = join(DEFAULT_STATE_DIR, 'pr-loop.log')
@@ -32,23 +57,31 @@ const COORDINATOR_ONLY_PREFIX_RE = /^(?:\.github\/|tests\/architecture\/|scripts
 const FIRST_LINE_VERDICT_RE = /^VERDICT:\s*(APPROVE|REQUEST-CHANGES)\b/i
 const HEX_SHA_RE = /\b([0-9a-f]{7,40})\b/gi
 const RED_CHECK_OUTCOMES = new Set(['FAILURE', 'TIMED_OUT', 'ERROR', 'ACTION_REQUIRED', 'STARTUP_FAILURE'])
-const REQUIRED_CLOUD_CHECKS = [
-  'checks',
-  'gates (test:integration)',
-  'gates (test:contract)',
-  'gates (test:security)',
-  'gates (test:e2e:fake)',
-  'gates (test:compat)',
-  'api-diff',
-  'secret-scan',
+// Required cloud check sets: the single `verify` job (ci.yml since #81) or, for heads whose CI ran
+// before #81, the legacy per-job set. One complete set suffices.
+const REQUIRED_CLOUD_CHECK_SETS = [
+  ['verify'],
+  [
+    'checks',
+    'gates (test:integration)',
+    'gates (test:contract)',
+    'gates (test:security)',
+    'gates (test:e2e:fake)',
+    'gates (test:compat)',
+    'api-diff',
+    'secret-scan',
+  ],
 ]
-const REQUIRED_CHECKS = [...REQUIRED_CLOUD_CHECKS, 'host']
+/** @param {Set<string>} satisfied @param {readonly string[]} [extra] */
+function hasCompleteCheckSet(satisfied, extra = []) {
+  return REQUIRED_CLOUD_CHECK_SETS.some((set) => [...set, ...extra].every((req) => satisfied.has(req)))
+}
 const AUTHORIZED_SELF_MERGE_BASE = 'integration/m2'
 const EXEC_TIMEOUT_MS = 15_000
 const AGENT_DECK_TIMEOUT_MS = 10_000
 
 /**
- * Returns true if any changed file is coordinator-only (D303 / PROCESS.md §5).
+ * Returns true if any changed file is coordinator-only (owner decision D303; AGENTS.md rule 6).
  * @param {readonly string[]} files
  * @returns {boolean}
  */
@@ -282,7 +315,7 @@ export function areCloudChecksGreen(checks) {
     if (outcome !== 'SUCCESS') return false
     succeeded.add(name)
   }
-  return REQUIRED_CLOUD_CHECKS.every((req) => succeeded.has(req))
+  return hasCompleteCheckSet(succeeded)
 }
 
 /**
@@ -308,7 +341,7 @@ export function areChecksGreen(checks) {
     }
     return false
   }
-  return REQUIRED_CHECKS.every((req) => satisfied.has(req))
+  return hasCompleteCheckSet(satisfied, ['host'])
 }
 
 /**
@@ -360,6 +393,8 @@ export function endsWithNeedNextBrief(output) {
  *   }[],
  *   sessions: readonly { id: string, title: string, status: string, lastOutput?: string }[],
  *   basePushCi?: { headSha: string, status?: string, conclusion?: string | null } | null
+ *   coordinatorSession?: string | null,
+ *   ciHeld?: boolean
  * }} snapshot
  * @param {{ lastSentAt?: Record<string, number> }} state
  * @param {number} nowMs
@@ -387,6 +422,10 @@ export function evaluatePrLoop(
   const baseCiHoldByBranch = { ...state.baseCiHoldByBranch }
   const alertedBaseFailKeys = { ...state.alertedBaseFailKeys }
   const lastSeenBaseShaByBranch = { ...state.lastSeenBaseShaByBranch }
+  const baseAdvancedAtByBranch = { ...state.baseAdvancedAtByBranch }
+  const coordinatorSession = snapshot.coordinatorSession ?? null
+  const ciHeld = snapshot.ciHeld === true
+  let anyMergeReady = false
   const sessionByTitle = new Map(snapshot.sessions.map((s) => [s.title, s]))
   const lanesWithOpenPr = new Set()
   const rawActions = []
@@ -398,6 +437,8 @@ export function evaluatePrLoop(
   const baseCiOutcome = String(baseCi?.conclusion ?? '').toUpperCase()
   const baseCiRed = Boolean(baseCi && RED_CHECK_OUTCOMES.has(baseCiOutcome))
   if (baseCi && baseCi.headSha) {
+    const seen = baseAdvancedAtByBranch[baseBranch]
+    if (!seen || seen.sha !== baseCi.headSha) baseAdvancedAtByBranch[baseBranch] = { sha: baseCi.headSha, at: nowMs }
     const prevBaseSha = lastSeenBaseShaByBranch[baseBranch]
     if (!prevBaseSha) {
       // Seed initial baseline without emitting a reminder.
@@ -410,7 +451,7 @@ export function evaluatePrLoop(
         onceForever: true,
         advanceBaseSha: baseCi.headSha,
         target: 'dsh-gem-10',
-        message: `Reminder: ${baseBranch} advanced to ${baseCi.headSha.slice(0, 7)}. Run tools/audit-matrix to refresh docs/delivery/M2-audit-response.md.`,
+        message: `Reminder: ${baseBranch} advanced to ${baseCi.headSha.slice(0, 7)}. Run tools/audit-matrix (CONDUCTABLE_AUDIT_MATRIX) to refresh the audit matrix.`,
         reason: `${baseBranch} advanced from ${prevBaseSha.slice(0, 7)} to ${baseCi.headSha.slice(0, 7)}`,
       })
     }
@@ -419,11 +460,11 @@ export function evaluatePrLoop(
     baseCiHoldByBranch[baseBranch] = baseCi.headSha
     const fullBaseSha = baseCi.headSha
     const shortBaseSha = fullBaseSha.slice(0, 7)
-    rawActions.push({
+    if (coordinatorSession) rawActions.push({
       action: 'ping-coordinator',
       key: `base-ci-failed:${baseBranch}:${fullBaseSha}`,
       onceForever: true,
-      target: COORDINATOR_SESSION_ID,
+      target: coordinatorSession,
       message: `Alert: latest push CI on ${baseBranch} (${shortBaseSha}) failed (${baseCiOutcome}). Holding lane self-merges until ${baseBranch} is green.`,
       reason: `latest push CI on ${baseBranch} (${shortBaseSha}) concluded ${baseCiOutcome}`,
     })
@@ -497,15 +538,26 @@ export function evaluatePrLoop(
 
       if (!latest) {
         allReviewersApprovedCurrentHead = false
-        if (cloudChecksGreen) {
+        if (cloudChecksGreen || ciHeld) {
           const prefix = reviewer.startsWith('dsh-codex-') ? 'New task, ignore earlier task context. ' : ''
+          const heldNote = ciHeld && !cloudChecksGreen ? ' Cloud CI is held: review by reading plus local runs.' : ''
           rawActions.push({
             action: 'ping-reviewer',
             key: `review:pr#${pr.number}:${reviewer}:${shortHead}`,
             target: reviewer,
-            message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.`,
-            reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}`,
+            message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.${heldNote}`,
+            reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}${heldNote ? ' (CI held)' : ''}`,
           })
+          const headAt = Date.parse(pr.lastCommitAt ?? '')
+          if (coordinatorSession && Number.isFinite(headAt) && nowMs - headAt >= STALL_PR_MS) {
+            rawActions.push({
+              action: 'ping-coordinator',
+              key: `stall-review:pr#${pr.number}:${reviewer}:${shortHead}`,
+              target: coordinatorSession,
+              message: `Stall: PR #${pr.number} head ${shortHead} has waited ${Math.floor((nowMs - headAt) / 60000)} min without a verdict from ${reviewer}.`,
+              reason: `PR #${pr.number} head ${shortHead} unreviewed by ${reviewer} for >= ${STALL_PR_MS / 60000} min`,
+            })
+          }
         }
       } else if (latest.verdict === 'request-changes') {
         allReviewersApprovedCurrentHead = false
@@ -562,6 +614,22 @@ export function evaluatePrLoop(
       })
     }
 
+    // Stall alarm: green + approved on the current head but still open after STALL_PR_MS (needs CI,
+    // so it is inactive while CI is held).
+    if (!ciHeld && allReviewersApprovedCurrentHead && latestFindingsAt === 0 && areChecksGreen(pr.checks)) {
+      anyMergeReady = true
+      const approvedAt = Math.max(...[...latestApprovedByReviewer.values()].map((v) => Date.parse(v.submittedAt)))
+      if (coordinatorSession && Number.isFinite(approvedAt) && nowMs - approvedAt >= STALL_PR_MS) {
+        rawActions.push({
+          action: 'ping-coordinator',
+          key: `stall-merge:pr#${pr.number}:${shortHead}`,
+          target: coordinatorSession,
+          message: `Stall: PR #${pr.number} head ${shortHead} is green and approved but unmerged for ${Math.floor((nowMs - approvedAt) / 60000)} min.`,
+          reason: `PR #${pr.number} green+approved unmerged >= ${STALL_PR_MS / 60000} min`,
+        })
+      }
+    }
+
     // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
     // (or hold self-merge if baseBranch push CI is red)
     if (
@@ -600,7 +668,19 @@ export function evaluatePrLoop(
     .filter((s) => LANE_TITLE_RE.test(s.title) && s.status === 'waiting')
     .toSorted((a, b) => (a.title < b.title ? -1 : a.title > b.title ? 1 : 0))
 
-  for (const lane of laneSessions) {
+  // Stall alarm: mergeable work exists but the base has not advanced for STALL_BASE_MS.
+  const baseSeen = baseAdvancedAtByBranch[baseBranch]
+  if (coordinatorSession && anyMergeReady && baseSeen && nowMs - baseSeen.at >= STALL_BASE_MS) {
+    rawActions.push({
+      action: 'ping-coordinator',
+      key: `stall-base:${baseBranch}:${baseSeen.sha}`,
+      target: coordinatorSession,
+      message: `Stall: ${baseBranch} has not advanced for ${Math.floor((nowMs - baseSeen.at) / 60000)} min (at ${baseSeen.sha.slice(0, 7)}) while PRs are green and approved.`,
+      reason: `${baseBranch} idle >= ${STALL_BASE_MS / 60000} min with merge-ready PRs`,
+    })
+  }
+
+  for (const lane of coordinatorSession ? laneSessions : []) {
     const needsBrief = endsWithNeedNextBrief(lane.lastOutput ?? '')
     const hasOpenPr = lanesWithOpenPr.has(lane.title)
     if (!hasOpenPr && !needsBrief) {
@@ -617,7 +697,7 @@ export function evaluatePrLoop(
       rawActions.push({
         action: 'ping-coordinator',
         key: `idle:${lane.title}:${cause}`,
-        target: COORDINATOR_SESSION_ID,
+        target: coordinatorSession,
         message: `Reminder: ${lane.title} is idle (${needsBrief ? 'last output ends with NEED: next brief' : 'no open PR to integration/m2'}).`,
         reason: `${lane.title} waiting (${cause})`,
       })
@@ -631,7 +711,12 @@ export function evaluatePrLoop(
     return { ...item, deduped }
   })
 
-  return { decisions, nextBaseCiHoldByBranch: baseCiHoldByBranch, nextLastSeenBaseShaByBranch: lastSeenBaseShaByBranch }
+  return {
+    decisions,
+    nextBaseCiHoldByBranch: baseCiHoldByBranch,
+    nextLastSeenBaseShaByBranch: lastSeenBaseShaByBranch,
+    nextBaseAdvancedAtByBranch: baseAdvancedAtByBranch,
+  }
 }
 
 /**
@@ -919,8 +1004,12 @@ export function appendLog(logFile, record) {
  *   sleep?: (ms: number) => void,
  *   fetchPrs?: () => ReturnType<typeof fetchLivePrs>,
  *   fetchSessions?: () => ReturnType<typeof fetchLiveLaneSessions>,
- *   sendPing?: (target: string, message: string) => void
- * }} [options]
+ *   fetchBasePushCi?: () => { headSha: string, status?: string, conclusion?: string | null } | null,
+ *   sendPing?: (target: string, message: string) => void,
+ *   coordinatorSession?: string | null,
+ *   ciHeld?: boolean
+ * }} [options] `coordinatorSession` defaults to `CONDUCTABLE_COORDINATOR_SESSION`; `ciHeld` to
+ *   `CONDUCTABLE_PRLOOP_CI_HELD=1`.
  */
 export function runPrLoop(options = {}) {
   const dryRun = options.dryRun === true
@@ -948,8 +1037,11 @@ export function runPrLoop(options = {}) {
   const sendPing = options.sendPing ?? sendAgentDeckPing
 
   const state = loadState(stateFile)
-  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi() }
-  const { decisions, nextBaseCiHoldByBranch, nextLastSeenBaseShaByBranch } = evaluatePrLoop(
+  const coordinatorSession =
+    options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
+  const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
+  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi(), coordinatorSession, ciHeld }
+  const { decisions, nextBaseCiHoldByBranch, nextLastSeenBaseShaByBranch, nextBaseAdvancedAtByBranch } = evaluatePrLoop(
     snapshot,
     state,
     nowMs,
@@ -958,6 +1050,7 @@ export function runPrLoop(options = {}) {
   )
   state.baseCiHoldByBranch = nextBaseCiHoldByBranch
   state.lastSeenBaseShaByBranch = nextLastSeenBaseShaByBranch
+  state.baseAdvancedAtByBranch = nextBaseAdvancedAtByBranch
   const records = []
 
   for (const decision of decisions) {
