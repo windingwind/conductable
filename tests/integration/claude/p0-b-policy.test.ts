@@ -25,7 +25,9 @@ import {
   isPathInsideWorkspace,
   parseScenarioArg,
 } from './p0-b-policy.mjs'
+import { buildSubprocessEnv } from '../../../packages/provider-claude/src/infra/sdk-transport.js'
 import {
+  applyIsolatedClaudeProcessEnv,
   createEphemeralClaudeConfigDir,
   prepareProbeEnv,
   redactValue,
@@ -435,27 +437,54 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         delete process.env['CLAUDE_CONFIG_DIR']
         delete process.env['ANTHROPIC_API_KEY']
 
-        // Ambient + designated -> selects designated and child env has NO ambient values.
-        expect(
-          resolveClaudeProbeAuth({
-            HOME: emptyHome,
-            CLAUDE_CONFIG_DIR: ambientDir,
-            ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
-            CONDUCTABLE_TEST_CLAUDE_HOME: authDir,
-          }),
-        ).toEqual({
+        // Ambient + designated -> selects designated and child env + provider buildSubprocessEnv have NO ambient ANTHROPIC_* values.
+        const ambientInput = {
+          HOME: emptyHome,
+          CLAUDE_CONFIG_DIR: ambientDir,
+          ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          ANTHROPIC_AUTH_TOKEN: 'synthetic-ambient-token-for-test',
+          ANTHROPIC_BASE_URL: 'https://ambient.example.test',
+          ANTHROPIC_CUSTOM_HEADERS: 'X-Ambient: 1',
+          CONDUCTABLE_TEST_CLAUDE_HOME: authDir,
+        }
+        expect(resolveClaudeProbeAuth(ambientInput)).toEqual({
           hasCredentials: true,
           configDir: authDir,
           authMode: 'config-dir',
         })
-        const childEnv = prepareProbeEnv({
-          HOME: emptyHome,
-          CLAUDE_CONFIG_DIR: ambientDir,
-          ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
-          CONDUCTABLE_TEST_CLAUDE_HOME: authDir,
-        })
+        const childEnv = prepareProbeEnv(ambientInput)
         expect(childEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
         expect(childEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+        expect(childEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
+        expect(childEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
+        expect(childEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
+
+        // Scoped process.env isolation ensures provider's buildSubprocessEnv(configDir) also sees ZERO ambient ANTHROPIC_* keys.
+        const prevAnthropic = {
+          ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+          ANTHROPIC_AUTH_TOKEN: process.env['ANTHROPIC_AUTH_TOKEN'],
+          ANTHROPIC_BASE_URL: process.env['ANTHROPIC_BASE_URL'],
+          ANTHROPIC_CUSTOM_HEADERS: process.env['ANTHROPIC_CUSTOM_HEADERS'],
+        }
+        process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+        process.env['ANTHROPIC_AUTH_TOKEN'] = 'synthetic-ambient-token-for-test'
+        process.env['ANTHROPIC_BASE_URL'] = 'https://ambient.example.test'
+        process.env['ANTHROPIC_CUSTOM_HEADERS'] = 'X-Ambient: 1'
+        const restoreIsolated = applyIsolatedClaudeProcessEnv(authDir)
+        try {
+          const providerEnv = buildSubprocessEnv(authDir)
+          expect(providerEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
+          expect(providerEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+          expect(providerEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
+          expect(providerEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
+          expect(providerEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
+        } finally {
+          restoreIsolated()
+          for (const [k, v] of Object.entries(prevAnthropic)) {
+            if (v === undefined) delete process.env[k]
+            else process.env[k] = v
+          }
+        }
       } finally {
         rmSync(ambientDir, { recursive: true, force: true })
       }

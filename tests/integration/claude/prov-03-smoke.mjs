@@ -21,6 +21,7 @@ import {
   PROBE_MODEL,
   REPO_ROOT,
   TMP_ROOT,
+  applyIsolatedClaudeProcessEnv,
   loadPinnedSdk,
   prepareProbeEnv,
   writeLine,
@@ -216,6 +217,7 @@ function extractMessageText(message) {
 
 async function runRestartChild(ws, expectedNativeId, expectedSessionId, beforeCount) {
   const env = prepareProbeEnv()
+  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
   const { sdk } = await loadPinnedSdk()
   const provider = createClaudeProvider({
     model: PROBE_MODEL,
@@ -258,6 +260,7 @@ async function runRestartChild(ws, expectedNativeId, expectedSessionId, beforeCo
     )
   } finally {
     provider.dispose()
+    restoreEnv()
   }
 }
 
@@ -285,17 +288,12 @@ function spawnRestartChild(entryPath, ws, nativeId, sessionId, beforeCount, env)
 /** Runs the real PROV-03 smoke test (incl. interrupt & real child-process restart). */
 export async function runProv03Smoke(options = {}) {
   const promoteTraces = options.promoteTraces === true
-  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
-  const prevApiKey = process.env.ANTHROPIC_API_KEY
   const env = prepareProbeEnv()
-  delete process.env.ANTHROPIC_API_KEY
+  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
   try {
     return await executeProv03Smoke(env, promoteTraces)
   } finally {
-    if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
-    else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
-    if (prevApiKey === undefined) delete process.env.ANTHROPIC_API_KEY
-    else process.env.ANTHROPIC_API_KEY = prevApiKey
+    restoreEnv()
   }
 }
 

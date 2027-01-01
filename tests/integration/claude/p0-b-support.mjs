@@ -120,22 +120,54 @@ export function resolveClaudeLiveCredentials(baseEnv = process.env) {
   }
 }
 
+/** Removes every ambient `ANTHROPIC_*` variable from `targetEnv` in place. */
+export function stripAmbientAnthropicEnv(targetEnv) {
+  for (const key of Object.keys(targetEnv)) {
+    if (key.startsWith('ANTHROPIC_')) {
+      delete targetEnv[key]
+    }
+  }
+  return targetEnv
+}
+
+/**
+ * Temporarily scopes `process.env` to `configDir` while stripping every ambient `ANTHROPIC_*`
+ * variable so in-process SDK transports (`buildSubprocessEnv`) never inherit ambient credentials
+ * or custom endpoints. Call the returned disposer in `finally` to restore `process.env`.
+ */
+export function applyIsolatedClaudeProcessEnv(configDir) {
+  const saved = new Map()
+  saved.set('CLAUDE_CONFIG_DIR', process.env.CLAUDE_CONFIG_DIR)
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('ANTHROPIC_')) {
+      saved.set(key, process.env[key])
+      delete process.env[key]
+    }
+  }
+  process.env.CLAUDE_CONFIG_DIR = configDir
+  let restored = false
+  return () => {
+    if (restored) return
+    restored = true
+    for (const [key, value] of saved.entries()) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
 /**
  * Build child subprocess env strictly from `CONDUCTABLE_TEST_CLAUDE_HOME`.
- * Strips ambient `ANTHROPIC_API_KEY` and overwrites any ambient `CLAUDE_CONFIG_DIR` with the
- * designated test home so live runs never use an ambient session account.
+ * Strips every ambient `ANTHROPIC_*` variable and overwrites any ambient `CLAUDE_CONFIG_DIR` with
+ * the designated test home so live runs never use an ambient session account or endpoint.
  */
 export function prepareProbeEnv(baseEnv = process.env) {
   const auth = resolveClaudeLiveCredentials(baseEnv)
   if (!auth.hasCredentials || !auth.configDir) {
     throw new Error(auth.reason ?? 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir.')
   }
-  const env = { ...baseEnv }
-  delete env.ANTHROPIC_API_KEY
+  const env = stripAmbientAnthropicEnv({ ...baseEnv })
   env.CLAUDE_CONFIG_DIR = auth.configDir
-  if (baseEnv === process.env) {
-    process.env.CLAUDE_CONFIG_DIR = auth.configDir
-  }
   return env
 }
 

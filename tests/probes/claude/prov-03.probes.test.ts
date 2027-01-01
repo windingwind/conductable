@@ -20,6 +20,10 @@ import {
   type ClaudeRuntimeProvider,
 } from '../../../packages/provider-claude/src/index.js'
 import {
+  applyIsolatedClaudeProcessEnv,
+  stripAmbientAnthropicEnv,
+} from '../../integration/claude/p0-b-support.mjs'
+import {
   CLAUDE_PROBE_MODEL,
   EvidenceValidationError,
   createEphemeralClaudeConfigDir,
@@ -97,8 +101,7 @@ async function sendAndAwaitSettled(
 }
 
 function runRestartChild(payload: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
-  const childEnv = { ...process.env }
-  delete childEnv['ANTHROPIC_API_KEY']
+  const childEnv = stripAmbientAnthropicEnv({ ...process.env })
   if (typeof payload['configDir'] === 'string' && payload['configDir'].length > 0) {
     childEnv['CLAUDE_CONFIG_DIR'] = payload['configDir']
   } else {
@@ -204,14 +207,14 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
 })
 
 describe('PROV-03 L3 real Claude probes', () => {
-  let savedAmbientApiKey: string | undefined
+  let restoreAmbientEnv: (() => void) | null = null
   beforeEach(() => {
-    savedAmbientApiKey = process.env['ANTHROPIC_API_KEY']
-    delete process.env['ANTHROPIC_API_KEY']
+    const auth = resolveClaudeProbeAuth()
+    restoreAmbientEnv = auth.configDir ? applyIsolatedClaudeProcessEnv(auth.configDir) : null
   })
   afterEach(() => {
-    if (savedAmbientApiKey === undefined) delete process.env['ANTHROPIC_API_KEY']
-    else process.env['ANTHROPIC_API_KEY'] = savedAmbientApiKey
+    restoreAmbientEnv?.()
+    restoreAmbientEnv = null
   })
 
   it('interrupt: real in-flight turn yields explicit SDK cancellation evidence', async (ctx) => {

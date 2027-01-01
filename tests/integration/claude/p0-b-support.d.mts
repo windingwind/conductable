@@ -1,6 +1,8 @@
 /** Type declarations for `p0-b-support.mjs` so strict Vitest TypeScript tests typecheck without `any`. */
 export declare function hasClaudeConfigAuth(configDir: string): boolean
 export declare function createEphemeralClaudeConfigDir(parentDir?: string): string
+export declare function stripAmbientAnthropicEnv<T extends Record<string, string | undefined>>(targetEnv: T): T
+export declare function applyIsolatedClaudeProcessEnv(configDir: string): () => void
 export declare function resolveClaudeLiveCredentials(
   baseEnv?: Readonly<Record<string, string | undefined>>,
 ): {
