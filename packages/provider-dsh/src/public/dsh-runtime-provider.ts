@@ -192,6 +192,10 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
         }
       }
       for (const agent of this.port.listLiveAgents()) {
+        const restored = this.restoredOwnership.get(agent.id)
+        if (restored && restored.nativeState === 'reserved') {
+          this.restoredOwnership.set(agent.id, { ownership: restored.ownership, nativeState: 'created' })
+        }
         const persistedMeta = persisted.find((p) => p.id === agent.id)
         byId.set(agent.id, this.observeLive(agent, persistedMeta))
       }
@@ -210,12 +214,12 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     try {
       const live = this.port.getLiveAgent(ref.nativeId)
       const persisted = await this.port.statPersistedSession(ref.nativeId)
-      if (live) return this.observeLive(live, persisted)
       const restored = this.restoredOwnership.get(ref.nativeId)
+      if ((live || persisted) && restored && restored.nativeState === 'reserved') {
+        this.restoredOwnership.set(ref.nativeId, { ownership: restored.ownership, nativeState: 'created' })
+      }
+      if (live) return this.observeLive(live, persisted)
       if (persisted) {
-        if (restored && restored.nativeState === 'reserved') {
-          this.restoredOwnership.set(ref.nativeId, { ownership: restored.ownership, nativeState: 'created' })
-        }
         return projectColdObservation({
           providerId: this.providerId,
           generation: this.generation,

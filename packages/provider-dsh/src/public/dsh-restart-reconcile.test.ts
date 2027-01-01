@@ -349,6 +349,36 @@ describe('DshRuntimeProvider restart reconcile (spec p.32)', () => {
     await provider.dispose()
   })
 
+  it('persists reserved-to-created promotion on live snapshot() before any discover() so later disappearance does not recreate', async () => {
+    const fake = makeReconcilePort()
+    const providerId = asProviderInstanceId('dsh:reconcile-live-snapshot-vanished')
+    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: providerId })
+    const nativeId = asNativeSessionId('reserved-live-snapshot-x')
+    const ref = makeSessionRef(providerId, nativeId)
+
+    await provider.restoreOwnership([{ nativeId, ownership: 'managed', nativeState: 'reserved' }])
+    fake.seedExternalLive(nativeId)
+
+    // Snapshot directly while live without a preceding discover().
+    const snap = await provider.snapshot(ref)
+    expect(snap.nativeState).toBe('created')
+    expect(snap.lifecycle).toBe('live')
+
+    // Live and persisted records both vanish: must not fall back to reserved or recreate.
+    fake.live.delete(nativeId)
+    fake.persisted.delete(nativeId)
+    const afterDiscover = await provider.discover()
+    expect(afterDiscover.items.some((i) => i.ref.nativeId === nativeId)).toBe(false)
+
+    const createsBefore = fake.getCreateCalls()
+    const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('res-live-vanished') })
+    expect(resumeReceipt.status).toBe('rejected')
+    expect(resumeReceipt.error?.code).toBe('NOT_FOUND')
+    expect(fake.getCreateCalls()).toBe(createsBefore)
+
+    await provider.dispose()
+  })
+
   it('preserves the acquired owning handle when restoreOwnership runs mid-resume', async () => {
     const fake = makeReconcilePort()
     const providerId = asProviderInstanceId('dsh:reconcile-restore-during-resume')
