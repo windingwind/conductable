@@ -66,6 +66,7 @@ export interface DeliveryWorkerOptions {
   readonly resolveCandidates?: EndpointCandidateResolver
   readonly revalidateSender?: SenderRevalidator
   readonly revalidateSenderAsync?: AsyncSenderRevalidator
+  readonly getSenderAuthorityKey?: (message: MessageRecordV1) => string
   readonly onMessageSettled?: (messageId: MessageId) => void
   readonly isTargetRunning?: TargetRunningProbe
   readonly clock?: () => number
@@ -140,6 +141,7 @@ export class DeliveryWorker {
   private readonly resolveCandidates?: EndpointCandidateResolver
   private readonly revalidateSender?: SenderRevalidator
   private readonly revalidateSenderAsync?: AsyncSenderRevalidator
+  private readonly getSenderAuthorityKey?: (message: MessageRecordV1) => string
   private readonly onMessageSettled?: (messageId: MessageId) => void
   private readonly isTargetRunning: TargetRunningProbe
   private readonly now: () => number
@@ -158,6 +160,7 @@ export class DeliveryWorker {
     if (options.resolveCandidates !== undefined) this.resolveCandidates = options.resolveCandidates
     if (options.revalidateSender !== undefined) this.revalidateSender = options.revalidateSender
     if (options.revalidateSenderAsync !== undefined) this.revalidateSenderAsync = options.revalidateSenderAsync
+    if (options.getSenderAuthorityKey !== undefined) this.getSenderAuthorityKey = options.getSenderAuthorityKey
     if (options.onMessageSettled !== undefined) this.onMessageSettled = options.onMessageSettled
     this.isTargetRunning = options.isTargetRunning ?? (() => false)
     this.now = options.clock ?? (() => Date.now())
@@ -315,13 +318,16 @@ export class DeliveryWorker {
     // distinct-authority peers dispatch independently with zero cross-member revocation window.
     const compatiblePeers: ClaimedOutboxItem[] = []
     const requireSameAuthority = this.revalidateSenderAsync !== undefined && this.revalidateSender === undefined
+    const primaryAuthKey = requireSameAuthority
+      ? (this.getSenderAuthorityKey?.(primary.message)
+          ?? `${primary.message.from}\0${primary.message.fromBindingEpoch}\0${primary.message.scopeId}`)
+      : undefined
     for (const peer of peers) {
-      const sameAuthority =
-        !requireSameAuthority
-        || (peer.message.from === primary.message.from
-          && peer.message.fromBindingEpoch === primary.message.fromBindingEpoch
-          && peer.message.scopeId === primary.message.scopeId)
-      if (!sameAuthority) {
+      const peerAuthKey = requireSameAuthority
+        ? (this.getSenderAuthorityKey?.(peer.message)
+            ?? `${peer.message.from}\0${peer.message.fromBindingEpoch}\0${peer.message.scopeId}`)
+        : undefined
+      if (requireSameAuthority && peerAuthKey !== primaryAuthKey) {
         this.repository.deferOutbox(peer.delivery.id, peer.outboxId, ts, ts)
         continue
       }

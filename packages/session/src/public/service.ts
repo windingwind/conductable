@@ -126,6 +126,11 @@ class SessionRuntime {
   private readonly subscriptions = new Set<EventSubscription>()
   private readonly reconcileStatuses = new Map<ProviderInstanceId, ReconcileStatus>()
   private readonly reconcileChangeWaiters = new Set<() => void>()
+  private readonly epochRestored = new Map<ProviderInstanceId, number>()
+  private readonly epochRestorePromises = new Map<
+    ProviderInstanceId,
+    { readonly epoch: number; readonly promise: Promise<void> }
+  >()
   private state: SessionProjectionState
 
   constructor(options?: SessionRegistryOptions) {
@@ -230,6 +235,38 @@ class SessionRuntime {
     return owned
   }
 
+  private async ensureEpochRestored(
+    providerId: ProviderInstanceId,
+    epoch: number,
+    restoreFn: NonNullable<ProviderRegistrationV1['implementation']['restoreOwnership']>,
+  ): Promise<void> {
+    if (this.epochRestored.get(providerId) === epoch) return
+    const existing = this.epochRestorePromises.get(providerId)
+    if (existing && existing.epoch === epoch) {
+      await existing.promise
+      return
+    }
+    const owned = this.collectOwnedSessions(providerId)
+    if (owned.length === 0) {
+      this.epochRestored.set(providerId, epoch)
+      return
+    }
+    const promise = (async () => {
+      await restoreFn(owned)
+      if (this.registry.get(providerId)?.epoch === epoch) {
+        this.epochRestored.set(providerId, epoch)
+      }
+    })()
+    this.epochRestorePromises.set(providerId, { epoch, promise })
+    try {
+      await promise
+    } finally {
+      if (this.epochRestorePromises.get(providerId)?.promise === promise) {
+        this.epochRestorePromises.delete(providerId)
+      }
+    }
+  }
+
   reconcileProvider(
     providerId: ProviderInstanceId,
     existingScan?: ReconcileStatus,
@@ -241,14 +278,15 @@ class SessionRuntime {
 
     const work = (async (): Promise<void> => {
       try {
-        // Directive §4 / M15: restore persisted ownership BEFORE reconciling via discover().
-        if (restoreOwned && entry.implementation.restoreOwnership) {
-          const owned = this.collectOwnedSessions(providerId)
-          if (owned.length > 0) {
-            await entry.implementation.restoreOwnership(owned)
-            if (this.registry.get(providerId)?.epoch !== entry.epoch) return
-            if (this.reconcileStatuses.get(providerId) !== scan) return
-          }
+        // ADR-0012 §1 Stage 4 / M15: restore persisted ownership BEFORE discover() for the
+        // current registration epoch, including across provider.resyncRequired / explicit rescans.
+        if (
+          entry.implementation.restoreOwnership
+          && (restoreOwned || this.epochRestored.get(providerId) !== entry.epoch)
+        ) {
+          await this.ensureEpochRestored(providerId, entry.epoch, entry.implementation.restoreOwnership)
+          if (this.registry.get(providerId)?.epoch !== entry.epoch) return
+          if (this.reconcileStatuses.get(providerId) !== scan) return
         }
 
         const allItems: SessionObservation[] = []
@@ -435,6 +473,8 @@ class SessionRuntime {
   registerProvider(spec: ProviderRegistrationV1): Disposer {
     const dispose = this.registry.register(spec, this.onProviderEvent, id => {
       this.reconcileStatuses.delete(id)
+      this.epochRestored.delete(id)
+      this.epochRestorePromises.delete(id)
       this.ledger.markUnsettledInDoubt(id)
       this.notifyReconcileChanged()
     })
@@ -496,6 +536,8 @@ class SessionRuntime {
   dispose(): void {
     this.registry.disposeAll()
     this.reconcileStatuses.clear()
+    this.epochRestored.clear()
+    this.epochRestorePromises.clear()
     this.notifyReconcileChanged()
     this.subscriptions.clear()
     this.toolAttachmentResolver = undefined

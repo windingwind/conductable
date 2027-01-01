@@ -2547,6 +2547,192 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     }
 
+    // Part A3: held restoreOwnership blocks both discover() and Stage 5 even if provider.resyncRequired
+    // is emitted or reconcileProvider() is called during Stage 4.
+    {
+      const sessDir = mkdtempSync(join(tmpdir(), 'conductable-restore-prereq-'))
+      const sessDbPath = join(sessDir, 'session.sqlite')
+      const provId = asProviderInstanceId('fake-restore-prov')
+      try {
+        // Boot 1: seed a managed session into file-backed SQLite.
+        {
+          const provided = new Map<string, unknown>()
+          const disposers: Array<() => Promise<void> | void> = []
+          const fakeCtx = {
+            get: (k: string) => provided.get(k),
+            provide: (k: string, v: unknown) => {
+              provided.set(k, v)
+            },
+            effect: (fn: () => () => Promise<void> | void) => {
+              disposers.push(fn())
+            },
+            logger: { warn: () => {} },
+          } as unknown as Context
+          applySessionPlugin(fakeCtx, { dbPath: sessDbPath, allowStandaloneRecovery: true })
+          const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+          sessionReg.register('provider', {
+            id: provId,
+            apiRange: '^1.0.0',
+            namespace: 'test',
+            capabilities: ['session.create', 'session.createEmpty'],
+            implementation: {
+              describe: () => ({ id: provId, name: 'RestoreProv', version: '1.0.0', supportedCapabilities: ['session.create', 'session.createEmpty'] }),
+              capabilities: () => ['session.create', 'session.createEmpty'],
+              async discover() {
+                return {
+                  items: [
+                    {
+                      ref: {
+                        id: 'sess_restore_1',
+                        providerInstanceId: provId,
+                        nativeId: 'native_restore_1',
+                      },
+                      ownership: 'managed',
+                      state: 'idle',
+                      nativeState: 'idle',
+                      capabilities: [],
+                      pendingRequests: [],
+                      observedAt: new Date().toISOString(),
+                      updatedAt: new Date().toISOString(),
+                    },
+                  ],
+                }
+              },
+              async snapshot(ref: unknown) {
+                return {
+                  ref,
+                  state: 'idle',
+                  ownership: 'managed',
+                  nativeState: 'idle',
+                  capabilities: [],
+                  updatedAt: new Date().toISOString(),
+                }
+              },
+              async create() {
+                throw new Error('unused')
+              },
+              async execute() {
+                throw new Error('unused')
+              },
+              subscribe: () => () => {},
+            } as never,
+          })
+          try {
+            await (
+              sessionReg as unknown as { reconcileProvider(id: typeof provId): Promise<void> }
+            ).reconcileProvider(provId)
+          } finally {
+            for (const d of disposers) await d()
+          }
+        }
+
+        // Boot 2: reopen with session + organization + messaging and hold restoreOwnership.
+        {
+          const provided = new Map<string, unknown>()
+          const disposers: Array<() => Promise<void> | void> = []
+          const fakeCtx = {
+            get: (k: string) => provided.get(k),
+            provide: (k: string, v: unknown) => {
+              provided.set(k, v)
+            },
+            effect: (fn: () => () => Promise<void> | void) => {
+              disposers.push(fn())
+            },
+            logger: { warn: () => {} },
+          } as unknown as Context
+
+          applySessionPlugin(fakeCtx, { dbPath: sessDbPath })
+          const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+          let releaseRestore!: () => void
+          const restoreGate = new Promise<void>(resolve => {
+            releaseRestore = resolve
+          })
+          let restoreCalls = 0
+          let discoverCalls = 0
+          let emitProviderEvent: ((ev: unknown) => void) | undefined
+          sessionReg.register('provider', {
+            id: provId,
+            apiRange: '^1.0.0',
+            namespace: 'test',
+            capabilities: ['session.create', 'session.createEmpty'],
+            implementation: {
+              describe: () => ({ id: provId, name: 'RestoreProv', version: '1.0.0', supportedCapabilities: ['session.create', 'session.createEmpty'] }),
+              capabilities: () => ['session.create', 'session.createEmpty'],
+              async restoreOwnership() {
+                restoreCalls += 1
+                await restoreGate
+              },
+              async discover() {
+                discoverCalls += 1
+                return { items: [] }
+              },
+              async snapshot() {
+                throw new Error('unused')
+              },
+              async create() {
+                throw new Error('unused')
+              },
+              async execute() {
+                throw new Error('unused')
+              },
+              subscribe: (listener: (ev: unknown) => void) => {
+                emitProviderEvent = listener
+                return () => {
+                  emitProviderEvent = undefined
+                }
+              },
+            } as never,
+          })
+
+          applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+          applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+          try {
+            const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+            await gate.waitFor('provider-register-fence')
+            await new Promise(r => setTimeout(r, 25))
+            expect(restoreCalls).toBe(1)
+            expect(discoverCalls).toBe(0)
+            expect(gate.snapshot().stages[3]?.status).toBe('running')
+            expect(gate.snapshot().stages[4]?.status).toBe('pending')
+
+            // Emit provider.resyncRequired AND invoke explicit reconcileProvider() while restore is held:
+            // neither may bypass restoreOwnership to call discover() or release Stage 5!
+            emitProviderEvent?.({
+              kind: 'provider.resyncRequired',
+              providerInstanceId: provId,
+              generation: 1,
+              sequence: 1,
+              occurredAt: new Date().toISOString(),
+              source: 'provider',
+              confidence: 'authoritative',
+              reason: 'test-resync-during-restore',
+            })
+            const explicitP = (
+              sessionReg as unknown as { reconcileProvider(id: typeof provId): Promise<void> }
+            ).reconcileProvider(provId)
+            await new Promise(r => setTimeout(r, 30))
+            expect(restoreCalls).toBe(1)
+            expect(discoverCalls).toBe(0)
+            expect(gate.snapshot().stages[3]?.status).toBe('running')
+            expect(gate.snapshot().stages[4]?.status).toBe('pending')
+
+            // Release restoreOwnership -> discover() runs and Stage 4 + outbox become ready.
+            releaseRestore()
+            await explicitP
+            const stage5 = await gate.waitFor('outbox')
+            expect(stage5.status).toBe('ready')
+            expect(discoverCalls).toBeGreaterThanOrEqual(1)
+            expect(gate.snapshot().stages[3]?.status).toBe('ready')
+          } finally {
+            for (const d of disposers) await d()
+          }
+        }
+      } finally {
+        rmSync(sessDir, { recursive: true, force: true })
+      }
+    }
+
     // Part B: failing provider discover() marks Stage 4 degraded and lets Stage 5 proceed.
     {
       const provided = new Map<string, unknown>()

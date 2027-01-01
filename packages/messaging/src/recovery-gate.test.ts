@@ -1199,6 +1199,28 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
           priority: 1,
           content: [{ kind: 'text', text: 'scope 1' }],
         })
+        // Second separate principal object sharing the exact same participant, binding, epoch, and scope s1!
+        let secondPrincipalValid = true
+        const secondPrincipal = {
+          namespace: 'ns_p_batch',
+          subject: { kind: 'participant', participantId: 'p_batch', endpointRef: 'fake:1', bindingId: 'b1', epoch: 1 },
+          check: () =>
+            secondPrincipalValid
+              ? { ok: true as const, value: undefined }
+              : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 'second principal invalidated' } },
+          authorize: async () => ({ ok: true as const, value: undefined }),
+          onInvalidated: () => () => {},
+        } as unknown as AccessPrincipalV1
+        const secondClient = openFn!(secondPrincipal)
+        const dSameScopeOtherPrincipal = await secondClient.command('send', {
+          requestId: asRequestId('batch-reval-same-scope-other-principal'),
+          to: 'p_batch_target',
+          scopeId: 's1',
+          kind: 'direct',
+          delivery: 'batch',
+          priority: 0,
+          content: [{ kind: 'text', text: 'same scope s1, separate principal' }],
+        })
         const d2 = await client.command('send', {
           requestId: asRequestId('batch-reval-2'),
           to: 'p_batch_target',
@@ -1208,13 +1230,15 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
           priority: 0,
           content: [{ kind: 'text', text: 'scope 2' }],
         })
-        expect(d1.ok && d2.ok).toBe(true)
+        expect(d1.ok && dSameScopeOtherPrincipal.ok && d2.ok).toBe(true)
 
+        // Invalidate the second principal BEFORE releasing Stage 4 (same participant/binding/epoch/scope s1!).
+        secondPrincipalValid = false
         inDispatch = true
         releaseStage4('ready')
         await new Promise((r) => setTimeout(r, 100))
-        // Distinct scopes MUST NEVER coalesce into a single async-checked batch (size === 1),
-        // and revoked s2 must receive zero deliveries on primary and backup.
+        // Distinct scopes AND distinct principal objects MUST NEVER coalesce into one async batch
+        // (size === 1), and only the valid s1 message may reach primary and backup.
         expect(primaryBatchSizes).toEqual([1])
         expect(backupBatchSizes).toEqual([1])
         expect(backupDeliveredScopes).toEqual(['s1'])

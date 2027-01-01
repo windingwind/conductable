@@ -410,6 +410,22 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     }
   }
 
+  const principalIds = new WeakMap<AccessPrincipalV1, number>()
+  let nextPrincipalId = 0
+  const getSenderAuthorityKey = (message: MessageRecordV1): string => {
+    const tracked = state.senderPrincipals.get(message.id)
+    if (!tracked) {
+      return `restored\0${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
+    }
+    let id = principalIds.get(tracked.principal)
+    if (id === undefined) {
+      nextPrincipalId += 1
+      id = nextPrincipalId
+      principalIds.set(tracked.principal, id)
+    }
+    return `tracked:${id}\0${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
+  }
+
   const worker = new DeliveryWorker({
     repository: state.repository,
     getTransport: id => state.transports.get(id),
@@ -440,12 +456,14 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     ...(options.revalidateSender !== undefined
       ? { revalidateSender: options.revalidateSender }
       : {
+          getSenderAuthorityKey,
           revalidateSenderAsync: async messages => {
-            // Deduplicate identical `(from, fromBindingEpoch, scopeId)` tuples within a single
-            // homogeneous batch so only one atomic authorization call is issued per authority tuple.
+            // Deduplicate identical `(principalIdentity, from, fromBindingEpoch, scopeId)` tuples
+            // within a single homogeneous batch so distinct principal instances and restored
+            // messages are never conflated.
             const tupleResults = new Map<string, Promise<SenderRevalidationDecision>>()
             const evaluate = (message: MessageRecordV1): Promise<SenderRevalidationDecision> => {
-              const key = `${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
+              const key = getSenderAuthorityKey(message)
               const existing = tupleResults.get(key)
               if (existing) return existing
               const task = (async (): Promise<SenderRevalidationDecision> => {
