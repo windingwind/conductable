@@ -36,11 +36,23 @@ import {
   createLiveAdapter,
   evaluateChecks,
   evaluateVerdicts,
+  findHostSkippedReason,
   isAuthorizedBase,
   M2_BASE,
   parseNameStatusDiff,
   W2_BASE,
 } from './index.mjs'
+export { findHostSkippedReason }
+
+/**
+ * Returns true only when `allow-host-skip` is permitted for `baseBranch`.
+ * `allow-host-skip` can NEVER apply to `main` (or any unauthorized base).
+ * @param {string} baseBranch
+ * @returns {boolean}
+ */
+export function isAllowHostSkipPermitted(baseBranch) {
+  return String(baseBranch ?? '').trim() !== 'main' && isAuthorizedBase(baseBranch)
+}
 import { DEFAULT_TRAIN_DATA_DIR } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
 
@@ -86,23 +98,6 @@ function runGit(args, cwd) {
     stdout: res.stdout ?? '',
     stderr: res.stderr ?? '',
   }
-}
-
-/**
- * Extracts the reason from a GitHub check-run warning annotation titled `host skipped` (#81).
- * Returns null if no `host skipped` annotation is present.
- * @param {readonly { title?: string | null, message?: string | null }[]} annotations
- * @returns {string | null}
- */
-export function findHostSkippedReason(annotations) {
-  if (!Array.isArray(annotations)) return null
-  for (const ann of annotations) {
-    const title = String(ann?.title ?? '').trim().toLowerCase()
-    if (title === 'host skipped') {
-      return String(ann?.message ?? '').trim() || 'host skipped (no reason provided)'
-    }
-  }
-  return null
 }
 
 /**
@@ -800,7 +795,9 @@ export async function runBatchMergeTrain(options = {}) {
         return
       }
 
-      if (runOutcome.state === 'host-skipped' && !allowHostSkip) {
+      const effectiveAllowHostSkip = Boolean(allowHostSkip) && isAllowHostSkipPermitted(baseBranch)
+
+      if (runOutcome.state === 'host-skipped' && !effectiveAllowHostSkip) {
         const reason = runOutcome.hostSkippedReason ?? runOutcome.detail
         log(
           `[merge-train] NOT_VERIFIED: host skipped on ${combined.branchName} (${reason}) and allow-host-skip is not set; holding batch without merging`,
@@ -811,7 +808,7 @@ export async function runBatchMergeTrain(options = {}) {
         return
       }
 
-      if (runOutcome.state === 'passed' || (runOutcome.state === 'host-skipped' && allowHostSkip)) {
+      if (runOutcome.state === 'passed' || (runOutcome.state === 'host-skipped' && effectiveAllowHostSkip)) {
         const hostSkippedReason = runOutcome.state === 'host-skipped' ? runOutcome.hostSkippedReason ?? runOutcome.detail : null
         // Verify base did not drift externally while holding the lock (tested-tip equivalence guarantee)
         const currentBaseSha = adapter.getBaseSha()
