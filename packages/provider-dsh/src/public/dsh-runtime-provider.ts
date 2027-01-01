@@ -69,6 +69,8 @@ export interface DshRuntimeProviderOptions {
   readonly defaultLlmProvider?: string
   /** Optional default LLM model id passed to `agents.create` / `resume`. */
   readonly defaultLlmModel?: string
+  /** Optional bounded wait (ms) for an observable turn start after `followup()`; defaults to 5000. */
+  readonly turnStartTimeoutMs?: number
 }
 
 interface OwnedHandleRecord {
@@ -124,6 +126,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   private readonly runtimeVersion: string | undefined
   private readonly defaultLlmProvider: string | undefined
   private readonly defaultLlmModel: string | undefined
+  private readonly turnStartTimeoutMs: number
   private readonly owned = new Map<string, OwnedHandleRecord>()
   /** Ownership restored by the session service (and detached managed sessions), keyed by nativeId. */
   private readonly restoredOwnership = new Map<string, RestoredOwnershipRecord>()
@@ -152,6 +155,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     this.runtimeVersion = options.runtimeVersion
     this.defaultLlmProvider = options.defaultLlmProvider
     this.defaultLlmModel = options.defaultLlmModel
+    this.turnStartTimeoutMs = options.turnStartTimeoutMs ?? 5_000
     this.bindHostEvents()
   }
 
@@ -627,8 +631,19 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     sends: Set<ActiveSendRecord>,
   ): Promise<void> {
     try {
-      await this.waitForTurnStart(ref.nativeId, live, baselineSeq, messageId, sendRec)
+      const startState = await this.waitForTurnStart(ref.nativeId, live, baselineSeq, messageId, sendRec)
       if (sendRec.settled || this.disposed) return
+      if (startState === 'timed-out') {
+        sends.delete(sendRec)
+        sendRec.settled = true
+        this.emitSettled(
+          sendRec.requestId,
+          ref,
+          'in-doubt',
+          conductableError('IN_DOUBT', 'DSH turn start could not be confirmed within timeout'),
+        )
+        return
+      }
       await live.whenIdle()
       sends.delete(sendRec)
       if (sendRec.settled || this.disposed) return
@@ -680,27 +695,40 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     baselineSeq: number,
     messageId: string,
     sendRec: ActiveSendRecord,
-  ): Promise<void> {
-    if (
-      sendRec.settled ||
-      sendRec.aborted ||
-      this.disposed ||
-      live.status === 'running' ||
-      hasObservableTurnProgress(live.session.snapshotEvents(), baselineSeq, messageId)
-    ) {
-      return Promise.resolve()
+  ): Promise<'started' | 'aborted' | 'timed-out'> {
+    const checkState = (): 'started' | 'aborted' | null => {
+      if (sendRec.settled || sendRec.aborted || this.disposed) return 'aborted'
+      if (live.status === 'running' || hasObservableTurnProgress(live.session.snapshotEvents(), baselineSeq, messageId)) {
+        return 'started'
+      }
+      return null
     }
-    return new Promise<void>((resolveWait) => {
+    const immediate = checkState()
+    if (immediate !== null) return Promise.resolve(immediate)
+
+    return new Promise<'started' | 'aborted' | 'timed-out'>((resolveWait) => {
       let waiters = this.turnActivityWaiters.get(nativeId)
       if (!waiters) {
         waiters = new Set()
         this.turnActivityWaiters.set(nativeId, waiters)
       }
-      const onActivity = () => {
+      let done = false
+      const finish = (outcome: 'started' | 'aborted' | 'timed-out') => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
         waiters?.delete(onActivity)
         if (waiters && waiters.size === 0) this.turnActivityWaiters.delete(nativeId)
-        resolveWait()
+        resolveWait(outcome)
       }
+      const onActivity = () => {
+        const state = checkState()
+        if (state !== null) finish(state)
+      }
+      const timer = setTimeout(() => {
+        const state = checkState()
+        finish(state ?? 'timed-out')
+      }, this.turnStartTimeoutMs)
       waiters.add(onActivity)
     })
   }
@@ -710,7 +738,6 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
     for (const key of keys) {
       const waiters = this.turnActivityWaiters.get(key)
       if (!waiters) continue
-      this.turnActivityWaiters.delete(key)
       for (const wake of Array.from(waiters)) wake()
     }
   }
