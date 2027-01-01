@@ -62,9 +62,11 @@ jobs:
   # L2 host tests (owner decision D300a): real pinned DSH CLI on the self-hosted macOS runner of this
   # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
   # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
-  # Decides whether a PR needs the single self-hosted host runner. Only PRs that touch the real-host
-  # harness, provider-dsh, or the host-suite wiring run host per PR; every other PR is host-tested on
-  # the batched merge-train tip and on the integration push. Review starts on the cloud jobs alone.
+  # Decides whether a PR needs the single self-hosted host runner. Per PR, host runs only for the
+  # real-host harness, provider-dsh, plugin wiring (each package's cordis.patch.yml / package.json) and
+  # shared build/suite inputs. Package *source* changes are host-tested on the batched merge-train tip
+  # (train/**) before merge and on the integration push after it: by design, so one host run covers a
+  # batch. This filter is a scheduling optimisation, not the host gate. Review starts on cloud jobs.
   host-scope:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -78,9 +80,10 @@ jobs:
       - id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HOST_PATHS: '^(tests/host/|tests/integration/support/|tests/probes/support/|packages/provider-dsh/|scripts/with-host-lock\.mjs|scripts/run-suite\.mjs|scripts/lib/(host-lock|suite-runner)\.mjs|vitest\.config\.ts|tests/suites\.json|package\.json|pnpm-lock\.yaml|\.node-version|\.github/workflows/)'
+          HOST_PATHS: '^(tests/host/|tests/integration/support/|tests/probes/support/|packages/provider-dsh/|packages/[^/]+/(cordis\.patch\.yml|package\.json)$|scripts/with-host-lock\.mjs|scripts/run-suite\.mjs|scripts/lib/(host-lock|suite-runner)\.mjs|vitest\.config\.ts|tests/(suites|pending-gates)\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|tsconfig[^/]*\.json|\.node-version|\.github/workflows/)'
         run: |
-          changed="$(git diff --name-only "$BASE_SHA" HEAD)"
+          # --no-renames: a move out of a watched path must still report the watched (deleted) path.
+          changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
           printf '%s\n' "$changed"
           if printf '%s\n' "$changed" | grep -Eq "$HOST_PATHS"; then run=true; else run=false; fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
