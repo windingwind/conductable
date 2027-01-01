@@ -27,6 +27,8 @@ import {
   resolveCoordinationDbPath,
   type JournalMode,
 } from './infra/sqlite.js'
+import { createDecisionService, type NativeRequestVerifier } from './domain/decision-service.js'
+import { SqliteDecisionRepository } from './infra/sqlite-decision-repository.js'
 import {
   createCoordinationRuntime,
   type CoordinationRuntime,
@@ -48,11 +50,13 @@ export const inject = {
 /** Optional plugin configuration (explicit `dbPath` overrides the profile-scoped default). */
 export interface CoordinationPluginConfig {
   readonly dbPath?: string
+  readonly decisionDbPath?: string
   readonly journalMode?: JournalMode
   readonly standaloneOwnerId?: ParticipantId
   readonly issueTaskGrant?: IssueTaskGrantFn
   readonly revokeTaskGrant?: RevokeTaskGrantFn
   readonly deliverTaskReport?: DeliverTaskReportFn
+  readonly verifyNativeRequest?: NativeRequestVerifier
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -61,15 +65,32 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+function resolveDecisionDbPath(taskDbPath: string, override?: string): string {
+  if (override !== undefined) return override
+  if (taskDbPath === ':memory:') return ':memory:'
+  return taskDbPath.endsWith('.sqlite')
+    ? `${taskDbPath.slice(0, -'.sqlite'.length)}-decisions.sqlite`
+    : `${taskDbPath}-decisions.sqlite`
+}
+
 /** Activates `@conductable/coordination` inside a Cordis host and registers cleanup on dispose. */
 export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   const dbPath = resolveCoordinationDbPath(ctx, config?.dbPath)
   const db = openCoordinationDb(dbPath, config?.journalMode ?? 'WAL')
+  let decisionRepo: SqliteDecisionRepository | undefined
   try {
+    const decisionDbPath = resolveDecisionDbPath(dbPath, config?.decisionDbPath)
+    decisionRepo = new SqliteDecisionRepository({ dbPath: decisionDbPath })
+    const decisionService = createDecisionService({
+      repository: decisionRepo,
+      ...(config?.verifyNativeRequest ? { verifyNativeRequest: config.verifyNativeRequest } : {}),
+    })
+
     let publishEvents: ((events: Parameters<CoordinationRuntime['publishEvents']>[0]) => void) | undefined
     const repository = new CoordinationRepository(db, (events) => publishEvents?.(events))
     const runtime = createCoordinationRuntime({
       repository,
+      decisionService,
       ...(config?.standaloneOwnerId ? { standaloneOwnerId: config.standaloneOwnerId } : {}),
       ...(config?.issueTaskGrant ? { issueTaskGrant: config.issueTaskGrant } : {}),
       ...(config?.revokeTaskGrant ? { revokeTaskGrant: config.revokeTaskGrant } : {}),
@@ -94,12 +115,16 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       disposers.push(accessService.register('view', runtime.viewProvider))
     }
 
+    const repoToClose = decisionRepo
     ctx.effect(() => () => {
       for (const dispose of disposers) dispose()
       runtime.dispose()
+      decisionService.dispose()
+      repoToClose.close()
       db.close()
     })
   } catch (err) {
+    decisionRepo?.close()
     db.close()
     throw err
   }

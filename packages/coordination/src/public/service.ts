@@ -25,12 +25,20 @@ import {
   type CoordinationRegistryMapV1,
   type CoordinationRegistryV1,
   type CoordinationSubscriptionV1,
+  type DecisionEventFilterV1,
+  type DecisionEventListenerV1,
+  type EscalationPolicyV1,
   type ReportId,
   type ReportingPolicyId,
   type ReportingPolicyV1,
   type TaskId,
 } from '@conductable/api-v1/coordination'
 import type { AuthorityPolicyV1, GrantId, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type {
+  DecisionCommandName,
+  DecisionQueryName,
+  DecisionServiceHandle,
+} from '../domain/decision-types.js'
 import {
   CoordinationRepository,
   type CoordinationOutboxRow,
@@ -85,6 +93,8 @@ export interface CoordinationRuntimeOptions {
   readonly deliverTaskReport?: DeliverTaskReportFn
   /** Optional callback to look up the current provider generation for a session on `startRun`/`retryAttempt`. */
   readonly getProviderGeneration?: (providerInstanceId: string) => number
+  /** Optional ADR-0011 Decision service composed into `BoundClientV1.coordination` and `register('escalationPolicy')`. */
+  readonly decisionService?: DecisionServiceHandle
 }
 
 /** Running coordination service bundle returned by `createCoordinationRuntime`. */
@@ -114,6 +124,20 @@ interface InFlightCommand {
   readonly digest: string
   readonly promise: Promise<ResultV1<unknown>>
 }
+
+const DECISION_QUERY_NAMES = new Set<string>([
+  'listPendingDecisions',
+  'getDecision',
+  'explainDecisionRoute',
+])
+
+const DECISION_COMMAND_NAMES = new Set<string>([
+  'requestDecision',
+  'respondDecision',
+  'escalateDecision',
+  'cancelDecision',
+  'reconcileDecision',
+])
 
 function toBoundaryFailure(err: unknown): ResultV1<never> {
   if (err instanceof CoordinationError) return fail(err.toV1())
@@ -193,17 +217,30 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
         }
       }
       if (kind === 'escalationPolicy') {
-        throw conductableError('UNSUPPORTED', 'escalationPolicy registration is not implemented in this slice')
+        if (!options.decisionService) {
+          throw conductableError('UNAVAILABLE', 'decision service is not configured')
+        }
+        return options.decisionService.registerPolicy(policy as EscalationPolicyV1)
       }
       throw conductableError('INVALID', `unsupported coordination registration kind: ${String(kind)}`)
     },
   }
 
-  const openBoundClient = (principal: AccessPrincipalV1): CoordinationClientV1 => ({
+  const openBoundClient = (principal: AccessPrincipalV1): CoordinationClientV1 => {
+    const decisionView = options.decisionService?.openView(principal)
+    return {
     query: async <K extends keyof CoordinationQueriesV1>(
       name: K,
       input: CoordinationQueriesV1[K]['input'],
     ): Promise<ResultV1<CoordinationQueriesV1[K]['output']>> => {
+      if (DECISION_QUERY_NAMES.has(String(name))) {
+        if (!decisionView) {
+          return fail(conductableError('UNAVAILABLE', 'decision service is not configured'))
+        }
+        return (await decisionView.query(name as DecisionQueryName, input as never)) as ResultV1<
+          CoordinationQueriesV1[K]['output']
+        >
+      }
       const valid = principal.check()
       if (!valid.ok) return valid
       const snapped = snapshotQueryInput(name, input)
@@ -221,6 +258,14 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       name: K,
       input: CoordinationCommandsV1[K]['input'],
     ): Promise<ResultV1<CoordinationCommandsV1[K]['output']>> => {
+      if (DECISION_COMMAND_NAMES.has(String(name))) {
+        if (!decisionView) {
+          return fail(conductableError('UNAVAILABLE', 'decision service is not configured'))
+        }
+        return (await decisionView.command(name as DecisionCommandName, input as never)) as ResultV1<
+          CoordinationCommandsV1[K]['output']
+        >
+      }
       const valid = principal.check()
       if (!valid.ok) return valid
       const snapped = snapshotCommandInput(name, input)
@@ -289,11 +334,12 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       }
     },
 
-    subscribeDecisions(): Disposer {
-      // Decision event streaming is implemented in the ADR-0011 decisions slice.
-      return () => undefined
+    subscribeDecisions(filter: DecisionEventFilterV1, listener: DecisionEventListenerV1): Disposer {
+      if (!decisionView) return () => undefined
+      return decisionView.subscribeDecisions(filter, listener)
     },
-  })
+    }
+  }
 
   const viewProvider: Extract<BoundViewProviderV1, { readonly kind: 'coordination' }> = {
     kind: 'coordination',
