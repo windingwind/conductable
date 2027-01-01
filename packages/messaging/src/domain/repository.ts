@@ -12,6 +12,7 @@ import {
   asCursor,
   canonicalJson,
   conductableError,
+  isConductableErrorV1,
   toIsoTimestamp,
   type ConductableErrorV1,
   type IdentityNamespace,
@@ -50,7 +51,7 @@ export interface ClaimedOutboxItem {
 
 /** Per-member settlement descriptor committed atomically inside `settleBatch`. */
 export type BatchSettlementEntry =
-  | { readonly kind: 'delivered'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly externalReceiptId?: string }
+  | { readonly kind: 'delivered'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly externalReceiptId?: string; readonly lastErrorJson?: string }
   | { readonly kind: 'in_doubt'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly reason: string; readonly detachFromBatchParent?: boolean }
   | { readonly kind: 'failed'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly retryable: boolean; readonly errorCode: string; readonly attempts: number; readonly maxAttempts: number; readonly retryDelayMs: number }
 
@@ -103,6 +104,14 @@ function rowToMessage(r: MessageRow): MessageRecordV1 {
 
 function parseLastError(raw: string | null): ConductableErrorV1 | undefined {
   if (raw === null) return undefined
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (isConductableErrorV1(parsed)) return parsed
+    } catch {
+      // Fall back to plain string error code for legacy rows.
+    }
+  }
   return conductableError('UNAVAILABLE', raw)
 }
 
@@ -448,6 +457,7 @@ export class MessagingRepository {
     endpointRef: string,
     externalReceiptId: string | undefined,
     ts: number,
+    lastErrorJson?: string,
   ): boolean {
     const emitted: RecordedInboxEvent[] = []
     const ok = withTransaction(this.db, () => {
@@ -456,8 +466,8 @@ export class MessagingRepository {
         .run(outboxId, expectedClaimedUntil)
       if (Number(outboxRes.changes) === 0) return false
       this.db
-        .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
-        .run(endpointRef, externalReceiptId ?? null, ts, deliveryId)
+        .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+        .run(endpointRef, externalReceiptId ?? null, lastErrorJson ?? null, ts, deliveryId)
       const delivery = this.deliveryStatus(deliveryId)
       const msg = delivery ? this.getMessage(delivery.messageId) : undefined
       if (delivery && msg) emitted.push(...this.recordDeliveredEvents(delivery, msg, ts))
@@ -490,8 +500,8 @@ export class MessagingRepository {
             .prepare('INSERT OR IGNORE INTO delivery_endpoints_sent (delivery_id, endpoint_key, sent_at) VALUES (?, ?, ?)')
             .run(entry.deliveryId, entry.endpointRef, ts)
           this.db
-            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
-            .run(entry.endpointRef, entry.externalReceiptId ?? null, ts, entry.deliveryId)
+            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .run(entry.endpointRef, entry.externalReceiptId ?? null, entry.lastErrorJson ?? null, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'done', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
           const delivery = this.deliveryStatus(entry.deliveryId)
           const msg = delivery ? this.getMessage(delivery.messageId) : undefined
@@ -640,6 +650,14 @@ export class MessagingRepository {
       .prepare('SELECT COUNT(*) AS cnt FROM wakeup_events WHERE participant_id = ? AND woken_at >= ?')
       .get(participantId, sinceTs) as { cnt: number }
     return row.cnt
+  }
+
+  /** Return earliest wakeup timestamp for `participantId` inside `[sinceTs, +inf)`, if any. */
+  earliestWakeTime(participantId: string, sinceTs: number): number | undefined {
+    const row = this.db
+      .prepare('SELECT MIN(woken_at) AS earliest FROM wakeup_events WHERE participant_id = ? AND woken_at >= ?')
+      .get(participantId, sinceTs) as { earliest: number | null }
+    return row.earliest ?? undefined
   }
 
   /** Return timestamp of most recent wakeup for `participantId`, if any. */

@@ -26,6 +26,7 @@ import {
 } from '@conductable/api-v1/common'
 import type {
   AckRequestV1,
+  DeliveryId,
   DeliveryQueryV1,
   EndpointAddressV1,
   EndpointCandidateV1,
@@ -85,6 +86,7 @@ export interface MessagingRuntimeOptions {
   readonly requireSenderRevalidation?: boolean
   readonly isTargetRunning?: TargetRunningProbe
   readonly onWorkQueued?: () => void
+  readonly onWakeupError?: (deliveryId: DeliveryId, error: ConductableErrorV1) => void
   readonly clock?: () => number
   readonly maxAttempts?: number
   readonly retryDelayMs?: number
@@ -488,6 +490,7 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
           },
         }),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),
+    ...(options.onWakeupError !== undefined ? { onWakeupError: options.onWakeupError } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
     ...(options.retryDelayMs !== undefined ? { retryDelayMs: options.retryDelayMs } : {}),

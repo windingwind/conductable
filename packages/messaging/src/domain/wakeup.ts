@@ -28,13 +28,15 @@ export interface WakeupDecisionInput {
   readonly enqueuedAt: number
   readonly lastWakeAt?: number
   readonly recentWakeCount: number
+  /** Timestamp of the earliest wake inside `[now - budgetWindowMs, now]`; used to compute `retryAfterMs`. */
+  readonly earliestWakeInWindow?: number
   readonly now: number
 }
 
 /** Discriminated wakeup decision returned by `decideWakeup`. */
 export type WakeupDecision =
   | { readonly kind: 'wake' }
-  | { readonly kind: 'queue_inbox'; readonly reason: string }
+  | { readonly kind: 'queue_inbox'; readonly reason: string; readonly retryAfterMs?: number }
   | { readonly kind: 'batch'; readonly deferUntil: number; readonly reason: string }
   | { readonly kind: 'suppress_loop'; readonly reason: string }
 
@@ -51,7 +53,15 @@ export function decideWakeup(input: WakeupDecisionInput): WakeupDecision {
     return { kind: 'queue_inbox', reason: 'target-running' }
   }
   if (input.recentWakeCount >= policy.perParticipantBudget) {
-    return { kind: 'queue_inbox', reason: 'wakeup-budget-exhausted' }
+    const retryAfterMs =
+      policy.perParticipantBudget > 0 && input.earliestWakeInWindow !== undefined
+        ? Math.max(0, input.earliestWakeInWindow + policy.budgetWindowMs - input.now)
+        : undefined
+    return {
+      kind: 'queue_inbox',
+      reason: 'wakeup-budget-exhausted',
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    }
   }
   if (input.lastWakeAt !== undefined && input.now - input.lastWakeAt < policy.cooldownMs) {
     return { kind: 'batch', deferUntil: input.lastWakeAt + policy.cooldownMs, reason: 'cooldown-active' }
