@@ -109,6 +109,7 @@ describe('L2(codex): real-DSH-host restart restores managed ownership and settle
       expect(err1, `Unexpected boot1 error: ${JSON.stringify(err1)}`).toBeUndefined()
       const ready = boot1Records.find((r) => r.event === 'codex-restart/boot1-ready')
       expect(ready?.['heldSendCount']).toBe(1)
+      expect(ready?.['inflightState']).toBe('dispatched')
     } finally {
       await boot1.shutdown()
     }
@@ -134,12 +135,22 @@ describe('L2(codex): real-DSH-host restart restores managed ownership and settle
       expect(done?.['nativeId']).toBe(done?.['expectedNativeId'])
       expect(done?.['ownership']).toBe('managed')
       expect(done?.['listedOwnership']).toBe('managed')
+      expect(done?.['sendAuthorized']).toBe(true)
+      expect(done?.['detachAuthorized']).toBe(true)
+      expect(done?.['resumeState']).toBe('completed')
+      expect(done?.['postSendState']).toBe('completed')
       expect(done?.['inflightStateAfterRestart']).toBe('in-doubt')
       expect(done?.['retryReplayed']).toBe(true)
       expect(done?.['retryState']).toBe('in-doubt')
-      expect(done?.['heldSendCountAfterRetry']).toBe(1)
+      expect(done?.['heldSendCountAfterSync']).toBe(1)
     } finally {
       await boot2.shutdown()
     }
+
+    // Re-read persisted fake state after boot2 shutdown to rule out any delayed async resend.
+    const finalFakeState = JSON.parse(readFileSync(fakeStatePath, 'utf8')) as {
+      heldSendCount: number
+    }
+    expect(finalFakeState.heldSendCount).toBe(1)
   }, 120_000)
 })
