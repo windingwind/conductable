@@ -2,7 +2,10 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    # integration/**: self-merges land there without a branch-protection "up to date" check (not
+    # available on this plan), so every new integration tip is re-tested as a whole.
+    # train/**: throwaway merge-train tips (tools/merge-pr): one combined tip per batch, tested once.
+    branches: [main, 'integration/**', 'train/**']
 
 permissions:
   contents: read
@@ -12,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
@@ -41,6 +46,8 @@ jobs:
         gate: [test:integration, test:contract, test:security, test:e2e:fake, test:compat]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
@@ -55,13 +62,48 @@ jobs:
   # L2 host tests (owner decision D300a): real pinned DSH CLI on the self-hosted macOS runner of this
   # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
   # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
-  host:
+  # Decides whether a PR needs the single self-hosted host runner. Per PR, host runs only for the
+  # real-host harness, provider-dsh, plugin wiring (each package's cordis.patch.yml / package.json) and
+  # shared build/suite inputs. Package *source* changes are host-tested on the batched merge-train tip
+  # (train/**) before merge and on the integration push after it: by design, so one host run covers a
+  # batch. This filter is a scheduling optimisation, not the host gate. Review starts on cloud jobs.
+  host-scope:
     if: github.event_name == 'pull_request'
-    # Per-PR group: a new push cancels only that PR's superseded host run. No shared group: a shared
-    # group keeps one pending job and cancels other PRs' queued runs; the single runner serializes jobs.
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HOST_PATHS: '^(tests/host/|tests/integration/support/|tests/probes/support/|packages/provider-dsh/|packages/[^/]+/(cordis\.patch\.yml|package\.json)$|scripts/with-host-lock\.mjs|scripts/run-suite\.mjs|scripts/lib/(host-lock|suite-runner)\.mjs|vitest\.config\.ts|tests/(suites|pending-gates)\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|tsconfig[^/]*\.json|\.node-version|\.github/workflows/)'
+        run: |
+          # --no-renames: a move out of a watched path must still report the watched (deleted) path.
+          changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
+          printf '%s\n' "$changed"
+          if printf '%s\n' "$changed" | grep -Eq "$HOST_PATHS"; then run=true; else run=false; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "host per PR: $run"
+
+  host:
+    needs: host-scope
+    # On PRs only when host-scope says so; always on integration and merge-train pushes. `!cancelled()`
+    # lets push runs proceed even though host-scope (PR-only) is skipped there.
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'pull_request' && needs.host-scope.outputs.run == 'true') ||
+        (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/integration/') || startsWith(github.ref, 'refs/heads/train/')))
+      )
+    # Per-PR (or per-integration-branch) group: a new push cancels only that PR's or branch's superseded
+    # host run. No shared group: a shared group keeps one pending job and cancels other PRs' queued
+    # runs; the single runner serializes jobs.
     runs-on: [self-hosted, dsh-host]
     concurrency:
-      group: host-pr-${{ github.event.pull_request.number }}
+      group: host-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     env:
       DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
@@ -87,10 +129,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: head
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: head/.node-version

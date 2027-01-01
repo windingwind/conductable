@@ -5,7 +5,7 @@
  * env allowlisting, reserved override rejection, secret-free error summaries, per-boot log
  * diffing, signal-during-grace handling, and child cleanup on log-read failures.
  */
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -166,7 +166,6 @@ describe('isolated DSH host support (deterministic)', () => {
     process.env.ANTHROPIC_AUTH_TOKEN = 'sentinel-anthropic-ambient'
     try {
       expect(getDshVersion(fakeCli)).toBe('0.4.1-alpha.1')
-      const { existsSync, readFileSync } = await import('node:fs')
       const seenHome = readFileSync(versionHomeFile, 'utf8').trim()
       expect(seenHome.startsWith(TMP_BASE)).toBe(true)
       expect(seenHome.startsWith(join(homedir(), '.dsh'))).toBe(false)
@@ -328,7 +327,6 @@ describe('isolated DSH host support (deterministic)', () => {
     hosts.push(host)
 
     await expect(host.boot()).rejects.toThrow('simulated EACCES reading startup log')
-    const { readFileSync } = await import('node:fs')
     const childPid = Number(readFileSync(pidFile, 'utf8').trim())
     expect(Number.isInteger(childPid)).toBe(true)
     expect(isPidAlive(childPid)).toBe(false)
@@ -447,5 +445,58 @@ describe('isolated DSH host support (deterministic)', () => {
     expect(failed.activation.ok).toBe(false)
     expect(failed.activation.exitCode).toBe(1)
     expect(failed.activation.startupLogs.map((l) => l.name)).toEqual(['startup-delayed.log'])
+  })
+
+  it('defaults DSH_TELEMETRY_DISABLED=1 and prepends a no-hmr patch unless enableHmr is true', async () => {
+    const dir = await makeTempDir('fake-no-hmr')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      const fs = require('node:fs')
+      const outPath = process.env.CAPTURE_FILE
+      const patchIdx = process.argv.indexOf('--patch')
+      const patchPath = patchIdx >= 0 ? process.argv[patchIdx + 1] : null
+      const patchBody = patchPath && fs.existsSync(patchPath) ? fs.readFileSync(patchPath, 'utf8') : null
+      fs.writeFileSync(outPath, JSON.stringify({
+        telemetry: process.env.DSH_TELEMETRY_DISABLED ?? null,
+        argv: process.argv.slice(2),
+        patchBody,
+      }))
+      process.stdout.write('dsh web: http://127.0.0.1:47777/?token=ok\\n')
+      setInterval(() => {}, 1000)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'no-hmr-defaults' })
+    hosts.push(host)
+
+    const defaultCapture = join(dir, 'default.json')
+    const bootedDefault = await host.boot({ extraEnv: { CAPTURE_FILE: defaultCapture } })
+    await bootedDefault.shutdown()
+    const def = JSON.parse(readFileSync(defaultCapture, 'utf8')) as {
+      telemetry: string | null
+      argv: string[]
+      patchBody: string | null
+    }
+    expect(def.telemetry).toBe('1')
+    expect(def.argv).toContain('--patch')
+    expect(def.patchBody).toContain('- id: hmr')
+    expect(def.patchBody).toContain('disabled: true')
+
+    const optOutCapture = join(dir, 'optout.json')
+    const bootedOptOut = await host.boot({
+      enableHmr: true,
+      extraEnv: { CAPTURE_FILE: optOutCapture, DSH_TELEMETRY_DISABLED: '0' },
+    })
+    await bootedOptOut.shutdown()
+    const opt = JSON.parse(readFileSync(optOutCapture, 'utf8')) as {
+      telemetry: string | null
+      argv: string[]
+      patchBody: string | null
+    }
+    expect(opt.telemetry).toBe('0')
+    expect(opt.argv).not.toContain('--patch')
+    expect(opt.patchBody).toBeNull()
   })
 })
