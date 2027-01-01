@@ -19,6 +19,15 @@ export interface LoopbackBroker {
   close(): Promise<void>
 }
 
+/** Typed error raised when a loopback broker request body exceeds `maxBodyBytes`. */
+class PayloadTooLargeError extends Error {
+  readonly conductableError = conductableError('INVALID', 'request body exceeds maximum allowed size')
+  constructor() {
+    super('request body exceeds maximum allowed size')
+    this.name = 'PayloadTooLargeError'
+  }
+}
+
 function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
@@ -31,7 +40,7 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> 
       if (totalBytes > maxBytes) {
         rejected = true
         req.resume()
-        reject(conductableError('INVALID', 'request body exceeds maximum allowed size'))
+        reject(new PayloadTooLargeError())
         return
       }
       chunks.push(buf)
@@ -89,23 +98,26 @@ export async function startLoopbackBroker(
       return
     }
     try {
-      const body = (await readJsonBody(req, maxBodyBytes)) as { tool?: unknown; args?: unknown }
-      if (typeof body?.tool !== 'string') {
-        writeJson(res, 400, fail(conductableError('INVALID', 'rpc body requires string tool name')))
-        return
-      }
       const auth = await access.authenticate({ kind: 'endpointBinding', ingressId, token })
       if (!auth.ok) {
         const status = auth.error.code === 'UNAVAILABLE' ? 503 : 403
         writeJson(res, status, auth)
         return
       }
+      const body = (await readJsonBody(req, maxBodyBytes)) as { tool?: unknown; args?: unknown }
+      if (typeof body?.tool !== 'string') {
+        writeJson(res, 400, fail(conductableError('INVALID', 'rpc body requires string tool name')))
+        return
+      }
       const result = await executeAgentTool(auth.value.messaging, body.tool, body.args ?? {})
       writeJson(res, result.ok ? 200 : 400, result)
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        writeJson(res, 413, fail(err.conductableError))
+        return
+      }
       const mapped = toConductableError(err)
-      const status = mapped.message.includes('maximum allowed size') ? 413 : 400
-      writeJson(res, status, fail(mapped))
+      writeJson(res, 400, fail(mapped))
     }
   })
 

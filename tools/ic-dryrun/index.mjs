@@ -10,6 +10,14 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
+import {
+  DIRECTIVE_10_JOINT_GATES,
+  evaluateJointGates,
+  parseVitestFileStats,
+  renderJointGateTable,
+} from './gates.mjs'
+
+export { DIRECTIVE_10_JOINT_GATES, evaluateJointGates, parseVitestFileStats, renderJointGateTable }
 
 /** Suites executed on the combined tree (never includes real-host suites). */
 export const IC_DRYRUN_CHECKS = [
@@ -272,6 +280,13 @@ export function fetchOpenPrs(repoRoot) {
  *     exitCode: number | null,
  *     failures: ReadonlyArray<{ file: string, testName: string, ownerLane: string }>,
  *   }>,
+ *   jointGates?: ReadonlyArray<{
+ *     id: string,
+ *     name: string,
+ *     status: 'PASS' | 'FAIL' | 'NOT_VERIFIED' | 'MISSING',
+ *     suites: readonly string[],
+ *     evidence: readonly string[],
+ *   }>,
  * }} data
  * @returns {string}
  */
@@ -320,6 +335,10 @@ export function renderDryRunReport(data) {
     }
   }
   lines.push('')
+
+  if (data.jointGates && data.jointGates.length > 0) {
+    lines.push(...renderJointGateTable(data.jointGates))
+  }
 
   // Per-lane summary for direct notification
   /** @type {Map<string, string[]>} */
@@ -375,6 +394,8 @@ export function renderDryRunReport(data) {
  *   installCommand?: readonly string[],
  *   skipInstall?: boolean,
  *   skipFetch?: boolean,
+ *   gates?: boolean,
+ *   jointGateSpecs?: typeof DIRECTIVE_10_JOINT_GATES,
  * }} opts
  */
 export function runIcDryRun(opts) {
@@ -421,6 +442,14 @@ export function runIcDryRun(opts) {
   let combinedHead = baseSha
   /** @type {string | null} */
   let installError = null
+  /** @type {Array<{ id: string, name: string, status: 'PASS' | 'FAIL' | 'NOT_VERIFIED' | 'MISSING', suites: string[], evidence: string[] }> | undefined} */
+  let jointGates = undefined
+  /** @type {Map<string, import('./gates.mjs').VitestFileStat>} */
+  const vitestFileStats = new Map()
+  /** @type {Set<string>} */
+  const executedSuites = new Set()
+  /** @type {Set<string>} */
+  const failedSuites = new Set()
 
   try {
     for (const pr of ordered) {
@@ -585,9 +614,17 @@ export function runIcDryRun(opts) {
       for (const check of checks) {
         const [cmd, ...args] = check.command
         const res = execCmd(cmd, args, { cwd: worktreeDir, env: checkEnv })
+        executedSuites.add(check.id)
+        if (check.vitestSuite) {
+          const reportPath = join(isolatedTmp, `vitest-${check.vitestSuite}.json`)
+          for (const [k, v] of parseVitestFileStats(reportPath, worktreeDir, check.id)) {
+            vitestFileStats.set(k, v)
+          }
+        }
         if (res.status === 0) {
           suites.push({ id: check.id, status: 'PASS', exitCode: 0, failures: [] })
         } else {
+          failedSuites.add(check.id)
           /** @type {Array<{ file: string, testName: string, ownerLane: string }>} */
           let failures = []
           if (check.vitestSuite) {
@@ -609,13 +646,23 @@ export function runIcDryRun(opts) {
         }
       }
     }
+
+    if (opts.gates) {
+      jointGates = evaluateJointGates({
+        worktreeDir,
+        fileStats: vitestFileStats,
+        executedSuites,
+        failedSuites,
+        ...(opts.jointGateSpecs ? { gates: opts.jointGateSpecs } : {}),
+      })
+    }
   } finally {
     execCmd('git', ['worktree', 'remove', '--force', worktreeDir], { cwd: repoRoot })
     rmSync(worktreeDir, { recursive: true, force: true })
     execCmd('git', ['worktree', 'prune'], { cwd: repoRoot })
   }
 
-  const reportData = { baseRef, baseSha, combinedHead, merges, suites }
+  const reportData = { baseRef, baseSha, combinedHead, merges, suites, ...(jointGates ? { jointGates } : {}) }
   const markdown = renderDryRunReport(reportData)
   mkdirSync(dirname(outputPath), { recursive: true })
   writeFileSync(outputPath, markdown, 'utf8')
