@@ -12,14 +12,17 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createLiveBatchAdapter, findHostSkippedReason, runBatchMergeTrain } from './batch.mjs'
 import { runForwardSyncCycle, runTrainDaemonCycle } from './daemon.mjs'
-import { checkLaneOwnership, checkStaticGuards, createLiveAdapter, evaluateChecks, M2_BASE, W2_BASE } from './index.mjs'
+import { checkLaneOwnership, checkStaticGuards, createLiveAdapter, evaluateChecks, evaluateVerdicts, M2_BASE, W2_BASE } from './index.mjs'
+import { evaluatePrLoop } from '../pr-loop/index.mjs'
 import {
+  applyReviewerOverrides,
   dequeuePr,
   enqueuePr,
   listQueuedEntries,
   orderQueuedEntries,
   readPriorityConfig,
   readPriorityList,
+  readReviewerOverrides,
   resolvePriorityFileForBase,
 } from './queue.mjs'
 
@@ -971,5 +974,265 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
     const cross = checkLaneOwnership('lane/L10-ui', ['packages/conductor/src/index.ts'])
     assert.equal(cross.ok, false)
     assert.deepEqual(cross.outOfScope, ['packages/conductor/src/index.ts'])
+
+    // docs/upstream-matrix.md allowed for provider lanes L2, L3, L4 only
+    assert.equal(checkLaneOwnership('lane/L2-codex-pin', ['docs/upstream-matrix.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L3-claude-pin', ['docs/upstream-matrix.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L4-dsh-pin', ['docs/upstream-matrix.md']).ok, true)
+    assert.equal(checkLaneOwnership('lane/L5-org', ['docs/upstream-matrix.md']).ok, false)
+    assert.equal(checkLaneOwnership('lane/L10-ui', ['docs/upstream-matrix.md']).ok, false)
+  })
+
+  it('parses coordinator reviewer-overrides.txt (ignoring malformed/unknown with warnings, substitution-only) and logs applied overrides in daemon cycle', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-train-rev-ov-'))
+    const lockDir = join(tmp, 'lock')
+    const offFile = join(tmp, 'OFF')
+    const logFile = join(tmp, 'train-daemon.log')
+    const overridesFile = join(tmp, 'reviewer-overrides.txt')
+    try {
+      writeFileSync(
+        overridesFile,
+        [
+          '# coordinator load-balancing overrides',
+          '130 replace=dsh-codex-review3 with=dsh-codex-review4',
+          'bad line without syntax',
+          '131 replace=dsh-codex-review3 with=unknown-reviewer',
+          '132 replace=dsh-codex-review3 with=',
+          '133 replace=dsh-codex-review3 with=dsh-codex-review3',
+          '134 replace=dsh-codex-review3 with=dsh-claude-review # would collapse [codex3, claude] -> [claude]',
+        ].join('\n'),
+      )
+
+      const parsed = readReviewerOverrides(overridesFile)
+      assert.equal(parsed.overrides.has(130), true)
+      assert.equal(parsed.overrides.has(131), false)
+      assert.equal(parsed.overrides.has(132), false)
+      assert.equal(parsed.overrides.has(133), false)
+      assert.equal(parsed.warnings.length, 4)
+      assert.match(parsed.warnings[0], /malformed/)
+      assert.match(parsed.warnings[1], /unknown reviewer handle/)
+      assert.match(parsed.warnings[2], /malformed/)
+      assert.match(parsed.warnings[3], /no-op/)
+
+      // Substitution-only: cannot collapse [dsh-codex-review3, dsh-claude-review] by replacing codex3 with already-required claude
+      const collapseAttempt = applyReviewerOverrides(
+        134,
+        ['dsh-codex-review3', 'dsh-claude-review'],
+        parsed.overrides,
+      )
+      assert.deepEqual(collapseAttempt.reviewers, ['dsh-claude-review', 'dsh-codex-review3'])
+      assert.equal(collapseAttempt.applied.length, 0)
+      assert.equal(collapseAttempt.warnings.length, 1)
+      assert.match(collapseAttempt.warnings[0], /would drop a required reviewer/)
+
+      // End-to-end daemon cycle: PR #130 touches examples/ (normally requires codex3),
+      // override substitutes codex4, PR approved by codex4 merges and logs appliedReviewerOverrides
+      enqueuePr({ prNumber: 130, baseBranch: W2_BASE, trainDir: tmp })
+      const pr130 = makeVerifyPr(130, {
+        baseRefName: W2_BASE,
+        headRefName: 'lane/L10-w2-examples',
+        files: ['examples/provider/src/index.ts'],
+      })
+      let baseTree = 'tree0'
+      const mergedCalls = []
+      const res = await runTrainDaemonCycle({
+        trainDir: tmp,
+        lockDir,
+        offFile,
+        logFile,
+        baseBranch: W2_BASE,
+        skipForwardSync: true,
+        ciPollMs: 10,
+        sleep: async () => {},
+        log: () => {},
+        adapterForBase: () => ({
+          listOpenPrNumbers: () => [],
+          fetch: () => {},
+          viewPr: () => pr130,
+          isAncestor: () => true,
+          getParents: () => [],
+          getRemergeDiff: () => '',
+          getBaseSha: () => 'sha0',
+          getBaseTreeSha: () => baseTree,
+          combineAndPush: ({ batchId, prs }) => ({
+            branchName: `train/${batchId}`,
+            combinedHead: 'head130',
+            treeSha: 'tree130',
+            prefixTrees: [{ number: 130, treeSha: 'tree130' }],
+            merged: prs,
+            conflicted: [],
+          }),
+          getTrainRunStatus: () => ({ state: 'passed' }),
+          deleteRemoteBranch: () => {},
+          mergePr: (n) => {
+            mergedCalls.push(n)
+            baseTree = 'tree130'
+          },
+          notifyLane: () => {},
+        }),
+      })
+      assert.equal(res.ok, true)
+      assert.deepEqual(mergedCalls, [130])
+      const logLines = readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l))
+      const batchLog = logLines.find((l) => l.action === 'batch')
+      assert.ok(batchLog)
+      assert.deepEqual(batchLog.appliedReviewerOverrides, [
+        { prNumber: 130, replace: 'dsh-codex-review3', with: 'dsh-codex-review4' },
+      ])
+
+      // Paired loop/train regression (Codex4 Major): reassignment after prior participation.
+      // PR #130 has a stale dsh-codex-review3 APPROVE on an older head and a current-head
+      // dsh-codex-review4 APPROVE -> both evaluatePrLoop and evaluateVerdicts MUST accept it,
+      // while an unresolved current-head REQUEST-CHANGES from dsh-codex-review3 still blocks.
+      const oldHead = '1111111000000000000000000000000000000000'
+      const curHead = '2222222000000000000000000000000000000000'
+      const reassignedPr = {
+        number: 130,
+        headRefName: 'lane/L10-w2-examples',
+        headRefOid: curHead,
+        mergeable: 'MERGEABLE',
+        files: ['examples/provider/src/index.ts'],
+        commits: [{ oid: curHead, committedDate: '2027-01-01T19:00:00Z' }],
+        checks: [
+          { name: 'verify', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2027-01-01T19:01:00Z' },
+          { name: 'host', status: 'COMPLETED', conclusion: 'SKIPPED', completedAt: '2027-01-01T19:01:00Z' },
+        ],
+        comments: [],
+        reviews: [
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: `VERDICT: APPROVE\nReviewer: dsh-codex-review3 at ${oldHead.slice(0, 7)}`,
+            commit: { oid: oldHead },
+            submittedAt: '2027-01-01T18:30:00Z',
+          },
+          {
+            author: { login: 'windingwind' },
+            state: 'COMMENTED',
+            body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+            commit: { oid: curHead },
+            submittedAt: '2027-01-01T19:02:00Z',
+          },
+        ],
+      }
+      const loopEval = evaluatePrLoop(
+        { prs: [reassignedPr], sessions: [], coordinatorSession: 'coord-session', ciHeld: false, basePushCi: null },
+        { lastSentAt: {} },
+        Date.parse('2027-01-01T19:05:00Z'),
+        30 * 60_000,
+        W2_BASE,
+        { reviewerOverrides: parsed.overrides },
+      )
+      assert.equal(loopEval.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 130), true)
+
+      const trainVerdict = evaluateVerdicts(reassignedPr, new Set([curHead]), {
+        reviewerOverrides: parsed.overrides,
+      })
+      assert.equal(trainVerdict.ok, true, trainVerdict.reason)
+      assert.deepEqual(trainVerdict.approvedReviewers, ['dsh-codex-review4'])
+
+      // Unresolved current-head REQUEST-CHANGES from replaced reviewer still blocks BOTH train and loop,
+      // even when review4 approved later (18:54 review3 REQ -> 18:55 review4 APPROVE) OR when a late
+      // review3 APPROVE arrives on an older non-carried head B (Codex4 Round-2 Majors 1 & 2)
+      const evalBoth = (reviews) => {
+        const candidate = { ...reassignedPr, reviews }
+        const loop = evaluatePrLoop(
+          { prs: [candidate], sessions: [], coordinatorSession: 'coord-session', ciHeld: false, basePushCi: null },
+          { lastSentAt: {} },
+          Date.parse('2027-01-01T19:05:00Z'),
+          30 * 60_000,
+          W2_BASE,
+          { reviewerOverrides: parsed.overrides },
+        )
+        const train = evaluateVerdicts(candidate, new Set([curHead]), { reviewerOverrides: parsed.overrides })
+        return {
+          loopEnqueues: loop.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 130),
+          train,
+        }
+      }
+
+      // Seq 1: review3 REQ on curHead at 18:54, review4 APPROVE on curHead at 18:55 -> BOTH block
+      const seq1 = evalBoth([
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:54:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:55:00Z',
+        },
+      ])
+      assert.equal(seq1.loopEnqueues, false)
+      assert.equal(seq1.train.ok, false)
+      assert.match(seq1.train.reason ?? '', /dsh-codex-review3:REQUEST-CHANGES/)
+
+      // Seq 2: review4 APPROVE on curHead at 18:55, review3 REQ on curHead at 18:56,
+      // late review3 APPROVE on older non-carried oldHead at 18:57 -> BOTH STILL BLOCK
+      const seq2 = evalBoth([
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:55:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:56:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review3 at ${oldHead.slice(0, 7)}`,
+          commit: { oid: oldHead },
+          submittedAt: '2027-01-01T18:57:00Z',
+        },
+      ])
+      assert.equal(seq2.loopEnqueues, false)
+      assert.equal(seq2.train.ok, false)
+      assert.match(seq2.train.reason ?? '', /dsh-codex-review3:REQUEST-CHANGES/)
+
+      // Seq 3: review4 APPROVE on curHead at 18:55, review3 REQ on curHead at 18:56,
+      // review3 clears with APPROVE on curHead at 18:57 -> BOTH ACCEPT
+      const seq3 = evalBoth([
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:55:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:56:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:57:00Z',
+        },
+      ])
+      assert.equal(seq3.loopEnqueues, true)
+      assert.equal(seq3.train.ok, true, seq3.train.reason)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })

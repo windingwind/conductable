@@ -66,6 +66,7 @@ export function apply(ctx) {
   const providerDshPath = process.env.CONDUCTABLE_PROVIDER_DSH_MODULE
   const agentToolsPath = process.env.CONDUCTABLE_AGENT_TOOLS_MODULE
   if (!tracePath || !artifactsPath || !ownerSecretPath || !providerDshPath || !agentToolsPath) {
+    // Deliberate no-op when this driver module is loaded outside the credential-isolation test harness.
     return
   }
 
@@ -340,7 +341,7 @@ export function apply(ctx) {
         try {
           d()
         } catch {
-          // ignore cleanup errors
+          // Best-effort teardown in finally (T-L7-03): continue releasing remaining Cordis disposers.
         }
       }
     }

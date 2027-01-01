@@ -8,7 +8,7 @@
  * isolated Codex App Server processes.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { nowIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
 import {
@@ -34,6 +34,10 @@ import {
   type ModelIdentity,
   type WrittenProbeEvidence,
 } from '../support/index.js'
+import {
+  buildIsolatedCodexEnv as buildAllowlistedCodexEnv,
+  isReadableDirectory,
+} from './codex-env-isolation.mjs'
 
 /**
  * Conventional location of the dedicated test Codex home, shown in NOT_VERIFIED reasons (never
@@ -105,20 +109,20 @@ function readGitCommit(): string {
   }
 }
 
-function readCodexVersion(): string | null {
+function readCodexVersion(env: NodeJS.ProcessEnv): string | null {
   try {
-    return execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim()
+    return execFileSync('codex', ['--version'], { encoding: 'utf8', env }).trim()
   } catch {
     return null
   }
 }
 
-/** Builds an isolated child environment pinned to `testCodexHome` without ambient API keys. */
-export function buildIsolatedCodexEnv(testCodexHome: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: testCodexHome }
-  delete env['OPENAI_API_KEY']
-  delete env['CODEX_API_KEY']
-  return env
+/** Builds a minimal allowlisted child environment pinned to `testCodexHome` without ambient `OPENAI_*`/`CODEX_*` overrides. */
+export function buildIsolatedCodexEnv(
+  testCodexHome: string,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return buildAllowlistedCodexEnv(testCodexHome, sourceEnv)
 }
 
 /** Formats a sanitized invocation command for evidence manifests without leaking host paths. */
@@ -129,9 +133,7 @@ export function formatProbeCommand(probeFile: string, testCodexHome: string | nu
 }
 
 /** Resolves an explicit `CONDUCTABLE_TEST_CODEX_HOME` via shared `tests/probes/support` isolation guards. */
-export function resolveDedicatedCodexHome(
-  rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
-): string | null {
+export function resolveDedicatedCodexHome(rawEnv: string | null | undefined): string | null {
   if (rawEnv === null || rawEnv === undefined) return null
   try {
     const res = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', {
@@ -146,23 +148,43 @@ export function resolveDedicatedCodexHome(
 
 /** Verifies dedicated `CONDUCTABLE_TEST_CODEX_HOME`, pinned Codex CLI version, and login state. */
 export function checkL3CodexPreflight(
-  rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
+  rawEnv?: string | null,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
 ): L3PreflightResult {
-  const versions: L3VersionInfo = {
+  const effectiveRaw = rawEnv === undefined ? sourceEnv['CONDUCTABLE_TEST_CODEX_HOME'] : rawEnv
+  const conductableCommit = readGitCommit()
+  const baseVersions: L3VersionInfo = {
     node: process.version,
-    codex: readCodexVersion(),
-    conductableCommit: readGitCommit(),
+    codex: null,
+    conductableCommit,
   }
 
-  const testCodexHome = resolveDedicatedCodexHome(rawEnv)
+  const testCodexHome = resolveDedicatedCodexHome(effectiveRaw)
   if (!testCodexHome) {
     return {
       ready: false,
       status: 'NOT_VERIFIED',
       testCodexHome: null,
       reason: `CONDUCTABLE_TEST_CODEX_HOME is unset or points to ~/.codex (expected ${DEFAULT_TEST_CODEX_HOME})`,
-      versions,
+      versions: baseVersions,
     }
+  }
+
+  if (!isReadableDirectory(testCodexHome)) {
+    return {
+      ready: false,
+      status: 'NOT_VERIFIED',
+      testCodexHome,
+      reason: `Dedicated test CODEX_HOME is missing, not a directory, or unreadable: ${testCodexHome}`,
+      versions: baseVersions,
+    }
+  }
+
+  const isolatedEnv = buildIsolatedCodexEnv(testCodexHome, sourceEnv)
+  const versions: L3VersionInfo = {
+    node: process.version,
+    codex: readCodexVersion(isolatedEnv),
+    conductableCommit,
   }
 
   if (versions.codex !== PINNED_CODEX_VERSION) {
@@ -175,18 +197,8 @@ export function checkL3CodexPreflight(
     }
   }
 
-  if (!existsSync(testCodexHome)) {
-    return {
-      ready: false,
-      status: 'NOT_VERIFIED',
-      testCodexHome,
-      reason: `Dedicated test CODEX_HOME does not exist yet: ${testCodexHome}`,
-      versions,
-    }
-  }
-
   const login = spawnSync('codex', ['login', 'status'], {
-    env: buildIsolatedCodexEnv(testCodexHome),
+    env: isolatedEnv,
     encoding: 'utf8',
   })
   const loginOutput = `${login.stdout ?? ''}${login.stderr ?? ''}`.trim()

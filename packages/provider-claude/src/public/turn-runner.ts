@@ -60,11 +60,32 @@ export async function runClaudeTurn(
   requireInit = false,
 ): Promise<void> {
   const turnGen = host.generation
-  const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
-  const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
-  if (!isCurrent()) return
   let handle: ClaudeTurnHandle | null = null
   let sawMatchingInit = false
+  let initSettled = false
+  let resolveInit!: (initialized: boolean) => void
+  const initPromise = new Promise<boolean>((resolve) => {
+    resolveInit = (initialized: boolean) => {
+      if (initSettled) return
+      initSettled = true
+      if (record.resolveActiveTurnInit === resolveInit) {
+        record.resolveActiveTurnInit = null
+      }
+      resolve(initialized)
+    }
+  })
+  // Install the init gate BEFORE beginTurnExecution publishes `session.observed (running)` so
+  // synchronous subscriber-triggered interrupts wait for matching SDK init instead of failing.
+  record.activeTurnInitialized = false
+  record.activeTurnInitPromise = initPromise
+  record.resolveActiveTurnInit = resolveInit
+
+  const execution = beginTurnExecution(host, record, turnGen, requestId, prompt)
+  const isCurrent = () => host.isCurrentTurn(record, turnGen, execution)
+  if (!isCurrent()) {
+    resolveInit(false)
+    return
+  }
 
   try {
     handle = startTransportTurn(host, record, turnGen, execution, prompt, toolAttachment)
@@ -76,7 +97,11 @@ export async function runClaudeTurn(
       if (!isCurrent()) return
       if (event.kind === 'result') sawTerminalResult = true
       outcome = applyStreamEvent(host, record, turnGen, execution, event, outcome)
-      if (event.kind === 'init') sawMatchingInit = true
+      if (event.kind === 'init') {
+        sawMatchingInit = true
+        record.activeTurnInitialized = true
+        resolveInit(true)
+      }
     }
     if (!claimTurnSettlement(host, record, turnGen, execution, requestId, handle)) return
     settleTurnStreamEnd(
@@ -94,6 +119,7 @@ export async function runClaudeTurn(
     handleTurnFailure(host, record, execution, requestId, !requireInit || sawMatchingInit, err)
     host.emitObserved(record, 'native-event')
   } finally {
+    resolveInit(false)
     handle?.close()
     if (isCurrent()) {
       clearTurnState(record, execution, requestId, handle)
@@ -122,7 +148,13 @@ function clearTurnState(
   requestId: RequestId,
   handle: ClaudeTurnHandle | null,
 ): void {
-  if (record.activeTurn === handle) record.activeTurn = null
+  if (record.activeTurn === handle) {
+    record.activeTurn = null
+    record.activeTurnInitialized = false
+    record.resolveActiveTurnInit?.(false)
+    record.activeTurnInitPromise = null
+    record.resolveActiveTurnInit = null
+  }
   if (record.execution === execution) record.execution = null
   if (record.activeRequestId === requestId) record.activeRequestId = null
   record.activity = 'idle'

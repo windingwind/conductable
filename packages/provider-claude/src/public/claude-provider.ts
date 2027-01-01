@@ -236,6 +236,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
       {
         connectivity: this.connectivity,
         gate: this.gate,
+        initTimeoutMs: this.config.initTimeoutMs,
         emit: (payload, source) => this.emit(payload, source),
         emitObserved: (rec, source) => this.emitObserved(rec, source),
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
@@ -506,6 +507,10 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         record.activeTurn.close()
         record.activeTurn = null
       }
+      record.activeTurnInitialized = false
+      record.resolveActiveTurnInit?.(false)
+      record.activeTurnInitPromise = null
+      record.resolveActiveTurnInit = null
       record.execution = null
       record.activeRequestId = null
       record.activity = 'idle'

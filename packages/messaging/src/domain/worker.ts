@@ -33,6 +33,11 @@ export type EndpointCandidateResolver = (
   message: MessageRecordV1,
 ) => readonly EndpointCandidateV1[] | undefined | Promise<readonly EndpointCandidateV1[] | undefined>
 
+/** Fallback ordered-candidate resolver used when no `endpointPolicy` is registered. */
+export type DefaultEndpointCandidateResolver = (
+  participantId: string,
+) => readonly EndpointCandidateV1[] | Promise<readonly EndpointCandidateV1[]>
+
 /**
  * Point-of-use synchronous batch sender-authority snapshot immediately before external dispatch (ADR-0012 §1).
  * Evaluates all `messages` in one atomic snapshot and returns the `ReadonlySet<MessageId>` of authorized messages;
@@ -49,6 +54,7 @@ export interface DeliveryWorkerOptions {
   readonly getTransport: (providerId: EndpointProviderId) => EndpointTransportV1 | undefined
   readonly getWakeupPolicy: () => WakeupPolicyV1
   readonly resolveAddress?: EndpointAddressResolver
+  readonly resolveDefaultCandidates?: DefaultEndpointCandidateResolver
   readonly resolveCandidates?: EndpointCandidateResolver
   readonly revalidateSender?: SenderRevalidator
   readonly isTargetRunning?: TargetRunningProbe
@@ -94,7 +100,7 @@ export function parseEndpointKey(raw: string | undefined): EndpointAddressV1 | u
 }
 
 function routeKeyOf(candidates: readonly EndpointCandidateV1[]): string {
-  return JSON.stringify(candidates.map(c => c.address))
+  return JSON.stringify(candidates.map(c => ({ endpointRef: c.endpointRef, address: c.address })))
 }
 
 function indexMemberReceipts(receipts: readonly MemberReceiptV1[]): Map<DeliveryId, DeliveryReceiptV1> {
@@ -120,6 +126,7 @@ export class DeliveryWorker {
   private readonly getTransport: (providerId: EndpointProviderId) => EndpointTransportV1 | undefined
   private readonly getWakeupPolicy: () => WakeupPolicyV1
   private readonly resolveAddress: EndpointAddressResolver
+  private readonly resolveDefaultCandidates?: DefaultEndpointCandidateResolver
   private readonly resolveCandidates?: EndpointCandidateResolver
   private readonly revalidateSender?: SenderRevalidator
   private readonly isTargetRunning: TargetRunningProbe
@@ -135,6 +142,7 @@ export class DeliveryWorker {
     this.getTransport = options.getTransport
     this.getWakeupPolicy = options.getWakeupPolicy
     this.resolveAddress = options.resolveAddress ?? (() => undefined)
+    if (options.resolveDefaultCandidates !== undefined) this.resolveDefaultCandidates = options.resolveDefaultCandidates
     if (options.resolveCandidates !== undefined) this.resolveCandidates = options.resolveCandidates
     if (options.revalidateSender !== undefined) this.revalidateSender = options.revalidateSender
     this.isTargetRunning = options.isTargetRunning ?? (() => false)
@@ -188,6 +196,9 @@ export class DeliveryWorker {
   ): Promise<{ readonly fromPolicy: boolean; readonly candidates: readonly EndpointCandidateV1[] }> {
     const policyCandidates = this.resolveCandidates ? await this.resolveCandidates(message) : undefined
     if (policyCandidates !== undefined) return { fromPolicy: true, candidates: policyCandidates }
+    if (this.resolveDefaultCandidates) {
+      return { fromPolicy: false, candidates: await this.resolveDefaultCandidates(message.to) }
+    }
     const single = await this.resolveAddress(message.to)
     return { fromPolicy: false, candidates: single ? [{ endpointRef: encodeEndpointKey(single), address: single }] : [] }
   }
@@ -235,6 +246,22 @@ export class DeliveryWorker {
         compatiblePeers.push(peer)
       } else {
         this.repository.deferOutbox(peer.delivery.id, peer.outboxId, ts, ts)
+      }
+    }
+
+    // If we awaited batch peer route resolution, refresh the primary route before external I/O so a
+    // binding revoked while awaiting peers cannot still receive the initial attempt (ADR-0013).
+    if (peers.length > 0) {
+      const refreshedPrimary = await this.resolveOrderedCandidates(primary.message)
+      if (
+        refreshedPrimary.fromPolicy !== fromPolicy ||
+        routeKeyOf(refreshedPrimary.candidates) !== primaryRouteKey
+      ) {
+        this.repository.deferOutbox(primary.delivery.id, primary.outboxId, ts, ts)
+        for (const peer of compatiblePeers) {
+          this.repository.deferOutbox(peer.delivery.id, peer.outboxId, ts, ts)
+        }
+        return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'route-changed' }
       }
     }
 
@@ -311,6 +338,19 @@ export class DeliveryWorker {
       if (attemptsMade === 0) {
         transport = firstTransport
       } else {
+        // Refresh active candidates after the primary returns so a backup revoked mid-flight is never called (ADR-0013).
+        let stillActive = false
+        try {
+          const refreshed = await this.resolveOrderedCandidates(primaryItem.message)
+          const candKey = encodeEndpointKey(candidate.address)
+          stillActive = refreshed.candidates.some(
+            c => c.endpointRef === candidate.endpointRef && encodeEndpointKey(c.address) === candKey,
+          )
+        } catch {
+          stillActive = false
+        }
+        if (!stillActive) continue
+
         const failoverTs = this.now()
         // Revalidate synchronously BEFORE reading current backup transport registration.
         activeItems = this.filterAuthorizedItems(activeItems, failoverTs)

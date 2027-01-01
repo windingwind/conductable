@@ -195,6 +195,15 @@ function waitForProviderEvent(provider, kind, predicate = () => true, timeoutMs 
   })
 }
 
+async function waitForCondition(predicate, timeoutMs = 15_000, pollMs = 30) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise((r) => setTimeout(r, pollMs))
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
+}
+
 async function runRec01Boot1(ctx, provider, svc, script, statePath, tracePath) {
   const { access, tokens } = svc
   const created = await provider.create({
@@ -474,10 +483,12 @@ async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
   }), 'rec02 bind p_target')
 
   // Register an external endpoint provider that performs 1 side effect and crashes before acking.
+  let deliverEntered = false
   const disposeEp = registry.register('endpoint', endpointTransport('mockext', () => {
     const st = readState(statePath)
     st.externalDeliveries = (st.externalDeliveries ?? 0) + 1
     writeState(statePath, st)
+    deliverEntered = true
     throw new Error('simulated transport drop after remote accept')
   }))
 
@@ -491,7 +502,8 @@ async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
     content: [{ kind: 'text', text: 'uncertain external delivery' }],
     delivery: 'wake',
   }), 'rec02 send wake')
-  await new Promise((r) => setTimeout(r, 250))
+  await waitForCondition(() => deliverEntered)
+  await waitForCondition(async () => (await deliveryState(agent, sent.deliveryId, 'rec02 delivery before crash')) === 'IN_DOUBT')
   disposeEp()
 
   const deliveryBeforeCrash = await deliveryState(agent, sent.deliveryId, 'rec02 delivery before crash')
