@@ -392,4 +392,60 @@ describe('isolated DSH host support (deterministic)', () => {
     ]
     expect(hasFreshRecallReply(beforeCount, afterFreshReply, 'CWDEADBEEF')).toBe(true)
   })
+
+  it('escalates a slow first SIGTERM to a second SIGTERM force-exit before SIGKILL', async () => {
+    const dir = await makeTempDir('fake-second-sigterm')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      let termCount = 0
+      process.on('SIGTERM', () => {
+        termCount += 1
+        if (termCount >= 2) process.exit(0)
+      })
+      process.stdout.write('dsh web: http://127.0.0.1:48888/?token=ok\\n')
+      setInterval(() => {}, 1000)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'second-sigterm' })
+    hosts.push(host)
+
+    const booted = await host.boot()
+    const exit = await booted.shutdown({ timeoutMs: 200 })
+    expect(exit).toMatchObject({ exitCode: 0, signal: null, phase: 'second-signal' })
+    expect(exit.elapsedMs).toBeGreaterThanOrEqual(150)
+    expect(booted.isRunning()).toBe(false)
+  })
+
+  it('waits for a delayed fatal exit when expectExit is true and collects startup logs', async () => {
+    const dir = await makeTempDir('fake-delayed-fatal')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      const fs = require('node:fs')
+      const path = require('node:path')
+      setTimeout(() => {
+        const logsDir = path.join(process.env.DSH_HOME, 'logs')
+        fs.mkdirSync(logsDir, { recursive: true })
+        fs.writeFileSync(path.join(logsDir, 'startup-delayed.log'), 'fatal webserver port invalid\\n')
+        process.exit(1)
+      }, 250)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'delayed-fatal' })
+    hosts.push(host)
+
+    const failed = await host.boot({
+      allowActivationFailure: true,
+      expectExit: true,
+      timeoutMs: 5_000,
+    })
+    expect(failed.activation.ok).toBe(false)
+    expect(failed.activation.exitCode).toBe(1)
+    expect(failed.activation.startupLogs.map((l) => l.name)).toEqual(['startup-delayed.log'])
+  })
 })
