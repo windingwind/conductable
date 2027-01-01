@@ -660,4 +660,52 @@ process.exit(1)
       rmSync(tmp, { recursive: true, force: true })
     }
   })
+
+  it('aligns COMP-01..03 criteria with their actual producers, lists companion same-commit runs, and sanitizes internal ownership phrases', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-comp-map-'))
+    const evDir = join(tmp, 'artifacts/evidence')
+    try {
+      seedMiniRepo(tmp)
+      writeFileSync(
+        join(tmp, 'requirements/R07.yaml'),
+        'id: R07\ntitle: "Compatibility"\nacceptance_tests: [COMP-01, COMP-02, COMP-03]\n',
+      )
+      writeFileSync(
+        join(tmp, 'docs/assumptions/L5.md'),
+        '# L5\n\n## Trade-offs\n\n| ID | Trade-off | Alternative rejected |\n| --- | --- | --- |\n| T-L5-04 | Scoped grant check. | Editing tests outside L5 ownership in a cleanup PR; tracked for next update. |\n',
+      )
+      const sha = 'c3054d7f3c10592a0f021cb4dd908a0cd6dddaf6'
+      const writeM = (testId, runId, status, mode, command, notes) => {
+        mkdirSync(join(evDir, testId, runId), { recursive: true })
+        writeFileSync(
+          join(evDir, testId, runId, 'manifest.json'),
+          JSON.stringify({
+            requirement: testId.startsWith('PROV') ? 'R01' : 'R07',
+            test: testId,
+            status,
+            mode,
+            command,
+            notes,
+            conductableCommit: sha,
+            versions: { node: '24.21.0' },
+          }),
+        )
+      }
+      writeM('COMP-01', '2027-01-01T19-33-50Z', 'NOT_VERIFIED', 'deterministic', 'corepack pnpm test:compat', 'Frozen-RC baseline pending.')
+      writeM('COMP-02', '2027-01-01T19-33-51Z', 'PASS', 'deterministic', 'corepack pnpm test:compat', 'Browser safety passed.')
+      writeM('COMP-03', '2027-01-01T19-33-48Z', 'PASS', 'deterministic', 'corepack pnpm test:compat', 'Host support matrix passed.')
+      writeM('PROV-02', '2027-01-01T19-35-42Z', 'PASS', 'real', 'pnpm test:smoke:codex', 'Codex smoke')
+      writeM('PROV-02', '2027-01-01T19-40-25Z-l3-approval-binding', 'PASS', 'real', 'pnpm test:probes', 'Codex approval')
+      writeM('PROV-02', '2027-01-01T19-40-43Z-l3-interrupt-resume', 'PASS', 'real', 'pnpm test:probes', 'Codex interrupt')
+
+      const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
+      assert.match(res.markdown, /Frozen-RC consumer compatibility.*`COMP-01`.*`M2: NOT_VERIFIED`/)
+      assert.match(res.markdown, /browser safety, declaration portability, and deep-import rejection.*`COMP-02`.*`M2: PASS`/)
+      assert.match(res.markdown, /Host support matrix alignment.*tests\/contracts\/session\.contract\.test\.ts.*`COMP-03`.*`M2: PASS`/)
+      assert.match(res.markdown, /`PROV-02`.*companion runs: `2027-01-01T19-35-42Z`, `2027-01-01T19-40-25Z-l3-approval-binding`/)
+      assert.doesNotMatch(res.markdown, /outside L5 ownership/i)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
 })

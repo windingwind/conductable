@@ -200,21 +200,22 @@ export const ACCEPTANCE_TEST_META = {
     defaultReason: 'examples/custom-client scaffold in M2',
   },
   'COMP-01': {
-    criterion: 'Host support matrix and api-v1 public/browser consumer compatibility gate',
+    criterion: 'Frozen-RC consumer compatibility against packed @conductable/api-v1 tarball (without recompilation)',
     command: 'pnpm test:compat',
     scope: 'm2',
     requiredMode: 'any',
     defaultReason: 'pending evidence manifest (L6)',
   },
   'COMP-02': {
-    criterion: 'Frozen RC tarball compatibility without recompilation',
+    criterion: 'Public @conductable/api-v1 browser safety, declaration portability, and deep-import rejection',
     command: 'pnpm test:compat',
-    scope: 'wave2',
+    scope: 'm2',
     requiredMode: 'any',
-    defaultReason: 'awaiting first frozen RC candidate tarballs (R1 gate)',
+    defaultReason: 'pending evidence manifest (L6)',
   },
   'COMP-03': {
-    criterion: 'API-range negotiation rejects incompatible versions cleanly',
+    criterion:
+      'Host support matrix alignment and structured UNSUPPORTED refusal of unsupported host/runtime versions (provider apiRange refusal verified in pnpm test:contract, tests/contracts/session.contract.test.ts)',
     command: 'pnpm test:compat',
     scope: 'm2',
     requiredMode: 'any',
@@ -339,6 +340,8 @@ export function sanitizePublicText(text) {
     .replace(/\bforbidden by directive\s*§\s*\d+/gi, 'forbidden by project evidence policy')
     .replace(/\bdirective\s*§\s*\d+/gi, 'project policy')
     .replace(/\bPROCESS\.md\s*§?\s*\d*/g, 'owner decision D303')
+    .replace(/\boutside\s+L\d+\s+ownership\s+in\s+a\s+cleanup\s+PR\b/gi, 'outside package scope in a follow-up PR')
+    .replace(/\boutside\s+L\d+\s+ownership\b/gi, 'outside package scope')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -575,10 +578,47 @@ export function countEvidenceStatusesInMarkdown(markdown) {
  * @param {string} candidateSha
  * @returns {string[]}
  */
+/**
+ * Returns other passing run IDs under `<evidenceDir>/<testId>/` matching `acceptedShas`
+ * and `requiredMode`, excluding `latestRun`, so multi-manifest gates (e.g. smoke + probes)
+ * cite all same-commit runs.
+ * @param {string} evidenceDir
+ * @param {string} testId
+ * @param {string} latestRun
+ * @param {readonly string[]} acceptedShas
+ * @param {'real' | 'any'} requiredMode
+ * @returns {string[]}
+ */
+function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, requiredMode) {
+  const dir = join(evidenceDir, testId)
+  if (!existsSync(dir)) return []
+  const runs = readdirSync(dir)
+    .filter((name) => name !== latestRun)
+    .toSorted()
+  const companions = []
+  for (const run of runs) {
+    const manifestPath = join(dir, run, 'manifest.json')
+    if (!existsSync(manifestPath)) continue
+    try {
+      const m = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      if (String(m?.status ?? '').toUpperCase() !== 'PASS') continue
+      const commit = String(m?.conductableCommit ?? '')
+      if (!commitsMatchAnyCandidate(commit, acceptedShas)) continue
+      const mode = String(m?.mode ?? '')
+      if (requiredMode === 'real' && !REAL_MODES.has(mode)) continue
+      companions.push(run)
+    } catch {
+      // Ignore malformed companion manifests
+    }
+  }
+  return companions
+}
+
 export function collectAcceptedCandidateShas(adapter, candidateSha) {
   const accepted = [candidateSha]
   if (!candidateSha || candidateSha === 'unknown') return accepted
   const EVIDENCE_ONLY_FILES = new Set(['docs/delivery/M2-evidence.md', 'docs/delivery/evidence-index.md'])
+  const isDeliveryOnlyFile = (f) => EVIDENCE_ONLY_FILES.has(f) || f.startsWith('tools/ic-build/')
   if (typeof adapter?.getParents === 'function' && typeof adapter?.listChangedFiles === 'function') {
     let cursor = candidateSha
     for (let depth = 0; depth < 3; depth += 1) {
@@ -586,7 +626,7 @@ export function collectAcceptedCandidateShas(adapter, candidateSha) {
       if (parents.length !== 1 || !parents[0]) break
       const parentSha = parents[0]
       const changed = adapter.listChangedFiles(parentSha, cursor)
-      if (!changed || changed.length === 0 || !changed.every((f) => EVIDENCE_ONLY_FILES.has(f))) break
+      if (!changed || changed.length === 0 || !changed.every(isDeliveryOnlyFile)) break
       accepted.push(parentSha)
       cursor = parentSha
     }
@@ -688,7 +728,12 @@ export function generateM2Evidence({
           note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} does not satisfy real-harness requirement`
         } else {
           rowStatus = 'M2: PASS'
-          note = `run \`${escapeCell(evidence.latestRun)}\` (${escapeCell(manifestCommit.slice(0, 7))}, mode=${escapeCell(manifestMode)})`
+          const companions = listCompanionPassingRuns(evidenceDir, testId, evidence.latestRun, acceptedShas, meta.requiredMode)
+          const companionNote =
+            companions.length > 0
+              ? `; companion runs: ${companions.map((c) => `\`${escapeCell(c)}\``).join(', ')}`
+              : ''
+          note = `run \`${escapeCell(evidence.latestRun)}\` (${escapeCell(manifestCommit.slice(0, 7))}, mode=${escapeCell(manifestMode)})${companionNote}`
         }
       } else if (evidence) {
         const reasonText = details?.reason ?? meta.defaultReason
