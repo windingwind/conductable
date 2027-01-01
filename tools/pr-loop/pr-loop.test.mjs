@@ -2638,8 +2638,9 @@ process.exit(1)
       writeFileSync(
         overridesFile,
         [
-          '# load-balancing override for #130',
+          '# load-balancing override for #130 and #135',
           '130 replace=dsh-codex-review3 with=dsh-codex-review4',
+          '135 replace=dsh-codex-review3 with=dsh-codex-review2',
           'not-valid',
           '131 replace=dsh-codex-review3 with=fake-bot',
         ].join('\n'),
@@ -2648,6 +2649,7 @@ process.exit(1)
       const parsed = readReviewerOverrides(overridesFile)
       assert.equal(parsed.warnings.length, 2)
       assert.equal(parsed.overrides.has(130), true)
+      assert.equal(parsed.overrides.has(135), true)
       assert.equal(parsed.overrides.has(131), false)
 
       // Substitution-only guard

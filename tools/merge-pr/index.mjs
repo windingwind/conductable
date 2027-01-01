@@ -68,7 +68,7 @@ const NEED_LINE_RE = /^\s*NEED:/m
 const EXEC_TIMEOUT_MS = 30_000
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
-const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLES = ['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i

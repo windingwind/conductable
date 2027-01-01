@@ -117,7 +117,7 @@ export function mapBranchToLaneSession(branchName) {
   return match ? `dsh-gem-${match[1]}` : null
 }
 
-const KNOWN_REVIEWER_HANDLES = new Set(['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review'])
+const KNOWN_REVIEWER_HANDLES = new Set(['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review'])
 const OVERRIDE_LINE_RE = /^#?(\d+)\s+replace=([^\s#]+)\s+with=([^\s#]+)$/
 
 /**
@@ -219,7 +219,11 @@ export function selectApplicableReviewers(files, requestedCodexReviewer = null) 
   const hasCodex4Path = files.some((f) => CODEX4_PATH_RE.test(f))
   const hasClaudePath = files.some((f) => CLAUDE_PATH_RE.test(f))
 
-  if (requestedCodexReviewer === 'dsh-codex-review3' || requestedCodexReviewer === 'dsh-codex-review4') {
+  if (
+    requestedCodexReviewer === 'dsh-codex-review2' ||
+    requestedCodexReviewer === 'dsh-codex-review3' ||
+    requestedCodexReviewer === 'dsh-codex-review4'
+  ) {
     reviewers.add(requestedCodexReviewer)
   } else if (hasCodex3Path) {
     reviewers.add('dsh-codex-review3')
@@ -270,7 +274,7 @@ export function classifyCommentVerdict(comment) {
 }
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
-const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLES = ['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i

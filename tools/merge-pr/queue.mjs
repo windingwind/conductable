@@ -22,7 +22,7 @@ export const DEFAULT_TRAIN_LOG_FILE = join(DEFAULT_TRAIN_DATA_DIR, 'train-daemon
 export const DEFAULT_PRIORITY_FILE = join(DEFAULT_TRAIN_DATA_DIR, 'priority.txt')
 export const DEFAULT_REVIEWER_OVERRIDES_FILE = join(DEFAULT_TRAIN_DATA_DIR, 'reviewer-overrides.txt')
 
-const KNOWN_REVIEWER_HANDLES = new Set(['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review'])
+const KNOWN_REVIEWER_HANDLES = new Set(['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review'])
 const OVERRIDE_LINE_RE = /^#?(\d+)\s+replace=([^\s#]+)\s+with=([^\s#]+)$/
 
 const ENTRY_KIND = 'conductable-merge-train-entry/v1'
