@@ -377,7 +377,7 @@ export const ACCEPTANCE_TEST_META = {
     defaultReason: 'examples/custom-client scaffold in M2',
   },
   'COMP-01': {
-    criterion: 'Host support matrix and api-v1 public/browser consumer compatibility gate',
+    criterion: 'Host support matrix alignment',
     command: 'pnpm test:compat',
     scope: 'm2',
     allowedModes: DETERMINISTIC_MODES,

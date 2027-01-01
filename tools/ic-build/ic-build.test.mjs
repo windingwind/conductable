@@ -824,7 +824,8 @@ process.exit(1)
       assert.match(res.markdown, /\| `REC-01` \| .* \| `M2: NOT_VERIFIED` \| Verified test-harness SQLite file copy \(product backup path unverified\) before restart\. \|/)
 
       // COMP-01 passes from host support matrix proof (COMP-03) independently of frozen status; COMP-03 host-only stays NOT_VERIFIED
-      assert.match(res.markdown, /Host support matrix and api-v1 public\/browser consumer compatibility gate \| `COMP-01` \| .*COMP-03.* \| `M2: PASS` \|/)
+      assert.match(res.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*COMP-03.* \| `M2: PASS` \|/)
+      assert.doesNotMatch(res.markdown, /\| `COMP-01` \|.*browser/i)
       assert.match(res.markdown, /Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .* \| `Out of M2 scope \(wave 2\)` \|/)
       assert.match(res.markdown, /API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .* \| `M2: NOT_VERIFIED` \| proven: none; missing: incompatible apiRange negotiation refusal/)
       assert.doesNotMatch(res.markdown, /session\.contract\.test\.ts/)
@@ -904,6 +905,46 @@ process.exit(1)
       assert.match(negRes.markdown, /\| `COMP-03` \| .* \| `M2: PASS` \|/)
       assert.match(negRes.markdown, /\| `PROV-02` \| .* \| `M2: NOT_VERIFIED` \| proven: session lifecycle \(create, detach\/resume, interrupt\); missing: active tool communications, approval round trip, native session history\/restart persistence \|/)
       assert.match(negRes.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| .*missing: IN_DOUBT side-effect count on SIGKILL crash \|/)
+
+      // Failing-browser negative control: COMP-02 FAIL + full host matrix COMP-03 PASS ->
+      // COMP-01 counted row claims ONLY host support matrix alignment (never browser), while supplementary browser row is NOT_VERIFIED (status=FAIL)
+      const evFailBrowser = join(tmp, 'artifacts/evidence-fail-browser')
+      const writeFb = (testId, runId, extra) => {
+        mkdirSync(join(evFailBrowser, testId, runId), { recursive: true })
+        writeFileSync(
+          join(evFailBrowser, testId, runId, 'manifest.json'),
+          JSON.stringify({
+            requirement: 'R07',
+            test: testId,
+            status: 'PASS',
+            mode: 'deterministic',
+            command: 'corepack pnpm test:compat',
+            conductableCommit: sha,
+            gitDirty: false,
+            versions: { node: '24.21.0' },
+            ...extra,
+          }),
+        )
+      }
+      writeFb('COMP-02', '2027-01-01T19-33-51Z', { status: 'FAIL', actual: { passedCases: 1, expectedCases: 2 } })
+      writeFb('COMP-03', '2027-01-01T19-33-48Z', {
+        actual: {
+          passedCases: 15,
+          dshCliChecked: true,
+          detectedDshCliVersion: '0.4.1-alpha.1',
+          detectedCordisVersion: '4.3.1-alpha.1',
+        },
+      })
+      const fbRes = generateM2Evidence({ repoRoot: tmp, evidenceDir: evFailBrowser, candidateSha: sha })
+      assert.match(fbRes.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*COMP-03.* \| `M2: PASS` \|/)
+      assert.match(fbRes.markdown, /Public `@conductable\/api-v1` browser safety and declaration portability \| .*COMP-02.* \| `Supplementary: NOT_VERIFIED` \| informational only \(status=FAIL/)
+      assert.equal(
+        fbRes.markdown
+          .split(/\r?\n/)
+          .some((line) => line.includes('`M2: PASS`') && /browser/i.test(line)),
+        false,
+        'no counted M2: PASS row may claim browser compatibility',
+      )
 
       // Major 3 canary: local path in versions.sdk MUST fail public-safety validation on evidence-index.md
       writeM('ORG-02', '2027-01-01T19-33-59Z', {
