@@ -23,6 +23,13 @@ import { CodexRuntimeProvider } from './codex-provider.js'
 interface FakeServerOptions {
   readonly dropOnMethod?: string
   readonly rejectMethod?: { readonly method: string; readonly code: number; readonly message: string }
+  readonly failMethodTimes?: {
+    readonly method: string
+    readonly times: number
+    readonly code: number
+    readonly message: string
+    readonly onFail?: (attempt: number) => void
+  }
   readonly holdThreadRead?: boolean
   readonly holdInitialize?: boolean
   readonly pages?: ReadonlyArray<{ readonly data: unknown[]; readonly nextCursor: string | null }>
@@ -39,6 +46,7 @@ function createFakeServer(opts: FakeServerOptions = {}) {
   let closeCount = 0
   let nextThread = 1
   let nextTurn = 1
+  let methodFailures = 0
 
   const createTransport = (): CodexTransport => {
     const c2s = new PassThrough()
@@ -68,6 +76,19 @@ function createFakeServer(opts: FakeServerOptions = {}) {
         }
         if (opts.rejectMethod && opts.rejectMethod.method === method) {
           send({ id, error: { code: opts.rejectMethod.code, message: opts.rejectMethod.message } })
+          return
+        }
+        if (
+          opts.failMethodTimes &&
+          opts.failMethodTimes.method === method &&
+          methodFailures < opts.failMethodTimes.times
+        ) {
+          methodFailures += 1
+          send({
+            id,
+            error: { code: opts.failMethodTimes.code, message: opts.failMethodTimes.message },
+          })
+          opts.failMethodTimes.onFail?.(methodFailures)
           return
         }
         if (method === 'initialize') {
@@ -830,5 +851,63 @@ describe('CodexRuntimeProvider regression suite', () => {
       expect(toConductableError(caught).code).toBe('NOT_FOUND')
     }
     await provider.dispose()
+  })
+
+  it('interrupt retries boundedly on pre-activation -32600 no active turn error and stops if turn completes', async () => {
+    const retryFake = createFakeServer({
+      failMethodTimes: {
+        method: 'turn/interrupt',
+        times: 2,
+        code: -32600,
+        message: 'no active turn to interrupt',
+      },
+    })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:int-retry'),
+      createTransport: retryFake.createTransport,
+    })
+    await provider.connect()
+    const ref = (await provider.create({ requestId: asRequestId('ir-c-1') })).data?.sessionRef
+    if (!ref) throw new Error('expected ref')
+
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('ir-s-1'), content: 'long' })
+    const intRes = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('ir-i-1') })
+    expect(intRes.status).toBe('accepted')
+    expect(retryFake.receivedFrames.filter((f) => f['method'] === 'turn/interrupt')).toHaveLength(3)
+    await provider.dispose()
+
+    // Stops retrying immediately if turn/completed arrives during backoff.
+    let stopFake!: ReturnType<typeof createFakeServer>
+    let stopRefNativeId = ''
+    stopFake = createFakeServer({
+      failMethodTimes: {
+        method: 'turn/interrupt',
+        times: 5,
+        code: -32600,
+        message: 'no active turn to interrupt',
+        onFail: (attempt) => {
+          if (attempt === 1) {
+            stopFake.emit({
+              method: 'turn/completed',
+              params: { threadId: stopRefNativeId, turn: { id: 'turn-1', status: 'completed', items: [] } },
+            })
+          }
+        },
+      },
+    })
+    const provider2 = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:int-stop'),
+      createTransport: stopFake.createTransport,
+    })
+    await provider2.connect()
+    const ref2 = (await provider2.create({ requestId: asRequestId('ir-c-2') })).data?.sessionRef
+    if (!ref2) throw new Error('expected ref2')
+    stopRefNativeId = ref2.nativeId
+
+    await provider2.execute(ref2, { kind: 'send', requestId: asRequestId('ir-s-2'), content: 'fast' })
+    const intRes2 = await provider2.execute(ref2, { kind: 'interrupt', requestId: asRequestId('ir-i-2') })
+    expect(intRes2.status).toBe('rejected')
+    expect(stopFake.receivedFrames.filter((f) => f['method'] === 'turn/interrupt')).toHaveLength(1)
+    await provider2.dispose()
   })
 })

@@ -26,7 +26,7 @@ import {
   type TrackedServerRequest,
 } from '../domain/pending-requests.js'
 import { buildToolAttachmentConfig, type TrackedSessionState } from '../domain/session-mapper.js'
-import type { CodexAppServerClient } from '../infra/app-server-client.js'
+import { CodexRpcError, type CodexAppServerClient } from '../infra/app-server-client.js'
 import type { UserInput } from '../infra/protocol/v2/UserInput.js'
 import type { UnconfirmedApprovalResolution } from './codex-reconcile.js'
 
@@ -217,6 +217,36 @@ async function executeSteer(
   return { requestId, status: 'accepted' }
 }
 
+const INTERRUPT_PRE_ACTIVATION_BACKOFF_MS = [25, 50, 100, 200] as const
+
+function isPreActivationInterruptError(err: unknown): boolean {
+  return (
+    err instanceof CodexRpcError &&
+    err.code === -32600 &&
+    /no active turn to interrupt/i.test(err.message)
+  )
+}
+
+async function sendTurnInterruptWithRetry(
+  client: CodexAppServerClient,
+  session: TrackedSessionState,
+  turnId: string,
+): Promise<void> {
+  // Codex App Server can return turn/start before emitting turn/started (~5-15ms window).
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await client.turnInterrupt({ threadId: session.ref.nativeId, turnId })
+      return
+    } catch (err) {
+      const delayMs = INTERRUPT_PRE_ACTIVATION_BACKOFF_MS[attempt]
+      const stillActive = session.activity === 'running' && session.execution?.turnId === turnId
+      if (!isPreActivationInterruptError(err) || delayMs === undefined || !stillActive) throw err
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      if (session.activity !== 'running' || session.execution?.turnId !== turnId) throw err
+    }
+  }
+}
+
 async function executeInterrupt(
   ctx: CodexCommandContext,
   client: CodexAppServerClient,
@@ -236,7 +266,7 @@ async function executeInterrupt(
     )
   }
   try {
-    await client.turnInterrupt({ threadId: session.ref.nativeId, turnId })
+    await sendTurnInterruptWithRetry(client, session, turnId)
   } catch (err) {
     return handleCommandError(ctx, session, requestId, 'interrupt', err)
   }

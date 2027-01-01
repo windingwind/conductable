@@ -79,6 +79,16 @@ describe('L3(codex): real-model interrupt and detach/resume', () => {
       const ref = created.data?.sessionRef
       if (!ref) throw new L3ProbeError('MISSING_REF', 'Expected sessionRef from create()')
 
+      // Complete one turn before detaching so Codex App Server persists a rollout file for thread/resume.
+      const seedDone = waitForEvent(provider, 'turn.completed', (e) => e.sessionRef.id === ref.id)
+      const seedSend = await provider.execute(ref, {
+        kind: 'send',
+        requestId: asRequestId('l3-ir-seed-1'),
+        content: 'Reply with exactly: SEED-OK. Do not call any tool.',
+      })
+      expect(seedSend.status).toBe('accepted')
+      expect((await seedDone).outcome).toBe('completed')
+
       const detach = await provider.execute(ref, {
         kind: 'detach',
         requestId: asRequestId('l3-ir-detach-1'),
