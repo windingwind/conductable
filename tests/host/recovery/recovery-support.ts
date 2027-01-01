@@ -14,6 +14,7 @@ export const RECOVERY_PLUGIN_PATHS = {
   session: resolve(REPO_ROOT, 'packages/session/lib/index.js'),
   org: resolve(REPO_ROOT, 'packages/organization/lib/index.js'),
   msg: resolve(REPO_ROOT, 'packages/messaging/lib/index.js'),
+  cp1MessagingWrapper: resolve(import.meta.dirname, 'rec-cp1-messaging-wrapper.mjs'),
   providerDsh: resolve(REPO_ROOT, 'packages/provider-dsh/lib/index.js'),
   driver: resolve(import.meta.dirname, 'rec-recovery-plugin.mjs'),
 } as const
@@ -26,8 +27,12 @@ export interface RecoveryTraceEvent {
 }
 
 /** Writes a Cordis patch YAML mounting org, messaging, and the recovery driver plugin. */
-export function writeRecoveryPatchFile(homeDir: string): string {
-  const patchPath = join(homeDir, 'recovery-patch.yml')
+export function writeRecoveryPatchFile(
+  homeDir: string,
+  options?: { readonly filename?: string; readonly messagingPluginPath?: string },
+): string {
+  const patchPath = join(homeDir, options?.filename ?? 'recovery-patch.yml')
+  const msgPath = options?.messagingPluginPath ?? RECOVERY_PLUGIN_PATHS.msg
   const content = [
     '- insert:',
     '    - id: conductable-session',
@@ -35,7 +40,7 @@ export function writeRecoveryPatchFile(homeDir: string): string {
     '    - id: conductable-organization',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.org)}`,
     '    - id: conductable-messaging',
-    `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.msg)}`,
+    `      name: ${JSON.stringify(msgPath)}`,
     '    - id: conductable-recovery-driver',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.driver)}`,
     '',

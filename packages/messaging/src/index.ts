@@ -64,6 +64,7 @@ export interface MessagingPluginConfig {
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly isTargetRunning?: TargetRunningProbe
   readonly revalidateSender?: SenderRevalidator
+  readonly onBeforeOutboxInsert?: () => void
   /**
    * Explicit opt-in for isolated standalone tests running without `conductableRecoveryGateV1`
    * (ADR-0012 §2). Defaults to `false` (fail closed when gate is absent).
@@ -202,7 +203,12 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     let timer: ReturnType<typeof setInterval> | undefined
     let notifyEvents: ((events: readonly RecordedInboxEvent[]) => void) | undefined
     const abortController = new AbortController()
-    const repository = new MessagingRepository(db, undefined, events => notifyEvents?.(events))
+    const repository = new MessagingRepository(
+      db,
+      undefined,
+      events => notifyEvents?.(events),
+      config?.onBeforeOutboxInsert,
+    )
 
     const MAX_DRAIN_PASS_STEPS = 256
     const MAX_STARTUP_ITEM_REVISITS = 8
