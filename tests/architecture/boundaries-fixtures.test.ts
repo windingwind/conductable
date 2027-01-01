@@ -95,7 +95,8 @@ describe('architecture boundary negative fixtures (audit m3)', () => {
       ['template expression escaping src/', 'export const load = (p: string) => import(`../../${p}`)'],
       ['unverifiable template expression import()', 'export const load = (p: string) => import(`${p}`)'],
       ['constant string concatenation import()', `export const load = () => import('@conductable/' + 'session')`],
-      ['const string variable passed to import()', `const target = '@conductable/session'; export const load = () => import(target)`],
+      ['const string variable passed to import() (fails closed)', `const target = '@conductable/session'; export const load = () => import(target)`],
+      ['shadowed const string identifier in destructured parameter (fails closed)', `const key = './local.js'; export function load({ key }: { key: string }) { return import(key) }`],
       ['arbitrary expression passed to import()', 'export const load = (fn: () => string) => import(fn())'],
       ['TypeScript import() type query with single quotes', `export type Leak = import('@conductable/session').Secret`],
       ['TypeScript import() type query with template literal', 'export type Leak = import(`@conductable/session`).Secret'],
@@ -123,6 +124,7 @@ describe('architecture boundary negative fixtures (audit m3)', () => {
       ['default import mod.createRequire from bare module', `import mod from 'module'\nexport const s = mod.createRequire(import.meta.url)('@conductable/session')`],
       ['destructured resolve from createRequire', `import { createRequire } from 'node:module'\nconst { resolve: res } = createRequire(import.meta.url)\nexport const p = res('@conductable/session')`],
       ['dynamic import of node:module + createRequire', `export async function f() { const m = await import('node:module'); const r = m.createRequire(import.meta.url); return r('@conductable/session') }`],
+      ['property access createRequire on awaited import(node:module)', `export async function f() { const mk = (await import('node:module')).createRequire; const req = mk(import.meta.url); return req('@conductable/session') }`],
       ['import.meta.resolve()', `export const p = import.meta.resolve('@conductable/session')`],
       ['TypeScript import = require()', `import s = require('@conductable/session')\nexport { s }`],
     ]
@@ -171,6 +173,24 @@ describe('architecture boundary negative fixtures (audit m3)', () => {
       expect(findForbiddenConductableDeps(pkg, '@conductable/api-v1', PLUGIN_DIR, WORKSPACE_NAMES)).toEqual([
         'sess (workspace:@conductable/session@* -> @conductable/session)',
       ])
+    })
+
+    it('detects relative workspace:../<pkg> alias in manifest and source imports', () => {
+      const pkg: PackageJsonLike = {
+        name: '@conductable/provider-codex',
+        dependencies: {
+          'other': 'workspace:../session',
+        },
+      }
+      expect(findForbiddenConductableDeps(pkg, '@conductable/api-v1', PLUGIN_DIR, WORKSPACE_NAMES)).toEqual([
+        'other (workspace:../session -> @conductable/session)',
+      ])
+      const violations = checkPluginSource(`import { x } from 'other'\nimport { y } from 'other/internal'`, pkg)
+      expect(violations).toHaveLength(2)
+      expect(violations).toEqual(expect.arrayContaining([
+        expect.stringContaining('other [alias for @conductable/session]'),
+        expect.stringContaining('other/internal [alias for @conductable/session]'),
+      ]))
     })
 
     it('detects file:/link: alias pointing to another workspace package', () => {

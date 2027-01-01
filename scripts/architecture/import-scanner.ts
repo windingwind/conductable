@@ -67,19 +67,14 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
   }
 }
 
-function evaluateStringExpr(expr: ts.Expression, constStrings: ReadonlyMap<string, string>): EvalResult {
+function evaluateStringExpr(expr: ts.Expression): EvalResult {
   const node = unwrapExpr(expr)
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     return { kind: 'static', value: node.text }
   }
-  if (ts.isIdentifier(node)) {
-    const known = constStrings.get(node.text)
-    if (known !== undefined) return { kind: 'static', value: known }
-    return { kind: 'dynamic' }
-  }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = evaluateStringExpr(node.left, constStrings)
-    const right = evaluateStringExpr(node.right, constStrings)
+    const left = evaluateStringExpr(node.left)
+    const right = evaluateStringExpr(node.right)
     if (left.kind === 'static' && right.kind === 'static') {
       return { kind: 'static', value: left.value + right.value }
     }
@@ -90,7 +85,7 @@ function evaluateStringExpr(expr: ts.Expression, constStrings: ReadonlyMap<strin
     let prefix = node.head.text
     let allStatic = true
     for (const span of node.templateSpans) {
-      const part = evaluateStringExpr(span.expression, constStrings)
+      const part = evaluateStringExpr(span.expression)
       if (allStatic && part.kind === 'static') {
         prefix += part.value + span.literal.text
       } else {
@@ -110,53 +105,6 @@ function addTo(set: Set<string>, value: string): boolean {
   if (set.has(value)) return false
   set.add(value)
   return true
-}
-
-/** Collects uniquely-named `const` string bindings so `const m = '...'; import(m)` resolves statically. */
-function collectConstStrings(sf: ts.SourceFile): Map<string, string> {
-  const declCounts = new Map<string, number>()
-  const constDecls: Array<{ name: string; init: ts.Expression }> = []
-
-  const bump = (name: string) => declCounts.set(name, (declCounts.get(name) ?? 0) + 1)
-
-  function countNode(node: ts.Node) {
-    if (ts.isVariableDeclarationList(node)) {
-      const isConst = (node.flags & ts.NodeFlags.Const) !== 0
-      for (const decl of node.declarations) {
-        if (ts.isIdentifier(decl.name)) {
-          bump(decl.name.text)
-          if (isConst && decl.initializer) constDecls.push({ name: decl.name.text, init: decl.initializer })
-        }
-      }
-    } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
-      bump(node.name.text)
-    } else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) {
-      bump(node.name.text)
-    } else if (ts.isImportClause(node) && node.name) {
-      bump(node.name.text)
-    } else if (ts.isImportSpecifier(node)) {
-      bump(node.name.text)
-    } else if (ts.isNamespaceImport(node)) {
-      bump(node.name.text)
-    }
-    ts.forEachChild(node, countNode)
-  }
-  countNode(sf)
-
-  const resolved = new Map<string, string>()
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const { name, init } of constDecls) {
-      if (declCounts.get(name) !== 1 || resolved.has(name)) continue
-      const ev = evaluateStringExpr(init, resolved)
-      if (ev.kind === 'static') {
-        resolved.set(name, ev.value)
-        changed = true
-      }
-    }
-  }
-  return resolved
 }
 
 function isModuleBuiltin(specifier: string): boolean {
@@ -183,13 +131,13 @@ interface RequireBindings {
   readonly resolveFns: Set<string>
 }
 
-function isNodeModuleLoadExpr(expr: ts.Expression, constStrings: ReadonlyMap<string, string>): boolean {
+function isNodeModuleLoadExpr(expr: ts.Expression): boolean {
   let node = unwrapExpr(expr)
   if (ts.isAwaitExpression(node)) node = unwrapExpr(node.expression)
   if (!ts.isCallExpression(node) || node.arguments.length < 1) return false
   const firstArg = node.arguments[0]
   if (!firstArg) return false
-  const ev = evaluateStringExpr(firstArg, constStrings)
+  const ev = evaluateStringExpr(firstArg)
   if (ev.kind !== 'static' || !isModuleBuiltin(ev.value)) return false
   if (node.expression.kind === ts.SyntaxKind.ImportKeyword) return true
   if (ts.isIdentifier(node.expression) && node.expression.text === 'require') return true
@@ -200,7 +148,6 @@ function isCreateRequireCall(
   expr: ts.Expression,
   createRequireFns: ReadonlySet<string>,
   moduleNamespaces: ReadonlySet<string>,
-  constStrings: ReadonlyMap<string, string>,
 ): boolean {
   const node = unwrapExpr(expr)
   if (!ts.isCallExpression(node)) return false
@@ -211,12 +158,12 @@ function isCreateRequireCall(
   if (propName === 'createRequire' && propObj) {
     const obj = unwrapExpr(propObj)
     if (ts.isIdentifier(obj) && (moduleNamespaces.has(obj.text) || obj.text === 'module')) return true
-    if (isNodeModuleLoadExpr(obj, constStrings)) return true
+    if (isNodeModuleLoadExpr(obj)) return true
   }
   return false
 }
 
-function collectRequireBindings(sf: ts.SourceFile, constStrings: ReadonlyMap<string, string>): RequireBindings {
+function collectRequireBindings(sf: ts.SourceFile): RequireBindings {
   const moduleNamespaces = new Set<string>()
   const createRequireFns = new Set<string>(['createRequire'])
   const requireFns = new Set<string>(['require'])
@@ -258,7 +205,7 @@ function collectRequireBindings(sf: ts.SourceFile, constStrings: ReadonlyMap<str
       const init = unwrapExpr(decl.initializer)
 
       // const m = await import('node:module') / require('node:module')
-      if (isNodeModuleLoadExpr(init, constStrings)) {
+      if (isNodeModuleLoadExpr(init)) {
         if (ts.isIdentifier(decl.name)) {
           if (addTo(moduleNamespaces, decl.name.text)) changed = true
         } else if (ts.isObjectBindingPattern(decl.name)) {
@@ -273,7 +220,7 @@ function collectRequireBindings(sf: ts.SourceFile, constStrings: ReadonlyMap<str
         }
       }
 
-      // const mk = mod.createRequire / const { createRequire: mk } = mod
+      // const mk = mod.createRequire / const mk = (await import('node:module')).createRequire / const { createRequire: mk } = mod
       if (ts.isIdentifier(init) && moduleNamespaces.has(init.text) && ts.isObjectBindingPattern(decl.name)) {
         for (const el of decl.name.elements) {
           const prop = el.propertyName && ts.isIdentifier(el.propertyName)
@@ -286,8 +233,14 @@ function collectRequireBindings(sf: ts.SourceFile, constStrings: ReadonlyMap<str
       }
       if (getPropertyAccessName(init) === 'createRequire') {
         const obj = getPropertyAccessObject(init)
-        if (obj && ts.isIdentifier(unwrapExpr(obj)) && moduleNamespaces.has((unwrapExpr(obj) as ts.Identifier).text)) {
-          if (ts.isIdentifier(decl.name) && addTo(createRequireFns, decl.name.text)) changed = true
+        if (obj) {
+          const u = unwrapExpr(obj)
+          if (
+            (ts.isIdentifier(u) && (moduleNamespaces.has(u.text) || u.text === 'module')) ||
+            isNodeModuleLoadExpr(u)
+          ) {
+            if (ts.isIdentifier(decl.name) && addTo(createRequireFns, decl.name.text)) changed = true
+          }
         }
       }
       if (ts.isIdentifier(init) && createRequireFns.has(init.text) && ts.isIdentifier(decl.name)) {
@@ -295,7 +248,7 @@ function collectRequireBindings(sf: ts.SourceFile, constStrings: ReadonlyMap<str
       }
 
       // const req = createRequire(...) / const { resolve } = createRequire(...)
-      if (isCreateRequireCall(init, createRequireFns, moduleNamespaces, constStrings)) {
+      if (isCreateRequireCall(init, createRequireFns, moduleNamespaces)) {
         if (ts.isIdentifier(decl.name)) {
           if (addTo(requireFns, decl.name.text)) changed = true
         } else if (ts.isObjectBindingPattern(decl.name)) {
@@ -333,7 +286,7 @@ function collectRequireBindings(sf: ts.SourceFile, constStrings: ReadonlyMap<str
           const u = unwrapExpr(obj)
           if (
             (ts.isIdentifier(u) && requireFns.has(u.text)) ||
-            isCreateRequireCall(u, createRequireFns, moduleNamespaces, constStrings)
+            isCreateRequireCall(u, createRequireFns, moduleNamespaces)
           ) {
             if (ts.isIdentifier(decl.name) && addTo(resolveFns, decl.name.text)) changed = true
           }
@@ -376,15 +329,14 @@ export function extractModuleReferences(sourceText: string, filePath = 'source.t
 
   if (callNodes.length === 0) return refs
 
-  const constStrings = collectConstStrings(sf)
-  const { moduleNamespaces, createRequireFns, requireFns, resolveFns } = collectRequireBindings(sf, constStrings)
+  const { moduleNamespaces, createRequireFns, requireFns, resolveFns } = collectRequireBindings(sf)
 
   const recordArg = (
     form: Exclude<ModuleRefForm, 'import' | 'export' | 'import=' | 'import-type'>,
     arg: ts.Expression | undefined,
   ) => {
     if (!arg) return
-    const ev = evaluateStringExpr(arg, constStrings)
+    const ev = evaluateStringExpr(arg)
     if (ev.kind === 'static') {
       refs.push({ kind: 'static', form, specifier: ev.value })
     } else {
@@ -403,7 +355,7 @@ export function extractModuleReferences(sourceText: string, filePath = 'source.t
 
     if (callee.kind === ts.SyntaxKind.ImportKeyword) {
       recordArg('import()', firstArg)
-    } else if (isCreateRequireCall(callee, createRequireFns, moduleNamespaces, constStrings)) {
+    } else if (isCreateRequireCall(callee, createRequireFns, moduleNamespaces)) {
       recordArg('createRequire', firstArg)
     } else if (ts.isIdentifier(callee) && requireFns.has(callee.text)) {
       recordArg(callee.text === 'require' ? 'require' : 'createRequire', firstArg)
@@ -419,7 +371,7 @@ export function extractModuleReferences(sourceText: string, filePath = 'source.t
             recordArg('import.meta.resolve', firstArg)
           } else if (ts.isIdentifier(obj) && requireFns.has(obj.text)) {
             recordArg('require.resolve', firstArg)
-          } else if (isCreateRequireCall(obj, createRequireFns, moduleNamespaces, constStrings)) {
+          } else if (isCreateRequireCall(obj, createRequireFns, moduleNamespaces)) {
             recordArg('require.resolve', firstArg)
           }
         } else if (propName === 'paths' && getPropertyAccessName(obj) === 'resolve') {
@@ -428,7 +380,7 @@ export function extractModuleReferences(sourceText: string, filePath = 'source.t
             const gu = unwrapExpr(grandObj)
             if (
               (ts.isIdentifier(gu) && requireFns.has(gu.text)) ||
-              isCreateRequireCall(gu, createRequireFns, moduleNamespaces, constStrings)
+              isCreateRequireCall(gu, createRequireFns, moduleNamespaces)
             ) {
               recordArg('require.resolve', firstArg)
             }

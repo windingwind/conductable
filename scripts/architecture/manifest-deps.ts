@@ -72,6 +72,12 @@ export function resolveDependencyTarget(
 
   if (spec.startsWith('workspace:')) {
     const rest = spec.slice('workspace:'.length).trim()
+    // Relative workspace path: `workspace:../session` or `workspace:./foo`
+    if ((rest.startsWith('.') || rest.startsWith('/')) && pkgDir && workspaceNameByDir) {
+      const targetDir = resolve(pkgDir, rest)
+      const wsName = workspaceNameByDir.get(targetDir)
+      if (wsName) return { alias, specifier, target: wsName, isAlias: wsName !== alias }
+    }
     // `workspace:^`, `workspace:*`, `workspace:~`, `workspace:0.0.0` are normal ranges, not aliases.
     // Workspace aliases have the form `workspace:@scope/name@<range>` or `workspace:name@<range>`.
     if (rest.startsWith('@') || /^[a-z0-9][a-z0-9._-]*@/i.test(rest)) {
