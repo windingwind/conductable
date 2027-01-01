@@ -745,6 +745,46 @@ describe('tools/pr-loop', () => {
     assert.equal(ambiguousClearRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.equal(ambiguousClearRes.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-7'), true)
 
+    const partialHandleReapprovedRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 65,
+            title: 'auth tests',
+            headRefName: 'lane/L7-auth',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tests/auth.test.ts'],
+            reviews: [
+              ...ambiguousReviews,
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4-copy\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:37:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-claude-review-copy\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:38:00Z',
+              },
+            ],
+            comments: [],
+            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(partialHandleReapprovedRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(partialHandleReapprovedRes.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-7'), true)
+
     const explicitReapprovedRes = evaluatePrLoop(
       {
         prs: [

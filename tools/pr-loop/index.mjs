@@ -122,20 +122,24 @@ export function classifyCommentVerdict(comment) {
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
 const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
+const REVIEWER_HANDLE_PATTERNS = REVIEWER_HANDLES.map((handle) => ({
+  handle,
+  re: new RegExp(`(?<![a-z0-9_-])${handle.replaceAll('-', '\\-')}(?![a-z0-9_-])`, 'i'),
+}))
 
 /**
  * Assigns a review or verdict-comment entry to at most ONE explicit reviewer handle.
- * Requires exact normalized login membership for known reviewer accounts, or an
- * explicit reviewer handle on a trusted shared account. Untrusted or similar
- * logins (e.g. `dsh-claude-review-copy`) are never credited; unnamed approvals
- * on multi-reviewer PRs are never credited.
+ * Requires exact normalized login membership for known reviewer accounts, or a
+ * complete handle token (with hyphens part of the token) on a trusted shared account.
+ * Untrusted or similar logins/handles (e.g. `dsh-claude-review-copy`) are never credited;
+ * unnamed approvals on multi-reviewer PRs are never credited.
  * @param {{ author?: { login?: string }, body?: string, source?: 'review' | 'comment' }} entry
  * @param {readonly string[]} applicableReviewers
  * @returns {{ reviewer: string, explicit: boolean } | null}
  */
 function attributeReviewer(entry, applicableReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
-  const body = String(entry.body ?? '').toLowerCase()
+  const body = String(entry.body ?? '')
 
   if (REVIEWER_HANDLE_SET.has(login)) {
     return { reviewer: login, explicit: true }
@@ -145,7 +149,7 @@ function attributeReviewer(entry, applicableReviewers) {
     return null
   }
 
-  const bodyMatches = REVIEWER_HANDLES.filter((handle) => body.includes(handle))
+  const bodyMatches = REVIEWER_HANDLE_PATTERNS.filter(({ re }) => re.test(body)).map(({ handle }) => handle)
   if (bodyMatches.length === 1 && bodyMatches[0]) {
     return { reviewer: bodyMatches[0], explicit: true }
   }
