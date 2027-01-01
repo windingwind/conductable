@@ -24,6 +24,10 @@ import {
   stripAmbientAnthropicEnv,
 } from '../../integration/claude/p0-b-support.mjs'
 import {
+  evaluateDeferResumeObservation,
+  runLiveDeferResumeProbe,
+} from './defer-resume.js'
+import {
   CLAUDE_PROBE_MODEL,
   EvidenceValidationError,
   createEphemeralClaudeConfigDir,
@@ -204,6 +208,182 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
       rmSync(tmpEvidenceRoot, { recursive: true, force: true })
     }
   })
+
+  it('classifies defer/resume observations without assumptions (correlated_resume, expired_fail_safe, unsupported, failed)', async () => {
+    const base = {
+      sessionId: 'sess-1',
+      preToolUseSawWrite: true,
+      turn1StopReason: 'tool_deferred',
+      turn1TerminalReason: 'tool_deferred',
+      deferredToolUseId: 'toolu_1',
+      deferredToolName: 'Write',
+      deferredActionDigest: 'digest_1',
+      fileWrittenBeforeResume: false,
+      resumeAttempted: true,
+      resumedSessionId: 'sess-1',
+      resumedToolUseId: 'toolu_1',
+      resumedToolName: 'Write',
+      resumedActionDigest: 'digest_1',
+      correlated: true,
+      unmatchedCalls: 0,
+      turn2StopReason: 'end_turn',
+      turn2TerminalReason: 'completed',
+      fileWrittenAfterResume: true,
+      fileContentMatches: true,
+    }
+
+    const correlated = evaluateDeferResumeObservation(base)
+    expect(correlated.outcome).toBe('correlated_resume')
+    expect(correlated.supported).toBe(true)
+    expect(correlated.status).toBe('PASS')
+
+    const expiredFailSafe = evaluateDeferResumeObservation({
+      ...base,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(expiredFailSafe.outcome).toBe('expired_fail_safe')
+    expect(expiredFailSafe.supported).toBe(false)
+    expect(expiredFailSafe.status).toBe('PASS')
+
+    const unsupported = evaluateDeferResumeObservation({
+      ...base,
+      turn1StopReason: 'end_turn',
+      turn1TerminalReason: 'tool_deferred_unavailable',
+      deferredToolUseId: null,
+      resumeAttempted: false,
+      resumedSessionId: null,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(unsupported.outcome).toBe('unsupported')
+    expect(unsupported.supported).toBe(false)
+    expect(unsupported.status).toBe('NOT_VERIFIED')
+
+    // Negative controls: skipped resume or missing resumedSessionId must NEVER pass as expired_fail_safe.
+    const skippedResume = evaluateDeferResumeObservation({
+      ...base,
+      sessionId: null,
+      resumeAttempted: false,
+      resumedSessionId: null,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(skippedResume.status).toBe('NOT_VERIFIED')
+
+    const nullResumedSession = evaluateDeferResumeObservation({
+      ...base,
+      resumedSessionId: null,
+      resumedToolUseId: null,
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(nullResumedSession.status).toBe('NOT_VERIFIED')
+
+    // Inconclusive Turn 2 stop reasons (tool_deferred, max_tokens) must be NOT_VERIFIED, never expired_fail_safe PASS.
+    const reDeferredTurn2 = evaluateDeferResumeObservation({
+      ...base,
+      resumedToolUseId: null,
+      resumedToolName: null,
+      resumedActionDigest: null,
+      correlated: false,
+      turn2StopReason: 'tool_deferred',
+      turn2TerminalReason: 'tool_deferred',
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(reDeferredTurn2.status).toBe('NOT_VERIFIED')
+
+    const maxTokensTurn2 = evaluateDeferResumeObservation({
+      ...base,
+      resumedToolUseId: null,
+      resumedToolName: null,
+      resumedActionDigest: null,
+      correlated: false,
+      turn2StopReason: 'max_tokens',
+      turn2TerminalReason: 'max_turns',
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(maxTokensTurn2.status).toBe('NOT_VERIFIED')
+
+    // Mismatched resumed session_id or failed correlated execution must FAIL.
+    const mismatchedSession = evaluateDeferResumeObservation({
+      ...base,
+      resumedSessionId: 'sess-other',
+      correlated: false,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(mismatchedSession.status).toBe('FAIL')
+
+    const failedCorrelatedExec = evaluateDeferResumeObservation({
+      ...base,
+      correlated: true,
+      fileWrittenAfterResume: false,
+      fileContentMatches: false,
+    })
+    expect(failedCorrelatedExec.status).toBe('FAIL')
+
+    const leakedExecution = evaluateDeferResumeObservation({
+      ...base,
+      fileWrittenBeforeResume: true,
+    })
+    expect(leakedExecution.outcome).toBe('failed')
+    expect(leakedExecution.status).toBe('FAIL')
+
+    // Verify actual resume PreToolUse hook decision denies missing or mismatched session_id even when tool/digest match.
+    const childMod = (await import('./defer-resume-child.mjs')) as {
+      decideResumePreToolUse(
+        input: { session_id?: string; tool_name: string; tool_input: Record<string, unknown> },
+        toolUseID: string,
+        expected: {
+          sessionId: string
+          deferredToolUseId: string
+          deferredToolName: string
+          deferredActionDigest: string
+        },
+      ): { allowed: boolean; hookOutput: { hookSpecificOutput: { permissionDecision: string } } }
+    }
+    const toolInput = { file_path: '/tmp/a.txt', content: 'ok' }
+    const digest = computeActionDigest('Write', toolInput)
+    const expected = {
+      sessionId: 's1',
+      deferredToolUseId: 'toolu_1',
+      deferredToolName: 'Write',
+      deferredActionDigest: digest,
+    }
+    const wrongSession = childMod.decideResumePreToolUse(
+      { session_id: 'other', tool_name: 'Write', tool_input: toolInput },
+      'toolu_1',
+      expected,
+    )
+    expect(wrongSession.allowed).toBe(false)
+    expect(wrongSession.hookOutput.hookSpecificOutput.permissionDecision).toBe('deny')
+
+    const missingSession = childMod.decideResumePreToolUse(
+      { tool_name: 'Write', tool_input: toolInput },
+      'toolu_1',
+      expected,
+    )
+    expect(missingSession.allowed).toBe(false)
+    expect(missingSession.hookOutput.hookSpecificOutput.permissionDecision).toBe('deny')
+
+    const exactMatch = childMod.decideResumePreToolUse(
+      { session_id: 's1', tool_name: 'Write', tool_input: toolInput },
+      'toolu_1',
+      expected,
+    )
+    expect(exactMatch.allowed).toBe(true)
+    expect(exactMatch.hookOutput.hookSpecificOutput.permissionDecision).toBe('allow')
+  })
 })
 
 describe('PROV-03 L3 real Claude probes', () => {
@@ -275,7 +455,6 @@ describe('PROV-03 L3 real Claude probes', () => {
       })
       expect(sendReceipt.status).toBe('accepted')
       await runningReady
-      await new Promise((r) => setTimeout(r, 350))
       const intReceipt = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('l3-int-cmd') })
       await settledDone
 
@@ -578,6 +757,49 @@ describe('PROV-03 L3 real Claude probes', () => {
         [secret],
       )
       expect(passed).toBe(true)
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  }, PROBE_TIMEOUT_MS)
+
+  it('defer-resume: holds PreToolUse defer across real process restart and records observed SDK behavior', async (ctx) => {
+    const auth = resolveClaudeProbeAuth()
+    if (!auth.hasCredentials || !auth.configDir) {
+      recordMissingCredentials('defer-resume')
+      ctx.skip()
+      return
+    }
+    const workspace = makeProbeWorkspace('defer-resume')
+    const expectedContent = `DEFER_RESUME_OK_${randomBytes(3).toString('hex').toUpperCase()}`
+    try {
+      const { observation, evaluation } = await runLiveDeferResumeProbe({
+        configDir: auth.configDir,
+        workspace,
+        model: CLAUDE_PROBE_MODEL,
+        expectedContent,
+      })
+      const actual = {
+        deferResume: evaluation,
+        observation,
+      }
+      writeClaudeProbeEvidence(
+        {
+          probeName: 'defer-resume',
+          status: evaluation.status,
+          authMode: auth.authMode,
+          expected:
+            'PreToolUse defer halts Turn 1 without executing; after real process restart, either resumes with exact (sessionId, toolUseID, toolName, actionDigest) correlation or expires safely without reuse',
+          actual,
+          traceEvents: [{ phase: 'defer-resume', deferResume: evaluation, observation }],
+          notes: evaluation.observedBehavior,
+        },
+        [expectedContent],
+      )
+      if (evaluation.status === 'NOT_VERIFIED') {
+        ctx.skip()
+        return
+      }
+      expect(evaluation.status).toBe('PASS')
     } finally {
       rmSync(workspace, { recursive: true, force: true })
     }

@@ -124,3 +124,37 @@ export {
   type RestartReconcileSummary,
   type RevokeTaskGrantFn,
 }
+
+export {
+  buildResolveRequestInput,
+  computeResolveRequestDigest,
+  type BoundApplyContext,
+} from './domain/decision-apply.js'
+export {
+  createDecisionService,
+  type DecisionClientView,
+  type DecisionCommandName,
+  type DecisionQueryName,
+  type DecisionServiceHandle,
+  type DecisionServiceOptions,
+  type NativeRequestVerifier,
+} from './domain/decision-service.js'
+export {
+  deterministicApplyRequestId,
+  EscalationPolicyRegistry,
+  type EvaluatedRoute,
+} from './domain/routing.js'
+export {
+  InMemoryDecisionRepository,
+  type CreateDecisionAtomicInput,
+  type DecisionLedgerWrite,
+  type DecisionOutboxEntry,
+  type DecisionRepository,
+  type ListDecisionsFilter,
+  type UpdateDecisionCasInput,
+} from './infra/decision-repository.js'
+export {
+  DECISION_SCHEMA_VERSION,
+  SqliteDecisionRepository,
+  type SqliteDecisionRepositoryOptions,
+} from './infra/sqlite-decision-repository.js'

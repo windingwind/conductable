@@ -37,6 +37,7 @@ import {
   AGENT_TOOL_DESCRIPTORS,
   executeAgentTool,
   type AgentToolDescriptor,
+  type AgentToolExecutionTarget,
   type AgentToolName,
 } from './domain/tool-schemas.js'
 import { startLoopbackBroker, type LoopbackBroker } from './infra/loopback-broker.js'
@@ -102,6 +103,7 @@ export {
   startLoopbackBroker,
   type AgentEndpointTransportOptions,
   type AgentToolDescriptor,
+  type AgentToolExecutionTarget,
   type AgentToolName,
   type AgentToolsRuntime,
   type AgentToolsRuntimeOptions,

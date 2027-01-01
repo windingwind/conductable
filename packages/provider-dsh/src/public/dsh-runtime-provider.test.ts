@@ -2,7 +2,7 @@
  * Colocated regression tests for `DshRuntimeProvider` lifecycle, ownership, pagination,
  * in-flight deduplication, reload-safe approval IDs, and multi-question round trips.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { asRequestId, isConductableErrorV1 } from '@conductable/api-v1/common'
 import { asNativeSessionId, asProviderInstanceId, makeSessionRef, type RuntimeEventV1 } from '@conductable/api-v1/session'
 import type {
@@ -471,7 +471,10 @@ describe('DshRuntimeProvider regressions', () => {
 
   it('settles send commands with failed when the DSH turn ends with error, aborted, or driver rejection', async () => {
     const fake = makeTestPort()
-    const provider = createDshRuntimeProvider(fake.port, { providerInstanceId: asProviderInstanceId('dsh:settle') })
+    const provider = createDshRuntimeProvider(fake.port, {
+      providerInstanceId: asProviderInstanceId('dsh:settle'),
+      turnStartTimeoutMs: 5,
+    })
     const settledEvents: Extract<RuntimeEventV1, { kind: 'command.settled' }>[] = []
     provider.subscribe((ev) => {
       if (ev.kind === 'command.settled') settledEvents.push(ev)
@@ -668,5 +671,188 @@ describe('DshRuntimeProvider regressions', () => {
     expect(liveReserved.ref.nativeId).toBe('reserved-prealloc-1')
 
     await provider.dispose()
+  })
+
+  it('waits for observable turn/start when followup does not mark the agent busy synchronously and ignores early idle notifications', async () => {
+    const events: DshSessionEvent[] = []
+    let status: 'idle' | 'running' = 'idle'
+    let idlePromise: Promise<void> = Promise.resolve()
+    let resolveIdle: (() => void) | undefined
+    const statusListeners = new Set<(agent: DshAgent, st: 'idle' | 'running') => void>()
+
+    const agent: DshAgent = {
+      id: 'delayed-sess-1',
+      get status() { return status },
+      session: {
+        id: 'delayed-sess-1',
+        get seq() { return events.length },
+        snapshotEvents: () => [...events],
+      },
+      followup(msg) {
+        // Emit a spurious early 'idle' before the delayed turn actually starts,
+        // proving idle notifications do not prematurely release the turn-start wait.
+        queueMicrotask(() => {
+          for (const fn of statusListeners) fn(agent, 'idle')
+        })
+        setTimeout(() => {
+          status = 'running'
+          idlePromise = new Promise<void>((r) => { resolveIdle = r })
+          for (const fn of statusListeners) fn(agent, 'running')
+          events.push({ seq: events.length + 1, type: 'user/message', data: msg })
+          events.push({ seq: events.length + 1, type: 'turn/start', data: { turn: 1 } })
+          setTimeout(() => {
+            events.push({
+              seq: events.length + 1,
+              type: 'assistant/message',
+              data: { message: { content: [{ type: 'text', text: 'delayed-reply' }] } },
+            })
+            events.push({ seq: events.length + 1, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+            status = 'idle'
+            for (const fn of statusListeners) fn(agent, 'idle')
+            resolveIdle?.()
+          }, 20)
+        }, 30)
+      },
+      steer() {},
+      cancel() {
+        status = 'idle'
+        for (const fn of statusListeners) fn(agent, 'idle')
+        resolveIdle?.()
+      },
+      whenIdle: () => idlePromise,
+    }
+
+    const delayPort: DshHostPort = {
+      createAgent: async () => ({ agent, dispose: async () => {} }),
+      resumeAgent: async () => ({ agent, dispose: async () => {} }),
+      getLiveAgent: (id) => (id === agent.id ? agent : undefined),
+      listLiveAgents: () => [agent],
+      listPersistedSessions: async () => [{ id: agent.id, eventCount: events.length }],
+      statPersistedSession: async (id) => (id === agent.id ? { id: agent.id, eventCount: events.length } : undefined),
+      readPersistedEvents: async () => [...events],
+      flushSession: async () => {},
+      onAgentStatus: (handler) => {
+        statusListeners.add(handler)
+        return () => { statusListeners.delete(handler) }
+      },
+      onApprovalRequest: () => () => {},
+      onUserQuestionRequest: () => () => {},
+    }
+
+    const provider = createDshRuntimeProvider(delayPort, { providerInstanceId: asProviderInstanceId('dsh:delayed') })
+    const settledEvents: Extract<RuntimeEventV1, { kind: 'command.settled' }>[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'command.settled') settledEvents.push(ev)
+    })
+
+    try {
+      const created = await provider.create({ requestId: asRequestId('delay-create') })
+      const ref = created.data!.sessionRef
+      const receipt = await provider.execute(ref, {
+        kind: 'send',
+        requestId: asRequestId('delay-send-1'),
+        content: 'hello async driver',
+      })
+      expect(receipt.status).toBe('accepted')
+
+      const settled = await new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((resolvePromise, rejectPromise) => {
+        let stopped = false
+        let pollTimer: ReturnType<typeof setTimeout> | undefined
+        const deadline = setTimeout(() => {
+          stopped = true
+          if (pollTimer !== undefined) clearTimeout(pollTimer)
+          rejectPromise(new Error('Timed out waiting for delayed send settlement'))
+        }, 1000)
+        const check = () => {
+          if (stopped) return
+          const hit = settledEvents.find((e) => e.requestId === 'delay-send-1')
+          if (hit) {
+            stopped = true
+            clearTimeout(deadline)
+            resolvePromise(hit)
+            return
+          }
+          pollTimer = setTimeout(check, 10)
+        }
+        check()
+      })
+
+      expect(settled.outcome).toBe('completed')
+      expect(settled.detail).toMatchObject({ turnEndReason: 'completed' })
+    } finally {
+      await provider.dispose()
+    }
+  })
+
+  it('settles a silent host once as IN_DOUBT at the bounded turn-start deadline and ignores late status transitions', async () => {
+    vi.useFakeTimers()
+    const statusListeners = new Set<(agent: DshAgent, st: 'idle' | 'running') => void>()
+    let status: 'idle' | 'running' = 'idle'
+    const agent: DshAgent = {
+      id: 'silent-sess-1',
+      get status() { return status },
+      session: { id: 'silent-sess-1', seq: 0, snapshotEvents: () => [] },
+      followup() {
+        // Silent drop: never transitions to running and never appends events.
+      },
+      steer() {},
+      cancel() { status = 'idle' },
+      whenIdle: () => Promise.resolve(),
+    }
+    const silentPort: DshHostPort = {
+      createAgent: async () => ({ agent, dispose: async () => {} }),
+      resumeAgent: async () => ({ agent, dispose: async () => {} }),
+      getLiveAgent: (id) => (id === agent.id ? agent : undefined),
+      listLiveAgents: () => [agent],
+      listPersistedSessions: async () => [{ id: agent.id, eventCount: 0 }],
+      statPersistedSession: async (id) => (id === agent.id ? { id: agent.id, eventCount: 0 } : undefined),
+      readPersistedEvents: async () => [],
+      flushSession: async () => {},
+      onAgentStatus: (handler) => {
+        statusListeners.add(handler)
+        return () => { statusListeners.delete(handler) }
+      },
+      onApprovalRequest: () => () => {},
+      onUserQuestionRequest: () => () => {},
+    }
+
+    const provider = createDshRuntimeProvider(silentPort, { providerInstanceId: asProviderInstanceId('dsh:silent') })
+    const settledEvents: Extract<RuntimeEventV1, { kind: 'command.settled' }>[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'command.settled') settledEvents.push(ev)
+    })
+
+    try {
+      const created = await provider.create({ requestId: asRequestId('silent-create') })
+      const ref = created.data!.sessionRef
+      const receipt = await provider.execute(ref, {
+        kind: 'send',
+        requestId: asRequestId('silent-send-1'),
+        content: 'dropped wake',
+      })
+      expect(receipt.status).toBe('accepted')
+
+      // Before the 5000ms bounded deadline, no premature settlement has fired.
+      await vi.advanceTimersByTimeAsync(4_999)
+      expect(settledEvents.filter((e) => e.requestId === 'silent-send-1')).toHaveLength(0)
+
+      // At the deadline, settles exactly once as IN_DOUBT.
+      await vi.advanceTimersByTimeAsync(1)
+      const afterTimeout = settledEvents.filter((e) => e.requestId === 'silent-send-1')
+      expect(afterTimeout).toHaveLength(1)
+      expect(afterTimeout[0]?.outcome).toBe('in-doubt')
+      expect(afterTimeout[0]?.error?.code).toBe('IN_DOUBT')
+
+      // A late status transition after timeout must not emit a duplicate settlement.
+      status = 'running'
+      for (const fn of statusListeners) fn(agent, 'running')
+      status = 'idle'
+      for (const fn of statusListeners) fn(agent, 'idle')
+      await vi.advanceTimersByTimeAsync(100)
+      expect(settledEvents.filter((e) => e.requestId === 'silent-send-1')).toHaveLength(1)
+    } finally {
+      await provider.dispose()
+      vi.useRealTimers()
+    }
   })
 })

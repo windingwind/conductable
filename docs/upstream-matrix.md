@@ -6,7 +6,8 @@ for development, **not** compatibility claims; a row becomes "supported" only wi
 | Component | Pinned for development | Source / evidence | Status |
 | --- | --- | --- | --- |
 | DSH Desktop | 0.4.1-alpha.1, macOS arm64, official unmodified `.app` | `Info.plist`, `dsh --version` | preview baseline; owner to confirm RC/stable target |
-| DSH CLI | 0.4.1-alpha.1 (`Contents/Resources/runtime/cli/bin/dsh`) | same artifact | used for automated host tests |
+| DSH Desktop (`dmg2`) | 0.4.1-alpha.2, macOS arm64, official unmodified `.app`; `Info.plist` & `dsh --version` `0.4.1-alpha.2`; bundled `@deepseek-ai/cordis` `4.3.1-alpha.3`; runtime `node 24.22.3`, `pnpm 11.28.5` | [v0.4.1-alpha.2 DMG](https://github.com/LinJianKun/deepseek-harness-desktop-mirror/releases/download/v0.4.1-alpha.2/deepseek-harness-0.4.1-alpha.2-mac-arm64.dmg) (DMG size: 287,840,176 bytes, `sha256:3dcd9ffb0754e716a53b556002ca0751428a0445d7bc364ea718e0fee2c0a574`); `codesign --verify --deep --strict` PASS (`TeamIdentifier=NAN929V4UM`); `spctl -a -vvv -t install` & `-t execute` accepted (`source=Notarized Developer ID`); `xcrun stapler validate`: no ticket stapled to `.app` | cross-host upgrade target (`D316, 2027-01-01`); fetched & SHA-checked per run, never committed, cached, or re-hosted |
+| DSH CLI | 0.4.1-alpha.1 (`Contents/Resources/runtime/cli/bin/dsh`) | `0.4.1-alpha.1` Desktop | used for automated host tests |
 | DSH source | tag `dsh-v0.4.1-alpha.1`, commit `c66d0951286d8351e85186dc50d660ae2703ba4c` | `upstream/deepseek-harness` | matches Desktop; read-only reference |
 | DSH bundled runtime | node 24.22.3, pnpm 11.28.5 | `runtime/versions.json` | conductable toolchain aligned |
 | `@deepseek-ai/cordis` | 4.3.1-alpha.1 (host copy); peer range `~4.3.1-alpha.1` | host `app.asar`, `dsh-base` deps | |

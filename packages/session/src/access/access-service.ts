@@ -28,6 +28,7 @@ import {
   type IdentityNamespace,
   type ResultV1,
 } from '@conductable/api-v1/common'
+import type { CoordinationClientV1 } from '@conductable/api-v1/coordination'
 import type { MessagingClientV1 } from '@conductable/api-v1/messaging'
 import type { BindingId, OrganizationClientV1 } from '@conductable/api-v1/organization'
 import type { SessionClientV1 } from '@conductable/api-v1/session'
@@ -47,6 +48,8 @@ export interface AccessServiceOptions {
 export interface AccessServiceHandle extends AccessServiceV1 {
   /** Returns the current local owner secret (creating it on first call). Never log this value. */
   getOwnerSecret(): string
+  /** Revalidates an `AccessSubjectV1` against the currently registered `AuthorityAdapterV1`. */
+  authorizeSubject(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>>
   /** Invalidates all active principals and clears all registrations. */
   dispose(): void
 }
@@ -56,9 +59,9 @@ interface TrackedPrincipal {
   readonly invalidate: () => void
 }
 
-function makeUnavailableView<T extends OrganizationClientV1 | MessagingClientV1 | SessionClientV1>(
+function makeUnavailableView<T extends OrganizationClientV1 | MessagingClientV1 | SessionClientV1 | CoordinationClientV1>(
   principal: AccessPrincipalV1,
-  domain: 'organization' | 'messaging' | 'session',
+  domain: 'organization' | 'messaging' | 'session' | 'coordination',
 ): T {
   const unavailable = (): Promise<ResultV1<never>> => {
     const valid = principal.check()
@@ -69,6 +72,7 @@ function makeUnavailableView<T extends OrganizationClientV1 | MessagingClientV1 
     query: () => unavailable(),
     command: () => unavailable(),
     subscribe: () => () => {},
+    ...(domain === 'coordination' ? { subscribeDecisions: () => () => {} } : {}),
   } as unknown as T
 }
 
@@ -178,11 +182,13 @@ class AccessRuntime {
     const orgProvider = this.views.get('organization') as Extract<BoundViewProviderV1, { kind: 'organization' }> | undefined
     const msgProvider = this.views.get('messaging') as Extract<BoundViewProviderV1, { kind: 'messaging' }> | undefined
     const sessProvider = this.views.get('session') as Extract<BoundViewProviderV1, { kind: 'session' }> | undefined
+    const coordProvider = this.views.get('coordination') as Extract<BoundViewProviderV1, { kind: 'coordination' }> | undefined
 
     return {
       organization: orgProvider ? orgProvider.open(principal) : makeUnavailableView<OrganizationClientV1>(principal, 'organization'),
       messaging: msgProvider ? msgProvider.open(principal) : makeUnavailableView<MessagingClientV1>(principal, 'messaging'),
       session: sessProvider ? sessProvider.open(principal) : makeUnavailableView<SessionClientV1>(principal, 'session'),
+      coordination: coordProvider ? coordProvider.open(principal) : makeUnavailableView<CoordinationClientV1>(principal, 'coordination'),
       check: () => principal.check(),
       onInvalidated: listener => principal.onInvalidated(listener),
     }
@@ -297,6 +303,19 @@ class AccessRuntime {
     }
   }
 
+  async authorizeSubject(subject: AccessSubjectV1, request: AuthorityRequestV1): Promise<ResultV1<void>> {
+    if (this.disposed) return fail(conductableError('UNAVAILABLE', 'Access service is disposed'))
+    if (subject.kind === 'localOwner') return ok(undefined)
+    if (!this.authority) {
+      return fail(conductableError('UNAVAILABLE', 'Authority adapter is not registered'))
+    }
+    try {
+      return await this.authority.authorize(subject, request)
+    } catch (err) {
+      return fail(toConductableError(err))
+    }
+  }
+
   dispose(): void {
     this.disposed = true
     this.disposeAuthoritySub?.()
@@ -329,6 +348,7 @@ export function createAccessService(options?: AccessServiceOptions): AccessServi
     authenticate: credential => runtime.authenticate(credential),
     register,
     getOwnerSecret: () => runtime.getOwnerSecret(),
+    authorizeSubject: (subject, request) => runtime.authorizeSubject(subject, request),
     dispose: () => runtime.dispose(),
   }
 }
