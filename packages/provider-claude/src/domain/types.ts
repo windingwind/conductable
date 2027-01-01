@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import type {
   HistoryEntryV1,
   ProviderInstanceId,
+  ResolvedToolAttachmentV1,
   SessionCapability,
   WorkspaceRef,
 } from '@conductable/api-v1/session'
@@ -54,6 +55,8 @@ export interface ClaudeProviderConfig {
   readonly defaultWorkspace?: WorkspaceRef
   /** Optional in-process SDK MCP server configs injected into every managed turn. */
   readonly mcpServers?: Readonly<Record<string, unknown>>
+  /** Maximum ms `create({ initialPrompt })` waits for SDK `init` before returning `IN_DOUBT` (default: `15000`). */
+  readonly initTimeoutMs?: number
 }
 
 /** Resolved, immutable configuration with all defaults applied once at construction. */
@@ -76,6 +79,8 @@ export interface ResolvedClaudeProviderConfig {
   readonly defaultWorkspace: WorkspaceRef | null
   /** In-process SDK MCP server configs. */
   readonly mcpServers: Readonly<Record<string, unknown>>
+  /** Maximum ms `create({ initialPrompt })` waits for SDK `init` confirmation. */
+  readonly initTimeoutMs: number
 }
 
 /** Pinned SDK / bundled CLI runtime version identifier reported in `ProviderDescriptorV1`. */
@@ -95,6 +100,7 @@ export const CLAUDE_SUPPORTED_CAPABILITIES: readonly SessionCapability[] = [
   'session.detach',
   'session.adopt',
   'session.history',
+  'session.toolAttachment',
   'request.approval',
 ] as const
 
@@ -109,6 +115,7 @@ export const DEFAULT_CLAUDE_PROVIDER_CONFIG: ResolvedClaudeProviderConfig = {
   configDir: null,
   defaultWorkspace: null,
   mcpServers: {},
+  initTimeoutMs: 15_000,
 }
 
 /** Resolves optional user config into a fully defaulted immutable config record. */
@@ -123,6 +130,7 @@ export function resolveClaudeConfig(input?: ClaudeProviderConfig): ResolvedClaud
     configDir: input?.configDir ?? null,
     defaultWorkspace: input?.defaultWorkspace ?? null,
     mcpServers: input?.mcpServers ? { ...input.mcpServers } : DEFAULT_CLAUDE_PROVIDER_CONFIG.mcpServers,
+    initTimeoutMs: input?.initTimeoutMs ?? DEFAULT_CLAUDE_PROVIDER_CONFIG.initTimeoutMs,
   }
 }
 
@@ -191,6 +199,8 @@ export interface ClaudeTurnParams {
   readonly sessionId?: string
   /** Existing native session UUID passed via SDK `resume` on subsequent turns. */
   readonly resumeNativeId?: string
+  /** Optional non-persisted stdio MCP tool attachment injected for this turn only (ADR-0006). */
+  readonly toolAttachment?: ResolvedToolAttachmentV1
   /** Callback invoked when Claude Code requests live tool permission (`canUseTool`). */
   readonly onPermissionRequest: (prompt: ClaudePermissionPrompt) => Promise<ClaudePermissionOutcome>
 }
@@ -213,6 +223,8 @@ export interface PersistedClaudeSession {
   readonly cwd: string
   /** Optional human-readable session title. */
   readonly title?: string
+  /** True when discovered from pre-turn pending storage (no native SDK transcript yet). */
+  readonly pending?: boolean
 }
 
 /** Injected transport seam decoupling `ClaudeRuntimeProvider` from SDK subprocess I/O. */
@@ -223,6 +235,10 @@ export interface ClaudeRuntimeTransport {
   listHistory(nativeId: string, cwd: string): Promise<readonly HistoryEntryV1[]>
   /** Optional cold discovery of persisted sessions on disk. */
   discoverPersisted?(workspaceRoot?: string): Promise<readonly PersistedClaudeSession[]>
+  /** Optional pre-turn persistence for `create()` without `initialPrompt` so restarts never return NOT_FOUND. */
+  persistPendingSession?(session: PersistedClaudeSession): Promise<void>
+  /** Optional cleanup once the first SDK `init` confirms native transcript persistence on disk. */
+  clearPendingSession?(nativeId: string): Promise<void>
 }
 
 /** Computes a deterministic SHA-256 digest binding `(toolName, input)` without leaking payloads. */
