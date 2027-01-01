@@ -576,11 +576,12 @@ export function evaluateVerdicts(pr, acceptedHeads, opts = {}) {
   }
 
   for (const replaced of replacedReviewers) {
-    const list = (byReviewer.get(replaced) ?? []).toSorted(
-      (a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt),
-    )
-    const latest = list.at(-1)
-    if (latest && latest.verdict === 'request-changes' && verdictCoversAcceptedHead(latest, acceptedHeads)) {
+    const currentList = (byReviewer.get(replaced) ?? [])
+      .filter((e) => verdictCoversAcceptedHead(e, acceptedHeads))
+      .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
+    const latestCurrent = currentList.at(-1)
+    if (latestCurrent && latestCurrent.verdict === 'request-changes') {
+      byReviewer.set(replaced, currentList)
       askedSet.add(replaced)
     }
   }

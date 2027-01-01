@@ -1134,26 +1134,103 @@ describe('tools/merge-pr two-base (D310: integration/m2 + integration/w2)', () =
       assert.equal(trainVerdict.ok, true, trainVerdict.reason)
       assert.deepEqual(trainVerdict.approvedReviewers, ['dsh-codex-review4'])
 
-      // Unresolved current-head REQUEST-CHANGES from replaced reviewer still blocks
-      const blockedByCurrentFinding = evaluateVerdicts(
+      // Unresolved current-head REQUEST-CHANGES from replaced reviewer still blocks BOTH train and loop,
+      // even when review4 approved later (18:54 review3 REQ -> 18:55 review4 APPROVE) OR when a late
+      // review3 APPROVE arrives on an older non-carried head B (Codex4 Round-2 Majors 1 & 2)
+      const evalBoth = (reviews) => {
+        const candidate = { ...reassignedPr, reviews }
+        const loop = evaluatePrLoop(
+          { prs: [candidate], sessions: [], coordinatorSession: 'coord-session', ciHeld: false, basePushCi: null },
+          { lastSentAt: {} },
+          Date.parse('2027-01-01T19:05:00Z'),
+          30 * 60_000,
+          W2_BASE,
+          { reviewerOverrides: parsed.overrides },
+        )
+        const train = evaluateVerdicts(candidate, new Set([curHead]), { reviewerOverrides: parsed.overrides })
+        return {
+          loopEnqueues: loop.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 130),
+          train,
+        }
+      }
+
+      // Seq 1: review3 REQ on curHead at 18:54, review4 APPROVE on curHead at 18:55 -> BOTH block
+      const seq1 = evalBoth([
         {
-          ...reassignedPr,
-          reviews: [
-            ...reassignedPr.reviews,
-            {
-              author: { login: 'windingwind' },
-              state: 'COMMENTED',
-              body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
-              commit: { oid: curHead },
-              submittedAt: '2027-01-01T19:03:00Z',
-            },
-          ],
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:54:00Z',
         },
-        new Set([curHead]),
-        { reviewerOverrides: parsed.overrides },
-      )
-      assert.equal(blockedByCurrentFinding.ok, false)
-      assert.match(blockedByCurrentFinding.reason ?? '', /dsh-codex-review3:REQUEST-CHANGES/)
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:55:00Z',
+        },
+      ])
+      assert.equal(seq1.loopEnqueues, false)
+      assert.equal(seq1.train.ok, false)
+      assert.match(seq1.train.reason ?? '', /dsh-codex-review3:REQUEST-CHANGES/)
+
+      // Seq 2: review4 APPROVE on curHead at 18:55, review3 REQ on curHead at 18:56,
+      // late review3 APPROVE on older non-carried oldHead at 18:57 -> BOTH STILL BLOCK
+      const seq2 = evalBoth([
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:55:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:56:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review3 at ${oldHead.slice(0, 7)}`,
+          commit: { oid: oldHead },
+          submittedAt: '2027-01-01T18:57:00Z',
+        },
+      ])
+      assert.equal(seq2.loopEnqueues, false)
+      assert.equal(seq2.train.ok, false)
+      assert.match(seq2.train.reason ?? '', /dsh-codex-review3:REQUEST-CHANGES/)
+
+      // Seq 3: review4 APPROVE on curHead at 18:55, review3 REQ on curHead at 18:56,
+      // review3 clears with APPROVE on curHead at 18:57 -> BOTH ACCEPT
+      const seq3 = evalBoth([
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:55:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: REQUEST-CHANGES\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:56:00Z',
+        },
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review3 at ${curHead.slice(0, 7)}`,
+          commit: { oid: curHead },
+          submittedAt: '2027-01-01T18:57:00Z',
+        },
+      ])
+      assert.equal(seq3.loopEnqueues, true)
+      assert.equal(seq3.train.ok, true, seq3.train.reason)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

@@ -704,7 +704,11 @@ export function evaluatePrLoop(
     ]
 
     // Assign each current-head verdict to at most ONE explicit reviewer
+    const replacedReviewers = new Set(
+      overrideRes.applied.map((o) => o.replace).filter((r) => !reviewers.includes(r)),
+    )
     const byReviewer = new Map()
+    const byReplacedReviewer = new Map()
     const unattributedVerdicts = []
     for (const v of currentHeadVerdicts) {
       const attribution = attributeReviewer(v, reviewers)
@@ -712,6 +716,10 @@ export function evaluatePrLoop(
         const list = byReviewer.get(attribution.reviewer) ?? []
         list.push({ ...v, explicit: attribution.explicit })
         byReviewer.set(attribution.reviewer, list)
+      } else if (attribution && replacedReviewers.has(attribution.reviewer)) {
+        const list = byReplacedReviewer.get(attribution.reviewer) ?? []
+        list.push({ ...v, explicit: attribution.explicit })
+        byReplacedReviewer.set(attribution.reviewer, list)
       } else {
         unattributedVerdicts.push(v)
       }
@@ -761,6 +769,21 @@ export function evaluatePrLoop(
         allReviewersApprovedCurrentHead = false
       } else {
         latestApprovedByReviewer.set(reviewer, latest)
+      }
+    }
+
+    // A replaced reviewer's latest current-head verdict still blocks if it is REQUEST-CHANGES
+    // (matches merge-pr: only a newer current-head APPROVE from that same replaced reviewer clears it;
+    // the replacement reviewer's APPROVE does not).
+    for (const replaced of replacedReviewers) {
+      const matching = (byReplacedReviewer.get(replaced) ?? []).toSorted(
+        (a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt),
+      )
+      const latest = matching.at(-1)
+      if (latest?.verdict === 'request-changes') {
+        allReviewersApprovedCurrentHead = false
+        const ms = Date.parse(latest.submittedAt)
+        if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
       }
     }
 
