@@ -7,7 +7,9 @@
  * real process restart. Missing credentials record `NOT_VERIFIED` (never `PASS`).
  */
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { asRequestId, type RequestId } from '../../../packages/api-v1/src/common/index.js'
@@ -19,6 +21,7 @@ import {
 } from '../../../packages/provider-claude/src/index.js'
 import {
   CLAUDE_PROBE_MODEL,
+  ProbeEvidenceError,
   resolveClaudeProbeAuth,
   writeProbeEvidence,
 } from './evidence.js'
@@ -107,6 +110,27 @@ function recordMissingCredentials(probeName: string): void {
   })
 }
 
+describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
+  it('treats a fresh empty CLAUDE_CONFIG_DIR without API key as unauthenticated (NOT_VERIFIED, never PASS)', () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'claude-empty-config-'))
+    try {
+      const auth = resolveClaudeProbeAuth({ CLAUDE_CONFIG_DIR: emptyDir })
+      expect(auth).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
+      expect(() =>
+        writeProbeEvidence({
+          probeName: 'empty-dir-guard',
+          status: 'PASS',
+          authMode: auth.authMode,
+          expected: 'should fail',
+          actual: 'should fail',
+        }),
+      ).toThrow(ProbeEvidenceError)
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('PROV-03 L3 real Claude probes', () => {
   it('interrupt: real in-flight turn yields explicit SDK cancellation evidence', async (ctx) => {
     const auth = resolveClaudeProbeAuth()
@@ -121,6 +145,7 @@ describe('PROV-03 L3 real Claude probes', () => {
     let liveExecutionId: string | null = null
     let turnCompletedExecutionId: string | null = null
     let turnCompletedOutcome: string | null = null
+    let armedForTargetSend = false
     let resolveRunning: (() => void) | null = null
     let resolveSettled: (() => void) | null = null
     const runningReady = new Promise<void>((r) => {
@@ -132,6 +157,7 @@ describe('PROV-03 L3 real Claude probes', () => {
     const sendReqId = asRequestId('l3-int-send')
 
     const dispose = provider.subscribe((ev) => {
+      if (!armedForTargetSend) return
       if (ev.kind === 'session.observed' && ev.observation.activity === 'running' && ev.observation.execution) {
         liveExecutionId = ev.observation.execution.nativeExecutionId
         resolveRunning?.()
@@ -158,11 +184,13 @@ describe('PROV-03 L3 real Claude probes', () => {
         await new Promise((r) => setTimeout(r, 100))
       }
 
+      armedForTargetSend = true
       const sendReceipt = await provider.execute(ref, {
         kind: 'send',
         requestId: sendReqId,
         content: 'Write a detailed 1500-word essay on the architecture of suspension bridges.',
       })
+      expect(sendReceipt.status).toBe('accepted')
       await runningReady
       await new Promise((r) => setTimeout(r, 350))
       const intReceipt = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('l3-int-cmd') })
@@ -223,6 +251,9 @@ describe('PROV-03 L3 real Claude probes', () => {
       const resumeReceipt = await provider.execute(ref, { kind: 'resume', requestId: asRequestId('l3-res-resume') })
       const turn2 = await sendAndAwaitSettled(provider, ref, asRequestId('l3-res-t2'), 'Reply with ONLY TURN2_OK.')
       const afterHistory = await provider.history(ref)
+      const afterSnap = await provider.snapshot(ref)
+      const turn1Survived = afterHistory.items.some((m) => m.role === 'assistant' && m.content.includes('TURN1_OK'))
+      const sameNativeSession = afterSnap.ref.nativeId === ref.nativeId
 
       const actual = {
         detachStatus: detachReceipt.status,
@@ -231,13 +262,17 @@ describe('PROV-03 L3 real Claude probes', () => {
         turn2Settled: turn2.settledOutcome,
         historyBefore: beforeHistory.items.length,
         historyAfter: afterHistory.items.length,
+        turn1Survived,
+        sameNativeSession,
       }
       const passed =
         detachReceipt.status === 'accepted' &&
         resumeReceipt.status === 'accepted' &&
         turn2.accepted &&
         turn2.settledOutcome === 'completed' &&
-        afterHistory.items.length > beforeHistory.items.length
+        afterHistory.items.length > beforeHistory.items.length &&
+        turn1Survived &&
+        sameNativeSession
       writeProbeEvidence({
         probeName: 'resume',
         status: passed ? 'PASS' : 'FAIL',
@@ -264,11 +299,13 @@ describe('PROV-03 L3 real Claude probes', () => {
     const allowPath = join(workspace, 'approved.txt')
     const denyPath = join(workspace, 'denied.txt')
     const allowDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_ALLOW_OK' })
+    const tamperedContentDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_TAMPERED_CONTENT' })
     const denyDigest = computeActionDigest('Write', { file_path: denyPath, content: 'L3_DENY_ME' })
     const provider = makeProvider(workspace, auth.configDir)
     const trace: Record<string, unknown>[] = []
     let allowedCount = 0
     let deniedCount = 0
+    let tamperedRejectedBeforeWrite = false
     let allReceiptsAccepted = true
     let resolveIdx = 0
 
@@ -278,10 +315,30 @@ describe('PROV-03 L3 real Claude probes', () => {
       const isExactAllow = req.detail?.['toolName'] === 'Write' && req.actionDigest === allowDigest
       const isExactDeny = req.detail?.['toolName'] === 'Write' && req.actionDigest === denyDigest
       resolveIdx += 1
-      void provider
-        .execute(req.sessionRef, {
+      const currentIdx = resolveIdx
+      void (async () => {
+        if (isExactAllow) {
+          const tampered = await provider.execute(req.sessionRef, {
+            kind: 'resolveRequest',
+            requestId: asRequestId(`l3-app-tampered-${currentIdx}`),
+            nativeRequestId: req.nativeRequestId,
+            actionDigest: tamperedContentDigest,
+            generation: req.generation,
+            decision: { action: 'approve', reason: 'Must reject same-path changed-content digest' },
+          })
+          tamperedRejectedBeforeWrite =
+            tampered.status === 'rejected' && tampered.error?.code === 'CONFLICT' && !existsSync(allowPath)
+          trace.push({
+            phase: 'resolveRequest_tampered_content',
+            nativeRequestId: req.nativeRequestId,
+            receiptStatus: tampered.status,
+            errorCode: tampered.error?.code ?? null,
+            fileAbsentBeforeResolve: !existsSync(allowPath),
+          })
+        }
+        const receipt = await provider.execute(req.sessionRef, {
           kind: 'resolveRequest',
-          requestId: asRequestId(`l3-app-resolve-${resolveIdx}`),
+          requestId: asRequestId(`l3-app-resolve-${currentIdx}`),
           nativeRequestId: req.nativeRequestId,
           actionDigest: req.actionDigest,
           generation: req.generation,
@@ -289,18 +346,17 @@ describe('PROV-03 L3 real Claude probes', () => {
             ? { action: 'approve', reason: 'Exact fixture Write digest matched' }
             : { action: 'deny', reason: 'Parameter-bound approval denied' },
         })
-        .then((receipt) => {
-          if (receipt.status !== 'accepted') allReceiptsAccepted = false
-          else if (isExactAllow) allowedCount += 1
-          else if (isExactDeny) deniedCount += 1
-          trace.push({
-            phase: 'resolveRequest',
-            nativeRequestId: req.nativeRequestId,
-            toolName: req.detail?.['toolName'] ?? null,
-            matched: isExactAllow ? 'allow' : isExactDeny ? 'deny_expected' : 'deny_unexpected',
-            receiptStatus: receipt.status,
-          })
+        if (receipt.status !== 'accepted') allReceiptsAccepted = false
+        else if (isExactAllow) allowedCount += 1
+        else if (isExactDeny) deniedCount += 1
+        trace.push({
+          phase: 'resolveRequest',
+          nativeRequestId: req.nativeRequestId,
+          toolName: req.detail?.['toolName'] ?? null,
+          matched: isExactAllow ? 'allow' : isExactDeny ? 'deny_expected' : 'deny_unexpected',
+          receiptStatus: receipt.status,
         })
+      })()
     })
 
     try {
@@ -316,9 +372,21 @@ describe('PROV-03 L3 real Claude probes', () => {
       }
       const allowContent = existsSync(allowPath) ? readFileSync(allowPath, 'utf8') : null
       const denyExists = existsSync(denyPath)
-      const actual = { allowedCount, deniedCount, allReceiptsAccepted, allowContentMatches: allowContent === 'L3_ALLOW_OK', denyExists }
+      const actual = {
+        allowedCount,
+        deniedCount,
+        tamperedRejectedBeforeWrite,
+        allReceiptsAccepted,
+        allowContentMatches: allowContent === 'L3_ALLOW_OK',
+        denyExists,
+      }
       const passed =
-        allReceiptsAccepted && allowedCount >= 1 && deniedCount >= 1 && allowContent === 'L3_ALLOW_OK' && !denyExists
+        allReceiptsAccepted &&
+        tamperedRejectedBeforeWrite &&
+        allowedCount >= 1 &&
+        deniedCount >= 1 &&
+        allowContent === 'L3_ALLOW_OK' &&
+        !denyExists
       writeProbeEvidence({
         probeName: 'native-approval',
         status: passed ? 'PASS' : 'FAIL',
@@ -385,14 +453,14 @@ describe('PROV-03 L3 real Claude probes', () => {
       ctx.skip()
       return
     }
-    const secret = '8394'
+    const secret = `CW-${randomBytes(3).toString('hex').toUpperCase()}`
     const workspace = makeProbeWorkspace('memory-restart')
     const provider = makeProvider(workspace, auth.configDir)
     try {
       const created = await provider.create({
         requestId: asRequestId('l3-mem-create'),
         workspace: { rootPath: workspace },
-        initialPrompt: `Remember the 4-digit recall codeword ${secret} for a later turn. Do NOT repeat the digits in this reply; reply with ONLY the exact word STORED_OK.`,
+        initialPrompt: `Remember the exact recall codeword ${secret} for a later turn. Do NOT repeat the codeword in this reply; reply with ONLY the exact word STORED_OK.`,
       })
       const ref = created.data?.sessionRef
       if (!ref) throw new Error('Expected sessionRef')
@@ -400,8 +468,8 @@ describe('PROV-03 L3 real Claude probes', () => {
         await new Promise((r) => setTimeout(r, 100))
       }
       const turn1History = await provider.history(ref)
-      const turn1Assistant = turn1History.items.filter((m) => m.role === 'assistant').map((m) => m.content).join('\n')
-      const turn1DidNotEcho = !turn1Assistant.includes(secret)
+      const turn1Assistant = turn1History.items.filter((m) => m.role === 'assistant').map((m) => m.content).join('\n').trim()
+      const turn1CompletedWithoutSecret = turn1Assistant.length > 0 && !turn1Assistant.includes(secret)
       provider.dispose()
 
       const childResult = await runRestartChild({
@@ -411,10 +479,14 @@ describe('PROV-03 L3 real Claude probes', () => {
         model: CLAUDE_PROBE_MODEL,
         nativeId: ref.nativeId,
         sessionRefId: ref.id,
-        expectedSecret: secret,
       })
-      const actual = { turn1DidNotEcho, ...childResult }
-      const passed = turn1DidNotEcho && childResult['ok'] === true
+      const newReplies = Array.isArray(childResult['newAssistantReplies'])
+        ? (childResult['newAssistantReplies'] as string[])
+        : []
+      const exactNewReplyMatch = newReplies.some((reply) => reply.trim() === secret)
+      const { newAssistantReplies: _omitted, ...safeChildResult } = childResult
+      const actual = { turn1CompletedWithoutSecret, exactNewReplyMatch, newReplyCount: newReplies.length, ...safeChildResult }
+      const passed = turn1CompletedWithoutSecret && childResult['ok'] === true && exactNewReplyMatch
       writeProbeEvidence(
         {
           probeName: 'memory-after-restart',

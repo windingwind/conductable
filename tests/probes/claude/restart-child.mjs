@@ -95,20 +95,27 @@ async function runRecallAfterRestart(provider, args) {
     provider,
     found.ref,
     asRequestId('l3-restart-recall'),
-    'What exact 4-digit recall codeword did I ask you to remember earlier? Reply with ONLY the 4 digits.',
+    'What exact recall codeword did I ask you to remember earlier? Reply with ONLY the exact codeword and nothing else.',
   )
   const after = await provider.history(found.ref)
-  const latestReply = after.items.filter((m) => m.role === 'assistant').at(-1)?.content ?? ''
-  const recalled = latestReply.includes(args.expectedSecret)
+  // Return only newly appended assistant replies after the recall prompt; parent checks exact match.
+  const newAssistantReplies = after.items
+    .slice(before.items.length)
+    .filter((m) => m.role === 'assistant')
+    .map((m) => m.content)
   return {
-    ok: receipt.status === 'accepted' && settled?.outcome === 'completed' && recalled && after.items.length > before.items.length,
+    ok:
+      receipt.status === 'accepted' &&
+      settled?.outcome === 'completed' &&
+      after.items.length > before.items.length &&
+      newAssistantReplies.length > 0,
     rediscovered: true,
     ownership: (await provider.snapshot(found.ref)).ownership,
     nativeState: (await provider.snapshot(found.ref)).nativeState ?? null,
     historyBefore: before.items.length,
     historyAfter: after.items.length,
     settledOutcome: settled?.outcome ?? null,
-    recalled,
+    newAssistantReplies,
   }
 }
 

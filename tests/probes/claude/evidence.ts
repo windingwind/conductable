@@ -4,7 +4,7 @@
  * `trace.jsonl`. Temporary local helper until L9's shared `tests/probes/support` lands.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../../packages/provider-claude/src/index.js'
@@ -52,13 +52,39 @@ export class ProbeEvidenceError extends Error {
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
+/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir). */
+export function hasClaudeConfigAuth(configDir: string): boolean {
+  if (!existsSync(configDir)) return false
+  for (const credFile of ['.credentials.json', 'credentials.json']) {
+    const p = join(configDir, credFile)
+    if (existsSync(p) && statSync(p).size > 2) return true
+  }
+  const settingsPath = join(configDir, 'settings.json')
+  if (!existsSync(settingsPath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>
+    if (typeof parsed['apiKeyHelper'] === 'string' && parsed['apiKeyHelper'].trim().length > 0) return true
+    const env = parsed['env']
+    if (env !== null && typeof env === 'object') {
+      const envObj = env as Record<string, unknown>
+      if (typeof envObj['ANTHROPIC_API_KEY'] === 'string' && envObj['ANTHROPIC_API_KEY'].trim().length > 0) return true
+      if (typeof envObj['ANTHROPIC_AUTH_TOKEN'] === 'string' && envObj['ANTHROPIC_AUTH_TOKEN'].trim().length > 0) return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
 /** Resolves Claude credentials from `ANTHROPIC_API_KEY`, `CLAUDE_CONFIG_DIR`, or `~/.claude-rai`. */
-export function resolveClaudeProbeAuth(): ClaudeProbeAuth {
-  const configuredDir = process.env['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude-rai')
-  if (existsSync(configuredDir)) {
+export function resolveClaudeProbeAuth(
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+): ClaudeProbeAuth {
+  const configuredDir = baseEnv['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude-rai')
+  if (hasClaudeConfigAuth(configuredDir)) {
     return { hasCredentials: true, configDir: configuredDir, authMode: 'config-dir' }
   }
-  if (process.env['ANTHROPIC_API_KEY']) {
+  if (baseEnv['ANTHROPIC_API_KEY'] && baseEnv['ANTHROPIC_API_KEY'].trim().length > 0) {
     return { hasCredentials: true, configDir: null, authMode: 'api-key' }
   }
   return { hasCredentials: false, configDir: null, authMode: 'none' }
