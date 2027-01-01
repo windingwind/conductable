@@ -1,6 +1,6 @@
 # Isolated DSH Host Test Support (`tests/integration/support/`)
 
-Shared integration harness owned by lane L4 (`docs/lanes/L4-provider-dsh.md`). Other lanes consume
+Shared integration harness owned by lane L4. Other lanes consume
 these helpers directly rather than forking their own `dsh` spawners.
 
 ## Exports (`./index.js`)
