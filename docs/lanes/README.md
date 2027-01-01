@@ -66,13 +66,14 @@ to be assigned.
    merged PR.
 5. Fix only Blocker/Major review findings (and cheap Minors); the coordinator posts a triage comment
    when scope needs trimming. Follow-ups are not part of the milestone.
-6. Host- or credential-dependent tests (real DSH, Codex, Claude runs) are not run by GitHub CI; run them
-   locally in isolated homes and put the command, versions and result in the PR body. Suites:
+6. Credential-dependent tests (real Codex, Claude, DSH-model runs) are not run by GitHub CI; run them
+   locally in isolated homes and put the command, versions and result in the PR body. Real-host tests
+   with a scripted model run in CI (job `host`). Suites:
    `tests/integration/` is deterministic (no host, no credentials) and runs in CI; `tests/host/`
-   needs the pinned DSH CLI (`pnpm test:host`, CI job `host` on the project's self-hosted macOS runner); `tests/probes/` needs real provider credentials
+   needs the pinned DSH CLI (`pnpm test:host`, CI job `host` on a GitHub-hosted macOS runner with a pinned vendor DSH download); `tests/probes/` needs real provider credentials
    (`pnpm test:probes`). Put each test in the directory matching what it needs.
    Real-host suites (`test:host`, `test:probes`, `test:smoke:*`, `test:install`) take a machine-wide lock
-   (`scripts/with-host-lock.mjs`) shared with the CI runner, so only one runs on this Mac at a time; run them
+   (`scripts/with-host-lock.mjs`), so only one runs on this Mac at a time; run them
    through these pnpm scripts, not `vitest` directly. Deterministic suites stay parallel.
 7. Pushes to `main` are refused locally by `scripts/git-hooks/pre-push` (installed into the shared
    hooks directory by `sh scripts/install-git-hooks.sh`; already installed for all worktrees on this
