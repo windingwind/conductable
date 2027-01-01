@@ -83,12 +83,14 @@ function applyEventBody(
     case 'request.opened':
     case 'request.updated': {
       const existing = sessions.get(event.request.sessionRef.id)
-      if (existing) sessions.set(existing.ref.id, upsertPendingRequest(existing, event.request))
+      if (!existing) return true
+      sessions.set(existing.ref.id, upsertPendingRequest(existing, event.request))
       return false
     }
     case 'request.closed': {
       const existing = sessions.get(event.sessionRef.id)
-      if (existing) sessions.set(existing.ref.id, removePendingRequest(existing, event.nativeRequestId, event.occurredAt))
+      if (!existing) return true
+      sessions.set(existing.ref.id, removePendingRequest(existing, event.nativeRequestId, event.occurredAt))
       return false
     }
     case 'provider.connectivity':

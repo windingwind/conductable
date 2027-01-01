@@ -160,4 +160,41 @@ describe('session state reducer', () => {
     expect(fresh.applied).toBe(true)
     expect(fresh.state.sessions.get(REF.id)?.activity).toBe('running')
   })
+
+  it('flags needsResync without fabricating a session when request.opened arrives before session.observed (P12)', () => {
+    const base = {
+      providerInstanceId: PROVIDER,
+      generation: 1,
+      occurredAt: nowIsoTimestamp(),
+      source: 'native-event' as const,
+      confidence: 'authoritative' as const,
+      sessionRef: REF,
+    }
+    const empty = createProjectionState()
+    const beforeObs = reduceRuntimeEvent(
+      empty,
+      { ...base, kind: 'request.opened', sequence: 1, request: makePending(1) },
+      1,
+    )
+    expect(beforeObs.applied).toBe(true)
+    expect(beforeObs.needsResync).toBe(true)
+    expect(beforeObs.state.sessions.has(REF.id)).toBe(false)
+
+    // Subsequent session.observed + request.opened apply cleanly without resync.
+    const afterObs = reduceRuntimeEvent(
+      beforeObs.state,
+      { ...base, kind: 'session.observed', sequence: 2, observation: makeObs() },
+      1,
+    )
+    expect(afterObs.applied).toBe(true)
+    expect(afterObs.needsResync).toBe(false)
+    const afterReq = reduceRuntimeEvent(
+      afterObs.state,
+      { ...base, kind: 'request.opened', sequence: 3, request: makePending(1) },
+      1,
+    )
+    expect(afterReq.applied).toBe(true)
+    expect(afterReq.needsResync).toBe(false)
+    expect(afterReq.state.sessions.get(REF.id)?.pendingRequests).toHaveLength(1)
+  })
 })

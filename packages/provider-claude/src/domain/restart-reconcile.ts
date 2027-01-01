@@ -93,19 +93,23 @@ export interface SessionTranscriptEvidence {
   readonly entries: readonly HistoryEntryV1[]
 }
 
+/** Stable deduplication key for a pending native request across restart passes. */
+export function reconcileRequestKey(req: PendingRequest): string {
+  return `${req.sessionRef.id}:${req.generation}:${req.nativeRequestId}`
+}
+
 /** Injected host callbacks decouple `runRestartReconcile` from `ClaudeRuntimeProvider` internals. */
 export interface RestartReconcileHost {
-  fenceForRestart(reason: string): {
-    readonly fencedGeneration: number
-    readonly invalidatedLiveRequests: readonly PendingRequest[]
-  }
+  fenceForRestart(reason: string): number
   isCurrentGeneration(generation: number): boolean
-  discoverRecords(workspaceRoot?: string): Promise<readonly ClaudeSessionRecord[]>
+  discoverRecords(fencedGeneration: number, workspaceRoot?: string): Promise<readonly ClaudeSessionRecord[]>
   readNativeTranscript(record: ClaudeSessionRecord): Promise<{
     readonly readable: boolean
     readonly entries: readonly HistoryEntryV1[]
   }>
   emitSnapshotObservation(record: ClaudeSessionRecord): void
+  getPendingInvalidatedRequests(): readonly PendingRequest[]
+  markReconciled(req: PendingRequest): void
   findLivePending(nativeRequestId: string): PendingRequest | undefined
   emitRequestClosed(
     sessionRef: SessionRef,
@@ -188,13 +192,11 @@ export async function runRestartReconcile(
   host: RestartReconcileHost,
   input?: ClaudeRestartReconcileInput,
 ): Promise<ClaudeRestartReconcileReport> {
-  // Phase 1: fence generation, close owned handles, invalidate live callbacks without emitting early closures.
-  const { fencedGeneration, invalidatedLiveRequests } = host.fenceForRestart(
-    input?.reason ?? 'host restart reconcile',
-  )
+  // Phase 1: fence generation, close owned handles, park invalidated live callbacks at provider level.
+  const fencedGeneration = host.fenceForRestart(input?.reason ?? 'host restart reconcile')
 
-  // Phase 2: discover persisted sessions and snapshot native transcripts without waking cold agents.
-  const records = await host.discoverRecords(input?.workspaceRoot)
+  // Phase 2: discover persisted sessions (generation-checked before store mutation) and snapshot transcripts.
+  const records = await host.discoverRecords(fencedGeneration, input?.workspaceRoot)
   if (!host.isCurrentGeneration(fencedGeneration)) {
     return {
       fencedGeneration,
@@ -232,8 +234,11 @@ export async function runRestartReconcile(
     host.emitSnapshotObservation(record)
   }
 
-  // Phase 3: merge invalidated live callbacks and caller-supplied prior requests (close each once).
-  const mergedPrior = mergeUniquePendingRequests(invalidatedLiveRequests, input?.priorPendingRequests ?? [])
+  // Phase 3: merge all unclosed provider-level invalidated live callbacks + caller-supplied priors.
+  const mergedPrior = mergeUniquePendingRequests(
+    host.getPendingInvalidatedRequests(),
+    input?.priorPendingRequests ?? [],
+  )
   const pendingRequests: ClaudeReconciledPendingRequest[] = []
   for (const req of mergedPrior) {
     if (!host.isCurrentGeneration(fencedGeneration)) break
@@ -247,6 +252,7 @@ export async function runRestartReconcile(
     if (decision.resolution !== 'continued') {
       host.emitRequestClosed(req.sessionRef, req.nativeRequestId, req.generation, decision.resolution)
     }
+    host.markReconciled(req)
   }
 
   return {
@@ -265,7 +271,7 @@ function mergeUniquePendingRequests(
   const seen = new Set<string>()
   const merged: PendingRequest[] = []
   for (const req of [...invalidatedLive, ...suppliedPrior]) {
-    const key = `${req.sessionRef.id}:${req.generation}:${req.nativeRequestId}`
+    const key = reconcileRequestKey(req)
     if (seen.has(key)) continue
     seen.add(key)
     merged.push(req)

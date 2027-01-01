@@ -9,14 +9,13 @@ import {
   conductableError,
   isNonEmptyString,
   nowIsoTimestamp,
+  toConductableError,
   type CommandReceiptV1,
   type Disposer,
-  type Page,
+  type PageV1,
   type RequestId,
 } from '@conductable/api-v1/common'
 import {
-  asNativeSessionId,
-  makeSessionRef,
   SESSION_CAPABILITIES,
   type CapabilitySet,
   type CapabilityState,
@@ -27,7 +26,11 @@ import {
   type HistoryEntryV1,
   type HistoryQueryV1,
   type ObservationSource,
+  type OwnedSessionV1,
+  type PendingRequest,
   type ProviderDescriptorV1,
+  type ProviderDispatchOptionsV1,
+  type ResolvedToolAttachmentV1,
   type RuntimeCommandV1,
   type RuntimeEventV1,
   type RuntimeProviderV1,
@@ -38,12 +41,15 @@ import {
 } from '@conductable/api-v1/session'
 import { PendingRequestGate } from '../domain/pending-requests.js'
 import {
+  reconcileRequestKey,
   runRestartReconcile,
   type ClaudeRestartReconcileInput,
   type ClaudeRestartReconcileReport,
 } from '../domain/restart-reconcile.js'
 import {
+  applyRestoredOwnership,
   ClaudeSessionStore,
+  makeSessionRecord,
   paginateItems,
   toSessionObservation,
   type ClaudeSessionRecord,
@@ -57,16 +63,19 @@ import {
   type ClaudeLogger,
   type ClaudeProviderConfig,
   type ClaudeRuntimeTransport,
+  type PersistedClaudeSession,
   type ResolvedClaudeProviderConfig,
 } from '../domain/types.js'
 import { evaluateCapability, matchesDiscoverQuery, rejectReceipt } from './capabilities.js'
-import { runClaudeTurn, type ProviderEventPayload } from './turn-runner.js'
+import { routeClaudeCommand } from './command-router.js'
+import { awaitBoundedInit, runClaudeTurn, type ProviderEventPayload } from './turn-runner.js'
 
 /** `RuntimeProviderV1` adapter backed by Claude Agent SDK (or an injected test transport). */
 export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   private readonly config: ResolvedClaudeProviderConfig
   private readonly store = new ClaudeSessionStore()
   private readonly gate = new PendingRequestGate()
+  private readonly pendingReconcileRequests = new Map<string, PendingRequest>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
   private generation = 1
   private sequence = 0
@@ -104,12 +113,22 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Lists discoverable sessions matching `query` without waking cold agents. */
-  async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
+  async discover(query?: DiscoverQueryV1): Promise<PageV1<SessionObservation>> {
     if (this.transport.discoverPersisted) {
-      const persisted = await this.transport.discoverPersisted(query?.workspaceRoot)
+      let persisted
+      try {
+        persisted = await this.transport.discoverPersisted(query?.workspaceRoot)
+      } catch (err) {
+        throw toConductableError(err)
+      }
       for (const item of persisted) {
-        if (!this.store.get(item.nativeId)) {
-          this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title)
+        const existing = this.store.get(item.nativeId)
+        if (!existing) {
+          this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title, {
+            pending: item.pending === true,
+          })
+        } else if (item.pending === false && !existing.hasInitializedSdk) {
+          existing.hasInitializedSdk = true
         }
       }
     }
@@ -148,60 +167,114 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Creates a managed session, persisting native identity before returning `accepted`. */
-  async create(input: CreateSessionInputV1): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+  async create(
+    input: CreateSessionInputV1,
+    options?: ProviderDispatchOptionsV1,
+  ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
     if (!isNonEmptyString(input.requestId)) {
-      return {
-        requestId: input.requestId,
-        status: 'rejected',
-        error: conductableError('INVALID', 'requestId must be a non-empty string.'),
-      }
+      return { requestId: input.requestId, status: 'rejected', error: conductableError('INVALID', 'requestId must be a non-empty string.') }
     }
     if (this.disposed) {
-      return {
-        requestId: input.requestId,
-        status: 'rejected',
-        error: conductableError('UNAVAILABLE', 'Provider has been disposed.'),
-      }
+      return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Provider has been disposed.') }
     }
-    const existing = this.store.getCreateReceipt(input.requestId)
+    const existing = this.store.getCreateCorrelation(input.requestId)
     if (existing) return existing
 
     const record = this.createManagedRecord(input)
+    if (input.initialPrompt && isNonEmptyString(input.initialPrompt)) {
+      return this.createWithInitialPrompt(record, input.requestId, input.initialPrompt, options?.toolAttachment)
+    }
+    if (!this.transport.persistPendingSession) {
+      return {
+        requestId: input.requestId,
+        status: 'rejected',
+        error: conductableError('UNAVAILABLE', 'Provider transport cannot persist pre-turn session identity.'),
+      }
+    }
+    try {
+      await this.transport.persistPendingSession({
+        nativeId: record.ref.nativeId,
+        cwd: record.workspace.rootPath,
+        ...(record.title !== null ? { title: record.title } : {}),
+      })
+    } catch {
+      return { requestId: input.requestId, status: 'rejected', error: conductableError('UNAVAILABLE', 'Failed to persist native session identity.') }
+    }
     this.store.set(record)
     this.emitObserved(record, 'native-event')
-
     const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
       requestId: input.requestId,
       status: 'accepted',
-      data: { sessionRef: record.ref },
+      data: { sessionRef: record.ref, nativeState: 'reserved' },
     }
-    this.store.setCreateReceipt(input.requestId, receipt)
+    this.store.setCreateCorrelation(input.requestId, receipt)
     this.emit({ kind: 'command.settled', requestId: input.requestId, outcome: 'completed', sessionRef: record.ref })
-
-    if (input.initialPrompt && isNonEmptyString(input.initialPrompt)) {
-      await this.dispatchTurn(record, input.requestId, input.initialPrompt)
-    }
     return receipt
   }
 
   /** Executes a side-effecting command against `ref` and returns an immediate receipt. */
-  async execute(ref: SessionRef, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
+  async execute(
+    ref: SessionRef,
+    cmd: RuntimeCommandV1,
+    options?: ProviderDispatchOptionsV1,
+  ): Promise<CommandReceiptV1> {
     if (!isNonEmptyString(cmd.requestId)) {
       return rejectReceipt(cmd.requestId, 'INVALID', 'requestId must be a non-empty string.')
     }
     if (this.disposed) {
       return rejectReceipt(cmd.requestId, 'UNAVAILABLE', 'Provider has been disposed.')
     }
-    const cached = this.store.getCommandReceipt(cmd.requestId)
+    const cached = this.store.getCommandCorrelation(cmd.requestId)
     if (cached) return cached
 
     const record = this.store.get(ref.nativeId)
     if (!record || record.ref.id !== ref.id) {
       return rejectReceipt(cmd.requestId, 'NOT_FOUND', 'Claude session not found.', { nativeId: ref.nativeId })
     }
-    const receipt = await this.routeCommand(record, cmd)
-    if (receipt.status === 'accepted') this.store.setCommandReceipt(cmd.requestId, receipt)
+    const receipt = await routeClaudeCommand(
+      {
+        connectivity: this.connectivity,
+        gate: this.gate,
+        emit: (payload, source) => this.emit(payload, source),
+        emitObserved: (rec, source) => this.emitObserved(rec, source),
+        expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
+        dispatchTurn: (rec, reqId, prompt, onInit, att) => this.dispatchTurn(rec, reqId, prompt, onInit, att),
+      },
+      record,
+      cmd,
+      options?.toolAttachment,
+    )
+    if (receipt.status === 'accepted') this.store.setCommandCorrelation(cmd.requestId, receipt)
     return receipt
+  }
+
+  /** Restores persisted session ownership (including `reserved` sessions) after re-registration. */
+  async restoreOwnership(owned: readonly OwnedSessionV1[]): Promise<void> {
+    if (this.disposed) {
+      throw conductableError('UNAVAILABLE', 'Provider has been disposed.')
+    }
+    if (owned.length === 0) return
+
+    const persistedById = new Map<string, PersistedClaudeSession>()
+    const needsDiskReconcile = owned.some((o) => !this.store.get(o.nativeId) || o.nativeState === 'reserved')
+    if (this.transport.discoverPersisted && needsDiskReconcile) {
+      try {
+        for (const item of await this.transport.discoverPersisted()) {
+          persistedById.set(item.nativeId, item)
+        }
+      } catch (err) {
+        throw toConductableError(err)
+      }
+    }
+    const fallbackWorkspace = this.config.defaultWorkspace ?? { rootPath: process.cwd() }
+    applyRestoredOwnership(
+      this.store,
+      owned,
+      persistedById,
+      this.config.providerInstanceId,
+      this.connectivity,
+      fallbackWorkspace,
+    )
   }
 
   /** Subscribes to generation-fenced, strictly sequenced runtime events; returns an idempotent Disposer. */
@@ -216,33 +289,39 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
   }
 
   /** Reads paginated native transcript history via the transport (falling back to local turn cache). */
-  async history(ref: SessionRef, query?: HistoryQueryV1): Promise<Page<HistoryEntryV1>> {
+  async history(ref: SessionRef, query?: HistoryQueryV1): Promise<PageV1<HistoryEntryV1>> {
     const record = this.store.get(ref.nativeId)
     if (!record || record.ref.id !== ref.id) {
       throw conductableError('NOT_FOUND', 'Claude session not found.', { nativeId: ref.nativeId })
     }
-    const remote = await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath)
+    let remote: readonly HistoryEntryV1[]
+    try {
+      remote = await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath)
+    } catch (err) {
+      throw toConductableError(err)
+    }
     return paginateItems(remote.length > 0 ? remote : record.localHistory, query)
   }
 
   /** Registers an external/discovered session as read-only (`observed`) without taking ownership. */
-  seedObservedSession(nativeId: string, workspace: WorkspaceRef, title?: string): SessionRef {
-    const ref = makeSessionRef(this.config.providerInstanceId, asNativeSessionId(nativeId))
-    this.store.set({
-      ref,
-      hasInitializedSdk: true,
-      lifecycle: 'cold',
-      ownership: 'observed',
-      activity: 'idle',
-      connectivity: this.connectivity,
+  seedObservedSession(
+    nativeId: string,
+    workspace: WorkspaceRef,
+    title?: string,
+    options?: { readonly pending?: boolean },
+  ): SessionRef {
+    const record = makeSessionRecord({
+      providerInstanceId: this.config.providerInstanceId,
+      nativeId,
       workspace,
+      ownership: 'observed',
+      lifecycle: 'cold',
+      connectivity: this.connectivity,
+      hasInitializedSdk: options?.pending !== true,
       title: title ?? null,
-      execution: null,
-      activeTurn: null,
-      turnCounter: 0,
-      localHistory: [],
     })
-    return ref
+    this.store.set(record)
+    return record.ref
   }
 
   /** Fences the current generation, expires volatile live requests, and stops owned handles only. */
@@ -264,34 +343,53 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
 
   /** Executes spec p.32 restart reconcile: fence -> transcript snapshot -> pending canUseTool reconcile. */
   async reconcileAfterRestart(input?: ClaudeRestartReconcileInput): Promise<ClaudeRestartReconcileReport> {
-    if (this.disposed) {
-      throw conductableError('UNAVAILABLE', 'Provider has been disposed.')
-    }
+    if (this.disposed) throw conductableError('UNAVAILABLE', 'Provider has been disposed.')
     return runRestartReconcile(
       {
         fenceForRestart: (reason) => {
-          const invalidatedLiveRequests = this.gate.listPending()
+          for (const req of this.gate.listPending()) this.pendingReconcileRequests.set(reconcileRequestKey(req), req)
           this.gate.expireLive()
           this.stopOwnedHandles()
           this.generation += 1
           this.sequence = 0
           this.emit({ kind: 'provider.resyncRequired', reason })
-          return { fencedGeneration: this.generation, invalidatedLiveRequests }
+          return this.generation
         },
         isCurrentGeneration: (gen) => !this.disposed && this.generation === gen,
-        discoverRecords: async (workspaceRoot) => {
-          await this.discover(workspaceRoot ? { workspaceRoot } : undefined)
+        discoverRecords: async (fencedGen, workspaceRoot) => {
+          if (this.transport.discoverPersisted) {
+            let persisted: readonly PersistedClaudeSession[]
+            try {
+              persisted = await this.transport.discoverPersisted(workspaceRoot)
+            } catch (err) {
+              throw toConductableError(err)
+            }
+            if (this.disposed || this.generation !== fencedGen) return []
+            for (const item of persisted) {
+              const existing = this.store.get(item.nativeId)
+              if (!existing) {
+                this.seedObservedSession(item.nativeId, { rootPath: item.cwd }, item.title, {
+                  pending: item.pending === true,
+                })
+              } else if (item.pending === false && !existing.hasInitializedSdk) {
+                existing.hasInitializedSdk = true
+              }
+            }
+          }
           return this.store.values().filter((r) => !workspaceRoot || r.workspace.rootPath === workspaceRoot)
         },
         readNativeTranscript: async (record) => {
           try {
-            const entries = await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath)
-            return { readable: true, entries }
+            return { readable: true, entries: await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath) }
           } catch {
             return { readable: false, entries: [] }
           }
         },
         emitSnapshotObservation: (record) => this.emitObserved(record, 'snapshot'),
+        getPendingInvalidatedRequests: () => [...this.pendingReconcileRequests.values()],
+        markReconciled: (req) => {
+          this.pendingReconcileRequests.delete(reconcileRequestKey(req))
+        },
         findLivePending: (nativeRequestId) =>
           this.gate.listPending().find((req) => req.nativeRequestId === nativeRequestId),
         emitRequestClosed: (sessionRef, nativeRequestId, requestGeneration, status) =>
@@ -309,108 +407,65 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     this.reload('provider disposed')
     this.emit({ kind: 'provider.connectivity', connectivity: 'disconnected', reason: 'provider disposed' })
     this.listeners.clear()
+    this.pendingReconcileRequests.clear()
+    this.store.clearCorrelations()
   }
 
   private createManagedRecord(input: CreateSessionInputV1): ClaudeSessionRecord {
     const workspace = input.workspace ?? this.config.defaultWorkspace ?? { rootPath: process.cwd() }
-    const ref = makeSessionRef(this.config.providerInstanceId, asNativeSessionId(randomUUID()))
-    return {
-      ref,
-      hasInitializedSdk: false,
-      lifecycle: 'live',
-      ownership: 'managed',
-      activity: 'idle',
-      connectivity: this.connectivity,
+    return makeSessionRecord({
+      providerInstanceId: this.config.providerInstanceId,
+      nativeId: randomUUID(),
       workspace,
+      ownership: 'managed',
+      lifecycle: 'live',
+      connectivity: this.connectivity,
+      hasInitializedSdk: false,
       title: input.title ?? null,
-      execution: null,
-      activeTurn: null,
-      turnCounter: 0,
-      localHistory: [],
-    }
-  }
-
-  private async routeCommand(record: ClaudeSessionRecord, cmd: RuntimeCommandV1): Promise<CommandReceiptV1> {
-    if (cmd.kind === 'steer') {
-      return rejectReceipt(cmd.requestId, 'UNSUPPORTED', 'Claude Code does not support mid-turn steer.')
-    }
-    if (record.ownership === 'observed' && !(cmd.kind === 'resume' && cmd.adopt === true)) {
-      return rejectReceipt(cmd.requestId, 'FORBIDDEN', 'Observed sessions are read-only; adopt explicitly first.')
-    }
-    switch (cmd.kind) {
-      case 'resume':
-        return this.handleResume(record, cmd.requestId, cmd.adopt === true)
-      case 'send':
-        return this.handleSend(record, cmd.requestId, cmd.content)
-      case 'interrupt':
-        return this.handleInterrupt(record, cmd.requestId)
-      case 'detach':
-        return this.handleDetach(record, cmd.requestId)
-      case 'resolveRequest':
-        return this.handleResolveRequest(record, cmd)
-    }
-  }
-
-  private handleResume(record: ClaudeSessionRecord, requestId: RequestId, adopt: boolean): CommandReceiptV1 {
-    if (record.ownership === 'observed' && adopt) record.ownership = 'adopted'
-    record.lifecycle = 'live'
-    record.connectivity = this.connectivity
-    this.emitObserved(record, 'native-event')
-    this.emit({ kind: 'command.settled', requestId, outcome: 'completed', sessionRef: record.ref })
-    return { requestId, status: 'accepted' }
-  }
-
-  private handleSend(record: ClaudeSessionRecord, requestId: RequestId, content: string): CommandReceiptV1 {
-    if (!isNonEmptyString(content)) {
-      return rejectReceipt(requestId, 'INVALID', 'send content must be a non-empty string.')
-    }
-    if (record.activity === 'running') {
-      return rejectReceipt(requestId, 'CONFLICT', 'A turn is already running on this session.')
-    }
-    record.lifecycle = 'live'
-    void this.dispatchTurn(record, requestId, content)
-    return { requestId, status: 'accepted' }
-  }
-
-  private async handleInterrupt(record: ClaudeSessionRecord, requestId: RequestId): Promise<CommandReceiptV1> {
-    if (record.activeTurn) await record.activeTurn.interrupt()
-    this.emit({ kind: 'command.settled', requestId, outcome: 'completed', sessionRef: record.ref })
-    return { requestId, status: 'accepted' }
-  }
-
-  private handleDetach(record: ClaudeSessionRecord, requestId: RequestId): CommandReceiptV1 {
-    this.expireSessionRequests(record.ref.nativeId)
-    if (record.activeTurn) {
-      record.activeTurn.close()
-      record.activeTurn = null
-    }
-    record.execution = null
-    record.activity = 'idle'
-    record.lifecycle = 'cold'
-    this.emitObserved(record, 'native-event')
-    this.emit({ kind: 'command.settled', requestId, outcome: 'completed', sessionRef: record.ref })
-    return { requestId, status: 'accepted' }
-  }
-
-  private handleResolveRequest(
-    record: ClaudeSessionRecord,
-    cmd: Extract<RuntimeCommandV1, { readonly kind: 'resolveRequest' }>,
-  ): CommandReceiptV1 {
-    const res = this.gate.resolveLive(record.ref, cmd.nativeRequestId, cmd.actionDigest, cmd.generation, cmd.decision)
-    if (!res.ok) return { requestId: cmd.requestId, status: 'rejected', error: res.error }
-    this.emit({
-      kind: 'request.closed',
-      sessionRef: res.closed.sessionRef,
-      nativeRequestId: res.closed.nativeRequestId,
-      status: res.closed.status,
-      requestGeneration: res.closed.requestGeneration,
     })
-    this.emitObserved(record, 'native-event')
-    this.emit({ kind: 'command.settled', requestId: cmd.requestId, outcome: 'completed', sessionRef: record.ref })
-    return { requestId: cmd.requestId, status: 'accepted' }
   }
 
-  private dispatchTurn(record: ClaudeSessionRecord, requestId: RequestId, prompt: string): Promise<void> {
+  private async createWithInitialPrompt(
+    record: ClaudeSessionRecord,
+    requestId: RequestId,
+    initialPrompt: string,
+    toolAttachment?: ResolvedToolAttachmentV1,
+  ): Promise<CommandReceiptV1<CreateSessionReceiptDataV1>> {
+    this.store.set(record)
+    this.emitObserved(record, 'native-event')
+    const initStatus = await awaitBoundedInit(this.config.initTimeoutMs, (onInit) =>
+      this.dispatchTurn(record, requestId, initialPrompt, onInit, toolAttachment),
+    )
+    if (initStatus !== 'confirmed') {
+      return {
+        requestId,
+        status: 'in-doubt',
+        error: conductableError('IN_DOUBT', 'Initial Claude turn did not confirm session persistence in time.', {
+          nativeId: record.ref.nativeId,
+          reason: initStatus,
+        }),
+      }
+    }
+    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+      requestId,
+      status: 'accepted',
+      data: {
+        sessionRef: record.ref,
+        nativeState: 'created',
+        ...(record.execution ? { execution: record.execution } : {}),
+      },
+    }
+    this.store.setCreateCorrelation(requestId, receipt)
+    return receipt
+  }
+
+  private dispatchTurn(
+    record: ClaudeSessionRecord,
+    requestId: RequestId,
+    prompt: string,
+    onInit?: () => void,
+    toolAttachment?: ResolvedToolAttachmentV1,
+  ): Promise<void> {
     return runClaudeTurn(
       {
         providerInstanceId: this.config.providerInstanceId,
@@ -422,10 +477,16 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         emit: (payload, source) => this.emit(payload, source),
         emitObserved: (rec, source) => this.emitObserved(rec, source),
         expireSessionRequests: (nativeId) => this.expireSessionRequests(nativeId),
+        onInitConfirmed: (rec) => {
+          onInit?.()
+          void this.transport.clearPendingSession?.(rec.ref.nativeId).catch(() => undefined)
+        },
       },
       record,
       requestId,
       prompt,
+      toolAttachment,
+      Boolean(onInit),
     )
   }
 
@@ -441,6 +502,7 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
         record.activeTurn = null
       }
       record.execution = null
+      record.activeRequestId = null
       record.activity = 'idle'
       if (record.ownership === 'managed') {
         record.lifecycle = 'cold'

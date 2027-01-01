@@ -1,10 +1,13 @@
 /**
  * Real `@anthropic-ai/claude-agent-sdk@0.3.358` transport for `@conductable/provider-claude`.
  *
- * Always honors explicit `configDir` regardless of auth method, serializes in-process
- * `process.env.CLAUDE_CONFIG_DIR` reads so overlapping operations never leak profiles, and pins
- * the pre-allocated UUID via SDK `sessionId` on the first turn (`resume` thereafter).
+ * Constructs child environments strictly from an allowlist (preventing other providers' credentials
+ * from leaking into Claude's Bash tool), never mutates `process.env.CLAUDE_CONFIG_DIR` across
+ * awaits (running cross-profile SDK reads in an isolated child Node process), and pins allocated
+ * UUIDs via SDK `sessionId` on the first turn.
  */
+import { execFile } from 'node:child_process'
+import { createRequire } from 'node:module'
 import {
   getSessionMessages,
   listSessions,
@@ -15,7 +18,7 @@ import {
   type SDKMessage,
   type SessionMessage,
 } from '@anthropic-ai/claude-agent-sdk'
-import type { HistoryEntryV1 } from '@conductable/api-v1/session'
+import type { HistoryEntryV1, ResolvedToolAttachmentV1 } from '@conductable/api-v1/session'
 import {
   NOOP_LOGGER,
   type ClaudeLogger,
@@ -26,58 +29,143 @@ import {
   type PersistedClaudeSession,
   type ResolvedClaudeProviderConfig,
 } from '../domain/types.js'
+import {
+  readPendingSessions,
+  removePendingSession,
+  writePendingSession,
+} from './pending-session-store.js'
 
-let configDirQueue: Promise<void> = Promise.resolve()
-let activeConfigDirOverride: { readonly saved: string | undefined } | null = null
-const noopRelease = (): void => undefined
+/** Explicit environment allowlist passed to Claude Code subprocesses (m6). */
+export const CLAUDE_SUBPROCESS_ENV_ALLOWLIST: readonly string[] = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'TZ',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+] as const
 
-/**
- * Serializes in-process operations that read `process.env.CLAUDE_CONFIG_DIR` (`getSessionMessages`,
- * `listSessions`) so overlapping scoped and unscoped reads cannot observe or leave stale values.
- */
-export async function withSerializedConfigDir<T>(
-  configDir: string | null,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previousTurn = configDirQueue
-  let release: () => void = noopRelease
-  configDirQueue = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  await previousTurn
-  const saved = process.env['CLAUDE_CONFIG_DIR']
-  if (configDir !== null) {
-    activeConfigDirOverride = { saved }
-    process.env['CLAUDE_CONFIG_DIR'] = configDir
-  }
-  try {
-    return await fn()
-  } finally {
-    if (configDir !== null) {
-      if (saved === undefined) delete process.env['CLAUDE_CONFIG_DIR']
-      else process.env['CLAUDE_CONFIG_DIR'] = saved
-      activeConfigDirOverride = null
-    }
-    release()
+/** Typed error thrown when durable pending-session persistence has no configured profile dir. */
+class PersistenceUnavailableError extends Error {
+  readonly code = 'UNAVAILABLE'
+  constructor() {
+    super('Cannot persist pre-turn session without configDir or CLAUDE_CONFIG_DIR.')
+    this.name = 'PersistenceUnavailableError'
   }
 }
 
+const SDK_ENTRY_PATH = createRequire(import.meta.url).resolve('@anthropic-ai/claude-agent-sdk')
+
 /**
- * Builds subprocess environment, always honoring explicit `configDir` regardless of auth method,
- * and shielding unscoped turns from any temporary in-process `CLAUDE_CONFIG_DIR` override.
+ * Builds an allowlisted subprocess environment (no other providers' credentials leak to Claude)
+ * and always honors explicit `configDir` regardless of auth method.
  */
 export function buildSubprocessEnv(
   configDir: string | null,
   baseEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...baseEnv }
+  const env: Record<string, string | undefined> = {}
+  for (const key of CLAUDE_SUBPROCESS_ENV_ALLOWLIST) {
+    if (baseEnv[key] !== undefined) env[key] = baseEnv[key]
+  }
   if (configDir !== null) {
     env['CLAUDE_CONFIG_DIR'] = configDir
-  } else if (baseEnv === process.env && activeConfigDirOverride !== null) {
-    if (activeConfigDirOverride.saved === undefined) delete env['CLAUDE_CONFIG_DIR']
-    else env['CLAUDE_CONFIG_DIR'] = activeConfigDirOverride.saved
   }
   return env
+}
+
+/**
+ * Merges static config MCP servers with an optional per-dispatch stdio `ResolvedToolAttachmentV1`.
+ * Never mutates `baseMcpServers` and never copies `launch.env` into Claude's subprocess environment.
+ */
+export function buildMcpServers(
+  baseMcpServers: Readonly<Record<string, unknown>>,
+  toolAttachment?: ResolvedToolAttachmentV1,
+): NonNullable<Options['mcpServers']> | undefined {
+  const merged: Record<string, unknown> = { ...baseMcpServers }
+  if (toolAttachment?.launch.kind === 'mcp-stdio') {
+    const { serverName, command, args, env } = toolAttachment.launch
+    merged[serverName] = {
+      type: 'stdio',
+      command,
+      args: [...args],
+      env: { ...env },
+    }
+  }
+  return Object.keys(merged).length > 0 ? (merged as NonNullable<Options['mcpServers']>) : undefined
+}
+
+/** Builds minimal env `{ CLAUDE_CONFIG_DIR, PATH, HOME }` for local transcript-read child processes. */
+export function buildScopedReadEnv(
+  configDir: string,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string | undefined> {
+  return {
+    CLAUDE_CONFIG_DIR: configDir,
+    ...(baseEnv['PATH'] !== undefined ? { PATH: baseEnv['PATH'] } : {}),
+    ...(baseEnv['HOME'] !== undefined ? { HOME: baseEnv['HOME'] } : {}),
+  }
+}
+
+/** Runs an SDK history/discovery read in a child Node process when `configDir` differs from host env. */
+function runScopedSdkRead<T>(
+  configDir: string,
+  op: 'listHistory' | 'discoverPersisted',
+  payload: Readonly<Record<string, unknown>>,
+): Promise<T> {
+  const script = [
+    `const sdk = await import(${JSON.stringify(SDK_ENTRY_PATH)});`,
+    `const arg = JSON.parse(process.argv[1]);`,
+    op === 'listHistory'
+      ? `const out = await sdk.getSessionMessages(arg.nativeId, { dir: arg.cwd });`
+      : `const out = await sdk.listSessions(arg.workspaceRoot ? { dir: arg.workspaceRoot } : undefined);`,
+    `process.stdout.write(JSON.stringify(out));`,
+  ].join(' ')
+  return new Promise<T>((resolve, reject) => {
+    execFile(
+      process.execPath,
+      ['--input-type=module', '-e', script, JSON.stringify(payload)],
+      { env: buildScopedReadEnv(configDir), maxBuffer: 10 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          reject(err)
+          return
+        }
+        try {
+          resolve(JSON.parse(stdout) as T)
+        } catch (parseErr) {
+          reject(parseErr)
+        }
+      },
+    )
+  })
 }
 
 /** Production `ClaudeRuntimeTransport` backed by the pinned Claude Agent SDK (0.3.358). */
@@ -85,12 +173,13 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
   constructor(
     private readonly config: ResolvedClaudeProviderConfig,
     private readonly logger: ClaudeLogger = NOOP_LOGGER,
+    private readonly queryFn: typeof query = query,
   ) {}
 
   /** Starts a real Claude Code turn via `sdk.query()` with explicit preset and settingSources. */
   startTurn(params: ClaudeTurnParams): ClaudeTurnHandle {
     const options = this.buildQueryOptions(params)
-    const activeQuery = query({ prompt: params.prompt, options })
+    const activeQuery = this.queryFn({ prompt: params.prompt, options })
     return {
       events: streamSdkMessages(activeQuery),
       interrupt: async () => {
@@ -102,41 +191,87 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
     }
   }
 
-  /** Reads native persisted transcript messages via serialized `getSessionMessages`. */
-  async listHistory(nativeId: string, cwd: string): Promise<readonly HistoryEntryV1[]> {
-    return withSerializedConfigDir(this.config.configDir, async () => {
-      try {
-        const messages = await getSessionMessages(nativeId, { dir: cwd })
-        return messages.map(toHistoryEntry)
-      } catch (err) {
-        // Documented fallback: unreadable or not-yet-flushed transcript returns empty history.
-        this.logger.warn('claude-sdk listHistory failed; returning empty list', {
-          nativeId,
-          reason: err instanceof Error ? err.name : 'unknown',
-        })
-        return []
-      }
-    })
+  /** Persists pre-turn session identity under a durable profile dir, or rejects if unavailable. */
+  async persistPendingSession(session: PersistedClaudeSession): Promise<void> {
+    const dir = this.resolveDurableConfigDir()
+    if (!dir) throw new PersistenceUnavailableError()
+    writePendingSession(dir, { ...session, pending: true })
   }
 
-  /** Discovers persisted Claude sessions on disk without waking cold processes. */
+  /** Clears pre-turn pending entry once SDK `init` confirms native transcript persistence. */
+  async clearPendingSession(nativeId: string): Promise<void> {
+    const dir = this.resolveDurableConfigDir()
+    if (dir) removePendingSession(dir, nativeId)
+  }
+
+  /** Reads native persisted transcript messages without mutating host `process.env.CLAUDE_CONFIG_DIR`. */
+  async listHistory(nativeId: string, cwd: string): Promise<readonly HistoryEntryV1[]> {
+    try {
+      const messages = await this.readMessages(nativeId, cwd)
+      return messages.map(toHistoryEntry)
+    } catch (err) {
+      // Documented fallback: unreadable or not-yet-flushed transcript returns empty history.
+      this.logger.warn('claude-sdk listHistory failed; returning empty list', {
+        nativeId,
+        reason: err instanceof Error ? err.name : 'unknown',
+      })
+      return []
+    }
+  }
+
+  /** Discovers persisted Claude sessions on disk (preserving pending provenance) without waking agents. */
   async discoverPersisted(workspaceRoot?: string): Promise<readonly PersistedClaudeSession[]> {
-    return withSerializedConfigDir(this.config.configDir, async () => {
-      try {
-        const sessions = await listSessions(workspaceRoot ? { dir: workspaceRoot } : undefined)
-        return sessions.map((s) => ({
+    const byId = new Map<string, PersistedClaudeSession>()
+    const durableDir = this.resolveDurableConfigDir()
+    if (durableDir) {
+      for (const pending of readPendingSessions(durableDir)) {
+        if (!workspaceRoot || pending.cwd === workspaceRoot) {
+          byId.set(pending.nativeId, { ...pending, pending: true })
+        }
+      }
+    }
+    try {
+      const sessions = await this.readSessionList(workspaceRoot)
+      for (const s of sessions) {
+        byId.set(s.sessionId, {
           nativeId: s.sessionId,
           cwd: s.cwd ?? workspaceRoot ?? process.cwd(),
           ...(s.customTitle ?? s.summary ? { title: s.customTitle ?? s.summary } : {}),
-        }))
-      } catch (err) {
-        // Documented fallback: missing/empty config dir returns no discovered sessions.
-        this.logger.warn('claude-sdk discoverPersisted failed; returning empty list', {
-          reason: err instanceof Error ? err.name : 'unknown',
+          pending: false,
         })
-        return []
       }
-    })
+    } catch (err) {
+      // Documented fallback: missing/empty config dir returns only pending/empty list.
+      this.logger.warn('claude-sdk discoverPersisted failed; returning partial list', {
+        reason: err instanceof Error ? err.name : 'unknown',
+      })
+    }
+    return [...byId.values()]
+  }
+
+  private resolveDurableConfigDir(): string | null {
+    const candidate = this.config.configDir ?? process.env['CLAUDE_CONFIG_DIR'] ?? null
+    return candidate && candidate.trim().length > 0 ? candidate : null
+  }
+
+  private async readMessages(nativeId: string, cwd: string): Promise<SessionMessage[]> {
+    if (this.config.configDir !== null && this.config.configDir !== process.env['CLAUDE_CONFIG_DIR']) {
+      return runScopedSdkRead<SessionMessage[]>(this.config.configDir, 'listHistory', { nativeId, cwd })
+    }
+    return getSessionMessages(nativeId, { dir: cwd })
+  }
+
+  private async readSessionList(
+    workspaceRoot?: string,
+  ): Promise<Array<{ sessionId: string; cwd?: string; customTitle?: string; summary?: string }>> {
+    if (this.config.configDir !== null && this.config.configDir !== process.env['CLAUDE_CONFIG_DIR']) {
+      return runScopedSdkRead(
+        this.config.configDir,
+        'discoverPersisted',
+        workspaceRoot ? { workspaceRoot } : {},
+      )
+    }
+    return listSessions(workspaceRoot ? { dir: workspaceRoot } : undefined)
   }
 
   private buildQueryOptions(params: ClaudeTurnParams): Options {
@@ -157,6 +292,7 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
         : { behavior: 'deny', message: outcome.message }
     }
 
+    const mcpServers = buildMcpServers(this.config.mcpServers, params.toolAttachment)
     return {
       cwd: params.cwd,
       env,
@@ -174,17 +310,34 @@ export class ClaudeSdkTransport implements ClaudeRuntimeTransport {
       settingSources: [...this.config.settingSources],
       permissionMode: this.config.permissionMode,
       persistSession: true,
-      ...(Object.keys(this.config.mcpServers).length > 0
-        ? { mcpServers: this.config.mcpServers as NonNullable<Options['mcpServers']> }
-        : {}),
+      ...(mcpServers ? { mcpServers } : {}),
       canUseTool,
     }
   }
 }
 
 async function* streamSdkMessages(activeQuery: Query): AsyncGenerator<ClaudeStreamEvent, void> {
-  for await (const msg of activeQuery) {
-    for (const ev of mapSdkMessage(msg)) yield ev
+  let sawExplicitCancellation = false
+  try {
+    for await (const msg of activeQuery) {
+      for (const ev of mapSdkMessage(msg)) {
+        if (
+          ev.kind === 'result' &&
+          (ev.stopReason === 'interrupted' ||
+            ev.terminalReason === 'aborted_streaming' ||
+            ev.terminalReason === 'aborted_tools')
+        ) {
+          sawExplicitCancellation = true
+        }
+        yield ev
+      }
+    }
+  } catch (err) {
+    // Claude Code 2.1.358 yields an explicit aborted_streaming/aborted_tools result before
+    // throwing a trailing "returned an error result" Error; preserve that explicit cancellation
+    // while letting any error without explicit cancellation evidence propagate as uncertain.
+    if (sawExplicitCancellation) return
+    throw err
   }
 }
 

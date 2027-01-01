@@ -58,6 +58,8 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
         }
       },
       discoverPersisted: async () => [],
+      persistPendingSession: async () => undefined,
+      clearPendingSession: async () => undefined,
       listHistory: async () => [{ id: 'msg-1', role: 'user', content: 'write file' }],
     }
 
@@ -236,6 +238,107 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
     expect(passB.fencedGeneration).toBe(3)
     expect(snapshotGens).toEqual([3])
     expect(closedEvents).toEqual([{ gen: 3, id: 'req-pass-b' }])
+  })
+
+  it('preserves live callbacks captured by superseded pass A and closes them once after winning pass B snapshot', async () => {
+    let capturedParams: ClaudeTurnParams | null = null
+    const turnGate: { release: () => void } = { release: () => undefined }
+    const historyGateA: { release: () => void } = { release: () => undefined }
+    let historyCalls = 0
+    const transport: ClaudeRuntimeTransport = {
+      startTurn: (params) => {
+        capturedParams = params
+        return {
+          events: {
+            async *[Symbol.asyncIterator]() {
+              yield { kind: 'init', nativeSessionId: params.sessionId ?? 'sess-superseded-live' }
+              await new Promise<void>((r) => {
+                turnGate.release = r
+              })
+            },
+          },
+          interrupt: async () => turnGate.release(),
+          close: () => turnGate.release(),
+        }
+      },
+      discoverPersisted: async () => [],
+      persistPendingSession: async () => undefined,
+      listHistory: async () => {
+        historyCalls += 1
+        if (historyCalls === 1) {
+          await new Promise<void>((r) => {
+            historyGateA.release = r
+          })
+        }
+        return [{ id: 'm1', role: 'user', content: 'write' }]
+      },
+    }
+
+    const provider = new ClaudeRuntimeProvider(transport)
+    const created = await provider.create({ requestId: asRequestId('sup-create'), workspace: { rootPath: '/tmp/ws' } })
+    const ref = created.data?.sessionRef
+    if (!ref) throw new Error('expected sessionRef')
+    await provider.execute(ref, { kind: 'send', requestId: asRequestId('sup-send'), content: 'go' })
+    await new Promise((r) => setTimeout(r, 10))
+    if (!capturedParams) throw new Error('expected startTurn params')
+
+    const permPromise = (capturedParams as ClaudeTurnParams).onPermissionRequest({
+      requestId: 'live-only-req-1',
+      toolUseId: 'toolu-live-only',
+      toolName: 'Write',
+      input: { file_path: '/tmp/ws/f.txt', content: 'hi' },
+      signal: new AbortController().signal,
+    })
+
+    const timeline: string[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'provider.resyncRequired') timeline.push(`resync@${ev.generation}`)
+      if (ev.kind === 'session.observed' && ev.source === 'snapshot') timeline.push(`snapshot@${ev.generation}`)
+      if (ev.kind === 'request.closed') timeline.push(`closed:${ev.status}@${ev.generation}:${ev.nativeRequestId}`)
+    })
+
+    const passA = provider.reconcileAfterRestart({ reason: 'pass A' })
+    await new Promise((r) => setTimeout(r, 10))
+    const passB = await provider.reconcileAfterRestart({ reason: 'pass B' })
+    historyGateA.release()
+    await passA
+
+    expect(await permPromise).toEqual({ kind: 'deny', message: 'Pending native request expired.' })
+    expect(passB.pendingRequests).toHaveLength(1)
+    expect(passB.pendingRequests[0]).toMatchObject({ nativeRequestId: 'live-only-req-1', resolution: 'in-doubt' })
+    expect(timeline).toEqual(['resync@2', 'resync@3', 'snapshot@3', 'closed:in-doubt@3:live-only-req-1'])
+  })
+
+  it('does not seed shared store from a held discoverPersisted in superseded pass A', async () => {
+    const discGateA: { release: () => void } = { release: () => undefined }
+    let discCalls = 0
+    const transport: ClaudeRuntimeTransport = {
+      startTurn: () => {
+        throw new Error('unused')
+      },
+      discoverPersisted: async () => {
+        discCalls += 1
+        if (discCalls === 1) {
+          await new Promise<void>((r) => {
+            discGateA.release = r
+          })
+          return [{ nativeId: 'old-only-session', cwd: '/tmp/ws' }]
+        }
+        return []
+      },
+      listHistory: async () => [],
+    }
+
+    const provider = new ClaudeRuntimeProvider(transport)
+    const passA = provider.reconcileAfterRestart({ reason: 'held discover A' })
+    await new Promise((r) => setTimeout(r, 10))
+    const passB = await provider.reconcileAfterRestart({ reason: 'empty discover B' })
+    expect(passB.transcripts).toHaveLength(0)
+    expect((await provider.discover()).items).toHaveLength(0)
+
+    discGateA.release()
+    await passA
+    expect((await provider.discover()).items).toHaveLength(0)
   })
 
   it('continues a pending request only with matching nativeRequestId, generation, and digest, and rejects after dispose', async () => {
