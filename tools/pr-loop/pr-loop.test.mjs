@@ -606,8 +606,53 @@ describe('tools/pr-loop', () => {
     assert.equal(wrongShaCommentRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.equal(wrongShaCommentRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
 
-    // 3. Unrelated user comment "VERDICT: APPROVE" must NOT credit dsh-claude-review or trigger merge
-    const unrelatedUserRes = evaluatePrLoop(
+    // 3. Unrelated user and similar-login (dsh-claude-review-copy) VERDICT: APPROVE comments
+    //    must NOT credit dsh-claude-review or trigger merge; exact login dsh-claude-review DOES.
+    for (const untrustedLogin of ['unrelated-user', 'dsh-claude-review-copy']) {
+      const unrelatedUserRes = evaluatePrLoop(
+        {
+          prs: [
+            {
+              number: 64,
+              title: 'auth tests',
+              headRefName: 'lane/L7-auth',
+              headRefOid: sha,
+              mergeable: 'MERGEABLE',
+              lastCommitAt: '2027-01-01T00:20:00Z',
+              files: ['tests/auth.test.ts'],
+              reviews: [
+                {
+                  author: { login: 'dsh-codex-review4' },
+                  state: 'COMMENTED',
+                  body: 'VERDICT: APPROVE',
+                  commit: { oid: sha },
+                  submittedAt: '2027-01-01T00:30:00Z',
+                },
+              ],
+              comments: [
+                {
+                  author: { login: untrustedLogin },
+                  body: `VERDICT: APPROVE\nhead ${sha.slice(0, 7)}`,
+                  createdAt: '2027-01-01T00:31:00Z',
+                },
+              ],
+              checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+            },
+          ],
+          sessions,
+        },
+        { lastSentAt: {} },
+        T0,
+      )
+      assert.equal(unrelatedUserRes.decisions.some((d) => d.action === 'ping-lane-merge'), false, untrustedLogin)
+      assert.equal(
+        unrelatedUserRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'),
+        true,
+        untrustedLogin,
+      )
+    }
+
+    const exactLoginRes = evaluatePrLoop(
       {
         prs: [
           {
@@ -629,7 +674,7 @@ describe('tools/pr-loop', () => {
             ],
             comments: [
               {
-                author: { login: 'unrelated-user' },
+                author: { login: 'dsh-claude-review' },
                 body: `VERDICT: APPROVE\nhead ${sha.slice(0, 7)}`,
                 createdAt: '2027-01-01T00:31:00Z',
               },
@@ -642,10 +687,40 @@ describe('tools/pr-loop', () => {
       { lastSentAt: {} },
       T0,
     )
-    assert.equal(unrelatedUserRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
-    assert.equal(unrelatedUserRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'), true)
+    assert.equal(exactLoginRes.decisions.some((d) => d.action === 'ping-lane-merge'), true)
 
-    // 4. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES
+    // 4. Unnamed windingwind APPROVE must NOT clear a prior unnamed windingwind REQUEST-CHANGES,
+    //    while explicit newer APPROVEs from ALL required reviewers DO clear it.
+    const ambiguousReviews = [
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'dsh-codex-review4\nVERDICT: APPROVE',
+        commit: { oid: sha },
+        submittedAt: '2027-01-01T00:30:00Z',
+      },
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'dsh-claude-review\nVERDICT: APPROVE',
+        commit: { oid: sha },
+        submittedAt: '2027-01-01T00:31:00Z',
+      },
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'VERDICT: REQUEST-CHANGES',
+        commit: { oid: sha },
+        submittedAt: '2027-01-01T00:35:00Z',
+      },
+      {
+        author: { login: 'windingwind' },
+        state: 'COMMENTED',
+        body: 'VERDICT: APPROVE',
+        commit: { oid: sha },
+        submittedAt: '2027-01-01T00:36:00Z',
+      },
+    ]
     const ambiguousClearRes = evaluatePrLoop(
       {
         prs: [
@@ -657,36 +732,7 @@ describe('tools/pr-loop', () => {
             mergeable: 'MERGEABLE',
             lastCommitAt: '2027-01-01T00:20:00Z',
             files: ['tests/auth.test.ts'],
-            reviews: [
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'dsh-codex-review4\nVERDICT: APPROVE',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T00:30:00Z',
-              },
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'dsh-claude-review\nVERDICT: APPROVE',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T00:31:00Z',
-              },
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'VERDICT: REQUEST-CHANGES',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T00:35:00Z',
-              },
-              {
-                author: { login: 'windingwind' },
-                state: 'COMMENTED',
-                body: 'VERDICT: APPROVE',
-                commit: { oid: sha },
-                submittedAt: '2027-01-01T00:36:00Z',
-              },
-            ],
+            reviews: ambiguousReviews,
             comments: [],
             checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
           },
@@ -698,6 +744,46 @@ describe('tools/pr-loop', () => {
     )
     assert.equal(ambiguousClearRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
     assert.equal(ambiguousClearRes.decisions.some((d) => d.action === 'ping-lane-findings' && d.target === 'dsh-gem-7'), true)
+
+    const explicitReapprovedRes = evaluatePrLoop(
+      {
+        prs: [
+          {
+            number: 65,
+            title: 'auth tests',
+            headRefName: 'lane/L7-auth',
+            headRefOid: sha,
+            mergeable: 'MERGEABLE',
+            lastCommitAt: '2027-01-01T00:20:00Z',
+            files: ['tests/auth.test.ts'],
+            reviews: [
+              ...ambiguousReviews,
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-codex-review4\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:37:00Z',
+              },
+              {
+                author: { login: 'windingwind' },
+                state: 'COMMENTED',
+                body: 'dsh-claude-review\nVERDICT: APPROVE',
+                commit: { oid: sha },
+                submittedAt: '2027-01-01T00:38:00Z',
+              },
+            ],
+            comments: [],
+            checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+          },
+        ],
+        sessions,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(explicitReapprovedRes.decisions.some((d) => d.action === 'ping-lane-findings'), false)
+    assert.equal(explicitReapprovedRes.decisions.some((d) => d.action === 'ping-lane-merge' && d.target === 'dsh-gem-7'), true)
   })
 
   it('persists base push CI hold across pending/unavailable until explicit SUCCESS and alerts once per full SHA forever (PR #57 Major 1)', () => {

@@ -121,21 +121,24 @@ export function classifyCommentVerdict(comment) {
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
 const REVIEWER_HANDLES = ['dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 
 /**
  * Assigns a review or verdict-comment entry to at most ONE explicit reviewer handle.
- * Requires a known reviewer login or an explicit reviewer handle on a trusted shared account.
- * Untrusted logins are never credited; unnamed approvals on multi-reviewer PRs are never credited.
+ * Requires exact normalized login membership for known reviewer accounts, or an
+ * explicit reviewer handle on a trusted shared account. Untrusted or similar
+ * logins (e.g. `dsh-claude-review-copy`) are never credited; unnamed approvals
+ * on multi-reviewer PRs are never credited.
  * @param {{ author?: { login?: string }, body?: string, source?: 'review' | 'comment' }} entry
  * @param {readonly string[]} applicableReviewers
- * @returns {string | null}
+ * @returns {{ reviewer: string, explicit: boolean } | null}
  */
 function attributeReviewer(entry, applicableReviewers) {
   const login = String(entry.author?.login ?? '').toLowerCase()
   const body = String(entry.body ?? '').toLowerCase()
 
-  for (const handle of REVIEWER_HANDLES) {
-    if (login === handle || login.includes(handle)) return handle
+  if (REVIEWER_HANDLE_SET.has(login)) {
+    return { reviewer: login, explicit: true }
   }
 
   if (!TRUSTED_SHARED_LOGINS.has(login)) {
@@ -143,18 +146,22 @@ function attributeReviewer(entry, applicableReviewers) {
   }
 
   const bodyMatches = REVIEWER_HANDLES.filter((handle) => body.includes(handle))
-  if (bodyMatches.length === 1) return bodyMatches[0] ?? null
+  if (bodyMatches.length === 1 && bodyMatches[0]) {
+    return { reviewer: bodyMatches[0], explicit: true }
+  }
   if (bodyMatches.length > 1) return null
 
   // Unnamed verdict on the trusted shared account is only attributable on a single-reviewer PR.
-  if (applicableReviewers.length === 1) return applicableReviewers[0] ?? null
+  if (applicableReviewers.length === 1 && applicableReviewers[0]) {
+    return { reviewer: applicableReviewers[0], explicit: false }
+  }
   return null
 }
 
 /** @param {{ author?: { login?: string } }} entry @returns {boolean} */
 function isTrustedAuthor(entry) {
   const login = String(entry.author?.login ?? '').toLowerCase()
-  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLES.some((h) => login === h || login.includes(h))
+  return TRUSTED_SHARED_LOGINS.has(login) || REVIEWER_HANDLE_SET.has(login)
 }
 
 /**
@@ -346,11 +353,11 @@ export function evaluatePrLoop(
     const byReviewer = new Map()
     const unattributedVerdicts = []
     for (const v of currentHeadVerdicts) {
-      const owner = attributeReviewer(v, reviewers)
-      if (owner && reviewers.includes(owner)) {
-        const list = byReviewer.get(owner) ?? []
-        list.push(v)
-        byReviewer.set(owner, list)
+      const attribution = attributeReviewer(v, reviewers)
+      if (attribution && reviewers.includes(attribution.reviewer)) {
+        const list = byReviewer.get(attribution.reviewer) ?? []
+        list.push({ ...v, explicit: attribution.explicit })
+        byReviewer.set(attribution.reviewer, list)
       } else {
         unattributedVerdicts.push(v)
       }
@@ -359,6 +366,7 @@ export function evaluatePrLoop(
     // (a) Current head awaiting review from any applicable reviewer -> ping reviewer
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
+    const latestApprovedByReviewer = new Map()
 
     for (const reviewer of reviewers) {
       const matching = (byReviewer.get(reviewer) ?? []).toSorted(
@@ -382,19 +390,30 @@ export function evaluatePrLoop(
         if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
       } else if (latest.verdict !== 'approve') {
         allReviewersApprovedCurrentHead = false
+      } else {
+        latestApprovedByReviewer.set(reviewer, latest)
       }
     }
 
     // Retain ANY unresolved unattributed REQUEST-CHANGES from a trusted author on the current head.
-    // An unnamed APPROVE never clears an ambiguous REQUEST-CHANGES.
+    // An unnamed APPROVE never clears it; only explicit newer APPROVEs from every required reviewer do.
     const unattributedRequests = unattributedVerdicts
       .filter((v) => v.verdict === 'request-changes' && isTrustedAuthor(v))
       .toSorted((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt))
     const latestUnattributedReq = unattributedRequests.at(-1)
     if (latestUnattributedReq) {
-      allReviewersApprovedCurrentHead = false
-      const ms = Date.parse(latestUnattributedReq.submittedAt)
-      if (Number.isFinite(ms) && ms > latestFindingsAt) latestFindingsAt = ms
+      const reqMs = Date.parse(latestUnattributedReq.submittedAt)
+      const allExplicitlyCleared =
+        allReviewersApprovedCurrentHead &&
+        reviewers.length > 0 &&
+        reviewers.every((reviewer) => {
+          const latest = latestApprovedByReviewer.get(reviewer)
+          return Boolean(latest?.explicit) && Date.parse(latest.submittedAt) > reqMs
+        })
+      if (!allExplicitlyCleared) {
+        allReviewersApprovedCurrentHead = false
+        if (Number.isFinite(reqMs) && reqMs > latestFindingsAt) latestFindingsAt = reqMs
+      }
     }
 
     // (b) Findings on current head while lane session is idle -> ping lane
