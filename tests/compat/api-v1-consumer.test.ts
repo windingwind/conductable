@@ -1,20 +1,18 @@
 /**
- * R07/R08 Compatibility Gate — `@conductable/api-v1` Frozen-RC Tarball & Browser Consumer Checks.
+ * R07/R08 Compatibility Gate — `@conductable/api-v1` Frozen-RC Tarball Consumer Checks (`COMP-01`).
  *
- * Covers:
- * - `COMP-01`: packs `@conductable/api-v1` into a SHA-256-pinned frozen-RC tarball fixture via
- *   `scripts/compat/build-rc-fixture.mjs`, compiles `fixtures/legacy-plugins/rc-consumer` against
- *   the frozen tarball, executes the pre-compiled consumer against the tarball without recompiling,
- *   refuses a tampered tarball SHA-256, and rejects deep unexported internal imports.
- * - `COMP-02`: verifies every declared public entry point loads and executes in a browser-like
- *   environment with all Node built-in modules blocked and Node-only globals removed, and proves
- *   `skipLibCheck: false` + `types: []` catches Node-only `Buffer` in `.d.ts` files.
+ * Packs `@conductable/api-v1` into a SHA-256-pinned frozen-RC tarball fixture via
+ * `scripts/compat/build-rc-fixture.mjs`, compiles `fixtures/legacy-plugins/rc-consumer` against
+ * the frozen tarball, executes the pre-compiled consumer against the tarball without recompiling,
+ * refuses a tampered tarball SHA-256, and rejects deep unexported internal imports.
+ *
+ * `COMP-02` (packed-tarball browser safety, declaration portability under `bundler`/`node16`,
+ * and deep-import rejection) lives in `tests/compat/comp02-tarball-surface.test.ts`.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import {
   buildFrozenRcFixture,
@@ -31,23 +29,6 @@ const createdDirs: string[] = []
 afterEach(() => {
   for (const dir of createdDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
-
-function publicExportEntries(): Record<string, string> {
-  const pkg = JSON.parse(readFileSync(join(API_PKG_DIR, 'package.json'), 'utf8')) as {
-    exports: Record<string, unknown>
-  }
-  const entries: Record<string, string> = {}
-  for (const [key, target] of Object.entries(pkg.exports)) {
-    if (typeof target !== 'object' || target === null) continue
-    const rel = String((target as Record<string, unknown>)['default'])
-    const abs = join(API_PKG_DIR, rel)
-    if (!existsSync(abs)) {
-      throw new Error(`Missing built output for @conductable/api-v1 export '${key}' (${abs}); run pnpm build first`)
-    }
-    entries[key] = pathToFileURL(abs).href
-  }
-  return entries
-}
 
 function makeTempConsumerDir(prefix: string): string {
   mkdirSync(TMP_BASE, { recursive: true })
@@ -234,103 +215,5 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
     expect(existsSync(join(outDir, 'tarballs/SHA256SUMS'))).toBe(false)
     expect(existsSync(join(outDir, 'tarballs/fixture-manifest.json'))).toBe(false)
     comp01Passed += 1
-  })
-})
-
-describe('COMP-02: api-v1 browser-consumer & declaration safety', () => {
-  let comp02Passed = 0
-  let loadedEntries: string[] = []
-
-  afterAll(() => {
-    const status = comp02Passed === 2 ? 'PASS' : 'FAIL'
-    emitCompatEvidence({
-      requirement: 'R07',
-      test: 'COMP-02',
-      status,
-      command: 'corepack pnpm test:compat',
-      expected: {
-        browserEntriesLoadedWithoutNodeBuiltins: 7,
-        nodeOnlyBufferDeclarationRejected: true,
-      },
-      actual: { passedCases: comp02Passed, expectedCases: 2, loadedEntries },
-      notes: 'Verified all 7 public @conductable/api-v1 entry points load without Node built-ins/globals and declarations compile with skipLibCheck=false, types=[].',
-    })
-  })
-
-  it('fails compilation with skipLibCheck=false and types=[] if a declaration references Node-only Buffer', () => {
-    const dir = makeTempConsumerDir('compat-node-only-dts-')
-    mkdirSync(join(dir, 'src'), { recursive: true })
-    writeFileSync(join(dir, 'src/leak.d.ts'), 'export type BrowserFixture = Buffer\n')
-    writeFileSync(join(dir, 'src/use.ts'), `import type { BrowserFixture } from './leak.js'\nexport type T = BrowserFixture\n`)
-
-    const tscRes = spawnSync(TSC_BIN, ['-p', join(dir, 'tsconfig.json'), '--noEmit'], { encoding: 'utf8' })
-    expect(tscRes.status).not.toBe(0)
-    expect(`${tscRes.stdout}\n${tscRes.stderr}`).toMatch(/TS2580|TS2591|Cannot find name 'Buffer'/)
-    comp02Passed += 1
-  })
-
-  it('loads and exercises every public api-v1 entry point in a browser-like environment (no Node built-ins or globals)', () => {
-    const entries = publicExportEntries()
-    expect(Object.keys(entries).toSorted()).toEqual([
-      '.',
-      './access',
-      './common',
-      './coordination',
-      './messaging',
-      './organization',
-      './session',
-    ])
-
-    const blockBuiltinsHook = `
-import { isBuiltin } from 'node:module'
-export async function resolve(specifier, context, next) {
-  if (isBuiltin(specifier)) throw new Error('browser consumer imported built-in ' + specifier)
-  return next(specifier, context)
-}`
-
-    const consumerScript = `
-import { register } from 'node:module'
-register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(blockBuiltinsHook)}))
-const entries = JSON.parse(process.argv[1])
-const out = process.stdout
-const hidden = ['Buffer', 'process', 'global', 'setImmediate', 'clearImmediate']
-const saved = Object.fromEntries(hidden.map(k => [k, globalThis[k]]))
-for (const k of hidden) delete globalThis[k]
-const result = { loaded: [], hiddenStillVisible: hidden.filter(k => k in globalThis) }
-try {
-  const mods = {}
-  for (const [name, url] of Object.entries(entries)) {
-    mods[name] = await import(url)
-    result.loaded.push(name)
-  }
-  const root = mods['.']
-  const session = mods['./session']
-  result.rangeOk = root.satisfiesApiRange('1.0.0', '^1.0.0')
-  result.sessionId = session.toSessionId(session.asProviderInstanceId('dsh:br'), session.asNativeSessionId('caf\\u00e9'))
-  result.digest = await root.payloadDigest({ z: 1, a: 'ok' })
-  result.coordinationKey = mods['./coordination'].COORDINATION_SERVICE_KEY
-} catch (err) {
-  result.error = String(err && err.message)
-} finally {
-  Object.assign(globalThis, saved)
-}
-out.write(JSON.stringify(result))
-`
-
-    const stdout = execFileSync(
-      process.execPath,
-      ['--input-type=module', '-e', consumerScript, JSON.stringify(entries)],
-      { encoding: 'utf8' },
-    )
-    const result = JSON.parse(stdout) as Record<string, unknown>
-    expect(result['error']).toBeUndefined()
-    expect(result['hiddenStillVisible']).toEqual([])
-    expect((result['loaded'] as string[]).toSorted()).toEqual(Object.keys(entries).toSorted())
-    expect(result['rangeOk']).toBe(true)
-    expect(result['coordinationKey']).toBe('conductableCoordinationV1')
-    expect(result['digest']).toBe(`sha256:${createHash('sha256').update('{"a":"ok","z":1}', 'utf8').digest('hex')}`)
-
-    loadedEntries = (result['loaded'] as string[]).toSorted()
-    comp02Passed += 1
   })
 })

@@ -58,12 +58,20 @@ export interface SessionRegistryOptions {
   readonly logger?: SessionLogger
 }
 
+/** Summary of initial provider restoration and discovery reconciliation for Stage 4 (ADR-0012). */
+export interface ProviderReconcileSummary {
+  readonly total: number
+  readonly failedProviders: readonly ProviderInstanceId[]
+}
+
 /** Extended handle returned by `createSessionRegistry` for host lifecycle and bound-view opening. */
 export interface SessionRegistryHandle extends SessionRegistryV1 {
   /** Opens a `SessionClientV1` bound to `principal` (called only by `AccessServiceV1`). */
   openView(principal: AccessPrincipalV1): SessionClientV1
   /** Reconciles session projections for `providerId` across all `discover()` pages. */
   reconcileProvider(providerId: ProviderInstanceId): Promise<void>
+  /** Awaits initial restoration and discovery reconciliation for all currently registered providers. */
+  awaitProvidersReconciled(signal?: AbortSignal): Promise<ProviderReconcileSummary>
   /** Disposes active provider subscriptions and listeners without deleting persisted sessions or ledger. */
   dispose(): void
 }
@@ -117,6 +125,12 @@ class SessionRuntime {
   private toolAttachmentResolver: ToolAttachmentResolverV1 | undefined
   private readonly subscriptions = new Set<EventSubscription>()
   private readonly reconcileStatuses = new Map<ProviderInstanceId, ReconcileStatus>()
+  private readonly reconcileChangeWaiters = new Set<() => void>()
+  private readonly epochRestored = new Map<ProviderInstanceId, number>()
+  private readonly epochRestorePromises = new Map<
+    ProviderInstanceId,
+    { readonly epoch: number; readonly promise: Promise<void> }
+  >()
   private state: SessionProjectionState
 
   constructor(options?: SessionRegistryOptions) {
@@ -188,6 +202,13 @@ class SessionRuntime {
     }
   }
 
+  private notifyReconcileChanged(): void {
+    for (const wake of Array.from(this.reconcileChangeWaiters)) {
+      this.reconcileChangeWaiters.delete(wake)
+      wake()
+    }
+  }
+
   private createScanRecord(providerId: ProviderInstanceId, epoch: number): ReconcileStatus {
     const record: ReconcileStatus = {
       epoch,
@@ -197,6 +218,7 @@ class SessionRuntime {
       pendingDeltas: new Map(),
     }
     this.reconcileStatuses.set(providerId, record)
+    this.notifyReconcileChanged()
     return record
   }
 
@@ -213,46 +235,99 @@ class SessionRuntime {
     return owned
   }
 
-  async reconcileProvider(
+  private async ensureEpochRestored(
+    providerId: ProviderInstanceId,
+    epoch: number,
+    implementation: ProviderRegistrationV1['implementation'],
+  ): Promise<void> {
+    if (this.epochRestored.get(providerId) === epoch) return
+    const existing = this.epochRestorePromises.get(providerId)
+    if (existing && existing.epoch === epoch) {
+      await existing.promise
+      return
+    }
+    const owned = this.collectOwnedSessions(providerId)
+    if (owned.length === 0) {
+      this.epochRestored.set(providerId, epoch)
+      return
+    }
+    // Publish the shared promise BEFORE invoking provider code (preserving the receiver) so
+    // synchronous reentrant resync events emitted by restoreOwnership() join this promise.
+    const promise = Promise.resolve().then(async () => {
+      if (this.registry.get(providerId)?.epoch !== epoch) return
+      if (!implementation.restoreOwnership) return
+      await implementation.restoreOwnership(owned)
+      if (this.registry.get(providerId)?.epoch === epoch) {
+        this.epochRestored.set(providerId, epoch)
+      }
+    })
+    this.epochRestorePromises.set(providerId, { epoch, promise })
+    try {
+      await promise
+    } finally {
+      if (this.epochRestorePromises.get(providerId)?.promise === promise) {
+        this.epochRestorePromises.delete(providerId)
+      }
+    }
+  }
+
+  reconcileProvider(
     providerId: ProviderInstanceId,
     existingScan?: ReconcileStatus,
     restoreOwned = false,
   ): Promise<void> {
     const entry = this.registry.get(providerId)
-    if (!entry) return
+    if (!entry) return Promise.resolve()
     const scan = existingScan ?? this.createScanRecord(providerId, entry.epoch)
 
-    // Directive §4 / M15: restore persisted ownership BEFORE reconciling via discover().
-    if (restoreOwned && entry.implementation.restoreOwnership) {
-      const owned = this.collectOwnedSessions(providerId)
-      if (owned.length > 0) {
-        await entry.implementation.restoreOwnership(owned)
-        if (this.registry.get(providerId)?.epoch !== entry.epoch) return
-        if (this.reconcileStatuses.get(providerId) !== scan) return
-      }
-    }
+    const work = (async (): Promise<void> => {
+      try {
+        // ADR-0012 §1 Stage 4 / M15: restore persisted ownership BEFORE discover() for the
+        // current registration epoch, including across provider.resyncRequired / explicit rescans.
+        if (
+          entry.implementation.restoreOwnership
+          && (restoreOwned || this.epochRestored.get(providerId) !== entry.epoch)
+        ) {
+          await this.ensureEpochRestored(providerId, entry.epoch, entry.implementation)
+          if (this.registry.get(providerId)?.epoch !== entry.epoch) return
+          if (this.reconcileStatuses.get(providerId) !== scan) return
+        }
 
-    const allItems: SessionObservation[] = []
-    let cursor: Cursor | undefined
-    const seenCursors = new Set<string>()
-    for (;;) {
-      const page = await entry.implementation.discover(cursor ? { cursor } : undefined)
-      if (this.registry.get(providerId)?.epoch !== entry.epoch) return
-      if (this.reconcileStatuses.get(providerId) !== scan) return
-      allItems.push(...page.items)
-      if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
-      seenCursors.add(page.nextCursor)
-      cursor = page.nextCursor
+        const allItems: SessionObservation[] = []
+        let cursor: Cursor | undefined
+        const seenCursors = new Set<string>()
+        for (;;) {
+          const page = await entry.implementation.discover(cursor ? { cursor } : undefined)
+          if (this.registry.get(providerId)?.epoch !== entry.epoch) return
+          if (this.reconcileStatuses.get(providerId) !== scan) return
+          allItems.push(...page.items)
+          if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
+          seenCursors.add(page.nextCursor)
+          cursor = page.nextCursor
+        }
+        if (this.reconcileStatuses.get(providerId) !== scan) return
+        this.persistState(
+          applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
+            preserveLiveIds: scan.fullTouched,
+            pendingDeltas: scan.pendingDeltas,
+            fullScan: true,
+          }),
+        )
+        scan.status = 'ready'
+      } catch (err) {
+        if (this.reconcileStatuses.get(providerId) === scan) scan.status = 'failed'
+        throw err
+      } finally {
+        this.notifyReconcileChanged()
+      }
+    })()
+
+    if (!existingScan) {
+      // Explicit reconcileProvider() callers also publish the real scan promise so
+      // getProviderReadyPromise() and awaitProvidersReconciled() never see a stale placeholder.
+      scan.promise = work.catch(() => {})
     }
-    if (this.reconcileStatuses.get(providerId) !== scan) return
-    this.persistState(
-      applySnapshotReconcile(this.state, providerId, allItems, entry.epoch, {
-        preserveLiveIds: scan.fullTouched,
-        pendingDeltas: scan.pendingDeltas,
-        fullScan: true,
-      }),
-    )
-    scan.status = 'ready'
+    return work
   }
 
   startReconcile(providerId: ProviderInstanceId, epoch: number, restoreOwned = false): void {
@@ -261,6 +336,7 @@ class SessionRuntime {
       // Documented fallback: failed reconciliation keeps writes unavailable until a later reconcile succeeds.
       if (this.reconcileStatuses.get(providerId) === record) record.status = 'failed'
       this.logger?.warn(`conductable-session: snapshot reconcile failed for provider '${providerId}'`)
+      this.notifyReconcileChanged()
     })
   }
 
@@ -274,6 +350,52 @@ class SessionRuntime {
     if (!entry) return false
     const status = this.reconcileStatuses.get(providerId)
     return status !== undefined && status.epoch === entry.epoch && status.status === 'ready'
+  }
+
+  async awaitProvidersReconciled(signal?: AbortSignal): Promise<ProviderReconcileSummary> {
+    if (signal?.aborted) {
+      throw conductableError('UNAVAILABLE', 'Aborted waiting for provider reconciliation')
+    }
+    // Event-driven wait: wake on any scan creation, settlement, or provider disposal so
+    // an obsolete disposed provider whose promise never settles can never block replacements,
+    // and explicit reconcileProvider() calls never spin the event loop.
+    for (;;) {
+      let hasPending = false
+      for (const [providerId, rec] of this.reconcileStatuses.entries()) {
+        const entry = this.registry.get(providerId)
+        if (!entry) continue
+        if (rec.epoch === entry.epoch && rec.status === 'pending') {
+          hasPending = true
+          break
+        }
+      }
+      if (!hasPending) break
+      await new Promise<void>((resolve, reject) => {
+        const onWake = () => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }
+        const onAbort = () => {
+          this.reconcileChangeWaiters.delete(onWake)
+          reject(conductableError('UNAVAILABLE', 'Aborted waiting for provider reconciliation'))
+        }
+        if (signal?.aborted) {
+          onAbort()
+          return
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        this.reconcileChangeWaiters.add(onWake)
+      })
+    }
+    const failedProviders: ProviderInstanceId[] = []
+    let total = 0
+    for (const [providerId, rec] of this.reconcileStatuses.entries()) {
+      const entry = this.registry.get(providerId)
+      if (!entry || rec.epoch !== entry.epoch) continue
+      total += 1
+      if (rec.status === 'failed') failedProviders.push(providerId)
+    }
+    return { total, failedProviders }
   }
 
   private trackDuringReconcile(activeRec: ReconcileStatus, event: RuntimeEventV1): void {
@@ -355,7 +477,10 @@ class SessionRuntime {
   registerProvider(spec: ProviderRegistrationV1): Disposer {
     const dispose = this.registry.register(spec, this.onProviderEvent, id => {
       this.reconcileStatuses.delete(id)
+      this.epochRestored.delete(id)
+      this.epochRestorePromises.delete(id)
       this.ledger.markUnsettledInDoubt(id)
+      this.notifyReconcileChanged()
     })
     const epoch = this.registry.getEpoch(spec.id)
     if (epoch > 1) this.ledger.markUnsettledInDoubt(spec.id)
@@ -415,6 +540,9 @@ class SessionRuntime {
   dispose(): void {
     this.registry.disposeAll()
     this.reconcileStatuses.clear()
+    this.epochRestored.clear()
+    this.epochRestorePromises.clear()
+    this.notifyReconcileChanged()
     this.subscriptions.clear()
     this.toolAttachmentResolver = undefined
     this.repo.close?.()
@@ -441,6 +569,7 @@ export function createSessionRegistry(options?: SessionRegistryOptions): Session
     register,
     openView: principal => buildSessionClient(principal, deps),
     reconcileProvider: providerId => runtime.reconcileProvider(providerId),
+    awaitProvidersReconciled: signal => runtime.awaitProvidersReconciled(signal),
     dispose: () => runtime.dispose(),
   }
 }
