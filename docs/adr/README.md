@@ -19,3 +19,4 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0008](0008-e2e-scenario-drivers-and-evidence.md) | Wave-2 E01/E02/E05 scenario drivers and evidence-index integration | Proposed |
 | [0009](0009-ui-and-extension-examples.md) | Wave-2 DSH UI, authorized remote surface, and extension examples | Proposed (owner approval required) |
 | [0010](0010-coordination-tasks.md) | Coordination tasks, assignments, runs, attempts and E03 contract | Proposed |
+| [0014](0014-install-upgrade-packaged-desktop.md) | Packaged DSH Desktop install, upgrade, and rollback gate (INSTALL-01) | Proposed (owner approval required) |
