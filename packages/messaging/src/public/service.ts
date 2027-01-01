@@ -436,7 +436,6 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
         if (state.endpointPolicies.has(policy.id)) {
           throw conductableError('CONFLICT', `endpoint policy already registered: ${policy.id}`)
         }
-        const previous = state.activeEndpointPolicy
         state.endpointPolicies.set(policy.id, policy)
         state.activeEndpointPolicy = policy
         let disposed = false
@@ -445,7 +444,8 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
             disposed = true
             state.endpointPolicies.delete(policy.id)
             if (state.activeEndpointPolicy === policy) {
-              if (previous !== undefined) state.activeEndpointPolicy = previous
+              const remaining = Array.from(state.endpointPolicies.values()).at(-1)
+              if (remaining !== undefined) state.activeEndpointPolicy = remaining
               else delete state.activeEndpointPolicy
             }
           }

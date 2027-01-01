@@ -1339,4 +1339,258 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       db.close()
     }
   })
+
+  it('W2 regressions: empty policy defers, incompatible batch routes split, conflicting receipts stay IN_DOUBT, out-of-order policy dispose, and plugin revalidateSender', async () => {
+    // 1. Active policy returning [] MUST defer even when resolveAddress + transport exist
+    let defaultCalls = 0
+    const db1 = openMessagingDb(':memory:')
+    try {
+      const repo1 = new MessagingRepository(db1, () => 40_000)
+      const rt1 = createMessagingRuntime({
+        repository: repo1,
+        clock: () => 40_000,
+        resolveAddress: () => ({ providerId: 'def-ep', accountId: 'acc-default' }),
+      })
+      const acc1 = createTestAccessService()
+      acc1.register('view', rt1.viewProvider)
+      const owner1 = unwrapOk(await acc1.authenticate(OWNER_CRED)).messaging
+      const dT = rt1.registry.register('endpoint', {
+        id: 'def-ep',
+        async deliver(_a, out) {
+          defaultCalls++
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const dP = rt1.registry.register('endpointPolicy', { id: 'empty-pol', select: () => [] })
+      try {
+        await owner1.command('send', {
+          requestId: asRequestId('w2-empty-pol-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'must defer' }],
+          delivery: 'wake',
+        })
+        expect(await rt1.worker.processOnce()).toMatchObject({ kind: 'deferred', reason: 'endpoint-provider-missing' })
+        expect(defaultCalls).toBe(0)
+      } finally {
+        dP()
+        dT()
+      }
+    } finally {
+      db1.close()
+    }
+
+    // 2. Batch peers with incompatible routes split cleanly; out-of-order policy disposal never restores disposed A
+    const routedPayloads: Array<{ accountId: string; scopes: string[] }> = []
+    let disposedACalled = false
+    const db2 = openMessagingDb(':memory:')
+    try {
+      const repo2 = new MessagingRepository(db2, () => 50_000)
+      const rt2 = createMessagingRuntime({ repository: repo2, clock: () => 50_000, resolveAddress: () => undefined })
+      const acc2 = createTestAccessService()
+      acc2.register('view', rt2.viewProvider)
+      const owner2 = unwrapOk(await acc2.authenticate(OWNER_CRED)).messaging
+      const dW = rt2.registry.register('wakeupPolicy', {
+        id: 'no-wait-batch',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dT = rt2.registry.register('endpoint', {
+        id: 'scope-ep',
+        async deliver(addr, out) {
+          routedPayloads.push({ accountId: addr.accountId, scopes: out.members.map(m => m.message.scopeId) })
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const disposeA = rt2.registry.register('endpointPolicy', {
+        id: 'pol-A',
+        select() {
+          disposedACalled = true
+          return [{ endpointRef: 'scope-ep:a:1', address: { providerId: 'scope-ep', accountId: 'from-A' } }]
+        },
+      })
+      const disposeB = rt2.registry.register('endpointPolicy', {
+        id: 'pol-B',
+        select(ctx) {
+          return [{ endpointRef: `scope-ep:${ctx.scopeId}:1`, address: { providerId: 'scope-ep', accountId: ctx.scopeId } }]
+        },
+      })
+      try {
+        await owner2.command('send', {
+          requestId: asRequestId('w2-split-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'scope personal' }],
+          delivery: 'batch',
+        })
+        await owner2.command('send', {
+          requestId: asRequestId('w2-split-2'),
+          to: 'owner',
+          scopeId: 'other',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'scope other' }],
+          delivery: 'batch',
+        })
+        expect((await rt2.worker.processOnce()).kind).toBe('delivered')
+        expect((await rt2.worker.processOnce()).kind).toBe('delivered')
+        expect(routedPayloads).toHaveLength(2)
+        for (const p of routedPayloads) expect(p.scopes).toEqual([p.accountId])
+
+        // Out-of-order dispose: dispose A then dispose B -> must NOT fall back to disposed A
+        disposeA()
+        disposeB()
+        await owner2.command('send', {
+          requestId: asRequestId('w2-ooo-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'after both disposed' }],
+          delivery: 'wake',
+        })
+        expect(await rt2.worker.processOnce()).toMatchObject({ kind: 'deferred', reason: 'endpoint-provider-missing' })
+        expect(disposedACalled).toBe(false)
+      } finally {
+        disposeA()
+        disposeB()
+        dT()
+        dW()
+      }
+    } finally {
+      db2.close()
+    }
+
+    // 3. Conflicting receipts (in_doubt + non-retryable failed) stay IN_DOUBT without backup failover;
+    //    revocation during async routing or during primary rejection prevents dispatch/backup.
+    let backupCalls = 0
+    let senderOk = true
+    const db3 = openMessagingDb(':memory:')
+    try {
+      const repo3 = new MessagingRepository(db3, () => 60_000)
+      let failPrimaryCleanly = false
+      let revokeDuringRoute = false
+      const rt3 = createMessagingRuntime({
+        repository: repo3,
+        clock: () => 60_000,
+        resolveAddress: async () => {
+          if (revokeDuringRoute) senderOk = false
+          return { providerId: 'primary-ep', accountId: 'p-1' }
+        },
+        revalidateSender: () => senderOk,
+      })
+      const acc3 = createTestAccessService()
+      acc3.register('view', rt3.viewProvider)
+      const owner3 = unwrapOk(await acc3.authenticate(OWNER_CRED)).messaging
+      const dW3 = rt3.registry.register('wakeupPolicy', {
+        id: 'w2-reval-pol',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dPrim = rt3.registry.register('endpoint', {
+        id: 'primary-ep',
+        async deliver(_a, out) {
+          if (failPrimaryCleanly) {
+            senderOk = false
+            return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: false, errorCode: 'BLOCKED' } }))
+          }
+          // Duplicate conflicting receipts for the same deliveryId
+          return out.members.flatMap(m => [
+            { deliveryId: m.deliveryId, receipt: { kind: 'in_doubt' as const, reason: 'ambiguous' } },
+            { deliveryId: m.deliveryId, receipt: { kind: 'failed' as const, retryable: false, errorCode: 'BLOCKED' } },
+          ])
+        },
+      })
+      const dBack = rt3.registry.register('endpoint', {
+        id: 'backup-ep',
+        async deliver(_a, out) {
+          backupCalls++
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const dEp3 = rt3.registry.register('endpointPolicy', {
+        id: 'two-step',
+        select: () => [
+          { endpointRef: 'primary-ep:1:1', address: { providerId: 'primary-ep', accountId: '1' } },
+          { endpointRef: 'backup-ep:1:1', address: { providerId: 'backup-ep', accountId: '1' } },
+        ],
+      })
+      try {
+        // Conflicting receipts -> IN_DOUBT, zero backup calls
+        const c1 = unwrapOk(await owner3.command('send', { requestId: asRequestId('w2-conf-1'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'conflict' }], delivery: 'wake' }))
+        expect(await rt3.worker.processOnce()).toMatchObject({ kind: 'in_doubt', deliveryId: c1.deliveryId })
+        expect(backupCalls).toBe(0)
+        expect(unwrapOk(await owner3.query('delivery', { deliveryId: c1.deliveryId })).state).toBe('IN_DOUBT')
+
+        // Revoked while awaiting primary confirmed rejection -> backup NOT called, dead_letter
+        failPrimaryCleanly = true
+        const c2 = unwrapOk(await owner3.command('send', { requestId: asRequestId('w2-rev-mid-1'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'revoke mid' }], delivery: 'wake' }))
+        expect(await rt3.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: c2.deliveryId, errorCode: 'sender-authority-revoked' })
+        expect(backupCalls).toBe(0)
+
+        // Revoked during async resolveAddress -> zero deliver calls
+        dEp3()
+        senderOk = true
+        revokeDuringRoute = true
+        const c3 = unwrapOk(await owner3.command('send', { requestId: asRequestId('w2-rev-route-1'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'revoke route' }], delivery: 'wake' }))
+        expect(await rt3.worker.processOnce()).toMatchObject({ kind: 'dead_letter', deliveryId: c3.deliveryId, errorCode: 'sender-authority-revoked' })
+      } finally {
+        dEp3()
+        dBack()
+        dPrim()
+        dW3()
+      }
+    } finally {
+      db3.close()
+    }
+
+    // 4. Cordis plugin apply() forwards revalidateSender and prevents external delivery when rejecting
+    let pluginDeliverCalls = 0
+    const pluginAccess = createTestAccessService()
+    const cleanups: Array<() => Promise<void> | void> = []
+    let pluginRegistry: MessagingRegistryV1 | undefined
+    const fakeCtx = {
+      get: (key: string) => (key === ACCESS_SERVICE_KEY ? pluginAccess : undefined),
+      provide: (key: string, value: unknown) => {
+        if (key === MESSAGING_SERVICE_KEY) pluginRegistry = value as MessagingRegistryV1
+      },
+      effect: (fn: () => () => Promise<void> | void) => {
+        cleanups.push(fn())
+      },
+    } as unknown as Parameters<typeof applyMessagingPlugin>[0]
+    applyMessagingPlugin(fakeCtx, {
+      dbPath: ':memory:',
+      pollIntervalMs: 10,
+      revalidateSender: () => false,
+      lookupActiveBindings: () => [{ id: 'b_p', participantId: 'owner', endpointRef: 'plug-ep:acc1', primary: true, epoch: 1, status: 'active', createdAt: '2026-01-01T00:00:00.000Z' as never }],
+    })
+    try {
+      const disposeT = pluginRegistry?.register('endpoint', {
+        id: 'plug-ep',
+        async deliver(_a, out) {
+          pluginDeliverCalls++
+          return out.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      try {
+        const plugOwner = unwrapOk(await pluginAccess.authenticate(OWNER_CRED)).messaging
+        const sent = unwrapOk(await plugOwner.command('send', { requestId: asRequestId('w2-plug-reval'), to: 'owner', scopeId: 'personal', kind: 'direct', content: [{ kind: 'text', text: 'blocked' }], delivery: 'wake' }))
+        await new Promise(resolve => setTimeout(resolve, 60))
+        expect(pluginDeliverCalls).toBe(0)
+        expect(unwrapOk(await plugOwner.query('delivery', { deliveryId: sent.deliveryId })).state).toBe('dead_letter')
+      } finally {
+        disposeT?.()
+      }
+    } finally {
+      for (const fn of cleanups) await fn()
+    }
+  })
 })
