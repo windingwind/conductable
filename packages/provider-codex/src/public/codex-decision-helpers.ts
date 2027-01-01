@@ -111,6 +111,15 @@ export function snapshotDecisionForApply(decision: DecisionV1): DecisionV1 {
   }
 }
 
+/** Clones caller-owned `sessionRef` and `detail` on `PendingRequest` before intake validation/scheduling. */
+export function snapshotPendingForIntake(pending: PendingRequest): PendingRequest {
+  return {
+    ...pending,
+    sessionRef: { ...pending.sessionRef },
+    ...(pending.detail !== undefined ? { detail: { ...pending.detail } } : {}),
+  }
+}
+
 /** Computes a deterministic idempotency `RequestId` for opening a Decision from a Codex pending request. */
 export function deterministicCodexRequestDecisionId(pending: PendingRequest): RequestId {
   return asRequestId(

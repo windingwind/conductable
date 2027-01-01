@@ -26,6 +26,7 @@ import {
   mapDispatchResultToOutcome,
   nativeRequestKey,
   snapshotDecisionForApply,
+  snapshotPendingForIntake,
   validateDecisionForApply,
   type CodexApproverApplyPort,
   type CodexDecisionApplyOutcome,
@@ -105,13 +106,19 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
     if (disposed) {
       return Promise.resolve(fail(conductableError('UNAVAILABLE', 'Codex decision bridge is disposed')))
     }
-    if (pending.sessionRef.providerInstanceId !== options.providerInstanceId) {
+    const snap = snapshotPendingForIntake(pending)
+    if (snap.sessionRef.providerInstanceId !== options.providerInstanceId) {
       return Promise.resolve(
         fail(conductableError('INVALID', 'Pending request does not belong to this Codex provider')),
       )
     }
-    const key = nativeRequestKey(pending.sessionRef.id, pending.generation, pending.nativeRequestId)
-    const input = mapCodexPendingRequestToDecisionInput(pending, options)
+    const key = nativeRequestKey(snap.sessionRef.id, snap.generation, snap.nativeRequestId)
+    if (closedNativeKeys.has(key)) {
+      return Promise.resolve(
+        fail(conductableError('EXPIRED', 'Native Codex request is already closed or expired')),
+      )
+    }
+    const input = mapCodexPendingRequestToDecisionInput(snap, options)
     const fingerprint = JSON.stringify(input)
 
     const existing = inFlightIntake.get(key)
@@ -124,12 +131,15 @@ export function createCodexDecisionBridge(options: CodexDecisionBridgeOptions): 
       return existing.promise
     }
 
-    if (!closedNativeKeys.has(key)) openNativeKeys.add(key)
+    openNativeKeys.add(key)
 
     // Schedule external command in a microtask so inFlightIntake is installed before synchronous reentry.
     const promise = Promise.resolve()
       .then(async (): Promise<ResultV1<DecisionV1>> => {
         if (disposed) return fail(conductableError('UNAVAILABLE', 'Codex decision bridge is disposed'))
+        if (closedNativeKeys.has(key)) {
+          return fail(conductableError('EXPIRED', 'Native Codex request closed before intake dispatch'))
+        }
         const res = await options.coordination.command('requestDecision', input)
         return res.ok ? ok(res.value.decision) : res
       })

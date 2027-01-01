@@ -1041,6 +1041,38 @@ describe('Codex ADR-0011 Decision bridge (fake Codex App Server)', () => {
     expect(inB.ok).toBe(false)
     if (!inB.ok) expect(inB.error.code).toBe('CONFLICT')
 
+    // Same-tick sessionRef mutation cannot redirect queued intake; same-tick request.closed aborts intake before coordination.command.
+    const mutableRef = { ...sessionRef }
+    const mutPending = { ...pending1, nativeRequestId: '204', sessionRef: mutableRef }
+    const pMutIntake = directBridge.requestDecisionForPending(mutPending)
+    mutableRef.id = 'forged-session-id' as typeof sessionRef.id
+    const mutIntakeRes = await pMutIntake
+    expect(mutIntakeRes.ok).toBe(true)
+    if (mutIntakeRes.ok) expect(mutIntakeRes.value.target.id).toBe(sessionRef.id)
+
+    const closedBeforeTickPending = { ...pending1, nativeRequestId: '205' }
+    const decisionsBeforeClosed = coord.decisions.size
+    const pClosedIntake = directBridge.requestDecisionForPending(closedBeforeTickPending)
+    for (const l of listeners) {
+      l({
+        kind: 'request.closed',
+        providerInstanceId: providerId,
+        sessionRef,
+        nativeRequestId: '205',
+        requestGeneration: 1,
+        status: 'expired',
+        generation: 1,
+        sequence: 2,
+        occurredAt: BASE_TIME,
+        source: 'native-event',
+        confidence: 'authoritative',
+      })
+    }
+    const closedIntakeRes = await pClosedIntake
+    expect(closedIntakeRes.ok).toBe(false)
+    if (!closedIntakeRes.ok) expect(closedIntakeRes.error.code).toBe('EXPIRED')
+    expect(coord.decisions.size).toBe(decisionsBeforeClosed)
+
     // Disposal blocks further intake.
     directBridge.dispose()
     const afterDispose = await directBridge.requestDecisionForPending({ ...pending1, nativeRequestId: '203' })
