@@ -117,7 +117,8 @@ export function completeOutboxRow(db: DatabaseSync, outboxId: string, reportId?:
 
 /**
  * Atomically records a failed command outcome in `coordination_command_ledger` (so replays cannot
- * reuse a compensated external grant) and optionally enqueues a durable `grant.revoke` outbox row.
+ * reuse a compensated external grant) and optionally enqueues a durable `grant.revoke` outbox row,
+ * returning the enqueued outbox row ID when created.
  */
 export function recordFailedLedgerEntry(
   db: DatabaseSync,
@@ -125,9 +126,9 @@ export function recordFailedLedgerEntry(
   code: ConductableErrorV1['code'],
   message: string,
   grantRevoke?: { readonly taskId: TaskId; readonly grantId: GrantId },
-): void {
+): string | undefined {
   const now = nowIsoTimestamp()
-  withTransaction(db, () => {
+  return withTransaction(db, () => {
     db.prepare(
       `INSERT OR IGNORE INTO coordination_command_ledger (namespace, request_id, command_name, payload_digest, receipt_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -139,17 +140,18 @@ export function recordFailedLedgerEntry(
       JSON.stringify({ failed: true, code, message }),
       now,
     )
-    if (grantRevoke) {
-      db.prepare(
-        `INSERT INTO coordination_outbox (id, kind, task_id, payload_json, status, attempts, created_at, updated_at)
-         VALUES (?, 'grant.revoke', ?, ?, 'pending', 0, ?, ?)`,
-      ).run(
-        `out_${randomUUID()}`,
-        grantRevoke.taskId,
-        JSON.stringify({ grantId: grantRevoke.grantId, taskId: grantRevoke.taskId }),
-        now,
-        now,
-      )
-    }
+    if (!grantRevoke) return undefined
+    const outboxId = `out_${randomUUID()}`
+    db.prepare(
+      `INSERT INTO coordination_outbox (id, kind, task_id, payload_json, status, attempts, created_at, updated_at)
+       VALUES (?, 'grant.revoke', ?, ?, 'pending', 0, ?, ?)`,
+    ).run(
+      outboxId,
+      grantRevoke.taskId,
+      JSON.stringify({ grantId: grantRevoke.grantId, taskId: grantRevoke.taskId }),
+      now,
+      now,
+    )
+    return outboxId
   })
 }

@@ -359,32 +359,34 @@ async function handleDelegate(
   try {
     return ok(repository.delegate(ledger, cmd, grantId))
   } catch (err) {
-    // Compensate immediately and persist the failed outcome (+ durable grant.revoke if revoke fails)
-    // so retries with the same requestId cannot reuse a grant targeted by compensation.
+    // Persist the failed ledger outcome AND pending grant.revoke outbox row BEFORE awaiting
+    // external revocation so a crash/restart while revocation is in-flight still prevents replay
+    // reuse of the grant and retains durable cleanup work.
     if (grantId) {
-      let revoked = false
-      if (options.revokeTaskGrant) {
-        try {
-          await options.revokeTaskGrant({ grantId, taskId: task.id })
-          revoked = true
-        } catch {
-          revoked = false
-        }
-      }
       const code = err instanceof CoordinationError ? err.code : 'UNAVAILABLE'
       const message =
         err instanceof CoordinationError
           ? err.message
           : 'delegate commit failed; issued grant compensated (retry with a new requestId)'
+      let outboxId: string | undefined
       try {
-        repository.recordFailedCommand(
-          ledger,
-          code,
-          message,
-          revoked ? undefined : { taskId: task.id, grantId },
-        )
+        outboxId = repository.recordFailedCommand(ledger, code, message, { taskId: task.id, grantId })
       } catch {
-        // If SQLite itself is unavailable, the original error still surfaces to the caller.
+        // If SQLite itself is unavailable, still attempt immediate revocation below.
+      }
+      if (options.revokeTaskGrant) {
+        try {
+          await options.revokeTaskGrant({ grantId, taskId: task.id })
+          if (outboxId) {
+            try {
+              repository.markOutboxCompleted(outboxId)
+            } catch {
+              // Outbox worker retry is idempotent if marking completed fails.
+            }
+          }
+        } catch {
+          // Durable outbox row remains pending for processOutboxOnce() to retry.
+        }
       }
     }
     throw err

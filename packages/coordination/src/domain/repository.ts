@@ -376,8 +376,8 @@ export class CoordinationRepository {
     code: ConductableErrorV1['code'],
     message: string,
     grantRevoke?: { readonly taskId: TaskId; readonly grantId: GrantId },
-  ): void {
-    recordFailedLedgerEntry(this.db, ledger, code, message, grantRevoke)
+  ): string | undefined {
+    return recordFailedLedgerEntry(this.db, ledger, code, message, grantRevoke)
   }
 
   private commitCommand<T>(

@@ -6,6 +6,9 @@
  *   cross-team task grant fenced immediately on complete/cancel even while outbox worker is paused
  *   and cleaned up on resume, plus independent reporting without mutating organization lineage.
  */
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { AccessPrincipalV1, AuthorityRequestV1 } from '../../packages/api-v1/src/access/index.js'
 import {
@@ -1229,6 +1232,126 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       expect(!dupRun.ok && dupRun.error.code).toBe('CONFLICT')
     } finally {
       h.close()
+    }
+  })
+
+  it('regression: crash/reopen while delegate compensation revoke is in-flight preserves failed ledger and pending outbox', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-coord-crash-'))
+    const dbPath = join(dir, 'coordination.sqlite')
+    const issuedByKey = new Map<string, GrantId>()
+    const revokedGrants = new Set<GrantId>()
+    let issuedSeq = 0
+    const principal: AccessPrincipalV1 = {
+      subject: {
+        kind: 'participant',
+        participantId: 'lead-crash' as ParticipantId,
+        endpointRef: 'ep:lead-crash' as never,
+        bindingId: 'bind:lead-crash' as never,
+        epoch: 1,
+        ingressId: 'test-ingress' as never,
+      },
+      namespace: 'ns:lead-crash' as IdentityNamespace,
+      check: () => ok(undefined),
+      authorize: async () => ok(undefined),
+      onInvalidated: () => () => {},
+    }
+
+    let revokeStarted!: () => void
+    const revokeStartedPromise = new Promise<void>((resolve) => {
+      revokeStarted = resolve
+    })
+    let releaseRevoke!: () => void
+    const revokeHold = new Promise<void>((resolve) => {
+      releaseRevoke = resolve
+    })
+
+    const db1 = openCoordinationDb(dbPath)
+    const repo1 = new CoordinationRepository(db1)
+    const rt1 = createCoordinationRuntime({
+      repository: repo1,
+      issueTaskGrant: async ({ idempotencyKey }) => {
+        const prev = issuedByKey.get(idempotencyKey)
+        if (prev) return prev
+        issuedSeq += 1
+        const id = `grant_crash_${issuedSeq}` as GrantId
+        issuedByKey.set(idempotencyKey, id)
+        return id
+      },
+      revokeTaskGrant: async ({ grantId }) => {
+        revokedGrants.add(grantId)
+        revokeStarted()
+        await revokeHold
+      },
+    })
+
+    try {
+      const client1 = rt1.viewProvider.open(principal)
+      const created = await client1.command('createTask', {
+        requestId: asRequestId('crash-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Crash-boundary delegation',
+        goal: 'Persist failure before awaiting external revoke',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const taskId = created.value.data.id
+
+      // Install TEMP trigger so assignment INSERT aborts only in this connection.
+      db1.exec(`CREATE TEMP TRIGGER abort_assignment_crash BEFORE INSERT ON assignments
+                BEGIN SELECT RAISE(ABORT, 'simulated insert abort'); END;`)
+      const delInput = {
+        requestId: asRequestId('crash-del-1'),
+        taskId,
+        participantId: 'ext-crash' as ParticipantId,
+        grantExpiresAt: new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp,
+        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+      }
+
+      const inFlight = client1.command('delegate', delInput)
+      await revokeStartedPromise
+
+      // Simulate hard restart while revokeTaskGrant is held: dispose and close DB before revoke settles.
+      rt1.dispose()
+      db1.close()
+      releaseRevoke()
+      await inFlight.catch(() => undefined)
+
+      // Reopen file-backed DB (TEMP trigger is gone): failed ledger + pending outbox MUST be durable.
+      const db2 = openCoordinationDb(dbPath)
+      const repo2 = new CoordinationRepository(db2)
+      const rt2 = createCoordinationRuntime({
+        repository: repo2,
+        issueTaskGrant: async ({ idempotencyKey }) => {
+          const prev = issuedByKey.get(idempotencyKey)
+          if (prev) return prev
+          issuedSeq += 1
+          const id = `grant_crash_${issuedSeq}` as GrantId
+          issuedByKey.set(idempotencyKey, id)
+          return id
+        },
+        revokeTaskGrant: async ({ grantId }) => {
+          revokedGrants.add(grantId)
+        },
+      })
+      try {
+        expect(repo2.listPendingOutbox()).toHaveLength(1)
+        const client2 = rt2.viewProvider.open(principal)
+        const retrySame = await client2.command('delegate', delInput)
+        expect(!retrySame.ok && retrySame.error.code).toBe('UNAVAILABLE')
+        expect(repo2.listAssignments({ taskId }).items).toHaveLength(0)
+
+        // Draining outbox completes the pending cleanup row cleanly.
+        expect(await rt2.processOutboxOnce()).toBe('processed')
+        expect(repo2.listPendingOutbox()).toHaveLength(0)
+        expect(revokedGrants.has('grant_crash_1' as GrantId)).toBe(true)
+      } finally {
+        rt2.dispose()
+        db2.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
