@@ -53,7 +53,8 @@ export interface AuthorityCheckOutcome {
   readonly deniedByExplicitDeny: boolean
 }
 
-function grantMatches(
+/** Returns `true` when `grant` is active at `now` and covers `(principalId, action, lineage, resourceRef)`. */
+export function grantMatches(
   grant: GrantRecordV1,
   principalId: ParticipantId,
   action: string,

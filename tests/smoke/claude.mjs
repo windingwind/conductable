@@ -5,10 +5,8 @@
  * scoped SDK MCP tool, digest-bound approve/deny with receipt checks, real interrupt, and real
  * separate-process restart with non-trivial recall. Never touches `~/.dsh`.
  */
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { CLAUDE_RUNTIME_VERSION } from '../../packages/provider-claude/lib/index.js'
+import { resolveClaudeLiveCredentials } from '../integration/claude/p0-b-support.mjs'
 import { runProv03Smoke } from '../integration/claude/prov-03-smoke.mjs'
 
 /** Requirement covered by this smoke driver. */
@@ -19,15 +17,14 @@ export const test = 'PROV-03'
 
 /** Executes the real PROV-03 smoke flow and returns a structured smoke result. */
 export async function run() {
-  const configDir = process.env['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude-rai')
-  const hasCreds = Boolean(process.env['ANTHROPIC_API_KEY']) || existsSync(configDir)
-  if (!hasCreds) {
+  const auth = resolveClaudeLiveCredentials(process.env)
+  if (!auth.hasCredentials) {
     return {
       status: 'NOT_VERIFIED',
       expected: 'Real Claude Code session executes preset, MCP, approval, interrupt, and real process restart recall',
-      actual: 'No ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR slot available on this runner',
+      actual: auth.reason ?? 'CONDUCTABLE_TEST_CLAUDE_HOME is not set to an authenticated Claude config dir',
       versions: { claudeRuntime: CLAUDE_RUNTIME_VERSION },
-      notes: 'Provide ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR (e.g. agent-deck claude-rai) to run PROV-03.',
+      notes: 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir to run PROV-03.',
     }
   }
 
