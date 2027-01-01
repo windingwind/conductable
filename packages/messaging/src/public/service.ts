@@ -441,25 +441,39 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
       ? { revalidateSender: options.revalidateSender }
       : {
           revalidateSenderAsync: async messages => {
-            const entries = await Promise.all(
-              messages.map(async (message): Promise<readonly [MessageId, SenderRevalidationDecision]> => {
+            // Deduplicate identical `(from, fromBindingEpoch, scopeId)` tuples within a single
+            // homogeneous batch so only one atomic authorization call is issued per authority tuple.
+            const tupleResults = new Map<string, Promise<SenderRevalidationDecision>>()
+            const evaluate = (message: MessageRecordV1): Promise<SenderRevalidationDecision> => {
+              const key = `${message.from}\0${message.fromBindingEpoch}\0${message.scopeId}`
+              const existing = tupleResults.get(key)
+              if (existing) return existing
+              const task = (async (): Promise<SenderRevalidationDecision> => {
                 const tracked = state.senderPrincipals.get(message.id)
                 if (tracked) {
                   const valid = tracked.principal.check()
-                  if (!valid.ok) return [message.id, 'revoke']
+                  if (!valid.ok) return 'revoke'
                   const auth = await tracked.principal.authorize({
                     action: 'messaging.send',
                     scopeId: tracked.scopeId,
                   })
-                  return [message.id, auth.ok ? 'allow' : 'revoke']
+                  return auth.ok ? 'allow' : 'revoke'
                 }
-                if (message.from === state.standaloneOwnerId) return [message.id, 'allow']
+                if (message.from === state.standaloneOwnerId) return 'allow'
                 if (options.authorizeRestoredSender) {
-                  return [message.id, await options.authorizeRestoredSender(message)]
+                  return await options.authorizeRestoredSender(message)
                 }
-                if (options.requireSenderRevalidation) return [message.id, 'defer']
-                return [message.id, 'allow']
-              }),
+                if (options.requireSenderRevalidation) return 'defer'
+                return 'allow'
+              })()
+              tupleResults.set(key, task)
+              return task
+            }
+            const entries = await Promise.all(
+              messages.map(async (message): Promise<readonly [MessageId, SenderRevalidationDecision]> => [
+                message.id,
+                await evaluate(message),
+              ]),
             )
             return new Map(entries)
           },

@@ -1070,8 +1070,9 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
     }
   })
 
-  it('catches mid-batch revocation across async scope checks on primary and backup and never strands confirmed primary failure in IN_DOUBT when backup auth defers', async () => {
-    // Part A: mid-batch revocation during scope-2 async authorization excludes scope-1 before delivery.
+  it('dispatches distinct-scope async batches independently on primary and backup and settles deferred backup auth with matching errorCode', async () => {
+    // Part A: distinct-scope batch items (s1, s2) dispatch independently when only async per-member
+    // checks are available, preventing cross-member revocation TOCTOU on both primary and backup.
     {
       let openFn: ((principal: AccessPrincipalV1) => MessagingClientV1) | undefined
       const access = {
@@ -1104,6 +1105,26 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
       applyMessaging(fakeCtx, {
         dbPath: ':memory:',
         pollIntervalMs: 10,
+        lookupActiveBindings: () => [
+          {
+            id: 'b_p',
+            participantId: 'p_batch_target',
+            endpointRef: 'batch-primary:1' as never,
+            primary: true,
+            epoch: 1,
+            status: 'active',
+            createdAt: '2027-01-01T00:00:00.000Z' as never,
+          },
+          {
+            id: 'b_bk',
+            participantId: 'p_batch_target',
+            endpointRef: 'batch-backup:1' as never,
+            primary: false,
+            epoch: 1,
+            status: 'active',
+            createdAt: '2027-01-01T00:00:00.000Z' as never,
+          },
+        ],
         recoveryReporter: {
           startOutbox: () => {},
           completeOutbox: () => releaseStage5('ready'),
@@ -1121,35 +1142,47 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
         queueWhenRunning: false,
       })
 
-      const deliveredScopes: string[] = []
+      const primaryBatchSizes: number[] = []
+      const backupBatchSizes: number[] = []
+      const backupDeliveredScopes: string[] = []
       registry.register('endpoint', {
-        id: 'fake-batch',
+        id: 'batch-primary',
         async deliver(_addr, outbound) {
-          for (const m of outbound.members) deliveredScopes.push(m.message.scopeId)
+          primaryBatchSizes.push(outbound.members.length)
           return outbound.members.map((m) => ({
             deliveryId: m.deliveryId,
-            receipt: { kind: 'delivered' as const, externalReceiptId: `b-${m.deliveryId}` },
+            receipt: { kind: 'failed' as const, retryable: false, errorCode: 'primary-down' },
+          }))
+        },
+      })
+      registry.register('endpoint', {
+        id: 'batch-backup',
+        async deliver(_addr, outbound) {
+          backupBatchSizes.push(outbound.members.length)
+          for (const m of outbound.members) backupDeliveredScopes.push(m.message.scopeId)
+          return outbound.members.map((m) => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `bk-${m.deliveryId}` },
           }))
         },
       })
 
       try {
-        let scope1Allowed = true
+        let scope2Allowed = true
         let inDispatch = false
         const principal = {
           namespace: 'ns_p_batch',
           subject: { kind: 'participant', participantId: 'p_batch', endpointRef: 'fake:1', bindingId: 'b1', epoch: 1 },
           check: () => ({ ok: true as const, value: undefined }),
           authorize: async (req: { scopeId?: string }) => {
-            if (req.scopeId === 's1') {
-              return scope1Allowed
-                ? { ok: true as const, value: undefined }
-                : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 's1 revoked' } }
+            if (req.scopeId === 's1' && inDispatch) {
+              // Revoke s2 during s1's dispatch (unchanged epoch).
+              scope2Allowed = false
             }
-            if (req.scopeId === 's2' && inDispatch) {
-              // Revoke s1 while s2's async authorization is in flight (unchanged epoch).
-              await Promise.resolve()
-              scope1Allowed = false
+            if (req.scopeId === 's2') {
+              return scope2Allowed
+                ? { ok: true as const, value: undefined }
+                : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 's2 revoked' } }
             }
             return { ok: true as const, value: undefined }
           },
@@ -1163,6 +1196,7 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
           scopeId: 's1',
           kind: 'direct',
           delivery: 'batch',
+          priority: 1,
           content: [{ kind: 'text', text: 'scope 1' }],
         })
         const d2 = await client.command('send', {
@@ -1171,6 +1205,7 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
           scopeId: 's2',
           kind: 'direct',
           delivery: 'batch',
+          priority: 0,
           content: [{ kind: 'text', text: 'scope 2' }],
         })
         expect(d1.ok && d2.ok).toBe(true)
@@ -1178,8 +1213,11 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
         inDispatch = true
         releaseStage4('ready')
         await new Promise((r) => setTimeout(r, 100))
-        // Only s2 may be delivered; s1 must be excluded and dead-lettered.
-        expect(deliveredScopes).toEqual(['s2'])
+        // Distinct scopes MUST NEVER coalesce into a single async-checked batch (size === 1),
+        // and revoked s2 must receive zero deliveries on primary and backup.
+        expect(primaryBatchSizes).toEqual([1])
+        expect(backupBatchSizes).toEqual([1])
+        expect(backupDeliveredScopes).toEqual(['s1'])
       } finally {
         for (const d of disposers) await d()
       }

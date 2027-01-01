@@ -246,62 +246,57 @@ export class DeliveryWorker {
     items: readonly ClaimedOutboxItem[],
     ts: number,
     settleDeferAsDeadLetter = false,
-  ): Promise<{ readonly survivors: ClaimedOutboxItem[]; readonly deferredCount: number }> {
+  ): Promise<{
+    readonly survivors: ClaimedOutboxItem[]
+    readonly deferredCount: number
+    readonly primaryErrorCode: string
+  }> {
     if (!this.revalidateSenderAsync || items.length === 0) {
-      return { survivors: [...items], deferredCount: 0 }
+      return { survivors: [...items], deferredCount: 0, primaryErrorCode: 'sender-authority-revoked' }
     }
-    let current = [...items]
+    let decisions: ReadonlyMap<MessageId, SenderRevalidationDecision> | undefined
+    try {
+      decisions = await this.revalidateSenderAsync(items.map(item => item.message))
+    } catch {
+      decisions = undefined
+    }
+    const survivors: ClaimedOutboxItem[] = []
     let deferredCount = 0
-    // For multi-item batches, run a confirmation pass whenever >1 survivors remain after an
-    // async round so a grant revoked while another member's async check was in flight is caught
-    // before external transport I/O (bounded by current.length + 1 passes).
-    const maxPasses = current.length > 1 ? current.length + 1 : 1
-    for (let pass = 0; pass < maxPasses && current.length > 0; pass += 1) {
-      let decisions: ReadonlyMap<MessageId, SenderRevalidationDecision> | undefined
-      try {
-        decisions = await this.revalidateSenderAsync(current.map(item => item.message))
-      } catch {
-        decisions = undefined
+    let primaryErrorCode = 'sender-authority-revoked'
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]
+      if (!item) continue
+      const decision = decisions?.get(item.message.id) ?? 'revoke'
+      if (decision === 'allow') {
+        survivors.push(item)
+      } else if (decision === 'defer' && !settleDeferAsDeadLetter) {
+        deferredCount += 1
+        if (i === 0) primaryErrorCode = 'sender-revalidation-unavailable'
+        this.repository.deferOutbox(
+          item.delivery.id,
+          item.outboxId,
+          ts + this.retryDelayMs,
+          ts,
+          'sender-revalidation-unavailable',
+        )
+      } else {
+        const errorCode =
+          decision === 'defer' ? 'sender-revalidation-unavailable' : 'sender-authority-revoked'
+        if (i === 0) primaryErrorCode = errorCode
+        this.repository.failOrDeadLetter(
+          item.delivery.id,
+          item.outboxId,
+          false,
+          errorCode,
+          item.delivery.attempts,
+          this.maxAttempts,
+          this.retryDelayMs,
+          ts,
+        )
+        this.onMessageSettled?.(item.message.id)
       }
-      const nextSurvivors: ClaimedOutboxItem[] = []
-      let removedAny = false
-      for (const item of current) {
-        const decision = decisions?.get(item.message.id) ?? 'revoke'
-        if (decision === 'allow') {
-          nextSurvivors.push(item)
-        } else if (decision === 'defer' && !settleDeferAsDeadLetter) {
-          removedAny = true
-          deferredCount += 1
-          this.repository.deferOutbox(
-            item.delivery.id,
-            item.outboxId,
-            ts + this.retryDelayMs,
-            ts,
-            'sender-revalidation-unavailable',
-          )
-        } else {
-          removedAny = true
-          const errorCode =
-            decision === 'defer' ? 'sender-revalidation-unavailable' : 'sender-authority-revoked'
-          this.repository.failOrDeadLetter(
-            item.delivery.id,
-            item.outboxId,
-            false,
-            errorCode,
-            item.delivery.attempts,
-            this.maxAttempts,
-            this.retryDelayMs,
-            ts,
-          )
-          this.onMessageSettled?.(item.message.id)
-        }
-      }
-      current = nextSurvivors
-      // Single surviving item needs no cross-member confirmation pass; multi-item batch stops
-      // once a confirmation pass (pass > 0) completes with zero removals.
-      if (current.length <= 1 || (pass > 0 && !removedAny)) break
     }
-    return { survivors: current, deferredCount }
+    return { survivors, deferredCount, primaryErrorCode }
   }
 
   private async dispatchClaimed(
@@ -314,10 +309,22 @@ export class DeliveryWorker {
     const { fromPolicy, candidates } = resolved
     const primaryRouteKey = routeKeyOf(candidates)
 
-    // Resolve routes per batch peer and coalesce only peers with an identical ordered route;
-    // peers with a different route (or empty route) release their lease immediately for their own turn.
+    // Resolve routes per batch peer and coalesce only peers with an identical ordered route.
+    // When only asynchronous per-member sender revalidation is configured (no synchronous batch
+    // snapshot), also require an identical `(from, fromBindingEpoch, scopeId)` authority tuple so
+    // distinct-authority peers dispatch independently with zero cross-member revocation window.
     const compatiblePeers: ClaimedOutboxItem[] = []
+    const requireSameAuthority = this.revalidateSenderAsync !== undefined && this.revalidateSender === undefined
     for (const peer of peers) {
+      const sameAuthority =
+        !requireSameAuthority
+        || (peer.message.from === primary.message.from
+          && peer.message.fromBindingEpoch === primary.message.fromBindingEpoch
+          && peer.message.scopeId === primary.message.scopeId)
+      if (!sameAuthority) {
+        this.repository.deferOutbox(peer.delivery.id, peer.outboxId, ts, ts)
+        continue
+      }
       const peerResolved = await this.resolveOrderedCandidates(peer.message)
       if (peerResolved.candidates.length > 0 && routeKeyOf(peerResolved.candidates) === primaryRouteKey) {
         compatiblePeers.push(peer)
@@ -447,7 +454,7 @@ export class DeliveryWorker {
         const asyncFailover = await this.filterAuthorizedItemsAsync(activeItems, failoverTs, true)
         activeItems = asyncFailover.survivors
         if (activeItems.length === 0) {
-          return { kind: 'dead_letter', deliveryId: primaryItem.delivery.id, errorCode: 'sender-authority-revoked' }
+          return { kind: 'dead_letter', deliveryId: primaryItem.delivery.id, errorCode: asyncFailover.primaryErrorCode }
         }
         transport = this.getTransport(candidate.address.providerId)
         if (!transport) continue
@@ -578,6 +585,12 @@ export class DeliveryWorker {
         if (!outcome) continue
         const ts = this.now()
         if (this.repository.resolveInDoubtOutcome(delivery.id, outcome, ts)) {
+          if (
+            outcome.kind === 'delivered'
+            || (outcome.kind === 'failed' && (!outcome.retryable || delivery.attempts >= this.maxAttempts))
+          ) {
+            this.onMessageSettled?.(delivery.messageId)
+          }
           ;(transport as PostCommitCleanupTransport).confirmSettled?.([delivery.id])
           resolved++
         }

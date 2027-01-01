@@ -2304,22 +2304,22 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
 
       applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
       const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
-      let releaseDiscover!: () => void
-      const discoverGate = new Promise<void>(resolve => {
-        releaseDiscover = resolve
+      let releaseDiscoverA!: () => void
+      const discoverGateA = new Promise<void>(resolve => {
+        releaseDiscoverA = resolve
       })
-      let discoverEntered = false
-      sessionReg.register('provider', {
+      let discoverAEntered = false
+      const disposeA = sessionReg.register('provider', {
         id: asProviderInstanceId('fake-held-prov'),
         apiRange: '^1.0.0',
         namespace: 'test',
         capabilities: [],
         implementation: {
-          describe: () => ({ id: asProviderInstanceId('fake-held-prov'), name: 'Fake', version: '1.0.0' }),
+          describe: () => ({ id: asProviderInstanceId('fake-held-prov'), name: 'FakeA', version: '1.0.0' }),
           capabilities: () => [],
           async discover() {
-            discoverEntered = true
-            await discoverGate
+            discoverAEntered = true
+            await discoverGateA
             return { items: [] }
           },
           async snapshot() {
@@ -2342,8 +2342,8 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
         await gate.waitFor('provider-register-fence')
         await new Promise(r => setTimeout(r, 30))
-        expect(discoverEntered).toBe(true)
-        // Stage 4 MUST still be running and Stage 5 (outbox) MUST still be pending while discover() is held.
+        expect(discoverAEntered).toBe(true)
+        // Stage 4 MUST still be running and Stage 5 (outbox) MUST still be pending while A is held.
         expect(gate.snapshot().stages.map(s => s.status)).toEqual([
           'ready',
           'ready',
@@ -2353,7 +2353,98 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
           'pending',
         ])
 
-        releaseDiscover()
+        // Replace A under the SAME ID with B (held) AND register a second provider C under a DISTINCT ID (held).
+        disposeA()
+        let releaseDiscoverB!: () => void
+        const discoverGateB = new Promise<void>(resolve => {
+          releaseDiscoverB = resolve
+        })
+        let discoverBEntered = false
+        sessionReg.register('provider', {
+          id: asProviderInstanceId('fake-held-prov'),
+          apiRange: '^1.0.0',
+          namespace: 'test',
+          capabilities: [],
+          implementation: {
+            describe: () => ({ id: asProviderInstanceId('fake-held-prov'), name: 'FakeB', version: '1.0.0' }),
+            capabilities: () => [],
+            async discover() {
+              discoverBEntered = true
+              await discoverGateB
+              return { items: [] }
+            },
+            async snapshot() {
+              throw new Error('unused')
+            },
+            async create() {
+              throw new Error('unused')
+            },
+            async execute() {
+              throw new Error('unused')
+            },
+            subscribe: () => () => {},
+          } as never,
+        })
+
+        let releaseDiscoverC!: () => void
+        const discoverGateC = new Promise<void>(resolve => {
+          releaseDiscoverC = resolve
+        })
+        let discoverCEntered = false
+        sessionReg.register('provider', {
+          id: asProviderInstanceId('fake-second-prov'),
+          apiRange: '^1.0.0',
+          namespace: 'test',
+          capabilities: [],
+          implementation: {
+            describe: () => ({ id: asProviderInstanceId('fake-second-prov'), name: 'FakeC', version: '1.0.0' }),
+            capabilities: () => [],
+            async discover() {
+              discoverCEntered = true
+              await discoverGateC
+              return { items: [] }
+            },
+            async snapshot() {
+              throw new Error('unused')
+            },
+            async create() {
+              throw new Error('unused')
+            },
+            async execute() {
+              throw new Error('unused')
+            },
+            subscribe: () => () => {},
+          } as never,
+        })
+
+        // Release ONLY A: Stage 4 and outbox MUST stay pending while B and C are still held.
+        releaseDiscoverA()
+        await new Promise(r => setTimeout(r, 30))
+        expect(discoverBEntered).toBe(true)
+        expect(discoverCEntered).toBe(true)
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'ready',
+          'ready',
+          'ready',
+          'running',
+          'pending',
+          'pending',
+        ])
+
+        // Release B: Stage 4 and outbox MUST STILL stay pending while C is held.
+        releaseDiscoverB()
+        await new Promise(r => setTimeout(r, 30))
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'ready',
+          'ready',
+          'ready',
+          'running',
+          'pending',
+          'pending',
+        ])
+
+        // Release C: all current provider epochs settled -> Stage 4 and Stage 5 (outbox) become ready.
+        releaseDiscoverC()
         const stage5 = await gate.waitFor('outbox')
         expect(stage5.status).toBe('ready')
         expect(gate.snapshot().stages[3]?.status).toBe('ready')

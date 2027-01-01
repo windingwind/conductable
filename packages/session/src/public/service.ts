@@ -288,11 +288,18 @@ class SessionRuntime {
     if (signal?.aborted) {
       throw conductableError('UNAVAILABLE', 'Aborted waiting for provider reconciliation')
     }
-    const entries = Array.from(this.reconcileStatuses.entries())
-    const pendingPromises = entries
-      .filter(([, rec]) => rec.status === 'pending')
-      .map(([, rec]) => rec.promise)
-    if (pendingPromises.length > 0) {
+    // Re-scan across registration/replacement changes until every currently registered
+    // provider's current epoch has settled (ready or failed).
+    for (;;) {
+      const pendingPromises: Promise<void>[] = []
+      for (const [providerId, rec] of this.reconcileStatuses.entries()) {
+        const entry = this.registry.get(providerId)
+        if (!entry) continue
+        if (rec.epoch === entry.epoch && rec.status === 'pending') {
+          pendingPromises.push(rec.promise)
+        }
+      }
+      if (pendingPromises.length === 0) break
       if (signal) {
         await new Promise<void>((resolve, reject) => {
           const onAbort = () =>
@@ -314,7 +321,8 @@ class SessionRuntime {
     const failedProviders: ProviderInstanceId[] = []
     let total = 0
     for (const [providerId, rec] of this.reconcileStatuses.entries()) {
-      if (!this.registry.get(providerId)) continue
+      const entry = this.registry.get(providerId)
+      if (!entry || rec.epoch !== entry.epoch) continue
       total += 1
       if (rec.status === 'failed') failedProviders.push(providerId)
     }
