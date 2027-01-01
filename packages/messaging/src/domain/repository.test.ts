@@ -2,14 +2,15 @@
  * Colocated unit tests for `MessagingRepository` atomic commits, rollback,
  * requestId dedupe, forged sender rejection, and explicit-ack-only semantics.
  */
-import type { SendMessageRequestV1 } from '@conductable/api-v1/messaging'
+import { asRequestId, type IdentityNamespace } from '@conductable/api-v1/common'
+import type { SendRequestV1 } from '@conductable/api-v1/messaging'
 import { describe, expect, it } from 'vitest'
 import { openMessagingDb, resolveMessagingDbPath } from '../infra/sqlite.js'
 import { MessagingError } from './errors.js'
 import { MessagingRepository } from './repository.js'
 
-const SENDER_A = { participantId: 'p_a', endpointRef: 'dsh:sess-a', epoch: 1 }
-const SENDER_B = { participantId: 'p_b', endpointRef: 'codex:sess-b', epoch: 1 }
+const NS_A = 'ns:p_a' as IdentityNamespace
+const NS_B = 'ns:p_b' as IdentityNamespace
 
 describe('MessagingRepository', () => {
   it('fails closed when profileContext or dshPath is missing and no explicit dbPath override is set', () => {
@@ -22,21 +23,24 @@ describe('MessagingRepository', () => {
     try {
       const repo = new MessagingRepository(db, () => 1000)
       const spoofed = {
-        requestId: 'r-spoof',
+        requestId: asRequestId('r-spoof'),
         from: 'owner',
         to: 'p_b',
         scopeId: 'personal',
         kind: 'direct',
         content: [{ kind: 'text', text: 'spoof' }],
         delivery: 'inbox',
-      } as unknown as SendMessageRequestV1
-      expect(() => repo.send(SENDER_A, spoofed)).toThrowError(MessagingError)
+      } as unknown as SendRequestV1
+      expect(() => repo.send(NS_A, 'p_a', 1, undefined, spoofed)).toThrowError(MessagingError)
 
       expect(() =>
         repo.send(
-          SENDER_A,
+          NS_A,
+          'p_a',
+          1,
+          undefined,
           {
-            requestId: 'r-fail',
+            requestId: asRequestId('r-fail'),
             to: 'p_b',
             scopeId: 'personal',
             kind: 'direct',
@@ -48,7 +52,7 @@ describe('MessagingRepository', () => {
           },
         ),
       ).toThrow('injected-tx-fault')
-      expect(repo.inbox({ participantId: 'p_b' })).toEqual([])
+      expect(repo.inbox('p_b')).toEqual([])
     } finally {
       db.close()
     }
@@ -58,8 +62,8 @@ describe('MessagingRepository', () => {
     const db = openMessagingDb(':memory:')
     try {
       const repo = new MessagingRepository(db, () => 2000)
-      const r1 = repo.send(SENDER_A, {
-        requestId: 'r-1',
+      const r1 = repo.send(NS_A, 'p_a', 1, undefined, {
+        requestId: asRequestId('r-1'),
         to: 'p_b',
         scopeId: 'personal',
         kind: 'direct',
@@ -67,30 +71,30 @@ describe('MessagingRepository', () => {
         delivery: 'inbox',
       })
       expect(r1.state).toBe('accepted')
-      expect(r1.deduplicated).toBe(false)
+      expect(r1.replayed).toBe(false)
 
-      const dup = repo.send(SENDER_A, {
-        requestId: 'r-1',
+      const dup = repo.send(NS_A, 'p_a', 1, undefined, {
+        requestId: asRequestId('r-1'),
         to: 'p_b',
         scopeId: 'personal',
         kind: 'direct',
         content: [{ kind: 'text', text: 'hello' }],
         delivery: 'inbox',
       })
-      expect(dup.deduplicated).toBe(true)
+      expect(dup.replayed).toBe(true)
       expect(dup.deliveryId).toBe(r1.deliveryId)
 
       // Cannot ack while still only `accepted`
-      expect(() => repo.ack(SENDER_B, { requestId: 'ack-early', deliveryId: r1.deliveryId })).toThrowError(MessagingError)
+      expect(() => repo.ack(NS_B, 'p_b', { requestId: asRequestId('ack-early'), deliveryId: r1.deliveryId })).toThrowError(MessagingError)
 
       const claimed = repo.claimNextOutbox(2000, 5000)
       if (!claimed) throw new Error('expected claimed outbox')
-      repo.markDelivered(r1.deliveryId, claimed.outboxId, 'inbox:p_b', undefined, 2001)
+      expect(repo.markDeliveredIfClaimed(r1.deliveryId, claimed.outboxId, claimed.claimedUntil, 'inbox:p_b', undefined, 2001)).toBe(true)
 
       // Non-recipient cannot ack
-      expect(() => repo.ack(SENDER_A, { requestId: 'ack-wrong', deliveryId: r1.deliveryId })).toThrowError(MessagingError)
+      expect(() => repo.ack(NS_A, 'p_a', { requestId: asRequestId('ack-wrong'), deliveryId: r1.deliveryId })).toThrowError(MessagingError)
 
-      const acked = repo.ack(SENDER_B, { requestId: 'ack-1', deliveryId: r1.deliveryId })
+      const acked = repo.ack(NS_B, 'p_b', { requestId: asRequestId('ack-1'), deliveryId: r1.deliveryId })
       expect(acked.state).toBe('processed')
       expect(repo.deliveryStatus(r1.deliveryId)?.state).toBe('processed')
     } finally {
