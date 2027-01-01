@@ -1,10 +1,12 @@
 /**
  * Isolated real-DSH live session driver for `MSG-03` (R03).
  *
- * Boots an unmodified pinned DSH CLI in a disposable `DSH_HOME` under `artifacts/tmp/` using only
- * the validated isolated `CONDUCTABLE_TEST_DSH_HOME/.credentials.yaml` (never `~/.dsh`), registers
- * the four `conductable_*` native tools forwarding caller-bound `agent.id` over a bearer-protected
- * loopback bridge to `@conductable/agent-tools`, and executes real DeepSeek model prompts.
+ * Boots an unmodified pinned DSH CLI in a disposable `DSH_HOME` under `artifacts/tmp/` (guarded by
+ * `assertNotOwnerHarnessHome`, never booting in `~/.dsh`), reading `.credentials.yaml` from
+ * `CONDUCTABLE_TEST_DSH_HOME` as a read-only credential source (`0600` copy deleted in `finally`;
+ * see `docs/assumptions/L9.md` `A-L9-06`), registers the four `conductable_*` native tools
+ * forwarding caller-bound `agent.id` over a bearer-protected loopback bridge to
+ * `@conductable/agent-tools`, and executes real DeepSeek model prompts.
  */
 import { randomBytes } from 'node:crypto'
 import {

@@ -2,9 +2,11 @@
  * Preflight, credential-isolation, and trace-contract helpers for the real three-harness ring
  * probe (`MSG-03`, R03: DSH <-> Codex <-> Claude via `@conductable/agent-tools` without conductor).
  *
- * Strictly enforces credential isolation (never reads or copies `~/.dsh`, `~/.codex`, or
- * `~/.claude`) and verifies usable auth configuration in each isolated home before marking any
- * harness ready, so missing or empty fixtures always record `NOT_VERIFIED`, never `PASS`.
+ * Strictly enforces credential isolation: `~/.codex` and `~/.claude` are always rejected with
+ * `HarnessIsolationError`, while `CONDUCTABLE_TEST_DSH_HOME` is read strictly as a read-only
+ * `.credentials.yaml` source (copied `0600` into a disposable `artifacts/tmp/` host deleted in
+ * `finally`; see `docs/assumptions/L9.md` `A-L9-06`). Verifies usable auth configuration before
+ * marking any harness ready, so missing or empty fixtures always record `NOT_VERIFIED`, never `PASS`.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -97,6 +99,7 @@ function hasAnyField(obj: Record<string, unknown> | null, keys: readonly string[
 }
 
 const DSH_PROVIDER_SECTIONS = ['deepseek-account', 'deepseek', 'anthropic', 'openai', 'openrouter'] as const
+const DSH_DRIVER_RECORD_TYPES = new Set(['deepseek-account-platform', 'deepseek-account'])
 const DSH_CREDENTIAL_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'apiKey', 'api_key', 'token'] as const
 const CLAUDE_OAUTH_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token'] as const
 const CLAUDE_TOP_LEVEL_FIELDS = ['accessToken', 'access_token', 'oauthToken', 'apiKey', 'api_key', 'sessionKey'] as const
@@ -140,13 +143,15 @@ function hasUsableDshCredentials(homeDir: string): boolean {
       if (hasAnyField(asRecord(root[section]), DSH_CREDENTIAL_FIELDS)) return true
       if (hasAnyField(asRecord(providers?.[section]), DSH_CREDENTIAL_FIELDS)) return true
     }
-    // DSH 0.4.x stores account tokens under `records.<provider-key>.payload.{token,accessToken,...}`.
+    // DSH 0.4.x stores account tokens under `records["<recordType>/<account>"].payload.{token,...}`.
+    // Match exact record types usable by the live DSH driver (`deepseek-account`), never arbitrary prefixes.
     const records = asRecord(root['records'])
     if (records) {
       for (const [key, entry] of Object.entries(records)) {
-        const lowerKey = key.toLowerCase()
-        const isLlmProviderRecord = DSH_PROVIDER_SECTIONS.some((section) => lowerKey.startsWith(section))
-        if (!isLlmProviderRecord) continue
+        const slashIdx = key.indexOf('/')
+        if (slashIdx <= 0) continue
+        const recordType = key.slice(0, slashIdx)
+        if (!DSH_DRIVER_RECORD_TYPES.has(recordType)) continue
         const rec = asRecord(entry)
         const payload = asRecord(rec?.['payload'])
         if (hasAnyField(payload, DSH_CREDENTIAL_FIELDS)) return true
@@ -206,9 +211,9 @@ function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       reason: 'CONDUCTABLE_TEST_DSH_HOME is not set; DSH credentials source is required.',
     }
   }
-  // Per owner decision D309, CONDUCTABLE_TEST_DSH_HOME may point to a read-only credential source
-  // (including ~/.dsh); live sessions ALWAYS copy .credentials.yaml (0600) into a disposable
-  // artifacts/tmp/ DSH_HOME and never boot or write inside CONDUCTABLE_TEST_DSH_HOME.
+  // CONDUCTABLE_TEST_DSH_HOME is used strictly as a read-only .credentials.yaml source (A-L9-06):
+  // live sessions copy .credentials.yaml (0600) into a disposable artifacts/tmp/ DSH_HOME and
+  // never boot or write inside CONDUCTABLE_TEST_DSH_HOME.
   const homeDir = resolveCanonicalPath(rawHome)
   if (!hasUsableDshCredentials(homeDir)) {
     return {
@@ -300,7 +305,7 @@ export async function checkRingPreflight(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<RingPreflightReport> {
   // Validate Codex and Claude home isolation before spawning any version probe subprocess.
-  // (CONDUCTABLE_TEST_DSH_HOME is used strictly as a read-only .credentials.yaml source per D309.)
+  // (CONDUCTABLE_TEST_DSH_HOME is used strictly as a read-only .credentials.yaml source; A-L9-06.)
   resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', env)
   resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
 

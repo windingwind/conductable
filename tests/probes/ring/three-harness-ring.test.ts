@@ -24,7 +24,11 @@ import {
   writeProbeEvidence,
 } from '../support/index.js'
 import { buildDshRingDriverPlugin } from './dsh-live-session.js'
-import { runLiveMsg03Ring, type LiveSessionFactory } from './live-ring-runner.js'
+import {
+  isAllowedRingToolRequest,
+  runLiveMsg03Ring,
+  type LiveSessionFactory,
+} from './live-ring-runner.js'
 import {
   runDeterministicThreeHarnessRing,
   spawnRingMcpBridge,
@@ -155,6 +159,7 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       '',
       'deepseek-account: ""\n',
       'deepseek-account: ""\nmetadata:\n  key: display-name\n',
+      'version: 1\nrecords:\n  deepseek-not-a-provider/default:\n    kind: custom\n    payload:\n      token: fixture-value\n',
     ]
     for (const content of negativeFixtures) {
       const dshHome = makeTempDir('conductable-empty-dsh-')
@@ -310,6 +315,42 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
       execute({ to: 'p_claude' }, { agent: { id: 'dsh-agent-1' } }),
     ).resolves.toEqual({ ok: true })
     expect(forwarded).toEqual([{ caller: 'dsh-agent-1', tool: 'conductable_send' }])
+  })
+
+  it('scopes MCP tool auto-approval strictly to the attached serverName and exact conductable tool names', () => {
+    expect(
+      isAllowedRingToolRequest('codex', 'conductable', {
+        serverName: 'conductable',
+        toolName: 'conductable_send',
+      }),
+    ).toBe(true)
+    expect(
+      isAllowedRingToolRequest('codex', 'conductable', {
+        serverName: 'other',
+        toolName: 'conductable_send',
+      }),
+    ).toBe(false)
+    expect(
+      isAllowedRingToolRequest('codex', 'conductable', {
+        toolName: 'conductable_send',
+      }),
+    ).toBe(false)
+
+    expect(
+      isAllowedRingToolRequest('claude', 'conductable', {
+        toolName: 'mcp__conductable__conductable_ack',
+      }),
+    ).toBe(true)
+    expect(
+      isAllowedRingToolRequest('claude', 'conductable', {
+        toolName: 'mcp__other__conductable_ack',
+      }),
+    ).toBe(false)
+    expect(
+      isAllowedRingToolRequest('claude', 'conductable', {
+        toolName: 'conductable_ack',
+      }),
+    ).toBe(false)
   })
 
   it('records BLOCKED (not throw/PASS) when all preconditions are ready before live wiring', () => {

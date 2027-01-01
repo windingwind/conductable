@@ -86,15 +86,30 @@ const REQUIRED_STATES: readonly ('accepted' | 'delivered' | 'processed')[] = [
   'processed',
 ]
 
-function isAllowedRingToolName(rawName: string): boolean {
-  const trimmed = rawName.trim()
-  if (ALLOWED_RING_TOOLS.has(trimmed)) return true
-  for (const base of ALLOWED_RING_TOOLS) {
-    if (trimmed.endsWith(`__${base}`) || trimmed.endsWith(`:${base}`) || trimmed.endsWith(`/${base}`)) {
-      return true
-    }
+/**
+ * Checks whether a `request.opened` detail targets one of the four `conductable_*` ring tools
+ * strictly on the attached conductable MCP server (`serverName`). Denies missing or foreign
+ * server provenance so tools on unrelated MCP servers are never auto-approved.
+ */
+export function isAllowedRingToolRequest(
+  harness: 'codex' | 'claude',
+  expectedServerName: string,
+  detail: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  const server = expectedServerName.trim()
+  if (!server || !detail) return false
+  const rawTool = typeof detail['toolName'] === 'string' ? detail['toolName'].trim() : ''
+  if (!rawTool) return false
+
+  if (harness === 'codex') {
+    const reqServer = typeof detail['serverName'] === 'string' ? detail['serverName'].trim() : ''
+    return reqServer === server && ALLOWED_RING_TOOLS.has(rawTool)
   }
-  return false
+
+  // Claude Code qualifies MCP tools as `mcp__<serverName>__<toolName>`.
+  const prefix = `mcp__${server}__`
+  if (!rawTool.startsWith(prefix)) return false
+  return ALLOWED_RING_TOOLS.has(rawTool.slice(prefix.length))
 }
 
 function installConductableToolApprover(
@@ -113,13 +128,14 @@ function installConductableToolApprover(
     ): Promise<unknown>
   },
   harness: 'codex' | 'claude',
+  expectedServerName: string,
 ): () => void {
   let seq = 0
   return provider.subscribe((ev) => {
     if (ev.kind !== 'request.opened') return
     const req = ev.request
     const toolName = String(req.detail?.['toolName'] ?? '')
-    const allowed = isAllowedRingToolName(toolName)
+    const allowed = isAllowedRingToolRequest(harness, expectedServerName, req.detail)
     seq += 1
     const reqId = asRequestId(`ring-${harness}-resolve-${seq}`)
     void provider
@@ -130,8 +146,8 @@ function installConductableToolApprover(
         actionDigest: req.actionDigest,
         generation: req.generation,
         decision: allowed
-          ? { action: 'approve', reason: `Approved conductable ring tool ${toolName}` }
-          : { action: 'deny', reason: `Denied non-ring tool ${toolName || 'unknown'}` },
+          ? { action: 'approve', reason: `Approved conductable ring tool ${toolName} on ${expectedServerName}` }
+          : { action: 'deny', reason: `Denied non-ring or foreign-server tool ${toolName || 'unknown'}` },
       })
       .catch(() => {
         // Provider may have already disposed or settled this request.
@@ -209,7 +225,11 @@ export async function createRealClaudeLiveSession(params: {
     throw new Error(`Claude live create failed: ${created.error?.code ?? 'UNKNOWN'}`)
   }
 
-  const disposeApprover = installConductableToolApprover(provider, 'claude')
+  const disposeApprover = installConductableToolApprover(
+    provider,
+    'claude',
+    params.attachment.launch.serverName,
+  )
 
   return {
     harness: 'claude',
@@ -282,7 +302,11 @@ export async function createRealCodexLiveSession(params: {
     )
   }
 
-  const disposeApprover = installConductableToolApprover(provider, 'codex')
+  const disposeApprover = installConductableToolApprover(
+    provider,
+    'codex',
+    params.attachment.launch.serverName,
+  )
 
   return {
     harness: 'codex',
