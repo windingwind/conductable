@@ -42,6 +42,7 @@ export function resolveCiHeld(env = process.env) {
   return env['CONDUCTABLE_PRLOOP_CI_HELD']?.trim() === '1'
 }
 export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable-pr-loop')
+export const DEFAULT_TRAIN_DATA_DIR = join(homedir(), '.local', 'share', 'conductable', 'merge-train')
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
 export const DEFAULT_LOG_FILE = join(DEFAULT_STATE_DIR, 'pr-loop.log')
 export const DEFAULT_OFF_FILE = join(DEFAULT_STATE_DIR, 'OFF')
@@ -49,6 +50,7 @@ export const DEFAULT_GIT_CACHE_DIR = join(DEFAULT_STATE_DIR, 'repo.git')
 export const CONTINUE_MESSAGE = 'continue: fix your red checks / next queued brief, or reply NEED: next brief'
 
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
+const KNOWN_LANE_NUMBERS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 const LANE_TITLE_RE = /^dsh-gem-(\d+)$/
 const CODEX3_PATH_RE = /^(?:packages\/(?:session|messaging|organization|provider-[^/]+)\/|\.github\/|scripts\/)/
 const CODEX4_PATH_RE = /^(?:tests\/|docs\/|tools\/|fixtures\/|requirements\/)/
@@ -244,7 +246,7 @@ function isTrustedAuthor(entry) {
 
 /**
  * Walks backwards from `headSha` across conflict-free merges of `baseRef`
- * (`git show --format= --remerge-diff <merge>` prints nothing, per PROCESS.md §4),
+ * (`git show --format= --remerge-diff <merge>` prints nothing, per owner decision D303),
  * returning all commit SHAs whose reviewer verdicts carry over to `headSha`.
  * Fails closed to `[headSha]` on any git error or non-empty remerge diff.
  * @param {string} headSha
@@ -510,6 +512,30 @@ export function evaluatePrLoop(
   } else if (baseCiOutcome === 'SUCCESS') {
     delete baseCiHoldByBranch[baseBranch]
   }
+  if (!ciHeld && coordinatorSession && baseCi && baseBranch.startsWith('integration/')) {
+    const skippedBySha = new Map()
+    if (Array.isArray(baseCi.hostSkippedRuns)) {
+      for (const entry of baseCi.hostSkippedRuns) {
+        if (entry && typeof entry.headSha === 'string' && entry.headSha && entry.hostSkippedReason) {
+          if (!skippedBySha.has(entry.headSha)) skippedBySha.set(entry.headSha, String(entry.hostSkippedReason))
+        }
+      }
+    }
+    if (baseCi.headSha && baseCi.hostSkippedReason && !skippedBySha.has(baseCi.headSha)) {
+      skippedBySha.set(baseCi.headSha, String(baseCi.hostSkippedReason))
+    }
+    for (const [fullBaseSha, reason] of skippedBySha.entries()) {
+      const shortBaseSha = fullBaseSha.slice(0, 7)
+      rawActions.push({
+        action: 'ping-coordinator',
+        key: `base-host-skipped:${baseBranch}:${fullBaseSha}`,
+        onceForever: true,
+        target: coordinatorSession,
+        message: `Notice: host was skipped (NOT_VERIFIED) on ${baseBranch} (${shortBaseSha}): ${reason}.`,
+        reason: `host skipped on ${baseBranch} (${shortBaseSha}): ${reason}`,
+      })
+    }
+  }
   const activeHoldSha = baseCiHoldByBranch[baseBranch] ?? null
 
   for (const pr of snapshot.prs) {
@@ -701,14 +727,18 @@ export function evaluatePrLoop(
       nextMergeReadySinceByPr[readyKey] = null
     }
 
-    // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
-    // (or hold self-merge if baseBranch push CI is red)
-    // While CI is held, merges are held too (owner decision): no merge prompts.
+    // (c) Green + clean + known lane branch (L1–L10) + authorized base + no coordinator-only files ->
+    // auto-enqueue for merge train (even while the lane is busy), and ping idle lane with `enqueue <N>`
+    // instead of `gh pr merge` (or hold if baseBranch push CI is red).
+    // Non-lane branches, unknown lane numbers, and coordinator-only paths are excluded and wait for coordinator.
+    // While CI is held, merges/enqueues are held too (owner decision).
+    const laneNumMatch = LANE_BRANCH_RE.exec(pr.headRefName)
+    const isKnownLane = Boolean(laneNumMatch && KNOWN_LANE_NUMBERS.has(Number(laneNumMatch[1])))
     if (
       !ciHeld &&
       baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
       laneTitle &&
-      laneIdle &&
+      isKnownLane &&
       allReviewersApprovedCurrentHead &&
       latestFindingsAt === 0 &&
       areChecksGreen(pr.checks) &&
@@ -716,22 +746,34 @@ export function evaluatePrLoop(
       !touchesCoordinatorOnlyPaths(pr.files)
     ) {
       if (activeHoldSha) {
-        const shortBaseSha = activeHoldSha.slice(0, 7)
-        rawActions.push({
-          action: 'ping-lane-continue',
-          key: `hold-merge:pr#${pr.number}:${laneTitle}:${shortBaseSha}`,
-          target: laneTitle,
-          message: `Hold self-merge on PR #${pr.number}: ${baseBranch} push CI is held after failure at ${shortBaseSha}. Wait until ${baseBranch} is explicitly green.`,
-          reason: `holding self-merge on PR #${pr.number} because ${baseBranch} hold is active (${shortBaseSha})`,
-        })
+        if (laneTitle && laneIdle) {
+          const shortBaseSha = activeHoldSha.slice(0, 7)
+          rawActions.push({
+            action: 'ping-lane-continue',
+            key: `hold-merge:pr#${pr.number}:${laneTitle}:${shortBaseSha}`,
+            target: laneTitle,
+            message: `Hold merge-train enqueue on PR #${pr.number}: ${baseBranch} push CI is held after failure at ${shortBaseSha}. Wait until ${baseBranch} is explicitly green.`,
+            reason: `holding enqueue on PR #${pr.number} because ${baseBranch} hold is active (${shortBaseSha})`,
+          })
+        }
       } else {
         rawActions.push({
-          action: 'ping-lane-merge',
-          key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
-          target: laneTitle,
-          message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Please self-merge with gh pr merge ${pr.number} --squash --match-head-commit ${pr.headRefOid} if all D303 checks hold.`,
-          reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
+          action: 'enqueue-pr',
+          prNumber: pr.number,
+          key: `enqueue:pr#${pr.number}:${shortHead}`,
+          target: 'merge-train',
+          message: `enqueue ${pr.number}`,
+          reason: `PR #${pr.number} is green and approved; auto-enqueue for merge train`,
         })
+        if (laneTitle && laneIdle) {
+          rawActions.push({
+            action: 'ping-lane-merge',
+            key: `merge:pr#${pr.number}:${laneTitle}:${shortHead}`,
+            target: laneTitle,
+            message: `Reminder: PR #${pr.number} (head ${shortHead}) is green and approved. Enqueue it for the merge train with: node tools/merge-pr/cli.mjs enqueue ${pr.number}`,
+            reason: `PR #${pr.number} is green, approved, clean, and ${laneTitle} is waiting`,
+          })
+        }
       }
     }
   }
@@ -795,7 +837,7 @@ export function evaluatePrLoop(
 
 /**
  * Resolves conflict-free sync-merge carry-over SHAs for open PRs using a local bare git cache
- * (stored off `/Volumes` under `DEFAULT_STATE_DIR/repo.git` for macOS launchd compatibility).
+ * (stored under `DEFAULT_STATE_DIR/repo.git` off external volumes for macOS launchd compatibility).
  * Fails closed to `[pr.headRefOid]` on any git/network error.
  * @param {{ repo: string, baseBranch: string, prs: readonly { number: number, headRefOid: string }[], gitDir?: string }} opts
  * @returns {Map<number, string[]>}
@@ -925,33 +967,185 @@ export function fetchLivePrs({ repo, baseBranch, gitDir = DEFAULT_GIT_CACHE_DIR 
  * @param {{ repo: string, baseBranch: string }} opts
  * @returns {{ headSha: string, status: string, conclusion: string | null } | null}
  */
-export function fetchLatestBasePushCi({ repo, baseBranch }) {
+/**
+ * Fetches recent push workflow runs on `baseBranch`:
+ * - Uses `runs[0]` as the latest push run for base CI hold & base-advance detection.
+ * - On `integration/**` branches:
+ *   - If a burst of pushes exceeds the initial 15-run window since `lastSeenRunId`, escalates
+ *     to `--limit 100` to reach back to `lastSeenRunId`.
+ *   - Persists unresolved/unfinished run IDs (`nextPendingRuns`) and polls every previously
+ *     persisted pending run via `gh run view <id>` even after it falls outside the recent list.
+ *   - Inspects completed `SUCCESS` runs' `host` check-run annotations via `--paginate --slurp`,
+ *     retrying missing job IDs or transient API failures on the next cycle.
+ * @param {{
+ *   repo: string,
+ *   baseBranch: string,
+ *   checkedShas?: ReadonlySet<string>,
+ *   pendingRuns?: readonly { databaseId: number, headSha: string }[],
+ *   lastSeenRunId?: number,
+ * }} opts
+ */
+export function fetchLatestBasePushCi({
+  repo,
+  baseBranch,
+  checkedShas = new Set(),
+  pendingRuns = [],
+  lastSeenRunId = 0,
+}) {
   try {
-    const raw = execFileSync(
-      'gh',
-      [
-        'run',
-        'list',
-        '--repo',
-        repo,
-        '--branch',
-        baseBranch,
-        '--event',
-        'push',
-        '--limit',
-        '1',
-        '--json',
-        'headSha,status,conclusion',
-      ],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
-    )
-    const runs = JSON.parse(raw)
-    const latest = Array.isArray(runs) ? runs[0] : null
+    const listRuns = (limit) => {
+      const raw = execFileSync(
+        'gh',
+        [
+          'run',
+          'list',
+          '--repo',
+          repo,
+          '--branch',
+          baseBranch,
+          '--event',
+          'push',
+          '--limit',
+          String(limit),
+          '--json',
+          'databaseId,headSha,status,conclusion',
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+      )
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    }
+
+    let runs = listRuns(15)
+    if (
+      baseBranch.startsWith('integration/') &&
+      lastSeenRunId > 0 &&
+      runs.length >= 15 &&
+      runs.every((r) => Number(r?.databaseId ?? 0) > lastSeenRunId)
+    ) {
+      runs = listRuns(100)
+    }
+    if (runs.length === 0) return null
+    const latest = runs[0]
     if (!latest || typeof latest.headSha !== 'string') return null
+
+    const hostSkippedRuns = []
+    const cleanCheckedShas = []
+    /** @type {{ databaseId: number, headSha: string }[]} */
+    const nextPendingRuns = []
+    let latestHostSkippedReason = null
+    let highestRunId = Number(lastSeenRunId) || 0
+
+    for (const run of runs) {
+      const id = Number(run?.databaseId ?? 0)
+      if (Number.isInteger(id) && id > highestRunId) highestRunId = id
+    }
+
+    if (baseBranch.startsWith('integration/')) {
+      const seenShas = new Set()
+      const inspectCompletedSuccessRun = (databaseId, sha, jobsOverride = null) => {
+        try {
+          let jobs = jobsOverride
+          if (!jobs) {
+            const jobsRaw = execFileSync(
+              'gh',
+              ['run', 'view', String(databaseId), '--repo', repo, '--json', 'jobs'],
+              { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+            )
+            jobs = JSON.parse(jobsRaw)?.jobs ?? []
+          }
+          const hostJob = Array.isArray(jobs) ? jobs.find((j) => String(j.name ?? '') === 'host') : null
+          const hostJobId = Number(hostJob?.databaseId ?? 0)
+          if (!Number.isInteger(hostJobId) || hostJobId <= 0) {
+            nextPendingRuns.push({ databaseId, headSha: sha })
+            return
+          }
+          const annRaw = execFileSync(
+            'gh',
+            ['api', '--paginate', '--slurp', `repos/${repo}/check-runs/${hostJobId}/annotations`],
+            {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: EXEC_TIMEOUT_MS,
+            },
+          )
+          const parsed = JSON.parse(annRaw)
+          const annotations = Array.isArray(parsed) ? parsed.flat(Infinity) : []
+          const found = annotations.find((a) => String(a?.title ?? '').trim().toLowerCase() === 'host skipped')
+          if (found) {
+            const reason = String(found.message ?? '').trim() || 'host skipped (no reason provided)'
+            hostSkippedRuns.push({ headSha: sha, hostSkippedReason: reason })
+            if (sha === latest.headSha) latestHostSkippedReason = reason
+            // Keep pending until coordinator alert succeeds (checkedShas includes alertedBaseFailKeys next cycle)
+            nextPendingRuns.push({ databaseId, headSha: sha })
+          } else {
+            cleanCheckedShas.push(sha)
+          }
+        } catch {
+          // Transient API/read failure: keep pending so next cycle retries.
+          nextPendingRuns.push({ databaseId, headSha: sha })
+        }
+      }
+
+      for (const run of runs) {
+        const sha = typeof run?.headSha === 'string' ? run.headSha : ''
+        const databaseId = Number(run?.databaseId ?? 0)
+        if (!sha || !Number.isInteger(databaseId) || databaseId <= 0 || seenShas.has(sha)) continue
+        seenShas.add(sha)
+        if (checkedShas.has(sha)) continue
+        const status = String(run.status ?? '').toLowerCase()
+        const conclusion = String(run.conclusion ?? '').toUpperCase()
+        if (status !== 'completed') {
+          nextPendingRuns.push({ databaseId, headSha: sha })
+          continue
+        }
+        if (conclusion !== 'SUCCESS') {
+          // Do not mark failed/cancelled runs as clean: a later rerun to SUCCESS must still be inspected.
+          continue
+        }
+        inspectCompletedSuccessRun(databaseId, sha)
+      }
+
+      // Poll any previously persisted unfinished/unread runs that fell outside the recent list window.
+      for (const prev of pendingRuns) {
+        const sha = typeof prev?.headSha === 'string' ? prev.headSha : ''
+        const databaseId = Number(prev?.databaseId ?? 0)
+        if (!sha || !Number.isInteger(databaseId) || databaseId <= 0) continue
+        if (seenShas.has(sha) || checkedShas.has(sha)) continue
+        seenShas.add(sha)
+        try {
+          const viewRaw = execFileSync(
+            'gh',
+            ['run', 'view', String(databaseId), '--repo', repo, '--json', 'status,conclusion,jobs'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+          )
+          const details = JSON.parse(viewRaw)
+          const status = String(details?.status ?? '').toLowerCase()
+          const conclusion = String(details?.conclusion ?? '').toUpperCase()
+          if (status !== 'completed') {
+            nextPendingRuns.push({ databaseId, headSha: sha })
+            continue
+          }
+          if (conclusion !== 'SUCCESS') {
+            // Do not mark failed/cancelled runs as clean: a later rerun to SUCCESS must still be inspected.
+            continue
+          }
+          inspectCompletedSuccessRun(databaseId, sha, Array.isArray(details?.jobs) ? details.jobs : [])
+        } catch {
+          nextPendingRuns.push({ databaseId, headSha: sha })
+        }
+      }
+    }
+
     return {
       headSha: latest.headSha,
       status: String(latest.status ?? ''),
       conclusion: latest.conclusion ? String(latest.conclusion) : null,
+      ...(latestHostSkippedReason ? { hostSkippedReason: latestHostSkippedReason } : {}),
+      ...(hostSkippedRuns.length > 0 ? { hostSkippedRuns } : {}),
+      ...(cleanCheckedShas.length > 0 ? { cleanCheckedShas } : {}),
+      nextPendingRuns,
+      highestRunId,
     }
   } catch {
     return null
@@ -1029,6 +1223,9 @@ export function loadState(stateFile) {
       lastSeenBaseShaByBranch: {},
       baseAdvancedAtByBranch: {},
       mergeReadySinceByPr: {},
+      checkedBaseHostSkipShas: {},
+      pendingBaseHostSkipRuns: {},
+      lastSeenBaseRunIdByBranch: {},
     }
   }
   try {
@@ -1056,6 +1253,18 @@ export function loadState(stateFile) {
           parsed.mergeReadySinceByPr && typeof parsed.mergeReadySinceByPr === 'object'
             ? { ...parsed.mergeReadySinceByPr }
             : {},
+        checkedBaseHostSkipShas:
+          parsed.checkedBaseHostSkipShas && typeof parsed.checkedBaseHostSkipShas === 'object'
+            ? { ...parsed.checkedBaseHostSkipShas }
+            : {},
+        pendingBaseHostSkipRuns:
+          parsed.pendingBaseHostSkipRuns && typeof parsed.pendingBaseHostSkipRuns === 'object'
+            ? { ...parsed.pendingBaseHostSkipRuns }
+            : {},
+        lastSeenBaseRunIdByBranch:
+          parsed.lastSeenBaseRunIdByBranch && typeof parsed.lastSeenBaseRunIdByBranch === 'object'
+            ? { ...parsed.lastSeenBaseRunIdByBranch }
+            : {},
       }
     }
   } catch {
@@ -1068,6 +1277,9 @@ export function loadState(stateFile) {
     lastSeenBaseShaByBranch: {},
     baseAdvancedAtByBranch: {},
     mergeReadySinceByPr: {},
+    checkedBaseHostSkipShas: {},
+    pendingBaseHostSkipRuns: {},
+    lastSeenBaseRunIdByBranch: {},
   }
 }
 
@@ -1084,8 +1296,40 @@ export function appendLog(logFile, record) {
 }
 
 /**
- * Runs one complete pr-loop pass: checks OFF flag, evaluates, sends pings with one ETIMEDOUT
- * retry, updates cooldown state, and logs JSON lines.
+ * Idempotently enqueues a non-coordinator PR into the local merge-train queue directory
+ * (`~/.local/share/conductable/merge-train/queue/pr-<N>.json`), matching `tools/merge-pr/queue.mjs`
+ * `conductable-merge-train-entry/v1` format. Uses `O_CREAT | O_EXCL` (`wx`) so any existing
+ * queue entry is preserved without race conditions.
+ * @param {{ prNumber: number, trainDir?: string, nowMs?: number }} opts
+ * @returns {{ status: 'enqueued' | 'already-queued', filePath: string }}
+ */
+export function enqueuePrForTrain({ prNumber, trainDir = DEFAULT_TRAIN_DATA_DIR, nowMs = Date.now() }) {
+  const qDir = join(trainDir, 'queue')
+  mkdirSync(qDir, { recursive: true })
+  const filePath = join(qDir, `pr-${prNumber}.json`)
+  const entry = {
+    kind: 'conductable-merge-train-entry/v1',
+    prNumber,
+    coordinator: false,
+    confirmNeedsResolved: false,
+    enqueuedAt: new Date(nowMs).toISOString(),
+    enqueuedAtMs: nowMs,
+    enqueuedSeq: 0,
+  }
+  try {
+    writeFileSync(filePath, `${JSON.stringify(entry, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' })
+    return { status: 'enqueued', filePath }
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'EEXIST') {
+      return { status: 'already-queued', filePath }
+    }
+    throw err
+  }
+}
+
+/**
+ * Runs one complete pr-loop pass: checks OFF flag, evaluates, auto-enqueues green+approved
+ * non-coordinator PRs, sends pings with one ETIMEDOUT retry, updates cooldown state, and logs JSON lines.
  * @param {{
  *   dryRun?: boolean,
  *   repo?: string,
@@ -1093,6 +1337,7 @@ export function appendLog(logFile, record) {
  *   stateFile?: string,
  *   logFile?: string,
  *   offFile?: string,
+ *   trainDir?: string,
  *   nowMs?: number,
  *   cooldownMs?: number,
  *   dedupeMs?: number,
@@ -1102,6 +1347,7 @@ export function appendLog(logFile, record) {
  *   fetchSessions?: () => ReturnType<typeof fetchLiveLaneSessions>,
  *   fetchBasePushCi?: () => { headSha: string, status?: string, conclusion?: string | null } | null,
  *   sendPing?: (target: string, message: string) => void,
+ *   enqueuePr?: typeof enqueuePrForTrain,
  *   coordinatorSession?: string | null,
  *   ciHeld?: boolean
  * }} [options] `coordinatorSession` defaults to `CONDUCTABLE_COORDINATOR_SESSION`; `ciHeld` to
@@ -1114,6 +1360,7 @@ export function runPrLoop(options = {}) {
   const stateFile = options.stateFile ?? DEFAULT_STATE_FILE
   const logFile = options.logFile ?? DEFAULT_LOG_FILE
   const offFile = options.offFile ?? DEFAULT_OFF_FILE
+  const trainDir = options.trainDir ?? (process.env.CONDUCTABLE_MERGE_TRAIN_DIR || DEFAULT_TRAIN_DATA_DIR)
   const nowMs = options.nowMs ?? Date.now()
   const cooldownMs = options.cooldownMs ?? options.dedupeMs ?? DEFAULT_COOLDOWN_MS
   const retryBackoffMs = options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
@@ -1127,16 +1374,49 @@ export function runPrLoop(options = {}) {
     return { timestamp, dryRun, off: true, prCount: 0, laneCount: 0, records: [] }
   }
 
+  const state = loadState(stateFile)
+  const checkedShas = new Set(Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch]) ? state.checkedBaseHostSkipShas[baseBranch] : [])
+  const skipAlertPrefix = `base-host-skipped:${baseBranch}:`
+  for (const key of Object.keys(state.alertedBaseFailKeys ?? {})) {
+    if (key.startsWith(skipAlertPrefix)) checkedShas.add(key.slice(skipAlertPrefix.length))
+  }
+  const pendingRuns = Array.isArray(state.pendingBaseHostSkipRuns?.[baseBranch])
+    ? state.pendingBaseHostSkipRuns[baseBranch]
+    : []
+  const lastSeenRunId = Number(state.lastSeenBaseRunIdByBranch?.[baseBranch] ?? 0)
+
   const fetchPrs = options.fetchPrs ?? (() => fetchLivePrs({ repo, baseBranch }))
   const fetchSessions = options.fetchSessions ?? fetchLiveLaneSessions
-  const fetchBasePushCi = options.fetchBasePushCi ?? (() => fetchLatestBasePushCi({ repo, baseBranch }))
+  const fetchBasePushCi =
+    options.fetchBasePushCi ??
+    (() => fetchLatestBasePushCi({ repo, baseBranch, checkedShas, pendingRuns, lastSeenRunId }))
   const sendPing = options.sendPing ?? sendAgentDeckPing
+  const enqueuePr = options.enqueuePr ?? enqueuePrForTrain
 
-  const state = loadState(stateFile)
   const coordinatorSession =
     options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
   const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
-  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi(), coordinatorSession, ciHeld }
+  const basePushCi = fetchBasePushCi()
+  if (Array.isArray(basePushCi?.cleanCheckedShas) && basePushCi.cleanCheckedShas.length > 0) {
+    const existing = Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch])
+      ? state.checkedBaseHostSkipShas[baseBranch]
+      : []
+    const merged = [...new Set([...existing, ...basePushCi.cleanCheckedShas])].slice(-50)
+    state.checkedBaseHostSkipShas = { ...state.checkedBaseHostSkipShas, [baseBranch]: merged }
+  }
+  if (Array.isArray(basePushCi?.nextPendingRuns)) {
+    state.pendingBaseHostSkipRuns = {
+      ...state.pendingBaseHostSkipRuns,
+      [baseBranch]: basePushCi.nextPendingRuns.slice(-50),
+    }
+  }
+  if (Number.isInteger(basePushCi?.highestRunId) && basePushCi.highestRunId > lastSeenRunId) {
+    state.lastSeenBaseRunIdByBranch = {
+      ...state.lastSeenBaseRunIdByBranch,
+      [baseBranch]: basePushCi.highestRunId,
+    }
+  }
+  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi, coordinatorSession, ciHeld }
   const {
     decisions,
     nextBaseCiHoldByBranch,
@@ -1157,6 +1437,15 @@ export function runPrLoop(options = {}) {
     if (!decision.deduped) {
       if (dryRun) {
         status = 'dry-run'
+      } else if (decision.action === 'enqueue-pr') {
+        try {
+          const res = enqueuePr({ prNumber: decision.prNumber, trainDir, nowMs })
+          status = res.status
+          state.lastSentAt[decision.key] = nowMs
+        } catch (err) {
+          status = 'error'
+          errorMessage = err instanceof Error ? err.message : String(err)
+        }
       } else {
         const outcome = sendWithSingleTimeoutRetry(sendPing, decision.target, decision.message, retryBackoffMs, sleep)
         status = outcome.status
