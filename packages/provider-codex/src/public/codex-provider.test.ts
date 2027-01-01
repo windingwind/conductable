@@ -854,12 +854,23 @@ describe('CodexRuntimeProvider regression suite', () => {
   })
 
   it('interrupt retries boundedly on pre-activation -32600 no active turn error and stops if turn completes', async () => {
-    const retryFake = createFakeServer({
+    let retryFake!: ReturnType<typeof createFakeServer>
+    let retryRefNativeId = ''
+    retryFake = createFakeServer({
       failMethodTimes: {
         method: 'turn/interrupt',
         times: 2,
         code: -32600,
         message: 'no active turn to interrupt',
+        onFail: (attempt) => {
+          // Simulate Codex App Server emitting delayed turn/started after initial pre-activation rejections.
+          if (attempt === 2) {
+            retryFake.emit({
+              method: 'turn/started',
+              params: { threadId: retryRefNativeId, turn: { id: 'turn-1', status: 'inProgress', items: [] } },
+            })
+          }
+        },
       },
     })
     const provider = new CodexRuntimeProvider({
@@ -869,6 +880,7 @@ describe('CodexRuntimeProvider regression suite', () => {
     await provider.connect()
     const ref = (await provider.create({ requestId: asRequestId('ir-c-1') })).data?.sessionRef
     if (!ref) throw new Error('expected ref')
+    retryRefNativeId = ref.nativeId
 
     await provider.execute(ref, { kind: 'send', requestId: asRequestId('ir-s-1'), content: 'long' })
     const intRes = await provider.execute(ref, { kind: 'interrupt', requestId: asRequestId('ir-i-1') })
