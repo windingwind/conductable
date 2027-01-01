@@ -38,6 +38,11 @@ import {
 } from '@conductable/api-v1/session'
 import { PendingRequestGate } from '../domain/pending-requests.js'
 import {
+  runRestartReconcile,
+  type ClaudeRestartReconcileInput,
+  type ClaudeRestartReconcileReport,
+} from '../domain/restart-reconcile.js'
+import {
   ClaudeSessionStore,
   paginateItems,
   toSessionObservation,
@@ -255,6 +260,39 @@ export class ClaudeRuntimeProvider implements RuntimeProviderV1 {
     this.generation += 1
     this.sequence = 0
     this.emit({ kind: 'provider.resyncRequired', reason })
+  }
+
+  /** Executes spec p.32 restart reconcile: fence -> transcript snapshot -> pending canUseTool reconcile. */
+  async reconcileAfterRestart(input?: ClaudeRestartReconcileInput): Promise<ClaudeRestartReconcileReport> {
+    if (this.disposed) {
+      throw conductableError('UNAVAILABLE', 'Provider has been disposed.')
+    }
+    return runRestartReconcile(
+      {
+        fence: (reason) => {
+          this.reload(reason)
+          return this.generation
+        },
+        discoverRecords: async (workspaceRoot) => {
+          await this.discover(workspaceRoot ? { workspaceRoot } : undefined)
+          return this.store.values().filter((r) => !workspaceRoot || r.workspace.rootPath === workspaceRoot)
+        },
+        readNativeTranscript: async (record) => {
+          try {
+            const entries = await this.transport.listHistory(record.ref.nativeId, record.workspace.rootPath)
+            return { readable: true, entries }
+          } catch {
+            return { readable: false, entries: [] }
+          }
+        },
+        emitSnapshotObservation: (record) => this.emitObserved(record, 'snapshot'),
+        findLivePending: (nativeRequestId) =>
+          this.gate.listPending().find((req) => req.nativeRequestId === nativeRequestId),
+        emitRequestClosed: (sessionRef, nativeRequestId, requestGeneration, status) =>
+          this.emit({ kind: 'request.closed', sessionRef, nativeRequestId, requestGeneration, status }),
+      },
+      input,
+    )
   }
 
   /** Disposes the provider: stops only `managed` handles (never `observed`) and expires live requests. */
