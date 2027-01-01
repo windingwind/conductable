@@ -1,8 +1,10 @@
 /**
  * Real-DSH-host restart recovery driver plugin for REC-01 and REC-02 (R08, spec p.32).
  *
- * Mounted alongside the built `@conductable/organization` and `@conductable/messaging` plugins
- * inside the pinned DSH CLI. Uses an explicitly labelled scripted LLM adapter (`rec-scripted-1`)
+ * Mounted alongside the built `@conductable/session`, `@conductable/organization` and
+ * `@conductable/messaging` plugins inside the pinned DSH CLI. Organization and messaging are reached
+ * only through ADR-0007 bound clients from `conductableAccessV1` (local owner, plus endpoint-binding
+ * credentials verified by a test ingress for agent callers). Uses an explicitly labelled scripted LLM adapter (`rec-scripted-1`)
  * and real `@conductable/provider-dsh` to verify the spec p.32 restart sequence, pre-migration
  * SQLite backup, generation fencing, stale-approval/stale-epoch rejection, and `in_doubt` safety.
  */
@@ -11,7 +13,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 /** Cordis plugin name. */
 export const name = 'conductable-recovery-driver'
 
-/** Injects DSH native services plus live v1 organization and messaging services. */
+/** Injects DSH native services plus the live v1 access service and messaging registry. */
 export const inject = [
   'agents',
   'sessions',
@@ -19,14 +21,61 @@ export const inject = [
   'llm',
   'tools',
   'approval',
+  'conductableAccessV1',
   'conductableOrganizationV1',
   'conductableMessagingV1',
 ]
 
-const OWNER = { participantId: 'owner', endpointRef: 'local:owner', epoch: 1 }
+/** Test ingress minting endpoint-binding credentials for scripted agent callers. */
+const INGRESS_ID = 'rec-recovery:ingress'
 
 function emit(tracePath, event, data = {}) {
   appendFileSync(tracePath, `${JSON.stringify({ ts: new Date().toISOString(), event, ...data })}\n`, 'utf8')
+}
+
+function unwrapOk(res, label) {
+  if (!res || !res.ok) {
+    throw new Error(`${label} failed: ${res?.error?.code ?? 'UNKNOWN'} ${res?.error?.message ?? ''}`)
+  }
+  return res.value
+}
+
+async function authenticateOwner(access) {
+  return unwrapOk(await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }), 'authenticate localOwner')
+}
+
+/**
+ * Registers the test ingress. `tokens` maps a bearer token to the endpoint and binding epoch it was
+ * minted for; callers update it when a binding epoch rotates, so a token never silently follows the
+ * current binding.
+ */
+function registerIngress(access, tokens) {
+  return access.register('ingress', {
+    id: INGRESS_ID,
+    accepts: ['endpointBinding'],
+    async verify(cred) {
+      return cred.kind === 'endpointBinding' ? tokens.get(cred.token) : undefined
+    },
+  })
+}
+
+async function authenticateEndpoint(access, token, label) {
+  return unwrapOk(await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token }), label)
+}
+
+/** Endpoint transport returning the same receipt (or throwing) for every batch member. */
+function endpointTransport(id, onDeliver) {
+  return {
+    id,
+    async deliver(_address, outbound) {
+      const receipt = await onDeliver()
+      return outbound.members.map((m) => ({ deliveryId: m.deliveryId, receipt }))
+    },
+  }
+}
+
+async function deliveryState(client, deliveryId, label) {
+  return unwrapOk(await client.messaging.query('delivery', { deliveryId }), label).state
 }
 
 function readState(statePath) {
@@ -146,7 +195,8 @@ function waitForProviderEvent(provider, kind, predicate = () => true, timeoutMs 
   })
 }
 
-async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePath) {
+async function runRec01Boot1(ctx, provider, svc, script, statePath, tracePath) {
+  const { access, tokens } = svc
   const created = await provider.create({
     requestId: 'rec01-create-1',
     title: 'rec01 session',
@@ -154,49 +204,49 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
   const sessionRef = created.data.sessionRef
   const nativeId = sessionRef.nativeId
 
-  await org.command('commit', {
+  const owner = await authenticateOwner(access)
+  unwrapOk(await owner.organization.command('commit', {
     requestId: 'rec01-org-setup',
-    caller: OWNER,
     changes: [
       { kind: 'createParticipant', id: 'p_worker', participantKind: 'agent', name: 'Recovery Worker' },
       { kind: 'createParticipant', id: 'p_notify', participantKind: 'agent', name: 'Notify Target' },
       { kind: 'createScope', id: 's_rec', name: 'Recovery Scope', parentUnitId: 'personal' },
       { kind: 'addMember', memberId: 'p_worker', scopeId: 's_rec' },
       { kind: 'addMember', memberId: 'p_notify', scopeId: 's_rec' },
-      { kind: 'grantCapability', principalId: 'p_worker', capability: 'message', scopeId: 's_rec' },
+      { kind: 'grantCapability', principalId: 'p_worker', capability: 'messaging.send', scopeId: 's_rec' },
+      { kind: 'grantCapability', principalId: 'p_worker', capability: 'messaging.read', scopeId: 's_rec' },
     ],
-  })
-  const binding = await org.command('bindEndpoint', {
+  }), 'rec01 org setup')
+  const binding = unwrapOk(await owner.organization.command('bindEndpoint', {
     requestId: 'rec01-bind-1',
-    caller: OWNER,
     participantId: 'p_worker',
     endpointRef: `dsh:${nativeId}`,
-  })
-  await org.command('bindEndpoint', {
+  }), 'rec01 bind p_worker')
+  unwrapOk(await owner.organization.command('bindEndpoint', {
     requestId: 'rec01-bind-notify-1',
-    caller: OWNER,
     participantId: 'p_notify',
     endpointRef: 'recep:notify-1',
-  })
-  const workerCaller = { participantId: 'p_worker', endpointRef: `dsh:${nativeId}`, epoch: binding.epoch }
-  const sent = await msg.command('send', workerCaller, {
+  }), 'rec01 bind p_notify')
+  tokens.set('tok-rec01-worker', { endpointRef: `dsh:${nativeId}`, epoch: binding.epoch })
+  const worker = await authenticateEndpoint(access, 'tok-rec01-worker', 'authenticate p_worker')
+  const sent = unwrapOk(await worker.messaging.command('send', {
     requestId: 'rec01-msg-1',
     to: 'owner',
     scopeId: 's_rec',
     kind: 'direct',
     content: [{ kind: 'text', text: 'outbox durable across restart' }],
     delivery: 'inbox',
-  })
+  }), 'rec01 send inbox')
   // Queue a wake delivery whose endpoint provider (`recep`) is NOT registered on Boot 1,
   // so it remains queued in outbox until Boot 2 completes stages 1-4 and opens stage 5.
-  const wakeSent = await msg.command('send', workerCaller, {
+  const wakeSent = unwrapOk(await worker.messaging.command('send', {
     requestId: 'rec01-wake-1',
     to: 'p_notify',
     scopeId: 's_rec',
     kind: 'direct',
     content: [{ kind: 'text', text: 'queued wake delivery for stage 5' }],
     delivery: 'wake',
-  })
+  }), 'rec01 send wake')
 
   script.push(toolCallChunks('call-rec-se-1', 'rec_side_effect', { tag: 'boot1' }), textChunks('boot1-turn1-ok'))
   const turn1Done = waitForProviderEvent(
@@ -244,7 +294,8 @@ async function runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePa
   })
 }
 
-async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePath) {
+async function runRec01Boot2(ctx, provider, svc, script, statePath, tracePath) {
+  const { access, tokens, registry } = svc
   const st = readState(statePath)
   const stages = []
   const timestamps = {}
@@ -255,19 +306,24 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
   stages.push('migration-backup')
   emit(tracePath, 'rec01/stage', { stage: 'migration-backup', backupsValid, offline: true })
 
-  // Stage 2: identity/grants
-  const participants = await org.query('participants')
+  // Stage 2: identity/grants. The persisted worker binding (endpoint + Boot 1 epoch) must still
+  // authenticate, resolve to the same active binding, and keep its send grant.
+  const owner = await authenticateOwner(access)
+  const participants = unwrapOk(await owner.organization.query('participants', {}), 'rec01 participants').items
   const workerPresent = participants.some((p) => p.id === 'p_worker')
-  const bindingValid = await org.query('verifyCallerBinding', {
-    participantId: 'p_worker',
-    endpointRef: `dsh:${st.nativeId}`,
-    epoch: st.bindingEpoch,
-  })
-  const auth = await org.query('explainAuthority', {
-    caller: { participantId: 'p_worker', endpointRef: `dsh:${st.nativeId}`, epoch: st.bindingEpoch },
-    action: 'message',
+  tokens.set('tok-rec01-worker', { endpointRef: `dsh:${st.nativeId}`, epoch: st.bindingEpoch })
+  const worker = await authenticateEndpoint(access, 'tok-rec01-worker', 'authenticate p_worker after restart')
+  const workerBindings = unwrapOk(await worker.organization.query('bindings', {}), 'rec01 worker bindings').items
+  const bindingValid = worker.check().ok && workerBindings.some(
+    (b) => b.participantId === 'p_worker'
+      && b.endpointRef === `dsh:${st.nativeId}`
+      && b.epoch === st.bindingEpoch
+      && b.status === 'active',
+  )
+  const auth = unwrapOk(await worker.organization.query('explainAuthority', {
+    action: 'messaging.send',
     scopeId: 's_rec',
-  })
+  }), 'rec01 explainAuthority')
   timestamps['identity-grants'] = Date.now()
   stages.push('identity-grants')
   emit(tracePath, 'rec01/stage', { stage: 'identity-grants', workerPresent, bindingValid, grantAllowed: auth.allowed })
@@ -319,37 +375,35 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
 
   // Boundary check before Stage 5: queued wake delivery MUST still be accepted (not delivered early)
   // and automation callback count MUST still be 0.
-  const wakeBeforeOutbox = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.wakeDeliveryId })
+  // Delivery status is readable only by its sender or recipient, so the worker (sender) reads it.
+  const wakeBeforeOutbox = await deliveryState(worker, st.wakeDeliveryId, 'rec01 wake delivery before outbox')
   let externalWakeDelivered = 0
   let automationCallbackCount = 0
   let outboxDeliveredAt = 0
   let automationFiredAt = 0
 
   // Stage 5: outbox — register endpoint provider only after reconcile completes and observe real drain.
-  const disposeEp = msg.register('endpoint', {
-    id: 'recep',
-    async deliver() {
-      externalWakeDelivered += 1
-      outboxDeliveredAt = Date.now()
-      return { kind: 'delivered', externalReceiptId: 'rec01-wake-receipt-1' }
-    },
-  })
+  const disposeEp = registry.register('endpoint', endpointTransport('recep', () => {
+    externalWakeDelivered += 1
+    outboxDeliveredAt = Date.now()
+    return { kind: 'delivered', externalReceiptId: 'rec01-wake-receipt-1' }
+  }))
   const deadline = Date.now() + 5_000
-  let wakeAfterOutbox = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.wakeDeliveryId })
-  while (wakeAfterOutbox?.state !== 'delivered' && Date.now() < deadline) {
+  let wakeAfterOutbox = await deliveryState(worker, st.wakeDeliveryId, 'rec01 wake delivery after outbox')
+  while (wakeAfterOutbox !== 'delivered' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 30))
-    wakeAfterOutbox = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.wakeDeliveryId })
+    wakeAfterOutbox = await deliveryState(worker, st.wakeDeliveryId, 'rec01 wake delivery after outbox')
   }
   disposeEp()
-  const inbox = await msg.query('inbox', { reader: OWNER, participantId: 'owner', scopeId: 's_rec' })
+  const inbox = unwrapOk(await owner.messaging.query('inbox', { scopeId: 's_rec' }), 'rec01 owner inbox').items
   const messageRecovered = inbox.some((item) => item.message.id === st.messageId)
   timestamps['outbox'] = outboxDeliveredAt
   stages.push('outbox')
   emit(tracePath, 'rec01/stage', {
     stage: 'outbox',
     messageRecovered,
-    wakeStateBeforeOutbox: wakeBeforeOutbox?.state ?? null,
-    wakeStateAfterOutbox: wakeAfterOutbox?.state ?? null,
+    wakeStateBeforeOutbox: wakeBeforeOutbox ?? null,
+    wakeStateAfterOutbox: wakeAfterOutbox ?? null,
     externalWakeDelivered,
   })
 
@@ -378,8 +432,8 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
     pendingRequests: snapBeforeResume.pendingRequests.length,
     resumeStatus: resumeReceipt.status,
     messageRecovered,
-    wakeStateBeforeOutbox: wakeBeforeOutbox?.state ?? null,
-    wakeStateAfterOutbox: wakeAfterOutbox?.state ?? null,
+    wakeStateBeforeOutbox: wakeBeforeOutbox ?? null,
+    wakeStateAfterOutbox: wakeAfterOutbox ?? null,
     externalWakeDelivered,
     automationCountBeforeStage6,
     automationCallbackCount,
@@ -389,60 +443,58 @@ async function runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePa
   emit(tracePath, 'probe/done', { ok: true })
 }
 
-async function runRec02Boot1(ctx, provider, org, msg, script, statePath, tracePath) {
+async function runRec02Boot1(ctx, provider, svc, script, statePath, tracePath) {
+  const { access, tokens, registry } = svc
   const created = await provider.create({ requestId: 'rec02-create-1', title: 'rec02 session' })
   const sessionRef = created.data.sessionRef
   const nativeId = sessionRef.nativeId
 
-  await org.command('commit', {
+  const owner = await authenticateOwner(access)
+  unwrapOk(await owner.organization.command('commit', {
     requestId: 'rec02-org-setup',
-    caller: OWNER,
     changes: [
       { kind: 'createParticipant', id: 'p_agent', participantKind: 'agent', name: 'Agent' },
       { kind: 'createParticipant', id: 'p_target', participantKind: 'agent', name: 'Target' },
       { kind: 'createScope', id: 's_rec2', name: 'Rec2 Scope', parentUnitId: 'personal' },
       { kind: 'addMember', memberId: 'p_agent', scopeId: 's_rec2' },
       { kind: 'addMember', memberId: 'p_target', scopeId: 's_rec2' },
-      { kind: 'grantCapability', principalId: 'p_agent', capability: 'message', scopeId: 's_rec2' },
+      { kind: 'grantCapability', principalId: 'p_agent', capability: 'messaging.send', scopeId: 's_rec2' },
+      { kind: 'grantCapability', principalId: 'p_agent', capability: 'messaging.read', scopeId: 's_rec2' },
     ],
-  })
-  const bAgent = await org.command('bindEndpoint', {
+  }), 'rec02 org setup')
+  const bAgent = unwrapOk(await owner.organization.command('bindEndpoint', {
     requestId: 'rec02-bind-agent-1',
-    caller: OWNER,
     participantId: 'p_agent',
     endpointRef: `dsh:${nativeId}`,
-  })
-  await org.command('bindEndpoint', {
+  }), 'rec02 bind p_agent')
+  unwrapOk(await owner.organization.command('bindEndpoint', {
     requestId: 'rec02-bind-target-1',
-    caller: OWNER,
     participantId: 'p_target',
     endpointRef: 'mockext:target-1',
-  })
+  }), 'rec02 bind p_target')
 
   // Register an external endpoint provider that performs 1 side effect and crashes before acking.
-  const disposeEp = msg.register('endpoint', {
-    id: 'mockext',
-    async deliver() {
-      const st = readState(statePath)
-      st.externalDeliveries = (st.externalDeliveries ?? 0) + 1
-      writeState(statePath, st)
-      throw new Error('simulated transport drop after remote accept')
-    },
-  })
+  const disposeEp = registry.register('endpoint', endpointTransport('mockext', () => {
+    const st = readState(statePath)
+    st.externalDeliveries = (st.externalDeliveries ?? 0) + 1
+    writeState(statePath, st)
+    throw new Error('simulated transport drop after remote accept')
+  }))
 
-  const agentCaller = { participantId: 'p_agent', endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch }
-  const sent = await msg.command('send', agentCaller, {
+  tokens.set('tok-rec02-agent', { endpointRef: `dsh:${nativeId}`, epoch: bAgent.epoch })
+  const agent = await authenticateEndpoint(access, 'tok-rec02-agent', 'authenticate p_agent')
+  const sent = unwrapOk(await agent.messaging.command('send', {
     requestId: 'rec02-msg-indoubt',
     to: 'p_target',
     scopeId: 's_rec2',
     kind: 'direct',
     content: [{ kind: 'text', text: 'uncertain external delivery' }],
     delivery: 'wake',
-  })
+  }), 'rec02 send wake')
   await new Promise((r) => setTimeout(r, 250))
   disposeEp()
 
-  const deliveryBeforeCrash = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: sent.deliveryId })
+  const deliveryBeforeCrash = await deliveryState(agent, sent.deliveryId, 'rec02 delivery before crash')
   const approvalOpened = waitForProviderEvent(provider, 'request.opened', (e) => e.request.sessionRef.nativeId === nativeId)
   script.push(toolCallChunks('call-rec2-gate', 'rec_gated_action', { op: 'danger' }), textChunks('never'))
   void provider.execute(sessionRef, { kind: 'send', requestId: 'rec02-send-gate', content: 'trigger gate' })
@@ -453,7 +505,7 @@ async function runRec02Boot1(ctx, provider, org, msg, script, statePath, tracePa
   st.sessionRef = sessionRef
   st.staleEpoch = bAgent.epoch
   st.deliveryId = sent.deliveryId
-  st.deliveryStateBoot1 = deliveryBeforeCrash?.state ?? null
+  st.deliveryStateBoot1 = deliveryBeforeCrash ?? null
   st.pendingRequest = {
     nativeRequestId: pendingEv.request.nativeRequestId,
     actionDigest: pendingEv.request.actionDigest,
@@ -468,16 +520,24 @@ async function runRec02Boot1(ctx, provider, org, msg, script, statePath, tracePa
   })
 }
 
-async function runRec02Boot2(ctx, provider, org, msg, statePath, tracePath) {
+async function runRec02Boot2(ctx, provider, svc, statePath, tracePath) {
+  const { access, tokens, registry } = svc
   const st = readState(statePath)
+  const owner = await authenticateOwner(access)
+
+  // A caller still holding the Boot 1 binding epoch authenticates while that epoch is current.
+  tokens.set('tok-rec02-agent', { endpointRef: `dsh:${st.nativeId}`, epoch: st.staleEpoch })
+  const staleAgent = await authenticateEndpoint(access, 'tok-rec02-agent', 'authenticate p_agent at Boot 1 epoch')
 
   // Rotate binding epoch (1 -> 2) before any side effects on Boot 2.
-  const rotated = await org.command('bindEndpoint', {
+  const rotated = unwrapOk(await owner.organization.command('bindEndpoint', {
     requestId: 'rec02-bind-agent-2',
-    caller: OWNER,
     participantId: 'p_agent',
     endpointRef: `dsh:${st.nativeId}`,
-  })
+    // Re-binding the same endpoint is idempotent since #25; explicit replacement rotates the epoch.
+    replaceActiveExecution: true,
+  }), 'rec02 rotate p_agent binding')
+  tokens.set('tok-rec02-agent', { endpointRef: `dsh:${st.nativeId}`, epoch: rotated.epoch })
 
   // 1. Stale approval replay MUST be rejected; gatedSideEffects stays 0.
   provider.restoreOwnership([{ nativeId: st.nativeId, ownership: 'managed', nativeState: 'idle' }])
@@ -491,38 +551,28 @@ async function runRec02Boot2(ctx, provider, org, msg, statePath, tracePath) {
   })
 
   // 2. Stale-epoch send MUST be rejected with FORBIDDEN before any side effect.
-  let staleEpochCode = null
-  try {
-    await msg.command(
-      'send',
-      { participantId: 'p_agent', endpointRef: `dsh:${st.nativeId}`, epoch: st.staleEpoch },
-      {
-        requestId: 'rec02-stale-epoch-send',
-        to: 'owner',
-        scopeId: 's_rec2',
-        kind: 'direct',
-        content: [{ kind: 'text', text: 'must be blocked' }],
-        delivery: 'inbox',
-      },
-    )
-  } catch (err) {
-    staleEpochCode = err?.code ?? 'ERR'
-  }
+  const staleSend = await staleAgent.messaging.command('send', {
+    requestId: 'rec02-stale-epoch-send',
+    to: 'owner',
+    scopeId: 's_rec2',
+    kind: 'direct',
+    content: [{ kind: 'text', text: 'must be blocked' }],
+    delivery: 'inbox',
+  })
+  const staleEpochCode = staleSend.ok ? null : staleSend.error.code
 
   // 3. Re-register endpoint provider and wait to prove IN_DOUBT is NOT blindly resent.
-  const disposeEp = msg.register('endpoint', {
-    id: 'mockext',
-    async deliver() {
-      const cur = readState(statePath)
-      cur.externalDeliveries = (cur.externalDeliveries ?? 0) + 1
-      writeState(statePath, cur)
-      return { kind: 'delivered', externalReceiptId: 'should-not-blind-resend' }
-    },
-  })
+  const disposeEp = registry.register('endpoint', endpointTransport('mockext', () => {
+    const cur = readState(statePath)
+    cur.externalDeliveries = (cur.externalDeliveries ?? 0) + 1
+    writeState(statePath, cur)
+    return { kind: 'delivered', externalReceiptId: 'should-not-blind-resend' }
+  }))
   await new Promise((r) => setTimeout(r, 300))
   disposeEp()
 
-  const deliveryAfterRestart = await msg.query('deliveryStatus', { reader: OWNER, deliveryId: st.deliveryId })
+  const agent = await authenticateEndpoint(access, 'tok-rec02-agent', 'authenticate p_agent at rotated epoch')
+  const deliveryAfterRestart = await deliveryState(agent, st.deliveryId, 'rec02 delivery after restart')
   const finalState = readState(statePath)
   emit(tracePath, 'rec02/boot2-summary', {
     rotatedEpoch: rotated.epoch,
@@ -530,7 +580,7 @@ async function runRec02Boot2(ctx, provider, org, msg, statePath, tracePath) {
     staleApprovalErrorCode: staleApproval.error?.code ?? null,
     staleEpochCode,
     deliveryStateBoot1: st.deliveryStateBoot1,
-    deliveryStateBoot2: deliveryAfterRestart?.state ?? null,
+    deliveryStateBoot2: deliveryAfterRestart ?? null,
     externalDeliveries: finalState.externalDeliveries,
     gatedSideEffects: finalState.gatedSideEffects,
   })
@@ -557,17 +607,19 @@ export function apply(ctx) {
       defaultLlmProvider: 'rec-scripted',
       defaultLlmModel: 'rec-scripted-1',
     })
-    const org = ctx.get('conductableOrganizationV1')
-    const msg = ctx.get('conductableMessagingV1')
+    const access = ctx.get('conductableAccessV1')
+    const tokens = new Map()
+    const svc = { access, tokens, registry: ctx.get('conductableMessagingV1') }
+    const disposeIngress = registerIngress(access, tokens)
     try {
       if (scenario === 'rec01' && phase === 'boot1') {
-        await runRec01Boot1(ctx, provider, org, msg, script, statePath, tracePath)
+        await runRec01Boot1(ctx, provider, svc, script, statePath, tracePath)
       } else if (scenario === 'rec01' && phase === 'boot2') {
-        await runRec01Boot2(ctx, provider, org, msg, script, statePath, tracePath)
+        await runRec01Boot2(ctx, provider, svc, script, statePath, tracePath)
       } else if (scenario === 'rec02' && phase === 'boot1') {
-        await runRec02Boot1(ctx, provider, org, msg, script, statePath, tracePath)
+        await runRec02Boot1(ctx, provider, svc, script, statePath, tracePath)
       } else if (scenario === 'rec02' && phase === 'boot2') {
-        await runRec02Boot2(ctx, provider, org, msg, statePath, tracePath)
+        await runRec02Boot2(ctx, provider, svc, statePath, tracePath)
       }
     } catch (err) {
       emit(tracePath, 'probe/error', {
@@ -576,6 +628,7 @@ export function apply(ctx) {
         stack: err instanceof Error ? err.stack : undefined,
       })
     } finally {
+      disposeIngress()
       if (phase === 'boot2') await provider.dispose()
     }
   }
