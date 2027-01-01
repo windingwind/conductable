@@ -160,10 +160,35 @@ function makeReloadablePlugin(packedProviderDsh, packedAgentTools, providerId, s
       subCtx.effect(() =>
         state.sessionClient.subscribe({ providerInstanceId: providerId }, (ev) => {
           state.eventsByGeneration[generationIndex].push(ev)
+          for (const notify of Array.from(state.waiters)) {
+            notify(generationIndex, ev)
+          }
         }),
       )
     },
   }
+}
+
+function waitForSubscriberEvent(state, generationIndex, predicate, timeoutMs, label) {
+  if (state.eventsByGeneration[generationIndex].some(predicate)) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    const onEvent = (gen, ev) => {
+      if (gen !== generationIndex || !predicate(ev)) return
+      cleanup()
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`))
+    }, timeoutMs)
+    const cleanup = () => {
+      clearTimeout(timer)
+      state.waiters.delete(onEvent)
+    }
+    state.waiters.add(onEvent)
+  })
 }
 
 function assertDuplicateConflict(fn, label) {
@@ -206,6 +231,7 @@ async function runReloadCheck(ctx, tracePath, replies) {
     sessionClient,
     generationIndex: 0,
     eventsByGeneration: [[], []],
+    waiters: new Set(),
   }
 
   // Mount fork 1 of the packed provider-dsh + real packed agent-tools + messaging endpoint + session subscription.
@@ -312,8 +338,14 @@ async function runReloadCheck(ctx, tracePath, replies) {
   })
   if (!send2.ok) throw new Error(`send2 failed: ${send2.error.code}`)
   const settled2 = await waitForSettled(sessionClient, 'reload-send-2')
-  // Allow async authorized broadcast microtasks to flush before counting subscriber deliveries.
-  await new Promise((resolve) => setTimeout(resolve, 100))
+  // Await the observable fork2 subscriber broadcast with a bounded timeout instead of sleeping.
+  await waitForSubscriberEvent(
+    state,
+    1,
+    (ev) => ev.kind === 'command.settled' && ev.requestId === 'reload-send-2',
+    5_000,
+    'fork2 command.settled broadcast for reload-send-2',
+  )
 
   const fork1EventCountAfterReload = state.eventsByGeneration[0].length
   const fork2SettledForSend2 = state.eventsByGeneration[1].filter(
