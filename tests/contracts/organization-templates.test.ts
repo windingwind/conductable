@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { IngressId } from '../../packages/api-v1/src/access/index.js'
-import { asRequestId } from '../../packages/api-v1/src/common/index.js'
+import { asRequestId, toIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
 import {
   PERSONAL_DEFAULT_TEMPLATE_ID,
   TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID,
@@ -638,6 +638,83 @@ describe('W2 (ADR-0015): @conductable/organization declarative templates (E06)',
         p => p.id === 'tpl:conflict-planned-grants:conf_agent',
       )
       expect(confParticipant).toBeUndefined()
+
+      // Round-2 Major 1: conflicting duplicate scope declarations fail with parent-scope-mismatch in BOTH orders with zero writes
+      for (const [label, scopes] of [
+        ['valid-then-missing', [
+          { scopeId: 's_dup', name: 'Dup', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+          { scopeId: 's_dup', name: 'Dup', parentUnitId: 's_missing_parent' },
+        ]],
+        ['missing-then-valid', [
+          { scopeId: 's_dup', name: 'Dup', parentUnitId: 's_missing_parent' },
+          { scopeId: 's_dup', name: 'Dup', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+        ]],
+      ] as const) {
+        const dupScopeTpl: OrganizationTemplateV1 = {
+          id: asTemplateId(`dup-scope-${label}`),
+          revision: 1,
+          name: 'Dup Scope',
+          description: 'Conflicting duplicate scope declaration',
+          scopes,
+          roles: [],
+          memberships: [],
+          managementEdges: [],
+          reportRoutes: [],
+          grants: [],
+        }
+        const pDup = unwrapOk(await owner.query('previewTemplate', { template: dupScopeTpl }))
+        expect(pDup.status).toBe('conflicts')
+        expect(pDup.conflicts.some(c => c.code === 'parent-scope-mismatch')).toBe(true)
+        const aDup = await owner.command('applyTemplate', {
+          requestId: asRequestId(`dup-scope-apply-${label}`),
+          template: dupScopeTpl,
+          expectedRevision: pDup.baseOrganizationRevision,
+          planDigest: pDup.planDigest,
+        })
+        expect(aDup.ok).toBe(false)
+        if (!aDup.ok) expect(aDup.error.code).toBe('CONFLICT')
+        expect(unwrapOk(await owner.query('scopes', {})).items.some(s => s.id === 's_dup')).toBe(false)
+      }
+
+      // Round-2 Major 2: inconsistent grant expiresAt (unbounded vs expiring) fails with grant-conflict in BOTH orders with zero writes
+      const expTs = toIsoTimestamp(Date.parse('2031-01-01T00:00:00.000Z'))
+      for (const [label, grants] of [
+        ['unbounded-then-expiring', [
+          { roleKey: 'exp_agent', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' as const },
+          { roleKey: 'exp_agent', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' as const, expiresAt: expTs },
+        ]],
+        ['expiring-then-unbounded', [
+          { roleKey: 'exp_agent', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' as const, expiresAt: expTs },
+          { roleKey: 'exp_agent', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' as const },
+        ]],
+      ] as const) {
+        const expTpl: OrganizationTemplateV1 = {
+          id: asTemplateId(`exp-conflict-${label}`),
+          revision: 1,
+          name: 'Expiry Conflict',
+          description: 'Inconsistent grant lifetimes in same template',
+          scopes: [],
+          roles: [{ roleKey: 'exp_agent', participantKind: 'agent', displayName: 'Exp Agent' }],
+          memberships: [],
+          managementEdges: [],
+          reportRoutes: [],
+          grants,
+        }
+        const pExp = unwrapOk(await owner.query('previewTemplate', { template: expTpl }))
+        expect(pExp.status).toBe('conflicts')
+        expect(pExp.conflicts.some(c => c.code === 'grant-conflict')).toBe(true)
+        const aExp = await owner.command('applyTemplate', {
+          requestId: asRequestId(`exp-conflict-apply-${label}`),
+          template: expTpl,
+          expectedRevision: pExp.baseOrganizationRevision,
+          planDigest: pExp.planDigest,
+        })
+        expect(aExp.ok).toBe(false)
+        if (!aExp.ok) expect(aExp.error.code).toBe('CONFLICT')
+        expect(
+          unwrapOk(await owner.query('participants', {})).items.some(p => p.id === `tpl:exp-conflict-${label}:exp_agent`),
+        ).toBe(false)
+      }
     } finally {
       db.close()
     }

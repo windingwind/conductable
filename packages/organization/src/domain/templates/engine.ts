@@ -135,7 +135,24 @@ export function previewOrganizationTemplate(
       }
       continue
     }
-    if (!pendingNewScopes.has(sc.scopeId)) {
+    const prior = pendingNewScopes.get(sc.scopeId)
+    if (prior) {
+      if (
+        (prior.parentUnitId ?? undefined) !== (sc.parentUnitId ?? undefined) ||
+        prior.name !== sc.name ||
+        (prior.workspaceRef ?? undefined) !== (sc.workspaceRef ?? undefined)
+      ) {
+        const conflict: TemplateConflictV1 = {
+          code: 'parent-scope-mismatch',
+          path: `scopes.${sc.scopeId}`,
+          message: `conflicting duplicate declaration for scope '${sc.scopeId}'`,
+          existing: prior.parentUnitId ?? '',
+          desired: sc.parentUnitId ?? '',
+        }
+        conflicts.push(conflict)
+        diff.push({ action: 'conflict', summary: conflict.message, conflict })
+      }
+    } else {
       pendingNewScopes.set(sc.scopeId, sc)
     }
   }
@@ -461,13 +478,14 @@ export function previewOrganizationTemplate(
     diff.push({ action: 'create', summary: `add report route '${from} -> ${to}' in '${route.scopeId}'`, edit })
   }
 
-  // 6. Grants (explicit deny/opposite effect against existing OR planned grants -> grant-conflict; collapse duplicates; preserve revocations)
+  // 6. Grants (explicit deny/opposite effect or conflicting expiry against existing/planned grants -> grant-conflict; collapse exact duplicates; preserve revocations)
   const plannedGrants: Array<{
     readonly principalId: ParticipantId
     readonly capability: string
     readonly scopeId: ScopeId
     readonly resourceRef?: string
     readonly effect: 'allow' | 'deny'
+    readonly expiresAt?: string
   }> = []
   for (const g of template.grants) {
     if (!virtualScopes.has(g.scopeId)) {
@@ -499,20 +517,36 @@ export function previewOrganizationTemplate(
         pg.scopeId === g.scopeId &&
         pg.resourceRef === g.resourceRef,
     )
-    const conflicting = matchingExisting.find(ag => ag.effect !== effect) ?? matchingPlanned.find(pg => pg.effect !== effect)
-    if (conflicting) {
+    const conflictingEffect = matchingExisting.find(ag => ag.effect !== effect) ?? matchingPlanned.find(pg => pg.effect !== effect)
+    if (conflictingEffect) {
       const conflict: TemplateConflictV1 = {
         code: 'grant-conflict',
         path: `grants.${g.scopeId}.${g.roleKey}.${g.capability}`,
-        message: `conflicting '${conflicting.effect}' grant vs template '${effect}' grant for '${principalId}' on '${g.capability}' in '${g.scopeId}'`,
-        existing: conflicting.effect,
+        message: `conflicting '${conflictingEffect.effect}' grant vs template '${effect}' grant for '${principalId}' on '${g.capability}' in '${g.scopeId}'`,
+        existing: conflictingEffect.effect,
         desired: effect,
       }
       conflicts.push(conflict)
       diff.push({ action: 'conflict', summary: conflict.message, conflict })
       continue
     }
-    if (matchingExisting.some(ag => ag.effect === effect) || matchingPlanned.some(pg => pg.effect === effect)) {
+    const conflictingExpiry = matchingPlanned.find(pg => pg.expiresAt !== g.expiresAt)
+    if (conflictingExpiry) {
+      const conflict: TemplateConflictV1 = {
+        code: 'grant-conflict',
+        path: `grants.${g.scopeId}.${g.roleKey}.${g.capability}`,
+        message: `conflicting grant expiry '${conflictingExpiry.expiresAt ?? 'unbounded'}' vs '${g.expiresAt ?? 'unbounded'}' for '${principalId}' on '${g.capability}' in '${g.scopeId}'`,
+        existing: conflictingExpiry.expiresAt ?? 'unbounded',
+        desired: g.expiresAt ?? 'unbounded',
+      }
+      conflicts.push(conflict)
+      diff.push({ action: 'conflict', summary: conflict.message, conflict })
+      continue
+    }
+    if (
+      matchingExisting.some(ag => ag.effect === effect) ||
+      matchingPlanned.some(pg => pg.effect === effect && pg.expiresAt === g.expiresAt)
+    ) {
       managedEntityKeys.push(key)
       diff.push({ action: 'unchanged', summary: `grant '${effect} ${g.capability}' for '${principalId}' in '${g.scopeId}' already exists` })
       continue
@@ -537,6 +571,7 @@ export function previewOrganizationTemplate(
       scopeId: g.scopeId,
       ...(g.resourceRef !== undefined ? { resourceRef: g.resourceRef } : {}),
       effect,
+      ...(g.expiresAt !== undefined ? { expiresAt: g.expiresAt } : {}),
     })
     changes.push(edit)
     managedEntityKeys.push(key)
