@@ -93,9 +93,30 @@ interface RoutingHarness {
   readonly outbox: SendRequestV1[]
   readonly deliveries: Array<{ readonly endpointRef: EndpointRef; readonly message: SendRequestV1 }>
   readonly client: BoundClientV1
+  readonly applyAttempts: Array<{ readonly decisionId: string; readonly endpointRef: EndpointRef }>
   beforeGetDecision?: (callIndex: number) => Promise<void>
+  makeClientForEndpoint(participantId: ParticipantId, endpointRef: EndpointRef): BoundClientV1
   emitDecisionEvent(ev: DecisionEventV1): void
   deliverNextToCurrentPrimary(): EndpointRef | undefined
+}
+
+function parseDeliveredWakeFields(text: string): {
+  readonly decisionId: string
+  readonly revision: number
+  readonly stage: number
+  readonly actionDigest: string
+} {
+  const field = (name: string): string => {
+    const m = new RegExp(`(?:^|\\s)${name}=([^\\s]+)`).exec(text)
+    if (!m?.[1]) throw new Error(`missing wake field: ${name}`)
+    return m[1]
+  }
+  return {
+    decisionId: field('decisionId'),
+    revision: Number(field('revision')),
+    stage: Number(field('stage')),
+    actionDigest: field('actionDigest'),
+  }
 }
 
 function createRoutingHarness(): RoutingHarness {
@@ -105,15 +126,12 @@ function createRoutingHarness(): RoutingHarness {
   const listeners = new Set<DecisionEventListenerV1>()
   const outbox: SendRequestV1[] = []
   const deliveries: Array<{ readonly endpointRef: EndpointRef; readonly message: SendRequestV1 }> = []
+  const applyAttempts: Array<{ readonly decisionId: string; readonly endpointRef: EndpointRef }> = []
   let getDecisionCalls = 0
   let seq = 0
 
-  const harness: RoutingHarness = {
-    decisions,
-    activeBindings,
-    outbox,
-    deliveries,
-    client: {
+  const makeClientForEndpoint = (participantId: ParticipantId, boundEndpointRef: EndpointRef): BoundClientV1 =>
+    ({
       check: () => ok(undefined),
       onInvalidated: () => () => {},
       organization: {
@@ -192,18 +210,22 @@ function createRoutingHarness(): RoutingHarness {
             if (current.status !== 'pending' || current.revision !== input.revision) {
               return fail(conductableError('CONFLICT', 'stale decision revision or status'))
             }
+            if (current.actionDigest !== input.expectedActionDigest) {
+              return fail(conductableError('CONFLICT', 'actionDigest mismatch'))
+            }
             const stage = current.route[current.currentStage]
-            if (!stage || stage.approverId !== LEAD_P) {
+            if (!stage || stage.approverId !== participantId) {
               return fail(conductableError('FORBIDDEN', 'caller is not active stage approver'))
             }
             const updated: DecisionV1 = {
               ...current,
               status: input.decision.action === 'approve' ? 'approved' : 'denied',
               revision: ((current.revision as number) + 1) as Revision,
-              decidedBy: LEAD_P,
+              decidedBy: participantId,
               decidedAt: T0,
             }
             decisions.set(current.id, updated)
+            applyAttempts.push({ decisionId: current.id, endpointRef: boundEndpointRef })
             return ok({ decision: updated, replayed: false })
           }
           return ok({ replayed: false })
@@ -214,7 +236,16 @@ function createRoutingHarness(): RoutingHarness {
           return () => { listeners.delete(listener) }
         },
       },
-    } as unknown as BoundClientV1,
+    }) as unknown as BoundClientV1
+
+  const harness: RoutingHarness = {
+    decisions,
+    activeBindings,
+    outbox,
+    deliveries,
+    applyAttempts,
+    client: makeClientForEndpoint(LEAD_P, 'provider-dsh:local:cond-new-1' as EndpointRef),
+    makeClientForEndpoint,
     emitDecisionEvent(ev: DecisionEventV1) {
       for (const l of Array.from(listeners)) l(ev)
     },
@@ -344,21 +375,33 @@ describe('ConductorRuntime routing and post-rotation decision fencing', () => {
       // Participant-addressed messaging delivers the wake to the participant's new primary binding (OTHER).
       expect(h.deliverNextToCurrentPrimary()).toBe(epOther)
       expect(h.deliveries).toHaveLength(1)
+      const deliveredPart = h.deliveries[0]?.message.content[0]
+      if (!deliveredPart || deliveredPart.kind !== 'text') throw new Error('expected text wake payload')
+      const parsed = parseDeliveredWakeFields(deliveredPart.text)
+      expect(parsed).toEqual({
+        decisionId: d.id,
+        revision: 0,
+        stage: 0,
+        actionDigest: d.actionDigest,
+      })
 
-      // Attempting to respond with the wake prompt's stale revision is rejected by decision fencing (CONFLICT).
-      const coord = h.client.coordination
+      // The rotated endpoint's own bound client attempts respondDecision using the fields from the delivered wake.
+      const rotatedClient = h.makeClientForEndpoint(LEAD_P, epOther)
+      const coord = rotatedClient.coordination
       if (!coord) throw new Error('expected coordination view')
       const staleAttempt = await coord.command('respondDecision', {
-        decisionId: d.id,
-        revision: 0 as Revision,
-        expectedActionDigest: d.actionDigest,
+        decisionId: asDecisionId(parsed.decisionId),
+        revision: parsed.revision as Revision,
+        expectedActionDigest: parsed.actionDigest,
         decision: { action: 'approve' },
         requestId: asRequestId('req-stale-after-rotate'),
       })
       expect(staleAttempt.ok).toBe(false)
       if (!staleAttempt.ok) expect(staleAttempt.error.code).toBe('CONFLICT')
+      expect(h.applyAttempts).toHaveLength(0)
       expect(h.decisions.get(d.id)?.status).toBe('pending')
       expect(h.decisions.get(d.id)?.currentStage).toBe(1)
+      expect(h.decisions.get(d.id)?.applyState).toBe('not-applied')
     } finally {
       rt.dispose()
     }
