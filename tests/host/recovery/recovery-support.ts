@@ -11,6 +11,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
 /** Built plugin paths required by real-host recovery tests. */
 export const RECOVERY_PLUGIN_PATHS = {
+  session: resolve(REPO_ROOT, 'packages/session/lib/index.js'),
   org: resolve(REPO_ROOT, 'packages/organization/lib/index.js'),
   msg: resolve(REPO_ROOT, 'packages/messaging/lib/index.js'),
   providerDsh: resolve(REPO_ROOT, 'packages/provider-dsh/lib/index.js'),
@@ -29,6 +30,8 @@ export function writeRecoveryPatchFile(homeDir: string): string {
   const patchPath = join(homeDir, 'recovery-patch.yml')
   const content = [
     '- insert:',
+    '    - id: conductable-session',
+    `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.session)}`,
     '    - id: conductable-organization',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.org)}`,
     '    - id: conductable-messaging',
