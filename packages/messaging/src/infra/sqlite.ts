@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { MessagingError } from '../domain/errors.js'
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 4
 
 /** Supported SQLite journal modes per ADR-0005. */
 export type JournalMode = 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'
@@ -53,7 +53,7 @@ export function resolveMessagingDbPath(ctx?: ProfilePathContext, explicitDbPath?
   return dbPath
 }
 
-function applySchemaV1(db: DatabaseSync): void {
+function applySchemaCurrent(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY,
@@ -78,6 +78,9 @@ function applySchemaV1(db: DatabaseSync): void {
       message_id TEXT NOT NULL REFERENCES messages(id),
       recipient_id TEXT NOT NULL,
       endpoint_ref TEXT,
+      batch_parent_id TEXT,
+      wake_requested INTEGER NOT NULL DEFAULT 0,
+      wake_batch_id TEXT,
       state TEXT NOT NULL,
       attempts INTEGER NOT NULL,
       next_attempt_at INTEGER,
@@ -110,18 +113,32 @@ function applySchemaV1(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS wakeup_events (
       id TEXT PRIMARY KEY,
       participant_id TEXT NOT NULL,
-      woken_at INTEGER NOT NULL
+      woken_at INTEGER NOT NULL,
+      batch_id TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS idx_wakeup_participant_time ON wakeup_events(participant_id, woken_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS idempotency_keys (
       caller_id TEXT NOT NULL,
       operation TEXT NOT NULL,
       request_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
       receipt_json TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       PRIMARY KEY (caller_id, operation, request_id)
     ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS inbox_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      participant_id TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      delivery_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      occurred_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_inbox_events_participant_seq ON inbox_events(participant_id, seq ASC);
   `)
 }
 
@@ -130,9 +147,60 @@ function createOwnerOnlyFile(dbPath: string): void {
     const fd = openSync(dbPath, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR, 0o600)
     closeSync(fd)
   } catch (err) {
-    // Existing DB file preserves its contents and permissions.
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
   }
+}
+
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+  return cols.some(c => c.name === column)
+}
+
+function backupAndVerify(db: DatabaseSync, dbPath: string, fromVersion: number): void {
+  if (dbPath === ':memory:') return
+  const backupPath = `${dbPath}.v${fromVersion}-${Date.now()}.bak`
+  const escaped = backupPath.replace(/'/g, "''")
+  db.exec(`VACUUM INTO '${escaped}'`)
+  const verifyDb = new DatabaseSync(backupPath, { readOnly: true })
+  try {
+    const check = verifyDb.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined
+    if (check?.quick_check !== 'ok') {
+      throw new MessagingError('UNAVAILABLE', 'pre-migration messaging DB backup verification failed')
+    }
+  } finally {
+    verifyDb.close()
+  }
+}
+
+function migrateToCurrent(db: DatabaseSync): void {
+  if (!hasColumn(db, 'idempotency_keys', 'payload_hash')) {
+    db.exec("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
+  }
+  if (!hasColumn(db, 'deliveries', 'batch_parent_id')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN batch_parent_id TEXT')
+  }
+  if (!hasColumn(db, 'deliveries', 'wake_requested')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!hasColumn(db, 'deliveries', 'wake_batch_id')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT')
+  }
+  if (!hasColumn(db, 'wakeup_events', 'batch_id')) {
+    db.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT')
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS inbox_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      participant_id TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      delivery_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      occurred_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_inbox_events_participant_seq ON inbox_events(participant_id, seq ASC);
+  `)
 }
 
 /** Open and migrate the messaging SQLite database; closes handle on any setup error. */
@@ -150,33 +218,67 @@ export function openMessagingDb(dbPath: string, journalMode: JournalMode = 'WAL'
     if (row.user_version > SCHEMA_VERSION) {
       throw new MessagingError('UNSUPPORTED', `unsupported messaging schema version ${row.user_version}`)
     }
-    if (row.user_version < SCHEMA_VERSION) {
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        applySchemaV1(db)
+    if (row.user_version === 0) {
+      withTransaction(db, () => {
+        applySchemaCurrent(db)
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-        db.exec('COMMIT')
-      } catch (err) {
-        if (db.isTransaction) db.exec('ROLLBACK')
-        throw err
-      }
+      })
+    } else if (row.user_version < SCHEMA_VERSION) {
+      backupAndVerify(db, dbPath, row.user_version)
+      withTransaction(db, () => {
+        migrateToCurrent(db)
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+      })
     }
     return db
   } catch (err) {
     db.close()
+    const mapped = mapSqliteError(err)
+    if (mapped) throw mapped
     throw err
   }
 }
 
-/** Execute `fn` inside one `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back on throw. */
-export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE')
+/** Map raw `node:sqlite` errors to stable `MessagingError` v1 codes (audit m4). */
+export function mapSqliteError(err: unknown): MessagingError | undefined {
+  if (!err || typeof err !== 'object' || (err as { code?: unknown }).code !== 'ERR_SQLITE_ERROR') return undefined
+  const errcode = typeof (err as { errcode?: unknown }).errcode === 'number' ? (err as { errcode: number }).errcode : 0
+  if (errcode === 2067 || errcode === 1555) {
+    return new MessagingError('CONFLICT', 'duplicate record conflict', { sqliteErrcode: errcode })
+  }
+  if (errcode === 787) {
+    return new MessagingError('NOT_FOUND', 'referenced record not found', { sqliteErrcode: errcode })
+  }
+  if (errcode === 275 || errcode === 1299 || errcode === 3091) {
+    return new MessagingError('INVALID', 'invalid record field constraint', { sqliteErrcode: errcode })
+  }
+  return new MessagingError('UNAVAILABLE', 'storage operation failed', { sqliteErrcode: errcode })
+}
+
+/** Execute a read/write SQLite operation mapping raw `ERR_SQLITE_ERROR` to `MessagingError`. */
+export function withSqliteErrorMapping<T>(fn: () => T): T {
   try {
+    return fn()
+  } catch (err) {
+    const mapped = mapSqliteError(err)
+    if (mapped) throw mapped
+    throw err
+  }
+}
+
+/** Execute `fn` inside one `BEGIN IMMEDIATE ... COMMIT` transaction, rolling back only if acquired and mapping SQLite errors. */
+export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  let began = false
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    began = true
     const result = fn()
     db.exec('COMMIT')
     return result
   } catch (err) {
-    if (db.isTransaction) db.exec('ROLLBACK')
+    if (began && db.isTransaction) db.exec('ROLLBACK')
+    const mapped = mapSqliteError(err)
+    if (mapped) throw mapped
     throw err
   }
 }
