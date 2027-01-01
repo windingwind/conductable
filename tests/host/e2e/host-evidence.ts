@@ -18,8 +18,8 @@ import {
 
 /** Input descriptor for emitting and index-validating a real-DSH-host scripted scenario manifest. */
 export interface HostScenarioEvidenceInput {
-  readonly requirement: 'R01' | 'R03' | 'R08'
-  readonly testId: 'E01' | 'E02' | 'E05'
+  readonly requirement: 'R01' | 'R03' | 'R07' | 'R08'
+  readonly testId: 'E01' | 'E02' | 'E05' | 'E06'
   readonly status: EvidenceStatus
   readonly command: string
   readonly expected: Record<string, unknown>
