@@ -1041,6 +1041,35 @@ describe('tools/merge-pr', () => {
       assert.match(renamedWithNoRenamesDiff.message, /docs\/adr\/0005-storage\.md/)
     }
 
+    // Cross-directory rename out of docs/adr/ into owned docs/delivery/ MUST ALSO be refused via listChangedFilesNoRenames
+    const crossDirRename = checkStaticGuards({
+      pr: {
+        state: 'OPEN',
+        baseRefName: 'integration/m2',
+        headRefName: 'lane/L10-docs',
+        headRefOid: HEAD_A,
+        mergeable: 'MERGEABLE',
+        files: ['docs/delivery/storage.md'],
+        fileChangeTypes: { 'docs/delivery/storage.md': 'RENAMED' },
+        body: '',
+        comments: [],
+      },
+      prNumber: 111,
+      baseBranch: 'integration/m2',
+      coordinator: false,
+      confirmNeedsResolved: false,
+      fileExistsOnBase: (p) => p === 'docs/adr/0005-storage.md',
+      listChangedFilesNoRenames: () => ({
+        ok: true,
+        entries: [
+          { status: 'D', path: 'docs/adr/0005-storage.md' },
+          { status: 'A', path: 'docs/delivery/storage.md' },
+        ],
+      }),
+    })
+    assert.ok(crossDirRename, 'L10 must refuse cross-directory rename out of docs/adr/')
+    assert.match(crossDirRename.message, /docs\/adr\/0005-storage\.md/)
+
     // Major 1: Both live adapters MUST fail closed (fileExistsOnBase -> true) when git ls-tree exits 128
     const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-lstree-fail-'))
     const binDir = join(tmp, 'bin')

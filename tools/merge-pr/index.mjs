@@ -830,14 +830,13 @@ export function checkStaticGuards({
         ? pr.fileChangeTypes.entries()
         : Object.entries(pr.fileChangeTypes ?? {}),
     )
-    const touchesAdr = effectiveFiles.some((f) => NEW_ADR_PATH_RE.test(f) || f.startsWith('docs/adr/'))
-    if (touchesAdr && typeof listChangedFilesNoRenames === 'function') {
+    if (typeof listChangedFilesNoRenames === 'function') {
       const diffRes = listChangedFilesNoRenames(pr.headRefOid)
       if (!diffRes.ok) {
         return {
           ok: false,
           action: /** @type {const} */ ('refused'),
-          message: `cannot verify ADR file changes without renames on PR #${prNumber}`,
+          message: `cannot verify file changes without renames on PR #${prNumber}`,
           headRefOid: pr.headRefOid,
         }
       }
