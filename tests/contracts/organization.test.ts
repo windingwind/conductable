@@ -32,22 +32,22 @@ async function withOrgEvidence(
   run: () => Promise<Record<string, unknown>>,
 ): Promise<void> {
   let actual: Record<string, unknown> = {}
-  let failure: string | null = null
+  let errorName: string | null = null
   try {
     actual = await run()
   } catch (err) {
-    failure = err instanceof Error ? err.message : String(err)
+    errorName = err instanceof Error ? err.name : 'Error'
     throw err
   } finally {
     writeProbeEvidence({
       requirement: 'R02',
       testId: spec.testId,
-      status: failure === null ? 'PASS' : 'FAIL',
+      status: errorName === null ? 'PASS' : 'FAIL',
       mode: 'deterministic',
       command: 'corepack pnpm@11.28.5 test:contract',
       versions: { node: process.version, sqlite: SQLITE_VERSION },
       expected: spec.expected,
-      actual: failure === null ? actual : { error: failure },
+      actual: errorName === null ? actual : { failed: true, errorName },
       notes: spec.notes,
     })
   }

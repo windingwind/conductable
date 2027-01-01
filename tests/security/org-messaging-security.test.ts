@@ -46,22 +46,22 @@ async function withSecurityEvidence(
   run: () => Promise<Record<string, unknown>>,
 ): Promise<void> {
   let actual: Record<string, unknown> = {}
-  let failure: string | null = null
+  let errorName: string | null = null
   try {
     actual = await run()
   } catch (err) {
-    failure = err instanceof Error ? err.message : String(err)
+    errorName = err instanceof Error ? err.name : 'Error'
     throw err
   } finally {
     writeProbeEvidence({
       requirement: 'R08',
       testId: spec.testId,
-      status: failure === null ? 'PASS' : 'FAIL',
+      status: errorName === null ? 'PASS' : 'FAIL',
       mode: 'deterministic',
       command: 'corepack pnpm@11.28.5 test:security',
       versions: { node: process.version, sqlite: SQLITE_VERSION },
       expected: spec.expected,
-      actual: failure === null ? actual : { error: failure },
+      actual: errorName === null ? actual : { failed: true, errorName },
       notes: spec.notes,
       ...(spec.rootDir ? { rootDir: spec.rootDir } : {}),
     })
@@ -75,9 +75,9 @@ async function withSecurityEvidence(
         versions: { node: process.version, sqlite: SQLITE_VERSION },
         expected: spec.secondaryNotVerified.expected,
         actual: {
-          hostBoundIngressVerified: failure === null,
+          hostBoundIngressVerified: errorName === null,
           realChannelIngressVerified: false,
-          ...(failure !== null ? { error: failure } : {}),
+          ...(errorName !== null ? { failed: true, errorName } : {}),
         },
         notes: spec.secondaryNotVerified.notes,
         ...(spec.rootDir ? { rootDir: spec.rootDir } : {}),
@@ -96,7 +96,7 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         secondaryNotVerified: {
           testId: 'AUTH-02',
           expected: 'scoped authorization enforced across real human channel ingresses (Telegram/Discord) and host-bound endpoints',
-          notes: 'Deterministic host-bound ingress and scope authorization pass, but real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
+          notes: 'Real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
         },
       },
       async () => {
@@ -486,9 +486,10 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
     )
   })
 
-  it('records FAIL on assertion error after a prior PASS and keeps AUTH-02 NOT_VERIFIED without claiming host-bound success', async () => {
+  it('records FAIL on assertion error after a prior PASS without leaking raw exception text and keeps AUTH-02 NOT_VERIFIED', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'conductable-evidence-fail-'))
     try {
+      const canary = 'syntheticTokenOnly12345'
       const spec = {
         testId: 'AUTH-01',
         expected: 'security check',
@@ -497,39 +498,47 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         secondaryNotVerified: {
           testId: 'AUTH-02',
           expected: 'channel check',
-          notes: 'wave-2 pending',
+          notes: 'Real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
         },
       }
       await withSecurityEvidence(spec, async () => ({ ok: true }))
       await new Promise(resolve => setTimeout(resolve, 5))
       await expect(
         withSecurityEvidence(spec, async () => {
-          throw new Error('simulated assertion failure')
+          throw new Error(`fixture failure bearer ${canary}`)
         }),
-      ).rejects.toThrow('simulated assertion failure')
+      ).rejects.toThrow(`fixture failure bearer ${canary}`)
 
       const auth1Runs = readdirSync(join(dir, 'AUTH-01')).toSorted()
       expect(auth1Runs).toHaveLength(2)
-      const latestAuth1Dir = auth1Runs[1] ?? ''
-      const latestAuth1 = JSON.parse(readFileSync(join(dir, 'AUTH-01', latestAuth1Dir, 'manifest.json'), 'utf8')) as {
+      const latestAuth1Raw = readFileSync(join(dir, 'AUTH-01', auth1Runs[1] ?? '', 'manifest.json'), 'utf8')
+      expect(latestAuth1Raw).not.toContain(canary)
+      const latestAuth1 = JSON.parse(latestAuth1Raw) as {
         status: string
-        actual: { error?: string }
+        actual: { failed?: boolean; errorName?: string }
         versions: { sqlite?: string }
       }
       expect(latestAuth1.status).toBe('FAIL')
-      expect(latestAuth1.actual.error).toContain('simulated assertion failure')
+      expect(latestAuth1.actual).toEqual({ failed: true, errorName: 'Error' })
       expect(latestAuth1.versions.sqlite).toBe(SQLITE_VERSION)
 
       const auth2Runs = readdirSync(join(dir, 'AUTH-02')).toSorted()
       expect(auth2Runs).toHaveLength(2)
-      const latestAuth2Dir = auth2Runs[1] ?? ''
-      const latestAuth2 = JSON.parse(readFileSync(join(dir, 'AUTH-02', latestAuth2Dir, 'manifest.json'), 'utf8')) as {
+      const latestAuth2Raw = readFileSync(join(dir, 'AUTH-02', auth2Runs[1] ?? '', 'manifest.json'), 'utf8')
+      expect(latestAuth2Raw).not.toContain(canary)
+      const latestAuth2 = JSON.parse(latestAuth2Raw) as {
         status: string
-        actual: { hostBoundIngressVerified?: boolean; realChannelIngressVerified?: boolean }
+        notes: string
+        actual: { hostBoundIngressVerified?: boolean; realChannelIngressVerified?: boolean; failed?: boolean; errorName?: string }
       }
       expect(latestAuth2.status).toBe('NOT_VERIFIED')
-      expect(latestAuth2.actual.hostBoundIngressVerified).toBe(false)
-      expect(latestAuth2.actual.realChannelIngressVerified).toBe(false)
+      expect(latestAuth2.notes).not.toMatch(/pass/i)
+      expect(latestAuth2.actual).toEqual({
+        hostBoundIngressVerified: false,
+        realChannelIngressVerified: false,
+        failed: true,
+        errorName: 'Error',
+      })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
