@@ -112,8 +112,9 @@ export function previewOrganizationTemplate(
   const resolvedProviders: Record<string, string> = {}
   const managedEntityKeys: string[] = []
 
-  // 1. Validate scopes and detect cycles / parent mismatches
+  // 1. Validate scopes, detect cycles / missing parents / parent mismatches, and emit new scopes parents-first
   const virtualScopes = new Map<ScopeId, ScopeRecordV1>(snapshot.scopes)
+  const pendingNewScopes = new Map<ScopeId, (typeof template.scopes)[number]>()
   for (const sc of template.scopes) {
     const existing = snapshot.scopes.get(sc.scopeId)
     if (existing) {
@@ -134,15 +135,66 @@ export function previewOrganizationTemplate(
       }
       continue
     }
-    if (sc.parentUnitId !== undefined && wouldCreateScopeCycle(virtualScopes, sc.scopeId, sc.parentUnitId)) {
+    if (!pendingNewScopes.has(sc.scopeId)) {
+      pendingNewScopes.set(sc.scopeId, sc)
+    }
+  }
+
+  // Topological emit: emit parents before children; report missing parents or cycles explicitly
+  const scopeVisitState = new Map<ScopeId, 'visiting' | 'done'>()
+  const emitNewScope = (sc: (typeof template.scopes)[number]): void => {
+    const st = scopeVisitState.get(sc.scopeId)
+    if (st === 'done') return
+    if (st === 'visiting') {
       const conflict: TemplateConflictV1 = {
         code: 'cycle-detected',
         path: `scopes.${sc.scopeId}`,
-        message: `scope '${sc.scopeId}' with parent '${sc.parentUnitId}' would introduce a cycle`,
+        message: `scope '${sc.scopeId}' with parent '${sc.parentUnitId ?? ''}' would introduce a cycle`,
       }
       conflicts.push(conflict)
       diff.push({ action: 'conflict', summary: conflict.message, conflict })
-      continue
+      return
+    }
+    scopeVisitState.set(sc.scopeId, 'visiting')
+    if (sc.parentUnitId !== undefined) {
+      const pendingParent = pendingNewScopes.get(sc.parentUnitId)
+      if (pendingParent) {
+        if (scopeVisitState.get(pendingParent.scopeId) === 'visiting') {
+          const conflict: TemplateConflictV1 = {
+            code: 'cycle-detected',
+            path: `scopes.${sc.scopeId}`,
+            message: `scope '${sc.scopeId}' with parent '${sc.parentUnitId}' would introduce a cycle`,
+          }
+          conflicts.push(conflict)
+          diff.push({ action: 'conflict', summary: conflict.message, conflict })
+          scopeVisitState.set(sc.scopeId, 'done')
+          return
+        }
+        emitNewScope(pendingParent)
+      }
+      if (!virtualScopes.has(sc.parentUnitId)) {
+        const conflict: TemplateConflictV1 = {
+          code: 'parent-scope-mismatch',
+          path: `scopes.${sc.scopeId}`,
+          message: `parent scope '${sc.parentUnitId}' for '${sc.scopeId}' does not exist`,
+          desired: sc.parentUnitId,
+        }
+        conflicts.push(conflict)
+        diff.push({ action: 'conflict', summary: conflict.message, conflict })
+        scopeVisitState.set(sc.scopeId, 'done')
+        return
+      }
+      if (wouldCreateScopeCycle(virtualScopes, sc.scopeId, sc.parentUnitId)) {
+        const conflict: TemplateConflictV1 = {
+          code: 'cycle-detected',
+          path: `scopes.${sc.scopeId}`,
+          message: `scope '${sc.scopeId}' with parent '${sc.parentUnitId}' would introduce a cycle`,
+        }
+        conflicts.push(conflict)
+        diff.push({ action: 'conflict', summary: conflict.message, conflict })
+        scopeVisitState.set(sc.scopeId, 'done')
+        return
+      }
     }
     const edit: OrganizationEditV1 = {
       kind: 'createScope',
@@ -162,7 +214,9 @@ export function previewOrganizationTemplate(
     })
     changes.push(edit)
     diff.push({ action: 'create', summary: `create scope '${sc.scopeId}' (${sc.name})`, edit })
+    scopeVisitState.set(sc.scopeId, 'done')
   }
+  for (const sc of pendingNewScopes.values()) emitNewScope(sc)
 
   // 2. Resolve participants and advisory provider refs
   const availableProviders = input.availableProviders ? new Set(input.availableProviders) : undefined
@@ -219,6 +273,16 @@ export function previewOrganizationTemplate(
       const pid = role.defaultParticipantId ?? `tpl:${template.id}:${role.roleKey}`
       const existing = snapshot.participants.get(pid)
       if (existing) {
+        if (!snapshot.canReadParticipant(pid)) {
+          const conflict: TemplateConflictV1 = {
+            code: 'unresolved-participant',
+            path: `roles.${role.roleKey}`,
+            message: `participant '${pid}' for role '${role.roleKey}' could not be resolved`,
+          }
+          conflicts.push(conflict)
+          diff.push({ action: 'conflict', summary: conflict.message, conflict })
+          continue
+        }
         if (existing.kind !== role.participantKind) {
           const conflict: TemplateConflictV1 = {
             code: 'participant-kind-mismatch',
@@ -267,8 +331,19 @@ export function previewOrganizationTemplate(
     }
   }
 
-  // 3. Memberships (preserve user removals via previouslyManagedEntities)
+  // 3. Memberships (preserve user removals via previouslyManagedEntities; reject unresolved scopes)
   for (const m of template.memberships) {
+    if (!virtualScopes.has(m.scopeId)) {
+      const conflict: TemplateConflictV1 = {
+        code: 'parent-scope-mismatch',
+        path: `memberships.${m.scopeId}.${m.roleKey}`,
+        message: `membership references unknown scope '${m.scopeId}'`,
+        desired: m.scopeId,
+      }
+      conflicts.push(conflict)
+      diff.push({ action: 'conflict', summary: conflict.message, conflict })
+      continue
+    }
     const memberId = resolvedParticipants[m.roleKey]
     if (!memberId) continue
     const key = membershipEntityKey(m.scopeId, memberId)
@@ -297,6 +372,17 @@ export function previewOrganizationTemplate(
     .map(r => ({ scopeId: r.scopeId, managerId: r.from, memberId: r.to }))
 
   for (const edge of template.managementEdges) {
+    if (!virtualScopes.has(edge.scopeId)) {
+      const conflict: TemplateConflictV1 = {
+        code: 'parent-scope-mismatch',
+        path: `managementEdges.${edge.scopeId}.${edge.memberRoleKey}`,
+        message: `management edge references unknown scope '${edge.scopeId}'`,
+        desired: edge.scopeId,
+      }
+      conflicts.push(conflict)
+      diff.push({ action: 'conflict', summary: conflict.message, conflict })
+      continue
+    }
     const memberId = resolvedParticipants[edge.memberRoleKey]
     const managerId = resolvedParticipants[edge.managerRoleKey]
     if (!memberId || !managerId) continue
@@ -335,6 +421,17 @@ export function previewOrganizationTemplate(
 
   // 5. Report routes (independent of management)
   for (const route of template.reportRoutes) {
+    if (!virtualScopes.has(route.scopeId)) {
+      const conflict: TemplateConflictV1 = {
+        code: 'parent-scope-mismatch',
+        path: `reportRoutes.${route.scopeId}.${route.fromRoleKey}`,
+        message: `report route references unknown scope '${route.scopeId}'`,
+        desired: route.scopeId,
+      }
+      conflicts.push(conflict)
+      diff.push({ action: 'conflict', summary: conflict.message, conflict })
+      continue
+    }
     const from = resolvedParticipants[route.fromRoleKey]
     const to = resolvedParticipants[route.toRoleKey]
     if (!from || !to) continue
@@ -364,25 +461,50 @@ export function previewOrganizationTemplate(
     diff.push({ action: 'create', summary: `add report route '${from} -> ${to}' in '${route.scopeId}'`, edit })
   }
 
-  // 6. Grants (explicit deny/opposite effect -> grant-conflict; previously template-created & user-revoked -> keep-user-edit)
+  // 6. Grants (explicit deny/opposite effect against existing OR planned grants -> grant-conflict; collapse duplicates; preserve revocations)
+  const plannedGrants: Array<{
+    readonly principalId: ParticipantId
+    readonly capability: string
+    readonly scopeId: ScopeId
+    readonly resourceRef?: string
+    readonly effect: 'allow' | 'deny'
+  }> = []
   for (const g of template.grants) {
+    if (!virtualScopes.has(g.scopeId)) {
+      const conflict: TemplateConflictV1 = {
+        code: 'parent-scope-mismatch',
+        path: `grants.${g.scopeId}.${g.roleKey}.${g.capability}`,
+        message: `grant references unknown scope '${g.scopeId}'`,
+        desired: g.scopeId,
+      }
+      conflicts.push(conflict)
+      diff.push({ action: 'conflict', summary: conflict.message, conflict })
+      continue
+    }
     const principalId = resolvedParticipants[g.roleKey]
     if (!principalId) continue
     const effect = g.effect ?? 'allow'
     const key = grantEntityKey(g.scopeId, principalId, g.capability, g.resourceRef, effect)
-    const matchingGrants = snapshot.activeGrants.filter(
+    const matchingExisting = snapshot.activeGrants.filter(
       ag =>
         ag.principalId === principalId &&
         ag.capability === g.capability &&
         ag.scopeId === g.scopeId &&
         (ag.resourceRef ?? undefined) === g.resourceRef,
     )
-    const conflicting = matchingGrants.find(ag => ag.effect !== effect)
+    const matchingPlanned = plannedGrants.filter(
+      pg =>
+        pg.principalId === principalId &&
+        pg.capability === g.capability &&
+        pg.scopeId === g.scopeId &&
+        pg.resourceRef === g.resourceRef,
+    )
+    const conflicting = matchingExisting.find(ag => ag.effect !== effect) ?? matchingPlanned.find(pg => pg.effect !== effect)
     if (conflicting) {
       const conflict: TemplateConflictV1 = {
         code: 'grant-conflict',
         path: `grants.${g.scopeId}.${g.roleKey}.${g.capability}`,
-        message: `existing '${conflicting.effect}' grant conflicts with template '${effect}' grant for '${principalId}' on '${g.capability}' in '${g.scopeId}'`,
+        message: `conflicting '${conflicting.effect}' grant vs template '${effect}' grant for '${principalId}' on '${g.capability}' in '${g.scopeId}'`,
         existing: conflicting.effect,
         desired: effect,
       }
@@ -390,7 +512,7 @@ export function previewOrganizationTemplate(
       diff.push({ action: 'conflict', summary: conflict.message, conflict })
       continue
     }
-    if (matchingGrants.some(ag => ag.effect === effect)) {
+    if (matchingExisting.some(ag => ag.effect === effect) || matchingPlanned.some(pg => pg.effect === effect)) {
       managedEntityKeys.push(key)
       diff.push({ action: 'unchanged', summary: `grant '${effect} ${g.capability}' for '${principalId}' in '${g.scopeId}' already exists` })
       continue
@@ -409,6 +531,13 @@ export function previewOrganizationTemplate(
       effect,
       ...(g.expiresAt !== undefined ? { expiresAt: g.expiresAt } : {}),
     }
+    plannedGrants.push({
+      principalId,
+      capability: g.capability,
+      scopeId: g.scopeId,
+      ...(g.resourceRef !== undefined ? { resourceRef: g.resourceRef } : {}),
+      effect,
+    })
     changes.push(edit)
     managedEntityKeys.push(key)
     diff.push({ action: 'create', summary: `grant '${effect} ${g.capability}' to '${principalId}' in '${g.scopeId}'`, edit })

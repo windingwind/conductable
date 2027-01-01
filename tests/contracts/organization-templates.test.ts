@@ -386,7 +386,7 @@ describe('W2 (ADR-0015): @conductable/organization declarative templates (E06)',
           await access1.authenticate({ kind: 'endpointBinding', ingressId: TEST_INGRESS, token: 'tok-low' }),
         ).organization
 
-        // 1. Unreadable participant in s_secret collapses to generic unresolved-participant (not participant-kind-mismatch)
+        // 1. Unreadable participant in s_secret collapses to generic unresolved-participant (both explicit binding and defaultParticipantId)
         const probePreview = unwrapOk(
           await lowClient.query('previewTemplate', {
             templateId: PERSONAL_DEFAULT_TEMPLATE_ID,
@@ -397,6 +397,28 @@ describe('W2 (ADR-0015): @conductable/organization declarative templates (E06)',
         expect(probePreview.conflicts).toEqual([
           expect.objectContaining({ code: 'unresolved-participant', path: 'roles.assistant' }),
         ])
+
+        const defaultIdProbe = unwrapOk(
+          await lowClient.query('previewTemplate', {
+            template: {
+              id: asTemplateId('probe-default-id'),
+              revision: 1,
+              name: 'Probe',
+              description: 'Probe unreadable defaultParticipantId',
+              scopes: [],
+              roles: [{ roleKey: 'secret', participantKind: 'human', displayName: 'Guess', defaultParticipantId: 'p_secret_human' }],
+              memberships: [],
+              managementEdges: [],
+              reportRoutes: [],
+              grants: [],
+            },
+          }),
+        )
+        expect(defaultIdProbe.status).toBe('conflicts')
+        expect(defaultIdProbe.conflicts).toEqual([
+          expect.objectContaining({ code: 'unresolved-participant', path: 'roles.secret' }),
+        ])
+        expect(JSON.stringify(defaultIdProbe)).not.toContain('Secret Human')
 
         // 2. Non-owner without messaging.send/read cannot self-escalate via applyTemplate -> FORBIDDEN + audit deny
         const lowPreview = unwrapOk(await lowClient.query('previewTemplate', { templateId: PERSONAL_DEFAULT_TEMPLATE_ID }))
@@ -470,6 +492,154 @@ describe('W2 (ADR-0015): @conductable/organization declarative templates (E06)',
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('handles inline idempotency body changes, topological scope ordering / missing scopes, and planned grant conflicts/dedup (Codex3 Majors 2-4)', async () => {
+    const db = openOrganizationDb(':memory:')
+    try {
+      const repo = new OrganizationRepository(db)
+      repo.ensureDefaultPersonalOrg()
+      const runtime = createOrganizationRuntime({ repository: repo })
+      const access = createTestAccessService()
+      access.register('authority', runtime.authority)
+      access.register('view', runtime.viewProvider)
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+
+      // Major 2: inline template idempotency includes validated inline body
+      const inlineV1: OrganizationTemplateV1 = {
+        id: asTemplateId('inline-idem'),
+        revision: 1,
+        name: 'Inline Idem',
+        description: 'Single agent inline template',
+        scopes: [],
+        roles: [{ roleKey: 'solo', participantKind: 'agent', displayName: 'Solo' }],
+        memberships: [{ roleKey: 'solo', scopeId: DEFAULT_PERSONAL_SCOPE_ID }],
+        managementEdges: [],
+        reportRoutes: [],
+        grants: [],
+      }
+      const pV1 = unwrapOk(await owner.query('previewTemplate', { template: inlineV1 }))
+      const appliedV1 = unwrapOk(
+        await owner.command('applyTemplate', {
+          requestId: asRequestId('inline-idem-req-1'),
+          template: inlineV1,
+          expectedRevision: pV1.baseOrganizationRevision,
+          planDigest: pV1.planDigest,
+        }),
+      )
+      expect(appliedV1.replayed).toBe(false)
+
+      // Exact replay -> replayed: true
+      const exactReplay = unwrapOk(
+        await owner.command('applyTemplate', {
+          requestId: asRequestId('inline-idem-req-1'),
+          template: inlineV1,
+          expectedRevision: pV1.baseOrganizationRevision,
+          planDigest: pV1.planDigest,
+        }),
+      )
+      expect(exactReplay.replayed).toBe(true)
+
+      // Modified inline body with same requestId/id/revision/planDigest -> CONFLICT
+      const modifiedInline: OrganizationTemplateV1 = {
+        ...inlineV1,
+        grants: [{ roleKey: 'solo', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' }],
+      }
+      const changedReplay = await owner.command('applyTemplate', {
+        requestId: asRequestId('inline-idem-req-1'),
+        template: modifiedInline,
+        expectedRevision: pV1.baseOrganizationRevision,
+        planDigest: pV1.planDigest,
+      })
+      expect(changedReplay.ok).toBe(false)
+      if (!changedReplay.ok) expect(changedReplay.error.code).toBe('CONFLICT')
+
+      // Major 3: child scope listed before parent scope is topologically ordered parents-first and applies cleanly
+      const childBeforeParent: OrganizationTemplateV1 = {
+        id: asTemplateId('topo-scopes'),
+        revision: 1,
+        name: 'Topo Scopes',
+        description: 'Child scope declared before parent scope',
+        scopes: [
+          { scopeId: 's_child', name: 'Child', parentUnitId: 's_parent' },
+          { scopeId: 's_parent', name: 'Parent', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+        ],
+        roles: [{ roleKey: 'dev', participantKind: 'agent', displayName: 'Dev' }],
+        memberships: [{ roleKey: 'dev', scopeId: 's_child' }],
+        managementEdges: [],
+        reportRoutes: [],
+        grants: [
+          { roleKey: 'dev', capability: 'session.read', scopeId: 's_child', effect: 'allow' },
+          { roleKey: 'dev', capability: 'session.read', scopeId: 's_child', effect: 'allow' }, // duplicate collapsed
+        ],
+      }
+      const pTopo = unwrapOk(await owner.query('previewTemplate', { template: childBeforeParent }))
+      expect(pTopo.status).toBe('ready')
+      const scopeEdits = pTopo.changes.filter(c => c.kind === 'createScope').map(c => c.id)
+      expect(scopeEdits).toEqual(['s_parent', 's_child'])
+      const grantEdits = pTopo.changes.filter(c => c.kind === 'grantCapability')
+      expect(grantEdits).toHaveLength(1)
+      const appliedTopo = unwrapOk(
+        await owner.command('applyTemplate', {
+          requestId: asRequestId('topo-apply-1'),
+          template: childBeforeParent,
+          expectedRevision: pTopo.baseOrganizationRevision,
+          planDigest: pTopo.planDigest,
+        }),
+      )
+      expect(appliedTopo.alreadyApplied).toBe(false)
+
+      // Major 3 negative: membership referencing absent scope reports conflict at preview
+      const absentScopeTpl: OrganizationTemplateV1 = {
+        id: asTemplateId('absent-scope'),
+        revision: 1,
+        name: 'Absent Scope',
+        description: 'Membership references undeclared scope',
+        scopes: [],
+        roles: [{ roleKey: 'orphan', participantKind: 'agent', displayName: 'Orphan' }],
+        memberships: [{ roleKey: 'orphan', scopeId: 's_does_not_exist' }],
+        managementEdges: [],
+        reportRoutes: [],
+        grants: [],
+      }
+      const pAbsent = unwrapOk(await owner.query('previewTemplate', { template: absentScopeTpl }))
+      expect(pAbsent.status).toBe('conflicts')
+      expect(pAbsent.conflicts.some(c => c.code === 'parent-scope-mismatch')).toBe(true)
+
+      // Major 4: conflicting allow + deny planned grants report grant-conflict and reject apply with zero writes
+      const conflictGrantsTpl: OrganizationTemplateV1 = {
+        id: asTemplateId('conflict-planned-grants'),
+        revision: 1,
+        name: 'Conflicting Grants',
+        description: 'Both allow and deny for same capability in same template',
+        scopes: [],
+        roles: [{ roleKey: 'conf_agent', participantKind: 'agent', displayName: 'Conf Agent' }],
+        memberships: [],
+        managementEdges: [],
+        reportRoutes: [],
+        grants: [
+          { roleKey: 'conf_agent', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'allow' },
+          { roleKey: 'conf_agent', capability: 'session.read', scopeId: DEFAULT_PERSONAL_SCOPE_ID, effect: 'deny' },
+        ],
+      }
+      const pConfGrants = unwrapOk(await owner.query('previewTemplate', { template: conflictGrantsTpl }))
+      expect(pConfGrants.status).toBe('conflicts')
+      expect(pConfGrants.conflicts.some(c => c.code === 'grant-conflict')).toBe(true)
+      const applyConfGrants = await owner.command('applyTemplate', {
+        requestId: asRequestId('conflict-planned-grants-apply'),
+        template: conflictGrantsTpl,
+        expectedRevision: pConfGrants.baseOrganizationRevision,
+        planDigest: pConfGrants.planDigest,
+      })
+      expect(applyConfGrants.ok).toBe(false)
+      if (!applyConfGrants.ok) expect(applyConfGrants.error.code).toBe('CONFLICT')
+      const confParticipant = unwrapOk(await owner.query('participants', {})).items.find(
+        p => p.id === 'tpl:conflict-planned-grants:conf_agent',
+      )
+      expect(confParticipant).toBeUndefined()
+    } finally {
+      db.close()
     }
   })
 })

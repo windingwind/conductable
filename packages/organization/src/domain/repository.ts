@@ -644,8 +644,10 @@ export class OrganizationRepository {
   ): { readonly receipt: ApplyTemplateReceiptV1; readonly occurredAt: IsoTimestamp } {
     if (!input.requestId.trim()) throw new OrganizationError('INVALID', 'requestId is required')
     const payloadHash = hashPayload({
+      selector: input.templateId !== undefined ? 'templateId' : 'inline',
       templateId: template.id,
       templateRevision: template.revision,
+      inlineTemplate: input.template !== undefined ? template : null,
       expectedRevision: input.expectedRevision,
       planDigest: input.planDigest,
       participantBindings: input.participantBindings ?? null,

@@ -385,8 +385,13 @@ async function prepareTemplateReadAccess(
   }
   const readable = new Set<ParticipantId>()
   if (principal.subject.participantId) readable.add(principal.subject.participantId)
+  const candidateParticipantIds = new Set<ParticipantId>(Object.values(input.participantBindings ?? {}))
+  for (const role of template.roles) {
+    if (role.roleKey === 'owner') continue
+    candidateParticipantIds.add(role.defaultParticipantId ?? `tpl:${template.id}:${role.roleKey}`)
+  }
   const relations = state.repository.listRelations({ kind: 'memberOf' })
-  for (const pid of Object.values(input.participantBindings ?? {})) {
+  for (const pid of candidateParticipantIds) {
     if (readable.has(pid)) continue
     const memberScopes = relations.filter(r => r.from === pid).map(r => r.scopeId)
     const checkScopes = memberScopes.length > 0 ? memberScopes : [DEFAULT_PERSONAL_SCOPE_ID]
