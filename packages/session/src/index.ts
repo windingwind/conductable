@@ -5,9 +5,10 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY } from '@conductable/api-v1/access'
-import { SESSION_SERVICE_KEY } from '@conductable/api-v1/session'
+import { RECOVERY_GATE_SERVICE_KEY, SESSION_SERVICE_KEY } from '@conductable/api-v1/session'
 import { createAccessService } from './access/access-service.js'
 import { FileOwnerSecretStore, InMemoryOwnerSecretStore, type OwnerSecretStore } from './access/owner-secret.js'
+import { createRecoveryGate, type RecoveryGateRuntime } from './domain/recovery-gate.js'
 import {
   resolveSessionBackupDir,
   resolveSessionDbPath,
@@ -27,6 +28,8 @@ export interface SessionPluginConfig {
   readonly backupDir?: string
   /** SQLite journal mode; defaults to `'WAL'`. */
   readonly journalMode?: SessionJournalMode
+  /** Optional externally constructed recovery gate runtime (ADR-0012); defaults to a fresh instance. */
+  readonly recoveryGate?: RecoveryGateRuntime
 }
 
 const SAFE_PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -61,12 +64,31 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
   try {
     const access = createAccessService({ ownerSecretStore: resolveOwnerSecretStore(ctx) })
     const session = createSessionRegistry({ repository, ...(logger ? { logger } : {}) })
+    const ownsGate = config?.recoveryGate === undefined
+    const recoveryGate = config?.recoveryGate ?? createRecoveryGate()
+    if (ownsGate) {
+      // Default single-plugin activation advances session-owned stages 1-4 in strict order so
+      // downstream Stage 5 (`@conductable/messaging`) still traverses `waitFor('native-snapshot-reconcile')`
+      // without deadlocking profiles that do not yet mount an external Wave-2 boot coordinator.
+      const defaultOwner = recoveryGate.registerOwner('conductable-session', [
+        'migration-backup',
+        'identity-grants',
+        'provider-register-fence',
+        'native-snapshot-reconcile',
+      ])
+      for (const stage of defaultOwner.stages) {
+        defaultOwner.start(stage)
+        defaultOwner.complete(stage, 'ready')
+      }
+    }
     const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
 
     ctx.provide(ACCESS_SERVICE_KEY, access)
     ctx.provide(SESSION_SERVICE_KEY, session)
+    ctx.provide(RECOVERY_GATE_SERVICE_KEY, recoveryGate.observer)
     ctx.effect(() => () => {
       disposeView()
+      if (ownsGate) recoveryGate.dispose()
       session.dispose()
       access.dispose()
     })
@@ -86,6 +108,12 @@ export {
   InMemoryOwnerSecretStore,
   type OwnerSecretStore,
 } from './access/owner-secret.js'
+export {
+  createRecoveryGate,
+  type RecoveryGateRuntime,
+  type RecoveryOwnerOutcome,
+  type RecoveryStageReporterHandle,
+} from './domain/recovery-gate.js'
 export {
   SESSION_STARTUP_PHASES,
   SessionStartupGate,
