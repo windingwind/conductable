@@ -2,15 +2,20 @@
 /**
  * CLI entrypoint for `tools/merge-pr` (PROCESS.md §§4–6 guarded merge train).
  *
- * Usage:
+ * Single-PR mode:
  *   node tools/merge-pr/cli.mjs <N> [--dry-run] [--coordinator] [--confirm-needs-resolved] [--base integration/m2] [--repo windingwind/conductable] [--ci-timeout-min 45] [--lock-dir <path>]
+ *
+ * Batched merge-train mode (combines queued PRs onto `train/<batch-id>`, tests once, bisects on red):
+ *   node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--dry-run] [--coordinator] [--confirm-needs-resolved] [--repo windingwind/conductable] [--ci-timeout-min 45] [--lock-dir <path>]
  */
 import { resolve } from 'node:path'
+import { runBatchMergeTrain } from './batch.mjs'
 import { DEFAULT_TRAIN_LOCK_DIR, runMergePr } from './index.mjs'
 
 /** @param {readonly string[]} argv */
 function parseArgs(argv) {
-  let prNumber = null
+  const prNumbers = []
+  let batch = false
   let dryRun = false
   let coordinator = false
   let confirmNeedsResolved = false
@@ -22,7 +27,9 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (arg === '--dry-run') {
+    if (arg === '--batch') {
+      batch = true
+    } else if (arg === '--dry-run') {
       dryRun = true
     } else if (arg === '--coordinator') {
       coordinator = true
@@ -51,25 +58,38 @@ function parseArgs(argv) {
       }
       lockTimeoutMs = Math.round(mins * 60_000)
       i += 1
-    } else if (/^\d+$/.test(arg ?? '') && prNumber === null) {
-      prNumber = Number(arg)
+    } else if (/^\d+$/.test(arg ?? '')) {
+      prNumbers.push(Number(arg))
     } else {
       throw new RangeError(`Unknown argument: ${arg}`)
     }
   }
 
-  if (prNumber === null || !Number.isInteger(prNumber) || prNumber <= 0) {
+  if (!batch && (prNumbers.length !== 1 || !Number.isInteger(prNumbers[0]) || prNumbers[0] <= 0)) {
     throw new RangeError(
-      'Usage: node tools/merge-pr/cli.mjs <PR-number> [--dry-run] [--coordinator] [--confirm-needs-resolved] [--base <branch>] [--repo <owner/repo>] [--ci-timeout-min <minutes>]',
+      'Usage: node tools/merge-pr/cli.mjs <PR-number> [--dry-run] [--coordinator] [--confirm-needs-resolved] [--ci-timeout-min <minutes>]\n' +
+        '       node tools/merge-pr/cli.mjs --batch [PR1 PR2 ...] [--dry-run] [--coordinator] [--ci-timeout-min <minutes>]',
     )
   }
 
-  return { prNumber, dryRun, coordinator, confirmNeedsResolved, repo, baseBranch, lockDir, ciTimeoutMs, lockTimeoutMs }
+  return {
+    batch,
+    prNumber: prNumbers[0] ?? null,
+    prNumbers,
+    dryRun,
+    coordinator,
+    confirmNeedsResolved,
+    repo,
+    baseBranch,
+    lockDir,
+    ciTimeoutMs,
+    lockTimeoutMs,
+  }
 }
 
 try {
   const opts = parseArgs(process.argv.slice(2))
-  const result = await runMergePr(opts)
+  const result = opts.batch ? await runBatchMergeTrain(opts) : await runMergePr(opts)
   if (result.ok) {
     process.stdout.write(`${result.message}\n`)
     process.exit(0)

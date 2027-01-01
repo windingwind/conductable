@@ -144,10 +144,13 @@ export function hasUnresolvedNeed(pr) {
 
 /**
  * Evaluates PR status checks, separating terminal failures from still-pending checks.
+ * Per #73, a PR-level `host` check that was `SKIPPED` counts as satisfied when
+ * `allowSkippedHost` is true (default); a red or pending `host` check never passes.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @param {{ allowSkippedHost?: boolean }} [opts]
  * @returns {{ ok: boolean, missing: string[], failed: string[], pending: string[], failing: string[] }}
  */
-export function evaluateChecks(checks) {
+export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
   const succeeded = new Set()
   const failed = []
   const pending = []
@@ -161,6 +164,10 @@ export function evaluateChecks(checks) {
       continue
     }
     if (outcome === 'SKIPPED' && name === 'main-via-pr') continue
+    if (allowSkippedHost && outcome === 'SKIPPED' && name === 'host') {
+      succeeded.add(name)
+      continue
+    }
     if ((!conclusion && PENDING_CHECK_OUTCOMES.has(status)) || PENDING_CHECK_OUTCOMES.has(outcome)) {
       pending.push(`${name}:${outcome || 'PENDING'}`)
     } else {
@@ -550,7 +557,7 @@ export function createLiveAdapter({ repo, baseBranch }) {
  *   confirmNeedsResolved: boolean,
  * }} ctx
  */
-function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved }) {
+export function checkStaticGuards({ pr, prNumber, baseBranch, coordinator, confirmNeedsResolved }) {
   if (String(pr.state ?? '').toUpperCase() !== 'OPEN') {
     return { ok: false, action: /** @type {const} */ ('refused'), message: `PR #${prNumber} is ${pr.state}, not OPEN` }
   }
