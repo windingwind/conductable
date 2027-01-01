@@ -709,8 +709,8 @@ process.exit(1)
         )
       }
 
-      // COMP-01..03: COMP-01 NOT_VERIFIED (with devRoundTripStatus=PASS), COMP-02 wave-2 + supplementary browser safety,
-      // COMP-03 host-only negative control -> MUST stay M2: NOT_VERIFIED (missing apiRangeRefused)
+      // COMP-01..03: COMP-01 frozen-consumer is NOT_VERIFIED (devRoundTripStatus=PASS),
+      // COMP-03 has full host support matrix proof -> COMP-01 MUST be M2: PASS while COMP-03 stays M2: NOT_VERIFIED
       writeM('COMP-01', '2027-01-01T19-33-50Z', {
         status: 'NOT_VERIFIED',
         actual: { devRoundTripStatus: 'PASS', frozenBaselinePresent: false },
@@ -718,7 +718,12 @@ process.exit(1)
       })
       writeM('COMP-02', '2027-01-01T19-33-51Z', { notes: 'Browser safety passed.' })
       writeM('COMP-03', '2027-01-01T19-33-48Z', {
-        actual: { passedCases: 15, dshCliChecked: true },
+        actual: {
+          passedCases: 15,
+          dshCliChecked: true,
+          detectedDshCliVersion: '0.4.1-alpha.1',
+          detectedCordisVersion: '4.3.1-alpha.1',
+        },
         notes: 'Host support matrix passed.',
       })
 
@@ -737,9 +742,33 @@ process.exit(1)
       writeM('PROV-01', '2027-01-01T19-30-00Z', { status: 'FAIL', mode: 'real', command: 'pnpm test:smoke:dsh', notes: 'first attempt failed' })
       writeM('PROV-01', '2027-01-01T19-35-00Z', { status: 'PASS', mode: 'real', command: 'pnpm test:smoke:dsh', notes: 'retry passed' })
 
-      // PROV-02: clean real PASS with companion runs -> M2: PASS
-      writeM('PROV-02', '2027-01-01T19-35-42Z', { mode: 'real', command: 'pnpm test:smoke:codex' })
-      writeM('PROV-02', '2027-01-01T19-40-25Z-l3-approval-binding', { mode: 'real', command: 'pnpm test:probes' })
+      // PROV-02: complete real PASS set (smoke + approval probe) -> M2: PASS
+      writeM('PROV-02', '2027-01-01T19-35-42Z', {
+        mode: 'real',
+        command: 'pnpm test:smoke:codex',
+        actual: {
+          createAccepted: true,
+          sendAccepted: true,
+          nativeIdPreserved: true,
+          detachAccepted: true,
+          resumeAccepted: true,
+          interruptAccepted: true,
+          interruptOutcome: 'interrupted',
+          approvalRoundTripAccepted: true,
+          approvedToolCalls: 1,
+          historyEntriesCount: 7,
+        },
+      })
+      writeM('PROV-02', '2027-01-01T19-40-25Z-l3-approval-binding', {
+        mode: 'real',
+        command: 'pnpm test:probes',
+        actual: {
+          digestMismatchRejected: true,
+          exactApprovalAccepted: true,
+          sideEffectsBeforeApproval: 0,
+          approvedDeliveries: 1,
+        },
+      })
 
       // PROV-03: lone manifest with ONLY { deferExercised: true } -> MUST stay M2: NOT_VERIFIED (missing smoke/interrupt/resume/approval/restart/memory)
       writeM('PROV-03', '2027-01-01T19-36-08Z', { mode: 'real', command: 'pnpm test:smoke:claude', actual: { deferExercised: true } })
@@ -763,11 +792,20 @@ process.exit(1)
         command: 'pnpm test:host',
         notes: 'Verified offline SQLite backup before restart.',
       })
-      // REC-02: missing backup/crashPoints/deterministicNoResend -> M2: NOT_VERIFIED with derived proven/missing
+      // REC-02: duplicate externalDeliveries=2 MUST fail IN_DOUBT no-blind-resend even when backup/crashPoints/deterministicNoResend are true
       writeM('REC-02', '2027-01-01T19-34-55Z', {
         mode: 'scripted',
         command: 'pnpm test:host',
-        actual: { rotatedEpoch: 2, staleApprovalStatus: 'rejected', deliveryStateBoot2: 'IN_DOUBT', gatedSideEffects: 0 },
+        actual: {
+          rotatedEpoch: 2,
+          staleApprovalStatus: 'rejected',
+          deliveryStateBoot2: 'IN_DOUBT',
+          gatedSideEffects: 0,
+          externalDeliveries: 2,
+          preMigrationBackup: true,
+          crashPoints: 3,
+          deterministicNoResend: true,
+        },
       })
 
       const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
@@ -779,14 +817,14 @@ process.exit(1)
       assert.match(res.markdown, /zero same-commit `FAIL` runs/)
 
       // B1 rows & partial-evidence negative controls (derived proven/missing)
-      assert.match(res.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| proven: epoch rotation and stale approval rejection, IN_DOUBT side-effect count on SIGKILL crash; missing: pre-migration SQLite backup, multiple crash points, non-sleep no-blind-resend proof \|/)
+      assert.match(res.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| proven: epoch rotation and stale approval rejection, pre-migration SQLite backup, multiple crash points, non-sleep no-blind-resend proof; missing: IN_DOUBT side-effect count on SIGKILL crash \|/)
       assert.match(res.markdown, /\| `PROV-03` \| .* \| `M2: NOT_VERIFIED` \| proven: defer\/resume \(expires in M2 per T-L3-04\); missing: native session smoke \(config \+ tools\), interrupt, detach\/resume, native approval round trip, reserved-to-created restart, memory recall after restart \|/)
       assert.match(res.markdown, /\| `MSG-02` \| .* \| `M2: NOT_VERIFIED` \| proven: cooldown, hop limit; missing: IN_DOUBT parking on lost receipt, per-member batch settlement, bounded reconciliation with failure isolation, budget \|/)
       assert.match(res.markdown, /\| `AUTH-01` \| .* \| `M2: NOT_VERIFIED` \| manifest mode "fake" at c3054d7 is not in accepted modes \[deterministic\] for AUTH-01 \|/)
       assert.match(res.markdown, /\| `REC-01` \| .* \| `M2: NOT_VERIFIED` \| Verified test-harness SQLite file copy \(product backup path unverified\) before restart\. \|/)
 
-      // COMP-01..03 reverted to spec p.36; COMP-03 host-only stays NOT_VERIFIED; supplementary rows separated cleanly
-      assert.match(res.markdown, /Host support matrix and api-v1 public\/browser consumer compatibility gate \| `COMP-01` \| .* \| `M2: NOT_VERIFIED` \|/)
+      // COMP-01 passes from host support matrix proof (COMP-03) independently of frozen status; COMP-03 host-only stays NOT_VERIFIED
+      assert.match(res.markdown, /Host support matrix and api-v1 public\/browser consumer compatibility gate \| `COMP-01` \| .*COMP-03.* \| `M2: PASS` \|/)
       assert.match(res.markdown, /Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .* \| `Out of M2 scope \(wave 2\)` \|/)
       assert.match(res.markdown, /API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .* \| `M2: NOT_VERIFIED` \| proven: none; missing: incompatible apiRange negotiation refusal/)
       assert.doesNotMatch(res.markdown, /session\.contract\.test\.ts/)
@@ -805,10 +843,67 @@ process.exit(1)
       assert.match(res.markdown, /\| `MSG-01` \| .* \| `M2: NOT_VERIFIED` \| evidence manifest recorded dirty working tree \(gitDirty=true\)/)
       assert.match(res.markdown, /\| `MSG-03` \| .* \| `M2: NOT_VERIFIED` \| evidence manifest missing clean-tree attestation \(gitDirty!==false\)/)
 
-      // PASS count = PROV-02, ORG-01, ORG-02, ORG-03 (4 total; COMP-02/01 supplementary are NOT counted)
-      assert.equal(res.counts.PASS, 4)
+      // PASS count = PROV-02, ORG-01, ORG-02, ORG-03, COMP-01 (5 total; COMP-02/01 supplementary are NOT counted)
+      assert.equal(res.counts.PASS, 5)
       assert.equal(res.counts.OUT_OF_M2_SCOPE, 1)
       assert.doesNotMatch(res.markdown, /outside L5 ownership/i)
+
+      // Reverse-direction negative controls:
+      // (a) COMP-01 with frozen PASS + COMP-02 PASS + COMP-03 {apiRangeRefused:true} ONLY (no host matrix) -> COMP-01 NOT_VERIFIED, COMP-03 PASS
+      // (b) PROV-02 with isolated l3-interrupt-resume probe only -> PROV-02 NOT_VERIFIED
+      // (c) REC-02 with missing externalDeliveries -> REC-02 NOT_VERIFIED
+      const evNeg = join(tmp, 'artifacts/evidence-neg')
+      const writeNeg = (testId, runId, extra) => {
+        mkdirSync(join(evNeg, testId, runId), { recursive: true })
+        writeFileSync(
+          join(evNeg, testId, runId, 'manifest.json'),
+          JSON.stringify({
+            requirement: 'R07',
+            test: testId,
+            status: 'PASS',
+            mode: 'deterministic',
+            command: 'corepack pnpm test:compat',
+            conductableCommit: sha,
+            gitDirty: false,
+            versions: { node: '24.21.0' },
+            ...extra,
+          }),
+        )
+      }
+      writeNeg('COMP-01', '2027-01-01T19-33-50Z', { actual: { devRoundTripStatus: 'PASS' } })
+      writeNeg('COMP-02', '2027-01-01T19-33-51Z', { actual: { browserSafe: true } })
+      writeNeg('COMP-03', '2027-01-01T19-33-48Z', { actual: { apiRangeRefused: true } })
+      writeNeg('PROV-02', '2027-01-01T19-40-43Z-l3-interrupt-resume', {
+        requirement: 'R01',
+        mode: 'real',
+        command: 'pnpm test:probes tests/probes/codex/l3-interrupt-resume.test.ts',
+        actual: {
+          createAccepted: true,
+          detachAccepted: true,
+          resumeAccepted: true,
+          interruptAccepted: true,
+          interruptOutcome: 'interrupted',
+        },
+      })
+      writeNeg('REC-02', '2027-01-01T19-34-55Z', {
+        requirement: 'R08',
+        mode: 'scripted',
+        command: 'pnpm test:host',
+        actual: {
+          rotatedEpoch: 2,
+          staleApprovalStatus: 'rejected',
+          deliveryStateBoot2: 'IN_DOUBT',
+          gatedSideEffects: 0,
+          preMigrationBackup: true,
+          crashPoints: 3,
+          deterministicNoResend: true,
+        },
+      })
+      const negRes = generateM2Evidence({ repoRoot: tmp, evidenceDir: evNeg, candidateSha: sha })
+      assert.match(negRes.markdown, /\| `COMP-01` \| .* \| `M2: NOT_VERIFIED` \| proven: none; missing: host support matrix alignment/)
+      assert.match(negRes.markdown, /\| `COMP-03` \| .* \| `M2: PASS` \|/)
+      assert.match(negRes.markdown, /\| `PROV-02` \| .* \| `M2: NOT_VERIFIED` \| proven: session lifecycle \(create, detach\/resume, interrupt\); missing: active tool communications, approval round trip, native session history\/restart persistence \|/)
+      assert.match(negRes.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| .*missing: IN_DOUBT side-effect count on SIGKILL crash \|/)
 
       // Major 3 canary: local path in versions.sdk MUST fail public-safety validation on evidence-index.md
       writeM('ORG-02', '2027-01-01T19-33-59Z', {
@@ -820,8 +915,39 @@ process.exit(1)
         /Public-safety check failed for docs\/delivery\/evidence-index\.md/,
       )
 
-      // Major 5: tools/ic-build changes MUST NOT be treated as delivery-only reuse
+      // Live-adapter rename-bypass regression (Codex3 Major 1):
+      // git mv scripts/run-suite.mjs docs/delivery/old.mjs MUST NOT carry evidence across the removal,
+      // while a pure docs/delivery/ edit DOES carry evidence.
       const { collectAcceptedCandidateShas } = await import('./index.mjs')
+      const renameTmp = mkdtempSync(join(tmpdir(), 'ic-build-rename-bypass-'))
+      try {
+        runGit(['init', '-b', 'main'], renameTmp)
+        mkdirSync(join(renameTmp, 'scripts'), { recursive: true })
+        mkdirSync(join(renameTmp, 'docs/delivery'), { recursive: true })
+        writeFileSync(join(renameTmp, 'scripts/run-suite.mjs'), '// code\n')
+        writeFileSync(join(renameTmp, 'docs/delivery/M2-evidence.md'), 'v1\n')
+        runGit(['add', '.'], renameTmp)
+        runGit(['commit', '-m', 'init'], renameTmp)
+        const baseSha = runGit(['rev-parse', 'HEAD'], renameTmp)
+
+        // Positive control: pure docs/delivery edit carries baseSha
+        writeFileSync(join(renameTmp, 'docs/delivery/M2-evidence.md'), 'v2\n')
+        runGit(['add', 'docs/delivery/M2-evidence.md'], renameTmp)
+        runGit(['commit', '-m', 'docs: refresh M2-evidence'], renameTmp)
+        const docOnlySha = runGit(['rev-parse', 'HEAD'], renameTmp)
+        const liveRenameAdapter = createLiveIcAdapter({ repo: 'windingwind/conductable', repoRoot: renameTmp })
+        assert.deepEqual(collectAcceptedCandidateShas(liveRenameAdapter, docOnlySha), [docOnlySha, baseSha])
+
+        // Negative control: git mv from scripts/ into docs/delivery/ MUST stop at renameSha
+        runGit(['mv', 'scripts/run-suite.mjs', 'docs/delivery/old.mjs'], renameTmp)
+        runGit(['commit', '-m', 'chore: move script into docs/delivery'], renameTmp)
+        const renameSha = runGit(['rev-parse', 'HEAD'], renameTmp)
+        assert.deepEqual(collectAcceptedCandidateShas(liveRenameAdapter, renameSha), [renameSha])
+      } finally {
+        rmSync(renameTmp, { recursive: true, force: true })
+      }
+
+      // Major 5: tools/ic-build changes MUST NOT be treated as delivery-only reuse
       const mockAdapter = {
         getParents: (s) => (s === 'head2' ? ['head1'] : s === 'head1' ? ['base0'] : []),
         listChangedFiles: (from, to) =>

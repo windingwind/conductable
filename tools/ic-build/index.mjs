@@ -104,6 +104,59 @@ export const ACCEPTANCE_TEST_META = {
     scope: 'm2',
     allowedModes: REAL_MODES,
     defaultReason: 'isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'session lifecycle (create, detach/resume, interrupt)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.createAccepted === true &&
+                a?.detachAccepted === true &&
+                a?.resumeAccepted === true &&
+                a?.interruptAccepted === true &&
+                a?.interruptOutcome === 'interrupted'
+              )
+            },
+          },
+          {
+            label: 'active tool communications',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (Number(a?.approvedToolCalls) >= 1 && a?.sendAccepted === true) ||
+                (a?.exactApprovalAccepted === true && Number(a?.approvedDeliveries) >= 1)
+              )
+            },
+          },
+          {
+            label: 'approval round trip',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.approvalRoundTripAccepted === true ||
+                (a?.digestMismatchRejected === true &&
+                  a?.exactApprovalAccepted === true &&
+                  a?.sideEffectsBeforeApproval === 0)
+              )
+            },
+          },
+          {
+            label: 'native session history/restart persistence',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (a?.nativeIdPreserved === true && Number(a?.historyEntriesCount) >= 1) ||
+                (a?.nativeIdPreserved === true &&
+                  a?.recallTurnCompleted === true &&
+                  a?.recalledFactInRecallTurn === true)
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'PROV-03': {
     criterion: 'Real Claude Code provider native config, tools, approvals, defer/resume, and restart',
@@ -328,8 +381,28 @@ export const ACCEPTANCE_TEST_META = {
     command: 'pnpm test:compat',
     scope: 'm2',
     allowedModes: DETERMINISTIC_MODES,
-    additionalTestIds: ['COMP-03', 'COMP-02'],
-    defaultReason: 'pending evidence manifest (L6)',
+    evidenceTestId: 'COMP-03',
+    defaultReason: 'pending host support matrix evidence manifest (L6)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'host support matrix alignment (DSH CLI, Cordis, pnpm, Node, platform)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                Number(a?.passedCases) >= 15 &&
+                a?.dshCliChecked === true &&
+                typeof a?.detectedDshCliVersion === 'string' &&
+                a.detectedDshCliVersion.trim().length > 0 &&
+                typeof a?.detectedCordisVersion === 'string' &&
+                a.detectedCordisVersion.trim().length > 0
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'COMP-02': {
     criterion: 'Frozen RC tarball compatibility without recompilation',
@@ -385,7 +458,11 @@ export const ACCEPTANCE_TEST_META = {
             label: 'IN_DOUBT side-effect count on SIGKILL crash',
             check: (m) => {
               const a = asRecord(m.actual)
-              return a?.deliveryStateBoot2 === 'IN_DOUBT' && a?.gatedSideEffects === 0
+              return (
+                a?.deliveryStateBoot2 === 'IN_DOUBT' &&
+                a?.gatedSideEffects === 0 &&
+                a?.externalDeliveries === 1
+              )
             },
           },
           {
@@ -914,7 +991,8 @@ export function generateM2Evidence({
         continue
       }
 
-      const evidence = byTestId.get(testId)
+      const primaryTestId = typeof meta.evidenceTestId === 'string' ? meta.evidenceTestId : testId
+      const evidence = byTestId.get(primaryTestId)
       const details = evidence
         ? readManifestDetails(evidenceDir, join(evidence.testId, evidence.latestRun, 'manifest.json'))
         : null
@@ -934,7 +1012,7 @@ export function generateM2Evidence({
       if (evidence && evidence.status === 'PASS') {
         const manifestCommit = details?.commit || evidence.commit
         const manifestMode = details?.mode || 'unknown'
-        const failedRuns = listSameCommitFailedRuns(evidenceDir, testId, acceptedShas)
+        const failedRuns = listSameCommitFailedRuns(evidenceDir, primaryTestId, acceptedShas)
         if (!commitsMatchAnyCandidate(manifestCommit, acceptedShas)) {
           note = `evidence commit ${manifestCommit.slice(0, 7) || 'unknown'} does not match candidate (mode=${manifestMode})`
         } else if (details?.gitDirty === true) {
@@ -946,7 +1024,7 @@ export function generateM2Evidence({
         } else if (!allowedModes.includes(manifestMode)) {
           note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} is not in accepted modes [${allowedModes.join(', ')}] for ${testId}`
         } else {
-          const companions = listCompanionPassingRuns(evidenceDir, testId, evidence.latestRun, acceptedShas, allowedModes)
+          const companions = listCompanionPassingRuns(evidenceDir, primaryTestId, evidence.latestRun, acceptedShas, allowedModes)
           const incompleteReason =
             typeof meta.completenessCheck === 'function' ? meta.completenessCheck(details, companions) : null
           if (incompleteReason) {
@@ -1319,12 +1397,9 @@ export function createLiveIcAdapter({ repo, repoRoot }) {
       return res.status === 0 ? res.stdout.trim().split(/\s+/).slice(1) : []
     },
     listChangedFiles(fromSha, toSha) {
-      const res = runGit(['diff', '--name-only', fromSha, toSha], repoRoot)
+      const res = runGit(['diff', '--no-renames', '--name-only', '-z', fromSha, toSha], repoRoot)
       if (res.status !== 0) return null
-      return res.stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean)
+      return res.stdout.split('\0').filter((entry) => entry.length > 0)
     },
     diffStat(fromSha, toSha) {
       const res = runGit(['diff', '--stat', `${fromSha}..${toSha}`], repoRoot)
