@@ -42,6 +42,7 @@ import {
 import type { EndpointRef } from '../../packages/api-v1/src/organization/index.js'
 import {
   FakeTelegramApiClient,
+  TelegramAssertionStore,
   apply as applyTelegramPlugin,
   buildTelegramEndpointRef,
   createTelegramChannelRuntime,
@@ -268,32 +269,43 @@ describe('@conductable/channel-telegram contract (ADR-0013)', () => {
     })
     const unregisterIngress = access.register('ingress', runtime.ingressVerifier)
 
-    // 1. Direct assertion minting is single-use and expires after TTL.
-    const a1 = runtime.mintAssertionForTest('telegram:bot_42:10001')
-    const v1 = await runtime.ingressVerifier.verify({
+    // 1. Direct assertion store is single-use, expires after TTL, and rejects foreign EndpointRefs.
+    const assertionStore = new TelegramAssertionStore({
+      botId: 'bot_42',
+      clock: () => now,
+      ttlMs: 5_000,
+    })
+    const verifier = assertionStore.createVerifier('channel-telegram' as IngressId)
+    expect(() => assertionStore.mint('local:owner')).toThrow()
+    expect(() => assertionStore.mint('telegram:other_bot:10001')).toThrow()
+    expect(() => assertionStore.mint('discord:120000000000000001:980000000000000002')).toThrow()
+
+    const a1 = assertionStore.mint('telegram:bot_42:10001')
+    const v1 = await verifier.verify({
       kind: 'channelIdentity',
-      ingressId: runtime.ingressId,
+      ingressId: 'channel-telegram' as IngressId,
       assertion: a1,
     })
     expect(v1).toEqual({ endpointRef: 'telegram:bot_42:10001' })
     // Replay of consumed assertion returns undefined.
-    const replay = await runtime.ingressVerifier.verify({
+    const replay = await verifier.verify({
       kind: 'channelIdentity',
-      ingressId: runtime.ingressId,
+      ingressId: 'channel-telegram' as IngressId,
       assertion: a1,
     })
     expect(replay).toBeUndefined()
 
     // Expired assertion returns undefined.
-    const a2 = runtime.mintAssertionForTest('telegram:bot_42:10001')
+    const a2 = assertionStore.mint('telegram:bot_42:10001')
     now += 6_000
     expect(
-      await runtime.ingressVerifier.verify({
+      await verifier.verify({
         kind: 'channelIdentity',
-        ingressId: runtime.ingressId,
+        ingressId: 'channel-telegram' as IngressId,
         assertion: a2,
       }),
     ).toBeUndefined()
+    assertionStore.dispose()
 
     // 2. Wrong webhook secret token is rejected.
     const badSecret = await runtime.handleInboundUpdate(

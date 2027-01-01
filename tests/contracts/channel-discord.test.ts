@@ -43,6 +43,7 @@ import {
 } from '../../packages/api-v1/src/messaging/index.js'
 import type { EndpointRef } from '../../packages/api-v1/src/organization/index.js'
 import {
+  DiscordAssertionStore,
   FakeDiscordApiClient,
   apply as applyDiscordPlugin,
   buildDiscordEndpointRef,
@@ -267,6 +268,7 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       }),
     })
 
+    let now = 1_700_000_000_000
     const runtime = createDiscordChannelRuntime({
       appId: '120000000000000001',
       dbPath,
@@ -275,12 +277,29 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
       publicKeyHex: rawPubHex,
       defaultTargetParticipantId: 'p_agent',
       defaultScopeId: 'scope_team',
+      clock: () => now,
       onDecisionCallback: async (_client, input) => {
         decisionCalls.push(input)
         return ok(undefined)
       },
     })
     access.register('ingress', runtime.ingressVerifier)
+
+    // 0. Assertion store rejects foreign EndpointRefs and enforces single-use + TTL.
+    const dcStore = new DiscordAssertionStore({
+      appId: '120000000000000001',
+      clock: () => now,
+      ttlMs: 5_000,
+    })
+    expect(() => dcStore.mint('local:owner')).toThrow()
+    expect(() => dcStore.mint('discord:999999999999999999:980000000000000002')).toThrow()
+    expect(() => dcStore.mint('telegram:bot_42:10001')).toThrow()
+    const dcAssertion = dcStore.mint('discord:120000000000000001:980000000000000002')
+    expect(dcStore.consume(dcAssertion)).toEqual({
+      endpointRef: 'discord:120000000000000001:980000000000000002',
+    })
+    expect(dcStore.consume(dcAssertion)).toBeUndefined()
+    dcStore.dispose()
 
     // 1. Bot-authored message rejected.
     const botRes = await runtime.handleInboundEvent({
@@ -335,44 +354,92 @@ describe('@conductable/channel-discord contract (ADR-0013)', () => {
     expect(sentMessages).toHaveLength(1)
 
     // 5. Webhook component interaction with invalid signature is rejected.
-    const rawBody = JSON.stringify({ id: 'int_99' })
-    const ts = '1700000000'
+    const customIdPayload = JSON.stringify({
+      decisionId: 'dec_2',
+      revision: 1,
+      actionDigest: 'sha256:def',
+      action: 'deny',
+      reason: 'not approved',
+    })
+    const fullSignedBody = JSON.stringify({
+      id: 'int_99',
+      member: { user: { id: '980000000000000002', bot: false } },
+      data: { custom_id: customIdPayload },
+      channel_id: 'ch_admin_guild',
+      guild_id: 'guild_admin',
+    })
+    const ts = String(Math.floor(now / 1000))
     const badSigRes = await runtime.handleInboundEvent(
       {
         kind: 'interaction',
         interactionId: 'int_99',
+        channelId: 'ch_admin_guild',
+        guildId: 'guild_admin',
         user: { id: '980000000000000002', bot: false },
-        customId: JSON.stringify({
-          decisionId: 'dec_2',
-          revision: 1,
-          actionDigest: 'sha256:def',
-          action: 'deny',
-          reason: 'not approved',
-        }),
+        customId: customIdPayload,
       },
-      { webhookSignature: { timestamp: ts, rawBody, signatureHex: '00'.repeat(64) } },
+      { webhookSignature: { timestamp: ts, rawBody: fullSignedBody, signatureHex: '00'.repeat(64) } },
     )
     expect(badSigRes.kind).toBe('rejected')
     if (badSigRes.kind === 'rejected') {
       expect(badSigRes.code).toBe('FORBIDDEN')
     }
 
-    // 6. Valid Ed25519 signature dispatches decision callback.
-    const validSig = sign(null, Buffer.from(ts + rawBody, 'utf8'), privateKey).toString('hex')
-    const okIntRes = await runtime.handleInboundEvent(
+    // 5b. Valid Ed25519 signature paired with mismatched caller-supplied event fields is rejected.
+    const validSig = sign(null, Buffer.from(ts + fullSignedBody, 'utf8'), privateKey).toString('hex')
+    const mismatchedRes = await runtime.handleInboundEvent(
       {
         kind: 'interaction',
         interactionId: 'int_99',
-        user: { id: '980000000000000002', bot: false },
+        channelId: 'ch_admin_guild',
+        guildId: 'guild_admin',
+        user: { id: '770000000000000099', bot: false },
         customId: JSON.stringify({
           decisionId: 'dec_2',
           revision: 1,
           actionDigest: 'sha256:def',
-          action: 'deny',
-          reason: 'not approved',
+          action: 'approve',
         }),
       },
-      { webhookSignature: { timestamp: ts, rawBody, signatureHex: validSig } },
+      { webhookSignature: { timestamp: ts, rawBody: fullSignedBody, signatureHex: validSig } },
+    )
+    expect(mismatchedRes.kind).toBe('rejected')
+    if (mismatchedRes.kind === 'rejected') {
+      expect(mismatchedRes.code).toBe('FORBIDDEN')
+    }
+    expect(decisionCalls).toHaveLength(0)
+
+    // 5c. Valid Ed25519 signature with a stale timestamp (> 5 minutes old) is rejected.
+    const staleTs = String(Math.floor(now / 1000) - 600)
+    const staleSig = sign(null, Buffer.from(staleTs + fullSignedBody, 'utf8'), privateKey).toString('hex')
+    const staleRes = await runtime.handleInboundEvent(
+      {
+        kind: 'interaction',
+        interactionId: 'int_99',
+        channelId: 'ch_admin_guild',
+        guildId: 'guild_admin',
+        user: { id: '980000000000000002', bot: false },
+        customId: customIdPayload,
+      },
+      { webhookSignature: { timestamp: staleTs, rawBody: fullSignedBody, signatureHex: staleSig } },
+    )
+    expect(staleRes.kind).toBe('rejected')
+    if (staleRes.kind === 'rejected') {
+      expect(staleRes.code).toBe('FORBIDDEN')
+    }
+    expect(decisionCalls).toHaveLength(0)
+
+    // 6. Valid Ed25519 signature over full interaction JSON with fresh timestamp dispatches decision callback.
+    const okIntRes = await runtime.handleInboundEvent(
+      {
+        kind: 'interaction',
+        interactionId: 'int_99',
+        channelId: 'ch_admin_guild',
+        guildId: 'guild_admin',
+        user: { id: '980000000000000002', bot: false },
+        customId: customIdPayload,
+      },
+      { webhookSignature: { timestamp: ts, rawBody: fullSignedBody, signatureHex: validSig } },
     )
     expect(okIntRes.kind).toBe('dispatched')
     expect(decisionCalls).toEqual([

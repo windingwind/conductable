@@ -101,6 +101,8 @@ export interface DiscordChannelRuntimeOptions {
   readonly ingressId?: IngressId
   /** Hex-encoded 32-byte Discord Ed25519 public key for webhook interaction verification. */
   readonly publicKeyHex?: string
+  /** Maximum allowed webhook signature timestamp skew in seconds (defaults to 300 = ±5 minutes). */
+  readonly maxTimestampSkewSeconds?: number
   /** Optional bot token value registered solely for redaction scrubbing in errors/receipts/SQLite. */
   readonly botTokenForRedaction?: string
   readonly defaultTargetParticipantId?: ParticipantId
@@ -120,12 +122,65 @@ export interface DiscordChannelRuntime {
   readonly transport: EndpointTransportV1
   handleInboundEvent(event: DiscordInboundEvent, meta?: DiscordInboundMeta): Promise<DiscordInboundOutcome>
   getLastSequence(): number | undefined
-  /** Mint a single-use assertion directly (for contract/e2e testing of assertion lifecycle). */
-  mintAssertionForTest(endpointRef: EndpointRef): string
   dispose(): void
 }
 
 const GENERIC_AUTH_REFUSAL = 'Access denied.'
+const DEFAULT_MAX_TIMESTAMP_SKEW_SECONDS = 300
+
+interface VerifiedDiscordWebhookInteraction {
+  readonly interactionId: string
+  readonly user: DiscordUser
+  readonly customId: string
+  readonly channelId?: string
+  readonly guildId?: string
+}
+
+function parseVerifiedWebhookInteraction(rawBody: string): VerifiedDiscordWebhookInteraction | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawBody)
+  } catch {
+    // Fail closed on malformed JSON webhook body.
+    return undefined
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const rec = parsed as Record<string, unknown>
+  const interactionId = rec['id']
+  if (typeof interactionId !== 'string' || interactionId.length === 0) return undefined
+
+  const member = rec['member']
+  const memberUser =
+    member && typeof member === 'object' && !Array.isArray(member)
+      ? (member as Record<string, unknown>)['user']
+      : undefined
+  const rawUser = memberUser ?? rec['user']
+  if (!rawUser || typeof rawUser !== 'object' || Array.isArray(rawUser)) return undefined
+  const userRec = rawUser as Record<string, unknown>
+  if (typeof userRec['id'] !== 'string' || userRec['id'].length === 0) return undefined
+  if (userRec['bot'] !== undefined && typeof userRec['bot'] !== 'boolean') return undefined
+
+  const data = rec['data']
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return undefined
+  const customId = (data as Record<string, unknown>)['custom_id']
+  if (typeof customId !== 'string' || customId.length === 0) return undefined
+
+  const channelId = rec['channel_id']
+  const guildId = rec['guild_id']
+  if (channelId !== undefined && typeof channelId !== 'string') return undefined
+  if (guildId !== undefined && typeof guildId !== 'string') return undefined
+
+  return {
+    interactionId,
+    user: {
+      id: userRec['id'],
+      ...(userRec['bot'] !== undefined ? { bot: userRec['bot'] } : {}),
+    },
+    customId,
+    ...(channelId !== undefined ? { channelId } : {}),
+    ...(guildId !== undefined ? { guildId } : {}),
+  }
+}
 
 function renderMessageText(message: MessageRecordV1): string {
   const parts: string[] = []
@@ -180,9 +235,11 @@ export function createDiscordChannelRuntime(
   const clock = options.clock ?? (() => Date.now())
   const store = new DiscordChannelStore(options.dbPath)
   const assertions = new DiscordAssertionStore({
+    appId: options.appId,
     clock,
     ...(options.assertionTtlMs !== undefined ? { ttlMs: options.assertionTtlMs } : {}),
   })
+  const maxSkewSeconds = options.maxTimestampSkewSeconds ?? DEFAULT_MAX_TIMESTAMP_SKEW_SECONDS
   const ingressVerifier = assertions.createVerifier(ingressId)
   const secretsToRedact = options.botTokenForRedaction ? [options.botTokenForRedaction] : []
   const scrub = (text: string) => redactDiscordSecrets(text, secretsToRedact)
@@ -297,10 +354,31 @@ export function createDiscordChannelRuntime(
     event: DiscordInboundEvent,
     meta?: DiscordInboundMeta,
   ): Promise<DiscordInboundOutcome> {
+    let effectiveInteractionId = event.kind === 'interaction' ? event.interactionId : undefined
+    let effectiveSender = event.kind === 'interaction' ? event.user : event.author
+    let effectiveCustomId = event.kind === 'interaction' ? event.customId : undefined
+
     if (event.kind === 'interaction' && options.publicKeyHex !== undefined) {
       const sig = meta?.webhookSignature
+      if (!sig) {
+        return {
+          kind: 'rejected',
+          code: 'FORBIDDEN',
+          externalNotice: GENERIC_AUTH_REFUSAL,
+          message: 'missing Discord Ed25519 interaction signature',
+        }
+      }
+      const tsSec = Number(sig.timestamp)
+      const nowSec = Math.floor(clock() / 1000)
+      if (!Number.isInteger(tsSec) || Math.abs(nowSec - tsSec) > maxSkewSeconds) {
+        return {
+          kind: 'rejected',
+          code: 'FORBIDDEN',
+          externalNotice: GENERIC_AUTH_REFUSAL,
+          message: 'Discord interaction signature timestamp outside freshness window',
+        }
+      }
       if (
-        !sig ||
         !verifyDiscordSignature({
           publicKeyHex: options.publicKeyHex,
           timestamp: sig.timestamp,
@@ -312,21 +390,52 @@ export function createDiscordChannelRuntime(
           kind: 'rejected',
           code: 'FORBIDDEN',
           externalNotice: GENERIC_AUTH_REFUSAL,
-          message: 'invalid or missing Discord Ed25519 interaction signature',
+          message: 'invalid Discord Ed25519 interaction signature',
         }
       }
+      const verified = parseVerifiedWebhookInteraction(sig.rawBody)
+      if (!verified) {
+        return {
+          kind: 'rejected',
+          code: 'FORBIDDEN',
+          externalNotice: GENERIC_AUTH_REFUSAL,
+          message: 'signed Discord interaction rawBody is missing required identity or custom_id fields',
+        }
+      }
+      const callerBot = Boolean(event.user?.bot)
+      const verifiedBot = Boolean(verified.user.bot)
+      if (
+        event.interactionId !== verified.interactionId ||
+        event.user?.id !== verified.user.id ||
+        callerBot !== verifiedBot ||
+        event.customId !== verified.customId ||
+        (event.channelId !== undefined && event.channelId !== verified.channelId) ||
+        (event.guildId !== undefined && event.guildId !== verified.guildId)
+      ) {
+        return {
+          kind: 'rejected',
+          code: 'FORBIDDEN',
+          externalNotice: GENERIC_AUTH_REFUSAL,
+          message: 'caller-supplied Discord interaction fields do not match signed rawBody',
+        }
+      }
+      effectiveInteractionId = verified.interactionId
+      effectiveSender = verified.user
+      effectiveCustomId = verified.customId
     }
 
-    const eventId = event.kind === 'interaction' ? `int:${event.interactionId}` : `msg:${event.messageId}`
+    const eventId =
+      event.kind === 'interaction' ? `int:${effectiveInteractionId!}` : `msg:${event.messageId}`
     const requestId =
-      event.kind === 'interaction' ? `ch:dc:int:${event.interactionId}` : `ch:dc:${event.messageId}`
+      event.kind === 'interaction'
+        ? `ch:dc:int:${effectiveInteractionId!}`
+        : `ch:dc:${event.messageId}`
 
     if (store.hasInboundEvent(eventId)) {
       return { kind: 'duplicate', eventId }
     }
 
-    const sender = event.kind === 'interaction' ? event.user : event.author
-    if (!sender || sender.bot) {
+    if (!effectiveSender || effectiveSender.bot) {
       return {
         kind: 'rejected',
         code: 'FORBIDDEN',
@@ -337,7 +446,7 @@ export function createDiscordChannelRuntime(
 
     let endpointRef: EndpointRef
     try {
-      endpointRef = buildDiscordEndpointRef(options.appId, sender.id)
+      endpointRef = buildDiscordEndpointRef(options.appId, effectiveSender.id)
     } catch (err) {
       return {
         kind: 'rejected',
@@ -385,7 +494,7 @@ export function createDiscordChannelRuntime(
     }
 
     if (event.kind === 'interaction') {
-      const parsed = parseDecisionCustomId(requestId, event.customId)
+      const parsed = parseDecisionCustomId(requestId, effectiveCustomId!)
       if (!parsed) {
         return {
           kind: 'rejected',
@@ -461,9 +570,6 @@ export function createDiscordChannelRuntime(
     getLastSequence(): number | undefined {
       const val = store.getCursor('last_sequence')
       return val === undefined ? undefined : Number(val)
-    },
-    mintAssertionForTest(endpointRef: EndpointRef): string {
-      return assertions.mint(endpointRef)
     },
     dispose(): void {
       assertions.dispose()

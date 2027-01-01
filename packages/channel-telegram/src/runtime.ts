@@ -123,8 +123,6 @@ export interface TelegramChannelRuntime {
   readonly transport: EndpointTransportV1
   handleInboundUpdate(update: TelegramInboundUpdate, meta?: TelegramInboundMeta): Promise<TelegramInboundOutcome>
   getLastUpdateId(): number | undefined
-  /** Mint a single-use assertion directly (for contract/e2e testing of assertion lifecycle). */
-  mintAssertionForTest(endpointRef: EndpointRef): string
   dispose(): void
 }
 
@@ -190,6 +188,7 @@ export function createTelegramChannelRuntime(
   const clock = options.clock ?? (() => Date.now())
   const store = new TelegramChannelStore(options.dbPath)
   const assertions = new TelegramAssertionStore({
+    botId: options.botId,
     clock,
     ...(options.assertionTtlMs !== undefined ? { ttlMs: options.assertionTtlMs } : {}),
   })
@@ -467,9 +466,6 @@ export function createTelegramChannelRuntime(
     getLastUpdateId(): number | undefined {
       const val = store.getCursor('last_update_id')
       return val === undefined ? undefined : Number(val)
-    },
-    mintAssertionForTest(endpointRef: EndpointRef): string {
-      return assertions.mint(endpointRef)
     },
     dispose(): void {
       assertions.dispose()

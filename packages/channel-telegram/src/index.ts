@@ -15,7 +15,10 @@ import {
 import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
-import { TelegramAssertionStore } from './assertions.js'
+import {
+  TelegramAssertionStore,
+  type TelegramAssertionStoreOptions,
+} from './assertions.js'
 import {
   FakeTelegramApiClient,
   createTelegramHttpClient,
@@ -88,6 +91,7 @@ export {
   type OutboundCorrelationRow,
   type ParsedTelegramEndpointRef,
   type TelegramApiClient,
+  type TelegramAssertionStoreOptions,
   type TelegramChannelRuntime,
   type TelegramChannelRuntimeOptions,
   type TelegramChat,

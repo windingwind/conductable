@@ -15,7 +15,10 @@ import {
 import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
-import { DiscordAssertionStore } from './assertions.js'
+import {
+  DiscordAssertionStore,
+  type DiscordAssertionStoreOptions,
+} from './assertions.js'
 import {
   FakeDiscordApiClient,
   createDiscordHttpClient,
@@ -88,6 +91,7 @@ export {
   resolveDiscordDbPath,
   verifyDiscordSignature,
   type DiscordApiClient,
+  type DiscordAssertionStoreOptions,
   type DiscordChannelRuntime,
   type DiscordChannelRuntimeOptions,
   type DiscordDecisionCallbackInput,

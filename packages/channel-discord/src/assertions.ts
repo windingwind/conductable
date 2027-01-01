@@ -1,6 +1,9 @@
 /**
  * Single-use, short-lived, memory-only `channelIdentity` assertion store and `IngressVerifierV1`
  * for `@conductable/channel-discord` (ADR-0007 §3, ADR-0013 §4).
+ *
+ * Scoped strictly to canonical `discord:<appId>:<verifiedUserId>` endpointRefs matching this
+ * adapter's `appId` so this ingress can never vouch for foreign endpoints.
  */
 import { randomBytes } from 'node:crypto'
 import type {
@@ -9,7 +12,9 @@ import type {
   IngressVerifierV1,
   VerifiedEndpointV1,
 } from '@conductable/api-v1/access'
+import { conductableError } from '@conductable/api-v1/common'
 import type { EndpointRef } from '@conductable/api-v1/organization'
+import { parseDiscordEndpointRef } from './endpoint-ref.js'
 
 interface PendingAssertion {
   readonly endpointRef: EndpointRef
@@ -18,22 +23,35 @@ interface PendingAssertion {
 
 const DEFAULT_ASSERTION_TTL_MS = 10_000
 
+/** Options for `DiscordAssertionStore`. */
+export interface DiscordAssertionStoreOptions {
+  readonly appId: string
+  readonly clock?: () => number
+  readonly ttlMs?: number
+}
+
 /** Memory-only single-use assertion store backing `IngressVerifierV1`. */
 export class DiscordAssertionStore {
   private readonly entries = new Map<string, PendingAssertion>()
+  private readonly appId: string
   private readonly clock: () => number
   private readonly ttlMs: number
   private disposed = false
 
-  constructor(options?: { readonly clock?: () => number; readonly ttlMs?: number }) {
-    this.clock = options?.clock ?? (() => Date.now())
-    this.ttlMs = options?.ttlMs ?? DEFAULT_ASSERTION_TTL_MS
+  constructor(options: DiscordAssertionStoreOptions) {
+    this.appId = options.appId
+    this.clock = options.clock ?? (() => Date.now())
+    this.ttlMs = options.ttlMs ?? DEFAULT_ASSERTION_TTL_MS
   }
 
-  /** Mint a single-use opaque assertion for `endpointRef`. */
+  /** Mint a single-use opaque assertion for a canonical `discord:<appId>:<userId>` endpointRef. */
   mint(endpointRef: EndpointRef): string {
     if (this.disposed) {
-      throw new Error('DiscordAssertionStore is disposed')
+      throw conductableError('UNAVAILABLE', 'DiscordAssertionStore is disposed')
+    }
+    const parsed = parseDiscordEndpointRef(endpointRef)
+    if (!parsed || parsed.appId !== this.appId) {
+      throw conductableError('INVALID', 'DiscordAssertionStore only accepts canonical endpointRefs for its appId')
     }
     this.pruneExpired()
     const assertion = randomBytes(24).toString('base64url')
@@ -41,13 +59,15 @@ export class DiscordAssertionStore {
     return assertion
   }
 
-  /** Consume and verify an assertion once; returns `undefined` if unknown, consumed, or expired. */
+  /** Consume and verify an assertion once; returns `undefined` if unknown, foreign, consumed, or expired. */
   consume(assertion: string): VerifiedEndpointV1 | undefined {
     if (this.disposed) return undefined
     const entry = this.entries.get(assertion)
     if (!entry) return undefined
     this.entries.delete(assertion)
     if (this.clock() > entry.expiresAt) return undefined
+    const parsed = parseDiscordEndpointRef(entry.endpointRef)
+    if (!parsed || parsed.appId !== this.appId) return undefined
     return { endpointRef: entry.endpointRef }
   }
 
