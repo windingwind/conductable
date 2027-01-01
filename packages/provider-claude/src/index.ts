@@ -7,7 +7,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import {
   SESSION_SERVICE_KEY,
-  type SessionServiceV1,
+  type SessionRegistryV1,
 } from '@conductable/api-v1/session'
 import {
   CLAUDE_SUPPORTED_CAPABILITIES,
@@ -38,14 +38,14 @@ export function createClaudeProvider(
 
 /** Activates `@conductable/provider-claude` inside a Cordis host and registers with `conductableSessionV1`. */
 export function apply(ctx: Context, config?: ClaudeProviderConfig): void {
-  const services = ctx as unknown as Partial<Record<typeof SESSION_SERVICE_KEY, SessionServiceV1>>
-  const sessionService = services[SESSION_SERVICE_KEY]
-  if (!sessionService) return
+  const services = ctx as unknown as Partial<Record<typeof SESSION_SERVICE_KEY, SessionRegistryV1>>
+  const sessionRegistry = services[SESSION_SERVICE_KEY]
+  if (!sessionRegistry) return
 
   const logger = createCordisLogger(ctx)
   const provider = createClaudeProvider(config, undefined, logger)
   const desc = provider.describe()
-  const unregister = sessionService.register('provider', {
+  const unregister = sessionRegistry.register('provider', {
     id: desc.id,
     apiRange: '^1.0.0',
     capabilities: CLAUDE_SUPPORTED_CAPABILITIES,

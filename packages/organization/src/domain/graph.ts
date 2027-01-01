@@ -7,10 +7,10 @@
  */
 import type {
   ParticipantId,
-  RelationV1,
+  RelationRecordV1,
   ReportResolutionResultV1,
   ScopeId,
-  ScopeV1,
+  ScopeRecordV1,
 } from '@conductable/api-v1/organization'
 
 /** Directed management edge: `managerId` manages `memberId` inside `scopeId`. */
@@ -22,7 +22,7 @@ export interface ManagesEdge {
 
 /** Return true if setting `scopeId`'s parent to `parentUnitId` would introduce a cycle. */
 export function wouldCreateScopeCycle(
-  scopes: ReadonlyMap<ScopeId, ScopeV1>,
+  scopes: ReadonlyMap<ScopeId, ScopeRecordV1>,
   scopeId: ScopeId,
   parentUnitId: ScopeId,
 ): boolean {
@@ -38,7 +38,7 @@ export function wouldCreateScopeCycle(
 }
 
 /** Return `[scopeId, parent, grandparent, ...]` ordered nearest-scope-first. */
-export function scopeLineage(scopes: ReadonlyMap<ScopeId, ScopeV1>, scopeId: ScopeId): ScopeId[] {
+export function scopeLineage(scopes: ReadonlyMap<ScopeId, ScopeRecordV1>, scopeId: ScopeId): ScopeId[] {
   const result: ScopeId[] = []
   const visited = new Set<ScopeId>()
   let cursor: ScopeId | undefined = scopeId
@@ -100,8 +100,8 @@ export function isManagerOf(
 
 /** Input to deterministic report-recipient resolution (spec p.19). */
 export interface ReportResolutionInput {
-  readonly scopes: ReadonlyMap<ScopeId, ScopeV1>
-  readonly relations: readonly RelationV1[]
+  readonly scopes: ReadonlyMap<ScopeId, ScopeRecordV1>
+  readonly relations: readonly RelationRecordV1[]
   readonly scopeId: ScopeId
   readonly subjectParticipantId: ParticipantId
   readonly eventCategory?: string
@@ -111,17 +111,17 @@ export interface ReportResolutionInput {
   readonly isAuthorizedRecipient?: (participantId: ParticipantId) => boolean
 }
 
-function matchesCategory(rel: RelationV1, eventCategory?: string): boolean {
+function matchesCategory(rel: RelationRecordV1, eventCategory?: string): boolean {
   const ruleCat = rel.metadata?.eventCategory
   if (typeof ruleCat !== 'string' || ruleCat.length === 0) return true
   return eventCategory === ruleCat
 }
 
-function routePriority(rel: RelationV1): number {
+function routePriority(rel: RelationRecordV1): number {
   return typeof rel.metadata?.priority === 'number' ? rel.metadata.priority : 0
 }
 
-function sortRoutes(routes: readonly RelationV1[]): RelationV1[] {
+function sortRoutes(routes: readonly RelationRecordV1[]): RelationRecordV1[] {
   return routes.toSorted((a, b) => {
     const prioDiff = routePriority(b) - routePriority(a)
     if (prioDiff !== 0) return prioDiff
@@ -159,7 +159,7 @@ export function resolveReportRecipients(input: ReportResolutionInput): ReportRes
   const reasons: string[] = []
   const add = (id: ParticipantId) => addAuthorizedUnique(recipients, seen, id, input.isAuthorizedRecipient)
 
-  const matchingRoutes = (scopeId: ScopeId, mandatoryOnly: boolean): RelationV1[] =>
+  const matchingRoutes = (scopeId: ScopeId, mandatoryOnly: boolean): RelationRecordV1[] =>
     sortRoutes(
       input.relations.filter(
         r =>

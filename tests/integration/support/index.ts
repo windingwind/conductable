@@ -41,6 +41,7 @@ export {
   type BootOptions,
   type BootProcessDeps,
   type ShutdownOptions,
+  type ShutdownPhase,
   type ShutdownResult,
 } from './dsh-process.js'
 export {

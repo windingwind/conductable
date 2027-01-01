@@ -8,13 +8,14 @@
  * separate host processes, and verifies organization + inbox state survive restart.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 const ROOT = resolve(import.meta.dirname, '../../..')
 const PINNED_DSH_VERSION = '0.4.1-alpha.1'
 const DSH_CLI = process.env.DSH_CLI ?? '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
+const SESSION_PLUGIN = resolve(ROOT, 'packages/session/lib/index.js')
 const ORG_PLUGIN = resolve(ROOT, 'packages/organization/lib/index.js')
 const MSG_PLUGIN = resolve(ROOT, 'packages/messaging/lib/index.js')
 const DRIVER_PLUGIN = resolve(import.meta.dirname, 'org-messaging-restart-plugin.mjs')
@@ -43,10 +44,13 @@ function runDsh(dshHome: string, args: readonly string[], envExtra: Record<strin
 describe('Real-host restart durability (@conductable/organization + @conductable/messaging)', () => {
   it('persists org entities, binding epochs, grants, and durable messages across DSH host restarts', () => {
     expect(existsSync(DSH_CLI), `pinned DSH CLI must exist at ${DSH_CLI}`).toBe(true)
+    expect(existsSync(SESSION_PLUGIN), 'build @conductable/session before running integration test').toBe(true)
     expect(existsSync(ORG_PLUGIN), 'build @conductable/organization before running integration test').toBe(true)
     expect(existsSync(MSG_PLUGIN), 'build @conductable/messaging before running integration test').toBe(true)
 
-    const runDir = join(ROOT, 'artifacts', 'tmp', `org-msg-restart-${Date.now()}`)
+    const tmpBase = join(ROOT, 'artifacts', 'tmp')
+    mkdirSync(tmpBase, { recursive: true })
+    const runDir = mkdtempSync(join(tmpBase, 'org-msg-restart-'))
     const dshHome = join(runDir, 'dsh-home')
     const workspaceDir = join(runDir, 'workspace')
     const traceFile = join(runDir, 'trace.jsonl')
@@ -68,6 +72,8 @@ describe('Real-host restart durability (@conductable/organization + @conductable
         `    workspaceRoot: ${JSON.stringify(workspaceDir)}`,
         '    additionalWritableRoots: []',
         '- insert:',
+        '    - id: conductable-session',
+        `      name: ${JSON.stringify(SESSION_PLUGIN)}`,
         '    - id: conductable-organization',
         `      name: ${JSON.stringify(ORG_PLUGIN)}`,
         '    - id: conductable-messaging',
@@ -90,6 +96,7 @@ describe('Real-host restart durability (@conductable/organization + @conductable
         { ORG_MSG_PHASE: 'seed', ORG_MSG_TRACE_FILE: traceFile },
       )
       expect(seed.status, `seed phase failed:\n${seed.stderr}`).toBe(0)
+      expect(existsSync(traceFile), `seed phase exited 0 without writing trace:\nstdout=${seed.stdout}\nstderr=${seed.stderr}`).toBe(true)
 
       const verify = runDsh(
         dshHome,
