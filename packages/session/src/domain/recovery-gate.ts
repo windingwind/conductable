@@ -63,7 +63,7 @@ const DEGRADABLE_STAGES: ReadonlySet<RestartRecoveryStageV1> = new Set([
 
 const SENSITIVE_KEY_RE = /secret|token|password|passwd|apikey|api_key|auth|cookie|credential/i
 const SECRET_VALUE_RE =
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|\bsk-[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\b\d{6,}:[A-Za-z0-9_-]{30,}\b|\b(?:token|api_key|apikey|secret|password)\s*[=:]\s*[^\s,;]+/gi
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|\bhttps?:\/\/[^\s"'`@]+:[^\s"'`@]+@[^\s"'`]+|\bsk-[A-Za-z0-9_-]{8,}|\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\b\d{6,}:[A-Za-z0-9_-]{30,}\b|\b(?:token|api_key|apikey|secret|password)\s*[=:]\s*[^\s,;]+/gi
 const LOCAL_PATH_RE =
   /(?:\/Users\/|\/home\/|\/Volumes\/|\/root\/|\/tmp\/|\/private\/var\/folders\/)[^\s"'`]+|[A-Za-z]:\\Users\\[^\s"'`]+/g
 const MAX_STRING_LEN = 240

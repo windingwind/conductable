@@ -130,7 +130,7 @@ describe('RecoveryGateRuntime (ADR-0012)', () => {
       authToken: 'secret-token-value',
       nested: { note: 'safe-note' },
       message:
-        'Bearer abc.def.ghi eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 at /Users/alice/.dsh/db.sqlite /tmp/leak.db',
+        'Bearer abc.def.ghi https://demo:placeholder@example.test/hook eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 at /Users/alice/.dsh/db.sqlite /tmp/leak.db',
     })
     owner.complete('migration-backup', 'ready')
 
@@ -138,6 +138,7 @@ describe('RecoveryGateRuntime (ADR-0012)', () => {
     const serialized = JSON.stringify(snap1)
     expect(serialized).not.toContain('secret-token-value')
     expect(serialized).not.toContain('abc.def.ghi')
+    expect(serialized).not.toContain('demo:placeholder')
     expect(serialized).not.toContain('eyJhbGciOiJIUzI1NiJ9')
     expect(serialized).not.toContain('123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456')
     expect(serialized).not.toContain('/Users/alice')

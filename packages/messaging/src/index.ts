@@ -110,28 +110,59 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     const repository = new MessagingRepository(db, undefined, events => notifyEvents?.(events))
 
     const MAX_DRAIN_PASS_STEPS = 256
-    const drainDueWork = async (): Promise<void> => {
+    const MAX_STARTUP_ITEM_REVISITS = 8
+    const drainDueWork = async (): Promise<boolean> => {
       for (let step = 0; step < MAX_DRAIN_PASS_STEPS; step += 1) {
-        if (stopped) break
+        if (stopped) return true
         const outcome = await runtime.worker.processOnce()
-        if (outcome.kind === 'idle') break
+        if (outcome.kind === 'idle') return true
         // `deferred` moves the parked delivery's `nextAttemptAt` into the future, so continue
         // visiting remaining eligible due items within this bounded pass.
+      }
+      return false
+    }
+
+    const drainStartupBacklog = async (): Promise<void> => {
+      const revisits = new Map<string, number>()
+      while (!stopped) {
+        let idle = false
+        for (let step = 0; step < MAX_DRAIN_PASS_STEPS; step += 1) {
+          if (stopped) return
+          const outcome = await runtime.worker.processOnce()
+          if (outcome.kind === 'idle') {
+            idle = true
+            break
+          }
+          if (outcome.kind === 'deferred' || outcome.kind === 'retried') {
+            const count = (revisits.get(outcome.deliveryId) ?? 0) + 1
+            if (count > MAX_STARTUP_ITEM_REVISITS) {
+              throw new Error('Stage 5 startup drain did not converge')
+            }
+            revisits.set(outcome.deliveryId, count)
+          }
+        }
+        if (idle || stopped) return
+        // Yield between bounded chunks while continuing through the full restored backlog.
+        await new Promise<void>(resolve => setImmediate(resolve))
       }
     }
 
     const kickDrain = () => {
       if (stopped || !workerArmed || draining) return
-      draining = (async () => {
+      let run: Promise<void> | undefined
+      run = (async () => {
         try {
           await drainDueWork()
           if (!stopped) await runtime.worker.reconcileInDoubt()
         } catch (err) {
           ctx.logger?.warn?.(`conductable-messaging worker error: ${err instanceof Error ? err.name : 'unknown'}`)
         } finally {
-          draining = undefined
+          if (draining === run) {
+            draining = undefined
+          }
         }
       })()
+      draining = run
     }
 
     const armWorkerLoop = () => {
@@ -178,23 +209,23 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       } else {
         const boundReporter = reporter
         // ADR-0012 Stage 5: wait for Stage 4 (`native-snapshot-reconcile`), run reconcileInDoubt +
-        // initial drain pass over eligible due restored work, report Stage 5 ready, then arm timer.
-        draining = (async () => {
+        // full initial drain pass over eligible due restored work, report Stage 5 ready, then arm timer.
+        let startupPromise: Promise<void> | undefined
+        startupPromise = (async () => {
+          let shouldArm = false
           try {
             const stage4 = await gate.waitFor('native-snapshot-reconcile', { signal: abortController.signal })
             if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
             boundReporter.startOutbox()
             await runtime.worker.reconcileInDoubt()
-            await drainDueWork()
+            await drainStartupBacklog()
             if (stopped) return
             boundReporter.completeOutbox('ready')
             // ADR-0012 §1 row 5: wait for aggregate Stage 5 (`outbox`) readiness across all enabled
             // Stage 5 owners (e.g., messaging + coordination) before arming the recurring timer.
             const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
             if (stopped || stage5.status !== 'ready') return
-            draining = undefined
-            armWorkerLoop()
-            kickDrain()
+            shouldArm = true
           } catch (err) {
             if (!stopped) {
               boundReporter.completeOutbox('failed', {
@@ -205,9 +236,16 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
               )
             }
           } finally {
-            draining = undefined
+            if (draining === startupPromise) {
+              draining = undefined
+            }
+          }
+          if (shouldArm && !stopped) {
+            armWorkerLoop()
+            kickDrain()
           }
         })()
+        draining = startupPromise
       }
     } else {
       // ADR-0012 §2: fail closed by default when conductableRecoveryGateV1 is absent.
@@ -222,12 +260,21 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       disposers.push(access.register('view', runtime.viewProvider))
     }
 
+    const waitForDraining = async (): Promise<void> => {
+      const current = draining
+      if (!current) return
+      await current
+      if (draining && draining !== current) {
+        await waitForDraining()
+      }
+    }
+
     ctx.effect(() => async () => {
       stopped = true
       abortController.abort()
       if (timer) clearInterval(timer)
       for (const dispose of disposers) dispose()
-      if (draining) await draining
+      await waitForDraining()
       db.close()
     })
   } catch (err) {

@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
+import { openMessagingDb } from './infra/sqlite.js'
 import { ACCESS_SERVICE_KEY, type AccessPrincipalV1, type AccessServiceV1 } from '@conductable/api-v1/access'
 import { asRequestId } from '@conductable/api-v1/common'
 import {
@@ -357,6 +361,285 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
       expect(stage5Events).toEqual([])
     } finally {
       for (const d of disposers) await d()
+    }
+  })
+
+  it('drains a 257-row restored backlog past 256 deferred priority-1 wakes before reporting Stage 5 ready', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-257-'))
+    const dbPath = join(dir, 'messaging.sqlite')
+    try {
+      // Phase 1: persist 256 priority-1 wakes with no transport + 1 priority-0 live wake, then close DB.
+      {
+        const { access, openOwnerMessagingView } = createMinimalAccess()
+        const { observer } = createFakeGateObserver()
+        const provided = new Map<string, unknown>([
+          [ACCESS_SERVICE_KEY, access],
+          [RECOVERY_GATE_SERVICE_KEY, observer],
+        ])
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        applyMessaging(fakeCtx, {
+          dbPath,
+          pollIntervalMs: 10,
+          recoveryReporter: {
+            startOutbox: () => {},
+            completeOutbox: () => {},
+          },
+        })
+
+        try {
+          const owner = openOwnerMessagingView()
+          for (let i = 0; i < 256; i += 1) {
+            const res = await owner.command('send', {
+              requestId: asRequestId(`backlog-unavail-${i}`),
+              to: `p_unavail_${i}`,
+              scopeId: 'personal',
+              kind: 'direct',
+              delivery: 'wake',
+              priority: 1,
+              content: [{ kind: 'text', text: `deferred wake ${i}` }],
+            })
+            expect(res.ok).toBe(true)
+          }
+          const liveRes = await owner.command('send', {
+            requestId: asRequestId('backlog-live-257'),
+            to: 'p_live_target',
+            scopeId: 'personal',
+            kind: 'direct',
+            delivery: 'wake',
+            priority: 0,
+            content: [{ kind: 'text', text: 'eligible 257th wake' }],
+          })
+          expect(liveRes.ok).toBe(true)
+        } finally {
+          for (const d of disposers) await d()
+        }
+      }
+
+      // Phase 2: reopen with 60s retry delay, release Stage 4, and assert the 257th live wake is
+      // already delivered when completeOutbox('ready') fires (before aggregate Stage 5 releases).
+      {
+        const { access } = createMinimalAccess()
+        const { observer, releaseStage4 } = createFakeGateObserver()
+        const provided = new Map<string, unknown>([
+          [ACCESS_SERVICE_KEY, access],
+          [RECOVERY_GATE_SERVICE_KEY, observer],
+        ])
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        let liveDelivered = 0
+        let deliveredAtComplete = -1
+        let resolveCompleted!: () => void
+        const completedPromise = new Promise<void>((resolve) => {
+          resolveCompleted = resolve
+        })
+
+        applyMessaging(fakeCtx, {
+          dbPath,
+          pollIntervalMs: 10,
+          retryDelayMs: 60_000,
+          lookupActiveBindings: (participantId) =>
+            participantId === 'p_live_target'
+              ? [
+                  {
+                    id: 'b_live',
+                    participantId: 'p_live_target',
+                    endpointRef: 'fake-live:1' as never,
+                    primary: true,
+                    epoch: 1,
+                    status: 'active',
+                    createdAt: '2027-01-01T00:00:00.000Z' as never,
+                  },
+                ]
+              : [
+                  {
+                    id: `b_${participantId}`,
+                    participantId,
+                    endpointRef: 'missing-ep:1' as never,
+                    primary: true,
+                    epoch: 1,
+                    status: 'active',
+                    createdAt: '2027-01-01T00:00:00.000Z' as never,
+                  },
+                ],
+          recoveryReporter: {
+            startOutbox: () => {},
+            completeOutbox: (outcome) => {
+              if (outcome === 'ready') {
+                deliveredAtComplete = liveDelivered
+                resolveCompleted()
+              }
+            },
+          },
+        })
+
+        const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+        registry.register('endpoint', {
+          id: 'fake-live',
+          async deliver(_addr, outbound) {
+            liveDelivered += outbound.members.length
+            return outbound.members.map((m) => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'delivered', externalReceiptId: `ext-${m.deliveryId}` },
+            }))
+          },
+        })
+
+        try {
+          releaseStage4('ready')
+          await completedPromise
+          expect(deliveredAtComplete).toBe(1)
+          expect(liveDelivered).toBe(1)
+        } finally {
+          for (const d of disposers) await d()
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('waits for an in-flight post-Stage-5 delivery to settle before closing the database on disposal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-dispose-'))
+    const dbPath = join(dir, 'messaging.sqlite')
+    try {
+      const { access, openOwnerMessagingView } = createMinimalAccess()
+      const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+      const provided = new Map<string, unknown>([
+        [ACCESS_SERVICE_KEY, access],
+        [RECOVERY_GATE_SERVICE_KEY, observer],
+      ])
+      const disposers: Array<() => Promise<void> | void> = []
+      const warnings: string[] = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: {
+          warn: (msg: string) => warnings.push(msg),
+        },
+      } as unknown as Context
+
+      let resolveCompleted!: () => void
+      const completedPromise = new Promise<void>((resolve) => {
+        resolveCompleted = resolve
+      })
+
+      applyMessaging(fakeCtx, {
+        dbPath,
+        pollIntervalMs: 10,
+        lookupActiveBindings: (participantId) => [
+          {
+            id: `b_${participantId}`,
+            participantId,
+            endpointRef: 'fake-held:1' as never,
+            primary: true,
+            epoch: 1,
+            status: 'active',
+            createdAt: '2027-01-01T00:00:00.000Z' as never,
+          },
+        ],
+        recoveryReporter: {
+          startOutbox: () => {},
+          completeOutbox: () => resolveCompleted(),
+        },
+      })
+
+      let resolveDeliverEntered!: () => void
+      const deliverEntered = new Promise<void>((resolve) => {
+        resolveDeliverEntered = resolve
+      })
+      let releaseDeliver!: () => void
+      const deliverGate = new Promise<void>((resolve) => {
+        releaseDeliver = resolve
+      })
+
+      const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+      registry.register('endpoint', {
+        id: 'fake-held',
+        async deliver(_addr, outbound) {
+          resolveDeliverEntered()
+          await deliverGate
+          return outbound.members.map((m) => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered', externalReceiptId: `ext-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      const owner = openOwnerMessagingView()
+      // Complete messaging's own Stage 5 pass while aggregate Stage 5 (coordination) is still held.
+      releaseStage4('ready')
+      await completedPromise
+
+      // Queue a fresh wake while aggregate Stage 5 is held, then release aggregate Stage 5 so
+      // the post-Stage-5 kickDrain() starts and blocks inside transport.deliver.
+      const sent = await owner.command('send', {
+        requestId: asRequestId('held-dispose-1'),
+        to: 'p_held_target',
+        scopeId: 'personal',
+        kind: 'direct',
+        delivery: 'wake',
+        content: [{ kind: 'text', text: 'must settle before db.close()' }],
+      })
+      expect(sent.ok).toBe(true)
+
+      releaseStage5('ready')
+      await deliverEntered
+
+      // Begin disposal while transport.deliver is still in-flight.
+      let disposed = false
+      const disposePromise = Promise.all(disposers.map((d) => d())).then(() => {
+        disposed = true
+      })
+
+      await new Promise((r) => setTimeout(r, 40))
+      expect(disposed).toBe(false)
+
+      // Release transport.deliver -> receipt settles into SQLite cleanly, then disposer finishes.
+      releaseDeliver()
+      await disposePromise
+      expect(disposed).toBe(true)
+      expect(warnings).toEqual([])
+
+      // Reopen SQLite and verify the delivery receipt settled as 'delivered' before db.close().
+      const checkDb = openMessagingDb(dbPath, 'WAL')
+      try {
+        const rows = checkDb
+          .prepare(`SELECT state, external_receipt_id FROM deliveries`)
+          .all() as Array<{ state: string; external_receipt_id: string | null }>
+        expect(rows).toHaveLength(1)
+        expect(rows[0]?.state).toBe('delivered')
+        expect(rows[0]?.external_receipt_id).toMatch(/^ext-/)
+      } finally {
+        checkDb.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
