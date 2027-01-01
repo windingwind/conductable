@@ -434,35 +434,34 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
       if (!activeBindings) return selected
       return filterPolicyCandidatesByActiveBindings(selected, activeBindings)
     },
+    onMessageSettled: messageId => {
+      state.senderPrincipals.delete(messageId)
+    },
     ...(options.revalidateSender !== undefined
       ? { revalidateSender: options.revalidateSender }
       : {
           revalidateSenderAsync: async messages => {
-            const decisions = new Map<MessageId, SenderRevalidationDecision>()
-            for (const message of messages) {
-              const tracked = state.senderPrincipals.get(message.id)
-              if (tracked) {
-                const valid = tracked.principal.check()
-                if (!valid.ok) {
-                  decisions.set(message.id, 'revoke')
-                  continue
+            const entries = await Promise.all(
+              messages.map(async (message): Promise<readonly [MessageId, SenderRevalidationDecision]> => {
+                const tracked = state.senderPrincipals.get(message.id)
+                if (tracked) {
+                  const valid = tracked.principal.check()
+                  if (!valid.ok) return [message.id, 'revoke']
+                  const auth = await tracked.principal.authorize({
+                    action: 'messaging.send',
+                    scopeId: tracked.scopeId,
+                  })
+                  return [message.id, auth.ok ? 'allow' : 'revoke']
                 }
-                const auth = await tracked.principal.authorize({
-                  action: 'messaging.send',
-                  scopeId: tracked.scopeId,
-                })
-                decisions.set(message.id, auth.ok ? 'allow' : 'revoke')
-              } else if (message.from === state.standaloneOwnerId) {
-                decisions.set(message.id, 'allow')
-              } else if (options.authorizeRestoredSender) {
-                decisions.set(message.id, await options.authorizeRestoredSender(message))
-              } else if (options.requireSenderRevalidation) {
-                decisions.set(message.id, 'defer')
-              } else {
-                decisions.set(message.id, 'allow')
-              }
-            }
-            return decisions
+                if (message.from === state.standaloneOwnerId) return [message.id, 'allow']
+                if (options.authorizeRestoredSender) {
+                  return [message.id, await options.authorizeRestoredSender(message)]
+                }
+                if (options.requireSenderRevalidation) return [message.id, 'defer']
+                return [message.id, 'allow']
+              }),
+            )
+            return new Map(entries)
           },
         }),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),

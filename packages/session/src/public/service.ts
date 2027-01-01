@@ -58,12 +58,20 @@ export interface SessionRegistryOptions {
   readonly logger?: SessionLogger
 }
 
+/** Summary of initial provider restoration and discovery reconciliation for Stage 4 (ADR-0012). */
+export interface ProviderReconcileSummary {
+  readonly total: number
+  readonly failedProviders: readonly ProviderInstanceId[]
+}
+
 /** Extended handle returned by `createSessionRegistry` for host lifecycle and bound-view opening. */
 export interface SessionRegistryHandle extends SessionRegistryV1 {
   /** Opens a `SessionClientV1` bound to `principal` (called only by `AccessServiceV1`). */
   openView(principal: AccessPrincipalV1): SessionClientV1
   /** Reconciles session projections for `providerId` across all `discover()` pages. */
   reconcileProvider(providerId: ProviderInstanceId): Promise<void>
+  /** Awaits initial restoration and discovery reconciliation for all currently registered providers. */
+  awaitProvidersReconciled(signal?: AbortSignal): Promise<ProviderReconcileSummary>
   /** Disposes active provider subscriptions and listeners without deleting persisted sessions or ledger. */
   dispose(): void
 }
@@ -276,6 +284,43 @@ class SessionRuntime {
     return status !== undefined && status.epoch === entry.epoch && status.status === 'ready'
   }
 
+  async awaitProvidersReconciled(signal?: AbortSignal): Promise<ProviderReconcileSummary> {
+    if (signal?.aborted) {
+      throw conductableError('UNAVAILABLE', 'Aborted waiting for provider reconciliation')
+    }
+    const entries = Array.from(this.reconcileStatuses.entries())
+    const pendingPromises = entries
+      .filter(([, rec]) => rec.status === 'pending')
+      .map(([, rec]) => rec.promise)
+    if (pendingPromises.length > 0) {
+      if (signal) {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () =>
+            reject(conductableError('UNAVAILABLE', 'Aborted waiting for provider reconciliation'))
+          if (signal.aborted) {
+            onAbort()
+            return
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+          void Promise.allSettled(pendingPromises).then(() => {
+            signal.removeEventListener('abort', onAbort)
+            resolve()
+          })
+        })
+      } else {
+        await Promise.allSettled(pendingPromises)
+      }
+    }
+    const failedProviders: ProviderInstanceId[] = []
+    let total = 0
+    for (const [providerId, rec] of this.reconcileStatuses.entries()) {
+      if (!this.registry.get(providerId)) continue
+      total += 1
+      if (rec.status === 'failed') failedProviders.push(providerId)
+    }
+    return { total, failedProviders }
+  }
+
   private trackDuringReconcile(activeRec: ReconcileStatus, event: RuntimeEventV1): void {
     if (event.kind === 'session.observed') {
       activeRec.fullTouched.add(event.observation.ref.id)
@@ -441,6 +486,7 @@ export function createSessionRegistry(options?: SessionRegistryOptions): Session
     register,
     openView: principal => buildSessionClient(principal, deps),
     reconcileProvider: providerId => runtime.reconcileProvider(providerId),
+    awaitProvidersReconciled: signal => runtime.awaitProvidersReconciled(signal),
     dispose: () => runtime.dispose(),
   }
 }

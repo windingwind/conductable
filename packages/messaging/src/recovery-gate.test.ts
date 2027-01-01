@@ -1069,4 +1069,304 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
       for (const d of disposers) await d()
     }
   })
+
+  it('catches mid-batch revocation across async scope checks on primary and backup and never strands confirmed primary failure in IN_DOUBT when backup auth defers', async () => {
+    // Part A: mid-batch revocation during scope-2 async authorization excludes scope-1 before delivery.
+    {
+      let openFn: ((principal: AccessPrincipalV1) => MessagingClientV1) | undefined
+      const access = {
+        register(kind: string, provider: unknown) {
+          const p = provider as { kind?: string; open?: (principal: AccessPrincipalV1) => MessagingClientV1 }
+          if (kind === 'view' && p?.kind === 'messaging' && typeof p.open === 'function') {
+            openFn = p.open
+          }
+          return () => {}
+        },
+      } as unknown as AccessServiceV1
+
+      const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+      const provided = new Map<string, unknown>([
+        [ACCESS_SERVICE_KEY, access],
+        [RECOVERY_GATE_SERVICE_KEY, observer],
+      ])
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applyMessaging(fakeCtx, {
+        dbPath: ':memory:',
+        pollIntervalMs: 10,
+        recoveryReporter: {
+          startOutbox: () => {},
+          completeOutbox: () => releaseStage5('ready'),
+        },
+      })
+
+      const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+      registry.register('wakeupPolicy', {
+        id: 'batch-now',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 100,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+
+      const deliveredScopes: string[] = []
+      registry.register('endpoint', {
+        id: 'fake-batch',
+        async deliver(_addr, outbound) {
+          for (const m of outbound.members) deliveredScopes.push(m.message.scopeId)
+          return outbound.members.map((m) => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `b-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      try {
+        let scope1Allowed = true
+        let inDispatch = false
+        const principal = {
+          namespace: 'ns_p_batch',
+          subject: { kind: 'participant', participantId: 'p_batch', endpointRef: 'fake:1', bindingId: 'b1', epoch: 1 },
+          check: () => ({ ok: true as const, value: undefined }),
+          authorize: async (req: { scopeId?: string }) => {
+            if (req.scopeId === 's1') {
+              return scope1Allowed
+                ? { ok: true as const, value: undefined }
+                : { ok: false as const, error: { code: 'FORBIDDEN' as const, message: 's1 revoked' } }
+            }
+            if (req.scopeId === 's2' && inDispatch) {
+              // Revoke s1 while s2's async authorization is in flight (unchanged epoch).
+              await Promise.resolve()
+              scope1Allowed = false
+            }
+            return { ok: true as const, value: undefined }
+          },
+          onInvalidated: () => () => {},
+        } as unknown as AccessPrincipalV1
+
+        const client = openFn!(principal)
+        const d1 = await client.command('send', {
+          requestId: asRequestId('batch-reval-1'),
+          to: 'p_batch_target',
+          scopeId: 's1',
+          kind: 'direct',
+          delivery: 'batch',
+          content: [{ kind: 'text', text: 'scope 1' }],
+        })
+        const d2 = await client.command('send', {
+          requestId: asRequestId('batch-reval-2'),
+          to: 'p_batch_target',
+          scopeId: 's2',
+          kind: 'direct',
+          delivery: 'batch',
+          content: [{ kind: 'text', text: 'scope 2' }],
+        })
+        expect(d1.ok && d2.ok).toBe(true)
+
+        inDispatch = true
+        releaseStage4('ready')
+        await new Promise((r) => setTimeout(r, 100))
+        // Only s2 may be delivered; s1 must be excluded and dead-lettered.
+        expect(deliveredScopes).toEqual(['s2'])
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // Part B: confirmed primary failure + deferred backup authorization settles cleanly to dead_letter
+    // (never stranded in IN_DOUBT and never blindly resending primary).
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'conductable-backup-defer-'))
+      const dbPath = join(dir, 'messaging.sqlite')
+      try {
+        // Seed a persisted participant message in Boot 1 so Boot 2 exercises restored-sender auth.
+        {
+          const { access } = createMinimalAccess()
+          let openFn: ((principal: AccessPrincipalV1) => MessagingClientV1) | undefined
+          const captureAccess = {
+            register(kind: string, provider: unknown) {
+              const p = provider as { kind?: string; open?: (principal: AccessPrincipalV1) => MessagingClientV1 }
+              if (kind === 'view' && p?.kind === 'messaging' && typeof p.open === 'function') {
+                openFn = p.open
+              }
+              return access.register(kind as never, provider as never)
+            },
+          } as unknown as AccessServiceV1
+          const { observer } = createFakeGateObserver()
+          const provided = new Map<string, unknown>([
+            [ACCESS_SERVICE_KEY, captureAccess],
+            [RECOVERY_GATE_SERVICE_KEY, observer],
+          ])
+          const disposers: Array<() => Promise<void> | void> = []
+          const fakeCtx = {
+            get: (k: string) => provided.get(k),
+            provide: (k: string, v: unknown) => {
+              provided.set(k, v)
+            },
+            effect: (fn: () => () => Promise<void> | void) => {
+              disposers.push(fn())
+            },
+            logger: { warn: () => {} },
+          } as unknown as Context
+          applyMessaging(fakeCtx, {
+            dbPath,
+            pollIntervalMs: 10,
+            recoveryReporter: { startOutbox: () => {}, completeOutbox: () => {} },
+          })
+          try {
+            const pClient = openFn!({
+              namespace: 'ns_p_sender',
+              subject: { kind: 'participant', participantId: 'p_sender', endpointRef: 'ep:1', bindingId: 'b1', epoch: 1 },
+              check: () => ({ ok: true as const, value: undefined }),
+              authorize: async () => ({ ok: true as const, value: undefined }),
+              onInvalidated: () => () => {},
+            } as unknown as AccessPrincipalV1)
+            const res = await pClient.command('send', {
+              requestId: asRequestId('backup-defer-1'),
+              to: 'p_target',
+              scopeId: 'personal',
+              kind: 'direct',
+              delivery: 'wake',
+              content: [{ kind: 'text', text: 'fail primary then defer backup auth' }],
+            })
+            expect(res.ok).toBe(true)
+          } finally {
+            for (const d of disposers) await d()
+          }
+        }
+
+        // Boot 2: primary returns confirmed non-retryable failure, then authority becomes UNAVAILABLE
+        // (causing restored-sender revalidation to return 'defer' before backup).
+        let authUnavailable = false
+        let primaryCalls = 0
+        let backupCalls = 0
+        const accessBoot2 = {
+          register: () => () => {},
+          authorizeSubject: async () =>
+            authUnavailable
+              ? { ok: false as const, error: { code: 'UNAVAILABLE' as const, message: 'authority offline' } }
+              : { ok: true as const, value: undefined },
+        } as unknown as AccessServiceV1
+        const { observer, releaseStage4, releaseStage5 } = createFakeGateObserver()
+        const provided = new Map<string, unknown>([
+          [ACCESS_SERVICE_KEY, accessBoot2],
+          [RECOVERY_GATE_SERVICE_KEY, observer],
+        ])
+        const disposers: Array<() => Promise<void> | void> = []
+        const fakeCtx = {
+          get: (k: string) => provided.get(k),
+          provide: (k: string, v: unknown) => {
+            provided.set(k, v)
+          },
+          effect: (fn: () => () => Promise<void> | void) => {
+            disposers.push(fn())
+          },
+          logger: { warn: () => {} },
+        } as unknown as Context
+
+        applyMessaging(fakeCtx, {
+          dbPath,
+          pollIntervalMs: 10,
+          retryDelayMs: 20,
+          lookupActiveBindings: (pid) =>
+            pid === 'p_sender'
+              ? [
+                  {
+                    id: 'b_sender',
+                    participantId: 'p_sender',
+                    endpointRef: 'ep:1' as never,
+                    primary: true,
+                    epoch: 1,
+                    status: 'active',
+                    createdAt: '2027-01-01T00:00:00.000Z' as never,
+                  },
+                ]
+              : [
+                  {
+                    id: 'b_primary',
+                    participantId: 'p_target',
+                    endpointRef: 'ep-primary:1' as never,
+                    primary: true,
+                    epoch: 1,
+                    status: 'active',
+                    createdAt: '2027-01-01T00:00:00.000Z' as never,
+                  },
+                  {
+                    id: 'b_backup',
+                    participantId: 'p_target',
+                    endpointRef: 'ep-backup:1' as never,
+                    primary: false,
+                    epoch: 1,
+                    status: 'active',
+                    createdAt: '2027-01-01T00:00:00.000Z' as never,
+                  },
+                ],
+          recoveryReporter: {
+            startOutbox: () => {},
+            completeOutbox: () => releaseStage5('ready'),
+          },
+        })
+
+        const registry = provided.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1
+        registry.register('endpoint', {
+          id: 'ep-primary',
+          async deliver(_addr, outbound) {
+            primaryCalls += 1
+            authUnavailable = true
+            return outbound.members.map((m) => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'failed' as const, retryable: false, errorCode: 'primary-down' },
+            }))
+          },
+        })
+        registry.register('endpoint', {
+          id: 'ep-backup',
+          async deliver(_addr, outbound) {
+            backupCalls += 1
+            return outbound.members.map((m) => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'delivered' as const, externalReceiptId: `bk-${m.deliveryId}` },
+            }))
+          },
+        })
+
+        try {
+          releaseStage4('ready')
+          await new Promise((r) => setTimeout(r, 120))
+          expect(primaryCalls).toBe(1)
+          expect(backupCalls).toBe(0)
+        } finally {
+          for (const d of disposers) await d()
+        }
+
+        // Durable SQLite state must be settled ('dead_letter'), NEVER stranded in 'IN_DOUBT'.
+        const checkDb = openMessagingDb(dbPath, 'WAL')
+        try {
+          const dRows = checkDb.prepare(`SELECT state, last_error_code FROM deliveries`).all() as Array<{
+            state: string
+            last_error_code: string | null
+          }>
+          const oRows = checkDb.prepare(`SELECT status FROM outbox`).all() as Array<{ status: string }>
+          expect(dRows).toEqual([{ state: 'dead_letter', last_error_code: 'sender-revalidation-unavailable' }])
+          expect(oRows).toEqual([{ status: 'dead_letter' }])
+        } finally {
+          checkDb.close()
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
 })

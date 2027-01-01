@@ -25,7 +25,10 @@ import {
 } from '../../packages/api-v1/src/messaging/index.js'
 import {
   RECOVERY_GATE_SERVICE_KEY,
+  SESSION_SERVICE_KEY,
+  asProviderInstanceId,
   type RecoveryGateObserverV1,
+  type SessionRegistryV1,
 } from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import { writeProbeEvidence } from '../probes/support/index.js'
@@ -2277,6 +2280,180 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
         } finally {
           for (const d of disposers) await d()
         }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('holds Stage 4 and outbox until provider discover() resolves (or records degraded on failure) and fails Stage 1 closed on messaging migration error', async () => {
+    // Part A: held provider discover() keeps Stage 4 running and Stage 5 (outbox) pending until resolved.
+    {
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+      let releaseDiscover!: () => void
+      const discoverGate = new Promise<void>(resolve => {
+        releaseDiscover = resolve
+      })
+      let discoverEntered = false
+      sessionReg.register('provider', {
+        id: asProviderInstanceId('fake-held-prov'),
+        apiRange: '^1.0.0',
+        namespace: 'test',
+        capabilities: [],
+        implementation: {
+          describe: () => ({ id: asProviderInstanceId('fake-held-prov'), name: 'Fake', version: '1.0.0' }),
+          capabilities: () => [],
+          async discover() {
+            discoverEntered = true
+            await discoverGate
+            return { items: [] }
+          },
+          async snapshot() {
+            throw new Error('unused')
+          },
+          async create() {
+            throw new Error('unused')
+          },
+          async execute() {
+            throw new Error('unused')
+          },
+          subscribe: () => () => {},
+        } as never,
+      })
+
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        await gate.waitFor('provider-register-fence')
+        await new Promise(r => setTimeout(r, 30))
+        expect(discoverEntered).toBe(true)
+        // Stage 4 MUST still be running and Stage 5 (outbox) MUST still be pending while discover() is held.
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'ready',
+          'ready',
+          'ready',
+          'running',
+          'pending',
+          'pending',
+        ])
+
+        releaseDiscover()
+        const stage5 = await gate.waitFor('outbox')
+        expect(stage5.status).toBe('ready')
+        expect(gate.snapshot().stages[3]?.status).toBe('ready')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // Part B: failing provider discover() marks Stage 4 degraded and lets Stage 5 proceed.
+    {
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      const sessionReg = provided.get(SESSION_SERVICE_KEY) as SessionRegistryV1
+      sessionReg.register('provider', {
+        id: asProviderInstanceId('fake-failing-prov'),
+        apiRange: '^1.0.0',
+        namespace: 'test',
+        capabilities: [],
+        implementation: {
+          describe: () => ({ id: asProviderInstanceId('fake-failing-prov'), name: 'FakeFail', version: '1.0.0' }),
+          capabilities: () => [],
+          async discover() {
+            throw new Error('simulated provider discovery failure')
+          },
+          async snapshot() {
+            throw new Error('unused')
+          },
+          async create() {
+            throw new Error('unused')
+          },
+          async execute() {
+            throw new Error('unused')
+          },
+          subscribe: () => () => {},
+        } as never,
+      })
+
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyMessagingPlugin(fakeCtx, { dbPath: ':memory:', pollIntervalMs: 10 })
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        const stage5 = await gate.waitFor('outbox')
+        expect(stage5.status).toBe('ready')
+        expect(gate.snapshot().stages[3]?.status).toBe('degraded')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // Part C: messaging DB with PRAGMA user_version = 999 fails Stage 1 closed and keeps Stages 2–6 pending.
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-bad-schema-'))
+    const badDbPath = join(dir, 'bad-messaging.sqlite')
+    try {
+      const seed = new DatabaseSync(badDbPath)
+      seed.exec('PRAGMA user_version = 999;')
+      seed.close()
+
+      const provided = new Map<string, unknown>()
+      const disposers: Array<() => Promise<void> | void> = []
+      const fakeCtx = {
+        get: (k: string) => provided.get(k),
+        provide: (k: string, v: unknown) => {
+          provided.set(k, v)
+        },
+        effect: (fn: () => () => Promise<void> | void) => {
+          disposers.push(fn())
+        },
+        logger: { warn: () => {} },
+      } as unknown as Context
+
+      applySessionPlugin(fakeCtx, { dbPath: ':memory:' })
+      applyOrganizationPlugin(fakeCtx, { dbPath: ':memory:' })
+      expect(() => applyMessagingPlugin(fakeCtx, { dbPath: badDbPath })).toThrow()
+
+      try {
+        const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        await new Promise(r => setTimeout(r, 30))
+        expect(gate.snapshot().stages.map(s => s.status)).toEqual([
+          'failed',
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+        ])
+      } finally {
+        for (const d of disposers) await d()
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })

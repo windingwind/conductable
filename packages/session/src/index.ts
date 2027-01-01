@@ -134,7 +134,18 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
             })
             if (disposed || (stage3.status !== 'ready' && stage3.status !== 'degraded')) return
             providerStageOwner.start('native-snapshot-reconcile')
-            providerStageOwner.complete('native-snapshot-reconcile', 'ready')
+            const reconcileSummary = await session.awaitProvidersReconciled(abortController.signal)
+            if (disposed) return
+            if (reconcileSummary.failedProviders.length > 0) {
+              providerStageOwner.complete('native-snapshot-reconcile', 'degraded', {
+                reconciledProviders: reconcileSummary.total - reconcileSummary.failedProviders.length,
+                degradedProviders: reconcileSummary.failedProviders,
+              })
+            } else {
+              providerStageOwner.complete('native-snapshot-reconcile', 'ready', {
+                reconciledProviders: reconcileSummary.total,
+              })
+            }
           } catch (err) {
             if (!disposed && !abortController.signal.aborted) {
               logger?.warn(

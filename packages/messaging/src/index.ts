@@ -140,8 +140,61 @@ declare module '@deepseek-ai/cordis' {
 
 /** Activate `@conductable/messaging`, start the delivery worker loop, and register cleanup. */
 export function apply(ctx: Context, config?: MessagingPluginConfig): void {
-  const dbPath = resolveMessagingDbPath(ctx, config?.dbPath)
-  const db = openMessagingDb(dbPath, config?.journalMode ?? 'WAL')
+  const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
+  const internalRegistry = (
+    ctx as unknown as { get(key: string): InternalRecoveryReporterRegistry | undefined }
+  ).get(RECOVERY_GATE_REPORTER_REGISTRY_KEY)
+
+  // ADR-0012 §1 row 1: register and start Stage 1 (`migration-backup`) owner BEFORE opening
+  // SQLite so a migration/schema error fails Stage 1 closed and keeps Stages 2–6 pending.
+  let earlyGateHandle: InternalRecoveryStageHandle | undefined
+  let registeredEarlyStage1 = false
+  let registeredEarlyStage5 = false
+  if (gate && internalRegistry && !config?.recoveryReporter) {
+    const preSnap = gate.snapshot()
+    const preStage1 = preSnap.stages.find(s => s.stage === 'migration-backup')?.status
+    const preStage5 = preSnap.stages.find(s => s.stage === 'outbox')?.status
+    if (preStage1 === 'pending' || preStage1 === 'running') {
+      const stagesToOwn: RestartRecoveryStageV1[] =
+        preStage5 === 'pending' || preStage5 === 'running'
+          ? ['migration-backup', 'outbox']
+          : ['migration-backup']
+      try {
+        earlyGateHandle = internalRegistry.registerOwner('conductable-messaging', stagesToOwn)
+        registeredEarlyStage1 = true
+        registeredEarlyStage5 = stagesToOwn.includes('outbox')
+        earlyGateHandle.start('migration-backup')
+      } catch {
+        // If Stage 1 closed concurrently, normal Stage 5 registration below handles it.
+      }
+    }
+  }
+
+  let db: ReturnType<typeof openMessagingDb>
+  try {
+    const dbPath = resolveMessagingDbPath(ctx, config?.dbPath)
+    db = openMessagingDb(dbPath, config?.journalMode ?? 'WAL')
+  } catch (err) {
+    if (earlyGateHandle && registeredEarlyStage1) {
+      try {
+        earlyGateHandle.complete('migration-backup', 'failed', {
+          error: err instanceof Error ? err.name : 'unknown',
+        })
+      } catch {
+        // Ignore gate errors while propagating the storage failure.
+      }
+    }
+    throw err
+  }
+
+  if (earlyGateHandle && registeredEarlyStage1) {
+    try {
+      earlyGateHandle.complete('migration-backup', 'ready')
+    } catch {
+      // Ignore if gate was disposed concurrently.
+    }
+  }
+
   try {
     let stopped = false
     let workerArmed = false
@@ -215,10 +268,6 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     }
 
     const access = ctx.get(ACCESS_SERVICE_KEY) as AccessWithSubjectAuthorizer | undefined
-    const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
-    const internalRegistry = (
-      ctx as unknown as { get(key: string): InternalRecoveryReporterRegistry | undefined }
-    ).get(RECOVERY_GATE_REPORTER_REGISTRY_KEY)
 
     let ownerOrgClientPromise:
       | Promise<
@@ -274,10 +323,15 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
           })()
         }
         const orgClient = await ownerOrgClientPromise
-        if (!orgClient) return { ok: false }
+        if (!orgClient) {
+          ownerOrgClientPromise = undefined
+          return { ok: false }
+        }
         const page = await orgClient.query('bindings', { participantId, status: 'active' })
         if (!page.ok) {
-          if (page.error.code === 'UNAVAILABLE') return { ok: false }
+          // Clear cached owner client on failure (e.g. rotated owner secret / invalidated principal)
+          // so the next attempt re-authenticates rather than stalling permanently.
+          ownerOrgClientPromise = undefined
           return { ok: false }
         }
         return { ok: true, bindings: page.value.items }
@@ -326,7 +380,6 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
     // applies only when conductableRecoveryGateV1 is absent).
     if (gate) {
       const snap = gate.snapshot()
-      const stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
       const outboxStatus = snap.stages.find(s => s.stage === 'outbox')?.status
 
       const runHotReloadStartup = () => {
@@ -365,20 +418,18 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       } else if (outboxStatus === 'failed') {
         ctx.logger?.warn?.('conductable-messaging failed closed: Stage 5 (outbox) is already failed')
       } else {
-        // Normal boot path: register as a counted Stage 5 owner (and Stage 1 if still open).
+        // Normal boot path: register as a counted Stage 5 owner (reusing early handle if registered).
         let reporter = config?.recoveryReporter
         let fellBackToReload = false
-        if (!reporter && internalRegistry) {
-          const ownStage1 = stage1Status === 'pending' || stage1Status === 'running'
-          const stagesToOwn: RestartRecoveryStageV1[] = ownStage1
-            ? ['migration-backup', 'outbox']
-            : ['outbox']
+        if (!reporter && earlyGateHandle && registeredEarlyStage5) {
+          const boundEarly = earlyGateHandle
+          reporter = {
+            startOutbox: () => boundEarly.start('outbox'),
+            completeOutbox: (outcome, detail) => boundEarly.complete('outbox', outcome, detail),
+          }
+        } else if (!reporter && internalRegistry) {
           try {
-            const handle = internalRegistry.registerOwner('conductable-messaging', stagesToOwn)
-            if (ownStage1) {
-              handle.start('migration-backup')
-              handle.complete('migration-backup', 'ready')
-            }
+            const handle = internalRegistry.registerOwner('conductable-messaging', ['outbox'])
             reporter = {
               startOutbox: () => handle.start('outbox'),
               completeOutbox: (outcome, detail) => handle.complete('outbox', outcome, detail),
