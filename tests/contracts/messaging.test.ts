@@ -954,7 +954,7 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
 
       const migrated = openMessagingDb(filePath)
       try {
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
         const backups = readdirSync(dir).filter(f => f.startsWith('legacy-msg.sqlite.v1-') && f.endsWith('.bak'))
         expect(backups.length).toBe(1)
 

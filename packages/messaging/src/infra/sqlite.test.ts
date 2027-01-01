@@ -46,10 +46,10 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
 
       let backupSummary: MessagingBackupSummary | undefined
       const migrated = openMessagingDb(dbPath, 'WAL', {
-        targetVersion: 6,
+        targetVersion: 5,
         migrations: [
           {
-            toVersion: 6,
+            toVersion: 5,
             apply(db) {
               db.exec('ALTER TABLE deliveries ADD COLUMN migrated_tag TEXT')
             },
@@ -60,7 +60,7 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
         },
       })
       try {
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(6)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
         expect(collectMessagingRowCounts(migrated)).toEqual(expectedCounts)
       } finally {
         migrated.close()
@@ -69,13 +69,13 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       expect(backupSummary).toBeDefined()
       if (!backupSummary) throw new Error('expected backupSummary')
       expect(statSync(backupSummary.backupPath).mode & 0o777).toBe(0o600)
-      expect(backupSummary.schemaVersion).toBe(5)
+      expect(backupSummary.schemaVersion).toBe(4)
       expect(backupSummary.rowCounts).toEqual(expectedCounts)
 
-      // Verified restore to a fresh path preserves integrity_check, version 5, and exact row counts
+      // Verified restore to a fresh path preserves integrity_check, version 4, and exact row counts
       const restored = restoreMessagingBackup(backupSummary.backupPath, restorePath, expectedCounts)
       expect(statSync(restorePath).mode & 0o777).toBe(0o600)
-      expect(restored.schemaVersion).toBe(5)
+      expect(restored.schemaVersion).toBe(4)
       expect(restored.rowCounts).toEqual(expectedCounts)
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -105,10 +105,10 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
 
       expect(() =>
         openMessagingDb(dbPath, 'WAL', {
-          targetVersion: 6,
+          targetVersion: 5,
           migrations: [
             {
-              toVersion: 6,
+              toVersion: 5,
               apply(db) {
                 db.exec("INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES ('wk_partial', 'owner', 2000)")
                 throw new Error('injected-migration-failure')
@@ -118,10 +118,10 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
         }),
       ).toThrowError(MessagingError)
 
-      // Reopen original DB: still user_version=5, partial row rolled back, original rows intact
+      // Reopen original DB: still user_version=4, partial row rolled back, original rows intact
       const reopened = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
+        expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
         expect(collectMessagingRowCounts(reopened)).toEqual(expectedCounts)
         expect(reopened.prepare("SELECT id FROM wakeup_events WHERE id = 'wk_partial'").get()).toBeUndefined()
       } finally {
@@ -129,7 +129,7 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       }
 
       // Backup file exists and is valid
-      const backups = readdirSync(dir).filter(f => f.startsWith('messaging.sqlite.v5-') && f.endsWith('.bak'))
+      const backups = readdirSync(dir).filter(f => f.startsWith('messaging.sqlite.v4-') && f.endsWith('.bak'))
       expect(backups).toHaveLength(1)
 
       // Corrupted backup file fails closed on restore
@@ -150,7 +150,7 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       let backupPath: string
       try {
         db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-        backupPath = createVerifiedMessagingBackup(db, livePath, 5).backupPath
+        backupPath = createVerifiedMessagingBackup(db, livePath, 4).backupPath
         db.exec('PRAGMA wal_autocheckpoint = 0')
         db.exec("INSERT INTO wakeup_events (id, participant_id, woken_at) VALUES ('wk_wal_row', 'owner', 3000)")
         copyFileSync(livePath, targetPath)
@@ -183,28 +183,28 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
     const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-plan-'))
     const dbPath = join(dir, 'messaging.sqlite')
     try {
-      expect(() => openMessagingDb(dbPath, 'WAL', { targetVersion: 6 })).toThrowError(MessagingError)
+      expect(() => openMessagingDb(dbPath, 'WAL', { targetVersion: 5 })).toThrowError(MessagingError)
       const check1 = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        expect((check1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
+        expect((check1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
       } finally {
         check1.close()
       }
 
-      expect(() => openMessagingDb(dbPath, 'WAL', { targetVersion: 6 })).toThrowError(MessagingError)
+      expect(() => openMessagingDb(dbPath, 'WAL', { targetVersion: 5 })).toThrowError(MessagingError)
       const check2 = new DatabaseSync(dbPath, { readOnly: true })
       try {
-        expect((check2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
+        expect((check2.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
       } finally {
         check2.close()
       }
 
       let applied = false
       const migrated = openMessagingDb(dbPath, 'WAL', {
-        targetVersion: 6,
+        targetVersion: 5,
         migrations: [
           {
-            toVersion: 6,
+            toVersion: 5,
             apply(db) {
               applied = true
               db.exec('CREATE TABLE IF NOT EXISTS msg_plan_marker (id TEXT PRIMARY KEY) STRICT')
@@ -214,7 +214,7 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       })
       try {
         expect(applied).toBe(true)
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(6)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
         expect(
           migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'msg_plan_marker'").get(),
         ).toBeTruthy()
@@ -312,7 +312,7 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
 
       const upgraded = openMessagingDb(dbPath, 'WAL')
       try {
-        expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5)
+        expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
 
         // Verify pre-dispatch beginExternalAttempt write works on the upgraded v3->v4 database
         const repo = new MessagingRepository(upgraded, () => 4_000)
@@ -371,7 +371,7 @@ describe('messaging SQLite backup before migration, verified restore, and rollba
       const db = openMessagingDb(dbPath, 'WAL')
       let backupPath: string
       try {
-        backupPath = createVerifiedMessagingBackup(db, dbPath, 5).backupPath
+        backupPath = createVerifiedMessagingBackup(db, dbPath, 4).backupPath
       } finally {
         db.close()
       }

@@ -611,6 +611,7 @@ export class DeliveryWorker {
           endpointRef: epKey,
           reason: receipt.reason,
           detachFromBatchParent: true,
+          ...(itemErr !== undefined ? { suppressedErrorJson: JSON.stringify(itemErr) } : {}),
         }
       }
       return {

@@ -35,7 +35,7 @@ export interface OpenMessagingDbOptions {
 }
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
-const SCHEMA_VERSION = 5
+const SCHEMA_VERSION = 4
 
 /** Supported SQLite journal modes per ADR-0005. */
 export type JournalMode = 'WAL' | 'DELETE' | 'TRUNCATE' | 'PERSIST'
@@ -110,7 +110,6 @@ function applySchemaCurrent(db: DatabaseSync): void {
       claimed_until INTEGER,
       external_receipt_id TEXT,
       last_error_code TEXT,
-      suppressed_error_json TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     ) STRICT;
@@ -217,17 +216,10 @@ function migrateV3ToV4(db: DatabaseSync): void {
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
 }
 
-function migrateV4ToV5(db: DatabaseSync): void {
-  if (!hasColumn(db, 'deliveries', 'suppressed_error_json')) {
-    db.exec('ALTER TABLE deliveries ADD COLUMN suppressed_error_json TEXT')
-  }
-}
-
 const BUILTIN_MESSAGING_MIGRATIONS: readonly MessagingMigrationStep[] = [
   { toVersion: 2, apply: migrateV1ToV2 },
   { toVersion: 3, apply: migrateV2ToV3 },
   { toVersion: 4, apply: migrateV3ToV4 },
-  { toVersion: 5, apply: migrateV4ToV5 },
 ]
 
 /** Open and migrate the messaging SQLite database; takes a verified backup before any schema upgrade and rolls back on failure. */

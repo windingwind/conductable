@@ -52,7 +52,7 @@ export interface ClaimedOutboxItem {
 /** Per-member settlement descriptor committed atomically inside `settleBatch`. */
 export type BatchSettlementEntry =
   | { readonly kind: 'delivered'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly externalReceiptId?: string; readonly lastErrorJson?: string }
-  | { readonly kind: 'in_doubt'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly reason: string; readonly detachFromBatchParent?: boolean }
+  | { readonly kind: 'in_doubt'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly endpointRef: string; readonly reason: string; readonly detachFromBatchParent?: boolean; readonly suppressedErrorJson?: string }
   | { readonly kind: 'failed'; readonly deliveryId: DeliveryId; readonly outboxId: string; readonly retryable: boolean; readonly errorCode: string; readonly attempts: number; readonly maxAttempts: number; readonly retryDelayMs: number }
 
 /** Durable inbox event enriched with target participant and scope for live routing. */
@@ -74,7 +74,7 @@ interface DeliveryRow {
   id: string; message_id: string; recipient_id: string; endpoint_ref: string | null
   wake_requested: number; wake_batch_id: string | null
   state: DeliveryState; attempts: number; next_attempt_at: number | null; claimed_until: number | null
-  external_receipt_id: string | null; last_error_code: string | null; suppressed_error_json: string | null
+  external_receipt_id: string | null; last_error_code: string | null
   created_at: number; updated_at: number
 }
 
@@ -103,11 +103,48 @@ function rowToMessage(r: MessageRow): MessageRecordV1 {
   }
 }
 
+interface InDoubtErrorEnvelope {
+  readonly __inDoubt: true
+  readonly reason: string
+  readonly suppressedError: ConductableErrorV1
+}
+
+function isInDoubtErrorEnvelope(value: unknown): value is InDoubtErrorEnvelope {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  return rec['__inDoubt'] === true && typeof rec['reason'] === 'string' && isConductableErrorV1(rec['suppressedError'])
+}
+
+function encodeInDoubtError(reason: string, suppressedErrorJson?: string): string {
+  if (!suppressedErrorJson) return reason
+  try {
+    const parsed = JSON.parse(suppressedErrorJson) as unknown
+    if (isConductableErrorV1(parsed)) {
+      return JSON.stringify({ __inDoubt: true, reason, suppressedError: parsed } satisfies InDoubtErrorEnvelope)
+    }
+  } catch {
+    // Fall back to plain reason string.
+  }
+  return reason
+}
+
+function extractInDoubtSuppressedErrorJson(raw: string | null): string | null {
+  if (raw === null || !raw.startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (isInDoubtErrorEnvelope(parsed)) return JSON.stringify(parsed.suppressedError)
+  } catch {
+    // Ignore non-JSON rows.
+  }
+  return null
+}
+
 function parseLastError(raw: string | null): ConductableErrorV1 | undefined {
   if (raw === null) return undefined
   if (raw.startsWith('{')) {
     try {
       const parsed = JSON.parse(raw) as unknown
+      if (isInDoubtErrorEnvelope(parsed)) return conductableError('UNAVAILABLE', parsed.reason)
       if (isConductableErrorV1(parsed)) return parsed
     } catch {
       // Fall back to plain string error code for legacy rows.
@@ -405,9 +442,9 @@ export class MessagingRepository {
       if (Number(outboxRes.changes) === 0) return false
       this.db
         .prepare(
-          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, wake_requested = ?, wake_batch_id = ?, last_error_code = 'DISPATCH_IN_FLIGHT', suppressed_error_json = ?, claimed_until = NULL, updated_at = ? WHERE id = ?",
+          "UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = ?, wake_requested = ?, wake_batch_id = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?",
         )
-        .run(endpointRef, batchParentId ?? null, wakeRequested ? 1 : 0, wakeBatchId ?? null, suppressedErrorJson ?? null, ts, deliveryId)
+        .run(endpointRef, batchParentId ?? null, wakeRequested ? 1 : 0, wakeBatchId ?? null, encodeInDoubtError('DISPATCH_IN_FLIGHT', suppressedErrorJson), ts, deliveryId)
       return true
     })
   }
@@ -502,32 +539,33 @@ export class MessagingRepository {
             .prepare('INSERT OR IGNORE INTO delivery_endpoints_sent (delivery_id, endpoint_key, sent_at) VALUES (?, ?, ?)')
             .run(entry.deliveryId, entry.endpointRef, ts)
           this.db
-            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = ?, suppressed_error_json = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .prepare("UPDATE deliveries SET state = 'delivered', endpoint_ref = ?, external_receipt_id = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
             .run(entry.endpointRef, entry.externalReceiptId ?? null, entry.lastErrorJson ?? null, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'done', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
           const delivery = this.deliveryStatus(entry.deliveryId)
           const msg = delivery ? this.getMessage(delivery.messageId) : undefined
           if (delivery && msg) emitted.push(...this.recordDeliveredEvents(delivery, msg, ts))
         } else if (entry.kind === 'in_doubt') {
+          const inDoubtCode = encodeInDoubtError(entry.reason, entry.suppressedErrorJson)
           if (entry.detachFromBatchParent) {
             this.db
               .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, batch_parent_id = NULL, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
-              .run(entry.endpointRef, entry.reason, ts, entry.deliveryId)
+              .run(entry.endpointRef, inDoubtCode, ts, entry.deliveryId)
           } else {
             this.db
               .prepare("UPDATE deliveries SET state = 'IN_DOUBT', endpoint_ref = ?, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
-              .run(entry.endpointRef, entry.reason, ts, entry.deliveryId)
+              .run(entry.endpointRef, inDoubtCode, ts, entry.deliveryId)
           }
           this.db.prepare("UPDATE outbox SET status = 'in_doubt', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
         } else if (entry.retryable && entry.attempts < entry.maxAttempts) {
           const nextAt = ts + entry.retryDelayMs
           this.db
-            .prepare("UPDATE deliveries SET state = 'accepted', batch_parent_id = NULL, last_error_code = ?, suppressed_error_json = NULL, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .prepare("UPDATE deliveries SET state = 'accepted', batch_parent_id = NULL, last_error_code = ?, next_attempt_at = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
             .run(entry.errorCode, nextAt, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'pending', next_attempt_at = ?, claimed_until = NULL WHERE id = ?").run(nextAt, entry.outboxId)
         } else {
           this.db
-            .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, suppressed_error_json = NULL, claimed_until = NULL, updated_at = ? WHERE id = ?")
+            .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, claimed_until = NULL, updated_at = ? WHERE id = ?")
             .run(entry.errorCode, ts, entry.deliveryId)
           this.db.prepare("UPDATE outbox SET status = 'dead_letter', claimed_until = NULL WHERE id = ?").run(entry.outboxId)
           const delivery = this.deliveryStatus(entry.deliveryId)
@@ -617,9 +655,10 @@ export class MessagingRepository {
         .get(deliveryId) as DeliveryRow | undefined
       if (!row) return false
       if (outcome.kind === 'delivered') {
+        const restoredErrorJson = extractInDoubtSuppressedErrorJson(row.last_error_code)
         this.db
-          .prepare("UPDATE deliveries SET state = 'delivered', batch_parent_id = NULL, external_receipt_id = ?, last_error_code = ?, suppressed_error_json = NULL, updated_at = ? WHERE id = ?")
-          .run(outcome.externalReceiptId ?? null, row.suppressed_error_json ?? null, ts, deliveryId)
+          .prepare("UPDATE deliveries SET state = 'delivered', batch_parent_id = NULL, external_receipt_id = ?, last_error_code = ?, updated_at = ? WHERE id = ?")
+          .run(outcome.externalReceiptId ?? null, restoredErrorJson, ts, deliveryId)
         this.db.prepare("UPDATE outbox SET status = 'done' WHERE delivery_id = ?").run(deliveryId)
         if (row.wake_requested === 1) {
           this.db
@@ -633,7 +672,7 @@ export class MessagingRepository {
       }
       if (outcome.kind === 'failed' && !outcome.retryable) {
         this.db
-          .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, suppressed_error_json = NULL, updated_at = ? WHERE id = ?")
+          .prepare("UPDATE deliveries SET state = 'dead_letter', batch_parent_id = NULL, last_error_code = ?, updated_at = ? WHERE id = ?")
           .run(outcome.errorCode, ts, deliveryId)
         this.db.prepare("UPDATE outbox SET status = 'dead_letter' WHERE delivery_id = ?").run(deliveryId)
         const msg = this.getMessage(row.message_id)
