@@ -92,17 +92,23 @@ export function findGateFiles(files) {
 }
 
 /**
- * Checks whether a Codex approval body names each changed gate file (full path or basename).
+ * Checks whether a Codex approval body names each changed gate file as a complete
+ * path token (exact changed path) or exact standalone basename (never a substring of
+ * another path like `docs/pending-gates.json.example`).
  * @param {string} body
  * @param {readonly string[]} gateFiles
  * @returns {string[]} missing gate files not named in `body`
  */
 function findUnnamedGateFiles(body, gateFiles) {
-  const lower = String(body ?? '').toLowerCase()
+  const tokens = new Set(
+    Array.from(String(body ?? '').matchAll(/[A-Za-z0-9_./-]+/g), (m) =>
+      m[0].toLowerCase().replace(/^\.\//, '').replace(/\.+$/, ''),
+    ).filter(Boolean),
+  )
   return gateFiles.filter((file) => {
-    const lowerFile = file.toLowerCase()
+    const lowerFile = file.toLowerCase().replace(/^\.\//, '')
     const base = lowerFile.split('/').at(-1) ?? lowerFile
-    return !lower.includes(lowerFile) && !lower.includes(base)
+    return !tokens.has(lowerFile) && !tokens.has(base)
   })
 }
 

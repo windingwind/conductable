@@ -15,10 +15,9 @@ import { dirname, join } from 'node:path'
 
 export const DEFAULT_TRAIN_LOCK_DIR = join(homedir(), '.local', 'share', 'conductable', 'merge-train.lock')
 const OWNER_PATTERN = /^owner-[0-9a-f]{16}\.json$/
-const TICKET_PATTERN = /^ticket-\d{16}-\d{8}-[0-9a-f]{16}\.json$/
+const TICKET_PATTERN = /^ticket-(\d{16})-(\d{8})\.json$/
 const OWNER_KIND = 'conductable-merge-train-lock/v1'
 const TICKET_KIND = 'conductable-merge-train-ticket/v1'
-let nextEnqueueSeq = 0
 
 /** True when `kill(pid, 0)` reaches a live process. */
 export function isProcessAlive(pid) {
@@ -164,6 +163,44 @@ function listLiveTickets(queueDir, isAlive) {
 }
 
 /**
+ * Atomically allocates the next numbered FIFO ticket in `queueDir` using `O_CREAT | O_EXCL` (`wx`),
+ * guaranteeing strict arrival order across separate processes even within the same millisecond.
+ * @param {string} queueDir
+ * @param {string} paddedMs
+ * @param {QueueTicket} ticket
+ * @returns {{ ticketFile: string, ticketPath: string }}
+ */
+function allocateTicketFile(queueDir, paddedMs, ticket) {
+  const payload = JSON.stringify(ticket)
+  let nextSeq = 1
+  try {
+    for (const name of readdirSync(queueDir)) {
+      const match = TICKET_PATTERN.exec(name)
+      if (match && match[1] === paddedMs) {
+        const seq = Number(match[2])
+        if (seq >= nextSeq) nextSeq = seq + 1
+      }
+    }
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error
+  }
+
+  for (let attempt = 0; attempt < 10_000; attempt += 1) {
+    const paddedSeq = String(nextSeq + attempt).padStart(8, '0')
+    const ticketFile = `ticket-${paddedMs}-${paddedSeq}.json`
+    const ticketPath = join(queueDir, ticketFile)
+    try {
+      writeFileSync(ticketPath, payload, { flag: 'wx' })
+      return { ticketFile, ticketPath }
+    } catch (error) {
+      if (hasCode(error, 'EEXIST')) continue
+      throw error
+    }
+  }
+  throw new Error(`[merge-train] failed to allocate FIFO ticket slot in ${queueDir}`)
+}
+
+/**
  * Acquires the machine-wide merge-train lock in FIFO order by start time.
  * @param {{
  *   label: string,
@@ -194,16 +231,12 @@ export async function acquireTrainLock({
   mkdirSync(queueDir, { recursive: true })
 
   const id = randomBytes(8).toString('hex')
-  const seq = (nextEnqueueSeq += 1)
   const startedAtMs = now()
   const startedAt = new Date(startedAtMs).toISOString()
   const paddedMs = String(Math.max(0, Math.floor(startedAtMs))).padStart(16, '0')
-  const paddedSeq = String(seq).padStart(8, '0')
-  const ticketFile = `ticket-${paddedMs}-${paddedSeq}-${id}.json`
-  const ticketPath = join(queueDir, ticketFile)
   /** @type {QueueTicket} */
   const ticket = { kind: TICKET_KIND, pid, label, startedAt, startedAtMs }
-  writeFileSync(ticketPath, JSON.stringify(ticket))
+  const { ticketFile, ticketPath } = allocateTicketFile(queueDir, paddedMs, ticket)
 
   const ownerFile = `owner-${id}.json`
   const staging = `${lockDir}.acquire-${id}`

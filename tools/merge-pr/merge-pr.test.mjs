@@ -2,10 +2,12 @@
  * Unit tests for `tools/merge-pr` with stubbed git/gh adapters (zero external deps).
  */
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { acquireTrainLock, runMergePr } from './index.mjs'
 
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
@@ -306,37 +308,60 @@ describe('tools/merge-pr', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-lock-'))
     const lockDir = join(tmp, 'merge-train.lock')
     try {
-      // 1. Simultaneous same-ms FIFO ordering: 8 waiters enqueued at the exact same timestamp
-      //    behind a holder must acquire in exact enqueue order 0..7
+      // 1. Multi-process simultaneous same-ms FIFO ordering: 8 separate Node processes enqueued
+      //    at the exact same millisecond (1700000000000) behind a held lock must acquire in exact order 0..7
       const holder = await acquireTrainLock({
         label: 'PR #0',
         lockDir,
-        pid: 1000,
-        now: () => 500,
-        isAlive: () => true,
+        now: () => 1_700_000_000_000 - 1000,
         log: () => {},
       })
+      const trainLockUrl = pathToFileURL(resolve('tools/merge-pr/train-lock.mjs')).href
+      const childScript = `
+        import { acquireTrainLock } from ${JSON.stringify(trainLockUrl)};
+        const idx = Number(process.env.WAITER_IDX);
+        const lock = await acquireTrainLock({
+          label: 'PR #' + idx,
+          lockDir: process.env.LOCK_DIR,
+          now: () => 1700000000000,
+          pollMs: 15,
+          log: (m) => { if (m.includes('waiting for')) process.stdout.write('QUEUED\\n'); },
+        });
+        process.stdout.write('ACQUIRED:' + idx + '\\n');
+        lock.release();
+      `
       const acquiredOrder = []
-      const waiterPromises = []
+      const children = []
       for (let i = 0; i < 8; i += 1) {
-        waiterPromises.push(
-          acquireTrainLock({
-            label: `PR #${i + 1}`,
-            lockDir,
-            pid: 2000 + i,
-            now: () => 1000,
-            pollMs: 10,
-            isAlive: () => true,
-            log: () => {},
-          }).then((lock) => {
-            acquiredOrder.push(i)
-            lock.release()
-          }),
-        )
+        const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, LOCK_DIR: lockDir, WAITER_IDX: String(i) },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        let queuedResolve
+        const queuedPromise = new Promise((r) => {
+          queuedResolve = r
+        })
+        let buf = ''
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8')
+          for (const line of buf.split('\n')) {
+            if (line === 'QUEUED') queuedResolve()
+            if (line.startsWith('ACQUIRED:')) acquiredOrder.push(Number(line.slice('ACQUIRED:'.length)))
+          }
+          buf = buf.slice(buf.lastIndexOf('\n') + 1)
+        })
+        const exitPromise = new Promise((res, rej) => {
+          let stderr = ''
+          child.stderr.on('data', (d) => {
+            stderr += d.toString('utf8')
+          })
+          child.on('exit', (code) => (code === 0 ? res() : rej(new Error(`child ${i} exited ${code}: ${stderr}`))))
+        })
+        await queuedPromise
+        children.push(exitPromise)
       }
-      await new Promise((r) => setTimeout(r, 25))
       holder.release()
-      await Promise.all(waiterPromises)
+      await Promise.all(children)
       assert.deepEqual(acquiredOrder, [0, 1, 2, 3, 4, 5, 6, 7])
 
       // 2. Stale-PID takeover
@@ -415,7 +440,28 @@ describe('tools/merge-pr', () => {
     assert.equal(bareRes.ok, false)
     assert.match(bareRes.message, /gate change approval must explicitly name/)
 
-    // With --coordinator, descriptive approval naming gate files -> allowed
+    // With --coordinator, approval naming a DIFFERENT file (docs/pending-gates.json.example) -> refused
+    const wrongFileStub = makeStubAdapter({
+      pr: {
+        baseRefName: 'integration/m2',
+        headRefName: 'coord/update-pending-gates',
+        files: ['tests/pending-gates.json'],
+        reviews: [
+          {
+            author: { login: 'dsh-codex-review4' },
+            state: 'COMMENTED',
+            body: 'VERDICT: APPROVE\ndocs/pending-gates.json.example formatting',
+            commit: { oid: HEAD_A },
+            submittedAt: '2027-01-01T02:00:00Z',
+          },
+        ],
+      },
+    })
+    const wrongFileRes = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: wrongFileStub.adapter })
+    assert.equal(wrongFileRes.ok, false)
+    assert.match(wrongFileRes.message, /gate change approval must explicitly name/)
+
+    // With --coordinator, descriptive approval naming exact gate files -> allowed
     const coordStub = makeStubAdapter({ pr: gatePrNamed })
     const coordRes = await runMergePr({ prNumber: 70, dryRun: true, coordinator: true, adapter: coordStub.adapter })
     assert.equal(coordRes.ok, true)
