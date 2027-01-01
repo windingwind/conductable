@@ -38,7 +38,7 @@ async function makeOwnerSessionSetup() {
 describe('Session bound-view contract (ADR-0007 baseline)', () => {
   it('activates as a Cordis plugin providing both conductableAccessV1 and conductableSessionV1', async () => {
     const ctx = new Context()
-    const fork = ctx.plugin(sessionPlugin)
+    const fork = ctx.plugin(sessionPlugin, { dbPath: ':memory:' })
     await fork.await()
     try {
       const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined

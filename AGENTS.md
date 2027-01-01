@@ -1,6 +1,6 @@
 # conductable — implementation mandate (R1, internal)
 
-**Normative source:** `Fleet_DSH_架构与实施规划_v0.4.pdf`. The spec uses the working name *Fleet*; the project name is **conductable**. This file summarizes the execution constraints; it does not replace the PDF's detailed contracts and gates. Place this file at the repository root as `AGENTS.md`. Treat the release context as internal until the project owner authorizes public disclosure.
+**Normative source:** the internal spec v0.4 (*Fleet DSH architecture and implementation plan*; not published). Page references such as `spec p.32` refer to it. The spec uses the working name *Fleet*; the project name is **conductable**. This file summarizes the execution constraints; it does not replace the spec's detailed contracts and gates.
 
 ## Mission
 
@@ -30,6 +30,7 @@ Use DSH/Cordis as Host and extension mechanism. Do not create a second agent loo
 3. If an upstream path fails: reproduce → seek equivalent structured alternatives → coordinate upstream via project owner → record BLOCKER, impact, evidence and options. Continue independent work. Never substitute passive receive for active communication or pretend a volatile native approval survives restart.
 4. You may choose private libraries and implementation details, or record ADRs for equivalent implementation routes. You MUST obtain recorded owner approval before modifying R1 scope, independent package boundaries, public compatibility promises, security model or release commitments. An ADR alone is not approval. No self-authorized R2 deferral.
 5. Report `PASS`, `FAIL`, `BLOCKED`, `NOT_VERIFIED`; `NOT_APPLICABLE` only for documented optional capabilities/non-goals. Do not alter acceptance tests to turn a failure into success. R1 MUST gates cannot be skipped or downgraded.
+6. Lane PRs into `integration/m2` follow the lane PR process (owner decision D303, 2027-01-01; internal record): a lane requests its own reviews and self-merges when CI is green, every asked reviewer's latest verdict on the current head has no Blocker/Major (a conflict-free merge of `integration/m2` excepted), no NEED: is open and only files on its ownership list changed. Gate files (`tests/pending-gates.json`, `tests/suites.json`, `.github/`, the architecture boundary gate) and `packages/api-v1` stay coordinator-merged (gate changes also need the D300b post-merge audit). `main` changes only through the coordinator's single Integration Candidate PR.
 
 ## Development and test environments (mandatory)
 

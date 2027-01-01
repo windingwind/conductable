@@ -1,5 +1,5 @@
 /**
- * PROV-01 real-host smoke test (R01, R03, R05; docs/lanes/L4-provider-dsh.md).
+ * PROV-01 real-host smoke test (R01, R03, R05; lane L4).
  *
  * Installs the built `@conductable/provider-dsh` package into the unmodified pinned DSH
  * 0.4.1-alpha.1 host in an isolated DSH_HOME and drives the real `DshRuntimeProvider` over

@@ -5,6 +5,8 @@
  * `exitCode` and `signalCode`, and escalates shutdown `SIGTERM -> second SIGTERM (force exit) -> SIGKILL`.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { parseInactiveWarnings, type InactiveEntry } from './dsh-config.js'
 import {
   collectStartupLogsSync,
@@ -59,6 +61,12 @@ export interface BootOptions {
   allowActivationFailure?: boolean
   /** Extra non-reserved env overrides scoped to this boot invocation. */
   extraEnv?: Record<string, string>
+  /**
+   * Keep DSH's `hmr` file watcher enabled on this boot. Defaults to `false`, which prepends a
+   * documented `- id: hmr / disabled: true` patch (same as DSH's own `headless`/`sdk-app` bundles)
+   * to avoid unnecessary macOS `uv__fsevents_close` teardown latency on isolated test hosts.
+   */
+  enableHmr?: boolean
 }
 
 /** Options for shutting down a booted DSH child process. */
@@ -136,8 +144,21 @@ interface BootParams {
   readonly deps?: BootProcessDeps
 }
 
-function buildBootArgs(profile: string, options: BootOptions): string[] {
+const NO_HMR_PATCH_FILENAME = '.conductable-no-hmr.patch.yml'
+const NO_HMR_PATCH_YAML = '- id: hmr\n  disabled: true\n'
+
+function ensureNoHmrPatch(homeDir: string): string | null {
+  if (!existsSync(homeDir)) return null
+  const patchPath = join(homeDir, NO_HMR_PATCH_FILENAME)
+  writeFileSync(patchPath, NO_HMR_PATCH_YAML, 'utf8')
+  return patchPath
+}
+
+function buildBootArgs(profile: string, options: BootOptions, noHmrPatchPath: string | null): string[] {
   const args: string[] = ['--profile', profile]
+  if (noHmrPatchPath) {
+    args.push('--patch', noHmrPatchPath)
+  }
   for (const patch of options.patches ?? []) {
     args.push('--patch', patch)
   }
@@ -332,7 +353,11 @@ export async function bootDshProcess(params: BootParams): Promise<BootedDshProce
   const timeoutMs = options.timeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS
   const graceMs = deps?.stderrFlushGraceMs ?? STDERR_FLUSH_GRACE_MS
 
-  const child = spawn(cliPath, buildBootArgs(profile, options), { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const noHmrPatchPath = options.enableHmr === true ? null : ensureNoHmrPatch(homeDir)
+  const child = spawn(cliPath, buildBootArgs(profile, options, noHmrPatchPath), {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
   const buffers = { stdout: '', stderr: '' }
   let handedOff = false
   try {

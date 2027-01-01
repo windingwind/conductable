@@ -1,109 +1,109 @@
 name: ci
+# Triggers: pull_request and push only. Never pull_request_target: fork PRs must run with the
+# read-only token and without secrets (the repo is public; outside-contributor workflows need approval).
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
+    # integration/**: self-merges land there without a branch-protection "up to date" check (not
+    # available on this plan), so every new integration tip is re-tested as a whole.
+    # train/**: throwaway merge-train tips (tools/merge-pr): one combined tip per batch, tested once.
+    branches: [main, 'integration/**', 'train/**']
 
 permissions:
   contents: read
 
+# Shared, cancel-in-progress group only for PRs and merge-train branches: a newer push there supersedes
+# the older run. Integration and main pushes get a unique group (run_id): a group keeps at most one
+# pending run and would drop an older queued one, and every integration tip and every main push
+# (main-via-pr) must be tested.
+concurrency:
+  group: ${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/')) && format('ci-{0}', github.event.pull_request.number || github.ref) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/') }}
+
 jobs:
-  checks:
+  # One cloud job instead of nine: Actions bills each job rounded up to a whole minute, and every
+  # job repeated checkout, install and build. Each gate is its own step that runs even after an
+  # earlier failure (`!cancelled()`), so one run still reports every failing gate by name.
+  # Gate suites: test:host (pinned DSH CLI) runs in the host job; test:probes (real provider
+  # credentials) runs locally with evidence. Only suites listed in tests/pending-gates.json may be
+  # empty; scripts/ci-gate.sh downgrades their NOT_VERIFIED exit to a warning. Release CI must treat
+  # NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
+  verify:
+    # Draft PRs get no CI; marking a PR ready (ready_for_review) starts it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: pnpm typecheck
-      - run: pnpm build
-      - run: pnpm test:architecture
-      - run: pnpm test:unit
-      - run: pnpm pack:all ci
-      - uses: actions/upload-artifact@v4
-        with:
-          name: conductable-packages
-          path: artifacts/packages/ci/
-
-  # Gate suites. test:integration is deterministic and runs here; test:host (pinned DSH CLI) and
-  # test:probes (real provider credentials) run locally with evidence in the PR body.
-  # Only suites listed in tests/pending-gates.json may be empty; scripts/ci-gate.sh
-  # downgrades their NOT_VERIFIED exit to a warning. Every other failure fails the job.
-  # Release CI must treat NOT_VERIFIED as failure (AGENTS.md: R1 MUST gates cannot be skipped).
-  gates:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        gate: [test:integration, test:contract, test:security, test:e2e:fake, test:compat]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: scripts/ci-gate.sh ${{ matrix.gate }}
-
-  # Public API diff of packages/api-v1, base vs head (spec p.37): declarations + exports (see
-  # scripts/api-report.mjs; runtime schemas not covered yet). Reported in the job summary and as an
-  # artifact; "unchanged" is stated explicitly; diff errors fail the job.
-  # L2 host tests (owner decision D300a): real pinned DSH CLI on the self-hosted macOS runner of this
-  # project (label dsh-host). Tests only: no secrets are provided, each test isolates DSH_HOME under
-  # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
-  host:
-    if: github.event_name == 'pull_request'
-    # Per-PR group: a new push cancels only that PR's superseded host run. No shared group: a shared
-    # group keeps one pending job and cancels other PRs' queued runs; the single runner serializes jobs.
-    runs-on: [self-hosted, dsh-host]
-    concurrency:
-      group: host-pr-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
-    env:
-      DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
+    outputs:
+      host: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
       - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test:host
-      # The runner workspace is reused across jobs on a small disk; drop isolated DSH homes and evidence.
-      - if: always()
-        run: rm -rf artifacts/tmp artifacts/evidence
-
-  api-diff:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - id: install
+        run: pnpm install --frozen-lockfile
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm lint
+      - if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm typecheck
+      - id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm build
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm test:architecture
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm test:unit
+      - name: gate test:integration
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts/ci-gate.sh test:integration
+      - name: gate test:contract
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts/ci-gate.sh test:contract
+      - name: gate test:security
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts/ci-gate.sh test:security
+      - name: gate test:e2e:fake
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts/ci-gate.sh test:e2e:fake
+      - name: gate test:compat
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: scripts/ci-gate.sh test:compat
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm pack:all ci
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
         with:
-          path: head
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: base
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: head/.node-version
-      - run: corepack enable
-      - name: build contract package (base and head)
+          name: conductable-packages
+          path: artifacts/packages/ci/
+      # Scans all history reachable from the checked-out ref (PR merge ref, integration, train or main).
+      - name: secret-scan (gitleaks, pinned + checksum-verified binary)
+        if: ${{ !cancelled() }}
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
         run: |
-          for side in base head; do
-            (cd "$side" && pnpm install --frozen-lockfile && cd packages/api-v1 && pnpm exec tsc -b)
-          done
-      - name: diff public API (declarations + exports)
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLo "$RUNNER_TEMP/$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact -c .gitleaks.toml --log-opts=HEAD --exit-code 1 .
+      # Public API diff of packages/api-v1, base vs head (spec p.37): declarations + exports (see
+      # scripts/api-report.mjs; runtime schemas not covered yet). "unchanged" is stated explicitly.
+      - name: api-diff (packages/api-v1, base vs head)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          node head/scripts/api-report.mjs base/packages/api-v1 api-base.txt
-          node head/scripts/api-report.mjs head/packages/api-v1 api-head.txt
+          base="$RUNNER_TEMP/api-base"
+          git worktree add --detach "$base" "$BASE_SHA"
+          (cd "$base" && pnpm install --frozen-lockfile && cd packages/api-v1 && pnpm exec tsc -b)
+          (cd packages/api-v1 && pnpm exec tsc -b)
+          node scripts/api-report.mjs "$base/packages/api-v1" api-base.txt
+          node scripts/api-report.mjs packages/api-v1 api-head.txt
           status=0
           diff -u api-base.txt api-head.txt > api.diff || status=$?
           case "$status" in
@@ -111,33 +111,146 @@ jobs:
             1) { echo "Public API of packages/api-v1 (declarations + exports): **changed**"; echo '```diff'; cat api.diff; echo '```'; } >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo "::error title=api-diff::diff failed with status $status"; exit "$status" ;;
           esac
-      - uses: actions/upload-artifact@v4
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
         with:
           name: api-diff
           path: |
             api-base.txt
             api-head.txt
             api.diff
-
-  secret-scan:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      # Scans all history reachable from the checked-out ref (PR merge ref or main), not every fetched
-      # branch: each lane branch is scanned in its own PR, main on push.
-      - name: gitleaks (history of this ref, pinned + checksum-verified binary)
+      # Host scheduling (PRs only): host runs per PR only for the real-host harness, provider-dsh,
+      # plugin wiring (each package's cordis.patch.yml / package.json) and shared build/suite inputs.
+      # Package *source* changes are host-tested on the batched merge-train tip (train/**) before merge
+      # and on the integration push after it, by design. A scheduling optimisation, not the host gate.
+      - id: scope
+        if: ${{ !cancelled() }}
         env:
-          GITLEAKS_VERSION: 8.30.1
-          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HOST_PATHS: '^(tests/host/|tests/integration/support/|tests/probes/support/|packages/provider-dsh/|packages/[^/]+/(cordis\.patch\.yml|package\.json)$|scripts/with-host-lock\.mjs|scripts/run-suite\.mjs|scripts/lib/(host-lock|suite-runner)\.mjs|vitest\.config\.ts|tests/(suites|pending-gates)\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|tsconfig[^/]*\.json|\.node-version|\.github/workflows/)'
         run: |
-          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -sSfLo "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
-          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -
-          tar -xzf "$archive" gitleaks
-          ./gitleaks git --redact -c .gitleaks.toml --log-opts=HEAD --exit-code 1 .
+          case "$EVENT:$REF" in
+            push:refs/heads/integration/*|push:refs/heads/train/*) run=true ;;
+            pull_request:*)
+              # --no-renames: a move out of a watched path must still report the watched (deleted) path.
+              changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
+              printf '%s\n' "$changed"
+              if grep -Eq "$HOST_PATHS" <<<"$changed"; then run=true; else run=false; fi ;;
+            *) run=false ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "host: $run"
+
+  # L2 host tests: the real pinned DSH CLI on a GitHub-hosted macOS runner (arm64). Tests only: no
+  # secrets are provided, each test isolates DSH_HOME under artifacts/tmp/, and the checkout keeps no
+  # credentials. DSH is downloaded on every run from the owner-provided mirror, pinned by version,
+  # SHA-256 and Developer ID team (A-17); the DMG is never cached, uploaded as an artifact or
+  # committed. A missing pin or an unavailable source skips: "host: SKIPPED (reason)" with a warning,
+  # exit 0, suite not run. A skip is NOT a pass: release must treat it as NOT_VERIFIED (A-16). Any
+  # local, checksum, bundle or signature failure fails the job. No fallback to any self-hosted runner. Runs after verify, when verify's scope step says so
+  # (always on integration and merge-train pushes). It inherits the workflow concurrency group.
+  host:
+    needs: verify
+    if: ${{ needs.verify.result == 'success' && needs.verify.outputs.host == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    # A skipped host run still concludes 'success'. Consumers (pr-loop, merge train, IC) must read the
+    # 'host skipped' warning annotation on this check run, or this output, and treat a skip as
+    # NOT_VERIFIED, never as a pass (docs/assumptions.md A-16).
+    outputs:
+      ran: ${{ steps.dsh.outputs.ready }}
+    env:
+      DSH_VERSION: 0.4.1-alpha.1
+      # Owner-provided source (decision D305): a third-party GitHub mirror of the vendor DMG, because the
+      # vendor host (download.deepseek.com) was unreachable. Trust comes from the pinned SHA-256 plus the
+      # Developer ID signature check below (TeamIdentifier of Hangzhou DeepSeek Artificial Intelligence
+      # Co., Ltd), not from the mirror. The DMG is never committed, cached or re-hosted.
+      DSH_DMG_URL: https://github.com/LinJianKun/deepseek-harness-desktop-mirror/releases/download/v0.4.1-alpha.1/deepseek-harness-0.4.1-alpha.1-mac-arm64.dmg
+      DSH_DMG_SHA256: a0307cf95b6ab72a0208fa65fe472fd594ba5fa4acc2ca76b8b2fc2c4952f750
+      DSH_TEAM_ID: NAN929V4UM
+    steps:
+      - id: dsh
+        # Unreachable source -> skip with reason (NOT_VERIFIED). Integrity or signature mismatch -> fail.
+        name: install pinned, signature-checked DSH (skip if unreachable, fail on mismatch)
+        run: |
+          fail() {
+            trap - ERR
+            echo "::error title=host DSH integrity::$1"
+            echo "host: FAILED ($1)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          skip() {
+            trap - ERR
+            echo "::warning title=host skipped::$1"
+            echo "host: SKIPPED ($1)" >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [ -n "$DSH_VERSION" ] && [ -n "$DSH_DMG_URL" ] && [ -n "$DSH_DMG_SHA256" ] && [ -n "$DSH_TEAM_ID" ] \
+            || skip "DSH version, download URL, SHA-256 or team id not pinned"
+          [[ "$DSH_DMG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "pinned SHA-256 is not 64 lowercase hex digits"
+          mnt="$RUNNER_TEMP/dsh-mnt"; app_dir="$RUNNER_TEMP/dsh-app"; mounted=false
+          # Any unexpected command failure after this point is reported (never a silent -e abort), and a
+          # mounted image is always detached.
+          trap 'rc=$?; [ "$mounted" = true ] && hdiutil detach "$mnt" >/dev/null 2>&1 || true; exit $rc' EXIT
+          trap 'fail "provisioning command failed (line $LINENO)"' ERR
+          dmg="$RUNNER_TEMP/dsh.dmg"
+          # Total download budget stays well below the job timeout: at most 3 attempts x 280 s + delays,
+          # capped at 900 s overall by --retry-max-time.
+          curl -sSfL --retry 2 --retry-delay 5 --retry-max-time 900 --connect-timeout 20 --max-time 280 \
+            -o "$dmg" "$DSH_DMG_URL" || {
+              rc=$?
+              # Skip only when the source is unavailable (DNS, connect, HTTP error, timeout, TLS or
+              # transfer errors). Local failures (e.g. 23 write error, full disk, bad option) fail.
+              case "$rc" in
+                5|6|7|22|28|35|47|52|55|56|92) skip "pinned download unavailable (curl exit $rc): $DSH_DMG_URL" ;;
+                *) fail "pinned download failed locally (curl exit $rc)" ;;
+              esac
+            }
+          actual="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+          [ "$actual" = "$DSH_DMG_SHA256" ] || fail "SHA-256 mismatch for DSH ${DSH_VERSION}: got $actual"
+          # A DMG fetched with curl carries no com.apple.quarantine attribute, so Gatekeeper does not
+          # block the CLI inside the copied bundle.
+          mkdir -p "$mnt" "$app_dir"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || fail "hdiutil attach failed"
+          mounted=true
+          app="$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)"
+          [ -n "$app" ] || fail "no .app bundle in the DMG"
+          ditto "$app" "$app_dir/DeepSeek Harness.app" || fail "copying the app out of the DMG failed"
+          hdiutil detach "$mnt" >/dev/null || fail "hdiutil detach failed"
+          mounted=false
+          app="$app_dir/DeepSeek Harness.app"
+          # Signature: a valid deep Developer ID signature from the expected team, accepted by Gatekeeper.
+          codesign --verify --deep --strict "$app" || fail "codesign verification failed"
+          team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+          [ "$team" = "$DSH_TEAM_ID" ] || fail "TeamIdentifier is '$team', expected $DSH_TEAM_ID"
+          spctl --assess --type execute "$app" || fail "Gatekeeper (spctl) rejected the app"
+          rm -f "$dmg"
+          cli="$app_dir/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+          [ -f "$cli" ] && [ -x "$cli" ] || fail "dsh CLI missing or not an executable file at $cli"
+          {
+            echo "DSH_APP=$app_dir/DeepSeek Harness.app"
+            echo "DSH_CLI=$cli"
+          } >> "$GITHUB_ENV"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - if: steps.dsh.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: steps.dsh.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - if: steps.dsh.outputs.ready == 'true'
+        run: corepack enable
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm build
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm test:host
 
   # Detection only, not prevention: branch protection is unavailable for this private repo on the
   # current GitHub plan. scripts/ci/check-main-via-pr.mjs fails when a push to main contains any
