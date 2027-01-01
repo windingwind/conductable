@@ -6,13 +6,9 @@
  * external messaging delivery, and around native approval answers, then restarts over the
  * exact same persisted storage (`artifacts/tmp/` + `SessionRepository`).
  */
-import { asRequestId, type IdentityNamespace, type RequestId } from '../../../../packages/api-v1/src/common/index.js'
+import { asRequestId } from '../../../../packages/api-v1/src/common/index.js'
 import type { WakeupPolicyV1 } from '../../../../packages/api-v1/src/messaging/index.js'
-import type {
-  ProviderInstanceId,
-  SessionId,
-  SessionObservation,
-} from '../../../../packages/api-v1/src/session/index.js'
+import type { ProviderInstanceId } from '../../../../packages/api-v1/src/session/index.js'
 import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../../packages/agent-tools/src/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../../packages/organization/src/index.js'
 import {
@@ -33,18 +29,13 @@ export class SimulatedCrashError extends Error {
 export type LedgerCrashTrigger = (record: LedgerRecord) => boolean
 
 /**
- * Delegating `SessionRepository` that persists to an inner `InMemorySessionRepository` and
- * optionally aborts (throws `SimulatedCrashError`) immediately BEFORE writing a matching
- * ledger state transition — simulating a crash after the prior durable write succeeded.
+ * Subclass of `InMemorySessionRepository` that optionally aborts (throws `SimulatedCrashError`)
+ * immediately BEFORE writing a matching ledger state transition — simulating a crash after the
+ * prior durable write succeeded while inheriting all repository methods (including `reserveLedger`).
  */
-export class FaultInjectingSessionRepository implements SessionRepository {
-  private readonly inner: InMemorySessionRepository
+export class FaultInjectingSessionRepository extends InMemorySessionRepository {
   private crashTrigger: LedgerCrashTrigger | undefined
   private crashPointLabel = 'ledger-write'
-
-  constructor(inner = new InMemorySessionRepository()) {
-    this.inner = inner
-  }
 
   /** Arm a one-shot crash immediately before `putLedger` persists a record matching `trigger`. */
   armCrashBeforeWrite(label: string, trigger: LedgerCrashTrigger): void {
@@ -57,45 +48,13 @@ export class FaultInjectingSessionRepository implements SessionRepository {
     this.crashTrigger = undefined
   }
 
-  getSession(sessionId: SessionId): SessionObservation | undefined {
-    return this.inner.getSession(sessionId)
-  }
-
-  listSessions(): SessionObservation[] {
-    return this.inner.listSessions()
-  }
-
-  putSession(observation: SessionObservation): void {
-    this.inner.putSession(observation)
-  }
-
-  deleteSession(sessionId: SessionId): void {
-    this.inner.deleteSession(sessionId)
-  }
-
-  getLedger(namespace: IdentityNamespace, requestId: RequestId): LedgerRecord | undefined {
-    return this.inner.getLedger(namespace, requestId)
-  }
-
-  listLedger(): LedgerRecord[] {
-    return this.inner.listLedger()
-  }
-
-  putLedger(record: LedgerRecord): void {
+  override putLedger(record: LedgerRecord): void {
     if (this.crashTrigger?.(record)) {
       const label = this.crashPointLabel
       this.crashTrigger = undefined
       throw new SimulatedCrashError(label)
     }
-    this.inner.putLedger(record)
-  }
-
-  getProviderGeneration(providerId: ProviderInstanceId): number {
-    return this.inner.getProviderGeneration(providerId)
-  }
-
-  setProviderGeneration(providerId: ProviderInstanceId, generation: number): void {
-    this.inner.setProviderGeneration(providerId, generation)
+    super.putLedger(record)
   }
 }
 
