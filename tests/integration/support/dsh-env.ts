@@ -190,7 +190,11 @@ export function buildIsolatedEnv(
   assertNoReservedEnvOverrides(options.extraEnv, 'extraEnv')
   assertNoReservedEnvOverrides(options.credentialsEnv, 'credentialsEnv')
 
-  const env: NodeJS.ProcessEnv = { ...buildSanitizedBaseEnv(options.baseEnv) }
+  const env: NodeJS.ProcessEnv = {
+    ...buildSanitizedBaseEnv(options.baseEnv),
+    // Disable outbound OTEL telemetry flush by default on isolated test hosts (callers may override via extraEnv).
+    DSH_TELEMETRY_DISABLED: '1',
+  }
   if (options.extraEnv) Object.assign(env, options.extraEnv)
   if (options.credentialsEnv) Object.assign(env, options.credentialsEnv)
   env.DSH_HOME = realHome
