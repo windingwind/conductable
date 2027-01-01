@@ -1,6 +1,6 @@
 # ADR-0014: Packaged DSH Desktop Install, Upgrade, and Rollback Gate (INSTALL-01)
 
-Status: Partially accepted (`D316, 2027-01-01`). Q1 (platforms), Q4 (upgrade matrix & rollback), and second DSH host pin (`0.4.1-alpha.2`) are decided; Q2 (R1 distribution channel) remains open until release time.
+Status: Accepted (`D316, 2027-01-01`). Q1 (platforms), Q2 (R1 distribution matching standard DSH npm plugin publishing), Q4 (upgrade matrix & rollback), and second DSH host pin (`0.4.1-alpha.2`) are decided; Q3 (hosted `macos-latest` headless Desktop CI contract) remains open pending workflow wiring and a hosted run.
 
 ## Context
 
@@ -63,11 +63,11 @@ Post-rollback assertions:
   - Refuse any resolved path inside `~/.dsh`, `~/.codex`, `~/.claude`, or the OS default Electron `userData` directory (e.g. `~/Library/Application Support/DeepSeek Harness`).
   - Verify the effective Desktop `userData` and `DSH_HOME` paths before any destructive step (upgrade, rollback, uninstall) and **fail closed** (`FAIL`, aborting before mutation) if isolation cannot be confirmed.
 - **Packaged Desktop launch on headless CI**: Launch `"$DSH_APP/Contents/MacOS/DeepSeek Harness"` directly (avoiding `open -a` LaunchServices session reuse) with isolated `DSH_HOME`, `--user-data-dir`, and `--profile desktop` (or the documented Desktop profile flag) under a bounded startup timeout. Verify the Desktop runtime's local readiness signal, Electron main-process liveness, and absence of `startup-*.log` errors; shut down via `SIGTERM` with bounded `SIGKILL` fallback.
-- **Scheduling & locking**: Locally run via `pnpm test:install` under `scripts/with-host-lock.mjs`. In CI, run on `macos-latest` only (`D316, 2027-01-01`) for `integration/**`, `train/**`, release candidates, and PRs touching packaging/install paths (`scripts/pack-all.mjs`, `scripts/test-install.mjs`, `packages/bundle/`, `package.json`).
+- **Scheduling & locking**: Locally run via `pnpm test:install` under `scripts/with-host-lock.mjs`. `macos-latest` is the **intended** automated CI target (`D316, 2027-01-01`) for `integration/**`, `train/**`, release candidates, and PRs touching packaging/install paths (`scripts/pack-all.mjs`, `scripts/test-install.mjs`, `packages/bundle/`, `package.json`); today `.github/workflows/ci.yml` runs `pnpm test:host` on `macos-latest`, and wiring `pnpm test:install` into CI is tracked as a separate coordinator-merged workflow change.
 
 ### 4b. Windows and Linux supervised manual acceptance checklist (`D316, 2027-01-01`)
 
-Automated `INSTALL-01` CI runs on `macos-latest` only. Before R1 sign-off on Windows and Linux, run a supervised manual acceptance pass on an unmodified official packaged DSH Desktop installer for each target OS (do not automate in CI) and record evidence alongside the release checklist (spec p.37):
+Automated `INSTALL-01` CI targets `macos-latest` only (not yet wired in `.github/workflows/ci.yml`; Windows/Linux are not automated in CI). Before R1 sign-off on Windows and Linux, run a supervised manual acceptance pass on an unmodified official packaged DSH Desktop installer for each target OS (do not automate in CI) and record evidence alongside the release checklist (spec p.37):
 
 1. **Clean isolated profile**: Provision a fresh OS user or disposable `DSH_HOME` + `--user-data-dir` (never the operator's ordinary Desktop profile). Verify the official installer checksum and vendor signature (Authenticode on Windows; vendor checksum/GPG signature on Linux).
 2. **Packaged tarball install**: Serve the frozen `pnpm pack:all` tarballs (verified against `SHA256SUMS`) from a local loopback registry (`@conductable:registry`) and install `@conductable/bundle` + `@conductable/example-provider` into the `desktop` profile. Launch packaged Desktop and confirm all plugins activate with zero `startup-*.log` errors.
@@ -82,6 +82,44 @@ Automated `INSTALL-01` CI runs on `macos-latest` only. Before R1 sign-off on Win
   - `FAIL` (exit 1): DMG checksum/codesign/Gatekeeper mismatch, tarball `SHA256SUMS` mismatch, unconfirmed `DSH_HOME`/`userData` isolation (fail closed), plugin install/boot error, fatal `startup-*.log`, lost user config/data, incompatible version silently accepted, or rollback failure.
   - `PASS` (exit 0): every stage (pack integrity, verified dual-path isolation, Desktop install, negative host/runtime version-negotiation refusal, seeded data upgrade, rollback, uninstall/reinstall) verified.
 - **Cleanup & forensics**: Always close the loopback registry, terminate any spawned Desktop/CLI child processes, and emit a redacted evidence bundle under `artifacts/evidence/INSTALL-01/<timestamp>/manifest.json` (recording DSH Desktop/CLI versions, tarball SHA-256s, verified isolated path roots, per-stage timings, and sanitized logs). Preserve `workDir` when `KEEP_DSH_TMP=1` for debugging; otherwise remove it in `finally`.
+
+## Distribution (`D316, 2027-01-01`)
+
+Per owner decision `D316` (`2027-01-01`), conductable R1 is distributed using the **standard DSH plugin publishing path on the public npm registry (`https://registry.npmjs.org/`)**. No public publish, `npm login`, registry token, or dist-tag creation occurs before R1 release time on explicit owner go.
+
+### Upstream DSH plugin install & registry mechanics (verified at `dsh-v0.4.1-alpha.1`)
+
+- **Command & package manager**: `dsh plugin --profile <name> <pnpm-args...>` forwards verbatim to the bundled `pnpm` inside `$DSH_HOME/profiles/<name>`, initializes a base-backed profile (`@deepseek-ai/dsh-base`) on first use, and reconciles `dsh.profile.bundles` in the profile's `package.json` for every installed package declaring `dsh.bundle.patch` (`packages/boot/plugin-manager/src/operations.ts`, `docs/user/develop/basic/publish.md`).
+- **Registry resolution**: Defaults to `https://registry.npmjs.org/` (`OFFICIAL_NPM_REGISTRY`) with `https://registry.npmmirror.com/` as configured public fallback (`packages/boot/plugin-manager/src/registry.ts`). Custom/scoped registries configured via pnpm (`NPM_CONFIG_USERCONFIG` / `.npmrc` `@conductable:registry=...` or `--registry <url>`) are queried alone and never fall through to a public registry.
+- **Version specifiers, upgrade & remove**: Supports standard npm/pnpm specs (`pkg`, `pkg@<semver-or-tag>`, `file:/abs/path`, `link:/abs/path`, `.tgz` tarball path/URL, `github:org/repo#<sha>`). Upgrading runs `dsh plugin --profile <name> add <pkg>@<version>` (or `update`); uninstalling runs `dsh plugin --profile <name> remove <pkg>`, removing both the dependency and its `dsh.profile.bundles` layer.
+- **DSH-side checks**: No central package allowlist or plugin signature check exists in DSH itself. DSH enforces:
+  1. `engines.dsh` (checked pre-install via `pnpm view` and post-install/at boot via `evaluatePluginCompatibility`; decides alone when present, otherwise `@deepseek-ai/dsh*` peer ranges are checked; incompatible versions are refused unless explicitly exempted via `dsh plugin allow-version`).
+  2. `dsh.bundle.platforms` (when declared).
+  3. pnpm ≥10 build-script gating (`pnpm-workspace.yaml` `allowBuilds` in `build-approval.ts`): publishing **prebuilt** `dist/`/`lib/` artifacts to npm requires **zero** build-script approval from users.
+  4. Standard npm tarball integrity (`dist.integrity` SHA-512 SRI verified by pnpm).
+
+### First-party `@deepseek-ai/*` reference practice (read-only public npm check, `2027-01-01`)
+
+- Official DSH packages publish under `@deepseek-ai/*` on `https://registry.npmjs.org/` (e.g. `@deepseek-ai/dsh@0.4.0-rc.2` / `0.4.1-alpha.2`, `@deepseek-ai/dsh-base@0.4.0-rc.2` / `0.4.1-alpha.2`, `@deepseek-ai/cordis@4.3.0` / `4.3.1-alpha.3`, `@deepseek-ai/dsh-subagent-codex@0.4.1-alpha.2`, `@deepseek-ai/dsh-browser-use@0.4.1-alpha.2`, `@deepseek-ai/dsh-webhook@0.4.1-alpha.2`, `@deepseek-ai/dsh-webhook-github@0.4.1-alpha.2`).
+- Official user docs install them with `dsh plugin --profile <name> add @deepseek-ai/<pkg>` (e.g. `dsh plugin --profile web add @deepseek-ai/dsh-webhook @deepseek-ai/dsh-webhook-github`, `docs/user/guide/github-review.md`).
+- Installable bundles declare `dsh.bundle.patch: "./cordis.patch.yml"`, `publishConfig.access: "public"`, prebuilt entry points in `files`, and `peerDependencies["@deepseek-ai/cordis"]`. Third-party plugins should declare `engines.dsh` (as conductable already does: `>=0.4.1-alpha.1 <0.5.0`) rather than pinning exact internal `@deepseek-ai/dsh-*` peers.
+- First-party `@deepseek-ai/*` tarballs currently carry npm's standard registry ECDSA `dist.signatures` (2 signatures) and `dist.attestations: null` (no Sigstore provenance yet).
+
+### Conductable R1 distribution design
+
+- **Scope & package names**: `@conductable/*` on `https://registry.npmjs.org/` — all 14 independently installable workspace packages (`@conductable/api-v1`, `session`, `provider-dsh`, `provider-codex`, `provider-claude`, `organization`, `messaging`, `coordination`, `agent-tools`, `conductor`, `channel-telegram`, `channel-discord`, `ui`, `bundle`).
+  - *Scope availability (read-only check, `2027-01-01`, unclaimed)*: `GET https://registry.npmjs.org/-/org/conductable/package` returned `404 {"error":"Scope not found"}`, `scope:conductable` search returned `0` packages, and both `@conductable/bundle` and unscoped `conductable` returned `Not found`. If `@conductable` is claimed by a third party before release, fallback options for owner decision are `@conductable-ai/*` or `@windingwind/conductable-*` (no name change is made now).
+- **Install unit & user command**:
+  - Recommended full install: `dsh plugin --profile desktop add @conductable/bundle` (or `--profile web` / `--profile tui` for CLI profiles).
+  - Independent modular install (R07): users may also install individual plugin packages (e.g. `dsh plugin --profile desktop add @conductable/session @conductable/provider-dsh`) or third-party extensions (`dsh plugin --profile desktop add @conductable/example-provider`).
+  - Upgrade / remove: `dsh plugin --profile desktop add @conductable/bundle@<version>` and `dsh plugin --profile desktop remove @conductable/bundle`.
+- **Provenance & signing**: Even though first-party `@deepseek-ai/*` packages do not yet publish Sigstore attestations, conductable R1 should publish with **npm provenance (`pnpm publish --provenance`) from a manual-dispatch GitHub Actions release workflow using npm OIDC Trusted Publishing** (no long-lived npm automation token). Provenance metadata is transparently ignored by `dsh plugin add` on current DSH and verifiable via `npm audit signatures`. Packed release tarballs and `SHA256SUMS` are also archived on the GitHub Release for offline/air-gapped `dsh plugin add ./<tarball>.tgz` installs.
+- **Pre-release `INSTALL-01` validation**: `scripts/test-install.mjs` packs every workspace package via `pnpm pack:all` (verified against `SHA256SUMS`), serves them over a disposable loopback HTTP registry mirroring the public npm packument/tarball layout (`@conductable:registry=http://127.0.0.1:<port>`), and runs the exact same `dsh plugin --profile desktop add/remove @conductable/...` commands against the unmodified packaged Desktop.
+- **Release-time owner steps (blocked until R1 go)**:
+  1. Create/claim the `@conductable` organization on `npmjs.com` (or approve a fallback scope if taken).
+  2. Configure npm **Trusted Publishing (GitHub Actions OIDC)** for each `@conductable/*` package pointing to the release workflow (no long-lived npm token stored in repo secrets).
+  3. Approve the release preparation PR removing `"private": true`, setting `"publishConfig": { "access": "public" }`, setting the R1 license and semver version, and merging the manual-dispatch release workflow.
+  4. Approve and trigger the manual-dispatch publish run on the frozen R1 commit after all `R01`–`R08` gates pass.
 
 ## Alternatives considered
 
@@ -98,11 +136,11 @@ Automated `INSTALL-01` CI runs on `macos-latest` only. Before R1 sign-off on Win
 
 ## Open questions for the owner
 
-1. **Official R1 Desktop artifact & platforms** — *Partially answered (`D316, 2027-01-01`)*: `INSTALL-01` automation is **macOS CI only**; Windows and Linux are **supervised manual acceptance** (checklist in §4b above, not automated). The second preview build (`0.4.1-alpha.2`, `dmg2`) is pinned in `docs/upstream-matrix.md` via the same mirror with independent SHA-256, Developer ID `TeamIdentifier=NAN929V4UM`, and Gatekeeper verification (never committed, cached, or re-hosted). Final R1 stable DSH Desktop version/URL still awaits upstream release confirmation.
-2. **R1 distribution channel** — **STILL OPEN (`D316, 2027-01-01`)**: Deferred to release time (official DSH plugin marketplace vs public npm vs signed release tarballs). Until decided, `INSTALL-01` validates **packed tarballs over the disposable loopback registry only** and must never publish anything to any external registry.
-3. **Packaged Desktop headless CI contract** — *Empirically verified on macOS `0.4.1-alpha.1` / `0.4.1-alpha.2`*: Direct launch with isolated `DSH_HOME`, `--user-data-dir`, and `--remote-debugging-port=0` boots without triggering macOS TCC/GUI prompts; keep watching upstream releases for an official headless readiness flag.
+1. **Official R1 Desktop artifact & platforms** — *Partially answered (`D316, 2027-01-01`)*: `INSTALL-01` automation targets **macOS CI only** (not yet wired in `.github/workflows/ci.yml`); Windows and Linux are **supervised manual acceptance** (checklist in §4b above, not automated). The second preview build (`0.4.1-alpha.2`, `dmg2`) is pinned in `docs/upstream-matrix.md` via the same mirror with independent SHA-256, Developer ID `TeamIdentifier=NAN929V4UM`, and Gatekeeper verification (never committed, cached, or re-hosted). Final R1 stable DSH Desktop version/URL still awaits upstream release confirmation.
+2. **R1 distribution channel** — *Answered (`D316, 2027-01-01`)*: Publish R1 to `https://registry.npmjs.org/` under `@conductable/*` matching standard DSH plugin publishing (see **Distribution (`D316, 2027-01-01`)** above). Pre-release `INSTALL-01` validates the exact same commands over the disposable loopback registry with packed tarballs only; no external publish, login, token, or dist-tag until owner go at release time.
+3. **Packaged Desktop headless CI contract** — **OPEN for hosted `macos-latest` CI**: Direct launch with isolated `DSH_HOME`, `--user-data-dir`, and `--remote-debugging-port=0` has been verified prompt-free on **local macOS arm64** for both `0.4.1-alpha.1` and `0.4.1-alpha.2` (`artifacts/evidence/INSTALL-01/2027-01-01T21-33-56-400Z/manifest.json`), but has **not yet been verified on a GitHub-hosted `macos-latest` runner**. Keep open until `test:install` is wired into `.github/workflows/ci.yml` and a hosted run is linked.
 4. **Upgrade matrix & rollback semantics** — *Answered (`D316, 2027-01-01`)*: **BOTH** upgrade directions are mandatory for R1 (older conductable RC → final on the same DSH host, AND same conductable across DSH `0.4.1-alpha.1` → `0.4.1-alpha.2`). **Rollback** is satisfied by **backup-and-restore of the pre-upgrade DB/config snapshot** (no SQLite down-migrations required).
 
 ## Evidence / revisit trigger
 
-Revisit when Q2 (R1 distribution channel) is decided at release time, or when the first official DSH RC/stable Desktop DMG replaces the `0.4.1-alpha.1` / `0.4.1-alpha.2` preview pins in `docs/upstream-matrix.md`.
+Revisit when `test:install` is wired and verified on hosted `macos-latest` CI (Q3), when the first official DSH RC/stable Desktop DMG replaces the `0.4.1-alpha.1` / `0.4.1-alpha.2` preview pins in `docs/upstream-matrix.md`, or at R1 release time to execute the owner publish checklist.
