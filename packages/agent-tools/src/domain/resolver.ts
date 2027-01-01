@@ -29,8 +29,9 @@ import {
 } from '@conductable/api-v1/session'
 import type { EphemeralCredentialStore } from './credential-store.js'
 
-/** Default logical toolset & capability profile refs for the minimal M2 collaboration tools. */
+/** Default logical toolset ref for the minimal M2 collaboration tools. */
 export const DEFAULT_TOOLSET_REF = 'conductable.messaging.v1' as ToolsetRef
+/** Default logical capability profile ref for the minimal M2 collaboration tools. */
 export const DEFAULT_CAPABILITY_PROFILE_REF = 'conductable.participant.standard' as CapabilityProfileRef
 
 /** Callback executed by `confirm` as the controlling ingress to bind the execution endpoint in organization. */

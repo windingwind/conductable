@@ -1,5 +1,5 @@
 /**
- * L1 contract & gate tests for `@conductable/agent-tools` (D300c, D300d, ADR-0006, directive §5).
+ * L1 contract & gate tests for `@conductable/agent-tools` (D300c, D300d, ADR-0006, R03).
  *
  * Exercises:
  * 1. Three-harness ring (DSH <-> Codex <-> Claude) with NO conductor, using real spawned

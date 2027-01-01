@@ -1,6 +1,6 @@
 /**
  * Pre-migration consistent backup, verified restore, and transactional rollback
- * for `@conductable/organization` (directive §8).
+ * for `@conductable/organization` (R08).
  *
  * Takes a consistent `VACUUM INTO` backup before any schema upgrade, verifies
  * restore readiness (`PRAGMA integrity_check` + `user_version` + per-table row
