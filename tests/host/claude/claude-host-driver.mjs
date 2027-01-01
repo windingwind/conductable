@@ -152,7 +152,7 @@ async function waitForCondition(checkFn, timeoutMs = 15_000, label = 'condition'
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-async function runBoot1(session, provider, scripted, workspace, statePath, tracePath) {
+async function runBoot1(session, provider, computeActionDigest, scripted, workspace, statePath, tracePath) {
   // 1. Verify registration and capabilities through @conductable/session.
   const capRes = await session.query('capabilities', { providerInstanceId: PROVIDER_ID })
   const capSet = unwrapOk(capRes, 'capabilities')
@@ -192,12 +192,18 @@ async function runBoot1(session, provider, scripted, workspace, statePath, trace
     )
     const opened = await waitForCondition(() => pendingReq, 10_000, 'request.opened')
 
-    // Wrong digest MUST be rejected before approving the exact digest.
+    const scriptedInput = { file_path: join(workspace, 'approved.txt'), content: 'SCRIPTED_OK' }
+    const expectedDigest = computeActionDigest('Write', scriptedInput)
+    const tamperedContentDigest = computeActionDigest('Write', { ...scriptedInput, content: 'SCRIPTED_TAMPERED' })
+    const openedDigestMatchesExpected = opened.actionDigest === expectedDigest
+    const tamperedContentDigestDistinct = tamperedContentDigest !== expectedDigest
+
+    // Same-path, changed-content digest MUST be rejected before approving the independently computed expected digest.
     const wrongDigestRes = await session.command('resolveRequest', {
       sessionId,
       requestId: asRequestId('host-resolve-wrong'),
       nativeRequestId: opened.nativeRequestId,
-      actionDigest: 'sha256:wrong-digest',
+      actionDigest: tamperedContentDigest,
       generation: opened.generation,
       decision: { action: 'approve' },
     })
@@ -207,7 +213,7 @@ async function runBoot1(session, provider, scripted, workspace, statePath, trace
         sessionId,
         requestId: asRequestId('host-resolve-ok'),
         nativeRequestId: opened.nativeRequestId,
-        actionDigest: opened.actionDigest,
+        actionDigest: expectedDigest,
         generation: opened.generation,
         decision: { action: 'approve', reason: 'Bound digest matched' },
       }),
@@ -265,6 +271,8 @@ async function runBoot1(session, provider, scripted, workspace, statePath, trace
       caps,
       createNativeState: createReceipt.created.nativeState ?? null,
       sendState: sendReceipt1.state,
+      openedDigestMatchesExpected,
+      tamperedContentDigestDistinct,
       wrongDigestRejected: wrongDigestRes.ok === false && wrongDigestRes.error?.code === 'CONFLICT',
       approveState: approveReceipt.state,
       completedState: completedStatus.state,
@@ -366,7 +374,7 @@ export function apply(ctx) {
         'authenticate localOwner',
       )
       if (phase === 'boot1') {
-        await runBoot1(bound.session, provider, scripted, workspace, statePath, tracePath)
+        await runBoot1(bound.session, provider, mod.computeActionDigest, scripted, workspace, statePath, tracePath)
       } else {
         await runBoot2(bound.session, statePath, tracePath)
       }

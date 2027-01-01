@@ -110,6 +110,8 @@ describe('@conductable/provider-claude inside real DSH host (scripted upstream, 
     expect(b1?.['caps']).toEqual({ createEmpty: true, toolAttachment: true, approval: true, send: true })
     expect(b1?.['createNativeState']).toBe('reserved')
     expect(b1?.['sendState']).toBe('dispatched')
+    expect(b1?.['openedDigestMatchesExpected']).toBe(true)
+    expect(b1?.['tamperedContentDigestDistinct']).toBe(true)
     expect(b1?.['wrongDigestRejected']).toBe(true)
     expect(['dispatched', 'completed']).toContain(b1?.['approveState'])
     expect(b1?.['completedState']).toBe('completed')
