@@ -140,6 +140,7 @@ export interface DecisionRepository {
       readonly fenceDispatch?: boolean
       readonly expectedRevision?: Revision
       readonly allowedStatuses?: readonly DecisionStatus[]
+      readonly allowedApplyStates?: readonly DecisionApplyState[]
     },
   ): DecisionV1 | undefined
   /** Lists all currently dispatchable apply outbox rows in insertion order. */
@@ -309,12 +310,14 @@ export class InMemoryDecisionRepository implements DecisionRepository {
       readonly fenceDispatch?: boolean
       readonly expectedRevision?: Revision
       readonly allowedStatuses?: readonly DecisionStatus[]
+      readonly allowedApplyStates?: readonly DecisionApplyState[]
     },
   ): DecisionV1 | undefined {
     const current = this.decisions.get(decisionId)
     if (!current) return undefined
     if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) return undefined
     if (options?.allowedStatuses !== undefined && !options.allowedStatuses.includes(current.status)) return undefined
+    if (options?.allowedApplyStates !== undefined && !options.allowedApplyStates.includes(current.applyState)) return undefined
     const statusChanged = options?.status !== undefined && options.status !== current.status
     const nextRev = (statusChanged ? current.revision + 1 : current.revision) as Revision
     const next: DecisionV1 = {

@@ -31,6 +31,8 @@ export interface DecisionApplyRuntimeContext {
   readonly repo: DecisionRepository
   /** Injected wall-clock timestamp source. */
   readonly clock: () => IsoTimestamp
+  /** Per-decision in-flight dispatch coalescing map (prevents concurrent duplicate `resolveRequest`). */
+  readonly inFlightDispatches: Map<DecisionId, Promise<ResultV1<DecisionV1>>>
   /** Emits a Decision event to authorized subscribers. */
   readonly emit: (event: DecisionEventV1, scopeId: DecisionV1['scopeId']) => void
   /** Builds the shared event envelope for `decision`. */
@@ -126,7 +128,21 @@ export async function handleSessionEventForDecisions(
 }
 
 /** Dispatches `resolveRequest` for a pending-apply Decision after checking expiry and approver binding validity. */
-export async function dispatchApplyForDecision(
+export function dispatchApplyForDecision(
+  ctx: DecisionApplyRuntimeContext,
+  decisionId: DecisionId,
+  approver: BoundApplyContext,
+): Promise<ResultV1<DecisionV1>> {
+  const existing = ctx.inFlightDispatches.get(decisionId)
+  if (existing) return existing
+  const promise = runDispatchApply(ctx, decisionId, approver).finally(() => {
+    if (ctx.inFlightDispatches.get(decisionId) === promise) ctx.inFlightDispatches.delete(decisionId)
+  })
+  ctx.inFlightDispatches.set(decisionId, promise)
+  return promise
+}
+
+async function runDispatchApply(
   ctx: DecisionApplyRuntimeContext,
   decisionId: DecisionId,
   approver: BoundApplyContext,
@@ -141,6 +157,8 @@ export async function dispatchApplyForDecision(
     const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, {
       status: 'expired',
       fenceDispatch: true,
+      expectedRevision: dec.revision,
+      allowedApplyStates: ['pending'],
     }) ?? dec
     ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: 'decision expired before apply dispatch' }, updated.scopeId)
     return ok(updated)
@@ -150,7 +168,11 @@ export async function dispatchApplyForDecision(
   }
   const bindingCheck = approver.principal.check()
   if (!bindingCheck.ok) {
-    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, { fenceDispatch: true }) ?? dec
+    const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'not-applied', now, {
+      fenceDispatch: true,
+      expectedRevision: dec.revision,
+      allowedApplyStates: ['pending'],
+    }) ?? dec
     ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
     return bindingCheck
   }
@@ -158,7 +180,12 @@ export async function dispatchApplyForDecision(
   const expectedRevision = dec.revision
   const res = await approver.session.command('resolveRequest', buildResolveRequestInput(dec, corr.applyRequestId))
   const after = ctx.clock()
-  const guard = { expectedRevision, allowedStatuses: ['approved', 'denied'] as const, fenceDispatch: true }
+  const guard = {
+    expectedRevision,
+    allowedStatuses: ['approved', 'denied'] as const,
+    allowedApplyStates: ['pending', 'in-doubt'] as const,
+    fenceDispatch: true,
+  }
   if (!res.ok) {
     if (res.error.code === 'IN_DOUBT') {
       const updated = ctx.repo.updateApplyStateAtomic(dec.id, 'in-doubt', after, guard)
@@ -184,8 +211,13 @@ export async function dispatchApplyForDecision(
     if (updated) ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.expired', reason: 'resolveRequest failed' }, updated.scopeId)
     return ok(updated ?? ctx.repo.getDecision(dec.id) ?? dec)
   }
-  // reserved / dispatched: disable further dispatch while keeping applyState='pending' for status-only confirmation.
-  const fenced = ctx.repo.updateApplyStateAtomic(dec.id, 'pending', after, guard)
+  // reserved / dispatched: disable further dispatch while keeping applyState='pending' (never downgrading 'applied').
+  const fenced = ctx.repo.updateApplyStateAtomic(dec.id, 'pending', after, {
+    expectedRevision,
+    allowedStatuses: ['approved', 'denied'],
+    allowedApplyStates: ['pending'],
+    fenceDispatch: true,
+  })
   return ok(fenced ?? ctx.repo.getDecision(dec.id) ?? dec)
 }
 
@@ -208,7 +240,12 @@ export async function reconcileApplyForDecision(
   const expectedRevision = dec.revision
   const statusRes = await approver.session.query('commandStatus', { requestId: corr.applyRequestId })
   const now = ctx.clock()
-  const guard = { expectedRevision, allowedStatuses: ['approved', 'denied'] as const, fenceDispatch: true }
+  const guard = {
+    expectedRevision,
+    allowedStatuses: ['approved', 'denied'] as const,
+    allowedApplyStates: ['pending', 'in-doubt'] as const,
+    fenceDispatch: true,
+  }
   if (!statusRes.ok) {
     if (statusRes.error.code === 'NOT_FOUND') {
       // If outbox has not dispatched yet and native closure was not observed, preserve queued work.
@@ -242,5 +279,12 @@ export async function reconcileApplyForDecision(
     if (updated) ctx.emit({ ...ctx.nextBase(updated), kind: 'decision.applyUpdated', applyState: 'not-applied' }, updated.scopeId)
     return ok(updated ?? ctx.repo.getDecision(dec.id) ?? dec)
   }
-  return ok(ctx.repo.getDecision(dec.id) ?? dec)
+  // reserved / dispatched from commandStatus: disable further dispatch so recovery uses status-only confirmation.
+  const fenced = ctx.repo.updateApplyStateAtomic(dec.id, 'pending', now, {
+    expectedRevision,
+    allowedStatuses: ['approved', 'denied'],
+    allowedApplyStates: ['pending'],
+    fenceDispatch: true,
+  })
+  return ok(fenced ?? ctx.repo.getDecision(dec.id) ?? dec)
 }
