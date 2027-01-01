@@ -79,7 +79,10 @@ function makeTestHarness() {
   })
   publishRef = runtime.publishEvents
 
-  function openClient(participantId: string, opts?: { readonly isTeamMember?: boolean }): {
+  function openClient(
+    participantId: string,
+    opts?: { readonly isTeamMember?: boolean; readonly allowedActions?: readonly string[] },
+  ): {
     readonly client: CoordinationClientV1
     invalidate(): void
   } {
@@ -109,6 +112,11 @@ function makeTestHarness() {
         })
         if (fenceDecision?.effect === 'deny') {
           return fail(conductableError('FORBIDDEN', fenceDecision.reason))
+        }
+        if (opts?.allowedActions) {
+          return opts.allowedActions.includes(req.action)
+            ? ok(undefined)
+            : fail(conductableError('FORBIDDEN', `missing capability ${req.action}`))
         }
         if (opts?.isTeamMember !== false) return ok(undefined)
         // Cross-team participant relies strictly on an active, unexpired task-scoped grant.
@@ -371,9 +379,20 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       if (!created.ok) return
       const taskId: TaskId = created.value.data.id
 
-      // Before delegation, external participant has no access.
+      // Before delegation, external participant has no access (NOT_FOUND avoids probing task existence)
+      // and its unfiltered subscription receives zero events.
       const deniedBefore = await external.client.query('getTask', { taskId })
-      expect(!deniedBefore.ok && deniedBefore.error.code).toBe('FORBIDDEN')
+      expect(!deniedBefore.ok && deniedBefore.error.code).toBe('NOT_FOUND')
+      await new Promise((r) => setTimeout(r, 15))
+      expect(events).toHaveLength(0)
+
+      // Unfiltered listTasks/listAssignments/listRuns return zero unauthorized items.
+      const extTasks = await external.client.query('listTasks', {})
+      expect(extTasks.ok && extTasks.value.items).toEqual([])
+      const extAsgns = await external.client.query('listAssignments', {})
+      expect(extAsgns.ok && extAsgns.value.items).toEqual([])
+      const extRuns = await external.client.query('listRuns', {})
+      expect(extRuns.ok && extRuns.value.items).toEqual([])
 
       // Delegate with unexpired cross-team task-scoped grant.
       const futureExpiry = new Date(Date.now() + 60 * 60 * 1000).toISOString() as IsoTimestamp
@@ -475,7 +494,7 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       expect(h.grants.get(grantId)?.revoked).toBe(false) // outbox still paused!
 
       const readWhilePaused = await external.client.query('getTask', { taskId })
-      expect(!readWhilePaused.ok && readWhilePaused.error.code).toBe('FORBIDDEN')
+      expect(!readWhilePaused.ok && readWhilePaused.error.code).toBe('NOT_FOUND')
 
       // Resume outbox worker: drains report delivery and grant revocation cleanly.
       while ((await h.runtime.processOutboxOnce()) === 'processed') {
@@ -538,9 +557,9 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
       })
       expect(cancelled.ok && cancelled.value.data.state).toBe('cancelled')
 
-      // Even before outbox runs, read is immediately FORBIDDEN via terminal-state fence.
+      // Even before outbox runs, read is immediately denied (NOT_FOUND) via terminal-state fence.
       const readAfterCancel = await external.client.query('getTask', { taskId })
-      expect(!readAfterCancel.ok && readAfterCancel.error.code).toBe('FORBIDDEN')
+      expect(!readAfterCancel.ok && readAfterCancel.error.code).toBe('NOT_FOUND')
 
       // Drain outbox -> grant cleaned up.
       while ((await h.runtime.processOutboxOnce()) === 'processed') {
@@ -586,6 +605,72 @@ describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
         expect(otherCaller.value.data.id).not.toBe(r1.value.data.id)
         expect(otherCaller.value.data.requester).toBe('lead-2')
       }
+    } finally {
+      h.close()
+    }
+  })
+
+  it('security: delegate refuses self-grants and capabilities the delegator lacks; unauthorized getSessionLease returns null', async () => {
+    const h = makeTestHarness()
+    try {
+      const lead = h.openClient('lead-1')
+      const limitedDelegator = h.openClient('limited-1', {
+        allowedActions: [COORDINATION_ACTIONS.taskDelegate, COORDINATION_ACTIONS.taskRead],
+      })
+      const outsider = h.openClient('outsider-1', { isTeamMember: false })
+
+      const created = await lead.client.command('createTask', {
+        requestId: asRequestId('sec-create'),
+        scopeId: 'scope-a' as ScopeId,
+        title: 'Sensitive task',
+        goal: 'Test delegation bounds',
+        mode: 'exclusive',
+        completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(created.ok).toBe(true)
+      if (!created.ok) return
+      const taskId = created.value.data.id
+
+      const futureExpiry = new Date(Date.now() + 3600_000).toISOString() as IsoTimestamp
+      // Limited delegator cannot mint complete/cancel for itself.
+      const selfEsc = await limitedDelegator.client.command('delegate', {
+        requestId: asRequestId('sec-self-grant'),
+        taskId,
+        participantId: 'limited-1' as ParticipantId,
+        grantExpiresAt: futureExpiry,
+        grantCapabilities: [COORDINATION_ACTIONS.taskComplete, COORDINATION_ACTIONS.taskCancel],
+      })
+      expect(!selfEsc.ok && selfEsc.error.code).toBe('FORBIDDEN')
+
+      // Limited delegator also cannot mint a capability it lacks for another participant.
+      const widerGrant = await limitedDelegator.client.command('delegate', {
+        requestId: asRequestId('sec-wider-grant'),
+        taskId,
+        participantId: 'outsider-1' as ParticipantId,
+        grantExpiresAt: futureExpiry,
+        grantCapabilities: [COORDINATION_ACTIONS.taskComplete],
+      })
+      expect(!widerGrant.ok && widerGrant.error.code).toBe('FORBIDDEN')
+      expect(h.grants.size).toBe(0)
+
+      // Active lease is visible to authorized team member, hidden (null) from outsider.
+      const claimed = await lead.client.command('claimAssignment', {
+        requestId: asRequestId('sec-claim'),
+        taskId,
+      })
+      expect(claimed.ok).toBe(true)
+      if (!claimed.ok) return
+      await lead.client.command('startRun', {
+        requestId: asRequestId('sec-start'),
+        assignmentId: claimed.value.data.id,
+        sessionRef: SESS_A,
+        maxAttempts: 1,
+        reason: 'lease visibility check',
+      })
+      const leadLease = await lead.client.query('getSessionLease', { sessionRef: SESS_A })
+      expect(leadLease.ok && leadLease.value?.sessionRef.id).toBe(SESS_A.id)
+      const outsiderLease = await outsider.client.query('getSessionLease', { sessionRef: SESS_A })
+      expect(outsiderLease.ok && outsiderLease.value).toBeNull()
     } finally {
       h.close()
     }

@@ -19,6 +19,7 @@ import {
   validateCompleteTaskInput,
   validateCreateTaskInput,
   validateRetryAttemptInput,
+  validateRfc3339Timestamp,
   type CoordinationClientV1,
   type CoordinationCommandsV1,
   type CoordinationEventV1,
@@ -39,11 +40,14 @@ import {
   type RestartReconcileOptions,
   type RestartReconcileSummary,
 } from '../domain/repository.js'
+import { paginateRecords } from '../domain/repository-records.js'
 import { createTerminalTaskFencePolicy } from '../domain/terminal-fence-policy.js'
 import { CoordinationError } from '../infra/sqlite.js'
 
 /** Callback invoked by `delegate` to issue a task-scoped cross-team grant in `@conductable/organization`. */
 export type IssueTaskGrantFn = (input: {
+  /** Authenticated delegator principal so organization enforces delegator scope/expiry bounds. */
+  readonly delegator: AccessPrincipalV1
   readonly taskId: TaskId
   readonly scopeId: ScopeId
   readonly participantId: ParticipantId
@@ -97,6 +101,7 @@ interface ActiveSubscriber {
   readonly principal: AccessPrincipalV1
   readonly filter: CoordinationSubscriptionV1
   readonly listener: (event: CoordinationEventV1) => void
+  queue: Promise<void>
   disposed: boolean
 }
 
@@ -118,6 +123,36 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
   const subscribers = new Set<ActiveSubscriber>()
   const terminalFencePolicy = createTerminalTaskFencePolicy((taskId) => repository.isTaskTerminal(taskId))
 
+  const enqueueAuthorizedDelivery = (sub: ActiveSubscriber, events: readonly CoordinationEventV1[]): void => {
+    sub.queue = sub.queue
+      .then(async () => {
+        for (const ev of events) {
+          if (sub.disposed) return
+          if (!sub.principal.check().ok) {
+            sub.disposed = true
+            subscribers.delete(sub)
+            return
+          }
+          if (sub.filter.scopeId && ev.scopeId !== sub.filter.scopeId) continue
+          if (sub.filter.taskId && ev.taskId !== sub.filter.taskId) continue
+          const authz = await sub.principal.authorize({
+            action: COORDINATION_ACTIONS.taskRead,
+            scopeId: ev.scopeId,
+            resourceRef: taskResourceRef(ev.taskId),
+          })
+          if (sub.disposed || !authz.ok) continue
+          try {
+            sub.listener(ev)
+          } catch {
+            // Isolate throwing subscriber so other listeners continue receiving events.
+          }
+        }
+      })
+      .catch(() => {
+        // Isolate authorization rejection so subscriber queue stays settled.
+      })
+  }
+
   const publishEvents = (events: readonly CoordinationEventV1[]): void => {
     for (const sub of Array.from(subscribers)) {
       if (sub.disposed) continue
@@ -126,15 +161,7 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
         subscribers.delete(sub)
         continue
       }
-      for (const ev of events) {
-        if (sub.filter.scopeId && ev.scopeId !== sub.filter.scopeId) continue
-        if (sub.filter.taskId && ev.taskId !== sub.filter.taskId) continue
-        try {
-          sub.listener(ev)
-        } catch {
-          // Isolate throwing subscriber so other listeners continue receiving events.
-        }
-      }
+      enqueueAuthorizedDelivery(sub, events)
     }
   }
 
@@ -203,21 +230,14 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
 
     subscribe(filter: CoordinationSubscriptionV1, listener: (event: CoordinationEventV1) => void): Disposer {
       if (!principal.check().ok) return () => undefined
-      const sub: ActiveSubscriber = { principal, filter, listener, disposed: false }
+      const sub: ActiveSubscriber = { principal, filter, listener, queue: Promise.resolve(), disposed: false }
       subscribers.add(sub)
       const unwatch = principal.onInvalidated(() => {
         sub.disposed = true
         subscribers.delete(sub)
       })
       if (filter.after) {
-        for (const ev of repository.listEventsAfter(filter)) {
-          if (sub.disposed) break
-          try {
-            listener(ev)
-          } catch {
-            // Isolate throwing subscriber during replay.
-          }
-        }
+        enqueueAuthorizedDelivery(sub, repository.listEventsAfter(filter))
       }
       return () => {
         if (sub.disposed) return
@@ -280,6 +300,19 @@ async function drainOutboxRow(
   }
 }
 
+async function canReadTask(
+  principal: AccessPrincipalV1,
+  scopeId: ScopeId,
+  taskId: TaskId,
+): Promise<boolean> {
+  const authz = await principal.authorize({
+    action: COORDINATION_ACTIONS.taskRead,
+    scopeId,
+    resourceRef: taskResourceRef(taskId),
+  })
+  return authz.ok
+}
+
 async function executeQuery<K extends keyof CoordinationQueriesV1>(
   principal: AccessPrincipalV1,
   repository: CoordinationRepository,
@@ -290,80 +323,88 @@ async function executeQuery<K extends keyof CoordinationQueriesV1>(
     case 'getTask': {
       const q = input as CoordinationQueriesV1['getTask']['input']
       const task = repository.getTask(q.taskId)
-      if (!task) return fail(conductableError('NOT_FOUND', 'task not found'))
-      const authz = await principal.authorize({
-        action: COORDINATION_ACTIONS.taskRead,
-        scopeId: task.scopeId,
-        resourceRef: taskResourceRef(task.id),
-      })
-      if (!authz.ok) return authz
+      if (!task || !(await canReadTask(principal, task.scopeId, task.id))) {
+        return fail(conductableError('NOT_FOUND', 'task not found'))
+      }
       return ok(task)
     }
     case 'listTasks': {
       const q = input as CoordinationQueriesV1['listTasks']['input']
-      if (q.scopeId) {
-        const authz = await principal.authorize({ action: COORDINATION_ACTIONS.taskRead, scopeId: q.scopeId })
-        if (!authz.ok) return authz
+      const all = repository.listTasks({
+        ...(q.scopeId ? { scopeId: q.scopeId } : {}),
+        ...(q.state ? { state: q.state } : {}),
+        ...(q.parentTaskId ? { parentTaskId: q.parentTaskId } : {}),
+      }).items
+      const allowed = []
+      for (const task of all) {
+        if (await canReadTask(principal, task.scopeId, task.id)) allowed.push(task)
       }
-      return ok(repository.listTasks(q))
+      return ok(paginateRecords(allowed, q))
     }
     case 'listAssignments': {
       const q = input as CoordinationQueriesV1['listAssignments']['input']
       if (q.taskId) {
         const task = repository.getTask(q.taskId)
-        if (!task) return fail(conductableError('NOT_FOUND', 'task not found'))
-        const authz = await principal.authorize({
-          action: COORDINATION_ACTIONS.taskRead,
-          scopeId: task.scopeId,
-          resourceRef: taskResourceRef(task.id),
-        })
-        if (!authz.ok) return authz
+        if (!task || !(await canReadTask(principal, task.scopeId, task.id))) {
+          return fail(conductableError('NOT_FOUND', 'task not found'))
+        }
+        return ok(repository.listAssignments(q))
       }
-      return ok(repository.listAssignments(q))
+      const all = repository.listAssignments(
+        q.participantId ? { participantId: q.participantId } : undefined,
+      ).items
+      const allowed = []
+      for (const asgn of all) {
+        const task = repository.getTask(asgn.taskId)
+        if (task && (await canReadTask(principal, task.scopeId, task.id))) allowed.push(asgn)
+      }
+      return ok(paginateRecords(allowed, q))
     }
     case 'listRuns': {
       const q = input as CoordinationQueriesV1['listRuns']['input']
       if (q.taskId) {
         const task = repository.getTask(q.taskId)
-        if (!task) return fail(conductableError('NOT_FOUND', 'task not found'))
-        const authz = await principal.authorize({
-          action: COORDINATION_ACTIONS.taskRead,
-          scopeId: task.scopeId,
-          resourceRef: taskResourceRef(task.id),
-        })
-        if (!authz.ok) return authz
+        if (!task || !(await canReadTask(principal, task.scopeId, task.id))) {
+          return fail(conductableError('NOT_FOUND', 'task not found'))
+        }
+        return ok(repository.listRuns(q))
       }
-      return ok(repository.listRuns(q))
+      const all = repository.listRuns(
+        q.assignmentId ? { assignmentId: q.assignmentId } : undefined,
+      ).items
+      const allowed = []
+      for (const run of all) {
+        const task = repository.getTask(run.taskId)
+        if (task && (await canReadTask(principal, task.scopeId, task.id))) allowed.push(run)
+      }
+      return ok(paginateRecords(allowed, q))
     }
     case 'listAttempts': {
       const q = input as CoordinationQueriesV1['listAttempts']['input']
       const run = repository.getRun(q.runId)
       if (!run) return fail(conductableError('NOT_FOUND', 'run not found'))
       const task = repository.getTask(run.taskId)
-      if (!task) return fail(conductableError('NOT_FOUND', 'task not found'))
-      const authz = await principal.authorize({
-        action: COORDINATION_ACTIONS.taskRead,
-        scopeId: task.scopeId,
-        resourceRef: taskResourceRef(task.id),
-      })
-      if (!authz.ok) return authz
+      if (!task || !(await canReadTask(principal, task.scopeId, task.id))) {
+        return fail(conductableError('NOT_FOUND', 'run not found'))
+      }
       return ok(repository.listAttempts(q))
     }
     case 'listReports': {
       const q = input as CoordinationQueriesV1['listReports']['input']
       const task = repository.getTask(q.taskId)
-      if (!task) return fail(conductableError('NOT_FOUND', 'task not found'))
-      const authz = await principal.authorize({
-        action: COORDINATION_ACTIONS.taskRead,
-        scopeId: task.scopeId,
-        resourceRef: taskResourceRef(task.id),
-      })
-      if (!authz.ok) return authz
+      if (!task || !(await canReadTask(principal, task.scopeId, task.id))) {
+        return fail(conductableError('NOT_FOUND', 'task not found'))
+      }
       return ok(repository.listReports(q))
     }
     case 'getSessionLease': {
       const q = input as CoordinationQueriesV1['getSessionLease']['input']
-      return ok(repository.getSessionLease(q.sessionRef))
+      const lease = repository.getSessionLease(q.sessionRef)
+      if (!lease) return ok(null)
+      const run = repository.getRun(lease.runId)
+      const task = run ? repository.getTask(run.taskId) : undefined
+      if (!task || !(await canReadTask(principal, task.scopeId, task.id))) return ok(null)
+      return ok(lease)
     }
     default:
       return fail(conductableError('INVALID', `unsupported coordination query: ${String(name)}`))
@@ -408,21 +449,49 @@ async function executeCommand<K extends keyof CoordinationCommandsV1>(params: {
       })
       if (!authz.ok) return authz
       let grantId: GrantId | undefined
-      if (cmd.grantExpiresAt && options.issueTaskGrant) {
-        grantId = await options.issueTaskGrant({
-          taskId: task.id,
-          scopeId: task.scopeId,
-          participantId: cmd.participantId,
-          expiresAt: cmd.grantExpiresAt,
-          capabilities: cmd.grantCapabilities ?? [
-            COORDINATION_ACTIONS.taskRead,
-            COORDINATION_ACTIONS.taskClaim,
-            COORDINATION_ACTIONS.runStart,
-            COORDINATION_ACTIONS.runRetry,
-            COORDINATION_ACTIONS.reportSubmit,
-          ],
-          resourceRef: taskResourceRef(task.id),
-        })
+      if (cmd.grantExpiresAt) {
+        if (cmd.participantId === actorId) {
+          return fail(conductableError('FORBIDDEN', 'cannot delegate a task grant to self'))
+        }
+        const validExpiry = validateRfc3339Timestamp(cmd.grantExpiresAt, 'delegate.grantExpiresAt')
+        if (!validExpiry.ok) return validExpiry
+        if (Date.parse(validExpiry.value) <= Date.now()) {
+          return fail(conductableError('INVALID', 'delegate.grantExpiresAt must be in the future'))
+        }
+        const requestedCaps = cmd.grantCapabilities ?? [
+          COORDINATION_ACTIONS.taskRead,
+          COORDINATION_ACTIONS.taskClaim,
+          COORDINATION_ACTIONS.runStart,
+          COORDINATION_ACTIONS.runRetry,
+          COORDINATION_ACTIONS.reportSubmit,
+        ]
+        if (requestedCaps.length === 0) {
+          return fail(conductableError('INVALID', 'delegate.grantCapabilities must not be empty'))
+        }
+        for (const cap of requestedCaps) {
+          if (cap === '*') {
+            return fail(conductableError('FORBIDDEN', 'wildcard task grant capability is not permitted'))
+          }
+          const capAuthz = await principal.authorize({
+            action: cap,
+            scopeId: task.scopeId,
+            resourceRef: taskResourceRef(task.id),
+          })
+          if (!capAuthz.ok) {
+            return fail(conductableError('FORBIDDEN', 'delegator lacks requested grant capability'))
+          }
+        }
+        if (options.issueTaskGrant) {
+          grantId = await options.issueTaskGrant({
+            delegator: principal,
+            taskId: task.id,
+            scopeId: task.scopeId,
+            participantId: cmd.participantId,
+            expiresAt: validExpiry.value,
+            capabilities: requestedCaps,
+            resourceRef: taskResourceRef(task.id),
+          })
+        }
       }
       return ok(repository.delegate(ledger, cmd, grantId))
     }
