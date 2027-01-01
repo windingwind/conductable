@@ -183,25 +183,12 @@ function migrateV1ToV2(db: DatabaseSync): void {
   if (!hasColumn(db, 'idempotency_keys', 'payload_hash')) {
     db.exec("ALTER TABLE idempotency_keys ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''")
   }
-}
-
-function migrateV2ToV3(db: DatabaseSync): void {
   if (!hasColumn(db, 'deliveries', 'batch_parent_id')) {
     db.exec('ALTER TABLE deliveries ADD COLUMN batch_parent_id TEXT')
   }
-  if (!hasColumn(db, 'deliveries', 'wake_requested')) {
-    db.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0')
-  }
-  if (!hasColumn(db, 'deliveries', 'wake_batch_id')) {
-    db.exec('ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT')
-  }
-  if (!hasColumn(db, 'wakeup_events', 'batch_id')) {
-    db.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT')
-  }
-  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
 }
 
-function migrateV3ToV4(db: DatabaseSync): void {
+function migrateV2ToV3(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS inbox_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -214,6 +201,19 @@ function migrateV3ToV4(db: DatabaseSync): void {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS idx_inbox_events_participant_seq ON inbox_events(participant_id, seq ASC);
   `)
+}
+
+function migrateV3ToV4(db: DatabaseSync): void {
+  if (!hasColumn(db, 'deliveries', 'wake_requested')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!hasColumn(db, 'deliveries', 'wake_batch_id')) {
+    db.exec('ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT')
+  }
+  if (!hasColumn(db, 'wakeup_events', 'batch_id')) {
+    db.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT')
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL')
 }
 
 const BUILTIN_MESSAGING_MIGRATIONS: readonly MessagingMigrationStep[] = [
