@@ -2658,8 +2658,20 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
             implementation: {
               describe: () => ({ id: provId, name: 'RestoreProv', version: '1.0.0', supportedCapabilities: ['session.create', 'session.createEmpty'] }),
               capabilities: () => ['session.create', 'session.createEmpty'],
-              async restoreOwnership() {
+              async restoreOwnership(this: { capabilities(): string[] }) {
+                // Exercise receiver (`this`) binding AND synchronous reentrant resync emission.
+                expect(this.capabilities()).toEqual(['session.create', 'session.createEmpty'])
                 restoreCalls += 1
+                emitProviderEvent?.({
+                  kind: 'provider.resyncRequired',
+                  providerInstanceId: provId,
+                  generation: 1,
+                  sequence: 0,
+                  occurredAt: new Date().toISOString(),
+                  source: 'provider',
+                  confidence: 'authoritative',
+                  reason: 'sync-reentrant-during-restore',
+                })
                 await restoreGate
               },
               async discover() {

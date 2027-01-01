@@ -1237,8 +1237,8 @@ describe('@conductable/messaging Stage 5 recovery gate (ADR-0012)', () => {
         inDispatch = true
         releaseStage4('ready')
         await new Promise((r) => setTimeout(r, 100))
-        // Distinct scopes AND distinct principal objects MUST NEVER coalesce into one async batch
-        // (size === 1), and only the valid s1 message may reach primary and backup.
+        // Distinct scopes dispatch independently and the invalidated second principal sharing
+        // scope s1 is excluded before transport I/O, so only the valid s1 message reaches primary and backup.
         expect(primaryBatchSizes).toEqual([1])
         expect(backupBatchSizes).toEqual([1])
         expect(backupDeliveredScopes).toEqual(['s1'])

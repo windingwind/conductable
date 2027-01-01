@@ -238,7 +238,7 @@ class SessionRuntime {
   private async ensureEpochRestored(
     providerId: ProviderInstanceId,
     epoch: number,
-    restoreFn: NonNullable<ProviderRegistrationV1['implementation']['restoreOwnership']>,
+    implementation: ProviderRegistrationV1['implementation'],
   ): Promise<void> {
     if (this.epochRestored.get(providerId) === epoch) return
     const existing = this.epochRestorePromises.get(providerId)
@@ -251,12 +251,16 @@ class SessionRuntime {
       this.epochRestored.set(providerId, epoch)
       return
     }
-    const promise = (async () => {
-      await restoreFn(owned)
+    // Publish the shared promise BEFORE invoking provider code (preserving the receiver) so
+    // synchronous reentrant resync events emitted by restoreOwnership() join this promise.
+    const promise = Promise.resolve().then(async () => {
+      if (this.registry.get(providerId)?.epoch !== epoch) return
+      if (!implementation.restoreOwnership) return
+      await implementation.restoreOwnership(owned)
       if (this.registry.get(providerId)?.epoch === epoch) {
         this.epochRestored.set(providerId, epoch)
       }
-    })()
+    })
     this.epochRestorePromises.set(providerId, { epoch, promise })
     try {
       await promise
@@ -284,7 +288,7 @@ class SessionRuntime {
           entry.implementation.restoreOwnership
           && (restoreOwned || this.epochRestored.get(providerId) !== entry.epoch)
         ) {
-          await this.ensureEpochRestored(providerId, entry.epoch, entry.implementation.restoreOwnership)
+          await this.ensureEpochRestored(providerId, entry.epoch, entry.implementation)
           if (this.registry.get(providerId)?.epoch !== entry.epoch) return
           if (this.reconcileStatuses.get(providerId) !== scan) return
         }
