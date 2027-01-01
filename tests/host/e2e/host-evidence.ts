@@ -8,6 +8,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { expect } from 'vitest'
+import { getDshVersion } from '../../integration/support/index.js'
 import {
   writeProbeEvidence,
   type EvidenceStatus,
@@ -60,6 +61,12 @@ export async function emitAndValidateHostScenarioEvidence(
     throw new RangeError('ADR-0008 requires non-empty logs and trace inputs so all three artifacts are emitted.')
   }
 
+  const expectedDsh = process.env['DSH_EXPECTED_VERSION'] ?? '0.4.1-alpha.1'
+  const observedDsh = getDshVersion()
+  if (input.status === 'PASS' && observedDsh !== expectedDsh) {
+    throw new Error(`Observed DSH version "${observedDsh}" does not match pinned DSH_EXPECTED_VERSION "${expectedDsh}"`)
+  }
+
   const written = writeProbeEvidence({
     requirement: input.requirement,
     testId: input.testId,
@@ -68,7 +75,7 @@ export async function emitAndValidateHostScenarioEvidence(
     command: input.command,
     versions: {
       node: process.version,
-      dsh: process.env['DSH_EXPECTED_VERSION'] ?? '0.4.1-alpha.1',
+      dsh: observedDsh,
       conductable: '0.0.0',
     },
     models: [
