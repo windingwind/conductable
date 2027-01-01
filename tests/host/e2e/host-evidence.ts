@@ -1,5 +1,5 @@
 /**
- * Shared evidence writer and `tools/evidence-index` validator for real-DSH-host `E01`/`E02`/`E05`
+ * Shared evidence writer and `tools/evidence-index` validator for real-DSH-host `E01`/`E02`/`E05`/`E06`
  * scripted scenario drivers (`tests/host/e2e/`, ADR-0008 §6).
  *
  * Emits `mode: 'scripted'` manifests with explicitly labelled scripted `ModelIdentity` entries,

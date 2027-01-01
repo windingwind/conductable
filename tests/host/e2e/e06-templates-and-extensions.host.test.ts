@@ -206,7 +206,9 @@ describe('Wave-2 real-DSH-host E06 scenario driver (templates and third-party ta
     expect(boot2?.['providerCreateSupported']).toBe(true)
     expect(Number(boot2?.['providerHistoryCount'])).toBeGreaterThan(0)
     expect(boot2?.['providerUnloadCode']).toBe('UNAVAILABLE')
-    expect(boot2?.['providerReloadSessionCreated']).toBe(true)
+    expect(boot2?.['providerReloadDistinctSessionId']).toBe(true)
+    expect(boot2?.['providerSession2Id']).not.toBe(boot2?.['providerSession1Id'])
+    expect(boot2?.['providerReloadReadbackTitle']).toBe('E06 Host Reloaded Provider Session')
     expect(boot2?.['providerUninstallCode']).toBe('UNAVAILABLE')
     expect(boot2?.['providerDirRemoved']).toBe(true)
     expect(boot2?.['policyLoadedDenyCode']).toBe('FORBIDDEN')
@@ -226,6 +228,10 @@ describe('Wave-2 real-DSH-host E06 scenario driver (templates and third-party ta
       },
     ])
     expect(boot2?.['clientSpoofCode']).toBe('INVALID')
+    expect(boot2?.['client1DisconnectedNull']).toBe(true)
+    expect(boot2?.['client1DisconnectedErrCode']).toBe('CONFLICT')
+    expect(boot2?.['client2DisconnectedNull']).toBe(true)
+    expect(boot2?.['client2DisconnectedErrCode']).toBe('CONFLICT')
     expect(boot2?.['clientDirRemoved']).toBe(true)
 
     const subCriteria = {

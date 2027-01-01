@@ -267,6 +267,10 @@ export async function runE06Boot2(ctx, mods, tracePath, statePath) {
     }),
     'provider create 2',
   )
+  const reloadedSession2 = unwrapOk(
+    await owner.session.query('get', { sessionId: created2.sessionId }),
+    'provider get 2',
+  )
 
   await providerFork.dispose()
   const installedProviderDir = join(installDir, 'node_modules/@conductable/example-provider')
@@ -431,6 +435,12 @@ export async function runE06Boot2(ctx, mods, tracePath, statePath) {
   )
 
   customClient.disconnect()
+  const client1DisconnectedNull = customClient.connection === null
+  const client1DisconnectedErr = unwrapErr(
+    await customClient.queryState('/organization/templates'),
+    'custom client 1 query after disconnect',
+  )
+
   customClient = new clientMod.ExampleCustomClient({
     transport: remoteTransport,
     authToken: 'e06-host-remote-handle',
@@ -438,6 +448,11 @@ export async function runE06Boot2(ctx, mods, tracePath, statePath) {
   unwrapOk(await customClient.connect(), 'custom client connect 2')
   unwrapOk(await customClient.queryState('/organization/templates'), 'custom client query 2')
   customClient.disconnect()
+  const client2DisconnectedNull = customClient.connection === null
+  const client2DisconnectedErr = unwrapErr(
+    await customClient.queryState('/organization/templates'),
+    'custom client 2 query after disconnect',
+  )
   const installedClientDir = join(installDir, 'node_modules/@conductable/example-custom-client')
   rmSync(installedClientDir, { recursive: true, force: true })
 
@@ -453,7 +468,10 @@ export async function runE06Boot2(ctx, mods, tracePath, statePath) {
     providerCreateSupported: capsLoaded.capabilities['session.create']?.supported === true,
     providerHistoryCount: history1.items.length,
     providerUnloadCode: capsAfterUnload.code,
-    providerReloadSessionCreated: Boolean(created2.sessionId),
+    providerSession1Id: created1.sessionId,
+    providerSession2Id: created2.sessionId,
+    providerReloadDistinctSessionId: Boolean(created1.sessionId) && Boolean(created2.sessionId) && created1.sessionId !== created2.sessionId,
+    providerReloadReadbackTitle: reloadedSession2.title,
     providerUninstallCode: capsAfterUninstall.code,
     providerDirRemoved: !existsSync(installedProviderDir),
     policyLoadedDenyCode: deniedLoaded.code,
@@ -464,6 +482,10 @@ export async function runE06Boot2(ctx, mods, tracePath, statePath) {
     clientCommandAccepted: cmdOk.accepted === true,
     clientCapturedCommands: capturedCommands,
     clientSpoofCode: spoofErr.code,
+    client1DisconnectedNull,
+    client1DisconnectedErrCode: client1DisconnectedErr.code,
+    client2DisconnectedNull,
+    client2DisconnectedErrCode: client2DisconnectedErr.code,
     clientDirRemoved: !existsSync(installedClientDir),
   })
   emit(tracePath, 'probe/done', { scenario: 'e06-boot2' })
