@@ -3,7 +3,7 @@
  * verifies `~/.codex` rejection independent of ambient env, `NOT_VERIFIED` preflight semantics,
  * native approval payload/digest sensitivity verification, and redacted evidence output.
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -16,6 +16,11 @@ import {
   writeL3Evidence,
 } from '../../probes/codex/l3-codex-harness.js'
 import { EvidenceValidationError } from '../../probes/support/index.js'
+import {
+  buildIsolatedSmokeCodexEnv,
+  preflightChecks as smokePreflightChecks,
+  resolveDedicatedTestCodexHome as resolveSmokeCodexHome,
+} from '../../smoke/codex.mjs'
 
 describe('L3(codex) harness preflight, approval binding check, and evidence redaction', () => {
   it('rejects unset or ~/.codex home independent of ambient CONDUCTABLE_TEST_CODEX_HOME and strips ambient API keys', () => {
@@ -53,6 +58,51 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
       if (prevOpenAi === undefined) delete process.env['OPENAI_API_KEY']
       else process.env['OPENAI_API_KEY'] = prevOpenAi
     }
+  })
+
+  it('ambient-only CODEX_HOME/OPENAI_API_KEY yields NOT_VERIFIED, while ambient + designated selects designated with zero ambient credentials in child env', () => {
+    const canonicalTmp = realpathSync(tmpdir())
+    const ambientHome = join(canonicalTmp, 'ambient-codex-home-forbidden')
+    const designatedHome = join(canonicalTmp, 'designated-codex-test-home')
+    const ambientOnlyEnv: NodeJS.ProcessEnv = {
+      PATH: process.env['PATH'],
+      CODEX_HOME: ambientHome,
+      OPENAI_API_KEY: 'SENTINEL_AMBIENT_OPENAI_KEY',
+      CODEX_API_KEY: 'SENTINEL_AMBIENT_CODEX_KEY',
+    }
+
+    // Ambient-only (CONDUCTABLE_TEST_CODEX_HOME unset): both probe harness and smoke preflight report NOT_VERIFIED.
+    const probeAmbientOnly = checkL3CodexPreflight(ambientOnlyEnv['CONDUCTABLE_TEST_CODEX_HOME'], ambientOnlyEnv)
+    expect(probeAmbientOnly.ready).toBe(false)
+    if (!probeAmbientOnly.ready) expect(probeAmbientOnly.status).toBe('NOT_VERIFIED')
+
+    expect(resolveSmokeCodexHome(ambientOnlyEnv)).toBeNull()
+    const smokeAmbientOnly = smokePreflightChecks({ ok: true }, ambientOnlyEnv)
+    expect(smokeAmbientOnly.blocked?.status).toBe('NOT_VERIFIED')
+
+    // Smoke helper also rejects ~/.codex and subdirectories under ~/.codex.
+    expect(resolveSmokeCodexHome({ CONDUCTABLE_TEST_CODEX_HOME: join(homedir(), '.codex') })).toBeNull()
+    expect(resolveSmokeCodexHome({ CONDUCTABLE_TEST_CODEX_HOME: join(homedir(), '.codex', 'nested') })).toBeNull()
+
+    // Ambient + designated: both child env builders select designated home and strip ambient keys.
+    const ambientPlusDesignated: NodeJS.ProcessEnv = {
+      ...ambientOnlyEnv,
+      CONDUCTABLE_TEST_CODEX_HOME: designatedHome,
+    }
+    expect(resolveDedicatedCodexHome(ambientPlusDesignated['CONDUCTABLE_TEST_CODEX_HOME'])).toBe(designatedHome)
+    expect(resolveSmokeCodexHome(ambientPlusDesignated)).toBe(designatedHome)
+
+    const probeChildEnv = buildIsolatedCodexEnv(designatedHome, ambientPlusDesignated)
+    expect(probeChildEnv['CODEX_HOME']).toBe(designatedHome)
+    expect(probeChildEnv['CODEX_HOME']).not.toBe(ambientHome)
+    expect(probeChildEnv['OPENAI_API_KEY']).toBeUndefined()
+    expect(probeChildEnv['CODEX_API_KEY']).toBeUndefined()
+
+    const smokeChildEnv = buildIsolatedSmokeCodexEnv(designatedHome, ambientPlusDesignated)
+    expect(smokeChildEnv['CODEX_HOME']).toBe(designatedHome)
+    expect(smokeChildEnv['CODEX_HOME']).not.toBe(ambientHome)
+    expect(smokeChildEnv['OPENAI_API_KEY']).toBeUndefined()
+    expect(smokeChildEnv['CODEX_API_KEY']).toBeUndefined()
   })
 
   it('verifies native MCP approval payload carries to/body and digest changes when mutating either argument', () => {

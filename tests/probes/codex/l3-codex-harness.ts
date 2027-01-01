@@ -113,11 +113,15 @@ function readCodexVersion(): string | null {
   }
 }
 
-/** Builds an isolated child environment pinned to `testCodexHome` without ambient API keys. */
-export function buildIsolatedCodexEnv(testCodexHome: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: testCodexHome }
+/** Builds an isolated child environment pinned to `testCodexHome` without ambient API keys or ambient `CODEX_HOME`. */
+export function buildIsolatedCodexEnv(
+  testCodexHome: string,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...sourceEnv }
   delete env['OPENAI_API_KEY']
   delete env['CODEX_API_KEY']
+  env['CODEX_HOME'] = testCodexHome
   return env
 }
 
@@ -147,6 +151,7 @@ export function resolveDedicatedCodexHome(
 /** Verifies dedicated `CONDUCTABLE_TEST_CODEX_HOME`, pinned Codex CLI version, and login state. */
 export function checkL3CodexPreflight(
   rawEnv: string | null | undefined = process.env['CONDUCTABLE_TEST_CODEX_HOME'],
+  sourceEnv: NodeJS.ProcessEnv = process.env,
 ): L3PreflightResult {
   const versions: L3VersionInfo = {
     node: process.version,
@@ -186,7 +191,7 @@ export function checkL3CodexPreflight(
   }
 
   const login = spawnSync('codex', ['login', 'status'], {
-    env: buildIsolatedCodexEnv(testCodexHome),
+    env: buildIsolatedCodexEnv(testCodexHome, sourceEnv),
     encoding: 'utf8',
   })
   const loginOutput = `${login.stdout ?? ''}${login.stderr ?? ''}`.trim()
