@@ -28,6 +28,7 @@ import type {
   AckRequestV1,
   DeliveryQueryV1,
   EndpointAddressV1,
+  EndpointRoutingPolicyV1,
   EndpointTransportV1,
   HopTriggerV1,
   InboxEventV1,
@@ -45,7 +46,12 @@ import type { BindingRecordV1, ParticipantId, ScopeId } from '@conductable/api-v
 import { MessagingError } from '../domain/errors.js'
 import type { MessagingRepository, RecordedInboxEvent } from '../domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY } from '../domain/wakeup.js'
-import { DeliveryWorker, type EndpointAddressResolver, type TargetRunningProbe } from '../domain/worker.js'
+import {
+  DeliveryWorker,
+  type EndpointAddressResolver,
+  type SenderRevalidator,
+  type TargetRunningProbe,
+} from '../domain/worker.js'
 import { mapSqliteError } from '../infra/sqlite.js'
 
 /** Optional active-binding lookup used by the default address resolver when organization is present. */
@@ -63,6 +69,7 @@ export interface MessagingRuntimeOptions {
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly standaloneOwnerId?: ParticipantId
   readonly resolveAddress?: EndpointAddressResolver
+  readonly revalidateSender?: SenderRevalidator
   readonly isTargetRunning?: TargetRunningProbe
   readonly onWorkQueued?: () => void
   readonly clock?: () => number
@@ -102,10 +109,12 @@ interface RuntimeState {
   readonly standaloneOwnerId: ParticipantId
   readonly transports: Map<string, EndpointTransportV1>
   readonly wakeupPolicies: Map<string, WakeupPolicyV1>
+  readonly endpointPolicies: Map<string, EndpointRoutingPolicyV1>
   readonly turnTriggers: Map<ParticipantId, HopTriggerV1>
   readonly subscribers: Set<InboxSubscriber>
   readonly onWorkQueued?: () => void
   activeWakeupPolicy: WakeupPolicyV1
+  activeEndpointPolicy?: EndpointRoutingPolicyV1
 }
 
 function toBoundaryError(err: unknown): ConductableErrorV1 {
@@ -310,6 +319,7 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     standaloneOwnerId: options.standaloneOwnerId ?? 'owner',
     transports: new Map(),
     wakeupPolicies: new Map(),
+    endpointPolicies: new Map(),
     turnTriggers: new Map(),
     subscribers: new Set(),
     ...(options.onWorkQueued !== undefined ? { onWorkQueued: options.onWorkQueued } : {}),
@@ -329,6 +339,18 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     getTransport: id => state.transports.get(id),
     getWakeupPolicy: () => state.activeWakeupPolicy,
     resolveAddress: options.resolveAddress ?? (id => resolveDefaultAddress(state, id)),
+    resolveCandidates: async message => {
+      const policy = state.activeEndpointPolicy
+      if (!policy) return undefined
+      const activeBindings = state.lookupActiveBindings ? await state.lookupActiveBindings(message.to) : []
+      return policy.select({
+        participantId: message.to,
+        scopeId: message.scopeId,
+        activeBindings,
+        urgency: message.delivery,
+      })
+    },
+    ...(options.revalidateSender !== undefined ? { revalidateSender: options.revalidateSender } : {}),
     ...(options.isTargetRunning !== undefined ? { isTargetRunning: options.isTargetRunning } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
@@ -406,6 +428,26 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
             disposed = true
             state.wakeupPolicies.delete(policy.id)
             if (state.activeWakeupPolicy === policy) state.activeWakeupPolicy = previous
+          }
+        }
+      }
+      if (kind === 'endpointPolicy') {
+        const policy = item as EndpointRoutingPolicyV1
+        if (state.endpointPolicies.has(policy.id)) {
+          throw conductableError('CONFLICT', `endpoint policy already registered: ${policy.id}`)
+        }
+        state.endpointPolicies.set(policy.id, policy)
+        state.activeEndpointPolicy = policy
+        let disposed = false
+        return () => {
+          if (!disposed) {
+            disposed = true
+            state.endpointPolicies.delete(policy.id)
+            if (state.activeEndpointPolicy === policy) {
+              const remaining = Array.from(state.endpointPolicies.values()).at(-1)
+              if (remaining !== undefined) state.activeEndpointPolicy = remaining
+              else delete state.activeEndpointPolicy
+            }
           }
         }
       }
