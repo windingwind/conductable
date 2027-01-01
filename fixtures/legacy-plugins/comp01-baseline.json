@@ -1,0 +1,20 @@
+{
+  "baselineId": "m2-standin-c3054d7",
+  "isRealFrozenRc": false,
+  "gitRef": "c3054d7f3c10592a0f021cb4dd908a0cd6dddaf6",
+  "packageName": "@conductable/api-v1",
+  "packageVersion": "0.0.0",
+  "consumerPath": "fixtures/legacy-plugins/rc-consumer",
+  "contractReportSha256": "966038ca2116f3bca617aa09103d74eef3382d2db7c83360f9e059ceadec2f61",
+  "expectedExports": [
+    ".",
+    "./access",
+    "./common",
+    "./coordination",
+    "./messaging",
+    "./organization",
+    "./package.json",
+    "./session"
+  ],
+  "notes": "Stand-in baseline pinned to integration/m2 ancestor c3054d7 (prior to Wave-2 api-v1 additions). Flip isRealFrozenRc to true and pin the real M2 IC RC commit/tag + contractReportSha256 once the M2 IC merges."
+}
