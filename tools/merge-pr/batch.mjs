@@ -26,15 +26,20 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import {
+  AUTHORIZED_BASES,
+  baseSlug,
   checkStaticGuards,
   collectAcceptedHeads,
   createLiveAdapter,
   evaluateChecks,
   evaluateVerdicts,
+  isAuthorizedBase,
+  M2_BASE,
   parseNameStatusDiff,
+  W2_BASE,
 } from './index.mjs'
 import { DEFAULT_TRAIN_DATA_DIR } from './queue.mjs'
 import { acquireTrainLock, DEFAULT_TRAIN_LOCK_DIR } from './train-lock.mjs'
@@ -52,7 +57,7 @@ function sessionForLane(lane) {
   return match && match[1] ? `dsh-gem-${match[1]}` : null
 }
 
-const AUTHORIZED_BASE = 'integration/m2'
+const AUTHORIZED_BASE = M2_BASE
 const EXEC_TIMEOUT_MS = 30_000
 const DEFAULT_CI_TIMEOUT_MS = 45 * 60_000
 const DEFAULT_CI_POLL_MS = 15_000
@@ -138,11 +143,123 @@ export function createLiveBatchAdapter({ repo, baseBranch, repoRoot, trainDir = 
   const ws = resolveGitWorkspace({ repo, repoRoot, trainDir })
   const baseAdapter = createLiveAdapter({ repo, baseBranch })
   const git = (args, cwd = ws.gitCwd) => runGit(cwd === ws.gitCwd ? [...ws.gitPrefixArgs, ...args] : args, cwd)
+  let w2FetchOk = false
 
   return {
     ...baseAdapter,
     fetch(prNumber) {
-      git(['fetch', '--no-tags', '--quiet', 'origin', `+${baseBranch}:refs/remotes/origin/${baseBranch}`, `+refs/pull/${prNumber}/head:refs/remotes/origin/pr-${prNumber}`])
+      w2FetchOk = false
+      git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`, `+refs/pull/${prNumber}/head:refs/remotes/origin/pr-${prNumber}`])
+      if (baseBranch === M2_BASE) {
+        const w2Res = git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${W2_BASE}:refs/remotes/origin/${W2_BASE}`])
+        w2FetchOk = w2Res.status === 0
+      }
+    },
+    findW2BackflowCommits(headRefOid) {
+      if (!w2FetchOk) return null
+      const verifyW2 = git(['rev-parse', '--verify', `refs/remotes/origin/${W2_BASE}`])
+      if (verifyW2.status !== 0) return null
+      const mbRes = git(['merge-base', '--all', headRefOid, `refs/remotes/origin/${W2_BASE}`])
+      if (mbRes.status !== 0) return null
+      const bases = mbRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const backflow = []
+      for (const mb of bases) {
+        if (git(['merge-base', '--is-ancestor', mb, `refs/remotes/origin/${M2_BASE}`]).status !== 0) {
+          backflow.push(mb)
+        }
+      }
+      return backflow
+    },
+    /**
+     * Merges `integration/m2` forward into `integration/w2` using a merge commit (`--no-ff`)
+     * inside a disposable worktree. Never auto-resolves conflicts and refuses any other direction
+     * or destination (e.g. `main` or `integration/w2` -> `integration/m2`) before any git call.
+     */
+    forwardSyncBranch({ fromBranch = M2_BASE, toBranch = W2_BASE, dryRun = false } = {}) {
+      if (fromBranch !== M2_BASE || toBranch !== W2_BASE) {
+        return {
+          status: 'error',
+          reason: `forwardSyncBranch only allows ${M2_BASE} -> ${W2_BASE} (got ${fromBranch} -> ${toBranch})`,
+        }
+      }
+      const fetchFrom = git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${fromBranch}:refs/remotes/origin/${fromBranch}`])
+      if (fetchFrom.status !== 0) {
+        return { status: 'error', reason: `git fetch origin ${fromBranch} failed: ${fetchFrom.stderr.trim()}` }
+      }
+      const fetchTo = git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${toBranch}:refs/remotes/origin/${toBranch}`])
+      if (fetchTo.status !== 0) {
+        return { status: 'error', reason: `git fetch origin ${toBranch} failed: ${fetchTo.stderr.trim()}` }
+      }
+      const fromSha = git(['rev-parse', `refs/remotes/origin/${fromBranch}`]).stdout.trim()
+      const toSha = git(['rev-parse', `refs/remotes/origin/${toBranch}`]).stdout.trim()
+      if (!fromSha || !toSha) {
+        return { status: 'error', reason: `failed to resolve ${fromBranch} or ${toBranch} SHA` }
+      }
+      if (git(['merge-base', '--is-ancestor', fromSha, toSha]).status === 0) {
+        return { status: 'up-to-date', fromSha, toSha }
+      }
+      const syncId = `${Date.now()}-${randomBytes(3).toString('hex')}`
+      const worktreeDir = resolve(ws.worktreesRoot, `forward-sync-${syncId}`)
+      mkdirSync(ws.worktreesRoot, { recursive: true })
+      const addRes = git(['worktree', 'add', '--detach', worktreeDir, toSha])
+      if (addRes.status !== 0) {
+        return { status: 'error', fromSha, toSha, reason: `git worktree add failed: ${addRes.stderr.trim()}` }
+      }
+      try {
+        const mergeRes = runGit(
+          [
+            '-c',
+            'user.name=conductable-merge-train',
+            '-c',
+            'user.email=merge-train@conductable.local',
+            'merge',
+            '--no-ff',
+            '--no-edit',
+            '-m',
+            `chore(w2): merge ${fromBranch} (${fromSha.slice(0, 7)}) into ${toBranch}`,
+            fromSha,
+          ],
+          worktreeDir,
+        )
+        if (mergeRes.status !== 0) {
+          const diffFiles = runGit(['diff', '--name-only', '--diff-filter=U'], worktreeDir)
+          const conflictFiles = diffFiles.stdout
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+          runGit(['merge', '--abort'], worktreeDir)
+          return {
+            status: 'conflict',
+            fromSha,
+            toSha,
+            conflictFiles,
+            reason: `forward-sync conflict merging ${fromBranch}@${fromSha.slice(0, 7)} into ${toBranch}@${toSha.slice(0, 7)}: ${conflictFiles.join(', ') || 'unknown files'}`,
+          }
+        }
+        const newToSha = runGit(['rev-parse', 'HEAD'], worktreeDir).stdout.trim()
+        if (dryRun) {
+          return { status: 'dry-run-sync', fromSha, prevToSha: toSha, newToSha }
+        }
+        const pushRes = runGit(
+          ['push', 'origin', `--force-with-lease=refs/heads/${toBranch}:${toSha}`, `${newToSha}:refs/heads/${toBranch}`],
+          worktreeDir,
+        )
+        if (pushRes.status !== 0) {
+          return {
+            status: 'error',
+            fromSha,
+            toSha,
+            reason: `git push origin ${toBranch} failed: ${pushRes.stderr.trim()}`,
+          }
+        }
+        return { status: 'synced', fromSha, prevToSha: toSha, newToSha }
+      } finally {
+        git(['worktree', 'remove', '--force', worktreeDir])
+        rmSync(worktreeDir, { recursive: true, force: true })
+      }
     },
     isAncestor(ancestor, descendant) {
       return git(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0
@@ -427,6 +544,7 @@ export function validateBatchCandidate({ pr, baseBranch, baseRef, adapter, coord
     confirmNeedsResolved,
     fileExistsOnBase: adapter.fileExistsOnBase,
     listChangedFilesNoRenames: adapter.listChangedFilesNoRenames,
+    findW2BackflowCommits: adapter.findW2BackflowCommits,
   })
   if (staticFailure) return { ok: false, reason: staticFailure.message }
 
@@ -529,19 +647,19 @@ export async function runBatchMergeTrain(options = {}) {
     now = Date.now,
     sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
     log = (message) => console.error(message),
-    makeBatchId = () => `${now()}-${randomBytes(3).toString('hex')}`,
+    makeBatchId = () => `${baseSlug(baseBranch)}-${now()}-${randomBytes(3).toString('hex')}`,
     onMerged = () => {},
     onEvicted = () => {},
     acquireLock = acquireTrainLock,
   } = options
 
-  if (baseBranch !== AUTHORIZED_BASE) {
+  if (!isAuthorizedBase(baseBranch)) {
     return {
       ok: false,
       merged: [],
       evicted: [],
       skipped: [],
-      message: `merge-pr train only targets ${AUTHORIZED_BASE} (got ${baseBranch})`,
+      message: `merge-pr train only targets ${AUTHORIZED_BASES.join(', ')} (got ${baseBranch})`,
     }
   }
 
