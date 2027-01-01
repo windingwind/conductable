@@ -28,14 +28,16 @@ export interface RingHopRecord {
   readonly observedStates: readonly ('accepted' | 'delivered' | 'processed')[]
 }
 
-/** Aggregated verification summary for a complete three-harness ring run. */
+/** Aggregated verification summary for a ring run. */
 export interface RingVerificationSummary {
   readonly forwardHops: readonly RingHopRecord[]
   readonly reverseHops: readonly RingHopRecord[]
   /** Must be `0`: no conductor turn may relay ring messages (R03). */
   readonly conductorTurns: number
-  /** Real model identities observed across all three harnesses. */
+  /** Real or deterministic model identities observed. */
   readonly models: readonly ModelIdentity[]
+  /** Per-harness verdict (`PASS` when exercised live, `NOT_VERIFIED` when credentials absent). */
+  readonly harnessStatus: Readonly<Record<'dsh' | 'codex' | 'claude', 'PASS' | 'NOT_VERIFIED'>>
 }
 
 /** Status of one harness precondition during ring preflight. */
@@ -49,7 +51,10 @@ export interface HarnessPreflightStatus {
 
 /** Complete preflight report for `MSG-03`. */
 export interface RingPreflightReport {
+  /** True only when `@conductable/agent-tools` AND all three isolated harnesses are ready. */
   readonly ready: boolean
+  /** True when `@conductable/agent-tools`, DSH, and Claude are ready (Codex may still be NOT_VERIFIED). */
+  readonly dshClaudeReady: boolean
   readonly agentToolsAvailable: boolean
   readonly harnesses: readonly HarnessPreflightStatus[]
   readonly missingReasons: readonly string[]
@@ -90,10 +95,10 @@ function checkCodexLoggedIn(codexHome: string): boolean {
 }
 
 function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
+  const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
   const dshCli =
     env.DSH_CLI ?? '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
   const version = existsSync(dshCli) ? runVersion(dshCli, ['--version']) : null
-  const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', env)
   if (!home.ok) {
     return { harness: 'dsh', ready: false, homeDir: null, cliVersion: version, reason: home.reason }
   }
@@ -107,12 +112,18 @@ function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       reason: 'CONDUCTABLE_TEST_DSH_HOME does not contain .credentials.yaml',
     }
   }
-  return { harness: 'dsh', ready: Boolean(version), homeDir: home.homeDir, cliVersion: version, reason: version ? null : 'DSH CLI not found' }
+  return {
+    harness: 'dsh',
+    ready: Boolean(version),
+    homeDir: home.homeDir,
+    cliVersion: version,
+    reason: version ? null : 'DSH CLI not found',
+  }
 }
 
 function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const version = runVersion('codex', ['--version'])
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', env)
+  const version = runVersion('codex', ['--version'])
   if (!home.ok) {
     return { harness: 'codex', ready: false, homeDir: null, cliVersion: version, reason: home.reason }
   }
@@ -125,16 +136,29 @@ function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       reason: 'CONDUCTABLE_TEST_CODEX_HOME is not logged in (`codex login status` failed); stays NOT_VERIFIED until logged in.',
     }
   }
-  return { harness: 'codex', ready: Boolean(version), homeDir: home.homeDir, cliVersion: version, reason: version ? null : 'codex CLI not found' }
+  return {
+    harness: 'codex',
+    ready: Boolean(version),
+    homeDir: home.homeDir,
+    cliVersion: version,
+    reason: version ? null : 'codex CLI not found',
+  }
 }
 
 function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
-  const version = runVersion('claude', ['--version'])
   const apiKey = env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim()
   if (apiKey) {
-    return { harness: 'claude', ready: Boolean(version), homeDir: null, cliVersion: version, reason: version ? null : 'claude CLI not found' }
+    const version = runVersion('claude', ['--version'])
+    return {
+      harness: 'claude',
+      ready: Boolean(version),
+      homeDir: null,
+      cliVersion: version,
+      reason: version ? null : 'claude CLI not found',
+    }
   }
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
+  const version = runVersion('claude', ['--version'])
   if (!home.ok) {
     return {
       harness: 'claude',
@@ -144,7 +168,13 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       reason: 'Neither CONDUCTABLE_TEST_ANTHROPIC_API_KEY nor CONDUCTABLE_TEST_CLAUDE_HOME is set (never ~/.claude).',
     }
   }
-  return { harness: 'claude', ready: Boolean(version), homeDir: home.homeDir, cliVersion: version, reason: version ? null : 'claude CLI not found' }
+  return {
+    harness: 'claude',
+    ready: Boolean(version),
+    homeDir: home.homeDir,
+    cliVersion: version,
+    reason: version ? null : 'claude CLI not found',
+  }
 }
 
 /** Evaluates all preconditions for the real three-harness ring without touching owner homes. */
@@ -156,8 +186,7 @@ export async function checkRingPreflight(
     unknown
   >
   const agentToolsAvailable =
-    typeof agentToolsMod['createAgentToolsIngress'] === 'function' ||
-    typeof agentToolsMod['createToolAttachmentResolver'] === 'function'
+    typeof agentToolsMod['createAgentToolsRuntime'] === 'function'
 
   const dsh = checkDshPreflight(env)
   const codex = checkCodexPreflight(env)
@@ -166,7 +195,7 @@ export async function checkRingPreflight(
 
   const missingReasons: string[] = []
   if (!agentToolsAvailable) {
-    missingReasons.push('@conductable/agent-tools ingress is not landed on this branch yet (awaiting PR #30)')
+    missingReasons.push('@conductable/agent-tools runtime is not landed on this branch yet (awaiting PR #30)')
   }
   for (const h of harnesses) {
     if (!h.ready && h.reason) missingReasons.push(`${h.harness}: ${h.reason}`)
@@ -174,6 +203,7 @@ export async function checkRingPreflight(
 
   return {
     ready: agentToolsAvailable && harnesses.every((h) => h.ready),
+    dshClaudeReady: agentToolsAvailable && dsh.ready && claude.ready,
     agentToolsAvailable,
     harnesses,
     missingReasons,
