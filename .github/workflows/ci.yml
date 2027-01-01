@@ -57,9 +57,12 @@ jobs:
   # artifacts/tmp/, and the checkout keeps no credentials. One run at a time.
   host:
     if: github.event_name == 'pull_request'
-    # No concurrency group: a group keeps only one pending job and cancels older queued ones, while the
-    # single runner already runs host jobs one at a time.
+    # Per-PR group: a new push cancels only that PR's superseded host run. No shared group: a shared
+    # group keeps one pending job and cancels other PRs' queued runs; the single runner serializes jobs.
     runs-on: [self-hosted, dsh-host]
+    concurrency:
+      group: host-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     env:
       DSH_CLI: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh
     steps:
