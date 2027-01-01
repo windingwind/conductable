@@ -25,11 +25,12 @@ masquerade as release evidence (`spec pp.13, 35`).
   The drivers are pure consumers of the existing `@conductable/api-v1` subpaths (`access`,
   `common`, `session`, `organization`, `messaging`) and `@conductable/agent-tools` ingress/tool
   attachment (ADR-0006, ADR-0007).
-- **Additive Wave-2 seams for full `E05`:** `spec p.37` requires `E05` to verify recovery of
-  `inbox`, `identity`, `task`, and `decision` state. The `task` (`@conductable/coordination`) and
-  `decision` (`@conductable/conductor`) subpaths will be added as additive minor/subpath
-  extensions to `@conductable/api-v1` per ADR-0004 (strict request schemas, tolerant response
-  readers, no v1 breaking change). Until both subpaths exist, the M2-layer `E05` driver verifies
+- **Additive Wave-2 seam for full `E05`:** `spec p.37` requires `E05` to verify recovery of
+  `inbox`, `identity`, `task`, and `decision` state. Both `task` and durable `decision` records
+  belong to `@conductable/coordination` (extending the existing `@conductable/api-v1/coordination`
+  subpath per ADR-0004 with strict request schemas, tolerant response readers, and no v1 breaking
+  change); `@conductable/conductor` is optional and decision records remain valid with Conductor
+  disabled. Until `@conductable/coordination` lands, the M2-layer `E05` driver verifies
   `session` + `organization` + `messaging` + `agent-tools` + providers and MUST NOT claim full R1
   `E05` `PASS` (see §7).
 - **Evidence schema stays outside `@conductable/api-v1`:** test manifests use the internal
@@ -75,6 +76,9 @@ masquerade as release evidence (`spec pp.13, 35`).
   - Exercises real host and provider restarts following the `spec p.32` boot order:
     migration/backup → identity/grants → provider register/fence → native snapshot & pending-request
     reconciliation → outbox → automation.
+  - Verifies durable `inbox`, `identity`, `task`, and `decision` recovery (`@conductable/coordination`)
+    with automation / Conductor disabled; Conductor restart is tested as a separate optional
+    automation scenario rather than a prerequisite for durable decision recovery.
   - Re-checks expiry, revocation, and binding epoch before any post-restart side effect.
   - Native requests continue only with durable + provider evidence; volatile requests without
     evidence (e.g. Codex volatile approvals) expire or settle `in_doubt` and are never replayed.
@@ -108,24 +112,35 @@ masquerade as release evidence (`spec pp.13, 35`).
 
 ### Feeding `tools/evidence-index`
 
-1. Each scenario driver invokes `writeProbeEvidence` to emit
-   `artifacts/evidence/<TEST-ID>/<timestamp>[-slug]/manifest.json` (plus `redacted.log` and
-   `trace.jsonl`), setting `requirement`, `test` (`E01` | `E02` | `E05`), `status`, `mode`
+1. Each scenario driver invokes `writeProbeEvidence` (`tests/probes/support/evidence.ts`) to emit
+   `artifacts/evidence/<TEST-ID>/<timestamp>[-slug]/manifest.json`, passing `testId`
+   (`E01` | `E02` | `E05`, serialized as `manifest.test`), `requirement`, `status`, `mode`
    (`fake` | `scripted` | `real`), `versions`, `conductableCommit`, `models`,
    `credentialsPresent`, `command`, `expected`, `actual`, and `sideEffects` (`spec pp.35–36`).
-2. `node tools/evidence-index/cli.mjs` scans `artifacts/evidence/`, enforces all manifest
-   invariants, and regenerates `docs/delivery/evidence-index.md` deterministically.
-3. **Mechanical guardrails (fail-closed):** `tools/evidence-index` rejects any manifest that
-   labels a scripted/fake model as `mode: 'real'` (`detectScriptedAsReal`), claims `status: 'PASS'`
-   with `credentialsPresent: false` (`detectMissingCredentialsPass`), omits `versions`, or
-   mismatches `manifest.test` against its `<TEST-ID>` directory.
+   Because `redacted.log` and `trace.jsonl` are written only when `logs` and `trace` are supplied,
+   `E01`/`E02`/`E05` drivers MUST pass both `logs` and `trace` inputs so all three artifacts are
+   produced.
+2. `node tools/evidence-index/cli.mjs` scans `artifacts/evidence/`, validates manifests via
+   `parseAndValidateManifest`, and regenerates `docs/delivery/evidence-index.md` deterministically.
+3. **Writer checks vs index validation vs release-gate eligibility:**
+   - *Writer (`writeProbeEvidence`):* enforces stricter checks on `mode: 'real'` runs (rejecting
+     scripted models, requiring non-empty `models` with `kind: 'real'`, and forbidding `PASS` when
+     `credentialsPresent === false`).
+   - *Index (`tools/evidence-index`):* validates JSON shape, allowed `status`/`mode`, non-empty
+     `versions`, `manifest.test === <TEST-ID>`, `detectScriptedAsReal`, and
+     `detectMissingCredentialsPass` (explicit `credentialsPresent === false` on `real` modes only).
+     It does **not** reject `mode: 'scripted'` `PASS` with `credentialsPresent: false` or
+     `mode: 'real'` `PASS` when `credentialsPresent`/`models` are omitted, and its rendered table
+     currently omits `mode`.
+   - *Release-gate consumer:* must inspect the selected manifest directly and require
+     `mode === 'real'`, affirmative `credentialsPresent === true`, and non-empty `models` with
+     `kind: 'real'` before accepting `PASS` for `E01`/`E02`/`E05`.
 
 ## 7. Open questions for the owner
 
-1. **Pre-Wave-2 `E05` test ID:** before `@conductable/coordination` (tasks) and
-   `@conductable/conductor` (decisions) land, should M2-layer `E05` runs emit under a scoped ID
-   (e.g. `E05-core`) or emit under `E05` with `status: 'NOT_VERIFIED'` listing the missing Wave-2
-   domains?
+1. **Pre-Wave-2 `E05` test ID:** before `@conductable/coordination` (durable tasks and decisions)
+   lands, should M2-layer `E05` runs emit under a scoped ID (e.g. `E05-core`) or emit under `E05`
+   with `status: 'NOT_VERIFIED'` listing the missing coordination domain?
 2. **Mode separation in `tools/evidence-index`:** `scanEvidenceDir` currently picks the single
    latest valid run per `<TEST-ID>`. Should `tools/evidence-index` separate `fake`/`scripted` from
    `real` (either by distinct `<TEST-ID>` suffixes such as `E01-fake` vs `E01`, or by adding a
@@ -147,5 +162,6 @@ masquerade as release evidence (`spec pp.13, 35`).
 - **Alternative rejected — adding evidence DTOs to `@conductable/api-v1`:** rejected because
   evidence manifests are internal release-gate tooling, not a plugin runtime contract (ADR-0004).
 - **Consequences:** Wave-2 `E01`/`E02`/`E05` drivers can be built incrementally over the M2
-  packages with zero `api-v1` churn, and `tools/evidence-index` mechanically prevents non-real or
-  credential-less runs from passing release gates.
+  packages with zero `api-v1` churn; `writeProbeEvidence` and `tools/evidence-index` enforce
+  redacted manifest hygiene while release consumers verify `mode === 'real'`, affirmative
+  credentials, and real models directly on the selected manifest.
