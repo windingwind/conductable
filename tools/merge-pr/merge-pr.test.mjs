@@ -3,12 +3,20 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { acquireTrainLock, checkLaneOwnership, evaluateChecks, runMergePr } from './index.mjs'
+import { createLiveBatchAdapter } from './batch.mjs'
+import {
+  acquireTrainLock,
+  checkLaneOwnership,
+  checkStaticGuards,
+  createLiveAdapter,
+  evaluateChecks,
+  runMergePr,
+} from './index.mjs'
 
 const HEAD_A = 'aaaaaaa000000000000000000000000000000000'
 const MERGE_B = 'bbbbbbb000000000000000000000000000000000'
@@ -973,8 +981,113 @@ describe('tools/merge-pr', () => {
       }).ok,
       false,
     )
-    // Fails closed if fileExistsOnBase is omitted for docs/adr/NNNN-*.md
+    // Fails closed if fileExistsOnBase is omitted or returns non-false (e.g. undefined)
     assert.equal(checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md']).ok, false)
+    assert.equal(
+      checkLaneOwnership('lane/L2-adr', ['docs/adr/0009-ui-and-examples.md'], {
+        fileExistsOnBase: () => /** @type {any} */ (undefined),
+      }).ok,
+      false,
+    )
+
+    // Major 2: Renaming an existing ADR (changeType RENAMED or --no-renames D+A) MUST be refused for both L2 and L10
+    for (const branch of ['lane/L2-adr-rename', 'lane/L10-adr-rename']) {
+      const renamedOnlyDest = checkStaticGuards({
+        pr: {
+          state: 'OPEN',
+          baseRefName: 'integration/m2',
+          headRefName: branch,
+          headRefOid: HEAD_A,
+          mergeable: 'MERGEABLE',
+          files: ['docs/adr/0020-new.md'],
+          fileChangeTypes: { 'docs/adr/0020-new.md': 'RENAMED' },
+          body: '',
+          comments: [],
+        },
+        prNumber: 111,
+        baseBranch: 'integration/m2',
+        coordinator: false,
+        confirmNeedsResolved: false,
+        fileExistsOnBase: (p) => p !== 'docs/adr/0020-new.md',
+      })
+      assert.ok(renamedOnlyDest, `${branch} should refuse RENAMED ADR`)
+      assert.match(renamedOnlyDest.message, /lane ownership violation/)
+
+      const renamedWithNoRenamesDiff = checkStaticGuards({
+        pr: {
+          state: 'OPEN',
+          baseRefName: 'integration/m2',
+          headRefName: branch,
+          headRefOid: HEAD_A,
+          mergeable: 'MERGEABLE',
+          files: ['docs/adr/0020-new.md'],
+          body: '',
+          comments: [],
+        },
+        prNumber: 111,
+        baseBranch: 'integration/m2',
+        coordinator: false,
+        confirmNeedsResolved: false,
+        fileExistsOnBase: (p) => p === 'docs/adr/0005-storage.md',
+        listChangedFilesNoRenames: () => ({
+          ok: true,
+          entries: [
+            { status: 'D', path: 'docs/adr/0005-storage.md' },
+            { status: 'A', path: 'docs/adr/0020-new.md' },
+          ],
+        }),
+      })
+      assert.ok(renamedWithNoRenamesDiff, `${branch} should refuse rename source D docs/adr/0005-storage.md`)
+      assert.match(renamedWithNoRenamesDiff.message, /docs\/adr\/0005-storage\.md/)
+    }
+
+    // Major 1: Both live adapters MUST fail closed (fileExistsOnBase -> true) when git ls-tree exits 128
+    const tmp = mkdtempSync(join(tmpdir(), 'merge-pr-lstree-fail-'))
+    const binDir = join(tmp, 'bin')
+    const fakeRepo = join(tmp, 'repo')
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(join(fakeRepo, '.git'), { recursive: true })
+    const stubGit = join(binDir, 'git')
+    writeFileSync(
+      stubGit,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args.includes('ls-tree')) {
+  process.stderr.write('fatal: bad object\\n')
+  process.exit(128)
+}
+process.exit(0)
+`,
+    )
+    chmodSync(stubGit, 0o755)
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`
+    try {
+      const liveAdapter = createLiveAdapter({ repo: 'windingwind/conductable', baseBranch: 'integration/m2' })
+      const liveBatchAdapter = createLiveBatchAdapter({
+        repo: 'windingwind/conductable',
+        baseBranch: 'integration/m2',
+        repoRoot: fakeRepo,
+        trainDir: tmp,
+      })
+      assert.equal(liveAdapter.fileExistsOnBase('docs/adr/0005-storage.md'), true)
+      assert.equal(liveBatchAdapter.fileExistsOnBase('docs/adr/0005-storage.md'), true)
+      assert.equal(
+        checkLaneOwnership('lane/L2-test', ['docs/adr/0005-storage.md'], {
+          fileExistsOnBase: liveAdapter.fileExistsOnBase,
+        }).ok,
+        false,
+      )
+      assert.equal(
+        checkLaneOwnership('lane/L2-test', ['docs/adr/0005-storage.md'], {
+          fileExistsOnBase: liveBatchAdapter.fileExistsOnBase,
+        }).ok,
+        false,
+      )
+    } finally {
+      process.env.PATH = prevPath
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
   it('deduplicates statusCheckRollup by check name using the latest run so earlier draft verify:SKIPPED does not poison newer verify:SUCCESS', () => {
