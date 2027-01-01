@@ -483,6 +483,15 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
         expectedActionDigest: 'sha256:indoubt-1',
         decision: { action: 'approve' },
       })
+      // Idempotent retry before draining must preserve queued dispatch membership (never drop nr-indoubt-1).
+      const app1Retry = await lead.command('respondDecision', {
+        requestId: asRequestId('req-id-resp-1'),
+        decisionId: open1.value.decision.id,
+        revision: 0 as Revision,
+        expectedActionDigest: 'sha256:indoubt-1',
+        decision: { action: 'approve' },
+      })
+      expect(app1Retry.ok && app1Retry.value.replayed).toBe(true)
       const app2 = await lead.command('respondDecision', {
         requestId: asRequestId('req-id-resp-2'),
         decisionId: open2.value.decision.id,

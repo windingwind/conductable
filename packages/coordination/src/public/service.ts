@@ -337,13 +337,13 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
           ) {
             const receipt = res.value as DecisionCommandReceiptV1
             const dec = receipt.decision
-            if (dec.applyState === 'pending' && (dec.status === 'approved' || dec.status === 'denied')) {
+            if (!receipt.replayed && dec.applyState === 'pending' && (dec.status === 'approved' || dec.status === 'denied')) {
               const session = options.resolveSessionClient(principal)
               if (session) {
                 const ctx: BoundApplyContext = { principal, session }
                 const reqKey = decisionRequestKey(dec.target.id, dec.nativeRequestId, dec.sessionGeneration)
-                const autoDispatch = options.autoDispatchDecisionApply !== false && !receipt.replayed
-                recordApproverContext(dec.id, reqKey, ctx, !autoDispatch && !receipt.replayed)
+                const autoDispatch = options.autoDispatchDecisionApply !== false
+                recordApproverContext(dec.id, reqKey, ctx, !autoDispatch)
                 if (autoDispatch) {
                   const applied = await options.decisionService.dispatchApply(dec.id, ctx)
                   if (applied.ok) {
