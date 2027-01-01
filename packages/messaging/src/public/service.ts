@@ -28,6 +28,7 @@ import type {
   AckRequestV1,
   DeliveryQueryV1,
   EndpointAddressV1,
+  EndpointCandidateV1,
   EndpointRoutingPolicyV1,
   EndpointTransportV1,
   HopTriggerV1,
@@ -42,12 +43,19 @@ import type {
   SendRequestV1,
   WakeupPolicyV1,
 } from '@conductable/api-v1/messaging'
-import type { BindingRecordV1, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import {
+  isChannelEndpointRef,
+  parseChannelEndpointRef,
+  type BindingRecordV1,
+  type ParticipantId,
+  type ScopeId,
+} from '@conductable/api-v1/organization'
 import { MessagingError } from '../domain/errors.js'
 import type { MessagingRepository, RecordedInboxEvent } from '../domain/repository.js'
 import { DEFAULT_WAKEUP_POLICY } from '../domain/wakeup.js'
 import {
   DeliveryWorker,
+  encodeEndpointKey,
   type EndpointAddressResolver,
   type SenderRevalidator,
   type TargetRunningProbe,
@@ -153,7 +161,21 @@ function paginate<T>(items: readonly T[], query?: PageQueryV1): PageV1<T> {
   }
 }
 
-function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undefined {
+/**
+ * Parse a bound `endpointRef` into an outbound `EndpointAddressV1`.
+ *
+ * Canonical channel endpoints (`telegram:<botId>:<userId>`, `discord:<appId>:<userId>`)
+ * are validated strictly via `parseChannelEndpointRef` and mapped to
+ * `{ providerId: platform, accountId: platformUserId }` (ADR-0013 §1); malformed channel
+ * refs return `undefined` (fail closed). Non-channel endpoints preserve colon-delimited
+ * `providerId:accountId[:conversationId[:threadId]]` parsing.
+ */
+export function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undefined {
+  if (isChannelEndpointRef(endpointRef)) {
+    const parsed = parseChannelEndpointRef(endpointRef)
+    if (!parsed) return undefined
+    return { providerId: parsed.platform, accountId: parsed.platformUserId }
+  }
   const parts = endpointRef.split(':')
   const providerId = parts[0]
   const accountId = parts[1]
@@ -166,24 +188,33 @@ function parseBindingEndpointRef(endpointRef: string): EndpointAddressV1 | undef
   }
 }
 
-async function resolveDefaultAddress(state: RuntimeState, participantId: ParticipantId): Promise<EndpointAddressV1 | undefined> {
+async function resolveDefaultCandidates(
+  state: RuntimeState,
+  participantId: ParticipantId,
+): Promise<readonly EndpointCandidateV1[]> {
   if (state.lookupActiveBindings) {
     const bindings = await state.lookupActiveBindings(participantId)
     const sorted = bindings.toSorted((a, b) => Number(b.primary) - Number(a.primary) || b.epoch - a.epoch)
-    let fallbackUnregistered: EndpointAddressV1 | undefined
+    const candidates: EndpointCandidateV1[] = []
+    const seenAddresses = new Set<string>()
     for (const binding of sorted) {
-      const parsed = parseBindingEndpointRef(binding.endpointRef)
-      if (!parsed) continue
-      if (state.transports.has(parsed.providerId)) return parsed
-      if (!fallbackUnregistered) fallbackUnregistered = parsed
+      const address = parseBindingEndpointRef(binding.endpointRef)
+      if (!address) continue
+      const key = encodeEndpointKey(address)
+      if (seenAddresses.has(key)) continue
+      seenAddresses.add(key)
+      candidates.push({ endpointRef: binding.endpointRef, address })
     }
-    return fallbackUnregistered
+    return candidates
   }
   if (state.transports.size === 1) {
     const onlyId = state.transports.keys().next().value
-    if (typeof onlyId === 'string') return { providerId: onlyId, accountId: participantId }
+    if (typeof onlyId === 'string') {
+      const address: EndpointAddressV1 = { providerId: onlyId, accountId: participantId }
+      return [{ endpointRef: `${onlyId}:${participantId}`, address }]
+    }
   }
-  return undefined
+  return []
 }
 
 async function runQuery<K extends keyof MessagingQueriesV1>(
@@ -338,7 +369,9 @@ export function createMessagingRuntime(options: MessagingRuntimeOptions): Messag
     repository: state.repository,
     getTransport: id => state.transports.get(id),
     getWakeupPolicy: () => state.activeWakeupPolicy,
-    resolveAddress: options.resolveAddress ?? (id => resolveDefaultAddress(state, id)),
+    ...(options.resolveAddress !== undefined
+      ? { resolveAddress: options.resolveAddress }
+      : { resolveDefaultCandidates: (id: ParticipantId) => resolveDefaultCandidates(state, id) }),
     resolveCandidates: async message => {
       const policy = state.activeEndpointPolicy
       if (!policy) return undefined
