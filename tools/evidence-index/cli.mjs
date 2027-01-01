@@ -34,6 +34,7 @@ function parseArgs(argv) {
 
   return {
     evidenceDir: resolve(evidenceDir),
+    displayPrefix: evidenceDir.replaceAll('\\', '/').replace(/\/+$/, ''),
     outputPath: resolve(outputPath),
     checkOnly,
   }

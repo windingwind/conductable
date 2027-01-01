@@ -9,7 +9,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, posix } from 'node:path'
 
 const ALLOWED_STATUSES = new Set(['PASS', 'FAIL', 'NOT_VERIFIED', 'BLOCKED', 'NOT_APPLICABLE'])
-const ALLOWED_MODES = new Set(['real', 'fake', 'deterministic', 'scripted'])
+const ALLOWED_MODES = new Set(['real', 'real-l3', 'fake', 'deterministic', 'scripted'])
+const REAL_MODES = new Set(['real', 'real-l3'])
 const SCRIPTED_MODEL_RE = /(?:^|[^a-z0-9])(probe-1|scripted|fake|mock|stub|synthetic)(?:$|[^a-z0-9])/i
 
 /** Structured error thrown when one or more evidence manifests fail validation. */
@@ -28,14 +29,44 @@ export class EvidenceIndexError extends Error {
  * @returns {string | null}
  */
 export function detectScriptedAsReal(manifest) {
-  if (manifest.mode !== 'real') return null
+  const mode = typeof manifest.mode === 'string' ? manifest.mode : ''
+  if (!REAL_MODES.has(mode)) return null
   if (manifest.scripted === true || manifest.isScripted === true) {
-    return 'manifest sets mode="real" with scripted flag true'
+    return `manifest sets mode="${mode}" with scripted flag true`
   }
   const fields = collectModelFields(manifest)
   for (const [label, value] of fields) {
     if (SCRIPTED_MODEL_RE.test(value)) {
-      return `mode="real" labels scripted/fake model in ${label} (${value})`
+      return `mode="${mode}" labels scripted/fake model in ${label} (${value})`
+    }
+  }
+  if (Array.isArray(manifest.models)) {
+    for (let i = 0; i < manifest.models.length; i += 1) {
+      const entry = manifest.models[i]
+      if (!isPlainRecord(entry)) continue
+      for (const field of ['kind', 'modelId', 'model', 'provider']) {
+        const val = entry[field]
+        if (typeof val === 'string' && SCRIPTED_MODEL_RE.test(val)) {
+          return `mode="${mode}" labels scripted/fake model in models[${i}].${field} (${val})`
+        }
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Checks whether a real-mode manifest reports PASS while explicitly stating credentials are absent.
+ * @param {Record<string, unknown>} manifest
+ * @returns {string | null}
+ */
+export function detectMissingCredentialsPass(manifest) {
+  const mode = typeof manifest.mode === 'string' ? manifest.mode : ''
+  if (!REAL_MODES.has(mode) || manifest.status !== 'PASS') return null
+  const sources = [manifest, manifest.actual, manifest.environment]
+  for (const src of sources) {
+    if (isPlainRecord(src) && src.credentialsPresent === false) {
+      return `mode="${mode}" cannot report PASS when credentialsPresent is false (§9)`
     }
   }
   return null
@@ -120,13 +151,23 @@ export function parseAndValidateManifest(rawText, meta) {
     violations.push(`${meta.relPath}: ${scriptedReason}`)
   }
 
+  const credsReason = detectMissingCredentialsPass(parsed)
+  if (credsReason) {
+    violations.push(`${meta.relPath}: ${credsReason}`)
+  }
+
+  const declaredTest = typeof parsed.test === 'string' ? parsed.test.trim() : ''
+  if (declaredTest.length > 0 && declaredTest !== meta.testId) {
+    violations.push(`${meta.relPath}: manifest test "${declaredTest}" does not match directory "${meta.testId}"`)
+  }
+
   if (violations.length > 0) return { violations }
 
   const commit = formatCommit(parsed.conductableCommit)
   const environment = formatEnvironment(parsed.environment, versions)
   return {
     entry: {
-      testId: typeof parsed.test === 'string' && parsed.test.trim().length > 0 ? parsed.test.trim() : meta.testId,
+      testId: meta.testId,
       latestRun: meta.runId,
       commit,
       environment,

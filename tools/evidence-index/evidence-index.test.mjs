@@ -88,6 +88,54 @@ describe('tools/evidence-index', () => {
     }
   })
 
+  it('fails when a manifest labels a scripted model as real in models[] array (Major 1)', () => {
+    assert.throws(
+      () => generateEvidenceIndex({ evidenceDir: join(FIXTURES, 'scripted-models-array') }),
+      (err) => {
+        assert.ok(err instanceof EvidenceIndexError)
+        assert.match(err.message, /models\[0\]\.kind \(scripted\)/)
+        return true
+      },
+    )
+  })
+
+  it('fails when a real/real-l3 PASS manifest explicitly reports credentialsPresent=false (Major 1)', () => {
+    assert.throws(
+      () => generateEvidenceIndex({ evidenceDir: join(FIXTURES, 'real-pass-no-creds') }),
+      (err) => {
+        assert.ok(err instanceof EvidenceIndexError)
+        assert.match(err.message, /cannot report PASS when credentialsPresent is false/)
+        return true
+      },
+    )
+  })
+
+  it('fails when manifest test ID does not match its directory name (Major 2)', () => {
+    assert.throws(
+      () => generateEvidenceIndex({ evidenceDir: join(FIXTURES, 'mismatched-test-id') }),
+      (err) => {
+        assert.ok(err instanceof EvidenceIndexError)
+        assert.match(err.message, /manifest test "PROV-02" does not match directory "PROV-01"/)
+        return true
+      },
+    )
+  })
+
+  it('CLI passes custom --evidence-dir as the display prefix (Minor)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'evidence-index-prefix-'))
+    const outFile = join(tmp, 'evidence-index.md')
+    try {
+      const customRel = 'tools/evidence-index/fixtures/valid'
+      execFileSync(process.execPath, [CLI, '--evidence-dir', customRel, '--out', outFile], {
+        encoding: 'utf8',
+      })
+      const written = readFileSync(outFile, 'utf8')
+      assert.match(written, /`tools\/evidence-index\/fixtures\/valid\/PROV-01\//)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
   it('resolves relative paths safely from cwd', () => {
     const rel = resolve(FIXTURES, 'valid')
     const res = generateEvidenceIndex({ evidenceDir: rel })
