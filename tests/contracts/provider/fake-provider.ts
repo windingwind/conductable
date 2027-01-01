@@ -7,7 +7,7 @@ import {
   nowIsoTimestamp,
   type CommandReceiptV1,
   type Disposer,
-  type Page,
+  type PageV1,
 } from '../../../packages/api-v1/src/common/index.js'
 import {
   SESSION_CAPABILITIES,
@@ -79,8 +79,6 @@ class FakeProviderRuntime {
   private nextNativeSeq = 0
   private nextRequestSeq = 0
   private readonly sessions = new Map<string, FakeSessionState>()
-  private readonly createLedger = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
-  private readonly commandLedger = new Map<string, CommandReceiptV1>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
 
   constructor(id: string, readonly createEmpty: boolean) {
@@ -118,7 +116,7 @@ class FakeProviderRuntime {
     }
   }
 
-  async discover(query?: DiscoverQueryV1): Promise<Page<SessionObservation>> {
+  async discover(query?: DiscoverQueryV1): Promise<PageV1<SessionObservation>> {
     const items = filterObservations([...this.sessions.values()].map(s => this.snapshotState(s)), query)
     return { items, total: items.length }
   }
@@ -150,8 +148,6 @@ class FakeProviderRuntime {
         error: conductableError('UNSUPPORTED', 'create without initialPrompt requires session.createEmpty'),
       }
     }
-    const existing = this.createLedger.get(validated.value.requestId)
-    if (existing) return existing
 
     this.nextNativeSeq += 1
     const ref = makeSessionRef(this.providerId, asNativeSessionId(`fake-sess-${this.nextNativeSeq}`))
@@ -162,6 +158,7 @@ class FakeProviderRuntime {
       ownership: 'managed',
       activity: 'idle',
       connectivity: 'connected',
+      nativeState: 'created',
       pendingRequests: [],
       observedAt: now,
       source: 'native-event',
@@ -172,8 +169,11 @@ class FakeProviderRuntime {
       ...(validated.value.metadata ? { metadata: validated.value.metadata } : {}),
     }
     this.sessions.set(ref.id, { observation, pending: new Map() })
-    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = { requestId: validated.value.requestId, status: 'accepted', data: { sessionRef: ref } }
-    this.createLedger.set(validated.value.requestId, receipt)
+    const receipt: CommandReceiptV1<CreateSessionReceiptDataV1> = {
+      requestId: validated.value.requestId,
+      status: 'accepted',
+      data: { sessionRef: ref, nativeState: 'created' },
+    }
     this.emit({
       kind: 'session.observed',
       providerInstanceId: this.providerId,
@@ -192,7 +192,6 @@ class FakeProviderRuntime {
     ref: SessionRef,
     state: FakeSessionState,
     cmd: Extract<RuntimeCommandV1, { kind: 'resolveRequest' }>,
-    ledgerKey: string,
   ): CommandReceiptV1 {
     const req = state.pending.get(cmd.nativeRequestId)
     if (!req || req.status !== 'pending') {
@@ -206,7 +205,6 @@ class FakeProviderRuntime {
     }
     state.pending.delete(req.nativeRequestId)
     const receipt: CommandReceiptV1 = { requestId: cmd.requestId, status: 'accepted' }
-    this.commandLedger.set(ledgerKey, receipt)
     this.emit({
       kind: 'request.closed',
       providerInstanceId: this.providerId,
@@ -228,20 +226,16 @@ class FakeProviderRuntime {
     if (!validated.ok) {
       return { requestId: (cmd?.requestId ?? 'invalid') as RuntimeCommandV1['requestId'], status: 'rejected', error: validated.error }
     }
-    const ledgerKey = `${ref.id}:${validated.value.kind}:${validated.value.requestId}`
-    const existing = this.commandLedger.get(ledgerKey)
-    if (existing) return existing
 
     const state = this.sessions.get(ref.id)
     if (!state) return { requestId: validated.value.requestId, status: 'rejected', error: conductableError('NOT_FOUND', `Session not found: ${ref.id}`) }
     if (state.observation.ownership === 'observed' && validated.value.kind !== 'resume') {
       return { requestId: validated.value.requestId, status: 'rejected', error: conductableError('FORBIDDEN', 'Observed sessions are read-only') }
     }
-    if (validated.value.kind === 'resolveRequest') return this.resolvePending(ref, state, validated.value, ledgerKey)
+    if (validated.value.kind === 'resolveRequest') return this.resolvePending(ref, state, validated.value)
 
     const now = nowIsoTimestamp()
     const receipt: CommandReceiptV1 = { requestId: validated.value.requestId, status: 'accepted' }
-    this.commandLedger.set(ledgerKey, receipt)
     if (validated.value.kind === 'detach') state.observation = { ...state.observation, lifecycle: 'cold', activity: 'idle', observedAt: now }
     if (validated.value.kind === 'resume') {
       state.observation = {
@@ -330,8 +324,6 @@ class FakeProviderRuntime {
   dispose(): void {
     this.listeners.clear()
     this.sessions.clear()
-    this.createLedger.clear()
-    this.commandLedger.clear()
   }
 }
 
