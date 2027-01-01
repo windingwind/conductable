@@ -2,7 +2,7 @@
  * Unit tests for `tools/pr-loop` using Node's built-in test runner (zero external deps).
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -2055,6 +2055,165 @@ describe('tools/pr-loop CI-held mode ignores outage-red checks', () => {
       const qEntry2 = JSON.parse(readFileSync(join(trainDir, 'queue', 'pr-88.json'), 'utf8'))
       assert.equal(qEntry2.enqueuedAtMs, T0)
     } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-enqueue excludes non-lane branches (chore/*) while still enqueueing busy recognized lanes (Major 2)', () => {
+    const head1 = 'c333333000000000000000000000000000000000'
+    const head2 = 'd444444000000000000000000000000000000000'
+    const nonLanePr = {
+      number: 95,
+      title: 'chore scrub',
+      headRefName: 'chore/public-scrub-m2',
+      headRefOid: head1,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:20:00Z',
+      files: ['docs/example.md'],
+      reviews: [
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${head1.slice(0, 7)}`,
+          commit: { oid: head1 },
+          submittedAt: '2027-01-01T00:30:00Z',
+        },
+      ],
+      comments: [],
+      checks: ALL_GREEN_CHECKS,
+    }
+    const busyLanePr = {
+      number: 96,
+      title: 'busy lane PR',
+      headRefName: 'lane/L10-docs',
+      headRefOid: head2,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:20:00Z',
+      files: ['docs/example.md'],
+      reviews: [
+        {
+          author: { login: 'windingwind' },
+          state: 'COMMENTED',
+          body: `VERDICT: APPROVE\nReviewer: dsh-codex-review4 at ${head2.slice(0, 7)}`,
+          commit: { oid: head2 },
+          submittedAt: '2027-01-01T00:30:00Z',
+        },
+      ],
+      comments: [],
+      checks: ALL_GREEN_CHECKS,
+    }
+    const res = evaluatePrLoop(
+      {
+        prs: [nonLanePr, busyLanePr],
+        sessions: [{ id: 's10', title: 'dsh-gem-10', status: 'working', lastOutput: '' }],
+        ciHeld: false,
+      },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(res.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 95), false)
+    assert.equal(res.decisions.some((d) => d.action === 'enqueue-pr' && d.prNumber === 96), true)
+    assert.equal(res.decisions.some((d) => d.action === 'ping-lane-merge' && d.key.includes('pr#96')), false)
+  })
+
+  it('tracks recent integration pushes across rapid back-to-back pushes and retries unreadable annotations (Major 1)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-rapid-pushes-'))
+    const binDir = join(tmp, 'bin')
+    const stateFile = join(tmp, 'state.json')
+    const logFile = join(tmp, 'pr-loop.log')
+    const offFile = join(tmp, 'OFF')
+    const stageFile = join(tmp, 'stage.txt')
+    mkdirSync(binDir, { recursive: true })
+
+    const shaA = 'a'.repeat(40)
+    const shaB = 'b'.repeat(40)
+    const stubGh = join(binDir, 'gh')
+    writeFileSync(
+      stubGh,
+      `#!/usr/bin/env node
+import { readFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+const stage = readFileSync(${JSON.stringify(stageFile)}, 'utf8').trim()
+if (args[0] === 'run' && args[1] === 'list') {
+  if (stage === '1-a-running') {
+    process.stdout.write(JSON.stringify([{ databaseId: 101, headSha: ${JSON.stringify(shaA)}, status: 'in_progress', conclusion: null }]))
+  } else if (stage === '2-b-running-a-done-api-err' || stage === '3-b-running-a-done-ok') {
+    process.stdout.write(JSON.stringify([
+      { databaseId: 102, headSha: ${JSON.stringify(shaB)}, status: 'in_progress', conclusion: null },
+      { databaseId: 101, headSha: ${JSON.stringify(shaA)}, status: 'completed', conclusion: 'success' },
+    ]))
+  } else {
+    process.stdout.write(JSON.stringify([
+      { databaseId: 102, headSha: ${JSON.stringify(shaB)}, status: 'completed', conclusion: 'success' },
+      { databaseId: 101, headSha: ${JSON.stringify(shaA)}, status: 'completed', conclusion: 'success' },
+    ]))
+  }
+  process.exit(0)
+}
+if (args[0] === 'run' && args[1] === 'view') {
+  const runId = args[2]
+  const jobId = runId === '101' ? 501 : 502
+  process.stdout.write(JSON.stringify({ jobs: [{ name: 'host', databaseId: jobId }] }))
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  if (stage === '2-b-running-a-done-api-err' && args.some((a) => a.includes('/501/'))) {
+    process.stderr.write('transient 502\\n')
+    process.exit(1)
+  }
+  const msg = args.some((a) => a.includes('/501/')) ? 'DSH pin missing on A' : 'DSH pin missing on B'
+  process.stdout.write(JSON.stringify([[{ title: 'host skipped', message: msg }]]))
+  process.exit(0)
+}
+process.exit(1)
+`,
+    )
+    chmodSync(stubGh, 0o755)
+
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}:${prevPath ?? ''}`
+    const sent = []
+    const runStage = (stage, nowMs) => {
+      writeFileSync(stageFile, stage)
+      return runPrLoop({
+        dryRun: false,
+        stateFile,
+        logFile,
+        offFile,
+        nowMs,
+        coordinatorSession: 'coord-session',
+        ciHeld: false,
+        fetchPrs: () => [],
+        fetchSessions: () => [],
+        sendPing: (target, message) => sent.push({ target, message }),
+      })
+    }
+    try {
+      // Stage 1: A in progress -> no skip ping
+      runStage('1-a-running', T0)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 0)
+
+      // Stage 2: B pushed (in progress), A completed, but annotation lookup for A fails transiently -> retried next cycle
+      runStage('2-b-running-a-done-api-err', T0 + 60_000)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 0)
+
+      // Stage 3: B still in progress, A annotation lookup succeeds -> A gets alerted even though B is latest!
+      runStage('3-b-running-a-done-ok', T0 + 120_000)
+      const skipAfter3 = sent.filter((s) => s.message.includes('host was skipped'))
+      assert.equal(skipAfter3.length, 1)
+      assert.match(skipAfter3[0].message, /DSH pin missing on A/)
+
+      // Stage 4: B completes -> B gets alerted too, A is NOT duplicated
+      runStage('4-both-done', T0 + 180_000)
+      const skipAfter4 = sent.filter((s) => s.message.includes('host was skipped'))
+      assert.equal(skipAfter4.length, 2)
+      assert.match(skipAfter4[1].message, /DSH pin missing on B/)
+
+      // Stage 5: Repeat -> neither A nor B re-alerted
+      runStage('4-both-done', T0 + 3_600_000)
+      assert.equal(sent.filter((s) => s.message.includes('host was skipped')).length, 2)
+    } finally {
+      process.env.PATH = prevPath
       rmSync(tmp, { recursive: true, force: true })
     }
   })

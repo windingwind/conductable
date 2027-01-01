@@ -511,24 +511,29 @@ export function evaluatePrLoop(
   } else if (baseCiOutcome === 'SUCCESS') {
     delete baseCiHoldByBranch[baseBranch]
   }
-  if (
-    !ciHeld &&
-    coordinatorSession &&
-    baseCi &&
-    baseCi.headSha &&
-    baseCi.hostSkippedReason &&
-    baseBranch.startsWith('integration/')
-  ) {
-    const fullBaseSha = baseCi.headSha
-    const shortBaseSha = fullBaseSha.slice(0, 7)
-    rawActions.push({
-      action: 'ping-coordinator',
-      key: `base-host-skipped:${baseBranch}:${fullBaseSha}`,
-      onceForever: true,
-      target: coordinatorSession,
-      message: `Notice: host was skipped (NOT_VERIFIED) on ${baseBranch} (${shortBaseSha}): ${baseCi.hostSkippedReason}.`,
-      reason: `host skipped on ${baseBranch} (${shortBaseSha}): ${baseCi.hostSkippedReason}`,
-    })
+  if (!ciHeld && coordinatorSession && baseCi && baseBranch.startsWith('integration/')) {
+    const skippedBySha = new Map()
+    if (Array.isArray(baseCi.hostSkippedRuns)) {
+      for (const entry of baseCi.hostSkippedRuns) {
+        if (entry && typeof entry.headSha === 'string' && entry.headSha && entry.hostSkippedReason) {
+          if (!skippedBySha.has(entry.headSha)) skippedBySha.set(entry.headSha, String(entry.hostSkippedReason))
+        }
+      }
+    }
+    if (baseCi.headSha && baseCi.hostSkippedReason && !skippedBySha.has(baseCi.headSha)) {
+      skippedBySha.set(baseCi.headSha, String(baseCi.hostSkippedReason))
+    }
+    for (const [fullBaseSha, reason] of skippedBySha.entries()) {
+      const shortBaseSha = fullBaseSha.slice(0, 7)
+      rawActions.push({
+        action: 'ping-coordinator',
+        key: `base-host-skipped:${baseBranch}:${fullBaseSha}`,
+        onceForever: true,
+        target: coordinatorSession,
+        message: `Notice: host was skipped (NOT_VERIFIED) on ${baseBranch} (${shortBaseSha}): ${reason}.`,
+        reason: `host skipped on ${baseBranch} (${shortBaseSha}): ${reason}`,
+      })
+    }
   }
   const activeHoldSha = baseCiHoldByBranch[baseBranch] ?? null
 
@@ -721,13 +726,15 @@ export function evaluatePrLoop(
       nextMergeReadySinceByPr[readyKey] = null
     }
 
-    // (c) Green + clean + authorized base + no coordinator-only files -> auto-enqueue for merge train
-    // (and ping idle lane with `enqueue <N>` instead of `gh pr merge`, or hold if baseBranch push CI is red).
-    // Coordinator-only paths are excluded and wait for the coordinator.
+    // (c) Green + clean + recognized lane branch + authorized base + no coordinator-only files ->
+    // auto-enqueue for merge train (even while the lane is busy), and ping idle lane with `enqueue <N>`
+    // instead of `gh pr merge` (or hold if baseBranch push CI is red).
+    // Non-lane branches and coordinator-only paths are excluded and wait for the coordinator.
     // While CI is held, merges/enqueues are held too (owner decision).
     if (
       !ciHeld &&
       baseBranch === AUTHORIZED_SELF_MERGE_BASE &&
+      laneTitle &&
       allReviewersApprovedCurrentHead &&
       latestFindingsAt === 0 &&
       areChecksGreen(pr.checks) &&
@@ -956,7 +963,16 @@ export function fetchLivePrs({ repo, baseBranch, gitDir = DEFAULT_GIT_CACHE_DIR 
  * @param {{ repo: string, baseBranch: string }} opts
  * @returns {{ headSha: string, status: string, conclusion: string | null } | null}
  */
-export function fetchLatestBasePushCi({ repo, baseBranch }) {
+/**
+ * Fetches recent push workflow runs on `baseBranch`:
+ * - Uses `runs[0]` as the latest push run for base CI hold & base-advance detection.
+ * - On `integration/**` branches, also inspects all recent completed `SUCCESS` runs not yet
+ *   in `checkedShas` for a `host skipped` warning annotation (paginated across all pages),
+ *   so rapid back-to-back pushes never lose a host-skipped alert and transient annotation
+ *   API failures are retried on the next cycle.
+ * @param {{ repo: string, baseBranch: string, checkedShas?: ReadonlySet<string> }} opts
+ */
+export function fetchLatestBasePushCi({ repo, baseBranch, checkedShas = new Set() }) {
   try {
     const raw = execFileSync(
       'gh',
@@ -970,31 +986,46 @@ export function fetchLatestBasePushCi({ repo, baseBranch }) {
         '--event',
         'push',
         '--limit',
-        '1',
+        '15',
         '--json',
         'databaseId,headSha,status,conclusion',
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
     )
     const runs = JSON.parse(raw)
-    const latest = Array.isArray(runs) ? runs[0] : null
+    if (!Array.isArray(runs) || runs.length === 0) return null
+    const latest = runs[0]
     if (!latest || typeof latest.headSha !== 'string') return null
-    let hostSkippedReason = null
-    if (
-      String(latest.status ?? '').toLowerCase() === 'completed' &&
-      String(latest.conclusion ?? '').toUpperCase() === 'SUCCESS' &&
-      Number.isInteger(Number(latest.databaseId))
-    ) {
-      try {
-        const jobsRaw = execFileSync(
-          'gh',
-          ['run', 'view', String(latest.databaseId), '--repo', repo, '--json', 'jobs'],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
-        )
-        const jobs = JSON.parse(jobsRaw)?.jobs ?? []
-        const hostJob = Array.isArray(jobs) ? jobs.find((j) => String(j.name ?? '') === 'host') : null
-        const hostJobId = Number(hostJob?.databaseId ?? 0)
-        if (Number.isInteger(hostJobId) && hostJobId > 0) {
+
+    const hostSkippedRuns = []
+    const cleanCheckedShas = []
+    let latestHostSkippedReason = null
+
+    if (baseBranch.startsWith('integration/')) {
+      const seenShas = new Set()
+      for (const run of runs) {
+        const sha = typeof run?.headSha === 'string' ? run.headSha : ''
+        if (!sha || seenShas.has(sha)) continue
+        seenShas.add(sha)
+        if (checkedShas.has(sha)) continue
+        const isCompletedSuccess =
+          String(run.status ?? '').toLowerCase() === 'completed' &&
+          String(run.conclusion ?? '').toUpperCase() === 'SUCCESS'
+        if (!isCompletedSuccess || !Number.isInteger(Number(run.databaseId))) continue
+
+        try {
+          const jobsRaw = execFileSync(
+            'gh',
+            ['run', 'view', String(run.databaseId), '--repo', repo, '--json', 'jobs'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+          )
+          const jobs = JSON.parse(jobsRaw)?.jobs ?? []
+          const hostJob = Array.isArray(jobs) ? jobs.find((j) => String(j.name ?? '') === 'host') : null
+          const hostJobId = Number(hostJob?.databaseId ?? 0)
+          if (!Number.isInteger(hostJobId) || hostJobId <= 0) {
+            // Missing host job ID: leave unchecked so next cycle retries.
+            continue
+          }
           const annRaw = execFileSync(
             'gh',
             ['api', '--paginate', '--slurp', `repos/${repo}/check-runs/${hostJobId}/annotations`],
@@ -1008,18 +1039,25 @@ export function fetchLatestBasePushCi({ repo, baseBranch }) {
           const annotations = Array.isArray(parsed) ? parsed.flat(Infinity) : []
           const found = annotations.find((a) => String(a?.title ?? '').trim().toLowerCase() === 'host skipped')
           if (found) {
-            hostSkippedReason = String(found.message ?? '').trim() || 'host skipped (no reason provided)'
+            const reason = String(found.message ?? '').trim() || 'host skipped (no reason provided)'
+            hostSkippedRuns.push({ headSha: sha, hostSkippedReason: reason })
+            if (sha === latest.headSha) latestHostSkippedReason = reason
+          } else {
+            cleanCheckedShas.push(sha)
           }
+        } catch {
+          // Transient API/read failure: leave unchecked so next cycle retries.
         }
-      } catch {
-        // Ignore annotation lookup failure; treat as no skipped-host warning
       }
     }
+
     return {
       headSha: latest.headSha,
       status: String(latest.status ?? ''),
       conclusion: latest.conclusion ? String(latest.conclusion) : null,
-      ...(hostSkippedReason ? { hostSkippedReason } : {}),
+      ...(latestHostSkippedReason ? { hostSkippedReason: latestHostSkippedReason } : {}),
+      ...(hostSkippedRuns.length > 0 ? { hostSkippedRuns } : {}),
+      ...(cleanCheckedShas.length > 0 ? { cleanCheckedShas } : {}),
     }
   } catch {
     return null
@@ -1097,6 +1135,7 @@ export function loadState(stateFile) {
       lastSeenBaseShaByBranch: {},
       baseAdvancedAtByBranch: {},
       mergeReadySinceByPr: {},
+      checkedBaseHostSkipShas: {},
     }
   }
   try {
@@ -1124,6 +1163,10 @@ export function loadState(stateFile) {
           parsed.mergeReadySinceByPr && typeof parsed.mergeReadySinceByPr === 'object'
             ? { ...parsed.mergeReadySinceByPr }
             : {},
+        checkedBaseHostSkipShas:
+          parsed.checkedBaseHostSkipShas && typeof parsed.checkedBaseHostSkipShas === 'object'
+            ? { ...parsed.checkedBaseHostSkipShas }
+            : {},
       }
     }
   } catch {
@@ -1136,6 +1179,7 @@ export function loadState(stateFile) {
     lastSeenBaseShaByBranch: {},
     baseAdvancedAtByBranch: {},
     mergeReadySinceByPr: {},
+    checkedBaseHostSkipShas: {},
   }
 }
 
@@ -1230,17 +1274,32 @@ export function runPrLoop(options = {}) {
     return { timestamp, dryRun, off: true, prCount: 0, laneCount: 0, records: [] }
   }
 
+  const state = loadState(stateFile)
+  const checkedShas = new Set(Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch]) ? state.checkedBaseHostSkipShas[baseBranch] : [])
+  const skipAlertPrefix = `base-host-skipped:${baseBranch}:`
+  for (const key of Object.keys(state.alertedBaseFailKeys ?? {})) {
+    if (key.startsWith(skipAlertPrefix)) checkedShas.add(key.slice(skipAlertPrefix.length))
+  }
+
   const fetchPrs = options.fetchPrs ?? (() => fetchLivePrs({ repo, baseBranch }))
   const fetchSessions = options.fetchSessions ?? fetchLiveLaneSessions
-  const fetchBasePushCi = options.fetchBasePushCi ?? (() => fetchLatestBasePushCi({ repo, baseBranch }))
+  const fetchBasePushCi =
+    options.fetchBasePushCi ?? (() => fetchLatestBasePushCi({ repo, baseBranch, checkedShas }))
   const sendPing = options.sendPing ?? sendAgentDeckPing
   const enqueuePr = options.enqueuePr ?? enqueuePrForTrain
 
-  const state = loadState(stateFile)
   const coordinatorSession =
     options.coordinatorSession === undefined ? resolveCoordinatorSession() : options.coordinatorSession
   const ciHeld = options.ciHeld === undefined ? resolveCiHeld() : options.ciHeld
-  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi: fetchBasePushCi(), coordinatorSession, ciHeld }
+  const basePushCi = fetchBasePushCi()
+  if (Array.isArray(basePushCi?.cleanCheckedShas) && basePushCi.cleanCheckedShas.length > 0) {
+    const existing = Array.isArray(state.checkedBaseHostSkipShas?.[baseBranch])
+      ? state.checkedBaseHostSkipShas[baseBranch]
+      : []
+    const merged = [...new Set([...existing, ...basePushCi.cleanCheckedShas])].slice(-50)
+    state.checkedBaseHostSkipShas = { ...state.checkedBaseHostSkipShas, [baseBranch]: merged }
+  }
+  const snapshot = { prs: fetchPrs(), sessions: fetchSessions(), basePushCi, coordinatorSession, ciHeld }
   const {
     decisions,
     nextBaseCiHoldByBranch,
