@@ -14,5 +14,33 @@ import type { Context } from '@deepseek-ai/cordis'
 export const name = 'conductable-coordination'
 
 export function apply(_ctx: Context): void {
-  // Intentionally empty in W0.
+  // Full Cordis facade composition wires Task + Decision slices together once api-v1 lands.
 }
+
+export {
+  createDecisionService,
+  type DecisionClientView,
+  type DecisionCommandName,
+  type DecisionQueryName,
+  type DecisionServiceHandle,
+  type DecisionServiceOptions,
+} from './domain/decision-service.js'
+export {
+  deterministicApplyRequestId,
+  EscalationPolicyRegistry,
+  type EvaluatedRoute,
+} from './domain/routing.js'
+export {
+  InMemoryDecisionRepository,
+  type CreateDecisionAtomicInput,
+  type DecisionLedgerWrite,
+  type DecisionOutboxEntry,
+  type DecisionRepository,
+  type ListDecisionsFilter,
+  type UpdateDecisionCasInput,
+} from './infra/decision-repository.js'
+export {
+  DECISION_SCHEMA_VERSION,
+  SqliteDecisionRepository,
+  type SqliteDecisionRepositoryOptions,
+} from './infra/sqlite-decision-repository.js'

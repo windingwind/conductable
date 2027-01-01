@@ -27,14 +27,13 @@ import {
   validateReconcileDecisionInput,
   validateRequestDecisionInput,
   validateRespondDecisionInput,
-  type CoordinationClientV1,
+  type CoordinationCommandsV1,
+  type CoordinationQueriesV1,
   type DecisionCommandReceiptV1,
-  type DecisionCommandsV1,
   type DecisionEventFilterV1,
   type DecisionEventListenerV1,
   type DecisionEventV1,
   type DecisionId,
-  type DecisionQueriesV1,
   type DecisionV1,
   type EscalationPolicyV1,
 } from '@conductable/api-v1/coordination'
@@ -55,12 +54,39 @@ export interface DecisionServiceOptions {
   readonly warn?: (message: string) => void
 }
 
+/** Query names owned by the Decision slice on `CoordinationQueriesV1`. */
+export type DecisionQueryName = 'listPendingDecisions' | 'getDecision' | 'explainDecisionRoute'
+
+/** Command names owned by the Decision slice on `CoordinationCommandsV1`. */
+export type DecisionCommandName =
+  | 'requestDecision'
+  | 'respondDecision'
+  | 'escalateDecision'
+  | 'cancelDecision'
+  | 'reconcileDecision'
+
+/** Bound Decision slice view composed into `BoundClientV1.coordination` by `@conductable/coordination`. */
+export interface DecisionClientView {
+  /** Runs a Decision query for the bound principal. */
+  query<K extends DecisionQueryName>(
+    name: K,
+    input: CoordinationQueriesV1[K]['input'],
+  ): Promise<ResultV1<CoordinationQueriesV1[K]['output']>>
+  /** Runs a Decision command for the bound principal. */
+  command<K extends DecisionCommandName>(
+    name: K,
+    input: CoordinationCommandsV1[K]['input'],
+  ): Promise<ResultV1<CoordinationCommandsV1[K]['output']>>
+  /** Subscribes to authorized Decision events for the bound principal. */
+  subscribe(filter: DecisionEventFilterV1, listener: DecisionEventListenerV1): Disposer
+}
+
 /** Handle returned by `createDecisionService`. */
 export interface DecisionServiceHandle {
   /** Registers a deterministic `EscalationPolicyV1`; duplicate ID throws `CONFLICT`. */
   registerPolicy(policy: EscalationPolicyV1): Disposer
-  /** Opens a bound `CoordinationClientV1` view for `principal` (called by `AccessServiceV1`). */
-  openView(principal: AccessPrincipalV1): CoordinationClientV1
+  /** Opens a bound `DecisionClientView` for `principal`. */
+  openView(principal: AccessPrincipalV1): DecisionClientView
   /** Reconciles incoming `RuntimeEventV1` (`request.updated`, `request.closed`) from `@conductable/session`. */
   handleSessionEvent(event: RuntimeEventV1, sessionClient?: SessionClientV1): Promise<void>
   /** Dispatches `session.command('resolveRequest', ...)` for a pending-apply Decision and updates `applyState`. */
@@ -159,11 +185,11 @@ class DecisionRuntime {
     }
   }
 
-  openView(principal: AccessPrincipalV1): CoordinationClientV1 {
-    const query = async <K extends keyof DecisionQueriesV1>(
+  openView(principal: AccessPrincipalV1): DecisionClientView {
+    const query = async <K extends DecisionQueryName>(
       name: K,
-      input: DecisionQueriesV1[K]['input'],
-    ): Promise<ResultV1<DecisionQueriesV1[K]['output']>> => {
+      input: CoordinationQueriesV1[K]['input'],
+    ): Promise<ResultV1<CoordinationQueriesV1[K]['output']>> => {
       const valid = principal.check()
       if (!valid.ok) return valid
       if (name === 'listPendingDecisions') {
@@ -174,7 +200,7 @@ class DecisionRuntime {
           ...(parsed.value.scopeId ? { scopeId: parsed.value.scopeId } : {}),
         })
         if (!auth.ok) return auth
-        return ok(this.repo.listDecisions(parsed.value)) as ResultV1<DecisionQueriesV1[K]['output']>
+        return ok(this.repo.listDecisions(parsed.value)) as ResultV1<CoordinationQueriesV1[K]['output']>
       }
       const parsed = validateDecisionIdQuery(input, name)
       if (!parsed.ok) return parsed
@@ -186,16 +212,16 @@ class DecisionRuntime {
         resourceRef: dec.id,
       })
       if (!auth.ok) return fail(conductableError('NOT_FOUND', `Decision not found: ${parsed.value.decisionId}`))
-      if (name === 'getDecision') return ok(dec) as ResultV1<DecisionQueriesV1[K]['output']>
+      if (name === 'getDecision') return ok(dec) as ResultV1<CoordinationQueriesV1[K]['output']>
       const exp = this.repo.getRouteExplanation(dec.id)
       if (!exp) return fail(conductableError('NOT_FOUND', `Route explanation not found: ${dec.id}`))
-      return ok({ ...exp, currentStage: dec.currentStage }) as ResultV1<DecisionQueriesV1[K]['output']>
+      return ok({ ...exp, currentStage: dec.currentStage }) as ResultV1<CoordinationQueriesV1[K]['output']>
     }
 
-    const command = async <K extends keyof DecisionCommandsV1>(
+    const command = async <K extends DecisionCommandName>(
       name: K,
-      input: DecisionCommandsV1[K]['input'],
-    ): Promise<ResultV1<DecisionCommandsV1[K]['output']>> => {
+      input: CoordinationCommandsV1[K]['input'],
+    ): Promise<ResultV1<CoordinationCommandsV1[K]['output']>> => {
       const valid = principal.check()
       if (!valid.ok) return valid
       switch (name) {
