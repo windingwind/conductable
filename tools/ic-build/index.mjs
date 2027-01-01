@@ -27,7 +27,36 @@ import { renderEvidenceIndex, scanEvidenceDir } from '../evidence-index/index.mj
 import { findHostSkippedReason } from '../merge-pr/batch.mjs'
 
 const EXEC_TIMEOUT_MS = 30_000
-const REAL_MODES = new Set(['real', 'real-l3'])
+const REAL_MODES = ['real', 'real-l3']
+const DETERMINISTIC_MODES = ['deterministic']
+const RECOVERY_MODES = ['scripted', 'real', 'real-l3']
+
+/**
+ * Evaluates affirmative sub-criteria across all eligible same-commit runs and
+ * derives `proven` / `missing` lists directly from the checked manifest fields.
+ * Returns `null` when every sub-criterion is proven, or a derived reason string otherwise.
+ * @param {readonly { label: string, check: (m: { actual: unknown, expected?: unknown }) => boolean }[]} subcriteria
+ * @param {readonly { actual: unknown, expected?: unknown }[]} manifests
+ * @returns {string | null}
+ */
+function evaluateSubcriteria(subcriteria, manifests) {
+  const proven = []
+  const missing = []
+  for (const sc of subcriteria) {
+    if (manifests.some((m) => Boolean(m && sc.check(m)))) {
+      proven.push(sc.label)
+    } else {
+      missing.push(sc.label)
+    }
+  }
+  if (missing.length === 0) return null
+  return `proven: ${proven.length > 0 ? proven.join(', ') : 'none'}; missing: ${missing.join(', ')}`
+}
+
+/** @param {unknown} v @returns {Record<string, unknown> | null} */
+function asRecord(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? /** @type {Record<string, unknown>} */ (v) : null
+}
 const GATE_PATHS = [
   '.github/',
   'tests/pending-gates.json',
@@ -66,34 +95,85 @@ export const ACCEPTANCE_TEST_META = {
     criterion: 'Real DSH provider session lifecycle, history, send/resume/interrupt, and approval round trip',
     command: 'pnpm test:smoke:dsh',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-01/',
   },
   'PROV-02': {
     criterion: 'Real Codex provider active tool comms, session lifecycle, and approval round trip',
     command: 'pnpm test:smoke:codex',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'isolated test-home login pending (CONDUCTABLE_TEST_CODEX_HOME)',
   },
   'PROV-03': {
     criterion: 'Real Claude Code provider native config, tools, approvals, defer/resume, and restart',
     command: 'pnpm test:smoke:claude',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-03/',
-    completenessCheck: (primaryDetails, companionDetails) => {
-      const all = [primaryDetails, ...companionDetails]
-      const hasDefer = all.some((d) => d?.actual && typeof d.actual === 'object' && d.actual.deferExercised === true)
-      if (hasDefer) return null
-      return 'proven (real): native session smoke, interrupt, detach/resume, native approval round trip, reserved-to-created restart, and memory recall after restart; missing: defer/resume (defer expires in M2 per T-L3-04)'
-    },
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'native session smoke (config + tools)',
+            check: (m) =>
+              (typeof m.actual === 'string' && /PROV-03 checks passed/i.test(m.actual)) ||
+              asRecord(m.actual)?.smokePassed === true,
+          },
+          {
+            label: 'interrupt',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.turnCompletedOutcome === 'interrupted' || a?.interruptVerified === true
+            },
+          },
+          {
+            label: 'detach/resume',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (a?.resumeStatus === 'accepted' && a?.sameNativeSession === true) || a?.resumeVerified === true
+            },
+          },
+          {
+            label: 'native approval round trip',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (a?.allReceiptsAccepted === true && a?.tamperedRejectedBeforeWrite === true) ||
+                a?.approvalVerified === true
+              )
+            },
+          },
+          {
+            label: 'reserved-to-created restart',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                (a?.beforeNativeState === 'reserved' && a?.afterNativeState === 'created') ||
+                a?.reservedRestartVerified === true
+              )
+            },
+          },
+          {
+            label: 'memory recall after restart',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (a?.rediscovered === true && a?.exactNewReplyMatch === true) || a?.memoryRecallVerified === true
+            },
+          },
+          {
+            label: 'defer/resume (expires in M2 per T-L3-04)',
+            check: (m) => asRecord(m.actual)?.deferExercised === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'ORG-01': {
     criterion: 'Participant identity, binding epochs, and acyclic scope management',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     additionalTestIds: ['ORG-02'],
     defaultReason: 'pending evidence manifest (L5)',
   },
@@ -101,14 +181,14 @@ export const ACCEPTANCE_TEST_META = {
     criterion: 'Independent reporting routes, deterministic resolution order, and dead-letter handling',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'ORG-03': {
     criterion: 'Default personal organization creation and cross-group membership',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     additionalTestIds: ['ORG-02'],
     defaultReason: 'pending evidence manifest (L5)',
   },
@@ -116,213 +196,275 @@ export const ACCEPTANCE_TEST_META = {
     criterion: 'Default-deny grants, explicit delegation, and temporary grant expiry',
     command: 'pnpm test:security',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'AUTH-02': {
     criterion: 'Group/endpoint impersonation and revoked-binding rejection',
     command: 'pnpm test:security',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5); channel ingress in wave 2',
   },
   'AUTH-03': {
     criterion: 'Standalone owner-only fail-closed policy when organization authority is absent',
     command: 'pnpm test:security',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-01': {
     criterion: 'Authenticated direct messaging with durable inbox/outbox and delivery states',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
   },
   'MSG-02': {
     criterion: 'Wakeup batching, cooldown, hop limit, budget, and IN_DOUBT reconciliation',
     command: 'pnpm test:contract',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L5)',
-    completenessCheck: (primaryDetails) => {
-      const actual = primaryDetails?.actual && typeof primaryDetails.actual === 'object' ? primaryDetails.actual : null
-      if (actual && actual.cooldownVerified === true && actual.hopLimitVerified === true) return null
-      return 'proven: IN_DOUBT parking on lost receipt, atomic per-member batch settlement, and independent bounded reconciliation with failure isolation; missing: cooldown and hop-limit attestation in manifest'
-    },
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'IN_DOUBT parking on lost receipt',
+            check: (m) => asRecord(m.actual)?.inDoubtPreserved === true,
+          },
+          {
+            label: 'per-member batch settlement',
+            check: (m) => asRecord(m.actual)?.batchSettledPerMember === true,
+          },
+          {
+            label: 'bounded reconciliation with failure isolation',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return Number(a?.reconciledIsolatedCount) >= 1 || a?.reconciliationVerified === true
+            },
+          },
+          {
+            label: 'cooldown',
+            check: (m) => asRecord(m.actual)?.cooldownVerified === true,
+          },
+          {
+            label: 'hop limit',
+            check: (m) => asRecord(m.actual)?.hopLimitVerified === true,
+          },
+          {
+            label: 'budget',
+            check: (m) => asRecord(m.actual)?.budgetVerified === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'MSG-03': {
     criterion: 'Three-harness active communication ring (DSH <-> Codex <-> Claude) without conductor relay',
     command: 'pnpm test:probes',
     scope: 'm2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'isolated test-home login pending (Codex/Claude live credentials)',
   },
   'TASK-01': {
     criterion: 'Distinct Task, Assignment, Run, Attempt, and Turn lifecycle',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'TASK-02': {
     criterion: 'Exclusive atomic CAS claim and collaborative assignments with active lease',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'TASK-03': {
     criterion: 'Explicit task completion with evidence and scoped cross-team task grants',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'DEC-01': {
     criterion: 'Nested ordinary DSH session conductors with serial escalation keeping original Decision ID',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/conductor stubbed in M2',
   },
   'DEC-02': {
     criterion: 'Multiple human decision makers routed by domain with revision CAS',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination and packages/conductor stubbed in M2',
   },
   'DEC-03': {
     criterion: 'Decision bound to live native request ID, action digest, and session generation',
     command: 'pnpm test:contract',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'packages/coordination stubbed in M2',
   },
   'EXT-01': {
     criterion: 'Independent external provider and policy example packages over api-v1',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'examples/provider and examples/policy scaffolds in M2',
   },
   'EXT-02': {
     criterion: 'Independent external custom client example over authorized remote surface',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'examples/custom-client scaffold in M2',
   },
   'COMP-01': {
     criterion: 'Host support matrix and api-v1 public/browser consumer compatibility gate',
     command: 'pnpm test:compat',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
+    additionalTestIds: ['COMP-03', 'COMP-02'],
     defaultReason: 'pending evidence manifest (L6)',
   },
   'COMP-02': {
     criterion: 'Frozen RC tarball compatibility without recompilation',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'awaiting first frozen RC candidate tarballs (R1 gate)',
   },
   'COMP-03': {
     criterion: 'API-range negotiation rejects incompatible versions cleanly',
     command: 'pnpm test:compat',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending evidence manifest (L6)',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'incompatible apiRange negotiation refusal (host support matrix proof maps to COMP-01)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.apiRangeRefused === true || a?.incompatibleApiRangeRejected === true
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'REC-01': {
     criterion: 'Real DSH host restart recovery order, generation fencing, and stale-approval expiration',
     command: 'pnpm test:host',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: RECOVERY_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-01/',
   },
   'REC-02': {
     criterion: 'Pre-migration SQLite backup, crash injection, and IN_DOUBT no-blind-resend',
     command: 'pnpm test:host',
     scope: 'm2',
-    requiredMode: 'any',
+    allowedModes: RECOVERY_MODES,
     defaultReason: 'no release-candidate manifest under artifacts/evidence/REC-02/',
-    completenessCheck: (primaryDetails) => {
-      const actual = primaryDetails?.actual && typeof primaryDetails.actual === 'object' ? primaryDetails.actual : null
-      if (
-        actual &&
-        actual.preMigrationBackup === true &&
-        Number(actual.crashPoints) >= 2 &&
-        actual.deterministicNoResend === true
-      ) {
-        return null
-      }
-      return 'proven: epoch rotation, stale approval rejection, and IN_DOUBT side-effect count on a single SIGKILL crash point; missing: pre-migration SQLite backup field/test, multiple crash points, and non-sleep no-blind-resend proof (currently relies on a fixed 300 ms wait)'
-    },
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'epoch rotation and stale approval rejection',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return Number(a?.rotatedEpoch) >= 2 && a?.staleApprovalStatus === 'rejected'
+            },
+          },
+          {
+            label: 'IN_DOUBT side-effect count on SIGKILL crash',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.deliveryStateBoot2 === 'IN_DOUBT' && a?.gatedSideEffects === 0
+            },
+          },
+          {
+            label: 'pre-migration SQLite backup',
+            check: (m) => asRecord(m.actual)?.preMigrationBackup === true,
+          },
+          {
+            label: 'multiple crash points',
+            check: (m) => Number(asRecord(m.actual)?.crashPoints) >= 2,
+          },
+          {
+            label: 'non-sleep no-blind-resend proof',
+            check: (m) => asRecord(m.actual)?.deterministicNoResend === true,
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'INSTALL-01': {
     criterion: 'Clean-profile pack, install, activation, upgrade, and rollback on packaged Desktop host',
     command: 'pnpm test:install',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'packaged Desktop acceptance in wave 2/R1 (M2 runs CLI staging-registry install smoke)',
   },
   'E01': {
     criterion: 'Provider install/reload/uninstall isolation without stopping other owners sessions',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'real three-provider E01 scenario in wave 2/R1',
   },
   'E02': {
     criterion: 'End-to-end active multi-harness communication without conductor relay',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'real three-provider E02 scenario in wave 2/R1',
   },
   'E03': {
     criterion: 'End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'E03 scenario pending packages/coordination in wave 2',
   },
   'E04': {
     criterion: 'End-to-end nested conductor escalation and two-human approval routing',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'E04 scenario pending conductor and channels in wave 2',
   },
   'E04-channels': {
     criterion: 'Real Telegram and Discord channel adapters with two distinct human identities',
     command: 'pnpm test:smoke:channels',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'channel adapters stubbed; dedicated test bots pending wave 2',
   },
   'E05': {
     criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'real-host E05 acceptance scenario in wave 2/R1',
   },
   'E06': {
     criterion: 'Personal and team organization templates with preserved user configuration',
     command: 'pnpm test:e2e:fake',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'templates and UI stubbed in M2',
   },
   'E07': {
     criterion: 'Independent extension compatibility and API-range rejection across upgrades',
     command: 'pnpm test:compat',
     scope: 'wave2',
-    requiredMode: 'real',
+    allowedModes: REAL_MODES,
     defaultReason: 'awaiting first frozen RC candidate tarballs in wave 2/R1',
   },
 }
@@ -609,16 +751,16 @@ export function countEvidenceStatusesInMarkdown(markdown) {
  */
 /**
  * Returns other clean passing runs under `<evidenceDir>/<testId>/` matching `acceptedShas`
- * and `requiredMode`, excluding `latestRun`, so multi-manifest gates (e.g. smoke + probes)
+ * and `allowedModes`, excluding `latestRun`, so multi-manifest gates (e.g. smoke + probes)
  * cite all same-commit runs.
  * @param {string} evidenceDir
  * @param {string} testId
  * @param {string} latestRun
  * @param {readonly string[]} acceptedShas
- * @param {'real' | 'any'} requiredMode
+ * @param {readonly string[]} allowedModes
  * @returns {Array<{ runId: string, actual: unknown }>}
  */
-function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, requiredMode) {
+function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, allowedModes) {
   const dir = join(evidenceDir, testId)
   if (!existsSync(dir)) return []
   const runs = readdirSync(dir)
@@ -635,7 +777,7 @@ function listCompanionPassingRuns(evidenceDir, testId, latestRun, acceptedShas, 
       const commit = String(m?.conductableCommit ?? '')
       if (!commitsMatchAnyCandidate(commit, acceptedShas)) continue
       const mode = String(m?.mode ?? '')
-      if (requiredMode === 'real' && !REAL_MODES.has(mode)) continue
+      if (!allowedModes.includes(mode)) continue
       companions.push({ runId: run, actual: m?.actual ?? null })
     } catch {
       // Ignore malformed companion manifests
@@ -742,7 +884,7 @@ export function generateM2Evidence({
     '',
     '- Evidence index: [evidence-index.md](evidence-index.md)',
     '- Row states: `M2: PASS` | `M2: NOT_VERIFIED` | `Out of M2 scope (wave 2)`',
-    '- Per-row mode rule (spec p.36): live-harness criteria (`PROV-01`, `PROV-02`, `PROV-03`, `MSG-03`) require `mode=real` (or `real-l3`) with live credentials; contract, security, compatibility, and scripted host-recovery criteria (`ORG-*`, `AUTH-*`, `MSG-01`, `MSG-02`, `COMP-*`, `REC-*`) accept `mode=deterministic` or `mode=scripted` evidence.',
+    '- Per-row mode rule (spec p.36): live-harness criteria (`PROV-01`, `PROV-02`, `PROV-03`, `MSG-03`) accept only `mode=real` (or `real-l3`) with live credentials; contract, security, and compatibility criteria (`ORG-*`, `AUTH-*`, `MSG-01`, `MSG-02`, `COMP-*`) accept only `mode=deterministic`; host-recovery criteria (`REC-01`, `REC-02`) accept `mode=scripted` or `mode=real` (`real-l3`). `mode=fake` is never accepted for `M2: PASS`.',
     '- Provenance and completeness rules: every `M2: PASS` requires a clean-tree manifest (`gitDirty=false`) whose `conductableCommit` matches the candidate (or an ancestor separated only by `docs/delivery/**` commits), zero same-commit `FAIL` runs for that test ID (any failed same-commit run forces `M2: NOT_VERIFIED` and cites the failed run), and full criterion coverage (partial coverage renders as `M2: NOT_VERIFIED` naming what is proven vs missing).',
     '- Wave-2 criteria are listed explicitly as `Out of M2 scope (wave 2)` and never counted as a pass. Any non-passing M2 outcome (`FAIL`, `BLOCKED`, `NOT_APPLICABLE`, dirty tree, stale commit, failed same-commit attempt, missing required mode, incomplete criterion coverage, or missing manifest) renders as `M2: NOT_VERIFIED` with the reason in Notes.',
     '',
@@ -758,9 +900,10 @@ export function generateM2Evidence({
         criterion: `${req.id} acceptance check (${testId})`,
         command: 'pnpm test',
         scope: 'm2',
-        requiredMode: 'any',
+        allowedModes: DETERMINISTIC_MODES,
         defaultReason: `no release-candidate manifest under artifacts/evidence/${testId}/`,
       }
+      const allowedModes = Array.isArray(meta.allowedModes) ? meta.allowedModes : DETERMINISTIC_MODES
 
       if (meta.scope === 'wave2') {
         counts.OUT_OF_M2_SCOPE += 1
@@ -800,16 +943,16 @@ export function generateM2Evidence({
           note = `evidence manifest missing clean-tree attestation (gitDirty!==false) at ${manifestCommit.slice(0, 7)}`
         } else if (failedRuns.length > 0) {
           note = `same-commit FAIL run(s) present (${failedRuns.map((r) => `\`${escapeCell(r)}\``).join(', ')}); latest run \`${escapeCell(evidence.latestRun)}\` cannot override a failed run at the same commit`
-        } else if (meta.requiredMode === 'real' && !REAL_MODES.has(manifestMode)) {
-          note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} does not satisfy real-harness requirement`
+        } else if (!allowedModes.includes(manifestMode)) {
+          note = `manifest mode "${manifestMode}" at ${manifestCommit.slice(0, 7)} is not in accepted modes [${allowedModes.join(', ')}] for ${testId}`
         } else {
-          const companions = listCompanionPassingRuns(evidenceDir, testId, evidence.latestRun, acceptedShas, meta.requiredMode)
+          const companions = listCompanionPassingRuns(evidenceDir, testId, evidence.latestRun, acceptedShas, allowedModes)
           const incompleteReason =
             typeof meta.completenessCheck === 'function' ? meta.completenessCheck(details, companions) : null
           if (incompleteReason) {
             note = incompleteReason
           } else {
-            // Verify any additional cited test IDs (e.g. ORG-02 for ORG-01/ORG-03)
+            // Verify any additional cited test IDs (e.g. ORG-02 for ORG-01/ORG-03, COMP-03/COMP-02 for COMP-01)
             let additionalFailure = null
             const additionalNotes = []
             for (const extraId of additionalIds) {
@@ -822,6 +965,7 @@ export function generateM2Evidence({
                 break
               }
               const extraCommit = extraDetails?.commit || extraEv.commit
+              const extraMode = extraDetails?.mode || 'unknown'
               const extraFailed = listSameCommitFailedRuns(evidenceDir, extraId, acceptedShas)
               if (!commitsMatchAnyCandidate(extraCommit, acceptedShas)) {
                 additionalFailure = `companion test ID ${extraId} commit ${extraCommit.slice(0, 7) || 'unknown'} does not match candidate`
@@ -829,6 +973,10 @@ export function generateM2Evidence({
               }
               if (extraDetails?.gitDirty !== false) {
                 additionalFailure = `companion test ID ${extraId} missing clean-tree attestation (gitDirty=${String(extraDetails?.gitDirty)})`
+                break
+              }
+              if (!allowedModes.includes(extraMode)) {
+                additionalFailure = `companion test ID ${extraId} mode "${extraMode}" not in accepted modes [${allowedModes.join(', ')}]`
                 break
               }
               if (extraFailed.length > 0) {
@@ -852,7 +1000,13 @@ export function generateM2Evidence({
           }
         }
       } else if (evidence) {
-        const reasonText = details?.reason ?? meta.defaultReason
+        let reasonText = details?.reason ?? meta.defaultReason
+        if (testId === 'REC-01' && /offline\s+sqlite\s+backup/i.test(reasonText)) {
+          reasonText = reasonText.replace(
+            /offline\s+sqlite\s+backup/gi,
+            'test-harness SQLite file copy (product backup path unverified)',
+          )
+        }
         note =
           evidence.status === 'NOT_VERIFIED'
             ? reasonText
@@ -876,6 +1030,7 @@ export function generateM2Evidence({
   }
 
   // Supplementary checks (never counted in R01–R08 PASS totals)
+  const supplementaryRows = []
   const comp02Supplementary = byTestId.get('COMP-02')
   if (comp02Supplementary) {
     const supDetails = readManifestDetails(
@@ -888,18 +1043,44 @@ export function generateM2Evidence({
       comp02Supplementary.status === 'PASS' &&
       commitsMatchAnyCandidate(supCommit, acceptedShas) &&
       supDetails?.gitDirty === false &&
+      DETERMINISTIC_MODES.includes(supDetails?.mode || '') &&
       supFailed.length === 0
     const supStatus = supCleanMatch ? 'Supplementary: PASS' : 'Supplementary: NOT_VERIFIED'
     const supNote = supCleanMatch
       ? `run \`${escapeCell(comp02Supplementary.latestRun)}\` (${escapeCell(supCommit.slice(0, 7))}, mode=${escapeCell(supDetails?.mode || 'deterministic')}); informational only, not counted in R01–R08 PASS totals`
       : `informational only (status=${comp02Supplementary.status}, commit=${supCommit.slice(0, 7) || 'unknown'}, gitDirty=${String(supDetails?.gitDirty)})`
+    supplementaryRows.push(
+      `| Public \`@conductable/api-v1\` browser safety and declaration portability | \`${escapeCell(supDetails?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp02Supplementary.path)}\` | \`${supStatus}\` | ${escapeCell(supNote)} |`,
+    )
+  }
+  const comp01Supplementary = byTestId.get('COMP-01')
+  if (comp01Supplementary) {
+    const c1Details = readManifestDetails(
+      evidenceDir,
+      join(comp01Supplementary.testId, comp01Supplementary.latestRun, 'manifest.json'),
+    )
+    const c1Actual = asRecord(c1Details?.actual)
+    if (c1Actual?.devRoundTripStatus === 'PASS') {
+      const c1Commit = c1Details?.commit || comp01Supplementary.commit
+      const c1CleanMatch =
+        commitsMatchAnyCandidate(c1Commit, acceptedShas) &&
+        c1Details?.gitDirty === false &&
+        DETERMINISTIC_MODES.includes(c1Details?.mode || '')
+      const c1Status = c1CleanMatch ? 'Supplementary: PASS' : 'Supplementary: NOT_VERIFIED'
+      const c1Note = c1CleanMatch
+        ? `run \`${escapeCell(comp01Supplementary.latestRun)}\` (${escapeCell(c1Commit.slice(0, 7))}, devRoundTripStatus=PASS; frozen-RC baseline still pending); informational only, not counted in R01–R08 PASS totals`
+        : `informational only (devRoundTripStatus=PASS, commit=${c1Commit.slice(0, 7) || 'unknown'}, gitDirty=${String(c1Details?.gitDirty)})`
+      supplementaryRows.push(
+        `| Packed \`@conductable/api-v1\` dev round-trip and deep-import rejection | \`${escapeCell(c1Details?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp01Supplementary.path)}\` | \`${c1Status}\` | ${escapeCell(c1Note)} |`,
+      )
+    }
+  }
+  if (supplementaryRows.length > 0) {
     lines.push('## Supplementary checks (not counted in R01–R08 PASS totals)')
     lines.push('')
     lines.push('| Check | Command | Latest Artifact | Status | Notes |')
     lines.push('| --- | --- | --- | --- | --- |')
-    lines.push(
-      `| Public \`@conductable/api-v1\` browser safety, declaration portability, and deep-import rejection | \`${escapeCell(supDetails?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp02Supplementary.path)}\` | \`${supStatus}\` | ${escapeCell(supNote)} |`,
-    )
+    lines.push(...supplementaryRows)
     lines.push('')
   }
 
@@ -928,9 +1109,17 @@ export function generateM2Evidence({
     )
   }
 
+  const evidenceIndexMarkdown = renderEvidenceIndex(entries)
+  const indexLeakViolations = findPublicSafetyViolations(evidenceIndexMarkdown)
+  if (indexLeakViolations.length > 0) {
+    throw new Error(
+      `Public-safety check failed for docs/delivery/evidence-index.md:\n- ${indexLeakViolations.join('\n- ')}`,
+    )
+  }
+
   return {
     markdown,
-    evidenceIndexMarkdown: renderEvidenceIndex(entries),
+    evidenceIndexMarkdown,
     counts,
     rowCount,
     tradeOffCount: tradeOffs.length,

@@ -289,8 +289,8 @@ process.exit(1)
       assert.match(res.markdown, /\| `PROV-03` \| .* \| `M2: NOT_VERIFIED` \| manifest status=BLOCKED: Claude API key missing \|/)
       assert.match(res.markdown, /\| `ORG-01` \| .* \| `M2: NOT_VERIFIED` \| manifest status=NOT_APPLICABLE: optional capability skipped \|/)
       assert.doesNotMatch(res.markdown, /`M2: (FAIL|BLOCKED|NOT_APPLICABLE)`/)
-      // Deterministic MSG-03 downgraded to M2: NOT_VERIFIED
-      assert.match(res.markdown, /\| `MSG-03` \| `pnpm test:probes` \| .* \| `M2: NOT_VERIFIED` \| manifest mode "deterministic" at 37d6cfe does not satisfy real-harness requirement/)
+      // Deterministic MSG-03 downgraded to M2: NOT_VERIFIED naming accepted modes
+      assert.match(res.markdown, /\| `MSG-03` \| `pnpm test:probes` \| .* \| `M2: NOT_VERIFIED` \| manifest mode "deterministic" at 37d6cfe is not in accepted modes \[real, real-l3\] for MSG-03/)
       // Matching REC-01 awarded M2: PASS with manifest command
       assert.match(res.markdown, /\| `REC-01` \| `pnpm test:host -- rec-01` \| .* \| `M2: PASS` \|/)
       // Wave-2 INSTALL-01 explicitly marked Out of M2 scope (wave 2)
@@ -709,10 +709,29 @@ process.exit(1)
         )
       }
 
-      // COMP-01..03: COMP-01 NOT_VERIFIED, COMP-02 wave-2 + supplementary check, COMP-03 PASS citing own manifest
-      writeM('COMP-01', '2027-01-01T19-33-50Z', { status: 'NOT_VERIFIED', notes: 'Frozen-RC baseline pending.' })
+      // COMP-01..03: COMP-01 NOT_VERIFIED (with devRoundTripStatus=PASS), COMP-02 wave-2 + supplementary browser safety,
+      // COMP-03 host-only negative control -> MUST stay M2: NOT_VERIFIED (missing apiRangeRefused)
+      writeM('COMP-01', '2027-01-01T19-33-50Z', {
+        status: 'NOT_VERIFIED',
+        actual: { devRoundTripStatus: 'PASS', frozenBaselinePresent: false },
+        notes: 'Frozen-RC baseline pending.',
+      })
       writeM('COMP-02', '2027-01-01T19-33-51Z', { notes: 'Browser safety passed.' })
-      writeM('COMP-03', '2027-01-01T19-33-48Z', { notes: 'Host support matrix passed.' })
+      writeM('COMP-03', '2027-01-01T19-33-48Z', {
+        actual: { passedCases: 15, dshCliChecked: true },
+        notes: 'Host support matrix passed.',
+      })
+
+      // AUTH-01: mode="fake" MUST be rejected (accepts only deterministic)
+      writeFileSync(
+        join(tmp, 'requirements/R04.yaml'),
+        'id: R04\ntitle: "Authorization"\nacceptance_tests: [AUTH-01]\n',
+      )
+      writeM('AUTH-01', '2027-01-01T19-33-46Z', {
+        mode: 'fake',
+        command: 'pnpm test:security',
+        notes: 'fake mode must not pass',
+      })
 
       // PROV-01: clean real PASS, but has an earlier same-commit FAIL run -> MUST force M2: NOT_VERIFIED
       writeM('PROV-01', '2027-01-01T19-30-00Z', { status: 'FAIL', mode: 'real', command: 'pnpm test:smoke:dsh', notes: 'first attempt failed' })
@@ -722,8 +741,8 @@ process.exit(1)
       writeM('PROV-02', '2027-01-01T19-35-42Z', { mode: 'real', command: 'pnpm test:smoke:codex' })
       writeM('PROV-02', '2027-01-01T19-40-25Z-l3-approval-binding', { mode: 'real', command: 'pnpm test:probes' })
 
-      // PROV-03: real PASS without deferExercised -> M2: NOT_VERIFIED naming proven vs missing
-      writeM('PROV-03', '2027-01-01T19-36-08Z', { mode: 'real', command: 'pnpm test:smoke:claude', actual: { resume: true } })
+      // PROV-03: lone manifest with ONLY { deferExercised: true } -> MUST stay M2: NOT_VERIFIED (missing smoke/interrupt/resume/approval/restart/memory)
+      writeM('PROV-03', '2027-01-01T19-36-08Z', { mode: 'real', command: 'pnpm test:smoke:claude', actual: { deferExercised: true } })
 
       // ORG-01/02/03: all clean PASS; ORG-01 and ORG-03 must cite ORG-02 manifest
       writeM('ORG-01', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract' })
@@ -732,34 +751,48 @@ process.exit(1)
 
       // MSG-01: dirty manifest -> MUST be rejected as M2: NOT_VERIFIED
       writeM('MSG-01', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract', gitDirty: true })
-      // MSG-02: missing cooldown/hop-limit attestation -> M2: NOT_VERIFIED
-      writeM('MSG-02', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract', actual: { inDoubtPreserved: true } })
+      // MSG-02: ONLY cooldownVerified + hopLimitVerified without IN_DOUBT/batching/reconciliation/budget -> MUST stay M2: NOT_VERIFIED
+      writeM('MSG-02', '2027-01-01T19-33-45Z', { command: 'pnpm test:contract', actual: { cooldownVerified: true, hopLimitVerified: true } })
       // MSG-03: missing gitDirty field entirely -> MUST be rejected as M2: NOT_VERIFIED
       writeM('MSG-03', '2027-01-01T19-39-29Z', { mode: 'real', command: 'pnpm test:probes', gitDirty: undefined })
 
-      // REC-01: clean PASS; REC-02: missing backup/crashPoints/deterministicNoResend -> M2: NOT_VERIFIED
-      writeM('REC-01', '2027-01-01T19-34-48Z', { mode: 'scripted', command: 'pnpm test:host' })
-      writeM('REC-02', '2027-01-01T19-34-55Z', { mode: 'scripted', command: 'pnpm test:host', actual: { rotatedEpoch: 2 } })
+      // REC-01: NOT_VERIFIED with "offline SQLite backup" -> clarified as test-harness SQLite file copy
+      writeM('REC-01', '2027-01-01T19-34-48Z', {
+        status: 'NOT_VERIFIED',
+        mode: 'scripted',
+        command: 'pnpm test:host',
+        notes: 'Verified offline SQLite backup before restart.',
+      })
+      // REC-02: missing backup/crashPoints/deterministicNoResend -> M2: NOT_VERIFIED with derived proven/missing
+      writeM('REC-02', '2027-01-01T19-34-55Z', {
+        mode: 'scripted',
+        command: 'pnpm test:host',
+        actual: { rotatedEpoch: 2, staleApprovalStatus: 'rejected', deliveryStateBoot2: 'IN_DOUBT', gatedSideEffects: 0 },
+      })
 
       const res = generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
 
       // Header states per-row mode rule, clean-tree rule, and failed-same-commit rule
       assert.match(res.markdown, /Per-row mode rule \(spec p\.36\)/)
+      assert.match(res.markdown, /mode=fake.*never accepted/)
       assert.match(res.markdown, /gitDirty=false/)
       assert.match(res.markdown, /zero same-commit `FAIL` runs/)
 
-      // B1 rows
-      assert.match(res.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| proven: epoch rotation.*missing: pre-migration SQLite backup/)
-      assert.match(res.markdown, /\| `PROV-03` \| .* \| `M2: NOT_VERIFIED` \| proven \(real\): native session smoke.*missing: defer\/resume/)
-      assert.match(res.markdown, /\| `MSG-02` \| .* \| `M2: NOT_VERIFIED` \| proven: IN_DOUBT parking.*missing: cooldown and hop-limit attestation/)
+      // B1 rows & partial-evidence negative controls (derived proven/missing)
+      assert.match(res.markdown, /\| `REC-02` \| .* \| `M2: NOT_VERIFIED` \| proven: epoch rotation and stale approval rejection, IN_DOUBT side-effect count on SIGKILL crash; missing: pre-migration SQLite backup, multiple crash points, non-sleep no-blind-resend proof \|/)
+      assert.match(res.markdown, /\| `PROV-03` \| .* \| `M2: NOT_VERIFIED` \| proven: defer\/resume \(expires in M2 per T-L3-04\); missing: native session smoke \(config \+ tools\), interrupt, detach\/resume, native approval round trip, reserved-to-created restart, memory recall after restart \|/)
+      assert.match(res.markdown, /\| `MSG-02` \| .* \| `M2: NOT_VERIFIED` \| proven: cooldown, hop limit; missing: IN_DOUBT parking on lost receipt, per-member batch settlement, bounded reconciliation with failure isolation, budget \|/)
+      assert.match(res.markdown, /\| `AUTH-01` \| .* \| `M2: NOT_VERIFIED` \| manifest mode "fake" at c3054d7 is not in accepted modes \[deterministic\] for AUTH-01 \|/)
+      assert.match(res.markdown, /\| `REC-01` \| .* \| `M2: NOT_VERIFIED` \| Verified test-harness SQLite file copy \(product backup path unverified\) before restart\. \|/)
 
-      // COMP-01..03 reverted to spec p.36; COMP-02 is wave-2 + supplementary check (not counted in PASS)
+      // COMP-01..03 reverted to spec p.36; COMP-03 host-only stays NOT_VERIFIED; supplementary rows separated cleanly
       assert.match(res.markdown, /Host support matrix and api-v1 public\/browser consumer compatibility gate \| `COMP-01` \| .* \| `M2: NOT_VERIFIED` \|/)
       assert.match(res.markdown, /Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .* \| `Out of M2 scope \(wave 2\)` \|/)
-      assert.match(res.markdown, /API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .* \| `M2: PASS` \|/)
+      assert.match(res.markdown, /API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .* \| `M2: NOT_VERIFIED` \| proven: none; missing: incompatible apiRange negotiation refusal/)
       assert.doesNotMatch(res.markdown, /session\.contract\.test\.ts/)
       assert.match(res.markdown, /## Supplementary checks \(not counted in R01–R08 PASS totals\)/)
-      assert.match(res.markdown, /`Supplementary: PASS`/)
+      assert.match(res.markdown, /Public `@conductable\/api-v1` browser safety and declaration portability \| .*COMP-02.* \| `Supplementary: PASS`/)
+      assert.match(res.markdown, /Packed `@conductable\/api-v1` dev round-trip and deep-import rejection \| .*COMP-01.* \| `Supplementary: PASS`/)
 
       // ORG-01 and ORG-03 cite ORG-02 manifest
       assert.match(res.markdown, /\| `ORG-01` \| .*artifacts\/evidence\/ORG-02\/2027-01-01T19-33-46Z\/manifest\.json.* \| `M2: PASS` \| .*also cites ORG-02/)
@@ -772,10 +805,20 @@ process.exit(1)
       assert.match(res.markdown, /\| `MSG-01` \| .* \| `M2: NOT_VERIFIED` \| evidence manifest recorded dirty working tree \(gitDirty=true\)/)
       assert.match(res.markdown, /\| `MSG-03` \| .* \| `M2: NOT_VERIFIED` \| evidence manifest missing clean-tree attestation \(gitDirty!==false\)/)
 
-      // PASS count = PROV-02, ORG-01, ORG-02, ORG-03, COMP-03, REC-01 (6 total; COMP-02 supplementary is NOT counted)
-      assert.equal(res.counts.PASS, 6)
+      // PASS count = PROV-02, ORG-01, ORG-02, ORG-03 (4 total; COMP-02/01 supplementary are NOT counted)
+      assert.equal(res.counts.PASS, 4)
       assert.equal(res.counts.OUT_OF_M2_SCOPE, 1)
       assert.doesNotMatch(res.markdown, /outside L5 ownership/i)
+
+      // Major 3 canary: local path in versions.sdk MUST fail public-safety validation on evidence-index.md
+      writeM('ORG-02', '2027-01-01T19-33-59Z', {
+        command: 'pnpm test:contract',
+        versions: { node: '24.21.0', sdk: '/Users/example/test-sdk' },
+      })
+      assert.throws(
+        () => generateM2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha }),
+        /Public-safety check failed for docs\/delivery\/evidence-index\.md/,
+      )
 
       // Major 5: tools/ic-build changes MUST NOT be treated as delivery-only reuse
       const { collectAcceptedCandidateShas } = await import('./index.mjs')
