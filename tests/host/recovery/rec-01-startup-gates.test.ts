@@ -4,17 +4,21 @@
  * Boots the unmodified pinned DSH CLI in a disposable isolated `DSH_HOME` under `artifacts/tmp/`
  * and exercises the real built `@conductable/session`, `@conductable/organization`, and
  * `@conductable/messaging` plugins on the real Cordis host runtime:
- * 1. Strict non-overlapping six-stage ordering via `conductableRecoveryGateV1`, held Stage 4
- *    provider discovery (0 drains, 0 automation), held in-flight first delivery (Stage 5 stays
- *    `running`), held Stage 5 coordination owner (0 automation), and positive Stage 6 release.
+ * 1. Strict non-overlapping six-stage ordering via `conductableRecoveryGateV1` with independent
+ *    Stage 5 controls: held Stage 4 provider discovery (0 transport entries, 0 drains, 0 automation),
+ *    held Stage 5 coordination owner after delivery settles (0 automation), and a separate boot with
+ *    coordination already ready while `transport.deliver()` is held in-flight (Stage 5 stays
+ *    `running` and 0 automation until delivery settles), followed by positive Stage 6 release.
  * 2. Real `DeliveryWorker` held-stage grant revocation (unchanged active-binding epoch re-read
  *    from `@conductable/organization`) -> 0 transport calls for revoked sender alongside a
  *    permitted positive control.
  * 3. Real provider discovery failure -> production Stage 4 `degraded`, Stage 5 `ready`, wake
  *    delivers, and snapshot detail redacts secrets/local paths.
- * 4. Real Stage 1 failure (`PRAGMA user_version = 999` messaging DB) and missing Stage 2 owner
- *    (`session` + `messaging` without `organization`) keeping downstream stages `pending` with
- *    0 drains and 0 automation callbacks.
+ * 4. Fail-closed checks: (a) Stage 1 bad-schema component check (`PRAGMA user_version = 999`
+ *    messaging DB invoked via direct plugin `apply` calls inside the DSH process) failing Stage 1
+ *    closed with Stages 2–6 `pending`, and (b) Cordis-mounted missing Stage 2 owner (`session` +
+ *    `messaging` without `organization`) where Stage 1 reaches `ready`, a valid wake is persisted
+ *    as `accepted` (undelivered), and Stages 2–6 stay `pending` with 0 drains and 0 automation callbacks.
  *
  * Full R1 `REC-01` remains `NOT_VERIFIED` until `@conductable/coordination` and
  * `@conductable/conductor` wire into `conductableRecoveryGateV1` on Boot 2.
@@ -83,6 +87,7 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
     const summary = events.find((e) => e.event === 'rec-gates/summary') as
       | {
           ordered: Record<string, unknown>
+          heldDelivery: Record<string, unknown>
           revocation: Record<string, unknown>
           degraded: Record<string, unknown>
           failClosed: Record<string, unknown>
@@ -90,10 +95,11 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
       | undefined
     expect(summary).toBeDefined()
 
-    // 1. Ordered startup + held Stage 4, held in-flight Stage 5 delivery, held coordination, positive release.
+    // 1a. Ordered startup + held Stage 4 + held coordination Stage 5 owner + positive Stage 6 release.
     expect(summary?.ordered['observerKeys']).toEqual(['snapshot', 'subscribe', 'waitFor'])
     expect(summary?.ordered['stage4HeldStatus']).toBe('running')
     expect(summary?.ordered['stage5DuringStage4Status']).toBe('pending')
+    expect(summary?.ordered['deliverEnteredDuringStage4']).toBe(false)
     expect(summary?.ordered['deliveredDuringStage4']).toBe(0)
     expect(summary?.ordered['automationDuringStage4']).toBe(0)
     expect(summary?.ordered['stage5DuringInflightDeliver']).toBe('running')
@@ -102,6 +108,15 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
     expect(summary?.ordered['automationWhileCoordHeld']).toBe(0)
     expect(summary?.ordered['automationCallbackCount']).toBe(1)
     expect(summary?.ordered['strictOrder']).toBe(true)
+
+    // 1b. Independent messaging barrier: coordination already ready while transport.deliver() is held.
+    expect(summary?.heldDelivery['deliverEnteredDuringStage4']).toBe(false)
+    expect(summary?.heldDelivery['stage5WhileDeliverOnlyHeld']).toBe('running')
+    expect(summary?.heldDelivery['automationWhileDeliverOnlyHeld']).toBe(0)
+    expect(summary?.heldDelivery['deliveredWhileDeliverOnlyHeld']).toBe(0)
+    expect(summary?.heldDelivery['deliveredAfterRelease']).toBe(1)
+    expect(summary?.heldDelivery['automationCallbackCount']).toBe(1)
+    expect(summary?.heldDelivery['strictOrder']).toBe(true)
 
     // 2. Real DeliveryWorker held-stage grant revocation (unchanged binding epoch) + permitted positive control.
     expect(summary?.revocation['epochUnchanged']).toBe(true)
@@ -120,6 +135,9 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
     expect(summary?.failClosed['badSchemaThrew']).toBe(true)
     expect(summary?.failClosed['stage1FailedStatus']).toBe('failed')
     expect(summary?.failClosed['stage1DownstreamPending']).toBe(true)
+    expect(summary?.failClosed['stage1ReadyWithoutStage2']).toBe(true)
+    expect(summary?.failClosed['stage2SendOk']).toBe(true)
+    expect(summary?.failClosed['stage2QueuedDeliveryState']).toBe('accepted')
     expect(summary?.failClosed['stage2DownstreamPending']).toBe(true)
     expect(summary?.failClosed['deliveredWithoutStage2']).toBe(0)
     expect(summary?.failClosed['automationWithoutStage2']).toBe(0)

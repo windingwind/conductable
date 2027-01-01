@@ -180,8 +180,9 @@ async function runOrderedWithBarriers(ctx, mods) {
     })
     if (!sendRes.ok) throw new Error(`Send failed: ${sendRes.error.code}`)
 
-    // Hold Stage 4 across multiple poll intervals: MUST have 0 drains and 0 automation.
+    // Hold Stage 4 across multiple poll intervals: MUST have 0 transport entries, 0 drains, and 0 automation.
     await sleep(60)
+    const deliverEnteredDuringStage4 = deliverEntered
     const deliveredDuringStage4 = deliveredCount
     const automationDuringStage4 = automationCallbackCount
     const stage4HeldStatus = observer.snapshot().stages[3]?.status
@@ -212,6 +213,7 @@ async function runOrderedWithBarriers(ctx, mods) {
       observerKeys: Object.keys(observer).toSorted(),
       stage4HeldStatus,
       stage5DuringStage4Status,
+      deliverEnteredDuringStage4,
       deliveredDuringStage4,
       automationDuringStage4,
       stage5DuringInflightDeliver,
@@ -226,6 +228,155 @@ async function runOrderedWithBarriers(ctx, mods) {
         startSeq: s.startSeq,
         completeSeq: s.completeSeq,
       })),
+    }
+  } finally {
+    releaseDiscover?.()
+    releaseDeliver?.()
+    await fork.dispose()
+  }
+}
+
+/**
+ * Independent Stage 5 messaging-barrier control (ADR-0012 §4 item 2):
+ * completes the coordination Stage 5 owner while `transport.deliver()` is still held in-flight,
+ * verifying that messaging alone keeps aggregate Stage 5 `running` and Stage 6 automation at 0
+ * until the initial backlog drain settles.
+ */
+async function runHeldDeliveryWithCoordReady(ctx, mods) {
+  const { apiSession, sessionMod, orgMod, msgMod } = mods
+  let captured = null
+  let releaseDiscover = null
+  const discoverGate = new Promise((resolve) => {
+    releaseDiscover = resolve
+  })
+  let releaseDeliver = null
+  const deliverGate = new Promise((resolve) => {
+    releaseDeliver = resolve
+  })
+  let deliverEntered = false
+  let deliveredCount = 0
+  let automationCallbackCount = 0
+  let coordOwner = null
+  let autoOwner = null
+
+  const fork = ctx.plugin({
+    name: 'rec-gates-held-delivery-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin({
+        name: 'rec-gates-held-delivery-owners',
+        inject: ['conductableSessionV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(wireCtx) {
+          const sessionReg = wireCtx.get('conductableSessionV1')
+          const reg = wireCtx.get('__conductableRecoveryGateReporterRegistry')
+          coordOwner = reg.registerOwner('rec-test-coordination-ready', ['outbox'])
+          autoOwner = reg.registerOwner('rec-test-automation-ready', ['automation'])
+          sessionReg.register(
+            'provider',
+            makeStubProvider(apiSession.asProviderInstanceId('rec-held-deliv-prov'), {
+              async discover() {
+                await discoverGate
+                return { items: [] }
+              },
+            }),
+          )
+        },
+      })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin({
+        name: 'rec-gates-held-delivery-capture',
+        inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          captured = {
+            access: inner.get('conductableAccessV1'),
+            msgRegistry: inner.get('conductableMessagingV1'),
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
+
+  try {
+    await waitForCondition(() => captured !== null)
+    const { access, msgRegistry, observer } = captured
+
+    msgRegistry.register('endpoint', {
+      id: 'rec-gate-held-delivery-transport',
+      async deliver(_addr, outbound) {
+        deliverEntered = true
+        await deliverGate
+        deliveredCount += outbound.members.length
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `rec-ext-hd-${m.deliveryId}` },
+        }))
+      },
+    })
+
+    let automationError = null
+    const automationPromise = observer
+      .waitFor('outbox')
+      .then((stage5) => {
+        if (stage5.status !== 'ready') return
+        autoOwner.start('automation')
+        automationCallbackCount += 1
+        autoOwner.complete('automation', 'ready')
+      })
+      .catch((err) => {
+        automationError = err
+      })
+
+    await observer.waitFor('provider-register-fence')
+    await waitForCondition(() => observer.snapshot().stages[3]?.status === 'running')
+
+    const ownerAuth = await access.authenticate({
+      kind: 'localOwner',
+      secret: access.getOwnerSecret(),
+    })
+    if (!ownerAuth.ok) throw new Error(`Owner auth failed: ${ownerAuth.error.code}`)
+    const sendRes = await ownerAuth.value.messaging.command('send', {
+      requestId: 'rec-gate-held-deliv-wake-1',
+      to: 'owner',
+      scopeId: 'personal',
+      kind: 'direct',
+      delivery: 'wake',
+      content: [{ kind: 'text', text: 'held-delivery-with-coord-ready' }],
+    })
+    if (!sendRes.ok) throw new Error(`Send failed: ${sendRes.error.code}`)
+
+    await sleep(60)
+    const deliverEnteredDuringStage4 = deliverEntered
+
+    // Release Stage 4 -> wait for messaging to enter transport.deliver() and hold on deliverGate.
+    releaseDiscover()
+    await waitForCondition(() => deliverEntered)
+
+    // Complete coordination Stage 5 owner WHILE delivery is still held in-flight!
+    // Aggregate Stage 5 MUST stay 'running' and automation MUST stay 0 until messaging finishes.
+    coordOwner.start('outbox')
+    coordOwner.complete('outbox', 'ready')
+    await sleep(60)
+    const stage5WhileDeliverOnlyHeld = observer.snapshot().stages[4]?.status
+    const automationWhileDeliverOnlyHeld = automationCallbackCount
+    const deliveredWhileDeliverOnlyHeld = deliveredCount
+
+    // Now release the held delivery -> messaging completes Stage 5 -> automation fires once.
+    releaseDeliver()
+    await waitForCondition(() => deliveredCount === 1)
+    await automationPromise
+    if (automationError) throw automationError
+
+    const snapshot = observer.snapshot()
+    return {
+      deliverEnteredDuringStage4,
+      stage5WhileDeliverOnlyHeld,
+      automationWhileDeliverOnlyHeld,
+      deliveredWhileDeliverOnlyHeld,
+      deliveredAfterRelease: deliveredCount,
+      automationCallbackCount,
+      strictOrder: apiSession.hasStrictStageOrdering(snapshot),
     }
   } finally {
     releaseDiscover?.()
@@ -592,7 +743,10 @@ async function runFailClosedCases(ctx, mods) {
       })
     },
   })
+  let stage1ReadyWithoutStage2 = false
   let stage2DownstreamPending = false
+  let stage2SendOk = false
+  let stage2QueuedDeliveryState = null
   try {
     await waitForCondition(() => captured2 !== null)
     const { access, msgRegistry, observer } = captured2
@@ -615,7 +769,7 @@ async function runFailClosedCases(ctx, mods) {
       secret: access.getOwnerSecret(),
     })
     if (!ownerAuth.ok) throw new Error('owner auth failed')
-    await ownerAuth.value.messaging.command('send', {
+    const sendRes2 = await ownerAuth.value.messaging.command('send', {
       requestId: 'rec-stage2-blocked-wake-1',
       to: 'owner',
       scopeId: 'personal',
@@ -623,9 +777,18 @@ async function runFailClosedCases(ctx, mods) {
       delivery: 'wake',
       content: [{ kind: 'text', text: 'must stay undelivered without Stage 2 owner' }],
     })
+    stage2SendOk = sendRes2.ok
+    if (!sendRes2.ok) {
+      throw new Error(`missing-Stage-2 send failed unexpectedly: ${sendRes2.error.code}`)
+    }
     await sleep(60)
     const snap2 = observer.snapshot()
+    stage1ReadyWithoutStage2 = snap2.stages[0]?.status === 'ready'
     stage2DownstreamPending = snap2.stages.slice(1).every((s) => s.status === 'pending')
+    const deliveryRes2 = await ownerAuth.value.messaging.query('delivery', {
+      deliveryId: sendRes2.value.deliveryId,
+    })
+    stage2QueuedDeliveryState = deliveryRes2.ok ? deliveryRes2.value.state : null
   } finally {
     await fork2.dispose()
   }
@@ -634,6 +797,9 @@ async function runFailClosedCases(ctx, mods) {
     badSchemaThrew,
     stage1FailedStatus,
     stage1DownstreamPending,
+    stage1ReadyWithoutStage2,
+    stage2SendOk,
+    stage2QueuedDeliveryState,
     stage2DownstreamPending,
     deliveredWithoutStage2,
     automationWithoutStage2,
@@ -659,10 +825,11 @@ export function apply(ctx) {
         msgMod: await import(pathToFileURL(msgPath).href),
       }
       const ordered = await runOrderedWithBarriers(ctx, mods)
+      const heldDelivery = await runHeldDeliveryWithCoordReady(ctx, mods)
       const revocation = await runHeldStageRevocation(ctx, mods)
       const degraded = await runDegradedProvider(ctx, mods)
       const failClosed = await runFailClosedCases(ctx, mods)
-      record(tracePath, 'rec-gates/summary', { ordered, revocation, degraded, failClosed })
+      record(tracePath, 'rec-gates/summary', { ordered, heldDelivery, revocation, degraded, failClosed })
       record(tracePath, 'probe/done', { ok: true })
     } catch (err) {
       record(tracePath, 'probe/error', {
