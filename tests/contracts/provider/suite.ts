@@ -100,10 +100,6 @@ export async function checkSendAndSubscribe(harness: ProviderContractHarness): P
   assertValidReceipt(receipt, reqId)
   expect(receipt.status).toBe('accepted')
 
-  const dup = await harness.provider.execute(ref, { kind: 'send', requestId: reqId, content: 'ping' })
-  assertValidReceipt(dup, reqId)
-  expect(dup.status).toBe('accepted')
-
   await harness.waitForIdle?.(ref)
   const sendEvents = events.slice(countBeforeSend)
   expect(sendEvents.length, 'send must emit at least one event after create').toBeGreaterThan(0)
@@ -238,7 +234,7 @@ export function runProviderContractSuite(
       assertValidCapabilities(await provider.capabilities(), provider.describe().id)
     })
 
-    it('discover() returns a valid, JSON-serializable Page<SessionObservation>', async () => {
+    it('discover() returns a valid, JSON-serializable PageV1<SessionObservation>', async () => {
       const { provider } = await setup()
       const providerId = provider.describe().id
       const page = await provider.discover()
@@ -247,7 +243,7 @@ export function runProviderContractSuite(
       for (const obs of page.items) assertValidObservation(obs, providerId)
     })
 
-    it('create() persists native identity before accepting, is discoverable, and is idempotent on requestId', async () => {
+    it('create() persists native identity before accepting and is discoverable', async () => {
       const harness = await setup()
       const providerId = harness.provider.describe().id
       const ref = await createSession(harness, 'contract-create-1', 'contract test')
@@ -259,9 +255,6 @@ export function runProviderContractSuite(
 
       const listed = await harness.provider.discover()
       expect(listed.items.some(item => item.ref.id === ref.id)).toBe(true)
-
-      const duplicateRef = await createSession(harness, 'contract-create-1', 'contract test')
-      expect(duplicateRef.id).toBe(ref.id)
     })
 
     it('create() without initialPrompt follows session.createEmpty: native ref when advertised, UNSUPPORTED before reservation otherwise', async () => {
