@@ -1656,6 +1656,50 @@ describe('tools/pr-loop CI-held mode and stall alarm', () => {
       )
       assert.equal(keys(rBlocked).some((k) => k.startsWith('stall-merge:') || k.startsWith('stall-base:')), false, badMergeable)
     }
+
+    // 4. Eligibility loss & re-entry on same head: MERGEABLE (00:41Z) -> CONFLICTING (00:42Z) ->
+    //    MERGEABLE (01:00Z) must reset start time to 01:00Z (no alarm until 01:20Z)
+    const transChecks = [
+      { name: 'verify', conclusion: 'SUCCESS', completedAt: '2027-01-01T00:40:00Z' },
+      { name: 'host', conclusion: 'SKIPPED', completedAt: '2027-01-01T00:40:00Z' },
+    ]
+    const s1 = evaluatePrLoop(
+      { prs: [pr({ reviews: [approved], checks: transChecks, mergeable: 'MERGEABLE' })], sessions: [], coordinatorSession: coord, basePushCi: base },
+      baseState,
+      Date.parse('2027-01-01T00:41:00Z'),
+    )
+    assert.equal(s1.nextMergeReadySinceByPr[`90:${head}`], Date.parse('2027-01-01T00:40:00Z'))
+
+    const s2 = evaluatePrLoop(
+      { prs: [pr({ reviews: [approved], checks: transChecks, mergeable: 'CONFLICTING' })], sessions: [], coordinatorSession: coord, basePushCi: base },
+      { ...baseState, mergeReadySinceByPr: s1.nextMergeReadySinceByPr },
+      Date.parse('2027-01-01T00:42:00Z'),
+    )
+    assert.equal(s2.nextMergeReadySinceByPr[`90:${head}`], null)
+
+    // Re-entry at 01:00Z -> starts fresh at 01:00Z, NO alarm!
+    const s3 = evaluatePrLoop(
+      { prs: [pr({ reviews: [approved], checks: transChecks, mergeable: 'MERGEABLE' })], sessions: [], coordinatorSession: coord, basePushCi: base },
+      { ...baseState, mergeReadySinceByPr: s2.nextMergeReadySinceByPr },
+      Date.parse('2027-01-01T01:00:00Z'),
+    )
+    assert.equal(keys(s3).includes('stall-merge:pr#90:c0ffee0'), false)
+    assert.equal(s3.nextMergeReadySinceByPr[`90:${head}`], Date.parse('2027-01-01T01:00:00Z'))
+
+    // At 01:19:59Z -> still NO alarm; at 01:20:00Z -> alarm fires!
+    const s4 = evaluatePrLoop(
+      { prs: [pr({ reviews: [approved], checks: transChecks, mergeable: 'MERGEABLE' })], sessions: [], coordinatorSession: coord, basePushCi: base },
+      { ...baseState, mergeReadySinceByPr: s3.nextMergeReadySinceByPr },
+      Date.parse('2027-01-01T01:19:59Z'),
+    )
+    assert.equal(keys(s4).includes('stall-merge:pr#90:c0ffee0'), false)
+
+    const s5 = evaluatePrLoop(
+      { prs: [pr({ reviews: [approved], checks: transChecks, mergeable: 'MERGEABLE' })], sessions: [], coordinatorSession: coord, basePushCi: base },
+      { ...baseState, mergeReadySinceByPr: s4.nextMergeReadySinceByPr },
+      Date.parse('2027-01-01T01:20:00Z'),
+    )
+    assert.equal(keys(s5).includes('stall-merge:pr#90:c0ffee0'), true)
   })
 })
 

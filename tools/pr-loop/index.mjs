@@ -629,9 +629,9 @@ export function evaluatePrLoop(
       areChecksGreen(pr.checks) &&
       pr.mergeable === 'MERGEABLE'
 
+    const readyKey = `${pr.number}:${pr.headRefOid}`
     if (isMergeReady) {
       anyMergeReady = true
-      const readyKey = `${pr.number}:${pr.headRefOid}`
       const approvedAt = Math.max(...[...latestApprovedByReviewer.values()].map((v) => Date.parse(v.submittedAt)))
       const lastCommitAtMs = Date.parse(pr.lastCommitAt ?? '')
       const checkCompletedTimes = (pr.checks ?? [])
@@ -640,11 +640,16 @@ export function evaluatePrLoop(
       const checksCompletedAt = checkCompletedTimes.length > 0 ? Math.max(...checkCompletedTimes) : Number.NaN
       const candidates = [approvedAt, lastCommitAtMs, checksCompletedAt].filter(Number.isFinite)
       const computedReadyAt = candidates.length > 0 ? Math.max(...candidates) : nowMs
-      const persistedSince = prevMergeReadySinceByPr[readyKey]
+      const hasPrev = Object.hasOwn(prevMergeReadySinceByPr, readyKey)
+      const persistedSince = hasPrev ? prevMergeReadySinceByPr[readyKey] : undefined
+      // If previously observed ineligible on this head (persistedSince === null), start at nowMs on re-entry;
+      // if continuously eligible, preserve persistedSince; if unseen, infer from computedReadyAt.
       const readySince =
-        typeof persistedSince === 'number' && Number.isFinite(persistedSince)
-          ? Math.max(persistedSince, computedReadyAt)
-          : computedReadyAt
+        persistedSince === null
+          ? nowMs
+          : typeof persistedSince === 'number' && Number.isFinite(persistedSince)
+            ? Math.max(persistedSince, computedReadyAt)
+            : computedReadyAt
       nextMergeReadySinceByPr[readyKey] = readySince
 
       if (coordinatorSession && Number.isFinite(readySince) && nowMs - readySince >= STALL_PR_MS) {
@@ -656,6 +661,9 @@ export function evaluatePrLoop(
           reason: `PR #${pr.number} green+approved unmerged >= ${STALL_PR_MS / 60000} min`,
         })
       }
+    } else if (!ciHeld) {
+      // Explicit ineligible marker for this open head so re-entry starts at nowMs instead of backdating
+      nextMergeReadySinceByPr[readyKey] = null
     }
 
     // (c) Green + clean + lane idle + authorized base + no coordinator-only files -> ping lane to merge
