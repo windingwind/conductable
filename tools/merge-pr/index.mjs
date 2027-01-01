@@ -553,7 +553,10 @@ export function evaluateVerdicts(pr, acceptedHeads, opts = {}) {
       })),
   ]
 
-  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated
+  // Build the full asked reviewer set: required reviewers + every attributed reviewer who participated.
+  // A reviewer explicitly substituted out by a coordinator override is NOT re-added for historical/stale
+  // verdicts, unless they have an unresolved REQUEST-CHANGES on an accepted (current) head.
+  const replacedReviewers = new Set(overrideRes.applied.map((o) => o.replace))
   const askedSet = new Set(requiredReviewers)
   const byReviewer = new Map()
   const unattributedCurrent = []
@@ -561,12 +564,24 @@ export function evaluateVerdicts(pr, acceptedHeads, opts = {}) {
   for (const entry of entries) {
     const attribution = attributeReviewer(entry, requiredReviewers)
     if (attribution) {
-      askedSet.add(attribution.reviewer)
       const list = byReviewer.get(attribution.reviewer) ?? []
       list.push({ ...entry, explicit: attribution.explicit })
       byReviewer.set(attribution.reviewer, list)
+      if (!replacedReviewers.has(attribution.reviewer)) {
+        askedSet.add(attribution.reviewer)
+      }
     } else if (verdictCoversAcceptedHead(entry, acceptedHeads)) {
       unattributedCurrent.push(entry)
+    }
+  }
+
+  for (const replaced of replacedReviewers) {
+    const list = (byReviewer.get(replaced) ?? []).toSorted(
+      (a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt),
+    )
+    const latest = list.at(-1)
+    if (latest && latest.verdict === 'request-changes' && verdictCoversAcceptedHead(latest, acceptedHeads)) {
+      askedSet.add(replaced)
     }
   }
 
@@ -616,7 +631,13 @@ export function evaluateVerdicts(pr, acceptedHeads, opts = {}) {
         return Boolean(latest?.explicit) && Date.parse(latest.submittedAt) > latestUnattributedReqChangesAt
       })
     if (!allExplicitlyCleared) {
-      return { ok: false, reason: 'open unattributed REQUEST-CHANGES on current head', approvedReviewers: [] }
+      return {
+        ok: false,
+        reason: 'open unattributed REQUEST-CHANGES on current head',
+        approvedReviewers: [],
+        appliedOverrides: overrideRes.applied,
+        overrideWarnings: overrideRes.warnings,
+      }
     }
   }
 
