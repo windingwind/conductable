@@ -10,6 +10,7 @@ import {
   CONTINUE_MESSAGE,
   COORDINATOR_SESSION_ID,
   DEFAULT_COOLDOWN_MS,
+  collectAcceptedHeads,
   evaluatePrLoop,
   mapBranchToLaneSession,
   runPrLoop,
@@ -1182,5 +1183,78 @@ describe('tools/pr-loop', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('carries over reviewer verdicts across conflict-free integration/m2 merges and blocks conflicted merges (PROCESS §4)', () => {
+    const ORIG_HEAD = '1111111111111111111111111111111111111111'
+    const SYNC_HEAD = '2222222222222222222222222222222222222222'
+    const BASE_TIP = '9999999999999999999999999999999999999999'
+
+    // 1. collectAcceptedHeads carries over parent when remerge-diff is empty and 2nd parent is ancestor of base
+    const cleanAccepted = collectAcceptedHeads(SYNC_HEAD, 'refs/remotes/origin/integration/m2', {
+      getParents: (sha) => (sha === SYNC_HEAD ? [ORIG_HEAD, BASE_TIP] : ['0000000000000000000000000000000000000000']),
+      isAncestor: (anc) => anc === BASE_TIP,
+      getRemergeDiff: () => '',
+    })
+    assert.deepEqual(cleanAccepted, [SYNC_HEAD, ORIG_HEAD])
+
+    // 2. Non-empty remerge-diff (conflicted merge) does NOT carry over
+    const conflictedAccepted = collectAcceptedHeads(SYNC_HEAD, 'refs/remotes/origin/integration/m2', {
+      getParents: (sha) => (sha === SYNC_HEAD ? [ORIG_HEAD, BASE_TIP] : ['0000000000000000000000000000000000000000']),
+      isAncestor: (anc) => anc === BASE_TIP,
+      getRemergeDiff: () => 'diff --git a/foo.ts b/foo.ts\n+resolved conflict\n',
+    })
+    assert.deepEqual(conflictedAccepted, [SYNC_HEAD])
+
+    // 3. Merge from non-base branch does NOT carry over
+    const nonBaseAccepted = collectAcceptedHeads(SYNC_HEAD, 'refs/remotes/origin/integration/m2', {
+      getParents: (sha) => (sha === SYNC_HEAD ? [ORIG_HEAD, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'] : []),
+      isAncestor: () => false,
+      getRemergeDiff: () => '',
+    })
+    assert.deepEqual(nonBaseAccepted, [SYNC_HEAD])
+
+    // 4. evaluatePrLoop: conflict-free sync merge carries over both review + VERDICT comment -> no reviewer ping, emits merge
+    const sessions = [{ id: 's7', title: 'dsh-gem-7', status: 'waiting', lastOutput: 'done' }]
+    const cleanPr = {
+      number: 70,
+      title: 'auth tests',
+      headRefName: 'lane/L7-auth',
+      headRefOid: SYNC_HEAD,
+      acceptedHeads: cleanAccepted,
+      mergeable: 'MERGEABLE',
+      lastCommitAt: '2027-01-01T00:40:00Z',
+      files: ['tests/auth.test.ts'],
+      reviews: [
+        {
+          author: { login: 'dsh-codex-review4' },
+          state: 'COMMENTED',
+          body: 'VERDICT: APPROVE',
+          commit: { oid: ORIG_HEAD },
+          submittedAt: '2027-01-01T00:30:00Z',
+        },
+      ],
+      comments: [
+        {
+          author: { login: 'dsh-claude-review' },
+          body: `VERDICT: APPROVE\nChecked ${ORIG_HEAD.slice(0, 7)}.`,
+          createdAt: '2027-01-01T00:31:00Z',
+        },
+      ],
+      checks: [{ name: 'checks', conclusion: 'SUCCESS' }, { name: 'host', conclusion: 'SUCCESS' }],
+    }
+    const cleanRes = evaluatePrLoop({ prs: [cleanPr], sessions }, { lastSentAt: {} }, T0)
+    assert.equal(cleanRes.decisions.some((d) => d.action === 'ping-reviewer'), false)
+    assert.equal(cleanRes.decisions.some((d) => d.action === 'ping-lane-merge' && d.target === 'dsh-gem-7'), true)
+
+    // 5. evaluatePrLoop: conflicted sync merge does NOT carry over -> pings both reviewers and withholds merge
+    const conflictedRes = evaluatePrLoop(
+      { prs: [{ ...cleanPr, acceptedHeads: conflictedAccepted }], sessions },
+      { lastSentAt: {} },
+      T0,
+    )
+    assert.equal(conflictedRes.decisions.some((d) => d.action === 'ping-lane-merge'), false)
+    assert.equal(conflictedRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-codex-review4'), true)
+    assert.equal(conflictedRes.decisions.some((d) => d.action === 'ping-reviewer' && d.target === 'dsh-claude-review'), true)
   })
 })

@@ -19,6 +19,7 @@ export const DEFAULT_STATE_DIR = join(homedir(), '.local', 'share', 'conductable
 export const DEFAULT_STATE_FILE = join(DEFAULT_STATE_DIR, 'state.json')
 export const DEFAULT_LOG_FILE = join(DEFAULT_STATE_DIR, 'pr-loop.log')
 export const DEFAULT_OFF_FILE = join(DEFAULT_STATE_DIR, 'OFF')
+export const DEFAULT_GIT_CACHE_DIR = join(DEFAULT_STATE_DIR, 'repo.git')
 export const CONTINUE_MESSAGE = 'continue: fix your red checks / next queued brief, or reply NEED: next brief'
 
 const LANE_BRANCH_RE = /^lane\/L(\d+)-/
@@ -176,35 +177,82 @@ function isTrustedAuthor(entry) {
 }
 
 /**
- * Returns true if a GitHub PR review applies to the PR's exact current head commit.
- * Requires a non-empty `review.commit.oid === headRefOid` (no timestamp fallback when commit is null).
- * @param {{ commit?: { oid?: string } | null }} review
- * @param {string} headRefOid
- * @returns {boolean}
+ * Walks backwards from `headSha` across conflict-free merges of `baseRef`
+ * (`git show --format= --remerge-diff <merge>` prints nothing, per PROCESS.md §4),
+ * returning all commit SHAs whose reviewer verdicts carry over to `headSha`.
+ * Fails closed to `[headSha]` on any git error or non-empty remerge diff.
+ * @param {string} headSha
+ * @param {string} baseRef
+ * @param {{
+ *   getParents: (sha: string) => string[],
+ *   isAncestor: (ancestor: string, descendant: string) => boolean,
+ *   getRemergeDiff: (sha: string) => string,
+ * }} gitOps
+ * @returns {string[]}
  */
-function reviewCoversCurrentHead(review, headRefOid) {
-  const reviewOid = typeof review.commit?.oid === 'string' ? review.commit.oid.trim() : ''
-  return reviewOid.length > 0 && headRefOid.length > 0 && reviewOid === headRefOid
+export function collectAcceptedHeads(headSha, baseRef, gitOps) {
+  if (!headSha) return []
+  const accepted = new Set([headSha])
+  let current = headSha
+  for (let depth = 0; depth < 20; depth += 1) {
+    let parents
+    try {
+      parents = gitOps.getParents(current)
+    } catch {
+      break
+    }
+    if (!Array.isArray(parents) || parents.length !== 2) break
+    const [firstParent, secondParent] = parents
+    if (!firstParent || !secondParent || accepted.has(firstParent)) break
+    let isBaseMerge = false
+    let remergeDiff = 'non-empty'
+    try {
+      isBaseMerge = gitOps.isAncestor(secondParent, baseRef)
+      if (isBaseMerge) {
+        remergeDiff = gitOps.getRemergeDiff(current)
+      }
+    } catch {
+      break
+    }
+    if (!isBaseMerge || remergeDiff.trim() !== '') break
+    accepted.add(firstParent)
+    current = firstParent
+  }
+  return [...accepted]
 }
 
 /**
- * Returns true if a PR verdict comment unambiguously references the current head SHA
- * (explicit 7-40 char hex SHA matching `headRefOid`, with no conflicting SHA; never time alone).
- * @param {{ body?: string }} comment
- * @param {string} headRefOid
+ * Returns true if a GitHub PR review applies to any accepted head commit
+ * (current head or first-parent across conflict-free `integration/m2` merges).
+ * Requires a non-empty `review.commit.oid` in `acceptedHeads` (no timestamp fallback).
+ * @param {{ commit?: { oid?: string } | null }} review
+ * @param {ReadonlySet<string>} acceptedHeads
  * @returns {boolean}
  */
-function commentCoversCurrentHead(comment, headRefOid) {
+function reviewCoversAcceptedHead(review, acceptedHeads) {
+  const reviewOid = typeof review.commit?.oid === 'string' ? review.commit.oid.trim() : ''
+  return reviewOid.length > 0 && acceptedHeads.has(reviewOid)
+}
+
+/**
+ * Returns true if a PR verdict comment unambiguously references an accepted head SHA
+ * (explicit 7-40 char hex SHA matching `acceptedHeads`, with no conflicting SHA; never time alone).
+ * @param {{ body?: string }} comment
+ * @param {ReadonlySet<string>} acceptedHeads
+ * @returns {boolean}
+ */
+function commentCoversAcceptedHead(comment, acceptedHeads) {
   const body = String(comment.body ?? '')
-  const headLower = headRefOid.toLowerCase()
-  if (headLower.length < 7) return false
+  const acceptedLower = [...acceptedHeads].map((s) => s.toLowerCase()).filter((s) => s.length >= 7)
+  if (acceptedLower.length === 0) return false
   const hexTokens = []
   for (const match of body.matchAll(HEX_SHA_RE)) {
     if (match[1]) hexTokens.push(match[1].toLowerCase())
   }
   if (hexTokens.length === 0) return false
-  const hasMatch = hexTokens.some((tok) => headLower.startsWith(tok))
-  const hasConflict = hexTokens.some((tok) => !headLower.startsWith(tok))
+  const matchesAccepted = (tok) => acceptedLower.some((sha) => sha.startsWith(tok))
+  const hasMatch = hexTokens.some(matchesAccepted)
+  const hasConflict = hexTokens.some((tok) => !matchesAccepted(tok))
   return hasMatch && !hasConflict
 }
 
@@ -338,10 +386,16 @@ export function evaluatePrLoop(
     const laneIdle = laneSession?.status === 'waiting'
     const reviewers = selectApplicableReviewers(pr.files, pr.requestedCodexReviewer ?? null)
 
-    // Combine current-head PR reviews and first-line VERDICT PR comments (exact SHA bound)
+    const acceptedHeads = new Set(
+      [pr.headRefOid, ...(Array.isArray(pr.acceptedHeads) ? pr.acceptedHeads : [])].filter(
+        (s) => typeof s === 'string' && s.length > 0,
+      ),
+    )
+
+    // Combine current-head (or conflict-free sync-merge carried-over) PR reviews and VERDICT comments
     const currentHeadVerdicts = [
       ...pr.reviews
-        .filter((r) => classifyReviewVerdict(r) !== 'comment' && reviewCoversCurrentHead(r, pr.headRefOid))
+        .filter((r) => classifyReviewVerdict(r) !== 'comment' && reviewCoversAcceptedHead(r, acceptedHeads))
         .map((r) => ({
           source: /** @type {'review'} */ ('review'),
           author: r.author,
@@ -350,7 +404,7 @@ export function evaluatePrLoop(
           submittedAt: r.submittedAt,
         })),
       ...(pr.comments ?? [])
-        .filter((c) => classifyCommentVerdict(c) !== 'comment' && commentCoversCurrentHead(c, pr.headRefOid))
+        .filter((c) => classifyCommentVerdict(c) !== 'comment' && commentCoversAcceptedHead(c, acceptedHeads))
         .map((c) => ({
           source: /** @type {'comment'} */ ('comment'),
           author: c.author,
@@ -523,10 +577,83 @@ export function evaluatePrLoop(
 }
 
 /**
- * Fetches live open PRs targeting `baseBranch` via `gh` (including PR reviews and comments).
- * @param {{ repo: string, baseBranch: string }} opts
+ * Resolves conflict-free sync-merge carry-over SHAs for open PRs using a local bare git cache
+ * (stored off `/Volumes` under `DEFAULT_STATE_DIR/repo.git` for macOS launchd compatibility).
+ * Fails closed to `[pr.headRefOid]` on any git/network error.
+ * @param {{ repo: string, baseBranch: string, prs: readonly { number: number, headRefOid: string }[], gitDir?: string }} opts
+ * @returns {Map<number, string[]>}
  */
-export function fetchLivePrs({ repo, baseBranch }) {
+function resolveAcceptedHeadsLive({ repo, baseBranch, prs, gitDir = DEFAULT_GIT_CACHE_DIR }) {
+  const result = new Map()
+  if (prs.length === 0) return result
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  try {
+    if (!existsSync(gitDir)) {
+      mkdirSync(dirname(gitDir), { recursive: true })
+      execFileSync('gh', ['repo', 'clone', repo, gitDir, '--', '--bare'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 30_000,
+        env: gitEnv,
+      })
+    }
+    const baseRef = `refs/remotes/origin/${baseBranch}`
+    const refspecs = [
+      `+${baseBranch}:${baseRef}`,
+      ...prs.map((pr) => `+refs/pull/${pr.number}/head:refs/remotes/origin/pr-${pr.number}`),
+    ]
+    execFileSync('git', ['--git-dir', gitDir, 'fetch', '--quiet', 'origin', ...refspecs], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: EXEC_TIMEOUT_MS,
+      env: gitEnv,
+    })
+    const gitOps = {
+      getParents(sha) {
+        const out = execFileSync('git', ['--git-dir', gitDir, 'rev-list', '--parents', '-n', '1', sha], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+          env: gitEnv,
+        }).trim()
+        return out.split(/\s+/).slice(1)
+      },
+      isAncestor(ancestor, descendant) {
+        try {
+          execFileSync('git', ['--git-dir', gitDir, 'merge-base', '--is-ancestor', ancestor, descendant], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: EXEC_TIMEOUT_MS,
+            env: gitEnv,
+          })
+          return true
+        } catch {
+          return false
+        }
+      },
+      getRemergeDiff(sha) {
+        return execFileSync('git', ['--git-dir', gitDir, 'show', '--format=', '--remerge-diff', sha], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+          env: gitEnv,
+        })
+      },
+    }
+    for (const pr of prs) {
+      result.set(pr.number, collectAcceptedHeads(pr.headRefOid, baseRef, gitOps))
+    }
+  } catch {
+    // Fail closed: callers fall back to [pr.headRefOid]
+  }
+  return result
+}
+
+/**
+ * Fetches live open PRs targeting `baseBranch` via `gh` (including PR reviews, comments,
+ * and conflict-free sync-merge `acceptedHeads`).
+ * @param {{ repo: string, baseBranch: string, gitDir?: string }} opts
+ */
+export function fetchLivePrs({ repo, baseBranch, gitDir = DEFAULT_GIT_CACHE_DIR }) {
   const listRaw = execFileSync(
     'gh',
     ['pr', 'list', '--repo', repo, '--base', baseBranch, '--state', 'open', '--limit', '50', '--json', 'number'],
@@ -536,7 +663,7 @@ export function fetchLivePrs({ repo, baseBranch }) {
     .map((p) => Number(p.number))
     .filter((n) => Number.isInteger(n) && n > 0)
 
-  return prNumbers.map((num) => {
+  const prs = prNumbers.map((num) => {
     const viewRaw = execFileSync(
       'gh',
       [
@@ -568,6 +695,12 @@ export function fetchLivePrs({ repo, baseBranch }) {
       checks: Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [],
     }
   })
+
+  const acceptedByPr = resolveAcceptedHeadsLive({ repo, baseBranch, prs, gitDir })
+  return prs.map((pr) => ({
+    ...pr,
+    acceptedHeads: acceptedByPr.get(pr.number) ?? [pr.headRefOid],
+  }))
 }
 
 /**
