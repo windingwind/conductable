@@ -3,17 +3,26 @@
  * probe (`MSG-03`, R03: DSH <-> Codex <-> Claude via `@conductable/agent-tools` without conductor).
  *
  * Strictly enforces credential isolation (never reads or copies `~/.dsh`, `~/.codex`, or
- * `~/.claude`) and reports exact missing preconditions so callers record `NOT_VERIFIED`, never `PASS`.
+ * `~/.claude`) and verifies usable auth configuration in each isolated home before marking any
+ * harness ready, so missing or empty fixtures always record `NOT_VERIFIED`, never `PASS`.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveIsolatedHarnessHome, type ModelIdentity } from '../support/index.js'
+import {
+  resolveIsolatedHarnessHome,
+  writeMissingCredentialsEvidence,
+  writeProbeEvidence,
+  type ModelIdentity,
+  type WrittenProbeEvidence,
+} from '../support/index.js'
 
 /** One verified hop in a three-harness ring trace. */
 export interface RingHopRecord {
   /** Ring direction (`'forward'` = DSH->Codex->Claude->DSH, `'reverse'` = DSH->Claude->Codex->DSH). */
   readonly direction: 'forward' | 'reverse'
+  /** Whether this hop was a direct `conductable_send` or a linked `conductable_reply`. */
+  readonly kind: 'send' | 'reply'
   /** Authenticated sender harness. */
   readonly from: 'dsh' | 'codex' | 'claude'
   /** Target recipient harness. */
@@ -30,8 +39,10 @@ export interface RingHopRecord {
 
 /** Aggregated verification summary for a ring run. */
 export interface RingVerificationSummary {
-  readonly forwardHops: readonly RingHopRecord[]
-  readonly reverseHops: readonly RingHopRecord[]
+  readonly forwardSends: readonly RingHopRecord[]
+  readonly forwardReplies: readonly RingHopRecord[]
+  readonly reverseSends: readonly RingHopRecord[]
+  readonly reverseReplies: readonly RingHopRecord[]
   /** Must be `0`: no conductor turn may relay ring messages (R03). */
   readonly conductorTurns: number
   /** Real or deterministic model identities observed. */
@@ -61,6 +72,15 @@ export interface RingPreflightReport {
   readonly versions: Readonly<Record<string, string | null>>
 }
 
+/** Outcome of evaluating live ring preconditions before live execution. */
+export interface LiveRingEvaluation {
+  readonly action: 'skip'
+  readonly status: 'NOT_VERIFIED' | 'BLOCKED'
+  readonly evidence: WrittenProbeEvidence
+}
+
+const YAML_CREDENTIAL_ENTRY_RE = /^\s*[A-Za-z0-9_.-]+\s*:\s*\S+/m
+
 function runVersion(bin: string, args: readonly string[], env?: NodeJS.ProcessEnv): string | null {
   try {
     return execFileSync(bin, args, {
@@ -73,6 +93,38 @@ function runVersion(bin: string, args: readonly string[], env?: NodeJS.ProcessEn
     // Missing binary or non-zero version probe; recorded as null in evidence versions.
     return null
   }
+}
+
+function hasUsableDshCredentials(homeDir: string): boolean {
+  const credsPath = join(homeDir, '.credentials.yaml')
+  if (!existsSync(credsPath)) return false
+  try {
+    const content = readFileSync(credsPath, 'utf8')
+    const nonComments = content
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n')
+    return YAML_CREDENTIAL_ENTRY_RE.test(nonComments)
+  } catch {
+    // Unreadable credential file is treated as unusable.
+    return false
+  }
+}
+
+function hasUsableClaudeHomeAuth(homeDir: string): boolean {
+  for (const filename of ['.credentials.json', 'auth.json']) {
+    const candidate = join(homeDir, filename)
+    if (!existsSync(candidate)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+        return true
+      }
+    } catch {
+      // Malformed JSON is not usable auth.
+    }
+  }
+  return false
 }
 
 function checkCodexLoggedIn(codexHome: string): boolean {
@@ -102,14 +154,13 @@ function checkDshPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
   if (!home.ok) {
     return { harness: 'dsh', ready: false, homeDir: null, cliVersion: version, reason: home.reason }
   }
-  const hasCreds = existsSync(join(home.homeDir, '.credentials.yaml'))
-  if (!hasCreds) {
+  if (!hasUsableDshCredentials(home.homeDir)) {
     return {
       harness: 'dsh',
       ready: false,
       homeDir: home.homeDir,
       cliVersion: version,
-      reason: 'CONDUCTABLE_TEST_DSH_HOME does not contain .credentials.yaml',
+      reason: 'CONDUCTABLE_TEST_DSH_HOME/.credentials.yaml is missing or contains no credential entries.',
     }
   }
   return {
@@ -168,6 +219,15 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       reason: 'Neither CONDUCTABLE_TEST_ANTHROPIC_API_KEY nor CONDUCTABLE_TEST_CLAUDE_HOME is set (never ~/.claude).',
     }
   }
+  if (!hasUsableClaudeHomeAuth(home.homeDir)) {
+    return {
+      harness: 'claude',
+      ready: false,
+      homeDir: home.homeDir,
+      cliVersion: version,
+      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials (.credentials.json or auth.json).',
+    }
+  }
   return {
     harness: 'claude',
     ready: Boolean(version),
@@ -219,4 +279,63 @@ export async function checkRingPreflight(
       node: process.version,
     },
   }
+}
+
+/**
+ * Records evidence for the live three-harness ring branch:
+ * - Missing credentials or unlanded agent-tools -> `NOT_VERIFIED` (`credentialsPresent: false`)
+ * - All credentials ready before live three-provider orchestration is wired -> `BLOCKED`
+ */
+export function evaluateLiveRingPreconditions(
+  report: RingPreflightReport,
+  options: { readonly rootDir?: string } = {},
+): LiveRingEvaluation {
+  const command = 'pnpm test:probes tests/probes/ring/three-harness-ring.test.ts'
+  const expected = {
+    forward: ['dsh->codex', 'codex->claude', 'claude->dsh'],
+    reverse: ['dsh->claude', 'claude->codex', 'codex->dsh'],
+    conductorTurns: 0,
+  }
+
+  if (!report.ready) {
+    const evidence = writeMissingCredentialsEvidence({
+      requirement: 'R03',
+      testId: 'MSG-03',
+      caseSlug: 'three-harness-ring',
+      command,
+      versions: report.versions,
+      reason: report.missingReasons.join(' | '),
+      expected,
+      actual: {
+        ready: false,
+        dshClaudeReady: report.dshClaudeReady,
+        agentToolsAvailable: report.agentToolsAvailable,
+        harnesses: report.harnesses,
+      },
+      ...(options.rootDir ? { rootDir: options.rootDir } : {}),
+    })
+    return { action: 'skip', status: 'NOT_VERIFIED', evidence }
+  }
+
+  const evidence = writeProbeEvidence({
+    requirement: 'R03',
+    testId: 'MSG-03',
+    caseSlug: 'three-harness-ring-live-blocked',
+    status: 'BLOCKED',
+    mode: 'real',
+    credentialsPresent: true,
+    command,
+    versions: report.versions,
+    expected,
+    actual: {
+      ready: true,
+      dshClaudeReady: report.dshClaudeReady,
+      agentToolsAvailable: report.agentToolsAvailable,
+      harnesses: report.harnesses,
+    },
+    notes:
+      'All isolated harness preconditions are ready; live three-provider ring execution is BLOCKED pending live provider orchestration wiring once PR #30 lands on integration/m2.',
+    ...(options.rootDir ? { rootDir: options.rootDir } : {}),
+  })
+  return { action: 'skip', status: 'BLOCKED', evidence }
 }

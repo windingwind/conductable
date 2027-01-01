@@ -1,29 +1,24 @@
 /**
- * Three-harness ring orchestrator over real `@conductable/organization`, `@conductable/messaging`,
- * and `@conductable/agent-tools` (`createAgentToolsRuntime`, loopback broker, real `mcp-stdio`
- * bridge processes, and DSH native tool dispatch).
+ * Three-harness ring orchestrator over real `@conductable/session` (`createAccessService`),
+ * `@conductable/organization`, `@conductable/messaging`, and `@conductable/agent-tools`
+ * (`createAgentToolsRuntime`, loopback broker, real `mcp-stdio` bridge processes, and DSH native
+ * tool dispatch).
  *
- * Used by both deterministic ring verification (proving the full broker + MCP stdio bridge +
- * SQLite org/messaging + `replyTo` + `accepted -> delivered -> processed` ack chain with zero
- * conductor turns) and live real-model runs (DSH <-> Claude when Codex is `NOT_VERIFIED`, and
- * full DSH <-> Codex <-> Claude once `CONDUCTABLE_TEST_CODEX_HOME` is logged in).
+ * Exercises forward (`DSH -> Codex -> Claude -> DSH`) and reverse (`DSH -> Claude -> Codex -> DSH`)
+ * direct sends plus a linked `conductable_reply` for every direct send, with real `accepted ->
+ * delivered -> processed` ack transitions, host-bound sender verification, and zero ambient
+ * credentials passed to spawned MCP bridge processes.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import type {
   AccessPrincipalV1,
-  AccessServiceV1,
-  AuthorityAdapterV1,
   BoundClientV1,
-  IngressVerifierV1,
 } from '../../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
-  conductableError,
-  fail,
   ok,
-  type IdentityNamespace,
   type ResultV1,
 } from '../../../packages/api-v1/src/common/index.js'
 import type { InboxEntryV1, SendReceiptV1 } from '../../../packages/api-v1/src/messaging/index.js'
@@ -32,7 +27,6 @@ import {
   type NativeSessionId,
   type ProviderInstanceId,
   type ResolvedToolAttachmentV1,
-  type SessionClientV1,
   type SessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
 import {
@@ -50,6 +44,10 @@ import {
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../../packages/organization/src/index.js'
+import {
+  InMemoryOwnerSecretStore,
+  createAccessService,
+} from '../../../packages/session/src/index.js'
 import type { RingHopRecord, RingVerificationSummary } from './ring-preflight.js'
 
 /** One JSON-RPC stdio client connected to a real spawned `mcp-stdio-bridge` process. */
@@ -58,7 +56,7 @@ export interface SpawnedMcpBridgeClient {
   close(): Promise<void>
 }
 
-/** Assembled in-process ring environment (real SQLite org/messaging + real agent-tools broker). */
+/** Assembled in-process ring environment (real access, SQLite org/messaging, and agent-tools). */
 export interface RingEnvironment {
   readonly agentTools: AgentToolsRuntime
   readonly ownerClient: BoundClientV1
@@ -78,106 +76,19 @@ function unwrap<T>(res: ResultV1<T>, label: string): T {
   return res.value
 }
 
-function createRingAccessService(
-  ownerSecret: string,
-  authority: AuthorityAdapterV1,
-  bindOrg: (p: AccessPrincipalV1) => BoundClientV1['organization'],
-  bindMsg: (p: AccessPrincipalV1) => BoundClientV1['messaging'],
-): { readonly service: AccessServiceV1; readonly ownerPrincipal: AccessPrincipalV1 } {
-  const ingresses = new Map<string, IngressVerifierV1>()
-  const dummySession = {} as unknown as SessionClientV1
-
-  const makePrincipal = (
-    subject: AccessPrincipalV1['subject'],
-    namespace: IdentityNamespace,
-  ): AccessPrincipalV1 => {
-    const check = (): ResultV1<void> => {
-      if (subject.kind === 'participant') {
-        if (!authority.isBindingActive(subject.bindingId, subject.epoch)) {
-          return fail(conductableError('FORBIDDEN', 'endpoint binding is no longer active'))
-        }
-      }
-      return ok(undefined)
-    }
-    return {
-      subject,
-      namespace,
-      check,
-      async authorize(request) {
-        const chk = check()
-        if (!chk.ok) return chk
-        return authority.authorize(subject, request)
-      },
-      onInvalidated: (cb) =>
-        subject.kind === 'participant'
-          ? authority.onBindingInvalidated((id) => { if (id === subject.bindingId) cb() })
-          : () => {},
-    }
-  }
-
-  const ownerPrincipal = makePrincipal(
-    { kind: 'localOwner', participantId: 'owner' },
-    'owner:local' as IdentityNamespace,
-  )
-
-  const makeBoundClient = (principal: AccessPrincipalV1): BoundClientV1 => ({
-    organization: bindOrg(principal),
-    messaging: bindMsg(principal),
-    session: dummySession,
-    check: () => principal.check(),
-    onInvalidated: (cb) => principal.onInvalidated(cb),
-  })
-
-  const service: AccessServiceV1 = {
-    apiVersion: '1.0.0',
-    async authenticate(credential) {
-      if (credential.kind === 'localOwner') {
-        if (credential.secret !== ownerSecret) {
-          return fail(conductableError('FORBIDDEN', 'invalid owner secret'))
-        }
-        return ok(makeBoundClient(ownerPrincipal))
-      }
-      const verifier = ingresses.get(credential.ingressId)
-      if (!verifier) return fail(conductableError('FORBIDDEN', 'unknown ingress'))
-      const verified = await verifier.verify(credential)
-      if (!verified) return fail(conductableError('FORBIDDEN', 'credential rejected'))
-      const resolved = await authority.resolveBinding({
-        endpointRef: verified.endpointRef,
-        ...(verified.epoch !== undefined ? { expectedEpoch: verified.epoch } : {}),
-      })
-      if (!resolved.ok) return resolved
-      const b = resolved.value
-      const principal = makePrincipal(
-        {
-          kind: 'participant',
-          participantId: b.participantId,
-          endpointRef: verified.endpointRef,
-          bindingId: b.bindingId,
-          epoch: b.epoch,
-          ingressId: credential.ingressId,
-        },
-        `participant:${b.participantId}:${verified.endpointRef}` as IdentityNamespace,
-      )
-      return ok(makeBoundClient(principal))
-    },
-    register(kind, item) {
-      if (kind !== 'ingress') return () => {}
-      const verifier = item as IngressVerifierV1
-      ingresses.set(verifier.id, verifier)
-      return () => { ingresses.delete(verifier.id) }
-    },
-  }
-
-  return { service, ownerPrincipal }
-}
-
-/** Spawns a real `mcp-stdio-bridge` child process using `ResolvedToolAttachmentV1` launch config. */
+/**
+ * Spawns a real `mcp-stdio-bridge` child process with a minimal allowlisted environment
+ * (`PATH` + `attachment.launch.env` only, never ambient API keys from `process.env`).
+ */
 export function spawnRingMcpBridge(attachment: ResolvedToolAttachmentV1): SpawnedMcpBridgeClient {
   const child: ChildProcessWithoutNullStreams = spawn(
     attachment.launch.command,
     [...attachment.launch.args],
     {
-      env: { ...process.env, ...attachment.launch.env },
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        ...attachment.launch.env,
+      },
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   )
@@ -229,7 +140,7 @@ export function spawnRingMcpBridge(attachment: ResolvedToolAttachmentV1): Spawne
   }
 }
 
-/** Creates an isolated ring environment with real org/messaging SQLite DBs and `agent-tools`. */
+/** Creates an isolated ring environment with real `@conductable/session` AccessService + org/messaging + `agent-tools`. */
 export async function createRingEnvironment(sessionIds: {
   readonly dshNativeId: string
   readonly codexNativeId: string
@@ -241,21 +152,29 @@ export async function createRingEnvironment(sessionIds: {
   orgRepo.ensureDefaultPersonalOrg()
   const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
   const msgRepo = new MessagingRepository(msgDb)
-  const msgRuntime = createMessagingRuntime({
-    repository: msgRepo,
-  })
+  const msgRuntime = createMessagingRuntime({ repository: msgRepo })
 
   const ownerSecret = randomBytes(24).toString('hex')
-  const { service: access, ownerPrincipal } = createRingAccessService(
-    ownerSecret,
-    orgRuntime.authority,
-    (p) => orgRuntime.viewProvider.open(p),
-    (p) => msgRuntime.viewProvider.open(p),
-  )
+  const access = createAccessService({
+    ownerSecretStore: new InMemoryOwnerSecretStore(ownerSecret),
+  })
+
+  let ownerPrincipal: AccessPrincipalV1 | undefined
+  const disposeAuthority = access.register('authority', orgRuntime.authority)
+  const disposeOrgView = access.register('view', {
+    kind: 'organization',
+    open(principal) {
+      if (principal.subject.kind === 'localOwner') ownerPrincipal = principal
+      return orgRuntime.viewProvider.open(principal)
+    },
+  })
+  const disposeMsgView = access.register('view', msgRuntime.viewProvider)
+
   const ownerClient = unwrap(
     await access.authenticate({ kind: 'localOwner', secret: ownerSecret }),
     'owner auth',
   )
+  if (!ownerPrincipal) throw new Error('Expected localOwner principal from createAccessService')
 
   const agentTools = await createAgentToolsRuntime({
     getAccess: () => access,
@@ -271,8 +190,8 @@ export async function createRingEnvironment(sessionIds: {
       return ok({ bindingId: res.value.bindingId, epoch: res.value.epoch })
     },
   })
-  const d1 = access.register('ingress', agentTools.mcpIngress)
-  const d2 = access.register('ingress', agentTools.dshIngress)
+  const disposeMcp = access.register('ingress', agentTools.mcpIngress)
+  const disposeDsh = access.register('ingress', agentTools.dshIngress)
 
   unwrap(
     await ownerClient.organization.command('commit', {
@@ -349,8 +268,12 @@ export async function createRingEnvironment(sessionIds: {
     getDeliveryState: (deliveryId) => msgRepo.deliveryStatus(deliveryId)?.state,
     drainOutboxOnce: async () => { await msgRuntime.worker.processOnce() },
     async close() {
-      d1()
-      d2()
+      disposeMcp()
+      disposeDsh()
+      disposeMsgView()
+      disposeOrgView()
+      disposeAuthority()
+      access.dispose()
       await agentTools.close()
       msgDb.close()
       orgDb.close()
@@ -359,9 +282,10 @@ export async function createRingEnvironment(sessionIds: {
 }
 
 /**
- * Executes the full forward (`DSH -> Codex -> Claude -> DSH`) and reverse
- * (`DSH -> Claude -> Codex -> DSH`) three-harness ring deterministically over real
- * `@conductable/agent-tools` (`mcp-stdio` bridges + DSH native tool dispatch) with zero conductor turns.
+ * Executes forward (`DSH -> Codex -> Claude -> DSH`) and reverse (`DSH -> Claude -> Codex -> DSH`)
+ * three-harness rings deterministically over real `createAccessService` + `@conductable/agent-tools`
+ * (`mcp-stdio` bridges + DSH native tool dispatch), with a linked `conductable_reply` for every
+ * direct send and zero conductor turns.
  */
 export async function runDeterministicThreeHarnessRing(): Promise<{
   readonly summary: RingVerificationSummary
@@ -376,9 +300,7 @@ export async function runDeterministicThreeHarnessRing(): Promise<{
   const claudeMcp = spawnRingMcpBridge(env.claudeAttachment)
   const dshCtx = { agent: { id: env.dshSessionRef.nativeId } }
 
-  const forwardHops: RingHopRecord[] = []
-  const reverseHops: RingHopRecord[] = []
-
+  let seq = 0
   const runHop = async (
     direction: 'forward' | 'reverse',
     from: 'dsh' | 'codex' | 'claude',
@@ -386,16 +308,14 @@ export async function runDeterministicThreeHarnessRing(): Promise<{
     replyTo: string | null,
     text: string,
   ): Promise<RingHopRecord> => {
+    seq += 1
+    const kind: 'send' | 'reply' = replyTo ? 'reply' : 'send'
     const toolName = replyTo ? 'conductable_reply' : 'conductable_send'
+    const reqId = `ring-${seq}-${direction}-${kind}-${from}-${to}`
     const args = replyTo
-      ? {
-          requestId: `ring-${direction}-${from}-${to}`,
-          replyTo,
-          content: [{ kind: 'text', text }],
-          delivery: 'inbox',
-        }
+      ? { requestId: reqId, replyTo, content: [{ kind: 'text', text }], delivery: 'inbox' }
       : {
-          requestId: `ring-${direction}-${from}-${to}`,
+          requestId: reqId,
           to: `p_${to}`,
           scopeId: DEFAULT_PERSONAL_SCOPE_ID,
           kind: 'direct',
@@ -433,7 +353,7 @@ export async function runDeterministicThreeHarnessRing(): Promise<{
       throw new Error(`Expected replyTo=${replyTo}, got ${String(entry.message.replyTo)}`)
     }
 
-    const ackArgs = { requestId: `ack-${direction}-${from}-${to}`, deliveryId: receipt.deliveryId }
+    const ackArgs = { requestId: `ack-${seq}-${direction}-${to}`, deliveryId: receipt.deliveryId }
     const ackRes =
       to === 'dsh'
         ? await env.agentTools.invokeDshNativeTool(dshCtx, 'conductable_ack', ackArgs)
@@ -445,6 +365,7 @@ export async function runDeterministicThreeHarnessRing(): Promise<{
 
     return {
       direction,
+      kind,
       from,
       to,
       messageId: receipt.messageId,
@@ -455,24 +376,28 @@ export async function runDeterministicThreeHarnessRing(): Promise<{
   }
 
   try {
-    // Forward ring: DSH -> Codex -> Claude -> DSH (direct sends + verified replyTo replies)
+    // Forward ring: DSH -> Codex -> Claude -> DSH, with a linked reply for every direct send.
     const f1 = await runHop('forward', 'dsh', 'codex', null, 'ring-forward-1')
     const f2 = await runHop('forward', 'codex', 'claude', null, 'ring-forward-2')
     const f3 = await runHop('forward', 'claude', 'dsh', null, 'ring-forward-3')
-    const fReply = await runHop('forward', 'codex', 'dsh', f1.messageId, 'ring-forward-reply')
-    forwardHops.push(f1, f2, f3, fReply)
+    const fr1 = await runHop('forward', 'codex', 'dsh', f1.messageId, 'ring-forward-reply-1')
+    const fr2 = await runHop('forward', 'claude', 'codex', f2.messageId, 'ring-forward-reply-2')
+    const fr3 = await runHop('forward', 'dsh', 'claude', f3.messageId, 'ring-forward-reply-3')
 
-    // Reverse ring: DSH -> Claude -> Codex -> DSH (direct sends + verified replyTo replies)
+    // Reverse ring: DSH -> Claude -> Codex -> DSH, with a linked reply for every direct send.
     const r1 = await runHop('reverse', 'dsh', 'claude', null, 'ring-reverse-1')
     const r2 = await runHop('reverse', 'claude', 'codex', null, 'ring-reverse-2')
     const r3 = await runHop('reverse', 'codex', 'dsh', null, 'ring-reverse-3')
-    const rReply = await runHop('reverse', 'claude', 'dsh', r1.messageId, 'ring-reverse-reply')
-    reverseHops.push(r1, r2, r3, rReply)
+    const rr1 = await runHop('reverse', 'claude', 'dsh', r1.messageId, 'ring-reverse-reply-1')
+    const rr2 = await runHop('reverse', 'codex', 'claude', r2.messageId, 'ring-reverse-reply-2')
+    const rr3 = await runHop('reverse', 'dsh', 'codex', r3.messageId, 'ring-reverse-reply-3')
 
     return {
       summary: {
-        forwardHops,
-        reverseHops,
+        forwardSends: [f1, f2, f3],
+        forwardReplies: [fr1, fr2, fr3],
+        reverseSends: [r1, r2, r3],
+        reverseReplies: [rr1, rr2, rr3],
         conductorTurns: 0,
         models: [
           { provider: 'dsh', modelId: 'scripted-ring', kind: 'scripted' },
