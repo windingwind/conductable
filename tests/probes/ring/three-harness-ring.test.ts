@@ -51,15 +51,13 @@ describe('MSG-03 (R03): three-harness ring preflight, isolation, and determinist
 
     const { summary, secretsToRedact } = await runDeterministicThreeHarnessRing()
     expect(summary.conductorTurns).toBe(0)
-    expect(summary.forwardHops).toHaveLength(3)
-    expect(summary.reverseHops).toHaveLength(3)
+    expect(summary.forwardHops).toHaveLength(4)
+    expect(summary.reverseHops).toHaveLength(4)
     for (const hop of [...summary.forwardHops, ...summary.reverseHops]) {
       expect(hop.observedStates).toEqual(['accepted', 'delivered', 'processed'])
     }
-    expect(summary.forwardHops[1]?.replyTo).toBe(summary.forwardHops[0]?.messageId)
-    expect(summary.forwardHops[2]?.replyTo).toBe(summary.forwardHops[1]?.messageId)
-    expect(summary.reverseHops[1]?.replyTo).toBe(summary.reverseHops[0]?.messageId)
-    expect(summary.reverseHops[2]?.replyTo).toBe(summary.reverseHops[1]?.messageId)
+    expect(summary.forwardHops[3]?.replyTo).toBe(summary.forwardHops[0]?.messageId)
+    expect(summary.reverseHops[3]?.replyTo).toBe(summary.reverseHops[0]?.messageId)
 
     const written = writeProbeEvidence({
       requirement: 'R03',

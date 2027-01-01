@@ -12,10 +12,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import type {
-  AccessClientV1,
   AccessPrincipalV1,
   AccessServiceV1,
   AuthorityAdapterV1,
+  BoundClientV1,
   IngressVerifierV1,
 } from '../../../packages/api-v1/src/access/index.js'
 import {
@@ -61,7 +61,7 @@ export interface SpawnedMcpBridgeClient {
 /** Assembled in-process ring environment (real SQLite org/messaging + real agent-tools broker). */
 export interface RingEnvironment {
   readonly agentTools: AgentToolsRuntime
-  readonly ownerClient: AccessClientV1
+  readonly ownerClient: BoundClientV1
   readonly dshSessionRef: SessionRef
   readonly codexSessionRef: SessionRef
   readonly claudeSessionRef: SessionRef
@@ -81,9 +81,9 @@ function unwrap<T>(res: ResultV1<T>, label: string): T {
 function createRingAccessService(
   ownerSecret: string,
   authority: AuthorityAdapterV1,
-  bindOrg: (p: AccessPrincipalV1) => AccessClientV1['organization'],
-  bindMsg: (p: AccessPrincipalV1) => AccessClientV1['messaging'],
-): AccessServiceV1 {
+  bindOrg: (p: AccessPrincipalV1) => BoundClientV1['organization'],
+  bindMsg: (p: AccessPrincipalV1) => BoundClientV1['messaging'],
+): { readonly service: AccessServiceV1; readonly ownerPrincipal: AccessPrincipalV1 } {
   const ingresses = new Map<string, IngressVerifierV1>()
   const dummySession = {} as unknown as SessionClientV1
 
@@ -115,23 +115,27 @@ function createRingAccessService(
     }
   }
 
-  return {
+  const ownerPrincipal = makePrincipal(
+    { kind: 'localOwner', participantId: 'owner' },
+    'owner:local' as IdentityNamespace,
+  )
+
+  const makeBoundClient = (principal: AccessPrincipalV1): BoundClientV1 => ({
+    organization: bindOrg(principal),
+    messaging: bindMsg(principal),
+    session: dummySession,
+    check: () => principal.check(),
+    onInvalidated: (cb) => principal.onInvalidated(cb),
+  })
+
+  const service: AccessServiceV1 = {
+    apiVersion: '1.0.0',
     async authenticate(credential) {
       if (credential.kind === 'localOwner') {
         if (credential.secret !== ownerSecret) {
           return fail(conductableError('FORBIDDEN', 'invalid owner secret'))
         }
-        const principal = makePrincipal(
-          { kind: 'localOwner', participantId: 'owner' },
-          'owner:local' as IdentityNamespace,
-        )
-        return ok({
-          principal,
-          organization: bindOrg(principal),
-          messaging: bindMsg(principal),
-          session: dummySession,
-          dispose: () => {},
-        })
+        return ok(makeBoundClient(ownerPrincipal))
       }
       const verifier = ingresses.get(credential.ingressId)
       if (!verifier) return fail(conductableError('FORBIDDEN', 'unknown ingress'))
@@ -139,7 +143,7 @@ function createRingAccessService(
       if (!verified) return fail(conductableError('FORBIDDEN', 'credential rejected'))
       const resolved = await authority.resolveBinding({
         endpointRef: verified.endpointRef,
-        ...(verified.expectedEpoch !== undefined ? { expectedEpoch: verified.expectedEpoch } : {}),
+        ...(verified.epoch !== undefined ? { expectedEpoch: verified.epoch } : {}),
       })
       if (!resolved.ok) return resolved
       const b = resolved.value
@@ -147,19 +151,14 @@ function createRingAccessService(
         {
           kind: 'participant',
           participantId: b.participantId,
-          endpointRef: b.endpointRef,
+          endpointRef: verified.endpointRef,
           bindingId: b.bindingId,
           epoch: b.epoch,
+          ingressId: credential.ingressId,
         },
-        `participant:${b.participantId}:${b.endpointRef}` as IdentityNamespace,
+        `participant:${b.participantId}:${verified.endpointRef}` as IdentityNamespace,
       )
-      return ok({
-        principal,
-        organization: bindOrg(principal),
-        messaging: bindMsg(principal),
-        session: dummySession,
-        dispose: () => {},
-      })
+      return ok(makeBoundClient(principal))
     },
     register(kind, item) {
       if (kind !== 'ingress') return () => {}
@@ -168,6 +167,8 @@ function createRingAccessService(
       return () => { ingresses.delete(verifier.id) }
     },
   }
+
+  return { service, ownerPrincipal }
 }
 
 /** Spawns a real `mcp-stdio-bridge` child process using `ResolvedToolAttachmentV1` launch config. */
@@ -242,19 +243,10 @@ export async function createRingEnvironment(sessionIds: {
   const msgRepo = new MessagingRepository(msgDb)
   const msgRuntime = createMessagingRuntime({
     repository: msgRepo,
-    getAuthority: () => orgRuntime.authority,
-    resolveBindingEndpoints: async (participantId) => {
-      const bindings = orgRepo.listBindings({ participantId, status: 'active' })
-      return bindings.map((b) => ({
-        endpointRef: b.endpointRef,
-        primary: b.primary,
-        epoch: b.epoch,
-      }))
-    },
   })
 
   const ownerSecret = randomBytes(24).toString('hex')
-  const access = createRingAccessService(
+  const { service: access, ownerPrincipal } = createRingAccessService(
     ownerSecret,
     orgRuntime.authority,
     (p) => orgRuntime.viewProvider.open(p),
@@ -312,28 +304,28 @@ export async function createRingEnvironment(sessionIds: {
   )
 
   const codexRef = unwrap(
-    await agentTools.attachments.issueAttachmentRef(ownerClient.principal, { participantId: 'p_codex' }),
+    await agentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_codex' }),
     'issue codex ref',
   )
   const codexAttachment = await agentTools.attachments.resolver.resolve({
     kind: 'attachmentRef',
     attachmentRef: codexRef,
-    requester: ownerClient.principal.namespace,
+    requester: ownerPrincipal.namespace,
   })
   if (!codexAttachment) throw new Error('expected codex ResolvedToolAttachmentV1')
-  await agentTools.attachments.resolver.confirm(codexRef, codexSessionRef, ownerClient.principal.namespace)
+  await agentTools.attachments.resolver.confirm(codexRef, codexSessionRef, ownerPrincipal.namespace)
 
   const claudeRef = unwrap(
-    await agentTools.attachments.issueAttachmentRef(ownerClient.principal, { participantId: 'p_claude' }),
+    await agentTools.attachments.issueAttachmentRef(ownerPrincipal, { participantId: 'p_claude' }),
     'issue claude ref',
   )
   const claudeAttachment = await agentTools.attachments.resolver.resolve({
     kind: 'attachmentRef',
     attachmentRef: claudeRef,
-    requester: ownerClient.principal.namespace,
+    requester: ownerPrincipal.namespace,
   })
   if (!claudeAttachment) throw new Error('expected claude ResolvedToolAttachmentV1')
-  await agentTools.attachments.resolver.confirm(claudeRef, claudeSessionRef, ownerClient.principal.namespace)
+  await agentTools.attachments.resolver.confirm(claudeRef, claudeSessionRef, ownerPrincipal.namespace)
 
   const codexToken = codexAttachment.launch.env['CONDUCTABLE_BINDING_TOKEN'] ?? ''
   const claudeToken = claudeAttachment.launch.env['CONDUCTABLE_BINDING_TOKEN'] ?? ''
@@ -463,17 +455,19 @@ export async function runDeterministicThreeHarnessRing(): Promise<{
   }
 
   try {
-    // Forward ring: DSH -> Codex -> Claude -> DSH
+    // Forward ring: DSH -> Codex -> Claude -> DSH (direct sends + verified replyTo replies)
     const f1 = await runHop('forward', 'dsh', 'codex', null, 'ring-forward-1')
-    const f2 = await runHop('forward', 'codex', 'claude', f1.messageId, 'ring-forward-2')
-    const f3 = await runHop('forward', 'claude', 'dsh', f2.messageId, 'ring-forward-3')
-    forwardHops.push(f1, f2, f3)
+    const f2 = await runHop('forward', 'codex', 'claude', null, 'ring-forward-2')
+    const f3 = await runHop('forward', 'claude', 'dsh', null, 'ring-forward-3')
+    const fReply = await runHop('forward', 'codex', 'dsh', f1.messageId, 'ring-forward-reply')
+    forwardHops.push(f1, f2, f3, fReply)
 
-    // Reverse ring: DSH -> Claude -> Codex -> DSH
+    // Reverse ring: DSH -> Claude -> Codex -> DSH (direct sends + verified replyTo replies)
     const r1 = await runHop('reverse', 'dsh', 'claude', null, 'ring-reverse-1')
-    const r2 = await runHop('reverse', 'claude', 'codex', r1.messageId, 'ring-reverse-2')
-    const r3 = await runHop('reverse', 'codex', 'dsh', r2.messageId, 'ring-reverse-3')
-    reverseHops.push(r1, r2, r3)
+    const r2 = await runHop('reverse', 'claude', 'codex', null, 'ring-reverse-2')
+    const r3 = await runHop('reverse', 'codex', 'dsh', null, 'ring-reverse-3')
+    const rReply = await runHop('reverse', 'claude', 'dsh', r1.messageId, 'ring-reverse-reply')
+    reverseHops.push(r1, r2, r3, rReply)
 
     return {
       summary: {
