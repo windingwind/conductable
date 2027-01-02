@@ -454,6 +454,7 @@ async function runBoot2(ctx, mods, env) {
   let stack = null
   let boot2DeliverCalls = 0
   let conductorSubscribeCalls = 0
+  let outboxStatusAtConductorSubscribe = null
   const reconciledIds = []
   let releaseDiscover = null
   const discoverGate = new Promise((resolve) => {
@@ -503,6 +504,8 @@ async function runBoot2(ctx, mods, env) {
               coordination: {
                 subscribeDecisions() {
                   conductorSubscribeCalls += 1
+                  outboxStatusAtConductorSubscribe =
+                    stack?.observer?.snapshot().stages.find((s) => s.stage === 'outbox')?.status ?? null
                   return () => {}
                 },
               },
@@ -670,7 +673,9 @@ async function runBoot2(ctx, mods, env) {
     const automationStage = snapshot.stages.find((s) => s.stage === 'automation')
     const allStagesReady = snapshot.stages.length === 6 && snapshot.stages.every((s) => s.status === 'ready')
     const conductorStartedAfterStage5 =
-      conductorSubscribesDuringStage4 === 0 && conductorSubscribeCalls === 1
+      conductorSubscribesDuringStage4 === 0 &&
+      conductorSubscribeCalls === 1 &&
+      outboxStatusAtConductorSubscribe === 'ready'
     const outboxBarrierVerified =
       strictOrder &&
       allStagesReady &&
@@ -716,6 +721,7 @@ async function runBoot2(ctx, mods, env) {
       stage5BeforeStage4Release,
       stage6BeforeStage4Release,
       conductorSubscribeCalls,
+      outboxStatusAtConductorSubscribe,
       conductorStartedAfterStage5,
       productionCoordinationAutomationGated: strictOrder && allStagesReady && conductorStartedAfterStage5,
       zeroTestRegisteredGateOwners: true,

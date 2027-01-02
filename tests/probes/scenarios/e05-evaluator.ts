@@ -50,6 +50,7 @@ export interface DshHostRecoveryResult {
   readonly stage5BeforeStage4Release: string | null
   readonly stage6BeforeStage4Release: string | null
   readonly conductorSubscribeCalls: number
+  readonly outboxStatusAtConductorSubscribe: string | null
   readonly conductorStartedAfterStage5: boolean
   readonly productionCoordinationAutomationGated: boolean
   readonly zeroTestRegisteredGateOwners: boolean
@@ -187,6 +188,17 @@ export function evaluateE05LiveOutcome(obs: E05LiveObservation): E05EvaluationRe
   if (!obs.dsh.outboxBarrierVerified) {
     failures.push('Stage 5 outbox barrier or Stage 6 automation gating failed')
   }
+  const productionGatingVerified =
+    obs.dsh.productionCoordinationAutomationGated === true &&
+    obs.dsh.zeroTestRegisteredGateOwners === true &&
+    obs.dsh.conductorSubscribeCalls === 1 &&
+    obs.dsh.conductorStartedAfterStage5 === true &&
+    obs.dsh.outboxStatusAtConductorSubscribe === 'ready'
+  if (!productionGatingVerified) {
+    failures.push(
+      `production Stage 5/6 gating incomplete (gated=${String(obs.dsh.productionCoordinationAutomationGated)}, zeroTestOwners=${String(obs.dsh.zeroTestRegisteredGateOwners)}, conductorSubscribes=${obs.dsh.conductorSubscribeCalls}, outboxAtSubscribe=${String(obs.dsh.outboxStatusAtConductorSubscribe)})`,
+    )
+  }
 
   const codexStaleCodesValid =
     obs.codex.staleRespondErrorCode !== null &&
@@ -259,7 +271,18 @@ export function evaluateE05LiveOutcome(obs: E05LiveObservation): E05EvaluationRe
 
   const rec01ComponentActual: Record<string, unknown> = {
     observedOrder: [...obs.dsh.observedOrder],
+    orderMatches,
     strictOrder: obs.dsh.strictOrder,
+    identityRecovered: obs.dsh.identityRecovered,
+    bindingEpochVerified: obs.dsh.bindingEpochVerified,
+    grantVerified: obs.dsh.grantVerified,
+    identityFullyRecovered,
+    deliveryStateBeforeReconcile: obs.dsh.deliveryStateBeforeReconcile,
+    deliveryStateAfterReconcile: obs.dsh.deliveryStateAfterReconcile,
+    recipientInboxRecovered: obs.dsh.recipientInboxRecovered,
+    inboxRecovered,
+    dshSendEffects: obs.dsh.dshSendEffects,
+    msgDeliverEffects: obs.dsh.msgDeliverEffects,
     boot1Generation: obs.dsh.boot1Generation,
     boot2Generation: obs.dsh.boot2Generation,
     generationFenced,
@@ -276,6 +299,7 @@ export function evaluateE05LiveOutcome(obs: E05LiveObservation): E05EvaluationRe
     stage5BeforeStage4Release: obs.dsh.stage5BeforeStage4Release,
     stage6BeforeStage4Release: obs.dsh.stage6BeforeStage4Release,
     conductorSubscribeCalls: obs.dsh.conductorSubscribeCalls,
+    outboxStatusAtConductorSubscribe: obs.dsh.outboxStatusAtConductorSubscribe,
     conductorStartedAfterStage5: obs.dsh.conductorStartedAfterStage5,
     productionCoordinationAutomationGated: obs.dsh.productionCoordinationAutomationGated,
     zeroTestRegisteredGateOwners: obs.dsh.zeroTestRegisteredGateOwners,
@@ -322,15 +346,30 @@ export function evaluateRec01Status(
   dshModelId: string | null | undefined,
 ): { readonly status: EvidenceStatus; readonly failedChecks: readonly string[] } {
   const failedChecks: string[] = []
-  if (rec01Actual['strictOrder'] !== true) failedChecks.push('spec p.32 order')
+  if (rec01Actual['orderMatches'] !== true || rec01Actual['strictOrder'] !== true) {
+    failedChecks.push('exact spec p.32 order')
+  }
+  if (rec01Actual['identityFullyRecovered'] !== true) {
+    failedChecks.push('identity/binding-epoch/grant recovery')
+  }
+  if (rec01Actual['inboxRecovered'] !== true) {
+    failedChecks.push('IN_DOUBT inbox recovery')
+  }
+  if (rec01Actual['dshSendEffects'] !== 1 || rec01Actual['msgDeliverEffects'] !== 1) {
+    failedChecks.push('exact single Boot 1 send and messaging effects')
+  }
   if (rec01Actual['generationFenced'] !== true) failedChecks.push('generation fencing')
   if (rec01Actual['staleApprovalRejected'] !== true) failedChecks.push('stale-approval rejection')
   if (rec01Actual['outboxBarrierVerified'] !== true) failedChecks.push('Stage 5 outbox barrier')
   if (rec01Actual['gatedSideEffects'] !== 0) failedChecks.push('zero gated side effects')
   if (rec01Actual['boot2DeliverCalls'] !== 0) failedChecks.push('zero Boot 2 blind resends')
   if (rec01Actual['exactSingleReconcile'] !== true) failedChecks.push('exact single IN_DOUBT reconcile')
-  if (rec01Actual['conductorStartedAfterStage5'] !== true) {
-    failedChecks.push('production conductor runtime.start() after Stage 5')
+  if (
+    rec01Actual['conductorSubscribeCalls'] !== 1 ||
+    rec01Actual['conductorStartedAfterStage5'] !== true ||
+    rec01Actual['outboxStatusAtConductorSubscribe'] !== 'ready'
+  ) {
+    failedChecks.push('production conductor runtime.start() after Stage 5 ready')
   }
   if (rec01Actual['productionCoordinationAutomationGated'] !== true) {
     failedChecks.push('production Stage 5/6 gating')

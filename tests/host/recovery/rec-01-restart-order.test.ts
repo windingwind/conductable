@@ -20,6 +20,7 @@ import {
 } from '../../integration/support/index.js'
 import { writeProbeEvidence } from '../../probes/support/index.js'
 import { RECOVERY_PLUGIN_PATHS, waitForRecoveryEvent } from './recovery-support.js'
+import { runStartupGatesSuite } from './rec-startup-gates-runner.js'
 
 const RESTART_DRIVER = resolve(import.meta.dirname, 'rec-01-restart-order-driver.mjs')
 
@@ -202,6 +203,12 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
     expect(summary?.sideEffects).toBe(1)
     expect(summary?.gatedSideEffects).toBe(0)
 
+    // Execute all ADR-0012 §4.6 startup-gate barrier, revocation, degraded-provider, and
+    // Stage 1/2 fail-closed negative controls in the same run before emitting full REC-01 PASS.
+    const gatesHost = await createIsolatedDshHost({ prefix: 'rec-01-order-gates', profile: 'web' })
+    hosts.push(gatesHost)
+    const { summary: startupGates, events: gatesEvents } = await runStartupGatesSuite(gatesHost)
+
     const evidence = writeProbeEvidence({
       requirement: 'R08',
       testId: 'REC-01',
@@ -224,13 +231,13 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
         gatedSideEffects: 0,
         pendingRequests: 0,
       },
-      actual: summary,
+      actual: { ...summary, startupGates },
       sideEffects: { sideEffects: summary?.sideEffects, gatedSideEffects: summary?.gatedSideEffects },
-      trace: [...boot1Events, ...boot2Events],
+      trace: [...boot1Events, ...boot2Events, ...gatesEvents],
       notes:
-        'Full real-DSH-host Boot 1 -> restart -> Boot 2 recovery passed with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners, verified backup integrity + seeded rows, persisted generation advancement, restored Stage 5 messaging + coordination barriers, and production conductor runtime.start() subscription).',
+        'Full real-DSH-host Boot 1 -> restart -> Boot 2 recovery AND ADR-0012 §4.6 startup-gate barrier/revocation/degraded/fail-closed controls passed in one run with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners).',
     })
     expect(evidence.manifest.mode).toBe('scripted')
     expect(evidence.manifest.status).toBe('PASS')
-  }, 90_000)
+  }, 120_000)
 })

@@ -68,6 +68,7 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
       stage5BeforeStage4Release: 'pending',
       stage6BeforeStage4Release: 'pending',
       conductorSubscribeCalls: 1,
+      outboxStatusAtConductorSubscribe: 'ready',
       conductorStartedAfterStage5: true,
       productionCoordinationAutomationGated: true,
       zeroTestRegisteredGateOwners: true,
@@ -130,32 +131,29 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     expect(passEval.rec01ComponentActual['zeroTestRegisteredGateOwners']).toBe(true)
     expect(evaluateRec01Status(passEval.rec01ComponentActual, base.dsh.modelId).status).toBe('PASS')
 
-    // REC-01 negative controls: blind resend (boot2DeliverCalls=1), unchanged generation,
-    // unrelated stale error code (UNAVAILABLE), missing conductor start, and missing model.
-    const blindResendEval = evaluateE05LiveOutcome({
-      ...base,
-      dsh: { ...base.dsh, boot2DeliverCalls: 1 },
-    })
-    expect(blindResendEval.status).toBe('FAIL')
-    expect(evaluateRec01Status(blindResendEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
-
-    const unchangedGenEval = evaluateE05LiveOutcome({
-      ...base,
-      dsh: { ...base.dsh, boot2Generation: base.dsh.boot1Generation },
-    })
-    expect(evaluateRec01Status(unchangedGenEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
-
-    const unavailableErrEval = evaluateE05LiveOutcome({
-      ...base,
-      dsh: { ...base.dsh, staleApprovalErrorCode: 'UNAVAILABLE' },
-    })
-    expect(evaluateRec01Status(unavailableErrEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
-
-    const noConductorStartEval = evaluateE05LiveOutcome({
-      ...base,
-      dsh: { ...base.dsh, conductorStartedAfterStage5: false, conductorSubscribeCalls: 0 },
-    })
-    expect(evaluateRec01Status(noConductorStartEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
+    // Shared E05 + REC-01 negative controls: every single DSH recovery/gating mutation must fail BOTH verdicts.
+    const dshMutations: Array<{ label: string; patch: Partial<E05LiveObservation['dsh']> }> = [
+      { label: 'blind resend', patch: { boot2DeliverCalls: 1 } },
+      { label: 'unchanged generation', patch: { boot2Generation: base.dsh.boot1Generation } },
+      { label: 'unrelated stale code', patch: { staleApprovalErrorCode: 'UNAVAILABLE' } },
+      { label: 'missing conductor start', patch: { conductorStartedAfterStage5: false, conductorSubscribeCalls: 0 } },
+      { label: 'conductor subscribed during Stage 5', patch: { outboxStatusAtConductorSubscribe: 'running' } },
+      { label: 'production gating false', patch: { productionCoordinationAutomationGated: false } },
+      { label: 'reversed stage order', patch: { observedOrder: [...EXPECTED_SPEC_P32_ORDER].toReversed() } },
+      { label: 'recipient inbox missing', patch: { recipientInboxRecovered: false } },
+      { label: 'duplicate msg deliver effect', patch: { msgDeliverEffects: 2 } },
+      { label: 'grant unverified', patch: { grantVerified: false } },
+      { label: 'binding epoch unverified', patch: { bindingEpochVerified: false } },
+      { label: 'delivery not IN_DOUBT before reconcile', patch: { deliveryStateBeforeReconcile: 'accepted' } },
+    ]
+    for (const { label, patch } of dshMutations) {
+      const mutated = evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, ...patch } })
+      expect(mutated.status, `E05 must FAIL on ${label}`).toBe('FAIL')
+      expect(
+        evaluateRec01Status(mutated.rec01ComponentActual, base.dsh.modelId).status,
+        `REC-01 must FAIL on ${label}`,
+      ).toBe('FAIL')
+    }
 
     expect(evaluateRec01Status(passEval.rec01ComponentActual, null).status).toBe('NOT_VERIFIED')
 
@@ -352,7 +350,7 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     expect(res.e05Manifest.status).toBe('PASS')
     expect(res.e05Manifest.mode).toBe('real')
     expect(res.releaseGateEligible).toBe(true)
-    expect(res.rec01Manifest?.status).toBe('PASS')
+    expect(res.rec01Manifest?.status).toBe('NOT_VERIFIED')
     expect(res.rec01Manifest?.mode).toBe('real')
   }, 360_000)
 })

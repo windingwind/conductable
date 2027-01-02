@@ -263,7 +263,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     })
     const rec01Written = writeProbeEvidence({
       requirement: 'R08',
-      testId: 'REC-01',
+      testId: 'REC-01-LIVE',
       status: 'NOT_VERIFIED',
       mode: 'real',
       credentialsPresent: false,
@@ -316,7 +316,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     })
     const rec01Written = writeProbeEvidence({
       requirement: 'R08',
-      testId: 'REC-01',
+      testId: 'REC-01-LIVE',
       status: 'NOT_VERIFIED',
       mode: 'real',
       credentialsPresent: false,
@@ -419,23 +419,26 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     caseSlug: 'e05-live-three-harness',
   })
 
-  // Derive REC-01 status strictly from real Boot 2 production gate observations
-  // (@conductable/session, @conductable/organization, @conductable/messaging,
-  // @conductable/coordination, and @conductable/conductor with zero test-registered Stage 5/6 owners).
-  const { status: rec01Status, failedChecks: recFailedChecks } = evaluateRec01Status(
+  // Derive live Boot 2 REC-01 component status strictly from real Boot 2 observations.
+  // Live E05 does not run the ADR-0012 §4.6 held-coordination/revocation/Stage-1-2-fail-closed
+  // negative controls (those are executed together with Boot 1 -> Boot 2 by
+  // tests/host/recovery/rec-01-restart-order.test.ts), so emit under `REC-01-LIVE` and keep
+  // status `NOT_VERIFIED` for those unobserved controls (or `FAIL` if any live check fails).
+  const { status: liveBoot2EvalStatus, failedChecks: recFailedChecks } = evaluateRec01Status(
     evaluated.rec01ComponentActual,
     dshRun.result.modelId,
   )
+  const rec01Status: EvidenceStatus = liveBoot2EvalStatus === 'FAIL' ? 'FAIL' : 'NOT_VERIFIED'
   const rec01Notes =
-    rec01Status === 'PASS'
-      ? 'Real DSH host Boot 1 -> restart -> Boot 2 REC-01 passed with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners, production conductor runtime.start() observed, zero Boot 2 blind resends).'
-      : recFailedChecks.length > 0
-        ? `Real DSH host Boot 1 -> Boot 2 REC-01 failures (${recFailedChecks.join(', ')}).`
-        : 'Real DSH model ID missing from Boot 2 summary; REC-01 stays NOT_VERIFIED.'
+    recFailedChecks.length > 0
+      ? `Real DSH host Boot 1 -> Boot 2 REC-01-LIVE failures (${recFailedChecks.join(', ')}).`
+      : liveBoot2EvalStatus === 'PASS'
+        ? 'Real DSH host live Boot 1 -> Boot 2 checks passed (all 6 stages ready, production conductor runtime.start() after Stage 5 ready, generation fencing, zero Boot 2 blind resends); recorded as REC-01-LIVE NOT_VERIFIED because ADR-0012 §4.6 held-coordination/revocation/Stage-1-2-fail-closed controls are verified by tests/host/recovery/rec-01-restart-order.test.ts.'
+        : 'Real DSH model ID missing from Boot 2 summary; REC-01-LIVE stays NOT_VERIFIED.'
 
   const rec01Written: WrittenProbeEvidence = writeProbeEvidence({
     requirement: 'R08',
-    testId: 'REC-01',
+    testId: 'REC-01-LIVE',
     status: rec01Status,
     mode: 'real',
     credentialsPresent: true,

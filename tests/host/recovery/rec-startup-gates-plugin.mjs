@@ -26,9 +26,10 @@
  *   5. `fail-closed`: (a) real Stage 1 failure via `PRAGMA user_version = 999` messaging DB
  *      keeps Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` + `messaging` +
  *      `coordination` + `conductor` without `organization`) keeps Stages 2–6 `pending` with
- *      0 drains and 0 conductor subscriptions; (c) Stage 2 authority-load failure after Stage 1
- *      succeeds keeps Stage 1 `ready`, Stage 2 `failed`, and Stages 3–6 `pending` with 0 drains
- *      and 0 conductor subscriptions.
+ *      0 drains and 0 conductor subscriptions; (c) simulated Stage 2 reporter failure after
+ *      Stage 1 succeeds (with a real due wake queued and routable transport registered) keeps
+ *      Stage 1 `ready`, Stage 2 `failed`, Stages 3–6 `pending`, the wake `accepted` with 0
+ *      deliveries, and 0 conductor subscriptions.
  */
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -879,12 +880,19 @@ async function runFailClosedCases(ctx, mods) {
     await fork2.dispose()
   }
 
-  // Case C: Stage 2 authority-load failure WITH Stage 2 owner present after Stage 1 succeeds.
-  // Stage 1 reaches `ready`, Stage 2 fails closed (`failed`), Stages 3–6 stay `pending`,
-  // with 0 deliveries and 0 conductor subscriptions.
+  // Case C: Simulated Stage 2 reporter failure after Stage 1 succeeds, with a real due wake
+  // queued and a routable transport registered. (Production `@conductable/organization` currently
+  // loads SQLite/default org during Stage 1 and has no fallible Stage 2 authority-load hook, so
+  // this tests the downstream fail-closed contract via a simulated Stage 2 reporter failure.)
+  // Asserts Stage 1 `ready`, Stage 2 `failed`, Stages 3–6 `pending`, the queued wake remains
+  // `accepted` with 0 deliveries, and 0 conductor subscriptions.
   let captured3 = null
   let deliveredAfterStage2Fail = 0
   let conductorSubscribesAfterStage2Fail = 0
+  let triggerStage2Fail = null
+  const stage2FailGate = new Promise((resolve) => {
+    triggerStage2Fail = resolve
+  })
   const fork3 = ctx.plugin({
     name: 'rec-gates-stage2-failed-scope',
     apply(scopeCtx) {
@@ -895,13 +903,14 @@ async function runFailClosedCases(ctx, mods) {
         apply(faultCtx) {
           const gate = faultCtx.get(apiSession.RECOVERY_GATE_SERVICE_KEY)
           const reg = faultCtx.get('__conductableRecoveryGateReporterRegistry')
-          const stage2Handle = reg.registerOwner('rec-stage2-load-failure', ['identity-grants'])
+          const stage2Handle = reg.registerOwner('rec-stage2-simulated-failure', ['identity-grants'])
           void gate
             .waitFor('migration-backup')
-            .then((s1) => {
+            .then(async (s1) => {
               if (s1.status !== 'ready') return
+              await stage2FailGate
               stage2Handle.start('identity-grants')
-              stage2Handle.complete('identity-grants', 'failed', { error: 'AuthorityLoadError' })
+              stage2Handle.complete('identity-grants', 'failed', { error: 'SimulatedAuthorityLoadError' })
             })
             .catch(() => {})
         },
@@ -922,9 +931,10 @@ async function runFailClosedCases(ctx, mods) {
       })
       scopeCtx.plugin({
         name: 'rec-gates-stage2-failed-capture',
-        inject: ['conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
         apply(inner) {
           captured3 = {
+            access: inner.get('conductableAccessV1'),
             msgRegistry: inner.get('conductableMessagingV1'),
             observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
           }
@@ -935,9 +945,10 @@ async function runFailClosedCases(ctx, mods) {
   let stage1ReadyBeforeStage2Fail = false
   let stage2FailedStatus = null
   let stage2FailedDownstreamPending = false
+  let stage2FailedWakeState = null
   try {
     await waitForCondition(() => captured3 !== null)
-    const { msgRegistry, observer } = captured3
+    const { access, msgRegistry, observer } = captured3
     msgRegistry.register('endpoint', {
       id: 'rec-stage2-failed-transport',
       async deliver(_addr, outbound) {
@@ -948,13 +959,35 @@ async function runFailClosedCases(ctx, mods) {
         }))
       },
     })
+    const ownerAuth3 = await access.authenticate({
+      kind: 'localOwner',
+      secret: access.getOwnerSecret(),
+    })
+    if (!ownerAuth3.ok) throw new Error(`Case C owner auth failed: ${ownerAuth3.error.code}`)
+    const sendRes3 = await ownerAuth3.value.messaging.command('send', {
+      requestId: 'rec-stage2-failed-wake-1',
+      to: 'owner',
+      scopeId: 'personal',
+      kind: 'direct',
+      delivery: 'wake',
+      content: [{ kind: 'text', text: 'must stay accepted when Stage 2 fails' }],
+    })
+    if (!sendRes3.ok) throw new Error(`Case C send failed: ${sendRes3.error.code}`)
+
+    // Trigger simulated Stage 2 reporter failure now that a real due wake is queued.
+    triggerStage2Fail()
     await observer.waitFor('identity-grants')
     await sleep(60)
     const snap3 = observer.snapshot()
     stage1ReadyBeforeStage2Fail = snap3.stages[0]?.status === 'ready'
     stage2FailedStatus = snap3.stages[1]?.status ?? null
     stage2FailedDownstreamPending = snap3.stages.slice(2).every((s) => s.status === 'pending')
+    const deliv3 = await ownerAuth3.value.messaging.query('delivery', {
+      deliveryId: sendRes3.value.deliveryId,
+    })
+    stage2FailedWakeState = deliv3.ok ? deliv3.value.state : null
   } finally {
+    triggerStage2Fail?.()
     await fork3.dispose()
   }
 
@@ -968,9 +1001,11 @@ async function runFailClosedCases(ctx, mods) {
     stage2DownstreamPending,
     deliveredWithoutStage2,
     automationWithoutStage2,
+    stage2SimulatedReporterFailure: true,
     stage1ReadyBeforeStage2Fail,
     stage2FailedStatus,
     stage2FailedDownstreamPending,
+    stage2FailedWakeState,
     deliveredAfterStage2Fail,
     conductorSubscribesAfterStage2Fail,
   }
