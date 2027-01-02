@@ -13,14 +13,29 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { ACCESS_SERVICE_KEY, type AccessServiceV1, type IngressId } from '../../packages/api-v1/src/access/index.js'
-import { asRequestId, ok, type ResultV1 } from '../../packages/api-v1/src/common/index.js'
+import {
+  ACCESS_SERVICE_KEY,
+  createRemoteUiIngressVerifier,
+  type AccessServiceV1,
+  type IngressId,
+} from '../../packages/api-v1/src/access/index.js'
+import { asIsoTimestamp, asRequestId, ok, type ResultV1 } from '../../packages/api-v1/src/common/index.js'
+import {
+  asEscalationPolicyId,
+  COORDINATION_SERVICE_KEY,
+  type CoordinationRegistryV1,
+} from '../../packages/api-v1/src/coordination/index.js'
 import type { EndpointRef, ParticipantId, ScopeId } from '../../packages/api-v1/src/organization/index.js'
-import { asProviderInstanceId, type SessionId } from '../../packages/api-v1/src/session/index.js'
+import {
+  asNativeSessionId,
+  asProviderInstanceId,
+  makeSessionRef,
+  type SessionId,
+} from '../../packages/api-v1/src/session/index.js'
+import * as coordPlugin from '../../packages/coordination/src/index.js'
 import type { AccessServiceHandle } from '../../packages/session/src/index.js'
 import {
   createUiRemoteSurface,
-  UI_REMOTE_API_VERSION,
   type UiProjectionSnapshotV1,
 } from '../../packages/ui/src/index.js'
 import { extractTarballToNodeModules, sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
@@ -347,46 +362,77 @@ export async function verifyRunnableExamplesInRealComposition(
       disposeIngress()
     }
 
-    // 3. Run unmodified @conductable/example-custom-client against @conductable/ui remote surface backed by real composed state.
-    const participantsPage = unwrapOk(await owner.organization.query('participants', {}))
-    const decisions = new Map<
-      string,
-      { decisionId: string; status: 'pending' | 'approved' | 'denied'; domain: string; decidedBy?: string; reason?: string }
-    >([['dec-comp01', { decisionId: 'dec-comp01', status: 'pending', domain: 'release' }]])
-
-    const surface = createUiRemoteSurface({
-      authenticateToken(token) {
-        return token === 'comp01-owner-token'
-          ? { principalId: 'human:comp01-owner', mode: 'organization', scopeId: openScopeId }
-          : null
-      },
-      getProjection(principal): UiProjectionSnapshotV1 {
-        return {
-          apiVersion: UI_REMOTE_API_VERSION,
-          mode: principal.mode,
-          principalId: principal.principalId,
-          sessions: [],
-          organization: {
-            mode: principal.mode,
-            activeTemplateId: 'personal-default',
-            participantCount: participantsPage.items.length,
-            userOverridesPreserved: true,
-          },
-          decisions: [...decisions.values()],
-        }
-      },
-      resolveDecision({ decisionId, principal, action, reason }) {
-        const updated = {
-          decisionId,
-          status: action === 'deny' ? ('denied' as const) : ('approved' as const),
-          domain: 'release',
-          decidedBy: principal.principalId,
-          ...(reason !== undefined ? { reason } : {}),
-        }
-        decisions.set(decisionId, updated)
-        return ok(updated)
-      },
+    // 3. Run unmodified @conductable/example-custom-client against @conductable/ui remote surface backed by real composed AccessServiceV1 + Coordination.
+    const coordFork = composed.ctx.plugin(coordPlugin, {
+      dbPath: join(opts.workDir, 'composed-data', 'coord.sqlite'),
+      decisionDbPath: join(opts.workDir, 'composed-data', 'decisions.sqlite'),
+      verifyNativeRequest: async () => ok(undefined),
     })
+    await coordFork.await()
+
+    const uiOwnerId = 'human:comp01-owner' as ParticipantId
+    const uiEndpoint = 'ui:comp01-owner' as EndpointRef
+    unwrapOk(
+      await owner.organization.command('commit', {
+        requestId: asRequestId('comp01-ui-seed'),
+        changes: [
+          { kind: 'createParticipant', id: uiOwnerId, participantKind: 'human', name: 'COMP-01 Owner' },
+          { kind: 'addMember', memberId: uiOwnerId, scopeId: openScopeId },
+          { kind: 'grantCapability', principalId: uiOwnerId, capability: 'organization.read', scopeId: openScopeId },
+          { kind: 'grantCapability', principalId: uiOwnerId, capability: 'organization.read', scopeId: 'personal' as ScopeId },
+          { kind: 'grantCapability', principalId: uiOwnerId, capability: 'session.list', scopeId: openScopeId },
+          { kind: 'grantCapability', principalId: uiOwnerId, capability: 'session.list', scopeId: 'personal' as ScopeId },
+          { kind: 'grantCapability', principalId: uiOwnerId, capability: 'coordination.decision.read', scopeId: openScopeId },
+          { kind: 'grantCapability', principalId: uiOwnerId, capability: 'coordination.decision.respond', scopeId: openScopeId },
+        ],
+      }),
+    )
+    unwrapOk(
+      await owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('comp01-ui-bind'),
+        participantId: uiOwnerId,
+        endpointRef: uiEndpoint,
+        primary: true,
+      }),
+    )
+
+    const coordReg = ctxRecord[COORDINATION_SERVICE_KEY] as CoordinationRegistryV1 | undefined
+    if (!coordReg) throw new Error('Composed Cordis runtime did not provide conductableCoordinationV1')
+    coordReg.register('escalationPolicy', {
+      id: asEscalationPolicyId('comp01-release-policy'),
+      evaluate: () => ({
+        route: [{ stageIndex: 0, approverId: uiOwnerId, kind: 'human', domain: 'release' }],
+        reason: 'route comp01 release decision to human:comp01-owner',
+      }),
+    })
+
+    const ownerWithCoord = unwrapOk(
+      await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+    )
+    const openedDec = unwrapOk(
+      await ownerWithCoord.coordination!.command('requestDecision', {
+        requestId: asRequestId('comp01-dec-open'),
+        target: makeSessionRef(providerId, asNativeSessionId('comp01-dec-sess')),
+        nativeRequestId: 'nr-comp01-1',
+        actionDigest: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        sessionGeneration: 1,
+        scopeId: openScopeId,
+        domain: 'release',
+        expiresAt: asIsoTimestamp(new Date(Date.now() + 300_000).toISOString()),
+      }),
+    )
+    const decisionId = openedDec.decision.id
+    const participantsPage = unwrapOk(await owner.organization.query('participants', {}))
+
+    const disposeUiIngress = access.register(
+      'ingress',
+      createRemoteUiIngressVerifier({
+        verifyToken(token) {
+          return token === 'comp01-owner-token' ? { endpointRef: uiEndpoint } : undefined
+        },
+      }),
+    )
+    const surface = createUiRemoteSurface({ access })
 
     try {
       const client = new clientMod.ExampleCustomClient({
@@ -401,14 +447,17 @@ export async function verifyRunnableExamplesInRealComposition(
       if (!proj.ok || proj.value.organization.participantCount !== participantsPage.items.length) {
         throw new Error('ExampleCustomClient failed to query real composed organization projection')
       }
-      const cmd = await client.submitCommand<{ status: string; decidedBy?: string }>('/decisions/dec-comp01/resolve', {
-        action: 'approve',
-        reason: 'comp01 real-composition verification',
-      })
+      const cmd = await client.submitCommand<{ status: string; decidedBy?: string }>(
+        `/decisions/${decisionId}/resolve`,
+        {
+          action: 'approve',
+          reason: 'comp01 real-composition verification',
+        },
+      )
       if (!cmd.ok || cmd.value.status !== 'approved' || cmd.value.decidedBy !== 'human:comp01-owner') {
         throw new Error('ExampleCustomClient failed to execute authenticated decision command')
       }
-      const spoofed = await client.submitCommand('/decisions/dec-comp01/resolve', {
+      const spoofed = await client.submitCommand(`/decisions/${decisionId}/resolve`, {
         action: 'deny',
         actorId: 'human:spoofed',
       })
@@ -423,6 +472,8 @@ export async function verifyRunnableExamplesInRealComposition(
       client.disconnect()
     } finally {
       surface.dispose()
+      disposeUiIngress()
+      await coordFork.dispose()
     }
 
     return {

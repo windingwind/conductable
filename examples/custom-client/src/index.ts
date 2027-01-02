@@ -14,6 +14,7 @@ import {
   conductableError,
   satisfiesApiRange,
   type ConductableErrorV1,
+  type Disposer,
   type ResultV1,
   ok,
   fail,
@@ -25,7 +26,14 @@ export const name = 'conductable-example-custom-client'
 export const EXAMPLE_CLIENT_API_RANGE = '^1.0.0'
 
 /** Strictly allowlisted keys for `RemoteCommandPayloadV1`; any extra key (e.g. `actorId`, `sender`, `caller`, `from`) is rejected with `INVALID`. */
-const ALLOWED_COMMAND_KEYS = new Set(['action', 'reason', 'content', 'requestId'])
+const ALLOWED_COMMAND_KEYS = new Set([
+  'action',
+  'reason',
+  'content',
+  'requestId',
+  'revision',
+  'expectedActionDigest',
+])
 
 /** Remote handshake response returned by the authorized remote surface (`packages/ui`). */
 export interface RemoteHandshakeResponseV1 {
@@ -45,6 +53,19 @@ export interface RemoteCommandPayloadV1 {
   readonly content?: string
   /** Optional correlation request ID. */
   readonly requestId?: string
+  /** Optional decision revision for CAS. */
+  readonly revision?: number
+  /** Optional canonical action digest for CAS. */
+  readonly expectedActionDigest?: string
+}
+
+/** Supported subscription topics exposed by `packages/ui`. */
+export type RemoteSubscriptionTopicV1 = '/sessions' | '/organization' | '/decisions'
+
+/** Event envelope received from `ExampleCustomClient.subscribe`. */
+export interface RemoteSubscriptionEventV1 {
+  readonly topic: RemoteSubscriptionTopicV1
+  readonly event: unknown
 }
 
 /** Minimal transport abstraction implemented by HTTP/WebSocket or in-memory test harnesses. */
@@ -60,6 +81,12 @@ export interface RemoteSurfaceTransportV1 {
     authToken: string | null,
     payload: RemoteCommandPayloadV1,
   ): Promise<ResultV1<T>>
+  subscribe?(
+    topic: RemoteSubscriptionTopicV1,
+    authToken: string | null,
+    listener: (event: RemoteSubscriptionEventV1) => void,
+    onInvalidated?: (error: ConductableErrorV1) => void,
+  ): Promise<ResultV1<Disposer>>
 }
 
 /** Configuration for `ExampleCustomClient`. */
@@ -186,6 +213,29 @@ export class ExampleCustomClient {
     const payloadError = validateCommandPayload(payload)
     if (payloadError) return fail(payloadError)
     return this.#transport.command<T>(path, this.#authToken, payload)
+  }
+
+  /**
+   * Subscribes to live events on `topic` as the authenticated bound principal.
+   * When the underlying binding is invalidated (`FORBIDDEN`), clears connection state and invokes
+   * `onInvalidated`.
+   */
+  async subscribe(
+    topic: RemoteSubscriptionTopicV1,
+    listener: (event: RemoteSubscriptionEventV1) => void,
+    onInvalidated?: (error: ConductableErrorV1) => void,
+  ): Promise<ResultV1<Disposer>> {
+    const guard = this.#requireConnected()
+    if (guard) return fail(guard)
+    if (!this.#transport.subscribe) {
+      return fail(conductableError('UNSUPPORTED', 'remote surface transport does not support subscriptions'))
+    }
+    return this.#transport.subscribe(topic, this.#authToken, listener, (err) => {
+      if (err.code === 'FORBIDDEN') {
+        this.#connected = null
+      }
+      onInvalidated?.(err)
+    })
   }
 
   /** Clears local connection state on disconnect. */
