@@ -197,6 +197,35 @@ describe('PendingRequestTracker', () => {
     ).rejects.toThrow(RangeError)
   })
 
+  it('expires only the targeted request when two pending requests exist in the same session', async () => {
+    const tracker = new PendingRequestTracker()
+    const staleGen1 = await tracker.openApproval(
+      REF,
+      1,
+      { agent: FAKE_AGENT, toolName: 'bash', callId: 'c-stale' },
+      () => {},
+    )
+    const liveGen2 = await tracker.openApproval(
+      REF,
+      2,
+      { agent: FAKE_AGENT, toolName: 'write', callId: 'c-live' },
+      () => {},
+    )
+
+    const closed = tracker.expire(staleGen1.pending.nativeRequestId)
+    expect(closed?.nativeRequestId).toBe(staleGen1.pending.nativeRequestId)
+    expect(closed?.status).toBe('expired')
+    expect(await staleGen1.promise).toBe('cancelled')
+
+    // The sibling generation-2 request in the same session remains live and resolvable.
+    expect(tracker.listForSession(REF.id).map((r) => r.nativeRequestId)).toEqual([liveGen2.pending.nativeRequestId])
+    const res = tracker.resolve(REF, liveGen2.pending.nativeRequestId, liveGen2.pending.actionDigest, 2, {
+      action: 'approve',
+    })
+    expect(res.ok).toBe(true)
+    expect(await liveGen2.promise).toBe('allowed-once')
+  })
+
   it('maps durable DSH session events to HistoryEntryV1 and ignores non-transcript events', () => {
     expect(mapDshHistoryEntry({ seq: 1, type: 'turn/start', data: {} })).toBeUndefined()
     expect(

@@ -823,7 +823,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
           const { pending, promise } = await opened
           if (pending.status === 'expired') return promise
           if (this.disposed || this.generation !== gen || !this.owned.has(agentId)) {
-            this.pending.expireAll(ref.id)
+            this.pending.expire(pending.nativeRequestId)
             return 'cancelled' as const
           }
           this.emit({ kind: 'request.opened', sessionRef: ref, request: pending, source: 'native-event', confidence: 'authoritative' })
@@ -847,7 +847,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
           const { pending, promise } = await opened
           if (pending.every((item) => item.status === 'expired')) return promise
           if (this.disposed || this.generation !== gen || !this.owned.has(agentId)) {
-            this.pending.expireAll(ref.id)
+            for (const item of pending) this.pending.expire(item.nativeRequestId)
             return { answers: [] }
           }
           for (const item of pending) {

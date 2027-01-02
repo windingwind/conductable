@@ -211,6 +211,25 @@ export class PendingRequestTracker {
     return { ok: true, request: { ...tracked.request, status: 'resolved' } }
   }
 
+  /** Expires a single tracked native request (or its question batch) without disturbing sibling requests in the same session. */
+  expire(nativeRequestId: string): PendingRequest | undefined {
+    const tracked = this.entries.get(nativeRequestId)
+    if (!tracked) return undefined
+    if (tracked.kind === 'approval') {
+      this.entries.delete(nativeRequestId)
+      tracked.resolve('cancelled')
+      return { ...tracked.request, status: 'expired' }
+    }
+    for (const id of tracked.batch.requestIds) {
+      this.entries.delete(id)
+    }
+    if (!tracked.batch.settled) {
+      tracked.batch.settled = true
+      tracked.batch.resolve({ answers: [] })
+    }
+    return { ...tracked.request, status: 'expired' }
+  }
+
   /** Expires all pending requests matching `sessionId` (or every pending request if omitted). */
   expireAll(sessionId?: string): PendingRequest[] {
     const expired: PendingRequest[] = []
