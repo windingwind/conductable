@@ -93,6 +93,7 @@ import {
   lookupLedgerEntry,
   queryPendingOutbox,
   recordFailedLedgerEntry,
+  recordOutboxAttemptFailure,
   reserveLedgerCommand,
   runReconcileAfterRestart,
   type CoordinationOutboxRow,
@@ -372,9 +373,9 @@ export class CoordinationRepository {
   }
 
   /** Marks an outbox row completed (and updates report delivery status when applicable). */
-  markOutboxCompleted(outboxId: string, reportId?: ReportId): void {
-    completeOutboxRow(this.db, outboxId, reportId)
-  }
+  markOutboxCompleted(outboxId: string, reportId?: ReportId): void { completeOutboxRow(this.db, outboxId, reportId) }
+  /** Increments outbox attempt count on failure while keeping the row pending; returns attempt count. */
+  recordOutboxFailure(outboxId: string): number { return recordOutboxAttemptFailure(this.db, outboxId) }
 
   /** Atomically records a failed command outcome (never overwriting a committed success) and optional `grant.revoke` row. */
   recordFailedCommand(

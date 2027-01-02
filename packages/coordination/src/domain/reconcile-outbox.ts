@@ -140,6 +140,18 @@ export function completeOutboxRow(db: DatabaseSync, outboxId: string, reportId?:
   })
 }
 
+/** Records a failed outbox delivery attempt while keeping the row pending for retry; returns new attempt count. */
+export function recordOutboxAttemptFailure(db: DatabaseSync, outboxId: string): number {
+  const now = nowIsoTimestamp()
+  return withTransaction(db, () => {
+    db.prepare(`UPDATE coordination_outbox SET attempts = attempts + 1, updated_at = ? WHERE id = ?`).run(now, outboxId)
+    const row = db.prepare('SELECT attempts FROM coordination_outbox WHERE id = ?').get(outboxId) as
+      | { attempts: number }
+      | undefined
+    return row?.attempts ?? 1
+  })
+}
+
 /**
  * Looks up an existing command receipt in `coordination_command_ledger`, throwing `CONFLICT` on
  * digest mismatch or `CoordinationError` on a recorded failure/reservation (unless `allowReserved`).

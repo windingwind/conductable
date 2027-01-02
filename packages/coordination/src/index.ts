@@ -9,7 +9,6 @@ import type { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY, type AccessPrincipalV1, type AccessServiceV1 } from '@conductable/api-v1/access'
 import type { Disposer, IsoTimestamp } from '@conductable/api-v1/common'
 import { COORDINATION_SERVICE_KEY, type CoordinationRegistryV1 } from '@conductable/api-v1/coordination'
-import { ORGANIZATION_SERVICE_KEY, type OrganizationRegistryV1 } from '@conductable/api-v1/organization'
 import type { ParticipantId } from '@conductable/api-v1/organization'
 import {
   RECOVERY_GATE_SERVICE_KEY,
@@ -35,6 +34,10 @@ import {
 } from './infra/sqlite.js'
 import { createDecisionService, type NativeRequestVerifier } from './domain/decision-service.js'
 import { SqliteDecisionRepository } from './infra/sqlite-decision-repository.js'
+import {
+  bindCoordinationHealthStatus,
+  createCoordinationNativeWiring,
+} from './public/native-wiring.js'
 import {
   registerCoordinationStage1Owner,
   startCoordinationStage5Gate,
@@ -122,11 +125,13 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   let runtime: CoordinationRuntime | undefined
   let stage5Started = false
   let decisionDispatchAllowed = false
+  const nativeWiring = createCoordinationNativeWiring(ctx)
+  disposers.push(() => nativeWiring.dispose())
   try {
     decisionService = createDecisionService({
       repository: activeDecisionRepo,
-      ...(config?.verifyNativeRequest ? { verifyNativeRequest: config.verifyNativeRequest } : {}),
-      ...(config?.resolveSessionClient ? { resolveSessionClient: config.resolveSessionClient } : {}),
+      verifyNativeRequest: config?.verifyNativeRequest ?? nativeWiring.verifyNativeRequest,
+      resolveSessionClient: config?.resolveSessionClient ?? nativeWiring.resolveSessionClient,
       ...(config?.clock ? { clock: config.clock } : {}),
     })
 
@@ -137,11 +142,14 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       repository,
       decisionService,
       ...(config?.standaloneOwnerId ? { standaloneOwnerId: config.standaloneOwnerId } : {}),
-      ...(config?.issueTaskGrant ? { issueTaskGrant: config.issueTaskGrant } : {}),
-      ...(config?.revokeTaskGrant ? { revokeTaskGrant: config.revokeTaskGrant } : {}),
-      ...(config?.deliverTaskReport ? { deliverTaskReport: config.deliverTaskReport } : {}),
-      ...(config?.resolveSessionClient ? { resolveSessionClient: config.resolveSessionClient } : {}),
-      ...(config?.subscribeSessionEvents ? { subscribeSessionEvents: config.subscribeSessionEvents } : {}),
+      issueTaskGrant: config?.issueTaskGrant ?? nativeWiring.issueTaskGrant,
+      revokeTaskGrant: config?.revokeTaskGrant ?? nativeWiring.revokeTaskGrant,
+      deliverTaskReport: config?.deliverTaskReport ?? nativeWiring.deliverTaskReport,
+      resolveSessionClient: config?.resolveSessionClient ?? nativeWiring.resolveSessionClient,
+      subscribeSessionEvents: config?.subscribeSessionEvents ?? nativeWiring.subscribeSessionEvents,
+      onOutboxFailure: nativeWiring.onOutboxFailure,
+      onOutboxStuck: nativeWiring.onOutboxStuck,
+      onOutboxRecovered: nativeWiring.onOutboxRecovered,
       ...(config?.autoDispatchDecisionApply !== undefined
         ? { autoDispatchDecisionApply: config.autoDispatchDecisionApply }
         : {}),
@@ -151,36 +159,14 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
 
     const services = ctx as unknown as {
       [ACCESS_SERVICE_KEY]?: AccessServiceV1
-      [ORGANIZATION_SERVICE_KEY]?: OrganizationRegistryV1
       provide?: (key: string, value: unknown) => void
       get?: (key: string) => unknown
-      inject?: (deps: readonly string[], callback: (subCtx: Context) => void) => { dispose?: () => void } | void
     }
     services.provide?.(COORDINATION_SERVICE_KEY, runtime.registry)
 
     const activeRuntime = runtime
-    if (typeof services.inject === 'function') {
-      const orgFork = services.inject([ORGANIZATION_SERVICE_KEY], (orgCtx) => {
-        const reg =
-          (orgCtx as unknown as { [ORGANIZATION_SERVICE_KEY]?: OrganizationRegistryV1 })[ORGANIZATION_SERVICE_KEY] ??
-          ((orgCtx as unknown as { get?: (key: string) => unknown }).get?.(ORGANIZATION_SERVICE_KEY) as
-            | OrganizationRegistryV1
-            | undefined)
-        if (!reg) return
-        const disposeFence = reg.register('policy', activeRuntime.terminalFencePolicy)
-        orgCtx.effect(() => () => disposeFence())
-      })
-      if (orgFork && typeof orgFork.dispose === 'function') {
-        disposers.push(() => orgFork.dispose?.())
-      }
-    } else {
-      const orgRegistry =
-        services[ORGANIZATION_SERVICE_KEY] ??
-        (services.get?.(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1 | undefined)
-      if (orgRegistry) {
-        disposers.push(orgRegistry.register('policy', activeRuntime.terminalFencePolicy))
-      }
-    }
+    disposers.push(bindCoordinationHealthStatus(activeRuntime.registry, () => nativeWiring.getHealthStatus()))
+    nativeWiring.attachTerminalFencePolicy(activeRuntime.terminalFencePolicy)
 
     const accessService =
       services[ACCESS_SERVICE_KEY] ?? (services.get?.(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined)
@@ -247,6 +233,11 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   }
 }
 
+export {
+  getCoordinationHealthStatus,
+  type CoordinationDependencyName,
+  type CoordinationHealthStatus,
+} from './public/native-wiring.js'
 export {
   type CoordinationRecoveryReporter,
 } from './public/recovery-gate.js'

@@ -336,31 +336,37 @@ async function handleDelegate(
         return fail(conductableError('FORBIDDEN', 'delegator lacks requested grant capability'))
       }
     }
-    if (options.issueTaskGrant) {
-      if (!options.revokeTaskGrant) {
-        return fail(
-          conductableError(
-            'UNAVAILABLE',
-            'cannot issue cross-team task grant without a configured revokeTaskGrant cleanup handler',
-          ),
-        )
-      }
-      // Durably reserve the ledger entry BEFORE calling issueTaskGrant so writer contention
-      // prevents issuance and a failed post-issuance write can never reopen replay for this key.
-      const reservedReplay = repository.reserveCommand(ledger)
-      if (reservedReplay) return ok(reservedReplay)
-      reserved = true
-      grantId = await options.issueTaskGrant({
-        delegator: principal,
-        idempotencyKey: `${ledger.namespace}:${ledger.requestId}`,
-        taskId: task.id,
-        scopeId: task.scopeId,
-        participantId: cmd.participantId,
-        expiresAt: cmd.grantExpiresAt,
-        capabilities: requestedCaps,
-        resourceRef: taskResourceRef(task.id),
-      })
+    if (!options.issueTaskGrant) {
+      return fail(
+        conductableError(
+          'UNAVAILABLE',
+          'cannot issue cross-team task grant: organization grant issuer is unavailable',
+        ),
+      )
     }
+    if (!options.revokeTaskGrant) {
+      return fail(
+        conductableError(
+          'UNAVAILABLE',
+          'cannot issue cross-team task grant without a configured revokeTaskGrant cleanup handler',
+        ),
+      )
+    }
+    // Durably reserve the ledger entry BEFORE calling issueTaskGrant so writer contention
+    // prevents issuance and a failed post-issuance write can never reopen replay for this key.
+    const reservedReplay = repository.reserveCommand(ledger)
+    if (reservedReplay) return ok(reservedReplay)
+    reserved = true
+    grantId = await options.issueTaskGrant({
+      delegator: principal,
+      idempotencyKey: `${ledger.namespace}:${ledger.requestId}`,
+      taskId: task.id,
+      scopeId: task.scopeId,
+      participantId: cmd.participantId,
+      expiresAt: cmd.grantExpiresAt,
+      capabilities: requestedCaps,
+      resourceRef: taskResourceRef(task.id),
+    })
   }
   try {
     return ok(repository.delegate(ledger, cmd, grantId, { allowReserved: reserved }))

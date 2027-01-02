@@ -108,6 +108,12 @@ export interface CoordinationRuntimeOptions {
   /** Optional predicate gating immediate Decision apply dispatch during Boot 2 recovery (ADR-0012). */
   readonly isDecisionDispatchAllowed?: () => boolean
   readonly autoDispatchDecisionApply?: boolean
+  /** Optional hook invoked when an outbox delivery throws (tracks stuck rows and marks degraded). */
+  readonly onOutboxFailure?: (row: CoordinationOutboxRow, err: unknown, attempts: number) => void
+  /** Optional hook invoked when pending outbox rows have no available handler. */
+  readonly onOutboxStuck?: (row: CoordinationOutboxRow) => void
+  /** Optional hook invoked after a `report.deliver` row completes, with remaining pending report count. */
+  readonly onOutboxRecovered?: (pendingReportDeliverCount: number) => void
 }
 
 /** Running coordination service bundle returned by `createCoordinationRuntime`. */
@@ -118,7 +124,7 @@ export interface CoordinationRuntime {
   /** Publishes committed events to active live subscribers (wired into `CoordinationRepository`). */
   publishEvents(events: readonly CoordinationEventV1[]): void
   /** Drains one processable pending outbox row (`grant.revoke` or `report.deliver`); returns `'idle'` if none. */
-  processOutboxOnce(): Promise<'processed' | 'idle'>
+  processOutboxOnce(options?: { readonly ignoreBackoff?: boolean }): Promise<'processed' | 'idle'>
   /** Fences stale leases and marks unknown active runs/attempts `in-doubt` after host/provider restart. */
   reconcileAfterRestart(options?: RestartReconcileOptions): RestartReconcileSummary
   /** Disposes all active subscriptions and clears registered policies. */
@@ -175,6 +181,7 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
   const subscribers = new Set<ActiveSubscriber>()
   const inFlightCommands = new Map<string, InFlightCommand>()
   const claimedOutboxIds = new Set<string>()
+  const outboxRetryAt = new Map<string, number>()
   const approverByDecision = new Map<
     DecisionId,
     { readonly ctx: BoundApplyContext; readonly reqKey: string; readonly unwatch: Disposer }
@@ -446,19 +453,43 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
     open: openBoundClient,
   }
 
-  const processOutboxOnce = async (): Promise<'processed' | 'idle'> => {
+  const processOutboxOnce = async (
+    pollOptions?: { readonly ignoreBackoff?: boolean },
+  ): Promise<'processed' | 'idle'> => {
+    const ignoreBackoff = pollOptions?.ignoreBackoff === true
+    const nowMs = Date.now()
     const pending = repository.listPendingOutbox()
     const next = pending.find(
-      (row) => !claimedOutboxIds.has(row.id) && hasOutboxHandler(row.kind, options),
+      (row) =>
+        !claimedOutboxIds.has(row.id) &&
+        hasOutboxHandler(row.kind, options) &&
+        (ignoreBackoff || (outboxRetryAt.get(row.id) ?? 0) <= nowMs),
     )
     if (next) {
       claimedOutboxIds.add(next.id)
       try {
         await drainOutboxRow(next, repository, options)
+        outboxRetryAt.delete(next.id)
+        if (next.kind === 'report.deliver') {
+          const remainingReports = repository
+            .listPendingOutbox()
+            .filter((r) => r.kind === 'report.deliver').length
+          options.onOutboxRecovered?.(remainingReports)
+        }
         return 'processed'
+      } catch (err) {
+        const attempts = repository.recordOutboxFailure(next.id)
+        const backoffMs = Math.min(100, 25 * 2 ** Math.min(attempts - 1, 2))
+        outboxRetryAt.set(next.id, Date.now() + backoffMs)
+        options.onOutboxFailure?.(next, err, attempts)
+        throw err
       } finally {
         claimedOutboxIds.delete(next.id)
       }
+    }
+    const unhandled = pending.find((row) => !claimedOutboxIds.has(row.id) && !hasOutboxHandler(row.kind, options))
+    if (unhandled) {
+      options.onOutboxStuck?.(unhandled)
     }
     if (options.decisionService) {
       for (const decisionId of Array.from(pendingDecisionDispatch)) {
@@ -498,6 +529,7 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       reportingPolicies.clear()
       inFlightCommands.clear()
       claimedOutboxIds.clear()
+      outboxRetryAt.clear()
     },
   }
 }
