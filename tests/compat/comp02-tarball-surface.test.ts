@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { isBuiltin } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
+import { satisfiesSemverRange } from '../../scripts/lib/install-neg-fixtures.mjs'
 import ts from 'typescript'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { extractTarballToNodeModules, sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
@@ -248,10 +249,25 @@ describe('COMP-02: packed-tarball api-v1 browser safety, declaration portability
     const inspectDir = createCleanTarballConsumer('compat-comp02-inspect-', tarballPath, createdDirs)
     const packedPkg = JSON.parse(
       readFileSync(join(inspectDir, 'node_modules/@conductable/api-v1/package.json'), 'utf8'),
-    ) as { name?: string; exports?: Record<string, unknown> }
+    ) as {
+      name?: string
+      exports?: Record<string, unknown>
+      dependencies?: Record<string, string>
+      peerDependencies?: Record<string, string>
+      peerDependenciesMeta?: Record<string, { optional?: boolean }>
+    }
     expect(packedPkg.name).toBe('@conductable/api-v1')
+    // Public-only consumers must not inherit runtime dependencies, while `@conductable/api-v1/internal`
+    // references `@deepseek-ai/cordis` types and therefore declares it as an optional peer dependency
+    // whose range accepts both pinned supported host Cordis versions (4.3.1-alpha.1 and 4.3.1-alpha.3).
+    expect(packedPkg.dependencies ?? {}).toEqual({})
+    const cordisPeerRange = packedPkg.peerDependencies?.['@deepseek-ai/cordis']
+    expect(cordisPeerRange).toBe('~4.3.1-alpha.1')
+    expect(packedPkg.peerDependenciesMeta?.['@deepseek-ai/cordis']?.optional).toBe(true)
+    expect(satisfiesSemverRange('4.3.1-alpha.1', cordisPeerRange!)).toBe(true)
+    expect(satisfiesSemverRange('4.3.1-alpha.3', cordisPeerRange!)).toBe(true)
     publicEntryPoints = Object.entries(packedPkg.exports ?? {})
-      .filter(([key, target]) => key !== './package.json' && typeof target === 'object' && target !== null)
+      .filter(([key, target]) => key !== './package.json' && key !== './internal' && typeof target === 'object' && target !== null)
       .map(([key]) => key)
       .toSorted()
   })

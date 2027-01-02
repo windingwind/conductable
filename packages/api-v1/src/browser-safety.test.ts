@@ -39,9 +39,15 @@ describe('api-v1 browser safety', () => {
     expect(violations).toEqual([])
   })
 
-  it('declares no runtime dependencies', () => {
-    const pkg = JSON.parse(readFileSync(join(SRC, '..', 'package.json'), 'utf8')) as Record<string, unknown>
-    expect(pkg['dependencies'] ?? {}).toEqual({})
-    expect(pkg['peerDependencies'] ?? {}).toEqual({})
+  it('declares no runtime dependencies and only optional @deepseek-ai/cordis peer for ./internal types', () => {
+    const pkg = JSON.parse(readFileSync(join(SRC, '..', 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+      peerDependencies?: Record<string, string>
+      peerDependenciesMeta?: Record<string, { optional?: boolean }>
+    }
+    expect(pkg.dependencies ?? {}).toEqual({})
+    const peerKeys = Object.keys(pkg.peerDependencies ?? {})
+    expect(peerKeys).toEqual(['@deepseek-ai/cordis'])
+    expect(pkg.peerDependenciesMeta?.['@deepseek-ai/cordis']?.optional).toBe(true)
   })
 })

@@ -17,6 +17,8 @@ import { join, relative } from 'node:path'
 
 const SOURCE_MAP_LINE = /^\/\/# sourceMappingURL=.*$/gm
 const ENTRY_POINT_FIELDS = ['exports', 'main', 'types']
+const INTERNAL_SUBPATH_PREFIX = './internal'
+const INTERNAL_DECL_PREFIX = 'internal/'
 
 /** Raised when a package cannot produce a report (missing manifest or build output). */
 export class ApiReportError extends Error {
@@ -30,7 +32,10 @@ export class ApiReportError extends Error {
  */
 export function buildApiReport(packageDir) {
   const libDir = join(packageDir, 'lib')
-  const declarations = listFiles(libDir, '.d.ts')
+  const declarations = listFiles(libDir, '.d.ts').filter(file => {
+    const rel = relative(libDir, file).replace(/\\/g, '/')
+    return !rel.startsWith(INTERNAL_DECL_PREFIX) && rel !== 'internal.d.ts'
+  })
   if (declarations.length === 0) throw new ApiReportError(`no declarations under ${libDir}; build the package first`)
   return [
     section('exports', JSON.stringify(entryPoints(packageDir), null, 2)),
@@ -58,7 +63,10 @@ function sortSubpaths(exports) {
   const isSubpathMap = exports !== null && typeof exports === 'object' && !Array.isArray(exports)
     && Object.keys(exports).every(key => key.startsWith('.'))
   if (!isSubpathMap) return exports
-  return Object.fromEntries(Object.keys(exports).toSorted().map(key => [key, exports[key]]))
+  const publicKeys = Object.keys(exports)
+    .filter(key => key !== INTERNAL_SUBPATH_PREFIX && !key.startsWith(`${INTERNAL_SUBPATH_PREFIX}/`))
+    .toSorted()
+  return Object.fromEntries(publicKeys.map(key => [key, exports[key]]))
 }
 
 function section(title, body) {

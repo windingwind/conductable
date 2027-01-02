@@ -66,7 +66,11 @@ importers:
         specifier: 4.3.1-alpha.1
         version: 4.3.1-alpha.1
 
-  packages/api-v1: {}
+  packages/api-v1:
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: 4.3.1-alpha.1
+        version: 4.3.1-alpha.1
 
   packages/bundle:
     dependencies:

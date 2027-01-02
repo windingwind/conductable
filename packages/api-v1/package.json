@@ -41,6 +41,10 @@
       "types": "./lib/coordination/index.d.ts",
       "default": "./lib/coordination/index.js"
     },
+    "./internal": {
+      "types": "./lib/internal/index.d.ts",
+      "default": "./lib/internal/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -50,6 +54,17 @@
   "scripts": {
     "build": "tsc -b",
     "clean": "rm -rf lib *.tsbuildinfo"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.3.1-alpha.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.3.1-alpha.1"
   },
   "conductable": {
     "workPackage": "W1",
