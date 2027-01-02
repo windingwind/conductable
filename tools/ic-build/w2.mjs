@@ -366,7 +366,7 @@ export const W2_ACCEPTANCE_TEST_META = {
       evaluateSubcriteria(
         [
           {
-            label: 'real frozen RC baseline with retained artifacts and matching unmodified consumer',
+            label: 'real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples (same run)',
             check: (m) => {
               const a = asRecord(m.actual)
               const e = asRecord(m.expected)
@@ -378,12 +378,9 @@ export const W2_ACCEPTANCE_TEST_META = {
                   ? a.usedRetainedFrozenArtifacts
                   : e?.usedRetainedFrozenArtifacts === true
               const consumerMatches = a?.unmodifiedConsumerMatches === true
-              return isRealFrozen && usedRetained && consumerMatches
+              const examplesRunnable = a?.frozenExamplesRunnableVerified === true
+              return isRealFrozen && usedRetained && consumerMatches && examplesRunnable
             },
-          },
-          {
-            label: 'frozen example plugins runnable and verified (frozenExamplesRunnableVerified=true)',
-            check: (m) => asRecord(m.actual)?.frozenExamplesRunnableVerified === true,
           },
         ],
         [primaryDetails, ...companionDetails],

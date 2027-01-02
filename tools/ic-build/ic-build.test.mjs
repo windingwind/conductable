@@ -1444,7 +1444,7 @@ process.exit(1)
       assert.match(w2Neg.markdown, /\| `REC-01` \| .* \| `W2: NOT_VERIFIED` \| .*missing: generation fencing and stale-approval rejection \|/)
       assert.match(w2Neg.markdown, /\| `REC-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: pre-migration SQLite backup.*crash point 1.*crash point 2.* \|/)
       assert.match(w2Neg.markdown, /\| `DEC-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: decision bound to nativeRequestId, actionDigest, and sessionGeneration \|/)
-      assert.match(w2Neg.markdown, /\| `COMP-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: real frozen RC baseline with retained artifacts and matching unmodified consumer \|/)
+      assert.match(w2Neg.markdown, /\| `COMP-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\) \|/)
       assert.match(w2Neg.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| manifest mode "real-l3" at 389ddda is not in accepted modes \[real\] for E01 \|/)
       assert.match(w2Neg.markdown, /\| `E02` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: traceFile not found on disk \|/)
 
@@ -2244,7 +2244,31 @@ process.exit(1)
             frozenExamplesLoaded: true,
             frozenExamplesRunnableVerified: false,
           },
-          reasonRe: /missing: frozen example plugins runnable and verified/,
+          reasonRe: /missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\)/,
+        },
+        {
+          name: 'COMP-02 rejects split runs (primary retained+non-runnable, companion source-rebuilt+runnable)',
+          row: 'COMP-02',
+          evidenceTestId: 'COMP-01',
+          actual: {
+            isRealFrozenRc: true,
+            usedRetainedFrozenArtifacts: true,
+            unmodifiedConsumerMatches: true,
+            frozenExamplesRunnableVerified: false,
+          },
+          extraRuns: [
+            {
+              testId: 'COMP-01',
+              runId: '2027-01-02T01-01-59Z-companion-rebuilt',
+              actual: {
+                isRealFrozenRc: true,
+                usedRetainedFrozenArtifacts: false,
+                unmodifiedConsumerMatches: true,
+                frozenExamplesRunnableVerified: true,
+              },
+            },
+          ],
+          reasonRe: /missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\)/,
         },
       ]
 
@@ -2258,7 +2282,12 @@ process.exit(1)
           Boolean(tc.live),
         )
         for (const extra of tc.extraRuns ?? []) {
-          writeRun(caseDir, extra.testId, '2027-01-02T01-02-02Z', { command: 'pnpm test:compat', actual: extra.actual })
+          writeRun(
+            caseDir,
+            extra.testId,
+            extra.runId ?? '2027-01-02T01-02-02Z',
+            { command: 'pnpm test:compat', actual: extra.actual },
+          )
         }
         const caseRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: caseDir, candidateSha: sha })
         const rowLine = caseRes.markdown
