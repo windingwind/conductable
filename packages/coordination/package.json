@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Tasks, assignments, runs/attempts, reports, decisions and escalation.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/windingwind/conductable.git",

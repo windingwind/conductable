@@ -56,6 +56,7 @@ const NON_PLUGIN_PACKAGES = new Set(['@conductable/api-v1'])
 const CONFIG_ONLY_PLUGIN_PACKAGES = new Set(['@conductable/bundle'])
 const EXPECTED_DSH_ENGINE_RANGE = '>=0.4.1-alpha.1 <0.5.0'
 const EXPECTED_REPOSITORY_URL = 'https://github.com/windingwind/conductable.git'
+const EXPECTED_LICENSE = 'MIT'
 
 const FORBIDDEN_TARBALL_PATH_RULES = [
   { label: 'test file', re: /(?:^|\/)(?:__tests__\/|tests\/|[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$)/i },
@@ -93,11 +94,16 @@ function sha256Hex(buf) {
 }
 
 /**
- * Audits one package's `package.json` against ADR-0014 (`D316`) distribution rules.
+ * Audits one package's `package.json` against ADR-0014 (`D316`) + `D323` distribution rules.
  * @param {string} pkgDir
  * @param {string} [expectedDshRange]
+ * @param {string | null} [expectedLicenseText]
  */
-export function auditPackageMetadata(pkgDir, expectedDshRange = EXPECTED_DSH_ENGINE_RANGE) {
+export function auditPackageMetadata(
+  pkgDir,
+  expectedDshRange = EXPECTED_DSH_ENGINE_RANGE,
+  expectedLicenseText = null,
+) {
   const pkgPath = join(pkgDir, 'package.json')
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
   const structuralErrors = []
@@ -162,15 +168,22 @@ export function auditPackageMetadata(pkgDir, expectedDshRange = EXPECTED_DSH_ENG
     )
   }
 
+  if (pkg.license !== EXPECTED_LICENSE) {
+    structuralErrors.push(`license must be "${EXPECTED_LICENSE}" (got ${String(pkg.license ?? 'missing')})`)
+  }
+  const pkgLicensePath = join(pkgDir, 'LICENSE')
+  if (!existsSync(pkgLicensePath)) {
+    structuralErrors.push('missing LICENSE file in package directory')
+  } else if (expectedLicenseText !== null && readFileSync(pkgLicensePath, 'utf8') !== expectedLicenseText) {
+    structuralErrors.push('package LICENSE file does not match root LICENSE byte-for-byte')
+  }
+
   // Pre-R1 release-gate metadata checks per ADR-0014 Release-time owner steps (blocked until R1 go).
   if (pkg.private === true) {
     r1ReleaseGaps.push('private=true (must remain true until owner R1 go, then removed in release prep PR)')
   }
   if (pkg.version === '0.0.0') {
-    r1ReleaseGaps.push('version=0.0.0 (placeholder; requires owner-confirmed R1 semver)')
-  }
-  if (!pkg.license || pkg.license === 'UNLICENSED') {
-    r1ReleaseGaps.push(`license=${String(pkg.license ?? 'missing')} (requires owner-confirmed R1 license)`)
+    r1ReleaseGaps.push('version=0.0.0 (placeholder; D323 R1 targets: api-v1 1.0.0, others 0.1.0)')
   }
   if (pkg.publishConfig?.access !== 'public' || pkg.publishConfig?.provenance !== true) {
     r1ReleaseGaps.push('publishConfig missing { access: "public", provenance: true }')
@@ -244,13 +257,14 @@ function collectPackedEntryTargets(pkg) {
 
 /**
  * Inspects a packed `.tgz` tarball's file list, declared entry targets (`main`, `types`,
- * `exports`, `dsh.bundle.patch`), and text contents across ALL regular files (independent of
- * extension), failing closed on any undeclared file, missing entry target, forbidden path,
- * secret, or local absolute path.
+ * `exports`, `dsh.bundle.patch`), `LICENSE` presence/equality, and text contents across ALL
+ * regular files (independent of extension), failing closed on any undeclared file, missing entry
+ * target, missing/drifted `LICENSE`, forbidden path, secret, or local absolute path.
  * @param {string} tarballPath
  * @param {readonly string[]} declaredFiles
+ * @param {string | null} [expectedLicenseText]
  */
-export function verifyTarballContents(tarballPath, declaredFiles) {
+export function verifyTarballContents(tarballPath, declaredFiles, expectedLicenseText = null) {
   const listed = execFileSync('tar', ['-tzf', tarballPath], { encoding: 'utf8' })
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -291,6 +305,15 @@ export function verifyTarballContents(tarballPath, declaredFiles) {
       }
     }
 
+    if (!relPathSet.has('LICENSE')) {
+      violations.push('missing packed LICENSE file')
+    } else if (expectedLicenseText !== null) {
+      const packedLicense = readFileSync(join(stageDir, 'package', 'LICENSE'), 'utf8')
+      if (packedLicense !== expectedLicenseText) {
+        violations.push('packed LICENSE does not match root LICENSE byte-for-byte')
+      }
+    }
+
     for (const rel of relPaths) {
       const fullPath = join(stageDir, 'package', rel)
       if (!existsSync(fullPath) || !statSync(fullPath).isFile()) continue
@@ -322,6 +345,12 @@ export function packAndAuditR1Packages(opts) {
   mkdirSync(outDir, { recursive: true })
   mkdirSync(join(repoRoot, 'artifacts/tmp'), { recursive: true })
 
+  const rootLicensePath = join(repoRoot, 'LICENSE')
+  if (!existsSync(rootLicensePath)) {
+    throw new Error(`Root LICENSE file missing: ${rootLicensePath}`)
+  }
+  const rootLicenseText = readFileSync(rootLicensePath, 'utf8')
+
   const pkgDirs = readdirSync(join(repoRoot, 'packages'))
     .toSorted()
     .map((d) => join(repoRoot, 'packages', d))
@@ -329,7 +358,7 @@ export function packAndAuditR1Packages(opts) {
 
   const results = []
   for (const pkgDir of pkgDirs) {
-    const meta = auditPackageMetadata(pkgDir)
+    const meta = auditPackageMetadata(pkgDir, EXPECTED_DSH_ENGINE_RANGE, rootLicenseText)
     const tmpPackDir = mkdtempSync(join(outDir, '.pack-'))
     let tarballPath = ''
     let tarballSha256 = ''
@@ -350,7 +379,7 @@ export function packAndAuditR1Packages(opts) {
       rmSync(tmpPackDir, { recursive: true, force: true })
     }
 
-    const tarAudit = verifyTarballContents(tarballPath, meta.files)
+    const tarAudit = verifyTarballContents(tarballPath, meta.files, rootLicenseText)
     results.push({
       ...meta,
       tarballPath,
