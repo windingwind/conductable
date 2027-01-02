@@ -104,8 +104,15 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
         endpointRef: 'feishu:cli_appA:ou_member_12345678',
       }),
     )
+    unwrapOk(
+      await stack.owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('req_fs_bind_agent'),
+        participantId: 'p_agent',
+        endpointRef: 'dsh:fs-agent',
+      }),
+    )
 
-    const callbacks: Array<{ checkOk: boolean; input: FeishuDecisionCallbackInput }> = []
+    const callbacks: Array<{ input: FeishuDecisionCallbackInput }> = []
     const fsRuntime = createFeishuChannelRuntime({
       appId: 'cli_appA',
       dbPath: join(stack.dataDir, 'feishu.sqlite'),
@@ -117,8 +124,17 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
       defaultTargetParticipantId: 'p_agent',
       defaultScopeId: 'scope_admin_only',
       onDecisionCallback: async (client, input) => {
-        const checkRes = client.check()
-        callbacks.push({ checkOk: checkRes.ok, input })
+        // Exercise the bound client's real identity in scope_admin_only so messaging/org proves who authenticated.
+        const proofSend = await client.messaging.command('send', {
+          requestId: asRequestId(`cb_proof_${input.decisionId}_${input.action}`),
+          to: 'p_agent',
+          scopeId: 'scope_admin_only',
+          kind: 'direct',
+          content: [{ kind: 'text', text: `card_proof:${input.decisionId}:rev${input.revision}:${input.action}` }],
+          delivery: 'wake',
+        })
+        if (!proofSend.ok) return proofSend
+        callbacks.push({ input })
         return ok({ settled: true })
       },
     })
@@ -164,7 +180,8 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
       expect(newDenies[0]?.scopeId).toBe('scope_admin_only')
       expect((newDenies[0]?.reason ?? '').length).toBeGreaterThan(0)
 
-      // 4. Bound admin sending plain text "APPROVE dec_1" -> forwarded strictly as untrusted text (0 callbacks!)
+      // 4. Bound admin sending plain text "APPROVE dec_1" -> forwarded strictly as untrusted text (0 callbacks!),
+      //    retained in p_agent's inbox with secret scrubbed.
       const adminText = await fsRuntime.handleInboundEvent({
         kind: 'im.message.receive_v1',
         eventId: 'evt_fs_admin_text',
@@ -176,7 +193,42 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
       expect(adminText).toEqual({ kind: 'dispatched', requestId: asRequestId('ch:fs:evt_fs_admin_text') })
       expect(callbacks).toHaveLength(0)
 
-      // 5. Structured card.action.trigger (revision 0) bound to operator.open_id -> settles callback as p_human_admin
+      const agentClient = unwrapOk(
+        await stack.access.authenticate({
+          kind: 'hostCall',
+          ingressId: stack.agentTools!.dshIngress.id,
+          context: { agent: 'fs-agent' },
+        }),
+      )
+      const inboxAfterText = unwrapOk(await agentClient.messaging.query('inbox', {}))
+      expect(inboxAfterText.items).toHaveLength(1)
+      expect(inboxAfterText.items[0]?.message.from).toBe('p_human_admin')
+      const forwardedPart = inboxAfterText.items[0]?.message.content[0]
+      expect(forwardedPart?.kind).toBe('text')
+      if (forwardedPart?.kind === 'text') {
+        expect(forwardedPart.text).toContain('APPROVE dec_1')
+        expect(forwardedPart.text).not.toContain(appSecret)
+      }
+      assertNoSecretLeak(inboxAfterText.items, secrets, 'p_agent inbox after plain text')
+
+      // 5a. Negative cards: unbound operator -> NOT_FOUND (0 callbacks); bound non-admin -> FORBIDDEN (0 callbacks)
+      const unboundCard = await fsRuntime.handleInboundEvent({
+        kind: 'card.action.trigger',
+        eventId: 'evt_fs_unbound_card',
+        operatorOpenId: 'ou_stranger_12345678',
+        actionValue: { decisionId: 'dec_unb', revision: 0, actionDigest: 'sha256:u0', action: 'approve' },
+      })
+      expect(unboundCard.kind === 'rejected' && unboundCard.code).toBe('NOT_FOUND')
+      const nonAdminCard = await fsRuntime.handleInboundEvent({
+        kind: 'card.action.trigger',
+        eventId: 'evt_fs_nonadmin_card',
+        operatorOpenId: 'ou_member_12345678',
+        actionValue: { decisionId: 'dec_na', revision: 0, actionDigest: 'sha256:na0', action: 'approve' },
+      })
+      expect(nonAdminCard.kind === 'rejected' && nonAdminCard.code).toBe('FORBIDDEN')
+      expect(callbacks).toHaveLength(0)
+
+      // 5b. Structured card.action.trigger (revision 0) bound to operator.open_id -> settles as p_human_admin
       const adminCard = await fsRuntime.handleInboundEvent({
         kind: 'card.action.trigger',
         eventId: 'evt_fs_admin_card',
@@ -192,9 +244,14 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
       })
       expect(adminCard).toEqual({ kind: 'dispatched', requestId: asRequestId('ch:fs:card:evt_fs_admin_card') })
       expect(callbacks).toHaveLength(1)
-      expect(callbacks[0]?.checkOk).toBe(true)
       expect(callbacks[0]?.input.revision).toBe(0)
+      const inboxAfterCard = unwrapOk(await agentClient.messaging.query('inbox', {}))
+      const proofMsg = inboxAfterCard.items.find(
+        (i) => i.message.content[0]?.kind === 'text' && i.message.content[0].text === 'card_proof:dec_1:rev0:approve',
+      )
+      expect(proofMsg?.message.from).toBe('p_human_admin')
       assertNoSecretLeak(callbacks, secrets, 'feishu callbacks')
+      assertNoSecretLeak(inboxAfterCard.items, secrets, 'p_agent inbox after card')
 
       // 6. Per-endpoint revocation stops future Feishu ingress immediately
       unwrapOk(
@@ -266,7 +323,25 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
     fsRuntimes.push(fsRuntime)
     tgRuntimes.push(tgRuntime)
 
-    const unregFs = stack.msgRuntime.registry.register('endpoint', fsRuntime.transport)
+    // Observe directly at the registered Feishu transport's deliver boundary (proves messaging's
+    // filterPolicyCandidatesByActiveBindings rejects invalid candidates before transport.deliver).
+    const transportDeliverCalls: Array<{
+      accountId: string
+      messageIds: readonly string[]
+      deliveryIds: readonly string[]
+    }> = []
+    const unregFs = stack.msgRuntime.registry.register('endpoint', {
+      id: fsRuntime.transport.id,
+      async deliver(address, outbound) {
+        transportDeliverCalls.push({
+          accountId: address.accountId,
+          messageIds: outbound.members.map((m) => m.message.id),
+          deliveryIds: outbound.members.map((m) => m.deliveryId),
+        })
+        return fsRuntime.transport.deliver(address, outbound)
+      },
+      ...(fsRuntime.transport.reconcile ? { reconcile: fsRuntime.transport.reconcile } : {}),
+    })
     const unregTg = stack.msgRuntime.registry.register('endpoint', tgRuntime.transport)
 
     const unregWakeup = stack.msgRuntime.registry.register('wakeupPolicy', {
@@ -300,11 +375,16 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
     }
 
     try {
-      // 1. Explicit policy returning bare ou_* and foreign-app cli_appB:ou_* -> BOTH filtered out (0 Feishu API calls)
+      // 1. Explicit policy returning bare ou_* and foreign-app cli_appB:ou_* (paired with both active
+      //    app-A endpointRef and foreign app-B endpointRef) -> ALL filtered out BEFORE transport.deliver!
       policyCandidates = [
         {
           endpointRef: 'feishu:cli_appA:ou_human_12345678',
           address: { providerId: 'feishu', accountId: 'ou_human_12345678' },
+        },
+        {
+          endpointRef: 'feishu:cli_appA:ou_human_12345678',
+          address: { providerId: 'feishu', accountId: 'cli_appB:ou_human_12345678' },
         },
         {
           endpointRef: 'feishu:cli_appB:ou_human_12345678',
@@ -322,16 +402,17 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
         }),
       )
       await drainOutbox()
+      expect(transportDeliverCalls).toHaveLength(0)
       expect(fsApi.sent).toHaveLength(0)
 
-      // 2. Explicit policy returning app-qualified cli_appA:ou_human_12345678 -> accepted and delivered via Feishu
+      // 2. Explicit policy returning app-qualified cli_appA:ou_human_12345678 -> reaches transport & correlates messageId
       policyCandidates = [
         {
           endpointRef: 'feishu:cli_appA:ou_human_12345678',
           address: { providerId: 'feishu', accountId: 'cli_appA:ou_human_12345678' },
         },
       ]
-      unwrapOk(
+      const qualifiedSend = unwrapOk(
         await conductorClient.messaging.command('send', {
           requestId: asRequestId('req_pol_accept_qualified'),
           to: 'p_human',
@@ -342,7 +423,10 @@ describe('Spec p.30 P30-04 & ADR-0013 Amendment A: Feishu/Lark impersonation, po
         }),
       )
       await drainOutbox()
-      expect(fsApi.sent.length).toBeGreaterThanOrEqual(1)
+      expect(transportDeliverCalls).toHaveLength(1)
+      expect(transportDeliverCalls[0]?.accountId).toBe('cli_appA:ou_human_12345678')
+      expect(transportDeliverCalls[0]?.deliveryIds).toContain(qualifiedSend.deliveryId)
+      expect(transportDeliverCalls[0]?.messageIds).toContain(qualifiedSend.messageId)
       expect(fsApi.sent.at(-1)?.request.receiveId).toBe('ou_human_12345678')
       const fsCountBeforeFailover = fsApi.sent.length
 
