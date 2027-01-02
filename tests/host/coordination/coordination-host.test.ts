@@ -118,7 +118,10 @@ describe('Real-host integration and restart durability (@conductable/coordinatio
               phase: string
               status: string
               t3LeaseId?: string
-              persistedLeaseId?: string
+              stage1Status?: string
+              stage5Status?: string
+              staleLeaseFenced?: boolean
+              t3RunStateAfterRestart?: string
             },
         )
       const seedRecord = records.find((r) => r.phase === 'seed')
@@ -126,7 +129,10 @@ describe('Real-host integration and restart durability (@conductable/coordinatio
       expect(seedRecord?.status).toBe('PASS')
       expect(verifyRecord?.status).toBe('PASS')
       expect(typeof seedRecord?.t3LeaseId === 'string' && seedRecord.t3LeaseId.length > 0).toBe(true)
-      expect(verifyRecord?.persistedLeaseId).toBe(seedRecord?.t3LeaseId)
+      expect(verifyRecord?.stage1Status).toBe('ready')
+      expect(verifyRecord?.stage5Status).toBe('ready')
+      expect(verifyRecord?.staleLeaseFenced).toBe(true)
+      expect(verifyRecord?.t3RunStateAfterRestart).toBe('in-doubt')
 
       expect(existsSync(join(dshHome, 'data', 'profiles', 'coord-host-test', 'conductable-coordination', 'coordination.sqlite'))).toBe(true)
     } finally {
