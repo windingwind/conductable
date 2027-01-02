@@ -27,6 +27,7 @@ import {
 } from './p0-b-policy.mjs'
 import { buildSubprocessEnv } from '../../../packages/provider-claude/src/infra/sdk-transport.js'
 import {
+  TMP_ROOT,
   applyIsolatedClaudeProcessEnv,
   assertNotDesignatedClaudeTestHome,
   cloneClaudeAuthToDisposableConfigDir,
@@ -40,6 +41,7 @@ import {
   withIsolatedP0bEnv,
 } from './p0-b-support.mjs'
 import { createRealClaudeLiveSession } from '../../probes/ring/live-ring-runner.js'
+import { checkRingPreflight } from '../../probes/ring/ring-preflight.js'
 import { createResolvedToolAttachment } from '../../../packages/api-v1/src/session/index.js'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 import {
@@ -670,6 +672,50 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         await session.dispose()
       }
       expect(readdirSync(fakeHome).toSorted()).toEqual(ringBefore)
+
+      // 5. Startup ENOENT (nonexistent TMPDIR) restores CLAUDE_CONFIG_DIR and removes the cloned dir.
+      const disposableRoot = join(TMP_ROOT, 'disposable-config')
+      const beforeCloneCount = existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0
+      const savedTmpDir = process.env['TMPDIR']
+      const savedCfgDir = process.env['CLAUDE_CONFIG_DIR']
+      process.env['CLAUDE_CONFIG_DIR'] = '/sentinel/prior-claude-dir'
+      process.env['TMPDIR'] = join(fakeHome, 'nonexistent-tmpdir-for-enoent')
+      try {
+        await expect(createRealClaudeLiveSession({ homeDir: fakeHome, attachment })).rejects.toThrow(/ENOENT/)
+        expect(process.env['CLAUDE_CONFIG_DIR']).toBe('/sentinel/prior-claude-dir')
+        const afterCloneCount = existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0
+        expect(afterCloneCount).toBe(beforeCloneCount)
+      } finally {
+        if (savedTmpDir === undefined) delete process.env['TMPDIR']
+        else process.env['TMPDIR'] = savedTmpDir
+        if (savedCfgDir === undefined) delete process.env['CLAUDE_CONFIG_DIR']
+        else process.env['CLAUDE_CONFIG_DIR'] = savedCfgDir
+      }
+
+      // 6. ring-preflight agrees with cloneClaudeAuthToDisposableConfigDir: rejects symlink-only .credentials.json and auth.json-only.
+      const symlinkCredHome = mkdtempSync(join(tmpdir(), 'claude-ring-symlink-cred-'))
+      const authJsonOnlyHome = mkdtempSync(join(tmpdir(), 'claude-ring-authjson-'))
+      const regularCredHome = mkdtempSync(join(tmpdir(), 'claude-ring-regular-cred-'))
+      const credTarget = join(fakeHome, 'cred-target.json')
+      try {
+        writeFileSync(credTarget, JSON.stringify({ accessToken: 'tok-regular' }), 'utf8')
+        symlinkSync(credTarget, join(symlinkCredHome, '.credentials.json'))
+        writeFileSync(join(authJsonOnlyHome, 'auth.json'), JSON.stringify({ accessToken: 'tok-authjson' }), 'utf8')
+        writeFileSync(join(regularCredHome, '.credentials.json'), JSON.stringify({ accessToken: 'tok-regular' }), 'utf8')
+
+        const symlinkReport = await checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: symlinkCredHome })
+        expect(symlinkReport.harnesses.find((h) => h.harness === 'claude')?.ready).toBe(false)
+
+        const authJsonReport = await checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: authJsonOnlyHome })
+        expect(authJsonReport.harnesses.find((h) => h.harness === 'claude')?.ready).toBe(false)
+
+        const regularReport = await checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: regularCredHome })
+        expect(regularReport.harnesses.find((h) => h.harness === 'claude')?.ready).toBe(true)
+      } finally {
+        rmSync(symlinkCredHome, { recursive: true, force: true })
+        rmSync(authJsonOnlyHome, { recursive: true, force: true })
+        rmSync(regularCredHome, { recursive: true, force: true })
+      }
     } finally {
       rmSync(fakeHome, { recursive: true, force: true })
       rmSync(symlinkOnlyHome, { recursive: true, force: true })

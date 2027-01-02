@@ -1,4 +1,5 @@
 /** Type declarations for `p0-b-support.mjs` so strict Vitest TypeScript tests typecheck without `any`. */
+export declare const TMP_ROOT: string
 export declare const CLAUDE_AUTH_FILES: readonly string[]
 export declare function hasClaudeConfigAuth(configDir: string): boolean
 export declare function assertNotDesignatedClaudeTestHome(
