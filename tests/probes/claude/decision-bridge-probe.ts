@@ -36,7 +36,11 @@ import {
   type ClaudeDecisionSessionPort,
   type ClaudeRuntimeProvider,
 } from '../../../packages/provider-claude/src/index.js'
-import { applyIsolatedClaudeProcessEnv } from '../../integration/claude/p0-b-support.mjs'
+import {
+  applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
+} from '../../integration/claude/p0-b-support.mjs'
 
 export interface LiveDecisionBridgeResult {
   readonly passed: boolean
@@ -98,7 +102,9 @@ export async function runLiveDecisionBridgeProbe(opts: {
   readonly model: string
   readonly expectedContent: string
 }): Promise<LiveDecisionBridgeResult> {
-  const restoreEnv = applyIsolatedClaudeProcessEnv(opts.configDir)
+  const disposable = cloneClaudeAuthToDisposableConfigDir(opts.configDir)
+  assertNotDesignatedClaudeTestHome(disposable.configDir)
+  const restoreEnv = applyIsolatedClaudeProcessEnv(disposable.configDir)
   const targetPath = join(opts.workspace, 'decision-bridge.txt')
   const expectedDigest = computeActionDigest('Write', {
     file_path: targetPath,
@@ -110,7 +116,7 @@ export async function runLiveDecisionBridgeProbe(opts: {
   })
 
   const provider = createClaudeProvider({
-    configDir: opts.configDir,
+    configDir: disposable.configDir,
     defaultWorkspace: { rootPath: opts.workspace },
     model: opts.model,
     settingSources: ['user', 'project'],
@@ -289,5 +295,6 @@ export async function runLiveDecisionBridgeProbe(opts: {
     bridgeRef.dispose()
     provider.dispose()
     restoreEnv()
+    disposable.dispose()
   }
 }

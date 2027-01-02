@@ -20,7 +20,7 @@ import {
   TMP_ROOT,
   applyIsolatedClaudeProcessEnv,
   loadPinnedSdk,
-  prepareProbeEnv,
+  prepareDisposableProbeEnv,
   writeLine,
   writeTrace,
 } from './p0-b-support.mjs'
@@ -165,8 +165,8 @@ async function runHostStopScenario(provider, ref, ws, trace) {
 
 async function main() {
   const promoteTraces = process.argv.includes('--promote-traces')
-  const env = prepareProbeEnv()
-  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  const prepared = prepareDisposableProbeEnv()
+  const restoreEnv = applyIsolatedClaudeProcessEnv(prepared.configDir)
   try {
     const { sdk } = await loadPinnedSdk()
     const ws = join(TMP_ROOT, `p0e-${Date.now()}`)
@@ -176,7 +176,7 @@ async function main() {
     const provider = createClaudeProvider({
       model: PROBE_MODEL,
       settingSources: ['user'],
-      configDir: env.CLAUDE_CONFIG_DIR,
+      configDir: prepared.configDir,
       defaultWorkspace: { rootPath: ws },
     })
 
@@ -203,6 +203,7 @@ async function main() {
     writeLine(`\n=== P0-E(claude) SUMMARY ===\n${JSON.stringify({ checks, tracePath }, null, 2)}`)
   } finally {
     restoreEnv()
+    prepared.dispose()
   }
 }
 
