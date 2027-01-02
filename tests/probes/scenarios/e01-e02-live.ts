@@ -114,10 +114,23 @@ function makeScratchDir(prefix: string): string {
   return mkdtempSync(join(base, `${prefix}-`))
 }
 
+function executionsMatch(
+  expected: { readonly nativeExecutionId: string; readonly turnId?: string; readonly generation: number },
+  actual: { readonly nativeExecutionId: string; readonly turnId?: string; readonly generation: number },
+): boolean {
+  if (expected.generation !== actual.generation) return false
+  if (expected.nativeExecutionId !== actual.nativeExecutionId) return false
+  if (expected.turnId !== undefined && actual.turnId !== undefined && expected.turnId !== actual.turnId) {
+    return false
+  }
+  return true
+}
+
 /**
- * Awaits a correlated `command.settled` event for `(sessionId, requestId)` and rejects any
- * non-completed settlement (`failed`, `in-doubt`, etc.) or non-completed `turn.completed`
- * (`failed`, `interrupted`, `unknown`) on the same session. Unrelated `requestId`s are ignored.
+ * Awaits a correlated `command.settled` event for `(sessionId, requestId)` and, in `turn-completed`
+ * mode (Codex), correlates the subsequent `turn.completed` strictly to `command.settled.execution`
+ * (`nativeExecutionId`, `turnId`, `generation`) so another turn on the same session cannot mask
+ * failure or credit the wrong turn. Rejects non-completed settlements and outcomes.
  */
 export function awaitSuccessfulSessionTurn(
   subscribe: (cb: (ev: RuntimeEventV1) => void) => () => void,
@@ -132,6 +145,23 @@ export function awaitSuccessfulSessionTurn(
   const timeoutMs = params.timeoutMs ?? 120_000
   const waitFor = params.waitFor ?? 'command-settled'
   return new Promise((resolvePromise, rejectPromise) => {
+    let targetExecution: {
+      readonly nativeExecutionId: string
+      readonly turnId?: string
+      readonly generation: number
+    } | null = null
+    const bufferedTurns: Array<Extract<RuntimeEventV1, { readonly kind: 'turn.completed' }>> = []
+
+    const settleFromTurn = (turnEv: Extract<RuntimeEventV1, { readonly kind: 'turn.completed' }>) => {
+      clearTimeout(timer)
+      dispose()
+      if (turnEv.outcome !== 'completed') {
+        rejectPromise(new Error(`${params.label} turn completed with non-completed outcome=${turnEv.outcome}`))
+        return
+      }
+      resolvePromise({ requestId: params.requestId, outcome: 'completed' })
+    }
+
     const timer = setTimeout(() => {
       dispose()
       rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for ${params.label}`))
@@ -153,20 +183,34 @@ export function awaitSuccessfulSessionTurn(
           clearTimeout(timer)
           dispose()
           resolvePromise({ requestId: ev.requestId, outcome: 'completed' })
+          return
         }
+        if (!ev.execution) {
+          clearTimeout(timer)
+          dispose()
+          rejectPromise(new Error(`${params.label} command.settled missing execution reference for turn correlation`))
+          return
+        }
+        targetExecution = ev.execution
+        const earlyMatch = bufferedTurns.find((t) => executionsMatch(targetExecution!, t.execution))
+        if (earlyMatch) settleFromTurn(earlyMatch)
         return
       }
       if (ev.kind === 'turn.completed' && ev.sessionRef.id === params.sessionId) {
-        if (ev.outcome !== 'completed') {
-          clearTimeout(timer)
-          dispose()
-          rejectPromise(new Error(`${params.label} turn completed with non-completed outcome=${ev.outcome}`))
+        if (waitFor === 'command-settled') {
+          if (ev.outcome !== 'completed') {
+            clearTimeout(timer)
+            dispose()
+            rejectPromise(new Error(`${params.label} turn completed with non-completed outcome=${ev.outcome}`))
+          }
           return
         }
-        if (waitFor === 'turn-completed') {
-          clearTimeout(timer)
-          dispose()
-          resolvePromise({ requestId: params.requestId, outcome: 'completed' })
+        if (!targetExecution) {
+          bufferedTurns.push(ev)
+          return
+        }
+        if (executionsMatch(targetExecution, ev.execution)) {
+          settleFromTurn(ev)
         }
       }
     })
@@ -786,9 +830,15 @@ export async function runLiveE01(options?: {
       await owner.session.query('history', { sessionId: claudeSessionId }),
       'claude history after reload',
     )
+    const beforeHistoryIds = claudeHistoryBeforeUninstall.items.map((item) => item.id)
+    const afterHistoryIds = new Set(claudeHistoryAfterReload.items.map((item) => item.id))
+    const hasSeededInitContent = claudeHistoryAfterReload.items.some((item) =>
+      item.content.includes('E01-CLAUDE-INIT'),
+    )
     const claudeSession1HistoryRetainedAfterReload =
-      claudeHistoryBeforeUninstall.items.length > 0 &&
-      claudeHistoryAfterReload.items.length >= claudeHistoryBeforeUninstall.items.length
+      beforeHistoryIds.length > 0 &&
+      beforeHistoryIds.every((id) => afterHistoryIds.has(id)) &&
+      hasSeededInitContent
 
     await recordAttempt(attempts, 'claude-resume-after-reload', 'claude', 'e01-claude-reload-send', () =>
       sendAndAwaitCompleted(claudeSessionId, 'e01-claude-reload-send', 'Reply with E01-CLAUDE-RELOADED only.'),

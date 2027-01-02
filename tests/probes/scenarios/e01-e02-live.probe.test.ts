@@ -85,6 +85,41 @@ describe('Wave-2 live-tier E01 & E02 three-harness probes (DSH + Codex + Claude)
     }
     await expect(p3).rejects.toThrow(/non-completed outcome=interrupted/)
 
+    // 3b. turn-completed mode correlates strictly to command.settled.execution:
+    //     another turn B completing on the same session must NOT mask target turn A failing.
+    const execA = { providerInstanceId: pid, nativeExecutionId: 'exec-A', turnId: 'turn-A', generation: 1 }
+    const execB = { providerInstanceId: pid, nativeExecutionId: 'exec-B', turnId: 'turn-B', generation: 1 }
+    const listeners3b = new Set<(ev: RuntimeEventV1) => void>()
+    const p3b = awaitSuccessfulSessionTurn(
+      (cb) => {
+        listeners3b.add(cb)
+        return () => listeners3b.delete(cb)
+      },
+      { sessionId: ref.id, requestId: asRequestId('req-turn-a-fail'), label: 'turn-a-fail', waitFor: 'turn-completed', timeoutMs: 2_000 },
+    )
+    for (const cb of listeners3b) {
+      cb({ ...base, kind: 'command.settled', sessionRef: ref, requestId: asRequestId('req-turn-a-fail'), execution: execA, outcome: 'completed' })
+      cb({ ...base, kind: 'turn.completed', sessionRef: ref, execution: execB, outcome: 'completed' })
+      cb({ ...base, kind: 'turn.completed', sessionRef: ref, execution: execA, outcome: 'failed' })
+    }
+    await expect(p3b).rejects.toThrow(/non-completed outcome=failed/)
+
+    // 3c. turn-completed mode positive control: unrelated turn B failing is ignored; matching turn A completing resolves.
+    const listeners3c = new Set<(ev: RuntimeEventV1) => void>()
+    const p3c = awaitSuccessfulSessionTurn(
+      (cb) => {
+        listeners3c.add(cb)
+        return () => listeners3c.delete(cb)
+      },
+      { sessionId: ref.id, requestId: asRequestId('req-turn-a-ok'), label: 'turn-a-ok', waitFor: 'turn-completed', timeoutMs: 2_000 },
+    )
+    for (const cb of listeners3c) {
+      cb({ ...base, kind: 'command.settled', sessionRef: ref, requestId: asRequestId('req-turn-a-ok'), execution: execA, outcome: 'completed' })
+      cb({ ...base, kind: 'turn.completed', sessionRef: ref, execution: execB, outcome: 'failed' })
+      cb({ ...base, kind: 'turn.completed', sessionRef: ref, execution: execA, outcome: 'completed' })
+    }
+    await expect(p3c).resolves.toEqual({ requestId: asRequestId('req-turn-a-ok'), outcome: 'completed' })
+
     // 4. Forward-only 6-hop E02 set MUST fail evaluateE02RingHops.
     const forwardOnly: RingHopRecord[] = [
       { direction: 'forward', kind: 'send', from: 'dsh', to: 'codex', messageId: 'm1', deliveryId: 'd1', replyTo: null, observedStates: ['accepted', 'delivered', 'processed'] },
