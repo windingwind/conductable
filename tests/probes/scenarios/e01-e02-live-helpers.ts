@@ -17,6 +17,8 @@ import type {
   SessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
 import {
+  TMP_ROOT,
+  assertNotDesignatedClaudeTestHome,
   createEphemeralClaudeConfigDir,
   hasClaudeConfigAuth,
 } from '../../integration/claude/p0-b-support.mjs'
@@ -200,27 +202,37 @@ export function preflightThreeHomesIsolated(
     }
   }
 
-  const ephemeralClaudeDir = createEphemeralClaudeConfigDir()
+  const ephemeralClaudeParent = join(TMP_ROOT, 'ephemeral-config')
   let claudeVersion: string | null = null
+  let ephemeralParentSafe = true
   try {
-    const claudeEnv: NodeJS.ProcessEnv = {
-      PATH: sourceEnv['PATH'] ?? '/usr/bin:/bin',
-      HOME: sourceEnv['HOME'] ?? ephemeralClaudeDir,
-      ...(sourceEnv['USER'] ? { USER: sourceEnv['USER'] } : {}),
-      ...(sourceEnv['LOGNAME'] ? { LOGNAME: sourceEnv['LOGNAME'] } : {}),
-      ...(sourceEnv['TMPDIR'] ? { TMPDIR: sourceEnv['TMPDIR'] } : {}),
-      ...(sourceEnv['LANG'] ? { LANG: sourceEnv['LANG'] } : {}),
-      CLAUDE_CONFIG_DIR: ephemeralClaudeDir,
-    }
-    const claudeVerRes = runIsolatedCli('claude', ['--version'], claudeEnv)
-    claudeVersion = claudeVerRes.status === 0 && claudeVerRes.out ? claudeVerRes.out.split(/\r?\n/)[0] ?? null : null
-  } finally {
-    rmSync(ephemeralClaudeDir, { recursive: true, force: true })
+    assertNotDesignatedClaudeTestHome(ephemeralClaudeParent, sourceEnv)
+  } catch (err) {
+    ephemeralParentSafe = false
+    reasons.push(err instanceof Error ? err.message : String(err))
   }
-  if (!claudeVersion) {
-    reasons.push('claude CLI unavailable in isolated env')
-  } else if (!hasClaudeConfigAuth(claudeRes.homeDir)) {
-    reasons.push('CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials')
+  if (ephemeralParentSafe) {
+    const ephemeralClaudeDir = createEphemeralClaudeConfigDir(ephemeralClaudeParent)
+    try {
+      const claudeEnv: NodeJS.ProcessEnv = {
+        PATH: sourceEnv['PATH'] ?? '/usr/bin:/bin',
+        HOME: sourceEnv['HOME'] ?? ephemeralClaudeDir,
+        ...(sourceEnv['USER'] ? { USER: sourceEnv['USER'] } : {}),
+        ...(sourceEnv['LOGNAME'] ? { LOGNAME: sourceEnv['LOGNAME'] } : {}),
+        ...(sourceEnv['TMPDIR'] ? { TMPDIR: sourceEnv['TMPDIR'] } : {}),
+        ...(sourceEnv['LANG'] ? { LANG: sourceEnv['LANG'] } : {}),
+        CLAUDE_CONFIG_DIR: ephemeralClaudeDir,
+      }
+      const claudeVerRes = runIsolatedCli('claude', ['--version'], claudeEnv)
+      claudeVersion = claudeVerRes.status === 0 && claudeVerRes.out ? claudeVerRes.out.split(/\r?\n/)[0] ?? null : null
+    } finally {
+      rmSync(ephemeralClaudeDir, { recursive: true, force: true })
+    }
+    if (!claudeVersion) {
+      reasons.push('claude CLI unavailable in isolated env')
+    } else if (!hasClaudeConfigAuth(claudeRes.homeDir)) {
+      reasons.push('CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials')
+    }
   }
 
   const versions = { dsh: dshVersion, codex: codexVersion, claude: claudeVersion }

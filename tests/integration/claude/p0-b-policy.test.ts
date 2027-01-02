@@ -779,21 +779,49 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         chmodSync(claudeBin, 0o755)
         writeFileSync(join(dshStubHome, '.credentials.yaml'), 'deepseek-account:\n  accessToken: tok\n', 'utf8')
 
-        const preOk = preflightThreeHomesIsolated({
+        const preOkEnv = {
           PATH: `${stubBin}:/usr/bin:/bin`,
           DSH_CLI: dshBin,
           CONDUCTABLE_TEST_DSH_HOME: dshStubHome,
           CONDUCTABLE_TEST_CODEX_HOME: codexStubHome,
           CONDUCTABLE_TEST_CLAUDE_HOME: fakeHome,
-        })
+        }
+        const preOk = preflightThreeHomesIsolated(preOkEnv)
         expect(preOk.ok).toBe(true)
         const observedClaudeDirs = readFileSync(claudeCfgLog, 'utf8').trim().split(/\r?\n/).filter(Boolean)
         expect(observedClaudeDirs.length).toBeGreaterThan(0)
         for (const dir of observedClaudeDirs) {
-          expect(dir).not.toBe(fakeHome)
-          expect(dir).not.toBe(realpathSync(fakeHome))
+          expect(() => assertNotDesignatedClaudeTestHome(dir, preOkEnv)).not.toThrow()
         }
         expect(readdirSync(fakeHome).toSorted()).toEqual(beforeE02Entries)
+
+        // 7b-ii. Overlapping ephemeral parent (CONDUCTABLE_TEST_CLAUDE_HOME === TMP_ROOT/ephemeral-config)
+        //        must fail preflight BEFORE mkdir or claude CLI launch, with zero mutations to the home.
+        const overlapHome = join(TMP_ROOT, 'ephemeral-config')
+        const overlapExisted = existsSync(overlapHome)
+        mkdirSync(overlapHome, { recursive: true })
+        const overlapSettings = join(overlapHome, 'settings.json')
+        const overlapSettingsExisted = existsSync(overlapSettings)
+        const overlapSettingsPrev = overlapSettingsExisted ? readFileSync(overlapSettings, 'utf8') : null
+        try {
+          writeFileSync(overlapSettings, JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+          const beforeOverlapEntries = readdirSync(overlapHome).toSorted()
+          writeFileSync(claudeCfgLog, '', 'utf8')
+          const preOverlap = preflightThreeHomesIsolated({
+            PATH: `${stubBin}:/usr/bin:/bin`,
+            DSH_CLI: dshBin,
+            CONDUCTABLE_TEST_DSH_HOME: dshStubHome,
+            CONDUCTABLE_TEST_CODEX_HOME: codexStubHome,
+            CONDUCTABLE_TEST_CLAUDE_HOME: overlapHome,
+          })
+          expect(preOverlap.ok).toBe(false)
+          expect(readFileSync(claudeCfgLog, 'utf8').trim()).toBe('')
+          expect(readdirSync(overlapHome).toSorted()).toEqual(beforeOverlapEntries)
+        } finally {
+          if (overlapSettingsPrev !== null) writeFileSync(overlapSettings, overlapSettingsPrev, 'utf8')
+          else rmSync(overlapSettings, { force: true })
+          if (!overlapExisted) rmSync(overlapHome, { recursive: true, force: true })
+        }
 
         const preSymlink = preflightThreeHomesIsolated({
           PATH: `${stubBin}:/usr/bin:/bin`,
