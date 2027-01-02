@@ -1136,14 +1136,22 @@ process.exit(1)
         rmSync(m2MiniTmp, { recursive: true, force: true })
       }
 
-      // 2. Populate W2 manifests: COMP-HOST, COMP-03 (complete), PROV-03 (with deferResume correlated_resume),
-      //    MSG-02 (L5 + L8 companion), REC-02 (#153 backup + 3 crash points), REC-01 (startup gates), DEC-03 (digest alignment)
-      writeM('COMP-HOST', '2027-01-02T00-00-01Z', {
+      // 2. Populate W2 manifests: COMP-01 (host matrix), COMP-02 (frozen RC), COMP-02-SURFACE (supplementary),
+      //    COMP-03 (complete), PROV-03 (with deferResume correlated_resume), MSG-02, REC-02, REC-01, DEC-03
+      writeM('COMP-01', '2027-01-02T00-00-01Z', {
         actual: {
           passedCases: 15,
           dshCliChecked: true,
           detectedDshCliVersion: '0.4.1-alpha.1',
           detectedCordisVersion: '4.3.1-alpha.1',
+        },
+      })
+      writeM('COMP-02-SURFACE', '2027-01-02T00-00-01Z-surface', {
+        actual: {
+          sourceMode: 'packed-tarball',
+          browserBundleVerified: true,
+          dtsStrictBundlerVerified: true,
+          deepImportsRejected: true,
         },
       })
       writeM('COMP-03', '2027-01-02T00-00-02Z-api-range', {
@@ -1200,7 +1208,7 @@ process.exit(1)
         command: 'pnpm test:contract',
         actual: { cooldownVerified: true, hopLimitVerified: true, budgetVerified: true },
       })
-      writeM('COMP-01', '2027-01-02T00-00-01Z-frozen', {
+      writeM('COMP-02', '2027-01-02T00-00-01Z-frozen', {
         expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true, unmodifiedConsumerMatches: true },
         actual: { unmodifiedConsumerMatches: true, frozenExamplesRunnableVerified: true },
       })
@@ -1313,9 +1321,11 @@ process.exit(1)
       writeFileSync(join(evDir, 'E04-feishu/2027-01-02T00-00-10Z/trace.jsonl'), '{"event":"feishu"}\n')
 
       const w2Res = generateW2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      // All 8 newly-wired W2 IDs pass with affirmative subcriteria (incl. COMP-02 frozen RC producer shape)
-      assert.match(w2Res.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*COMP-HOST.* \| `W2: PASS` \|/)
-      assert.match(w2Res.markdown, /\| Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .*COMP-01.* \| `W2: PASS` \|/)
+      // All 8 newly-wired W2 IDs pass with affirmative subcriteria, each reading strictly from its own manifest dir
+      assert.match(w2Res.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*artifacts\/evidence\/COMP-01\/.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /\| Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .*artifacts\/evidence\/COMP-02\/.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /\| API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .*artifacts\/evidence\/COMP-03\/.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /Public `@conductable\/api-v1` packed-tarball browser safety.*artifacts\/evidence\/COMP-02-SURFACE\/.* \| `Supplementary: PASS` \|/)
       assert.match(w2Res.markdown, /\| API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .*COMP-03.* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Real Claude Code provider.* \| `PROV-03` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Wakeup batching.* \| `MSG-02` \| .* \| `W2: PASS` \|/)
@@ -1392,7 +1402,7 @@ process.exit(1)
         actual: { openedDecisionCount: 1, decisionBound: false, staleDigestConflict: true, bridgeAppliedCount: 1, fileContentMatches: true, crossProviderDigestAligned: true },
       })
       // (e) COMP-02 contradictory fixture: expected true but actual.usedRetainedFrozenArtifacts=false MUST stay W2: NOT_VERIFIED
-      writeW2Neg('COMP-01', '2027-01-02T00-00-24Z', {
+      writeW2Neg('COMP-02', '2027-01-02T00-00-24Z', {
         requirement: 'R07',
         mode: 'deterministic',
         expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true },
@@ -2235,7 +2245,6 @@ process.exit(1)
         {
           name: 'COMP-02 rejects frozenExamplesRunnableVerified=false even when real frozen RC consumer passes',
           row: 'COMP-02',
-          evidenceTestId: 'COMP-01',
           actual: {
             isRealFrozenRc: true,
             usedRetainedFrozenArtifacts: true,
@@ -2249,7 +2258,6 @@ process.exit(1)
         {
           name: 'COMP-02 rejects split runs (primary retained+non-runnable, companion source-rebuilt+runnable)',
           row: 'COMP-02',
-          evidenceTestId: 'COMP-01',
           actual: {
             isRealFrozenRc: true,
             usedRetainedFrozenArtifacts: true,
@@ -2258,7 +2266,7 @@ process.exit(1)
           },
           extraRuns: [
             {
-              testId: 'COMP-01',
+              testId: 'COMP-02',
               runId: '2027-01-02T01-01-59Z-companion-rebuilt',
               actual: {
                 isRealFrozenRc: true,
@@ -2269,6 +2277,30 @@ process.exit(1)
             },
           ],
           reasonRe: /missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\)/,
+        },
+        {
+          name: 'COMP-01 does not read legacy COMP-HOST manifest and COMP-02 does not read COMP-02-SURFACE',
+          row: 'COMP-02',
+          evidenceTestId: 'COMP-02-SURFACE',
+          actual: {
+            sourceMode: 'packed-tarball',
+            browserBundleVerified: true,
+            dtsStrictBundlerVerified: true,
+            deepImportsRejected: true,
+          },
+          extraRuns: [
+            {
+              testId: 'COMP-HOST',
+              runId: '2027-01-02T01-02-00Z',
+              actual: {
+                passedCases: 15,
+                dshCliChecked: true,
+                detectedDshCliVersion: '0.4.1-alpha.1',
+                detectedCordisVersion: '4.3.1-alpha.1',
+              },
+            },
+          ],
+          reasonRe: /awaiting frozen RC candidate tarball baseline under artifacts\/evidence\/COMP-02\//,
         },
       ]
 

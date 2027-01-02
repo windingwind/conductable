@@ -332,8 +332,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:compat',
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
-    evidenceTestId: 'COMP-HOST',
-    defaultReason: 'pending host support matrix evidence manifest under artifacts/evidence/COMP-HOST/ (L6)',
+    defaultReason: 'pending host support matrix evidence manifest under artifacts/evidence/COMP-01/ (L6)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -360,8 +359,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:compat',
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
-    evidenceTestId: 'COMP-01',
-    defaultReason: 'awaiting frozen RC candidate tarball baseline (L8)',
+    defaultReason: 'awaiting frozen RC candidate tarball baseline under artifacts/evidence/COMP-02/ (L6/L8)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -1566,14 +1564,14 @@ export function generateW2Evidence({
 
   // Supplementary checks (never counted in R01–R08 PASS totals)
   const supplementaryRows = []
-  const comp02Supplementary = byTestId.get('COMP-02')
+  const comp02Supplementary = byTestId.get('COMP-02-SURFACE')
   if (comp02Supplementary) {
     const supDetails = readManifestDetails(
       evidenceDir,
       join(comp02Supplementary.testId, comp02Supplementary.latestRun, 'manifest.json'),
     )
     const supCommit = supDetails?.commit || comp02Supplementary.commit
-    const supFailed = listSameCommitFailedRuns(evidenceDir, 'COMP-02', acceptedShas)
+    const supFailed = listSameCommitFailedRuns(evidenceDir, 'COMP-02-SURFACE', acceptedShas)
     const supActual = asRecord(supDetails?.actual)
     const isPackedSurface =
       supActual?.sourceMode === 'packed-tarball'
