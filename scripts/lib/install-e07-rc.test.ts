@@ -43,75 +43,104 @@ afterEach(() => {
   }
 })
 
+interface RetainedFrozenFixtureOptions {
+  readonly repoRoot: string
+  readonly artifactDir: string
+  readonly baselineId: string
+  readonly gitRef: string
+  readonly packageVersion: string
+  readonly reportSha: string
+  readonly tarballText: string
+  readonly retainedArtifactsDir?: string
+}
+
+function writeRetainedFrozenFixture(opts: RetainedFrozenFixtureOptions): {
+  readonly baselinePath: string
+  readonly manifestPath: string
+  readonly consumerPath: string
+  readonly consumerSha: string
+  readonly cleanManifest: Record<string, unknown>
+  readonly baseDescriptor: Record<string, unknown>
+} {
+  mkdirSync(join(opts.repoRoot, 'fixtures', 'legacy-plugins'), { recursive: true })
+  mkdirSync(join(opts.artifactDir, 'tarballs'), { recursive: true })
+  mkdirSync(join(opts.artifactDir, 'consumer', 'dist'), { recursive: true })
+
+  const tarballBytes = Buffer.from(opts.tarballText)
+  const consumerBytes = Buffer.from('console.log("{}")\n')
+  const tarballSha = createHash('sha256').update(tarballBytes).digest('hex')
+  const consumerSha = createHash('sha256').update(consumerBytes).digest('hex')
+  const exportsList = ['.', './common', './session']
+
+  const consumerPath = join(opts.artifactDir, 'consumer', 'dist', 'consumer.js')
+  writeFileSync(join(opts.artifactDir, 'tarballs', 'conductable-api-v1.tgz'), tarballBytes)
+  writeFileSync(consumerPath, consumerBytes)
+
+  const cleanManifest: Record<string, unknown> = {
+    schemaVersion: 1,
+    baselineId: opts.baselineId,
+    gitRef: opts.gitRef,
+    resolvedCommit: opts.gitRef,
+    gitDirty: false,
+    packageName: '@conductable/api-v1',
+    packageVersion: opts.packageVersion,
+    contractReportSha256: opts.reportSha,
+    exports: exportsList,
+    tarball: 'tarballs/conductable-api-v1.tgz',
+    tarballSha256: tarballSha,
+    tarballBytes: tarballBytes.length,
+    compiledConsumer: 'consumer/dist/consumer.js',
+    compiledConsumerSha256: consumerSha,
+  }
+  const manifestPath = join(opts.artifactDir, 'baseline-manifest.json')
+  writeFileSync(manifestPath, JSON.stringify(cleanManifest, null, 2))
+  writeFileSync(
+    join(opts.artifactDir, 'SHA256SUMS'),
+    `${tarballSha}  tarballs/conductable-api-v1.tgz\n${consumerSha}  consumer/dist/consumer.js\n`,
+  )
+
+  const baselinePath = join(opts.repoRoot, 'fixtures', 'legacy-plugins', 'comp01-baseline.json')
+  const baseDescriptor: Record<string, unknown> = {
+    baselineId: opts.baselineId,
+    isRealFrozenRc: true,
+    gitDirty: false,
+    gitRef: opts.gitRef,
+    ...(opts.retainedArtifactsDir !== undefined
+      ? { retainedArtifactsDir: opts.retainedArtifactsDir }
+      : {}),
+    packageName: '@conductable/api-v1',
+    packageVersion: opts.packageVersion,
+    consumerPath: 'fixtures/legacy-plugins/rc-consumer',
+    contractReportSha256: opts.reportSha,
+    pinnedTarballSha256: tarballSha,
+    pinnedConsumerSha256: consumerSha,
+    expectedExports: exportsList,
+  }
+  writeFileSync(baselinePath, JSON.stringify(baseDescriptor, null, 2))
+
+  return { baselinePath, manifestPath, consumerPath, consumerSha, cleanManifest, baseDescriptor }
+}
+
 describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step)', () => {
   it('verifies a retained frozen RC directory against an independently pinned baseline without building', () => {
     const workDir = makeTempDir('e07-retained-rc-')
     const repoRoot = join(workDir, 'repo')
     const frozenDir = join(workDir, 'frozen-rc')
-    mkdirSync(join(repoRoot, 'fixtures', 'legacy-plugins'), { recursive: true })
-    mkdirSync(join(frozenDir, 'tarballs'), { recursive: true })
-    mkdirSync(join(frozenDir, 'consumer', 'dist'), { recursive: true })
-
-    const tarballBytes = Buffer.from('fake-frozen-api-v1-tarball-bytes')
-    const consumerBytes = Buffer.from('console.log("{}")\n')
-    const tarballSha = createHash('sha256').update(tarballBytes).digest('hex')
-    const consumerSha = createHash('sha256').update(consumerBytes).digest('hex')
-    const reportSha = 'a'.repeat(64)
-
-    writeFileSync(join(frozenDir, 'tarballs', 'conductable-api-v1.tgz'), tarballBytes)
-    writeFileSync(join(frozenDir, 'consumer', 'dist', 'consumer.js'), consumerBytes)
-    writeFileSync(
-      join(frozenDir, 'baseline-manifest.json'),
-      JSON.stringify({
-        schemaVersion: 1,
-        baselineId: 'rc1-frozen',
-        gitRef: 'deadbeef',
-        resolvedCommit: 'deadbeef',
-        gitDirty: false,
-        packageName: '@conductable/api-v1',
-        packageVersion: '1.0.0-rc.1',
-        contractReportSha256: reportSha,
-        exports: ['.', './common', './session'],
-        tarball: 'tarballs/conductable-api-v1.tgz',
-        tarballSha256: tarballSha,
-        tarballBytes: tarballBytes.length,
-        compiledConsumer: 'consumer/dist/consumer.js',
-        compiledConsumerSha256: consumerSha,
-      }, null, 2),
-    )
-    writeFileSync(
-      join(frozenDir, 'SHA256SUMS'),
-      `${tarballSha}  tarballs/conductable-api-v1.tgz\n${consumerSha}  consumer/dist/consumer.js\n`,
-    )
-
-    const baselinePath = join(repoRoot, 'fixtures', 'legacy-plugins', 'comp01-baseline.json')
-    writeFileSync(
-      baselinePath,
-      JSON.stringify({
-        baselineId: 'rc1-frozen',
-        isRealFrozenRc: true,
-        gitDirty: false,
-        gitRef: 'deadbeef',
-        packageName: '@conductable/api-v1',
-        packageVersion: '1.0.0-rc.1',
-        consumerPath: 'fixtures/legacy-plugins/rc-consumer',
-        contractReportSha256: reportSha,
-        pinnedTarballSha256: tarballSha,
-        pinnedConsumerSha256: consumerSha,
-        expectedExports: ['.', './common', './session'],
-      }, null, 2),
-    )
-
-    const res = prepareComp01FrozenConsumer({
+    const { baselinePath, consumerPath, consumerSha } = writeRetainedFrozenFixture({
       repoRoot,
-      workDir,
-      frozenDir,
-      baselinePath,
+      artifactDir: frozenDir,
+      baselineId: 'rc1-frozen',
+      gitRef: 'deadbeef',
+      packageVersion: '1.0.0-rc.1',
+      reportSha: 'a'.repeat(64),
+      tarballText: 'fake-frozen-api-v1-tarball-bytes',
     })
+
+    const res = prepareComp01FrozenConsumer({ repoRoot, workDir, frozenDir, baselinePath })
     expect(res).toEqual({
       baselineId: 'rc1-frozen',
       isRealFrozenRc: true,
-      compiledConsumerPath: join(frozenDir, 'consumer', 'dist', 'consumer.js'),
+      compiledConsumerPath: consumerPath,
       consumerSha256: consumerSha,
       source: 'frozen-dir',
     })
@@ -121,69 +150,24 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
     const workDir = makeTempDir('e07-prepare-unset-override-')
     const repoRoot = join(workDir, 'shallow-no-git-repo')
     const retainedRel = 'fixtures/legacy-plugins/m2-rc-test'
-    const retainedAbs = join(repoRoot, retainedRel)
-    mkdirSync(join(retainedAbs, 'tarballs'), { recursive: true })
-    mkdirSync(join(retainedAbs, 'consumer', 'dist'), { recursive: true })
-
-    const tarballBytes = Buffer.from('retained-m2-rc-tarball-bytes')
-    const consumerBytes = Buffer.from('console.log("{}")\n')
-    const tarballSha = createHash('sha256').update(tarballBytes).digest('hex')
-    const consumerSha = createHash('sha256').update(consumerBytes).digest('hex')
-    const reportSha = 'b'.repeat(64)
-    const pinnedCommit = 'fa88f9448e93c3bdff168e284be0330be9e97a19'
-
-    writeFileSync(join(retainedAbs, 'tarballs', 'conductable-api-v1.tgz'), tarballBytes)
-    writeFileSync(join(retainedAbs, 'consumer', 'dist', 'consumer.js'), consumerBytes)
-    const manifestPath = join(retainedAbs, 'baseline-manifest.json')
-    const cleanManifest = {
-      schemaVersion: 1,
-      baselineId: 'm2-rc-test',
-      gitRef: pinnedCommit,
-      resolvedCommit: pinnedCommit,
-      gitDirty: false,
-      packageName: '@conductable/api-v1',
-      packageVersion: '0.0.0',
-      contractReportSha256: reportSha,
-      exports: ['.', './common', './session'],
-      tarball: 'tarballs/conductable-api-v1.tgz',
-      tarballSha256: tarballSha,
-      tarballBytes: tarballBytes.length,
-      compiledConsumer: 'consumer/dist/consumer.js',
-      compiledConsumerSha256: consumerSha,
-    }
-    writeFileSync(manifestPath, JSON.stringify(cleanManifest, null, 2))
-    writeFileSync(
-      join(retainedAbs, 'SHA256SUMS'),
-      `${tarballSha}  tarballs/conductable-api-v1.tgz\n${consumerSha}  consumer/dist/consumer.js\n`,
-    )
-
-    const baselinePath = join(repoRoot, 'fixtures', 'legacy-plugins', 'comp01-baseline.json')
-    const baseDescriptor = {
-      baselineId: 'm2-rc-test',
-      isRealFrozenRc: true,
-      gitRef: pinnedCommit,
-      gitDirty: false,
-      retainedArtifactsDir: retainedRel,
-      packageName: '@conductable/api-v1',
-      packageVersion: '0.0.0',
-      consumerPath: 'fixtures/legacy-plugins/rc-consumer',
-      contractReportSha256: reportSha,
-      pinnedTarballSha256: tarballSha,
-      pinnedConsumerSha256: consumerSha,
-      expectedExports: ['.', './common', './session'],
-    }
-    writeFileSync(baselinePath, JSON.stringify(baseDescriptor, null, 2))
+    const { baselinePath, manifestPath, consumerPath, consumerSha, cleanManifest, baseDescriptor } =
+      writeRetainedFrozenFixture({
+        repoRoot,
+        artifactDir: join(repoRoot, retainedRel),
+        baselineId: 'm2-rc-test',
+        gitRef: 'fa88f9448e93c3bdff168e284be0330be9e97a19',
+        packageVersion: '0.0.0',
+        reportSha: 'b'.repeat(64),
+        tarballText: 'retained-m2-rc-tarball-bytes',
+        retainedArtifactsDir: retainedRel,
+      })
 
     // Positive: repoRoot is not even a git checkout and frozenDir is omitted; uses retainedArtifactsDir cleanly.
-    const res = prepareComp01FrozenConsumer({
-      repoRoot,
-      workDir,
-      baselinePath,
-    })
+    const res = prepareComp01FrozenConsumer({ repoRoot, workDir, baselinePath })
     expect(res).toEqual({
       baselineId: 'm2-rc-test',
       isRealFrozenRc: true,
-      compiledConsumerPath: join(retainedAbs, 'consumer', 'dist', 'consumer.js'),
+      compiledConsumerPath: consumerPath,
       consumerSha256: consumerSha,
       source: 'frozen-dir',
     })
@@ -195,22 +179,14 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
       JSON.stringify({ ...baseDescriptor, retainedArtifactsDir: null }, null, 2),
     )
     expect(() =>
-      prepareComp01FrozenConsumer({
-        repoRoot,
-        workDir,
-        baselinePath: noDirBaselinePath,
-      }),
+      prepareComp01FrozenConsumer({ repoRoot, workDir, baselinePath: noDirBaselinePath }),
     ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
 
     // Negative: dirty retained manifest fails closed even with override unset.
     writeFileSync(manifestPath, JSON.stringify({ ...cleanManifest, gitDirty: true }, null, 2))
-    expect(() =>
-      prepareComp01FrozenConsumer({
-        repoRoot,
-        workDir,
-        baselinePath,
-      }),
-    ).toThrow(/gitDirty: false/)
+    expect(() => prepareComp01FrozenConsumer({ repoRoot, workDir, baselinePath })).toThrow(
+      /gitDirty: false/,
+    )
   })
 })
 
