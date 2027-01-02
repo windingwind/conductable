@@ -1,7 +1,7 @@
 # ADR-0008: Wave-2 E01/E02/E05 scenario drivers and evidence-index integration
 
-Status: **Proposed**. Owner approval: required for the open questions in §7 (evidence-index mode
-separation and pre-Wave-2 `E05` status reporting).
+Status: **Implemented (Wave 2)**. Owner approval: pending only for the final R1 stable DSH host
+pin in §7 Q3 (§7 Q1/Q2/Q4 settled).
 Scope: Wave-2 design for end-to-end acceptance drivers `E01` (multi-provider lifecycle), `E02`
 (active direct communication), and `E05` (host/provider crash & restart recovery) layered over the
 M2 packages, and how their outputs feed `tools/evidence-index`.

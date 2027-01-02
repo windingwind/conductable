@@ -1,6 +1,6 @@
 # ADR-0013: Channel Adapters (`channel-telegram`, `channel-discord`, `channel-feishu`) — Ingress, Routing, and Approval Callbacks
 
-Status: **Proposed** (Wave-2 design; Telegram & Discord core landed; Feishu/Lark amended per owner decision D315).
+Status: **Implemented (Wave 2)** (Telegram, Discord, and Feishu/Lark landed; Feishu/Lark amended by D315; Q2/Q3/Q4 settled).
 Owner approval: **required** before freezing any new `@conductable/api-v1` additions (AGENTS.md, ADR-0004).
 Requirements: **R05** (channel contribution to `DEC-01..03`, `E04`), **R06** (`AUTH-02`, `E04-channels`, `E04-feishu`, channel contribution to `E06`), **R08** (`P30-04`, credential isolation).
 Spec references: `spec p.12`, `spec p.13`, `spec p.18`, `spec p.28`, `spec p.29`, `spec p.30`, `spec p.36`, `spec p.37`.

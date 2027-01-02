@@ -1,8 +1,8 @@
 # ADR-0011: Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`)
 
-Status: **Proposed**. Owner approval: required for `@conductable/api-v1` contract additions
-(`@conductable/api-v1/coordination` decision slice, `BoundClientV1.coordination` slot) and the open
-questions in §8.
+Status: **Implemented (Wave 2)**. Owner approval: required before freezing `@conductable/api-v1`
+(`@conductable/api-v1/coordination` decision slice, `BoundClientV1.coordination` slot) and for the
+remaining open questions in §8 (Q4 decided by `D325`, implementation pending; Q5 settled in code).
 
 ## Context
 
@@ -238,9 +238,10 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
 3. **Escalation timeout ownership**: should stage-timeout auto-escalation timers run in
    `@conductable/coordination` (deterministic, still escalates to humans when `@conductable/conductor`
    is disabled) rather than `@conductable/conductor`? (Proposed: `@conductable/coordination`.)
-4. **Direct human override of an active conductor stage** — *Settled (`D325` / implemented)*: an
-   authorized human later on the route may decide a `pending` Decision at the current `revision`
-   via CAS without waiting for the conductor to escalate first (matching `spec p.28`).
+4. **Direct human override of an active conductor stage** — *Decided (`D325`; implementation
+   pending PR #254)*: a verified human later on the route (or an off-route human holding a distinct
+   scoped approve grant) may decide a `pending` Decision at the current `revision` via CAS without
+   waiting for the conductor to escalate first (matching `spec p.28`).
 5. **Escalation policy cardinality** — *Settled in code (`packages/coordination/src/domain/routing.ts`)*:
    `CoordinationRegistryV1.register('escalationPolicy', ...)` accepts multiple registrations keyed
    by unique `policy.id` (duplicate `id` throws `CONFLICT`) and evaluates the first active policy

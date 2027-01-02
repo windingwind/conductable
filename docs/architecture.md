@@ -15,7 +15,7 @@ which rules are machine-enforced. It does not restate product semantics; read th
 | coordination | `@conductable/coordination` | tasks / assignments / runs / attempts, reports, decisions, escalation | W4 |
 | consumer | `@conductable/agent-tools` | DSH tools + scoped MCP + agent endpoint bridge (host-bound identity) | W3 |
 | consumer | `@conductable/conductor` | automation via ordinary native DSH sessions; optional, disable-able | W4 |
-| consumer | `@conductable/channel-telegram` / `-discord` / `-feishu` | `EndpointProviderV1` transports for Messaging (Feishu/Lark per D315) | W5 |
+| consumer | `@conductable/channel-telegram` / `-discord` / `-feishu` | `EndpointTransportV1` transports for Messaging (Feishu/Lark per D315) | W5 |
 | consumer | `@conductable/ui` | DSH UI contributions + authorized remote surface | W5 |
 | composition | `@conductable/bundle` | tested versions + `cordis.patch.yml`; no code | W6 |
 
@@ -78,7 +78,7 @@ SQLite via Node 24 built-in `node:sqlite` (ADR-0005, Accepted).
 | contract | `tests/contracts` | public v1 behaviour; the shared provider contract suite all three providers run |
 | integration | `tests/integration` | provider/runtime integration in isolated homes |
 | host | `tests/host` | real pinned DSH CLI/headless host in isolated `DSH_HOME` |
-| probes | `tests/probes` | real-provider and live-scenario (`E01`–`E06`) probes |
+| probes | `tests/probes` | real-provider and live-scenario probes (`E01`–`E03`, `E05`–`E07`) |
 | e2e | `tests/e2e` | E01–E07 scenario drivers (fake transport only for deterministic CI) |
 | security | `tests/security` | spec p.30 attack/failure scenarios |
 | compat | `tests/compat` | host support matrix, frozen RC tarballs, test-only v2 facade, R1 distribution readiness |
