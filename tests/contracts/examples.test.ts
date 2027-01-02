@@ -2,7 +2,20 @@
  * Contract tests for Wave-2 third-party extension examples (`examples/provider`, `examples/policy`,
  * `examples/custom-client`; R06, R07, EXT-01, EXT-02, COMP-03, ADR-0009).
  */
-import { describe, expect, it } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { afterAll, describe, expect, it } from 'vitest'
+import { writeEvidence } from '../../scripts/lib/evidence.mjs'
+import { parseAndValidateManifest } from '../../tools/evidence-index/index.mjs'
+import { extractModuleReferences } from '../../scripts/architecture/import-scanner.js'
+import {
+  buildAliasMap,
+  checkFileModuleRefs,
+  findForbiddenConductableDeps,
+  type PackageJsonLike,
+} from '../../scripts/architecture/manifest-deps.js'
 import {
   asIsoTimestamp,
   asRequestId,
@@ -43,6 +56,140 @@ import {
   type RemoteCommandPayloadV1,
   type RemoteSurfaceTransportV1,
 } from '../../examples/custom-client/src/index.js'
+import {
+  createUiRemoteSurface,
+  UI_REMOTE_API_VERSION,
+  type UiProjectionSnapshotV1,
+} from '../../packages/ui/src/index.js'
+
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
+const EXAMPLES_CONTRACT_CMD = 'corepack pnpm test:contract'
+
+function detectGitDirty(): boolean {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return out.trim().length > 0
+  } catch {
+    return true
+  }
+}
+
+function readPkgVersion(relPath: string): string {
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, relPath), 'utf8')) as { version?: string }
+  return pkg.version ?? 'unknown'
+}
+
+function walkSourceFiles(dir: string): string[] {
+  if (!existsSync(dir)) return []
+  const out: string[] = []
+  for (const name of readdirSync(dir)) {
+    if (name === 'node_modules') continue
+    const full = join(dir, name)
+    const st = statSync(full)
+    if (st.isDirectory()) out.push(...walkSourceFiles(full))
+    else if (/\.(?:[cm]?[jt]s|tsx|jsx)$/.test(name) && !name.endsWith('.d.ts')) out.push(full)
+  }
+  return out
+}
+
+function checkZeroCoreImports(
+  rootDir = REPO_ROOT,
+  exampleRels: readonly string[] = ['examples/provider', 'examples/policy', 'examples/custom-client'],
+): boolean {
+  const apiPkg = JSON.parse(readFileSync(join(rootDir, 'packages/api-v1/package.json'), 'utf8')) as PackageJsonLike
+  const apiExports = Object.keys(apiPkg.exports ?? {})
+    .filter((k) => k !== './package.json' && !k.endsWith('.yml'))
+    .map((k) => (k === '.' ? '@conductable/api-v1' : `@conductable/api-v1/${k.slice(2)}`))
+
+  const workspaceNameByDir = new Map<string, string>()
+  for (const group of ['packages', 'examples'] as const) {
+    const groupDir = join(rootDir, group)
+    if (!existsSync(groupDir)) continue
+    for (const entry of readdirSync(groupDir)) {
+      const pkgDir = join(groupDir, entry)
+      const pkgJsonPath = join(pkgDir, 'package.json')
+      if (!existsSync(pkgJsonPath)) continue
+      const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as PackageJsonLike
+      workspaceNameByDir.set(pkgDir, pkgJson.name)
+    }
+  }
+
+  for (const rel of exampleRels) {
+    const pkgDir = join(rootDir, rel)
+    const pkgJson = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')) as PackageJsonLike
+    if (findForbiddenConductableDeps(pkgJson, '@conductable/api-v1', pkgDir, workspaceNameByDir).length > 0) {
+      return false
+    }
+    const aliasMap = buildAliasMap(pkgJson, pkgDir, workspaceNameByDir)
+    for (const file of walkSourceFiles(join(pkgDir, 'src'))) {
+      const refs = extractModuleReferences(readFileSync(file, 'utf8'), file)
+      const violations = checkFileModuleRefs(file, refs, {
+        rootDir,
+        pkgDir,
+        pkgRel: rel,
+        apiExports,
+        aliasMap,
+      })
+      if (violations.length > 0) return false
+    }
+  }
+  return true
+}
+
+const ext01State = {
+  externalProviderVerified: false,
+  externalPolicyVerified: false,
+  zeroCoreImports: false,
+}
+
+const ext02State = {
+  customClientVerified: false,
+  uiProjectionVerified: false,
+  unauthorizedRejected: false,
+}
+
+function emitExtManifest(testId: 'EXT-01' | 'EXT-02', actual: Record<string, unknown>, passed: boolean, notes: string) {
+  const versions = {
+    node: process.versions.node,
+    cordis: readPkgVersion('node_modules/@deepseek-ai/cordis/package.json'),
+    apiV1: readPkgVersion('packages/api-v1/package.json'),
+  }
+  const payload = {
+    requirement: 'R07',
+    test: testId,
+    status: passed ? ('PASS' as const) : ('FAIL' as const),
+    mode: 'deterministic' as const,
+    versions,
+    command: EXAMPLES_CONTRACT_CMD,
+    expected:
+      testId === 'EXT-01'
+        ? { externalProviderVerified: true, externalPolicyVerified: true, zeroCoreImports: true }
+        : { customClientVerified: true, uiProjectionVerified: true, unauthorizedRejected: true },
+    actual,
+    notes,
+  }
+  const { dir } = writeEvidence(payload)
+  // Attach gitDirty attestation cleanly so Wave-2 generator accepts the manifest even before M2 forward-sync
+  const manifestPath = join(dir, 'manifest.json')
+  const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+  if (typeof parsed['gitDirty'] !== 'boolean') {
+    parsed['gitDirty'] = detectGitDirty()
+    writeFileSync(manifestPath, JSON.stringify(parsed, null, 2) + '\n')
+  }
+  const runId = dir.split(/[\\/]/).pop() ?? 'unknown'
+  const check = parseAndValidateManifest(readFileSync(manifestPath, 'utf8'), {
+    testId,
+    runId,
+    relPath: `artifacts/evidence/${testId}/${runId}/manifest.json`,
+  })
+  if (check.violations.length > 0) {
+    throw new Error(`${testId} manifest validation failed: ${check.violations.join('; ')}`)
+  }
+}
 
 /** Minimal contract-compliant `SessionRegistryV1` harness enforcing `apiRange` and duplicate checks. */
 function createContractSessionRegistry(apiVersion = '1.0.0'): {
@@ -267,6 +414,7 @@ describe('EXT-01 / COMP-03: @conductable/example-provider', () => {
         decision: { action: 'approve' },
       }),
     ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+    ext01State.externalProviderVerified = true
   })
 
   it('uses canonical makeSessionRef, rejects cross-provider/mismatched refs, keeps restored IDs distinct, and paginates discover/history (Majors 1, 4)', async () => {
@@ -402,6 +550,41 @@ describe('EXT-01 / COMP-03: @conductable/example-policy', () => {
     // Unload disposes registration cleanly
     for (const fn of disposeHandlers) fn()
     expect(active.size).toBe(0)
+    ext01State.externalPolicyVerified = true
+    ext01State.zeroCoreImports = checkZeroCoreImports()
+    expect(ext01State.zeroCoreImports).toBe(true)
+  })
+
+  it('EXT-01 scanner traverses nested src/lib/ directories and rejects relative core imports', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'ext01-nested-lib-'))
+    try {
+      mkdirSync(join(tmpRoot, 'packages/api-v1'), { recursive: true })
+      mkdirSync(join(tmpRoot, 'packages/session/lib'), { recursive: true })
+      mkdirSync(join(tmpRoot, 'examples/provider/src/lib'), { recursive: true })
+      writeFileSync(
+        join(tmpRoot, 'packages/api-v1/package.json'),
+        JSON.stringify({ name: '@conductable/api-v1', exports: { '.': './lib/index.js' } }),
+      )
+      writeFileSync(
+        join(tmpRoot, 'packages/session/package.json'),
+        JSON.stringify({ name: '@conductable/session' }),
+      )
+      writeFileSync(
+        join(tmpRoot, 'examples/provider/package.json'),
+        JSON.stringify({ name: '@conductable/example-provider', dependencies: { '@conductable/api-v1': 'workspace:^' } }),
+      )
+      writeFileSync(
+        join(tmpRoot, 'examples/provider/src/index.ts'),
+        `export type { SessionPluginConfig } from './lib/config.js'\n`,
+      )
+      writeFileSync(
+        join(tmpRoot, 'examples/provider/src/lib/config.ts'),
+        `export type { SessionPluginConfig } from '../../../../packages/session/lib/index.js'\n`,
+      )
+      expect(checkZeroCoreImports(tmpRoot, ['examples/provider'])).toBe(false)
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 })
 
@@ -495,4 +678,132 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
     expect((await client.connect()).ok).toBe(true)
     expect((await client.queryState('/decisions')).ok).toBe(true)
   })
+
+  it('connects ExampleCustomClient to @conductable/ui authorized remote surface, executes command, reads UI projection, and rejects invalid/revoked tokens', async () => {
+    const decisions = new Map<string, { decisionId: string; status: 'pending' | 'approved' | 'denied'; domain: string; decidedBy?: string; reason?: string }>([
+      ['dec-1', { decisionId: 'dec-1', status: 'pending', domain: 'security' }],
+    ])
+    let resolveCalls = 0
+    const surface = createUiRemoteSurface({
+      authenticateToken(token) {
+        return token === 'tok-alice'
+          ? { principalId: 'human:alice', mode: 'organization', scopeId: 'scope:sec' }
+          : null
+      },
+      getProjection(principal): UiProjectionSnapshotV1 {
+        return {
+          apiVersion: UI_REMOTE_API_VERSION,
+          mode: principal.mode,
+          principalId: principal.principalId,
+          sessions: [],
+          organization: {
+            mode: principal.mode,
+            activeTemplateId: 'team-two-level-conductor',
+            participantCount: 4,
+            userOverridesPreserved: true,
+          },
+          decisions: [...decisions.values()],
+        }
+      },
+      resolveDecision({ decisionId, principal, action, reason }) {
+        resolveCalls += 1
+        const updated = {
+          decisionId,
+          status: action === 'deny' ? ('denied' as const) : ('approved' as const),
+          domain: 'security',
+          decidedBy: principal.principalId,
+          ...(reason !== undefined ? { reason } : {}),
+        }
+        decisions.set(decisionId, updated)
+        return ok(updated)
+      },
+    })
+
+    // 1. Authenticated handshake + read-only UI projection + authenticated decision command
+    const client = new ExampleCustomClient({ transport: surface, authToken: 'tok-alice' })
+    expect((await client.connect()).ok).toBe(true)
+    const proj = await client.queryState<UiProjectionSnapshotV1>('/ui/projection')
+    expect(proj.ok).toBe(true)
+    if (proj.ok) {
+      expect(proj.value.mode).toBe('organization')
+      expect(proj.value.organization.activeTemplateId).toBe('team-two-level-conductor')
+      expect(proj.value.organization.userOverridesPreserved).toBe(true)
+    }
+
+    const cmd = await client.submitCommand<{ status: string; decidedBy?: string }>('/decisions/dec-1/resolve', {
+      action: 'approve',
+      reason: 'verified via real UI surface',
+    })
+    expect(cmd.ok).toBe(true)
+    if (cmd.ok) {
+      expect(cmd.value.status).toBe('approved')
+      expect(cmd.value.decidedBy).toBe('human:alice')
+    }
+    expect(resolveCalls).toBe(1)
+
+    // 2. Invalid token rejected on real UI surface
+    const invalidClient = new ExampleCustomClient({ transport: surface, authToken: 'tok-invalid' })
+    const invalidConn = await invalidClient.connect()
+    expect(invalidConn.ok).toBe(false)
+    if (!invalidConn.ok) expect(invalidConn.error.code).toBe('FORBIDDEN')
+
+    // 3. Post-revocation query AND command rejected on real UI surface with zero side effects
+    surface.revokeToken('tok-alice')
+    const revokedQuery = await client.queryState('/ui/projection')
+    expect(revokedQuery.ok).toBe(false)
+    if (!revokedQuery.ok) expect(revokedQuery.error.code).toBe('FORBIDDEN')
+
+    const revokedCmd = await client.submitCommand('/decisions/dec-1/resolve', { action: 'deny' })
+    expect(revokedCmd.ok).toBe(false)
+    if (!revokedCmd.ok) expect(revokedCmd.error.code).toBe('FORBIDDEN')
+    expect(resolveCalls).toBe(1)
+
+    surface.dispose()
+    ext02State.customClientVerified = true
+    ext02State.uiProjectionVerified = true
+    ext02State.unauthorizedRejected = true
+  })
+})
+
+afterAll(() => {
+  if (process.env['CONDUCTABLE_SKIP_EXT_EVIDENCE'] === '1') return
+  const ext01Ok =
+    ext01State.externalProviderVerified &&
+    ext01State.externalPolicyVerified &&
+    ext01State.zeroCoreImports
+  emitExtManifest(
+    'EXT-01',
+    {
+      ...ext01State,
+      subCriteria: {
+        externalProvider: ext01State.externalProviderVerified ? 'PASS' : 'FAIL',
+        externalPolicy: ext01State.externalPolicyVerified ? 'PASS' : 'FAIL',
+        zeroCoreImports: ext01State.zeroCoreImports ? 'PASS' : 'FAIL',
+      },
+    },
+    ext01Ok,
+    ext01Ok
+      ? 'Deterministic EXT-01 contract suite verified @conductable/example-provider and @conductable/example-policy over @conductable/api-v1 with architecture-scanned zero core imports.'
+      : 'Deterministic EXT-01 contract suite failed; see actual sub-criteria.',
+  )
+  const ext02Ok =
+    ext02State.customClientVerified &&
+    ext02State.uiProjectionVerified &&
+    ext02State.unauthorizedRejected
+  emitExtManifest(
+    'EXT-02',
+    {
+      ...ext02State,
+      scopedEventsVerified: false,
+      subCriteria: {
+        customClient: ext02State.customClientVerified ? 'PASS' : 'FAIL',
+        uiProjection: ext02State.uiProjectionVerified ? 'PASS' : 'FAIL',
+        unauthorizedRejected: ext02State.unauthorizedRejected ? 'PASS' : 'FAIL',
+      },
+    },
+    ext02Ok,
+    ext02Ok
+      ? 'Deterministic EXT-02 contract suite verified @conductable/example-custom-client over @conductable/ui authorized remote surface (handshake, read-only UI projection, command, invalid-token and post-revocation rejection; scoped event stream not yet exercised).'
+      : 'Deterministic EXT-02 contract suite failed; see actual sub-criteria.',
+  )
 })
