@@ -4,6 +4,11 @@
   "private": true,
   "description": "Runtime session registry, lifecycle, command ledger and native request tracking.",
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/windingwind/conductable.git",
+    "directory": "packages/session"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
