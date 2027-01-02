@@ -20,6 +20,15 @@ export interface StartupGatesSummary {
   readonly failClosed: Record<string, unknown>
 }
 
+export function resolveRec01AggregateStatus(
+  failClosed: Readonly<Record<string, unknown>>,
+): 'PASS' | 'NOT_VERIFIED' {
+  // ADR-0012 §4 items 4 & 6 require an independent production Stage 2 authority-load failure
+  // after Stage 1 succeeds. While Case C relies on a simulated Stage 2 reporter failure,
+  // aggregate REC-01 stays honestly NOT_VERIFIED.
+  return failClosed['stage2SimulatedReporterFailure'] === true ? 'NOT_VERIFIED' : 'PASS'
+}
+
 export async function runStartupGatesSuite(host: IsolatedDshHost): Promise<{
   readonly summary: StartupGatesSummary
   readonly events: readonly RecoveryTraceEvent[]

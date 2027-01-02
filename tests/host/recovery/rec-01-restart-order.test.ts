@@ -20,7 +20,7 @@ import {
 } from '../../integration/support/index.js'
 import { writeProbeEvidence } from '../../probes/support/index.js'
 import { RECOVERY_PLUGIN_PATHS, waitForRecoveryEvent } from './recovery-support.js'
-import { runStartupGatesSuite } from './rec-startup-gates-runner.js'
+import { resolveRec01AggregateStatus, runStartupGatesSuite } from './rec-startup-gates-runner.js'
 
 const RESTART_DRIVER = resolve(import.meta.dirname, 'rec-01-restart-order-driver.mjs')
 
@@ -204,15 +204,21 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
     expect(summary?.gatedSideEffects).toBe(0)
 
     // Execute all ADR-0012 §4.6 startup-gate barrier, revocation, degraded-provider, and
-    // Stage 1/2 fail-closed negative controls in the same run before emitting full REC-01 PASS.
+    // Stage 1/2 fail-closed negative controls in the same run.
     const gatesHost = await createIsolatedDshHost({ prefix: 'rec-01-order-gates', profile: 'web' })
     hosts.push(gatesHost)
     const { summary: startupGates, events: gatesEvents } = await runStartupGatesSuite(gatesHost)
 
+    // ADR-0012 §4 items 4 & 6: simulated-only Stage 2 failure keeps aggregate REC-01 NOT_VERIFIED.
+    expect(resolveRec01AggregateStatus({ stage2SimulatedReporterFailure: true })).toBe('NOT_VERIFIED')
+    expect(resolveRec01AggregateStatus({ stage2SimulatedReporterFailure: false })).toBe('PASS')
+    const rec01Status = resolveRec01AggregateStatus(startupGates.failClosed)
+    expect(rec01Status).toBe('NOT_VERIFIED')
+
     const evidence = writeProbeEvidence({
       requirement: 'R08',
       testId: 'REC-01',
-      status: 'PASS',
+      status: rec01Status,
       mode: 'scripted',
       command: 'pnpm test:host tests/host/recovery/rec-01-restart-order.test.ts',
       versions: { dsh: dshVersion },
@@ -230,14 +236,15 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
         sideEffects: 1,
         gatedSideEffects: 0,
         pendingRequests: 0,
+        stage2SimulatedReporterFailure: false,
       },
       actual: { ...summary, startupGates },
       sideEffects: { sideEffects: summary?.sideEffects, gatedSideEffects: summary?.gatedSideEffects },
       trace: [...boot1Events, ...boot2Events, ...gatesEvents],
       notes:
-        'Full real-DSH-host Boot 1 -> restart -> Boot 2 recovery AND ADR-0012 §4.6 startup-gate barrier/revocation/degraded/fail-closed controls passed in one run with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners).',
+        'Real-DSH-host Boot 1 -> restart -> Boot 2 recovery and ADR-0012 §4 startup-gate checks passed across all five production plugins (zero test-registered Stage 5/6 owners, verified backup integrity + seeded rows, persisted generation advancement, independent messaging + coordination Stage 5 barriers, production conductor runtime.start() subscription, revocation, degraded provider, Stage 1 bad-schema fail-closed, missing Stage 2 fail-closed, and simulated Stage 2 reporter failure with queued wake). Aggregate REC-01 stays NOT_VERIFIED solely because production @conductable/organization currently registers authority during Stage 1 rather than Stage 2, leaving the independent Stage 2 authority-load failure simulated-only (ADR-0012 §4 items 4 & 6).',
     })
     expect(evidence.manifest.mode).toBe('scripted')
-    expect(evidence.manifest.status).toBe('PASS')
+    expect(evidence.manifest.status).toBe('NOT_VERIFIED')
   }, 120_000)
 })
