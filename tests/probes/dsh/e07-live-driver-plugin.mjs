@@ -1,11 +1,13 @@
 /**
  * Real-DSH-host `mode=real` E07 Cordis driver plugin (`tests/probes/dsh/`).
  *
- * Registers NO scripted LLM adapter. Uses the real DSH `deepseek-account` LLM provider to
- * complete live model turns before (`0.4.1-alpha.1`) and after (`0.4.1-alpha.2`) the cross-host
- * DSH upgrade while verifying organization + managed session persistence and running alongside
- * the unmodified packed `@conductable/e07-frozen-rc-consumer` (`m2-rc-fa88f94`) plugin and
- * operator custom patch.
+ * Registers NO scripted LLM adapter. Uses the mounted bound session client (`owner.session`,
+ * backed by `conductable-session` SQLite persistence + `conductable-provider-dsh` registered
+ * as `dsh:local` on the real DSH `deepseek-account` LLM provider) to complete live model turns
+ * before (`0.4.1-alpha.1`) and after (`0.4.1-alpha.2`) the cross-host DSH upgrade while verifying
+ * organization + managed session registry persistence (no raw provider, no explicit
+ * `restoreOwnership`, no `adopt: true`), running alongside the unmodified packed
+ * `@conductable/e07-frozen-rc-consumer` (`m2-rc-fa88f94`) plugin and operator custom patch.
  */
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 
@@ -15,11 +17,10 @@ export const inject = [
   'conductableAccessV1',
   'conductableSessionV1',
   'conductableOrganizationV1',
-  'agents',
-  'sessions',
-  'sessionPersistence',
   'llm',
 ]
+
+export const E07_LIVE_PROVIDER_ID = 'dsh:local'
 
 function emit(tracePath, event, data = {}) {
   appendFileSync(
@@ -46,92 +47,102 @@ async function selectLiveDshModel(ctx) {
   return models.find((m) => m.id === 'deepseek-flash') ?? models[0] ?? null
 }
 
-async function waitForSettled(events, requestId, timeoutMs = 90_000) {
+async function waitForMountedProvider(sessionClient, providerInstanceId, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const res = await sessionClient.query('capabilities', { providerInstanceId })
+    if (res && res.ok === true) return res.value
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  throw new Error(`Timed out waiting for mounted provider ${providerInstanceId} in conductableSessionV1`)
+}
+
+async function waitForSettled(events, sessionClient, requestId, timeoutMs = 90_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const match = events.find((e) => e.kind === 'command.settled' && e.requestId === requestId)
     if (match) return match
-    await new Promise((r) => setTimeout(r, 100))
+    const statusRes = await sessionClient.query('commandStatus', { requestId })
+    const state = statusRes?.ok === true ? statusRes.value?.state : undefined
+    if (state === 'completed' || state === 'failed' || state === 'rejected') {
+      return { kind: 'command.settled', requestId, outcome: state }
+    }
+    await new Promise((r) => setTimeout(r, 150))
   }
   throw new Error(`Timed out waiting for live DSH command.settled (${requestId})`)
 }
 
-async function runLiveTurn(ctx, providerDshMod, dshVersion, nonce, existingNativeId) {
-  const chosen = await selectLiveDshModel(ctx)
-  if (!chosen) {
-    throw new Error('No deepseek-account models available in live DSH host')
+/**
+ * Verifies that Boot 2's mounted `conductableSessionV1` registry retained the pre-upgrade
+ * session with `ownership === 'managed'` and the exact same `nativeId`, WITHOUT calling
+ * `restoreOwnership` or `adopt: true`. Exported so negative controls exercise the exact same gate.
+ *
+ * @param {{ query: (name: string, input: Record<string, unknown>) => Promise<any> }} sessionClient
+ * @param {{ sessionId: string, nativeId: string }} prior
+ */
+export async function verifyBoot2ManagedSession(sessionClient, prior) {
+  const res = await sessionClient.query('get', { sessionId: prior.sessionId })
+  if (!res || res.ok !== true || !res.value) {
+    throw new Error(
+      `Boot 2 session registry missing pre-upgrade session ${prior.sessionId}: ` +
+        `${res?.error?.code ?? 'NOT_FOUND'} ${res?.error?.message ?? ''}`.trim(),
+    )
   }
-  const provider = providerDshMod.createDshRuntimeProvider(
-    providerDshMod.createCordisDshHostPort(ctx),
-    {
-      providerInstanceId: 'dsh:e07-live',
-      runtimeVersion: dshVersion,
-      defaultLlmProvider: 'deepseek-account',
-      defaultLlmModel: chosen.id,
-    },
-  )
-  const events = []
-  const unsub = provider.subscribe((ev) => events.push(ev))
-  try {
-    let ref
-    if (existingNativeId) {
-      await provider.restoreOwnership([
-        { nativeId: existingNativeId, ownership: 'managed', nativeState: 'created' },
-      ])
-      const discovered = await provider.discover()
-      const matched = discovered.items.find((s) => s.ref.nativeId === existingNativeId)
-      if (!matched) {
-        throw new Error(`Pre-upgrade session ${existingNativeId} not found after alpha.1 -> alpha.2 upgrade`)
-      }
-      ref = matched.ref
-      const resumeReceipt = await provider.execute(ref, {
-        kind: 'resume',
-        requestId: `e07-live-resume-${nonce}`,
-      })
-      if (resumeReceipt.status !== 'accepted' && resumeReceipt.status !== 'completed') {
-        throw new Error(`Live DSH resume rejected: ${JSON.stringify(resumeReceipt.error ?? resumeReceipt)}`)
-      }
-    } else {
-      const created = await provider.create({
-        requestId: `e07-live-create-${nonce}`,
-        title: 'E07 Live Cross-Host Upgrade Session',
-      })
-      ref = created.data?.sessionRef
-      if (!ref) throw new Error('Live DSH session create did not return sessionRef')
-    }
+  const obs = res.value
+  if (obs.ownership !== 'managed') {
+    throw new Error(
+      `Boot 2 session ${prior.sessionId} has ownership=${String(obs.ownership)}; expected managed without adopt/restore`,
+    )
+  }
+  if (obs.ref?.nativeId !== prior.nativeId) {
+    throw new Error(
+      `Boot 2 session ${prior.sessionId} nativeId mismatch: got ${String(obs.ref?.nativeId)}, expected ${prior.nativeId}`,
+    )
+  }
+  return obs
+}
 
+async function runMountedLiveSend(sessionClient, sessionId, nonce, modelId) {
+  const events = []
+  const unsub = sessionClient.subscribe({ sessionId }, (ev) => events.push(ev))
+  try {
     const sendReqId = `e07-live-send-${nonce}`
-    const receipt = await provider.execute(ref, {
-      kind: 'send',
-      requestId: sendReqId,
-      content: `Reply with ONLY this exact token and nothing else: ${nonce}`,
-    })
-    if (receipt.status !== 'accepted') {
-      throw new Error(`Live DSH send rejected: ${JSON.stringify(receipt.error ?? receipt)}`)
+    const sendReceipt = unwrapOk(
+      await sessionClient.command('send', {
+        sessionId,
+        requestId: sendReqId,
+        content: `Reply with ONLY this exact token and nothing else: ${nonce}`,
+      }),
+      'session send',
+    )
+    if (
+      sendReceipt.state !== 'dispatched' &&
+      sendReceipt.state !== 'accepted' &&
+      sendReceipt.state !== 'completed'
+    ) {
+      throw new Error(`Live DSH session send rejected: ${JSON.stringify(sendReceipt)}`)
     }
-    const settled = await waitForSettled(events, sendReqId, 90_000)
+    const settled = await waitForSettled(events, sessionClient, sendReqId, 90_000)
     if (settled.outcome !== 'completed') {
       throw new Error(`Live DSH turn settled with outcome=${String(settled.outcome)}`)
     }
-    let replyContainsNonce = false
-    if (typeof provider.history === 'function') {
-      const hist = await provider.history(ref, { limit: 20 })
-      replyContainsNonce = hist.items.some(
-        (entry) =>
-          entry.role === 'assistant' &&
-          typeof entry.content === 'string' &&
-          entry.content.includes(nonce),
-      )
-    }
+    const hist = unwrapOk(
+      await sessionClient.query('history', { sessionId, limit: 20 }),
+      'session history',
+    )
+    const replyContainsNonce = (hist.items ?? []).some(
+      (entry) =>
+        entry.role === 'assistant' &&
+        typeof entry.content === 'string' &&
+        entry.content.includes(nonce),
+    )
     return {
-      modelId: chosen.id,
-      nativeId: ref.nativeId,
+      modelId,
       settledOutcome: settled.outcome,
       replyContainsNonce,
     }
   } finally {
     unsub()
-    await provider.dispose()
   }
 }
 
@@ -145,12 +156,17 @@ export function apply(ctx) {
 
   const run = async () => {
     try {
-      const providerDshMod = await import(process.env.CONDUCTABLE_MOD_PROVIDER_DSH)
       const access = ctx.conductableAccessV1
       const owner = unwrapOk(
         await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
         'authenticate localOwner',
       )
+
+      const chosen = await selectLiveDshModel(ctx)
+      if (!chosen) {
+        throw new Error('No deepseek-account models available in live DSH host')
+      }
+      await waitForMountedProvider(owner.session, E07_LIVE_PROVIDER_ID)
 
       if (scenario === 'e07-live-boot1') {
         unwrapOk(
@@ -164,16 +180,30 @@ export function apply(ctx) {
           }),
           'org seed commit',
         )
-        const turn1 = await runLiveTurn(ctx, providerDshMod, dshVersion, liveNonce, null)
+        const created = unwrapOk(
+          await owner.session.command('create', {
+            providerInstanceId: E07_LIVE_PROVIDER_ID,
+            requestId: `e07-live-create-${liveNonce}`,
+            title: 'E07 Live Cross-Host Upgrade Session',
+          }),
+          'session create on boot1',
+        )
+        const sessionRef = created.created?.sessionRef ?? created.sessionRef
+        if (!sessionRef?.id || !sessionRef?.nativeId) {
+          throw new Error(`Boot 1 session create did not return sessionRef: ${JSON.stringify(created)}`)
+        }
+        const turn1 = await runMountedLiveSend(owner.session, sessionRef.id, liveNonce, chosen.id)
         writeFileSync(
           statePath,
-          `${JSON.stringify({ nativeId: turn1.nativeId, modelId: turn1.modelId })}\n`,
+          `${JSON.stringify({ sessionId: sessionRef.id, nativeId: sessionRef.nativeId, modelId: chosen.id })}\n`,
           'utf8',
         )
         emit(tracePath, 'e07/boot1', {
           dshVersion,
           orgSeeded: true,
-          liveTurn: turn1,
+          sessionId: sessionRef.id,
+          nativeId: sessionRef.nativeId,
+          liveTurn: { ...turn1, nativeId: sessionRef.nativeId },
         })
         emit(tracePath, 'probe/done', { scenario })
         return
@@ -193,13 +223,28 @@ export function apply(ctx) {
         const scopePersisted = scopes.items.some(
           (s) => s.id === 's_e07_proj' && s.name === 'E07 Live Project',
         )
-        const turn2 = await runLiveTurn(ctx, providerDshMod, dshVersion, liveNonce, prior.nativeId)
+
+        // Query the original canonical sessionId through mounted conductableSessionV1 and require
+        // managed ownership + identical nativeId WITHOUT calling restoreOwnership or adopt: true.
+        const persistedObs = await verifyBoot2ManagedSession(owner.session, prior)
+        unwrapOk(
+          await owner.session.command('resume', {
+            sessionId: prior.sessionId,
+            requestId: `e07-live-resume-${liveNonce}`,
+          }),
+          'session resume on boot2',
+        )
+        const turn2 = await runMountedLiveSend(owner.session, prior.sessionId, liveNonce, chosen.id)
         emit(tracePath, 'e07/boot2', {
           dshVersion,
+          sessionId: persistedObs.ref.id,
+          nativeId: persistedObs.ref.nativeId,
+          ownership: persistedObs.ownership,
           participantPersisted,
           scopePersisted,
-          sessionSurvivedUpgrade: turn2.nativeId === prior.nativeId,
-          liveTurn: turn2,
+          sessionSurvivedUpgrade:
+            persistedObs.ownership === 'managed' && persistedObs.ref.nativeId === prior.nativeId,
+          liveTurn: { ...turn2, nativeId: persistedObs.ref.nativeId },
         })
         emit(tracePath, 'probe/done', { scenario })
         return
