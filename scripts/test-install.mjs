@@ -814,13 +814,20 @@ async function main() {
       const crossHostSnapshotDir = join(workDir, 'pre-cross-host-snapshot')
       const crossSnap = snapshotProfileState({ profileDir, dataDir: profileDataDir, snapshotDir: crossHostSnapshotDir, workDir })
 
-      const overlay = writeCrossHostActivationProbeOverlay({ workDir, dshHome })
+      const storeCrossOverlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+      const overlay = writeCrossHostActivationProbeOverlay({
+        workDir,
+        dshHome,
+        extraPlugins: [{ id: 'conductable-install-store-probe', name: storeCrossOverlay.probeModulePath }],
+      })
       try {
         // Boot 0.4.1-alpha.2 against the same isolated DSH_HOME + --user-data-dir with existing plugins unchanged
         const upgradeProbePath = join(workDir, 'cross-host-upgrade-probe.json')
         const upgradeNonce = `cross-upg-${stamp}-${Date.now()}`
         const rcCrossProbePath = join(workDir, 'e07-rc-cross-host-probe.json')
         const rcCrossNonce = `e07-rc-cross-${stamp}-${Date.now()}`
+        const storeCrossUpgProbePath = join(workDir, 'install-store-cross-upg-probe.json')
+        const storeCrossUpgNonce = `store-cross-upg-${stamp}-${Date.now()}`
         const bootCrossUpg = await bootDesktopAndVerify({
           executable: upgApp.executable,
           workDir,
@@ -834,8 +841,12 @@ async function main() {
             CONDUCTABLE_E07_RC_PROBE_OUT: rcCrossProbePath,
             CONDUCTABLE_E07_RC_PROBE_NONCE: rcCrossNonce,
             CONDUCTABLE_E07_RC_PROFILE_DIR: profileDir,
+            CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeCrossUpgProbePath,
+            CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeCrossUpgNonce,
+            CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'verify',
+            CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED: expectedStorePayload,
           },
-          waitForProbeFiles: [upgradeProbePath, rcCrossProbePath],
+          waitForProbeFiles: [upgradeProbePath, rcCrossProbePath, storeCrossUpgProbePath],
         })
         const upgradeActivation = readCrossHostActivationProbeReport({
           reportPath: upgradeProbePath,
@@ -854,6 +865,15 @@ async function main() {
         })
         if (!rcCrossReport.ok) {
           throw new InstallGateError(currentStage, 'FROZEN_RC_CROSS_HOST_FAILED', `reason=${rcCrossReport.reason}`)
+        }
+        const storeCrossUpgReport = readInstallStoreProbeReport({
+          reportPath: storeCrossUpgProbePath,
+          expectedNonce: storeCrossUpgNonce,
+          expectedMode: 'verify',
+          workDir,
+        })
+        if (!storeCrossUpgReport.ok) {
+          throw new InstallGateError(currentStage, 'CROSS_HOST_STORE_VERIFY_FAILED', `reason=${storeCrossUpgReport.reason}`)
         }
         upgradeCordisVersion = upgradeActivation.cordisVersion
 
@@ -902,6 +922,8 @@ async function main() {
 
         const rollbackProbePath = join(workDir, 'cross-host-rollback-probe.json')
         const rollbackNonce = `cross-rb-${stamp}-${Date.now()}`
+        const storeCrossRbProbePath = join(workDir, 'install-store-cross-rb-probe.json')
+        const storeCrossRbNonce = `store-cross-rb-${stamp}-${Date.now()}`
         const bootCrossRb = await bootDesktopAndVerify({
           executable: desktopApp.executable,
           workDir,
@@ -912,8 +934,12 @@ async function main() {
             ...env,
             CONDUCTABLE_CROSS_HOST_PROBE_OUT: rollbackProbePath,
             CONDUCTABLE_CROSS_HOST_PROBE_NONCE: rollbackNonce,
+            CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeCrossRbProbePath,
+            CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeCrossRbNonce,
+            CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'verify',
+            CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED: expectedStorePayload,
           },
-          waitForProbeFile: rollbackProbePath,
+          waitForProbeFiles: [rollbackProbePath, storeCrossRbProbePath],
         })
         const rollbackActivation = readCrossHostActivationProbeReport({
           reportPath: rollbackProbePath,
@@ -922,6 +948,15 @@ async function main() {
         })
         if (!rollbackActivation.ok) {
           throw new InstallGateError(currentStage, 'CROSS_HOST_ROLLBACK_ACTIVATION_FAILED', `reason=${rollbackActivation.reason}`)
+        }
+        const storeCrossRbReport = readInstallStoreProbeReport({
+          reportPath: storeCrossRbProbePath,
+          expectedNonce: storeCrossRbNonce,
+          expectedMode: 'verify',
+          workDir,
+        })
+        if (!storeCrossRbReport.ok) {
+          throw new InstallGateError(currentStage, 'CROSS_HOST_ROLLBACK_STORE_VERIFY_FAILED', `reason=${storeCrossRbReport.reason}`)
         }
         rollbackCordisVersion = rollbackActivation.cordisVersion
 
@@ -970,6 +1005,7 @@ async function main() {
       } finally {
         rmSync(overlay.homePatchPath, { force: true })
         rmSync(overlay.probeModulePath, { force: true })
+        rmSync(storeCrossOverlay.probeModulePath, { force: true })
       }
     } else {
       trace.push({
@@ -980,7 +1016,8 @@ async function main() {
       })
     }
 
-    // Aggregate INSTALL-01 promotes to PASS (exit 0) iff every required ADR-0014 / D316 / E07 check passed
+    // Aggregate INSTALL-01 promotes to PASS (exit 0) iff every required ADR-0014 / D316 / E07 check passed.
+    // Unexercised ADR-0014 §3 items remain listed explicitly so status stays honestly NOT_VERIFIED (exit 3) until verified.
     const remainingChecks = [
       ...(!hostInstallProbe.refusedByHost
         ? [`host-enforced engines.dsh refusal during dsh plugin add (reason=${hostInstallProbe.reason}; only local preflight comparator refused it, ADR-0014 §2)`]
@@ -997,6 +1034,9 @@ async function main() {
       ...(!storeUpgReport.ok || !storeRbReport.ok
         ? ['real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)']
         : []),
+      'volatile native approval/question seeded before upgrade and refused on stale replay afterward (ADR-0014 §3)',
+      'coordination task and decision record persistence across upgrade and rollback (ADR-0014 §3)',
+      'older-schema SQLite migration, pre-migration backup verification, and idempotent reopen (ADR-0014 §3)',
     ]
     const finalStatus = remainingChecks.length === 0 ? 'PASS' : 'NOT_VERIFIED'
     const e07InstallUpgrade = {

@@ -671,75 +671,86 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       sessionId: 's1',
     })
 
-    // Verify report: mode mismatch & single-field failure rejected; all-true accepted
+    // Verify report: mode mismatch & single-field failures rejected (lost grant, changed text, demoted ownership); all-true accepted
     expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'verify', workDir })).toMatchObject({
       ok: false,
       reason: 'mode-mismatch',
     })
-    writeFileSync(
-      reportPath,
-      JSON.stringify({
-        nonce: 'n2',
-        mode: 'verify',
-        ok: true,
-        participantFound: true,
-        bindingEpochMatched: true,
-        messageFound: false,
-        sessionFound: true,
-        noVolatilePending: true,
-      }),
-    )
-    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir })).toMatchObject({
-      ok: false,
-      reason: 'verify-mismatch',
-    })
-    writeFileSync(
-      reportPath,
-      JSON.stringify({
-        nonce: 'n2',
-        mode: 'verify',
-        ok: true,
-        participantFound: true,
-        bindingEpochMatched: true,
-        messageFound: true,
-        sessionFound: true,
-        noVolatilePending: true,
-      }),
-    )
+    const validVerify = {
+      nonce: 'n2',
+      mode: 'verify',
+      ok: true,
+      participantFound: true,
+      scopeFound: true,
+      grantFound: true,
+      bindingEpochMatched: true,
+      messageFound: true,
+      messageTextMatched: true,
+      sessionFound: true,
+      sessionOwnershipManaged: true,
+    }
+    for (const field of ['scopeFound', 'grantFound', 'messageTextMatched', 'sessionOwnershipManaged'] as const) {
+      writeFileSync(reportPath, JSON.stringify({ ...validVerify, [field]: false }))
+      expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir }), field).toMatchObject({
+        ok: false,
+        reason: 'verify-mismatch',
+      })
+    }
+    writeFileSync(reportPath, JSON.stringify(validVerify))
     expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir })).toEqual({
       ok: true,
       reason: 'ok',
       participantFound: true,
+      scopeFound: true,
+      grantFound: true,
       bindingEpochMatched: true,
       messageFound: true,
+      messageTextMatched: true,
       sessionFound: true,
-      noVolatilePending: true,
+      sessionOwnershipManaged: true,
     })
   })
 
-  it('snapshots and restores host-scoped dataDir SQLite files alongside profileDir and clears stale WAL/SHM', () => {
-    const workDir = makeTempDir('install-datadir-snap-')
+  it('checkpoints committed WAL-only SQLite rows before snapshot so restore never silently drops WAL data', () => {
+    const workDir = makeTempDir('install-datadir-wal-snap-')
     const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
     const dataDir = join(workDir, 'dsh-home', 'data', 'profiles', 'desktop')
     const snapshotDir = join(workDir, 'snap')
     mkdirSync(join(dataDir, 'conductable-org'), { recursive: true })
     mkdirSync(profileDir, { recursive: true })
     writeFileSync(join(profileDir, 'cordis.patch.yml'), '# base\n', 'utf8')
-    const orgDb = join(dataDir, 'conductable-org', 'org.sqlite')
-    writeFileSync(orgDb, 'base-org-db-bytes', 'utf8')
+
+    // Create a WAL-mode SQLite DB with auto-checkpoint disabled, checkpoint TRUNCATE after schema,
+    // then insert a committed row that lives ONLY in the -wal file (reproducing SIGKILL/quiescent WAL).
+    const orgDbPath = join(dataDir, 'conductable-org', 'org.sqlite')
+    const db = new DatabaseSync(orgDbPath)
+    db.exec('PRAGMA journal_mode = WAL;')
+    db.exec('PRAGMA wal_autocheckpoint = 0;')
+    db.exec('CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT NOT NULL);')
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+    db.prepare('INSERT INTO items (id, val) VALUES (?, ?)').run('wal-1', 'committed-in-wal-only')
+    db.close()
 
     const snap = snapshotProfileState({ profileDir, dataDir, snapshotDir, workDir })
     expect(snap.dataFiles).toHaveLength(1)
     expect(snap.dataFiles[0]?.path).toBe(join('conductable-org', 'org.sqlite'))
 
-    // Mutate DB and drop stale WAL/SHM sidecars
-    writeFileSync(orgDb, 'mutated-org-db-bytes', 'utf8')
-    writeFileSync(`${orgDb}-wal`, 'stale-wal', 'utf8')
-    writeFileSync(`${orgDb}-shm`, 'stale-shm', 'utf8')
+    // Mutate DB after snapshot and drop stale WAL/SHM sidecars
+    const dbMut = new DatabaseSync(orgDbPath)
+    dbMut.exec('DELETE FROM items;')
+    dbMut.close()
+    writeFileSync(`${orgDbPath}-wal`, 'stale-wal', 'utf8')
+    writeFileSync(`${orgDbPath}-shm`, 'stale-shm', 'utf8')
 
     restoreProfileSnapshot({ profileDir, dataDir, snapshotDir, workDir })
-    expect(readFileSync(orgDb, 'utf8')).toBe('base-org-db-bytes')
-    expect(existsSync(`${orgDb}-wal`)).toBe(false)
-    expect(existsSync(`${orgDb}-shm`)).toBe(false)
+    expect(existsSync(`${orgDbPath}-wal`)).toBe(false)
+    expect(existsSync(`${orgDbPath}-shm`)).toBe(false)
+    const dbVerify = new DatabaseSync(orgDbPath, { readOnly: true })
+    try {
+      const row = dbVerify.prepare('SELECT val FROM items WHERE id = ?').get('wal-1') as { val?: string } | undefined
+      expect(row?.val).toBe('committed-in-wal-only')
+    } finally {
+      dbVerify.close()
+    }
   })
 })

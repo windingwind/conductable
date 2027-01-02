@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 /** Pinned DSH Desktop/CLI version (docs/upstream-matrix.md). */
@@ -286,7 +286,7 @@ export function resolveCrossHostUpgradeApp(baseAppPath, upgradeAppPath, options 
  * @param {{ workDir: string, dshHome: string }} params
  * @param {{ homeDir?: string }} [deps]
  */
-export function writeCrossHostActivationProbeOverlay({ workDir, dshHome }, deps = {}) {
+export function writeCrossHostActivationProbeOverlay({ workDir, dshHome, extraPlugins = [] }, deps = {}) {
   const probeModulePath = join(workDir, 'cross-host-activation-probe.mjs')
   const homePatchPath = join(dshHome, 'cordis.patch.yml')
   const probeSource = [
@@ -344,7 +344,10 @@ export function writeCrossHostActivationProbeOverlay({ workDir, dshHome }, deps 
     '',
   ].join('\n')
   writeIsolatedFile(probeModulePath, probeSource, workDir, 'cross-host-activation-probe.mjs', deps)
-  const patchYaml = `- insert:\n    - id: conductable-cross-host-activation-probe\n      name: ${JSON.stringify(probeModulePath)}\n`
+  const extraRows = extraPlugins
+    .map((p) => `    - id: ${p.id}\n      name: ${JSON.stringify(p.name)}\n`)
+    .join('')
+  const patchYaml = `- insert:\n    - id: conductable-cross-host-activation-probe\n      name: ${JSON.stringify(probeModulePath)}\n${extraRows}`
   writeIsolatedFile(homePatchPath, patchYaml, workDir, 'dsh-home/cordis.patch.yml', deps)
   return { probeModulePath, homePatchPath }
 }
@@ -469,7 +472,13 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '      const expected = JSON.parse(process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED ?? "{}");',
     '      const participants = unwrap(await owner.organization.query("participants", {}), "query-participants");',
     '      const participantFound = participants.items.some((p) => p.id === "p_install_lead" && p.name === "Install Lead");',
-    '      let bindingEpochMatched = false;',
+    '      const scopes = unwrap(await owner.organization.query("scopes", {}), "query-scopes");',
+    '      const scopeFound = scopes.items.some((s) => s.id === "s_install_proj" && s.name === "Install Project");',
+    '      const grants = unwrap(await owner.organization.query("grants", { principalId: "p_install_lead", scopeId: "s_install_proj" }), "query-grants");',
+    '      const grantFound = grants.items.some((g) => g.principalId === "p_install_lead" && g.capability === "messaging.send" && g.scopeId === "s_install_proj" && g.effect !== "deny");',
+    '      const bindings = unwrap(await owner.organization.query("bindings", { participantId: "p_install_lead" }), "query-bindings");',
+    '      const bindingRecordMatched = bindings.items.some((b) => b.participantId === "p_install_lead" && b.endpointRef === "dsh:install-sess-1" && b.epoch === expected.bindingEpoch);',
+    '      let bindingAuthMatched = false;',
     '      const disposeIngress = access.register("ingress", {',
     '        id: INGRESS_ID,',
     '        accepts: ["endpointBinding"],',
@@ -482,17 +491,20 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '      });',
     '      try {',
     '        const leadAuth = await access.authenticate({ kind: "endpointBinding", ingressId: INGRESS_ID, token: "tok-install-lead" });',
-    '        bindingEpochMatched = Boolean(leadAuth && leadAuth.ok === true);',
+    '        bindingAuthMatched = Boolean(leadAuth && leadAuth.ok === true);',
     '      } finally {',
     '        disposeIngress();',
     '      }',
+    '      const bindingEpochMatched = bindingRecordMatched && bindingAuthMatched;',
     '      const inbox = unwrap(await owner.messaging.query("inbox", { scopeId: "s_install_proj" }), "query-inbox");',
-    '      const messageFound = inbox.items.some((item) => item.message?.id === expected.messageId && item.message?.from === "p_install_lead");',
+    '      const matchedMsg = inbox.items.find((item) => item.message?.id === expected.messageId && item.message?.from === "p_install_lead");',
+    '      const messageFound = Boolean(matchedMsg);',
+    '      const messageTextMatched = Boolean(matchedMsg && Array.isArray(matchedMsg.message?.content) && matchedMsg.message.content.some((c) => c?.kind === "text" && c?.text === "install-01 durable across upgrade"));',
     '      const matchedSession = unwrap(await owner.session.query("get", { sessionId: expected.sessionId }), "query-session-get");',
     '      const sessionFound = Boolean(matchedSession && matchedSession.ref?.id === expected.sessionId);',
-    '      const noVolatilePending = Boolean(matchedSession && Array.isArray(matchedSession.pendingRequests) && matchedSession.pendingRequests.length === 0);',
-    '      const ok = participantFound && bindingEpochMatched && messageFound && sessionFound && noVolatilePending;',
-    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, bindingEpochMatched, messageFound, sessionFound, noVolatilePending })}\\n`, "utf8");',
+    '      const sessionOwnershipManaged = Boolean(matchedSession && matchedSession.ownership === "managed");',
+    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageTextMatched && sessionFound && sessionOwnershipManaged;',
+    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageTextMatched, sessionFound, sessionOwnershipManaged })}\\n`, "utf8");',
     '    } catch (err) {',
     '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: false, error: err instanceof Error ? err.message : String(err) })}\\n`, "utf8");',
     '    }',
@@ -533,18 +545,24 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
   const ok =
     raw?.ok === true &&
     raw?.participantFound === true &&
+    raw?.scopeFound === true &&
+    raw?.grantFound === true &&
     raw?.bindingEpochMatched === true &&
     raw?.messageFound === true &&
+    raw?.messageTextMatched === true &&
     raw?.sessionFound === true &&
-    raw?.noVolatilePending === true
+    raw?.sessionOwnershipManaged === true
   return {
     ok,
     reason: ok ? 'ok' : (raw?.error ?? 'verify-mismatch'),
     participantFound: raw?.participantFound === true,
+    scopeFound: raw?.scopeFound === true,
+    grantFound: raw?.grantFound === true,
     bindingEpochMatched: raw?.bindingEpochMatched === true,
     messageFound: raw?.messageFound === true,
+    messageTextMatched: raw?.messageTextMatched === true,
     sessionFound: raw?.sessionFound === true,
-    noVolatilePending: raw?.noVolatilePending === true,
+    sessionOwnershipManaged: raw?.sessionOwnershipManaged === true,
   }
 }
 
@@ -704,6 +722,19 @@ export function verifyUserProfileData({ profileDir, markerKey, markerValue }) {
   return { ok: sqliteValue === markerValue && configPreserved, sqliteValue, configPreserved }
 }
 
+function checkpointSqliteBeforeCopy(filePath) {
+  if (!/\.(?:sqlite|db)$/i.test(filePath)) return
+  const db = new DatabaseSync(filePath)
+  try {
+    const row = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+    if (row && typeof row.busy === 'number' && row.busy !== 0) {
+      throw new Error(`SQLite WAL checkpoint blocked (busy=${row.busy}) for ${basename(filePath)}`)
+    }
+  } finally {
+    db.close()
+  }
+}
+
 function collectSqliteTreeFiles(rootDir) {
   const files = []
   if (!rootDir || !existsSync(rootDir)) return files
@@ -743,6 +774,7 @@ export function snapshotProfileState({ profileDir, dataDir, snapshotDir, workDir
       assertPathContainedIn(dst, workDir, `snapshot dest ${relPath}`, deps)
     }
     mkdirSync(dirname(dst), { recursive: true })
+    checkpointSqliteBeforeCopy(src)
     cpSync(src, dst)
     return { path: relPath, sha256: sha256File(dst) }
   })
@@ -756,6 +788,7 @@ export function snapshotProfileState({ profileDir, dataDir, snapshotDir, workDir
       assertPathContainedIn(dst, workDir, `snapshot data dest ${relPath}`, deps)
     }
     mkdirSync(dirname(dst), { recursive: true })
+    checkpointSqliteBeforeCopy(src)
     cpSync(src, dst)
     return { path: relPath, sha256: sha256File(dst) }
   })
