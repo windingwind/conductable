@@ -3,7 +3,15 @@
  * `ORGANIZATION_SERVICE_KEY` (ADR-0007 §2). Views take no caller; results are `ResultV1`, lists page.
  */
 import type { IngressVerifierV1 } from '../access/authority.js'
-import type { Cursor, Disposer, IsoTimestamp, PageQueryV1, PageV1, ResultV1 } from '../common/index.js'
+import {
+  asCursor,
+  type Cursor,
+  type Disposer,
+  type IsoTimestamp,
+  type PageQueryV1,
+  type PageV1,
+  type ResultV1,
+} from '../common/index.js'
 import type { ChannelEndpointPlatform } from './endpoint-ref.js'
 import type {
   IssuePairingCodeInputV1,
@@ -85,11 +93,27 @@ export interface OrganizationCommandsV1 {
   revokePairingCode: { readonly input: RevokePairingCodeInputV1; readonly output: RevokePairingCodeReceiptV1 }
 }
 
-/** Optional subscription filter for `OrganizationClientV1.subscribe`; `after` replays committed events after that cursor before streaming live. */
+/**
+ * Encodes an `OrganizationChangeEventV1.sequence` number into the canonical opaque `Cursor`
+ * accepted by `OrganizationSubscriptionV1.after` (`seq:<n>`). Cursors are valid for the host's
+ * change-history retention window.
+ */
+export function toOrganizationCursor(sequence: number): Cursor {
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    throw new RangeError('Organization event sequence must be a non-negative safe integer')
+  }
+  return asCursor(`seq:${sequence}`)
+}
+
+/**
+ * Optional subscription filter for `OrganizationClientV1.subscribe`; `after` replays committed
+ * events after that cursor before streaming live, filtered by the principal's current read
+ * authority and ending immediately if the binding is invalidated.
+ */
 export interface OrganizationSubscriptionV1 {
   /** Optional organization scope filter. */
   readonly scopeId?: ScopeId
-  /** Optional resume cursor from a previous `OrganizationChangeEventV1.sequence` (encoded as a cursor string). */
+  /** Optional resume cursor from `toOrganizationCursor(event.sequence)`. */
   readonly after?: Cursor
 }
 

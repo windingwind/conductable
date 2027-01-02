@@ -4,15 +4,16 @@
  * `CoordinationRegistryMapV1` extensions for `@conductable/api-v1/coordination`
  * (spec pp.28, 36; ADR-0007, ADR-0011 §1).
  */
-import type {
-  Brand,
-  Cursor,
-  Disposer,
-  IsoTimestamp,
-  PageQueryV1,
-  PageV1,
-  RequestId,
-  Revision,
+import {
+  asCursor,
+  type Brand,
+  type Cursor,
+  type Disposer,
+  type IsoTimestamp,
+  type PageQueryV1,
+  type PageV1,
+  type RequestId,
+  type Revision,
 } from '../common/index.js'
 import type { ParticipantId, ScopeId } from '../organization/types.js'
 import type { RequestDecisionV1, SessionRef } from '../session/index.js'
@@ -137,12 +138,26 @@ export interface DecisionRouteExplanationV1 {
   readonly reason: string
 }
 
+/**
+ * Encodes a `DecisionEventV1.sequence` number into the canonical opaque `Cursor` accepted by
+ * `DecisionEventFilterV1.after` (`seq:<n>`). Cursors remain valid for the coordination stream's
+ * durable/retention lifetime within the host.
+ */
+export function toDecisionCursor(sequence: number): Cursor {
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    throw new RangeError('Decision event sequence must be a non-negative safe integer')
+  }
+  return asCursor(`seq:${sequence}`)
+}
+
 /** Shared envelope fields of every `DecisionEventV1`. */
 export interface DecisionEventBaseV1 {
   /** Logical event producer identifier. */
   readonly source: string
   /** Monotonic sequence number within the coordination event stream. */
   readonly sequence: number
+  /** Optional canonical resume cursor (`seq:<sequence>`) for passing into `DecisionEventFilterV1.after`. */
+  readonly cursor?: Cursor
   /** When the event was committed. */
   readonly occurredAt: IsoTimestamp
   /** Affected Decision identifier. */
@@ -338,7 +353,11 @@ export interface EscalationPolicyV1 {
   evaluate(input: EscalationPolicyInputV1): EscalationPolicyResultV1
 }
 
-/** Subscription filter for `CoordinationClientV1.subscribeDecisions`. */
+/**
+ * Subscription filter for `CoordinationClientV1.subscribeDecisions`.
+ * Replayed events after `after` are filtered by the principal's current read authority, and replay
+ * ends immediately if the binding is invalidated.
+ */
 export interface DecisionEventFilterV1 {
   /** Optional organization scope filter. */
   readonly scopeId?: ScopeId
@@ -346,7 +365,7 @@ export interface DecisionEventFilterV1 {
   readonly decisionId?: DecisionId
   /** Optional subset of Decision event kinds. */
   readonly kinds?: readonly DecisionEventKind[]
-  /** Optional cursor to replay committed decision events after before streaming live. */
+  /** Optional resume cursor from `event.cursor ?? toDecisionCursor(event.sequence)` to replay after before streaming live. */
   readonly after?: Cursor
 }
 

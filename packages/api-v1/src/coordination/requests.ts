@@ -88,6 +88,8 @@ export interface ListReportsQueryV1 extends PageQueryV1 {
 /**
  * Paginated query input for listing independent reports across tasks by optional task, scope,
  * and/or recipient filter (additive UI capability query; keeps `ListReportsQueryV1` non-breaking).
+ * Results are filtered per report by the bound principal's read authority; naming another
+ * `recipientId` narrows matching reports and never widens visibility.
  */
 export interface QueryReportsQueryV1 extends PageQueryV1 {
   /** Optional task identifier filter. */

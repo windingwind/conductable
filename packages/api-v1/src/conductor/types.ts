@@ -27,13 +27,20 @@ export type ConductorPluginStateV1 = (typeof CONDUCTOR_PLUGIN_STATES)[number]
 /**
  * Serializable configuration descriptor for one conductor level binding (ordinary DSH session
  * acting as a nested conductor). Carries zero secrets and zero live client handles.
+ *
+ * Runtime invariants enforced by `@conductable/conductor` (PI-01 / #258):
+ * - `participantId` must reference an `agent` participant (`kind === 'agent'`).
+ * - `scopeId` is required and binds the Decision subscription scope for this conductor level.
+ * - `endpointRef`, when supplied, must match the participant's sole active primary non-channel endpoint.
  */
 export interface ConductorBindingDescriptorV1 {
-  /** Stable organization participant representing this conductor level. */
+  /** Stable organization participant (`kind === 'agent'`) representing this conductor level. */
   readonly participantId: ParticipantId
   /** Target provider instance (typically `'dsh:local'`). */
   readonly providerInstanceId: ProviderInstanceId
-  /** Optional expected active endpoint ref for this conductor participant. */
+  /** Required organization scope restricting which Decision events this conductor subscribes to. */
+  readonly scopeId: ScopeId
+  /** Optional expected active primary non-channel endpoint ref for this conductor participant. */
   readonly endpointRef?: EndpointRef
   /** Optional existing session ID to resume/adopt instead of creating a new session. */
   readonly sessionId?: SessionId
@@ -45,8 +52,6 @@ export interface ConductorBindingDescriptorV1 {
   readonly workspace?: WorkspaceRef
   /** Optional human-readable session title. */
   readonly title?: string
-  /** Optional scope filter restricting which Decision events this conductor subscribes to. */
-  readonly scopeId?: ScopeId
 }
 
 /** Read-only snapshot of `@conductable/conductor` configuration and live status. */
@@ -105,9 +110,13 @@ export interface ConductorCommandReceiptV1 {
   readonly replayed: boolean
 }
 
-/** Subscription filter for `ConductorClientV1.subscribe`. */
+/**
+ * Subscription filter for `ConductorClientV1.subscribe`.
+ * Replayed events after `after` are filtered by the principal's current `conductor.read` authority
+ * and replay terminates immediately if the binding is invalidated.
+ */
 export interface ConductorSubscriptionV1 {
-  /** Optional cursor to replay committed conductor config events after before streaming live. */
+  /** Optional resume cursor from a previous `ConductorConfigEventV1.cursor` (valid for the host process lifetime). */
   readonly after?: Cursor
 }
 
