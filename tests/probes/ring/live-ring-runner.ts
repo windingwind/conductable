@@ -212,11 +212,35 @@ export async function createRealClaudeLiveSession(params: {
   readonly attachment: ResolvedToolAttachmentV1
 }): Promise<LiveHarnessSession> {
   const disposable = cloneClaudeAuthToDisposableConfigDir(params.homeDir)
-  assertNotDesignatedClaudeTestHome(disposable.configDir)
-  const restoreEnv = applyIsolatedClaudeProcessEnv(disposable.configDir)
-  const workspace = mkdtempSync(join(tmpdir(), 'conductable-ring-claude-'))
+  let restoreEnv: (() => void) | null = null
+  let workspace: string | null = null
   let provider: ReturnType<typeof createClaudeProvider> | null = null
+  let disposeApprover: (() => void) | null = null
+
+  const cleanupAll = () => {
+    try {
+      disposeApprover?.()
+    } finally {
+      try {
+        provider?.dispose()
+      } finally {
+        try {
+          restoreEnv?.()
+        } finally {
+          try {
+            disposable.dispose()
+          } finally {
+            if (workspace) rmSync(workspace, { recursive: true, force: true })
+          }
+        }
+      }
+    }
+  }
+
   try {
+    assertNotDesignatedClaudeTestHome(disposable.configDir)
+    restoreEnv = applyIsolatedClaudeProcessEnv(disposable.configDir)
+    workspace = mkdtempSync(join(tmpdir(), 'conductable-ring-claude-'))
     provider = createClaudeProvider({
       configDir: disposable.configDir,
       defaultWorkspace: { rootPath: workspace },
@@ -234,7 +258,7 @@ export async function createRealClaudeLiveSession(params: {
     }
 
     const activeProvider = provider
-    const disposeApprover = installConductableToolApprover(
+    disposeApprover = installConductableToolApprover(
       activeProvider,
       'claude',
       params.attachment.launch.serverName,
@@ -262,18 +286,11 @@ export async function createRealClaudeLiveSession(params: {
         await settled
       },
       async dispose(): Promise<void> {
-        disposeApprover()
-        activeProvider.dispose()
-        restoreEnv()
-        disposable.dispose()
-        rmSync(workspace, { recursive: true, force: true })
+        cleanupAll()
       },
     }
   } catch (err) {
-    provider?.dispose()
-    restoreEnv()
-    disposable.dispose()
-    rmSync(workspace, { recursive: true, force: true })
+    cleanupAll()
     throw err
   }
 }
