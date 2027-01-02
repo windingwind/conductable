@@ -11,7 +11,7 @@ import {
   type IsoTimestamp,
   type RequestId,
 } from '@conductable/api-v1/common'
-import type { DecisionEventV1, DecisionV1 } from '@conductable/api-v1/coordination'
+import type { DecisionV1 } from '@conductable/api-v1/coordination'
 import type { EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import type {
   ProviderInstanceId,
@@ -104,6 +104,10 @@ function deterministicWakeRequestId(decision: DecisionV1): RequestId {
   return asRequestId(`conductor_v1_wake_${decision.id}_r${decision.revision}_s${decision.currentStage}`)
 }
 
+function wakeFenceKey(participantId: ParticipantId, decision: DecisionV1): string {
+  return `${participantId}:${decision.id}:r${decision.revision}:s${decision.currentStage}`
+}
+
 class ConductorRuntime {
   private readonly bindings: readonly ConductorBindingConfig[]
   private readonly clock: () => IsoTimestamp
@@ -116,6 +120,8 @@ class ConductorRuntime {
   >()
   private readonly pendingWork = new Set<Promise<void>>()
   private readonly activeBindingIds = new Set<ParticipantId>()
+  private readonly inFlightWakeKeys = new Set<string>()
+  private readonly wokenStageKeys = new Set<string>()
   private disposers: Disposer[] = []
   private subscriptionGeneration = 0
   private started = false
@@ -167,6 +173,8 @@ class ConductorRuntime {
     this.unsubscribeAll()
     this.inFlightSessions.clear()
     this.confirmedEndpoints.clear()
+    this.inFlightWakeKeys.clear()
+    this.wokenStageKeys.clear()
   }
 
   private subscribeAll(): void {
@@ -183,7 +191,7 @@ class ConductorRuntime {
           ...(binding.scopeId !== undefined ? { scopeId: binding.scopeId } : {}),
         }
         const unsub = coord.subscribeDecisions(filter, event => {
-          this.enqueueWork(this.handleEvent(binding, event, gen))
+          this.enqueueWork(this.wakeDecision(binding, event.decisionId, gen))
         })
         this.disposers.push(unsub)
         const unsubInv = binding.client.onInvalidated(() => {
@@ -199,6 +207,7 @@ class ConductorRuntime {
         })
         this.disposers.push(unsubInv)
         this.activeBindingIds.add(binding.participantId)
+        this.enqueueWork(this.scanPendingDecisions(binding, gen))
       }
     } catch (err) {
       this.unsubscribeAll()
@@ -247,16 +256,57 @@ class ConductorRuntime {
     return stage?.kind === 'conductor' && stage.approverId === binding.participantId
   }
 
-  private async handleEvent(binding: ConductorBindingConfig, event: DecisionEventV1, gen: number): Promise<void> {
+  private async scanPendingDecisions(binding: ConductorBindingConfig, gen: number): Promise<void> {
     if (!this.isCurrentGeneration(gen) || !binding.client.check().ok) return
-    const initial = await this.fetchLiveDecision(binding, event.decisionId)
+    const coord = binding.client.coordination
+    if (!coord || typeof coord.query !== 'function') return
+    let cursor: Cursor | undefined
+    for (;;) {
+      if (!this.isCurrentGeneration(gen) || !binding.client.check().ok) return
+      let page: Awaited<ReturnType<typeof coord.query<'listPendingDecisions'>>>
+      try {
+        page = await coord.query('listPendingDecisions', {
+          status: 'pending',
+          ...(binding.scopeId !== undefined ? { scopeId: binding.scopeId } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
+        })
+      } catch {
+        this.warn(`conductable-conductor: startup pending-decision scan failed for ${binding.participantId}`)
+        return
+      }
+      if (!page.ok) {
+        this.warn(
+          `conductable-conductor: startup pending-decision scan unavailable for ${binding.participantId} (${page.error.code})`,
+        )
+        return
+      }
+      for (const decision of page.value.items) {
+        if (!this.isCurrentGeneration(gen) || !binding.client.check().ok) return
+        if (!this.isTargetStageActive(binding, decision)) continue
+        await this.wakeDecision(binding, decision.id, gen)
+      }
+      if (!page.value.nextCursor) break
+      cursor = page.value.nextCursor
+    }
+  }
+
+  private async wakeDecision(
+    binding: ConductorBindingConfig,
+    decisionId: DecisionV1['id'],
+    gen: number,
+  ): Promise<void> {
+    if (!this.isCurrentGeneration(gen) || !binding.client.check().ok) return
+    const initial = await this.fetchLiveDecision(binding, decisionId)
     if (!this.isCurrentGeneration(gen) || !initial || !this.isTargetStageActive(binding, initial)) return
+
+    const initialKey = wakeFenceKey(binding.participantId, initial)
+    if (this.inFlightWakeKeys.has(initialKey) || this.wokenStageKeys.has(initialKey)) return
 
     const endpointRef = await this.resolveVerifiedEndpoint(binding, gen)
     if (!endpointRef || !this.isCurrentGeneration(gen) || !binding.client.check().ok) return
 
     // Re-read live Decision after session/binding I/O to ensure it has not escalated, expired, or settled.
-    const latest = await this.fetchLiveDecision(binding, event.decisionId)
+    const latest = await this.fetchLiveDecision(binding, decisionId)
     if (
       !this.isCurrentGeneration(gen) ||
       !latest ||
@@ -267,6 +317,9 @@ class ConductorRuntime {
       return
     }
 
+    const fenceKey = wakeFenceKey(binding.participantId, latest)
+    if (this.inFlightWakeKeys.has(fenceKey) || this.wokenStageKeys.has(fenceKey)) return
+
     // Re-verify sole active primary binding immediately before enqueueing to close rotation during getDecision.
     const stillSolePrimary = await this.verifyActivePrimaryBinding(binding, endpointRef)
     if (!stillSolePrimary || !this.isCurrentGeneration(gen) || !binding.client.check().ok) {
@@ -276,16 +329,24 @@ class ConductorRuntime {
       return
     }
 
-    const sendRes = await binding.client.messaging.command('send', {
-      requestId: deterministicWakeRequestId(latest),
-      to: binding.participantId,
-      scopeId: latest.scopeId,
-      kind: 'request',
-      content: [{ kind: 'text', text: formatConductorWakePrompt(latest) }],
-      delivery: 'wake',
-    })
-    if (!sendRes.ok) {
-      this.warn(`conductable-conductor: failed to wake ${binding.participantId} (${sendRes.error.code})`)
+    if (this.inFlightWakeKeys.has(fenceKey) || this.wokenStageKeys.has(fenceKey)) return
+    this.inFlightWakeKeys.add(fenceKey)
+    try {
+      const sendRes = await binding.client.messaging.command('send', {
+        requestId: deterministicWakeRequestId(latest),
+        to: binding.participantId,
+        scopeId: latest.scopeId,
+        kind: 'request',
+        content: [{ kind: 'text', text: formatConductorWakePrompt(latest) }],
+        delivery: 'wake',
+      })
+      if (sendRes.ok) {
+        this.wokenStageKeys.add(fenceKey)
+      } else {
+        this.warn(`conductable-conductor: failed to wake ${binding.participantId} (${sendRes.error.code})`)
+      }
+    } finally {
+      this.inFlightWakeKeys.delete(fenceKey)
     }
   }
 
