@@ -49,12 +49,13 @@ reply-to-message):
 | Capability | Canonical grammar | Mapped `@conductable/api-v1` call(s) on `context.client` | Authorization |
 | --- | --- | --- | --- |
 | **(a) Send to recipient** | `/send @<participant\|role> [--scope <scopeId>] <message>` | `organization.query('participants', ...)` → `messaging.command('send', SendRequestV1)` | Sending human's `messaging.send` grant in resolved scope |
-| **(b) Reply into thread or report** | Native platform reply-to-message on an outbound delivery or report, or `/reply <deliveryId\|reportId> <message>` | Per-endpoint correlation lookup (`ChannelReplyCorrelationRefV1`) → `messaging.command('reply', ReplyRequestV1)` (or `messaging.command('send', ...)` linked to `taskId`/`correlationId` for report-only notifications) | Verified `correlation.endpointRef === context.endpointRef` + sending human's `messaging.reply` / `messaging.send` grant |
+| **(b) Reply into thread or report** | Native platform reply-to-message on an outbound delivery or report, or `/reply <deliveryId\|reportId> <message>` | Per-endpoint correlation lookup (`ChannelReplyCorrelationRefV1`) → `messaging.command('reply', ReplyRequestV1)` (or `messaging.command('send', ...)` linked to `taskId`/`correlationId` for report-only notifications) | Verified `correlation.endpointRef === context.endpointRef` + sending human's `messaging.send` grant on the target scope (`packages/messaging/src/public/service.ts`) |
 | **(c) Create task** | `/task create [--scope <scopeId>] [--mode exclusive\|collaborative] [--assign @<participant\|role>] <title> -- <goal>` | `coordination.command('createTask', CreateTaskInputV1)` (+ optional `coordination.command('delegate', DelegateTaskInputV1)` with `:delegate` `RequestId` suffix) | Sending human's `coordination.task.create` (+ `coordination.task.delegate` if assigning) grant |
 | **(c) Assign task** | `/task assign <taskId> @<participant\|role> [--expires <iso8601>] [--caps <c1,c2>]` | `coordination.command('delegate', DelegateTaskInputV1)` | Sending human's `coordination.task.delegate` grant (and bounded by delegator authority for cross-team grants) |
 | **(d) Grant capability** | `/grant @<participant\|role> <capability> --scope <scopeId> [--resource <ref>] [--effect allow\|deny] [--expires <iso8601>]` | `organization.command('commit', { changes: [{ kind: 'grantCapability', ... }] })` | Sending human's admin grant (`organization.commit` / grant authority in explicit `scopeId`; no implicit wildcard scope) |
 | **(d) Revoke grant or binding** | `/revoke grant <grantId>` or `/revoke binding <bindingId>` | `organization.command('revoke', RevokeInputV1)` | Sending human's admin grant (`organization.revoke`) |
-| **Confirm / cancel** | Inline button (`confirm:<token>` / `cancel:<token>`) or `/confirm <token>` / `/cancel <token>` | Re-dispatches the bound pending `ChannelCommandV1` with `confirmationToken` | Same `endpointRef` + live `BoundClientV1` re-checked at confirmation time |
+| **Confirm** | Inline button (`confirm:<token>`) or `/confirm <token>` | Validates and consumes the single-use hashed token bound to `(endpointRef, commandDigest)`, then executes the staged domain command | Same `endpointRef` + live `BoundClientV1` re-authorized at confirmation time |
+| **Cancel** | Inline button (`cancel:<token>`) or `/cancel <token>` | Invalidates/consumes the staged confirmation token bound to `endpointRef` without executing any domain command (any subsequent `/confirm <token>` is rejected) | Same `endpointRef` + live `BoundClientV1` |
 
 Note on active conductor stage override: a human overriding an active conductor stage on a pending
 Decision uses the existing structured Decision approval callback (`coordination.command('respondDecision')`
@@ -192,8 +193,9 @@ Recorded in `docs/assumptions/L1.md` (`A-L1-17`–`A-L1-19`):
   - `test:contract`: grammar parser parity across Telegram, Discord, and Feishu; confirmation token
     single-use/TTL/endpoint binding; rate-limit enforcement.
   - `test:e2e:fake`: non-owner human sending via `@role`/`@participant`, replying to delivery and
-    report refs, creating/assigning tasks, admin `grant`/`revoke` with confirmation, cross-endpoint
-    reply hijack refused `FORBIDDEN`, unauthorized `grant`/`revoke` denied with audit row and zero
-    existence leak, and event-retry idempotency.
+    report refs, creating/assigning tasks, admin `grant`/`revoke` with confirmation,
+    `cancel:<token>` followed by `/confirm <token>` negative control (zero domain commands
+    executed), cross-endpoint reply hijack refused `FORBIDDEN`, unauthorized `grant`/`revoke`
+    denied with audit row and zero existence leak, and event-retry idempotency.
   - `test:host` / `test:smoke:channels`: real-host restart persistence of correlation/confirmation
     tables and live DM human command round-trip across Telegram, Discord, and Feishu.

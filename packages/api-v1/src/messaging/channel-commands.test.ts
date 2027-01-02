@@ -10,6 +10,9 @@ import {
   type ChannelCommandDispatcherV1,
   type ChannelCommandV1,
   type ChannelReplyCorrelationRefV1,
+  type DeliveryV1,
+  type MessagingClientV1,
+  type ReplyRequestV1,
 } from './index.js'
 
 const TG_EP = 'telegram:bot1:10001'
@@ -17,7 +20,7 @@ const OTHER_TG_EP = 'telegram:bot1:10002'
 const FEISHU_EP = 'feishu:app1:ou_abcdef123456'
 
 describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)', () => {
-  it('validates all 6 identity-free command variants (send, reply, createTask, assignTask, grant, revoke)', () => {
+  it('validates all 6 identity-free command variants and preserves exact selector, token, and payload snapshots', () => {
     const commands: readonly ChannelCommandV1[] = [
       {
         kind: 'send',
@@ -25,6 +28,7 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
         scopeId: 'team-sec',
         content: [{ kind: 'text', text: 'Please inspect the alert.' }],
         delivery: 'wake',
+        confirmationToken: 'cfm_send_1',
       },
       {
         kind: 'reply',
@@ -56,6 +60,7 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
         goal: 'Rotate and verify staging webhook secret',
         mode: 'exclusive',
         assignee: { kind: 'participant', participant: 'p_alice' },
+        confirmationToken: 'cfm_create_1',
       },
       {
         kind: 'assignTask',
@@ -63,6 +68,7 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
         assignee: { kind: 'role', role: 'oncall' },
         grantExpiresAt: asIsoTimestamp('2027-01-03T00:00:00.000Z'),
         grantCapabilities: ['coordination.task.claim'],
+        confirmationToken: 'cfm_assign_1',
       },
       {
         kind: 'grant',
@@ -71,27 +77,85 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
         scopeId: 'team-sec',
         effect: 'allow',
         expiresAt: asIsoTimestamp('2027-01-04T00:00:00.000Z'),
-        confirmationToken: 'cfm_1',
+        confirmationToken: 'cfm_grant_1',
       },
       {
         kind: 'revoke',
         target: { kind: 'grant', grantId: 'grant_42' },
-        confirmationToken: 'cfm_2',
+        confirmationToken: 'cfm_revoke_1',
       },
       {
         kind: 'revoke',
         target: { kind: 'binding', bindingId: 'bind_7' },
-        confirmationToken: 'cfm_3',
+        confirmationToken: 'cfm_revoke_2',
       },
     ]
 
     for (const cmd of commands) {
       const res = validateChannelCommandV1(cmd)
       expect(res.ok, `expected valid command ${cmd.kind}`).toBe(true)
+      if (res.ok) {
+        expect(res.value).toEqual(cmd)
+      }
     }
   })
 
-  it('rejects forbidden identity, container, and secret fields on every command DTO (ADR-0007 §2)', () => {
+  it('rejects malformed selectors (mixed participant/role, blank) and invalid confirmation tokens (blank, non-string, >256 chars)', () => {
+    const badSelectors: unknown[] = [
+      { kind: 'participant', participant: 'p_alice', role: 'ops' },
+      { kind: 'role', role: 'ops', participant: 'p_alice' },
+      { kind: 'participant', participant: '   ' },
+      { kind: 'role', role: '' },
+      { kind: 'group', role: 'ops' },
+    ]
+    for (const sel of badSelectors) {
+      const res = validateChannelCommandV1({
+        kind: 'send',
+        recipient: sel,
+        content: [{ kind: 'text', text: 'hi' }],
+      })
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error.code).toBe('INVALID')
+    }
+
+    const badTokens: unknown[] = ['', '   ', 12345, 'a'.repeat(257)]
+    const tokenBases: readonly Record<string, unknown>[] = [
+      {
+        kind: 'send',
+        recipient: { kind: 'role', role: 'ops' },
+        content: [{ kind: 'text', text: 'hi' }],
+      },
+      {
+        kind: 'createTask',
+        title: 't',
+        goal: 'g',
+      },
+      {
+        kind: 'assignTask',
+        taskId: 'task_1',
+        assignee: { kind: 'participant', participant: 'p_alice' },
+      },
+      {
+        kind: 'grant',
+        grantee: { kind: 'participant', participant: 'p_bob' },
+        capability: 'coordination.decision.respond',
+        scopeId: 'team-sec',
+      },
+      {
+        kind: 'revoke',
+        target: { kind: 'grant', grantId: 'grant_1' },
+      },
+    ]
+    for (const base of tokenBases) {
+      for (const token of badTokens) {
+        const res = validateChannelCommandV1({ ...base, confirmationToken: token })
+        expect(res.ok, `expected INVALID token for ${String(base['kind'])}`).toBe(false)
+        if (!res.ok) expect(res.error.code).toBe('INVALID')
+      }
+    }
+  })
+
+  it('rejects forbidden identity, container, and secret fields on every command variant (ADR-0007 §2)', () => {
     const forbiddenFields = [
       'caller',
       'sender',
@@ -106,22 +170,58 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
       'secret',
       'principal',
     ]
-    for (const field of forbiddenFields) {
-      const res = validateChannelCommandV1({
+    const baseCommands: readonly Record<string, unknown>[] = [
+      {
         kind: 'send',
         recipient: { kind: 'participant', participant: 'p_alice' },
         content: [{ kind: 'text', text: 'hi' }],
-        [field]: 'spoofed',
-      })
-      expect(res.ok).toBe(false)
-      if (!res.ok) {
-        expect(res.error.code).toBe('INVALID')
-        expect(res.error.message).toContain(field)
+      },
+      {
+        kind: 'reply',
+        correlation: {
+          kind: 'delivery',
+          endpointRef: TG_EP,
+          deliveryId: 'del_1',
+          messageId: 'msg_1',
+          correlationId: 'corr_1',
+          scopeId: 'team-sec',
+        },
+        content: [{ kind: 'text', text: 'reply' }],
+      },
+      {
+        kind: 'createTask',
+        title: 't',
+        goal: 'g',
+      },
+      {
+        kind: 'assignTask',
+        taskId: 'task_1',
+        assignee: { kind: 'participant', participant: 'p_alice' },
+      },
+      {
+        kind: 'grant',
+        grantee: { kind: 'participant', participant: 'p_bob' },
+        capability: 'coordination.decision.respond',
+        scopeId: 'team-sec',
+      },
+      {
+        kind: 'revoke',
+        target: { kind: 'grant', grantId: 'grant_1' },
+      },
+    ]
+    for (const base of baseCommands) {
+      for (const field of forbiddenFields) {
+        const res = validateChannelCommandV1({ ...base, [field]: 'spoofed' })
+        expect(res.ok, `expected INVALID for ${String(base['kind'])}.${field}`).toBe(false)
+        if (!res.ok) {
+          expect(res.error.code).toBe('INVALID')
+          expect(res.error.message).toContain(field)
+        }
       }
     }
   })
 
-  it('enforces per-endpoint reply correlation binding, canonical EndpointRef syntax, and server-side lookup-key re-resolution against forged scopeId/taskId', async () => {
+  it('enforces per-endpoint reply correlation binding and illustrates server-side bound-client lookup-key contract example against forged hints, missing, and wrong-endpoint deliveries', async () => {
     const deliveryCorr: ChannelReplyCorrelationRefV1 = {
       kind: 'delivery',
       endpointRef: TG_EP,
@@ -156,59 +256,117 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
     expect(groupCorr.ok).toBe(false)
     if (!groupCorr.ok) expect(groupCorr.error.code).toBe('INVALID')
 
-    // Server-side lookup-key contract: forged scopeId/taskId on the ref MUST be overridden or rejected
-    // by re-resolving the delivery/report through context.client.
-    const storedByDeliveryId = new Map([
+    // Contract example (real dispatcher implementation verified in W2.5):
+    // typed BoundClientV1 messaging fixture recording every delivery lookup and outgoing reply call.
+    const storedDeliveries = new Map<string, DeliveryV1>([
       [
         'del_1',
         {
-          endpointRef: TG_EP,
-          deliveryId: 'del_1',
+          id: 'del_1',
           messageId: 'msg_real_1',
-          scopeId: 'scope-authoritative',
-          taskId: 'task-authoritative',
+          recipientId: 'p_human_1',
+          endpointRef: TG_EP,
+          state: 'delivered',
+          attempts: 1,
+          createdAt: asIsoTimestamp('2027-01-02T11:59:00.000Z'),
+          updatedAt: asIsoTimestamp('2027-01-02T11:59:01.000Z'),
+        },
+      ],
+      [
+        'del_other_ep',
+        {
+          id: 'del_other_ep',
+          messageId: 'msg_other_1',
+          recipientId: 'p_human_2',
+          endpointRef: OTHER_TG_EP,
+          state: 'delivered',
+          attempts: 1,
+          createdAt: asIsoTimestamp('2027-01-02T11:59:00.000Z'),
+          updatedAt: asIsoTimestamp('2027-01-02T11:59:01.000Z'),
         },
       ],
     ])
-    const observedDispatches: Array<{ scopeId: string; taskId?: string; replyTo: string }> = []
-    const dispatcher: ChannelCommandDispatcherV1 = {
+    const queriedDeliveryIds: string[] = []
+    const replyCalls: ReplyRequestV1[] = []
+    const messagingFixture: MessagingClientV1 = {
+      async query(name, input) {
+        if (name === 'delivery') {
+          const { deliveryId } = input as { deliveryId: string }
+          queriedDeliveryIds.push(deliveryId)
+          const found = storedDeliveries.get(deliveryId)
+          if (!found) return fail(conductableError('NOT_FOUND', 'delivery not found')) as never
+          return ok(found) as never
+        }
+        return fail(conductableError('UNAVAILABLE', 'unused query')) as never
+      },
+      async command(name, input) {
+        if (name === 'reply') {
+          const req = input as ReplyRequestV1
+          replyCalls.push(req)
+          return ok({
+            requestId: req.requestId,
+            messageId: 'msg_reply_1',
+            deliveryId: 'del_reply_1',
+            state: 'accepted',
+            replayed: false,
+          }) as never
+        }
+        return fail(conductableError('UNAVAILABLE', 'unused command')) as never
+      },
+      subscribe: () => () => undefined,
+    }
+    const boundClientFixture: BoundClientV1 = {
+      messaging: messagingFixture,
+      organization: {} as BoundClientV1['organization'],
+      session: {} as BoundClientV1['session'],
+      check: () => ok(undefined),
+      onInvalidated: () => () => undefined,
+    }
+
+    const contractDispatcher: ChannelCommandDispatcherV1 = {
       async dispatch(context, command) {
         const validated = validateChannelCommandV1(command, { expectedEndpointRef: context.endpointRef })
         if (!validated.ok) return validated
         if (validated.value.kind !== 'reply' || validated.value.correlation.kind !== 'delivery') {
           return fail(conductableError('INVALID', 'expected delivery reply'))
         }
-        const stored = storedByDeliveryId.get(validated.value.correlation.deliveryId)
-        if (!stored || stored.endpointRef !== context.endpointRef) {
+        const lookedUp = await context.client.messaging.query('delivery', {
+          deliveryId: validated.value.correlation.deliveryId,
+        })
+        if (!lookedUp.ok || lookedUp.value.endpointRef !== context.endpointRef) {
           return fail(conductableError('FORBIDDEN', 'Command not permitted or target unavailable.'))
         }
         const reqId = deriveChannelCommandRequestId(context.platform, context.endpointRef, context.eventId)
         if (!reqId.ok) return reqId
-        // Authoritative scopeId, taskId, and messageId come strictly from `stored`, never from `command.correlation`.
-        observedDispatches.push({
-          scopeId: stored.scopeId,
-          taskId: stored.taskId,
-          replyTo: stored.messageId,
+        // Uses strictly the server-side stored `messageId`, never forged `scopeId`/`taskId`/`messageId` from the ref.
+        const replied = await context.client.messaging.command('reply', {
+          requestId: reqId.value,
+          replyTo: lookedUp.value.messageId,
+          content: validated.value.content,
+          ...(validated.value.delivery !== undefined ? { delivery: validated.value.delivery } : {}),
         })
+        if (!replied.ok) return replied
         return ok({
           kind: 'executed',
-          requestId: reqId.value,
-          replayed: false,
+          requestId: replied.value.requestId,
+          replayed: replied.value.replayed,
           summary: 'Reply sent.',
-          messageId: 'msg_reply_1',
-          deliveryId: 'del_reply_1',
+          messageId: replied.value.messageId,
+          deliveryId: replied.value.deliveryId,
         })
       },
     }
 
     const ctx: ChannelCommandDispatchContextV1 = {
-      client: {} as BoundClientV1,
+      client: boundClientFixture,
       endpointRef: TG_EP,
       platform: 'telegram',
       eventId: 'upd_77',
       receivedAt: asIsoTimestamp('2027-01-02T12:00:00.000Z'),
     }
-    const forgedRes = await dispatcher.dispatch(ctx, {
+
+    // 1. Forged scopeId/taskId/messageId/correlationId on the ref cannot redirect the lookup or outgoing reply.
+    const forgedRes = await contractDispatcher.dispatch(ctx, {
       kind: 'reply',
       correlation: {
         kind: 'delivery',
@@ -222,13 +380,48 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
       content: [{ kind: 'text', text: 'Replying with forged hints' }],
     })
     expect(forgedRes.ok).toBe(true)
-    expect(observedDispatches).toEqual([
+    expect(queriedDeliveryIds).toEqual(['del_1'])
+    expect(replyCalls).toEqual([
       {
-        scopeId: 'scope-authoritative',
-        taskId: 'task-authoritative',
+        requestId: 'chcmd_v1:telegram:bot1:10001:upd_77',
         replyTo: 'msg_real_1',
+        content: [{ kind: 'text', text: 'Replying with forged hints' }],
       },
     ])
+
+    // 2. Missing delivery and wrong-recipient/endpoint delivery both fail with the identical generic refusal and zero sends.
+    const missingRes = await contractDispatcher.dispatch(ctx, {
+      kind: 'reply',
+      correlation: {
+        kind: 'delivery',
+        endpointRef: TG_EP,
+        deliveryId: 'del_missing',
+        messageId: 'msg_1',
+        correlationId: 'corr_1',
+        scopeId: 'team-sec',
+      },
+      content: [{ kind: 'text', text: 'Should not send' }],
+    })
+    const wrongRecipientRes = await contractDispatcher.dispatch(ctx, {
+      kind: 'reply',
+      correlation: {
+        kind: 'delivery',
+        endpointRef: TG_EP,
+        deliveryId: 'del_other_ep',
+        messageId: 'msg_other_1',
+        correlationId: 'corr_1',
+        scopeId: 'team-sec',
+      },
+      content: [{ kind: 'text', text: 'Should not send' }],
+    })
+    expect(missingRes.ok).toBe(false)
+    expect(wrongRecipientRes.ok).toBe(false)
+    if (!missingRes.ok && !wrongRecipientRes.ok) {
+      expect(missingRes.error.code).toBe('FORBIDDEN')
+      expect(wrongRecipientRes.error.code).toBe('FORBIDDEN')
+      expect(missingRes.error.message).toBe(wrongRecipientRes.error.message)
+    }
+    expect(replyCalls.length).toBe(1)
   })
 
   it('returns an independent plain-data snapshot and rejects accessors/getters without invoking them', () => {
@@ -304,7 +497,7 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
     expect(flipCalls).toBe(0)
   })
 
-  it('rejects non-JSON-canonicalizable content payloads (Date, BigInt, NaN, Infinity, cycles) and accepts valid nested JSON', () => {
+  it('rejects non-JSON-canonicalizable content payloads and preserves exact canonicalJson including own __proto__ keys', () => {
     const cycle: Record<string, unknown> = { ok: true }
     cycle['self'] = cycle
 
@@ -326,20 +519,35 @@ describe('@conductable/api-v1/messaging human channel command surface (ADR-0016)
       if (!res.ok) expect(res.error.code).toBe('INVALID')
     }
 
-    // Valid nested JSON positive control MUST pass and serialize cleanly with canonicalJson.
-    const validRes = validateChannelCommandV1({
-      kind: 'send',
-      recipient: { kind: 'role', role: 'security-lead' },
-      content: [
-        {
-          kind: 'json',
-          value: { b: 2, a: [true, null, { nested: 'ok', count: 3 }] },
-        },
-      ],
-    })
-    expect(validRes.ok).toBe(true)
-    if (validRes.ok) {
-      expect(() => canonicalJson(validRes.value as unknown as JsonValue)).not.toThrow()
+    // Valid nested JSON + own __proto__ keys (top-level object value, top-level primitive value, and nested):
+    // MUST remain plain objects with Object.prototype and preserve identical canonicalJson.
+    const protoPayloads: unknown[] = [
+      { b: 2, a: [true, null, { nested: 'ok', count: 3 }] },
+      JSON.parse('{"__proto__":{"label":"A"},"count":1}'),
+      JSON.parse('{"__proto__":1,"count":1}'),
+      { outer: JSON.parse('{"__proto__":{"x":1},"k":2}') },
+    ]
+    for (const payload of protoPayloads) {
+      const input = {
+        kind: 'send' as const,
+        recipient: { kind: 'participant' as const, participant: 'p_alice' },
+        content: [{ kind: 'json' as const, value: payload as Readonly<Record<string, unknown>> }],
+      }
+      const res = validateChannelCommandV1(input)
+      expect(res.ok).toBe(true)
+      if (res.ok && res.value.kind === 'send') {
+        const part = res.value.content[0]
+        expect(part?.kind).toBe('json')
+        if (part?.kind === 'json') {
+          expect(Object.getPrototypeOf(part.value)).toBe(Object.prototype)
+          expect(canonicalJson(part.value as unknown as JsonValue)).toBe(
+            canonicalJson(payload as JsonValue),
+          )
+        }
+        expect(canonicalJson(res.value as unknown as JsonValue)).toBe(
+          canonicalJson(input as unknown as JsonValue),
+        )
+      }
     }
   })
 
