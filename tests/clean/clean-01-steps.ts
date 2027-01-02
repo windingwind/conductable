@@ -8,6 +8,28 @@
 
 export type Clean01Status = 'PASS' | 'FAIL' | 'NOT_VERIFIED'
 
+const VALID_CLEAN_01_STATUSES = new Set<Clean01Status>(['PASS', 'FAIL', 'NOT_VERIFIED'])
+
+/** Exact 7 bundle-as-shipped assertion IDs required for Step 2 PASS (D326 P0). */
+export const REQUIRED_BUNDLE_ASSERTION_IDS = [
+  'session-tools-present',
+  'agent-message-delivery',
+  'task-report-delivered',
+  'request-decision-works',
+  'conductor-wake',
+  'channel-inbound',
+  'ui-reachable',
+] as const
+
+/** Core Cordis services that must be mounted for Step 1 install/boot PASS. */
+export const REQUIRED_MOUNTED_SERVICES = [
+  'conductableAccessV1',
+  'conductableSessionV1',
+  'conductableOrganizationV1',
+  'conductableMessagingV1',
+  'conductableCoordinationV1',
+] as const
+
 export const CLEAN_01_STEP_IDS = [
   'isolated-packaged-install',
   'ordinary-user-config-only',
@@ -184,10 +206,14 @@ export function resolveClean01AggregateStatus(steps: readonly Clean01StepResult[
         `CLEAN-01 step order mismatch at index ${i}: expected ${expected?.stepNumber}:${expected?.id}, got ${actual?.stepNumber}:${actual?.id}`,
       )
     }
+    if (!VALID_CLEAN_01_STATUSES.has(actual.status)) {
+      throw new Error(`Invalid CLEAN-01 status for step ${actual.stepNumber} (${actual.id}): ${String(actual.status)}`)
+    }
   }
   if (steps.some((s) => s.status === 'FAIL')) return 'FAIL'
   if (steps.some((s) => s.status === 'NOT_VERIFIED')) return 'NOT_VERIFIED'
-  return 'PASS'
+  if (steps.every((s) => s.status === 'PASS')) return 'PASS'
+  throw new Error('Unexpected CLEAN-01 step status combination')
 }
 
 /** Required manual evidence checklist items recorded in Step 9 (D326 §4). */
