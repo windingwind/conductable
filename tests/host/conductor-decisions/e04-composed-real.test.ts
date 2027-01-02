@@ -317,11 +317,16 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         port: number
         sessionRef?: { nativeId: string }
         observedModelId?: string | null
+        configuredModelId?: string | null
+        requestModelHeader?: string | null
         error?: string
       }
       expect(ready.ok, `DSH driver boot error: ${ready.error ?? ''}`).toBe(true)
       expect(ready.sessionRef?.nativeId).toBe('dsh-native-1')
-      expect(ready.observedModelId).toBe('deepseek-flash')
+      // Before any assistant/message reply exists, observedModelId MUST be null even when the agent has a configured model.
+      expect(ready.observedModelId).toBeNull()
+      expect(ready.configuredModelId).toBe('deepseek-flash')
+      expect(ready.requestModelHeader).toBeNull()
       expect(registeredTool).not.toBeNull()
       // Verify defaultLlmProvider and defaultLlmModel were forwarded to DSH agents.create.
       expect(createCalls.length).toBe(1)
@@ -363,9 +368,10 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         await fetch(`http://127.0.0.1:${ready.port}/snapshot`, {
           headers: { authorization: 'Bearer test-tok' },
         })
-      ).json()) as { executed: number; observedModelId: string | null }
+      ).json()) as { executed: number; observedModelId: string | null; configuredModelId: string | null }
       expect(snapBefore.executed).toBe(0)
-      expect(snapBefore.observedModelId).toBe('deepseek-flash')
+      expect(snapBefore.observedModelId).toBeNull()
+      expect(snapBefore.configuredModelId).toBe('deepseek-flash')
       expect(await registeredTool!.execute({ marker: 'm1' }, {})).toEqual({
         outcome: 'executed',
         marker: 'm1',
@@ -422,9 +428,11 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       expect(missingObsSnap.observedModelId).toBeNull()
       expect(missingObsSnap.requestedModelId).toBe('deepseek-flash')
 
-      // Real DSH AgentModel.current() + durable session event observation control:
-      // reads live.model.current().model at ready time, and prefers assistant/message source.model
-      // from live.session.snapshotEvents() after a turn executes (never substituting selectedModelId).
+      // Strict assistant-reply observation control:
+      // 1) Configured AgentModel.current() alone -> observedModelId is null, configuredModelId is set.
+      // 2) Outgoing request/header + blank assistant source.model -> observedModelId stays null,
+      //    requestModelHeader carries the outgoing header value separately.
+      // 3) Only an assistant/message with a non-empty data.message.source.model populates observedModelId.
       disposeCurrent()
       const agentModelReadyFile = join(dir, 'ready-agent-model.json')
       process.env['E04_DSH_READY_FILE'] = agentModelReadyFile
@@ -461,23 +469,49 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         ok: boolean
         port: number
         observedModelId: string | null
+        configuredModelId: string | null
+        requestModelHeader: string | null
       }
       expect(agentModelReady.ok).toBe(true)
-      expect(agentModelReady.observedModelId).toBe('deepseek-flash')
+      expect(agentModelReady.observedModelId).toBeNull()
+      expect(agentModelReady.configuredModelId).toBe('deepseek-flash')
+      expect(agentModelReady.requestModelHeader).toBeNull()
 
+      // Outgoing request/header + blank assistant source.model MUST NOT populate observedModelId.
       sessionEvents.push(
         { type: 'request/header', data: { header: { provider: 'deepseek-account', model: 'deepseek-header-v1' } } },
-        {
-          type: 'assistant/message',
-          data: { message: { source: { provider: 'deepseek-account', model: 'deepseek-observed-turn' } } },
-        },
+        { type: 'assistant/message', data: { message: { source: { provider: 'deepseek-account', model: '   ' } } } },
       )
+      const headerOnlySnap = (await (
+        await fetch(`http://127.0.0.1:${agentModelReady.port}/snapshot`, {
+          headers: { authorization: 'Bearer test-tok' },
+        })
+      ).json()) as {
+        observedModelId: string | null
+        requestModelHeader: string | null
+        configuredModelId: string | null
+      }
+      expect(headerOnlySnap.observedModelId).toBeNull()
+      expect(headerOnlySnap.requestModelHeader).toBe('deepseek-header-v1')
+      expect(headerOnlySnap.configuredModelId).toBe('deepseek-flash')
+
+      // Only an assistant/message carrying a non-empty source.model counts as observed.
+      sessionEvents.push({
+        type: 'assistant/message',
+        data: { message: { source: { provider: 'deepseek-account', model: 'deepseek-observed-turn' } } },
+      })
       const agentModelSnap = (await (
         await fetch(`http://127.0.0.1:${agentModelReady.port}/snapshot`, {
           headers: { authorization: 'Bearer test-tok' },
         })
-      ).json()) as { observedModelId: string | null }
+      ).json()) as {
+        observedModelId: string | null
+        requestModelHeader: string | null
+        configuredModelId: string | null
+      }
       expect(agentModelSnap.observedModelId).toBe('deepseek-observed-turn')
+      expect(agentModelSnap.requestModelHeader).toBe('deepseek-header-v1')
+      expect(agentModelSnap.configuredModelId).toBe('deepseek-flash')
 
       // Offline preflight fail-closed control: when no DSH model is available for deepseek-account,
       // the driver MUST fail before calling agents.create() or running any live turn.

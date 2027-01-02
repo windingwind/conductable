@@ -399,26 +399,49 @@ export function apply(ctx) {
   const pickNonEmpty = (value) =>
     typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 
-  const readLiveModel = (nativeId) => {
+  const getSessionEvents = (live) =>
+    typeof live?.session?.snapshotEvents === 'function'
+      ? live.session.snapshotEvents()
+      : Array.isArray(live?.session?.events)
+        ? live.session.events
+        : []
+
+  // Only the model recorded on an assistant reply counts as observed; outgoing request headers
+  // and agent/session configuration are reported separately so requested config is never
+  // mistaken for an observed live model response.
+  const readObservedReplyModel = (nativeId) => {
     const live = ctx.agents.get(nativeId)
     if (!live) return null
-    const rawEvents =
-      typeof live?.session?.snapshotEvents === 'function'
-        ? live.session.snapshotEvents()
-        : Array.isArray(live?.session?.events)
-          ? live.session.events
-          : []
+    const rawEvents = getSessionEvents(live)
     for (let i = rawEvents.length - 1; i >= 0; i--) {
       const ev = rawEvents[i]
       if (!ev || typeof ev !== 'object') continue
       if (ev.type === 'assistant/message') {
         const m = pickNonEmpty(ev.data?.message?.source?.model)
         if (m) return m
-      } else if (ev.type === 'request/header') {
+      }
+    }
+    return null
+  }
+
+  const readRequestModelHeader = (nativeId) => {
+    const live = ctx.agents.get(nativeId)
+    if (!live) return null
+    const rawEvents = getSessionEvents(live)
+    for (let i = rawEvents.length - 1; i >= 0; i--) {
+      const ev = rawEvents[i]
+      if (!ev || typeof ev !== 'object') continue
+      if (ev.type === 'request/header') {
         const m = pickNonEmpty(ev.data?.header?.model)
         if (m) return m
       }
     }
+    return null
+  }
+
+  const readConfiguredModel = (nativeId) => {
+    const live = ctx.agents.get(nativeId)
+    if (!live) return null
     const fromAgentModel =
       typeof live?.model?.current === 'function'
         ? pickNonEmpty(live.model.current()?.model)
@@ -489,7 +512,9 @@ export function apply(ctx) {
         throw new Error('DSH provider.create failed: ' + JSON.stringify(createReceipt))
       }
       sessionRef = createReceipt.data.sessionRef
-      const observedModelId = readLiveModel(sessionRef.nativeId)
+      const observedModelId = readObservedReplyModel(sessionRef.nativeId)
+      const requestModelHeader = readRequestModelHeader(sessionRef.nativeId)
+      const configuredModelId = readConfiguredModel(sessionRef.nativeId)
 
       server = createServer(async (req, res) => {
         if (req.headers.authorization !== 'Bearer ' + token) {
@@ -549,12 +574,13 @@ export function apply(ctx) {
           }
           if (req.url === '/snapshot' && req.method === 'GET') {
             const snap = await provider.snapshot(sessionRef)
-            const liveModel = readLiveModel(sessionRef.nativeId)
             res.writeHead(200, { 'content-type': 'application/json' }).end(
               JSON.stringify({
                 ok: true,
                 snapshot: snap,
-                observedModelId: liveModel,
+                observedModelId: readObservedReplyModel(sessionRef.nativeId),
+                requestModelHeader: readRequestModelHeader(sessionRef.nativeId),
+                configuredModelId: readConfiguredModel(sessionRef.nativeId),
                 requestedModelId: selectedModelId,
                 executed,
               }),
@@ -578,6 +604,8 @@ export function apply(ctx) {
           port: addr.port,
           sessionRef,
           observedModelId,
+          requestModelHeader,
+          configuredModelId,
           requestedModelId: selectedModelId,
         }),
         'utf8',
