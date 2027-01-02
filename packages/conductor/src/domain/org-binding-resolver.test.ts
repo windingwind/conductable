@@ -26,10 +26,12 @@ function makeFakeOwnerClient(): BoundClientV1 {
   const grantsByPrincipal: Record<string, Array<{ id: string; principalId: string; capability: string; scopeId: string; effect: 'allow' | 'deny' }>> = {
     [HUMAN_P]: [{ id: 'g0', principalId: HUMAN_P, capability: '*', scopeId: TEAM_SCOPE, effect: 'allow' }],
     [TOP_P]: [
+      { id: 'g1r', principalId: TOP_P, capability: 'coordination.decision.read', scopeId: TEAM_SCOPE, effect: 'allow' },
       { id: 'g1', principalId: TOP_P, capability: 'coordination.decision.respond', scopeId: TEAM_SCOPE, effect: 'allow' },
       { id: 'g2', principalId: TOP_P, capability: 'coordination.decision.escalate', scopeId: TEAM_SCOPE, effect: 'allow' },
     ],
     [SUB_P]: [
+      { id: 'g3r', principalId: SUB_P, capability: 'coordination.decision.read', scopeId: DELIVERY_SCOPE, effect: 'allow' },
       { id: 'g3', principalId: SUB_P, capability: 'coordination.decision.escalate', scopeId: DELIVERY_SCOPE, effect: 'allow' },
     ],
     [WORKER_P]: [

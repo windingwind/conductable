@@ -14,7 +14,7 @@ import {
   type IngressVerifierV1,
   type VerifiedEndpointV1,
 } from '@conductable/api-v1/access'
-import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
+import type { Cursor, Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { COORDINATION_SERVICE_KEY } from '@conductable/api-v1/coordination'
 import type { ParticipantId } from '@conductable/api-v1/organization'
 import {
@@ -652,23 +652,27 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         return { effectiveSerializable: [], minted: [], anyForbidden: false }
       }
 
-      const participantsPage = (await ownerAuth.value.organization.query('participants', {})) as ResultV1<{
-        readonly items: readonly ConductorParticipantRow[]
-      }>
-      if (!participantsPage.ok) {
-        warn?.(
-          `conductable-conductor failed closed (UNAVAILABLE): organization participant lookup failed (${participantsPage.error.code})`,
-        )
-        return {
-          effectiveSerializable,
-          minted: [],
-          anyForbidden: false,
-          unavailableReason: 'binding_authentication_failed',
+      const participantsById = new Map<ParticipantId, ConductorParticipantRow>()
+      let participantCursor: Cursor | undefined
+      for (;;) {
+        const participantsPage = (await ownerAuth.value.organization.query('participants', {
+          ...(participantCursor !== undefined ? { cursor: participantCursor } : {}),
+        })) as ResultV1<{ readonly items: readonly ConductorParticipantRow[]; readonly nextCursor?: Cursor }>
+        if (!participantsPage.ok) {
+          warn?.(
+            `conductable-conductor failed closed (UNAVAILABLE): organization participant lookup failed (${participantsPage.error.code})`,
+          )
+          return {
+            effectiveSerializable,
+            minted: [],
+            anyForbidden: false,
+            unavailableReason: 'binding_authentication_failed',
+          }
         }
+        for (const p of participantsPage.value.items) participantsById.set(p.id, p)
+        if (!participantsPage.value.nextCursor) break
+        participantCursor = participantsPage.value.nextCursor
       }
-      const participantsById = new Map<ParticipantId, ConductorParticipantRow>(
-        participantsPage.value.items.map(p => [p.id, p]),
-      )
 
       if (!ensureIngressVerifier(access)) {
         return {
@@ -715,6 +719,28 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
             if (authRes.error.code === 'FORBIDDEN') anyForbidden = true
             warn?.(
               `conductable-conductor failed closed (${authRes.error.code}): failed to authenticate binding for '${cfg.participantId}'`,
+            )
+            continue
+          }
+          const readAuth = await authRes.value.organization.query('explainAuthority', {
+            action: 'coordination.decision.read',
+            scopeId: cfg.scopeId,
+          })
+          const respondAuth = await authRes.value.organization.query('explainAuthority', {
+            action: 'coordination.decision.respond',
+            scopeId: cfg.scopeId,
+          })
+          const escalateAuth = await authRes.value.organization.query('explainAuthority', {
+            action: 'coordination.decision.escalate',
+            scopeId: cfg.scopeId,
+          })
+          const hasEffectiveRead = readAuth.ok && readAuth.value.allowed
+          const hasEffectiveAction =
+            (respondAuth.ok && respondAuth.value.allowed) || (escalateAuth.ok && escalateAuth.value.allowed)
+          if (!hasEffectiveRead || !hasEffectiveAction) {
+            anyForbidden = true
+            warn?.(
+              `conductable-conductor FORBIDDEN: minted principal '${cfg.participantId}' lacks effective decision read+action authority in scope '${cfg.scopeId}'`,
             )
             continue
           }

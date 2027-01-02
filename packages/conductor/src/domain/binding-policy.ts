@@ -40,8 +40,8 @@ export interface ConductorSerializableBindingConfig {
   readonly workspace?: WorkspaceRef
   /** Optional human-readable session title. */
   readonly title?: string
-  /** Explicit organization scope authorizing this conductor binding. */
-  readonly scopeId?: ScopeId
+  /** Required organization scope authorizing this conductor binding and filtering Decision events. */
+  readonly scopeId: ScopeId
 }
 
 /** Minimal organization participant row shape required by conductor policy checks. */
@@ -65,6 +65,7 @@ export interface ConductorGrantRow {
   readonly principalId: ParticipantId
   readonly capability: string
   readonly scopeId: ScopeId
+  readonly resourceRef?: string
   readonly effect: 'allow' | 'deny'
   readonly expiresAt?: string
   readonly revokedAt?: string
@@ -82,26 +83,46 @@ const SERIALIZABLE_BINDING_KEYS: ReadonlySet<string> = new Set([
   'scopeId',
 ])
 
-/** Capabilities authorizing an agent participant to act as a conductor in a scope. */
+const WORKSPACE_REF_KEYS: ReadonlySet<string> = new Set(['rootPath', 'label', 'vcsRoot', 'branch'])
+
+/** Action capabilities authorizing an agent participant to decide or escalate in a scope (exact or literal `'*'`). */
 export const CONDUCTOR_GRANT_CAPABILITIES: ReadonlySet<string> = new Set([
   'coordination.decision.respond',
   'coordination.decision.escalate',
-  'coordination.decision.*',
-  'coordination.*',
   '*',
 ])
 
-/** Returns true when `grants` contain an active, non-revoked, non-denied conductor grant in `scopeId`. */
-export function hasActiveConductorGrant(grants: readonly ConductorGrantRow[], scopeId: ScopeId): boolean {
+const CONDUCTOR_READ_CAPABILITIES: ReadonlySet<string> = new Set([
+  'coordination.decision.read',
+  '*',
+])
+
+function hasActiveScopeWideGrant(
+  grants: readonly ConductorGrantRow[],
+  scopeId: ScopeId,
+  allowedCapabilities: ReadonlySet<string>,
+): boolean {
   let hasAllow = false
   for (const g of grants) {
     if (g.scopeId !== scopeId) continue
     if (g.revokedAt) continue
-    if (!CONDUCTOR_GRANT_CAPABILITIES.has(g.capability)) continue
+    if (g.resourceRef !== undefined && g.resourceRef.length > 0) continue
+    if (!allowedCapabilities.has(g.capability)) continue
     if (g.effect === 'deny') return false
     if (g.effect === 'allow') hasAllow = true
   }
   return hasAllow
+}
+
+/**
+ * Returns true when `grants` contain active, non-revoked, scope-wide (no `resourceRef`), non-denied
+ * grants for BOTH `coordination.decision.read` AND (`respond` or `escalate` or `'*'`) in `scopeId`.
+ */
+export function hasActiveConductorGrant(grants: readonly ConductorGrantRow[], scopeId: ScopeId): boolean {
+  return (
+    hasActiveScopeWideGrant(grants, scopeId, CONDUCTOR_READ_CAPABILITIES) &&
+    hasActiveScopeWideGrant(grants, scopeId, CONDUCTOR_GRANT_CAPABILITIES)
+  )
 }
 
 /** Returns true when `endpointRef` is a channel endpoint ref (never allowed for conductor bindings). */
@@ -124,9 +145,20 @@ export function deriveProviderInstanceIdFromEndpointRef(endpointRef: EndpointRef
   return endpointRef.slice(0, lastColon) as ProviderInstanceId
 }
 
+function isValidWorkspaceRef(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  for (const key of Object.keys(rec)) {
+    if (!WORKSPACE_REF_KEYS.has(key)) return false
+    const v = rec[key]
+    if (v !== undefined && typeof v !== 'string') return false
+  }
+  return typeof rec['rootPath'] === 'string' && rec['rootPath'].trim().length > 0
+}
+
 /**
  * Validates that `entry` is a strictly JSON-serializable `ConductorSerializableBindingConfig` with
- * only allowlisted keys, returning a clean shallow copy or `undefined` when invalid.
+ * only allowlisted keys and valid optional field shapes, returning a clean shallow copy or `undefined`.
  */
 export function validateSerializableBindingEntry(entry: unknown): ConductorSerializableBindingConfig | undefined {
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined
@@ -138,9 +170,7 @@ export function validateSerializableBindingEntry(entry: unknown): ConductorSeria
   }
   if (typeof rec['participantId'] !== 'string' || rec['participantId'].trim().length === 0) return undefined
   if (typeof rec['providerInstanceId'] !== 'string' || rec['providerInstanceId'].trim().length === 0) return undefined
-  if (rec['scopeId'] !== undefined && (typeof rec['scopeId'] !== 'string' || rec['scopeId'].trim().length === 0)) {
-    return undefined
-  }
+  if (typeof rec['scopeId'] !== 'string' || rec['scopeId'].trim().length === 0) return undefined
   if (rec['endpointRef'] !== undefined && (typeof rec['endpointRef'] !== 'string' || rec['endpointRef'].trim().length === 0)) {
     return undefined
   }
@@ -155,29 +185,13 @@ export function validateSerializableBindingEntry(entry: unknown): ConductorSeria
     return undefined
   }
   if (rec['title'] !== undefined && typeof rec['title'] !== 'string') return undefined
-  if (rec['workspace'] !== undefined) {
-    if (typeof rec['workspace'] !== 'object' || rec['workspace'] === null || Array.isArray(rec['workspace'])) {
-      return undefined
-    }
-    try {
-      JSON.stringify(rec['workspace'])
-    } catch {
-      return undefined
-    }
-  }
+  if (rec['workspace'] !== undefined && !isValidWorkspaceRef(rec['workspace'])) return undefined
   const clean: Record<string, unknown> = {
     participantId: rec['participantId'],
     providerInstanceId: rec['providerInstanceId'],
+    scopeId: rec['scopeId'],
   }
-  for (const optKey of [
-    'endpointRef',
-    'sessionId',
-    'adopt',
-    'toolAttachmentRef',
-    'workspace',
-    'title',
-    'scopeId',
-  ] as const) {
+  for (const optKey of ['endpointRef', 'sessionId', 'adopt', 'toolAttachmentRef', 'workspace', 'title'] as const) {
     if (rec[optKey] !== undefined) clean[optKey] = rec[optKey]
   }
   return clean as unknown as ConductorSerializableBindingConfig

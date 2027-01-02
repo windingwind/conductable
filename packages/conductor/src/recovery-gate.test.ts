@@ -1,6 +1,6 @@
 import { ACCESS_SERVICE_KEY, type BoundClientV1 } from '@conductable/api-v1/access'
 import { COORDINATION_SERVICE_KEY, type DecisionEventV1 } from '@conductable/api-v1/coordination'
-import type { ParticipantId } from '@conductable/api-v1/organization'
+import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import {
   RECOVERY_GATE_SERVICE_KEY,
   RESTART_RECOVERY_STAGES,
@@ -232,7 +232,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       },
       logger: { warn: () => {} },
     } as unknown as Context
-    apply(fakeCtx, { bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID }] })
+    apply(fakeCtx, { bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] })
     expect(injectedDeps).toEqual([[ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY]])
   })
 
@@ -609,7 +609,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       ]),
     )
     apply(host2.ctx, {
-      bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID }],
+      bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }],
     })
     await flushMicrotasks()
     expect(host2.warnings.some(w => w.includes('UNAVAILABLE') && w.includes('conductableAccessV1'))).toBe(true)

@@ -1,13 +1,27 @@
 import { ACCESS_SERVICE_KEY, type BoundClientV1 } from '../../packages/api-v1/src/access/index.js'
-import { asRequestId } from '../../packages/api-v1/src/common/index.js'
-import { COORDINATION_SERVICE_KEY, type DecisionEventV1 } from '../../packages/api-v1/src/coordination/index.js'
+import { asRequestId, type IsoTimestamp } from '../../packages/api-v1/src/common/index.js'
+import {
+  COORDINATION_SERVICE_KEY,
+  type DecisionEventV1,
+  type EscalationPolicyId,
+} from '../../packages/api-v1/src/coordination/index.js'
 import type { EndpointRef, ParticipantId, ScopeId } from '../../packages/api-v1/src/organization/index.js'
 import {
   RECOVERY_GATE_SERVICE_KEY,
+  asNativeSessionId,
   hasStrictStageOrdering,
+  toSessionId,
   type ProviderInstanceId,
+  type SessionRef,
 } from '../../packages/api-v1/src/session/index.js'
 import * as conductorPlugin from '../../packages/conductor/src/index.js'
+import {
+  CoordinationRepository,
+  SqliteDecisionRepository,
+  createCoordinationRuntime,
+  createDecisionService,
+  openCoordinationDb,
+} from '../../packages/coordination/src/index.js'
 import {
   OrganizationRepository,
   createOrganizationRuntime,
@@ -305,6 +319,13 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
         {
           kind: 'grantCapability',
           principalId: LEAD_P,
+          capability: 'coordination.decision.read',
+          scopeId: 'personal' as ScopeId,
+          effect: 'allow',
+        },
+        {
+          kind: 'grantCapability',
+          principalId: LEAD_P,
           capability: 'coordination.decision.respond',
           scopeId: 'personal' as ScopeId,
           effect: 'allow',
@@ -543,6 +564,10 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
 
     const HUMAN_P = 'p_human_sec' as ParticipantId
     const AGENT_NO_GRANT = 'p_agent_no_grant' as ParticipantId
+    const AGENT_WILDCARD = 'p_agent_wildcard' as ParticipantId
+    const AGENT_RES_SCOPED = 'p_agent_res_scoped' as ParticipantId
+    const AGENT_RESPOND_ONLY = 'p_agent_respond_only' as ParticipantId
+    const AGENT_VALID = 'p_agent_valid_for_field_checks' as ParticipantId
     const AGENT_FOREIGN = 'p_agent_foreign' as ParticipantId
     const AGENT_CH = 'p_agent_channel' as ParticipantId
     const AGENT_NON_PRIMARY = 'p_agent_non_primary' as ParticipantId
@@ -553,15 +578,31 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
       changes: [
         { kind: 'createParticipant', id: HUMAN_P, participantKind: 'human', name: 'Human Sec' },
         { kind: 'createParticipant', id: AGENT_NO_GRANT, participantKind: 'agent', name: 'Agent NoGrant' },
+        { kind: 'createParticipant', id: AGENT_WILDCARD, participantKind: 'agent', name: 'Agent Wildcard' },
+        { kind: 'createParticipant', id: AGENT_RES_SCOPED, participantKind: 'agent', name: 'Agent ResScoped' },
+        { kind: 'createParticipant', id: AGENT_RESPOND_ONLY, participantKind: 'agent', name: 'Agent RespondOnly' },
+        { kind: 'createParticipant', id: AGENT_VALID, participantKind: 'agent', name: 'Agent Valid' },
         { kind: 'createParticipant', id: AGENT_FOREIGN, participantKind: 'agent', name: 'Agent Foreign' },
         { kind: 'createParticipant', id: AGENT_CH, participantKind: 'agent', name: 'Agent Channel' },
         { kind: 'createParticipant', id: AGENT_NON_PRIMARY, participantKind: 'agent', name: 'Agent NonPrimary' },
         { kind: 'createParticipant', id: AGENT_AMBIG, participantKind: 'agent', name: 'Agent Ambig' },
-        // Grant conductor capability to all except AGENT_NO_GRANT so each negative tests its own gate.
+        // Grant read + respond to participants testing non-grant gates; grant defective patterns to grant-gate negatives.
+        { kind: 'grantCapability', principalId: HUMAN_P, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
         { kind: 'grantCapability', principalId: HUMAN_P, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_WILDCARD, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_WILDCARD, capability: 'coordination.*', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_RES_SCOPED, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_RES_SCOPED, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId, resourceRef: 'task:unrelated' },
+        { kind: 'grantCapability', principalId: AGENT_RESPOND_ONLY, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_VALID, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_VALID, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_FOREIGN, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
         { kind: 'grantCapability', principalId: AGENT_FOREIGN, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_CH, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
         { kind: 'grantCapability', principalId: AGENT_CH, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_NON_PRIMARY, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
         { kind: 'grantCapability', principalId: AGENT_NON_PRIMARY, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_AMBIG, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
         { kind: 'grantCapability', principalId: AGENT_AMBIG, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
       ],
     })
@@ -575,6 +616,30 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
       requestId: asRequestId('pi01-sec-b1b'),
       participantId: AGENT_NO_GRANT,
       endpointRef: 'provider-dsh:local:nogrant-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1w'),
+      participantId: AGENT_WILDCARD,
+      endpointRef: 'provider-dsh:local:wildcard-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1r'),
+      participantId: AGENT_RES_SCOPED,
+      endpointRef: 'provider-dsh:local:resscoped-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1ro'),
+      participantId: AGENT_RESPOND_ONLY,
+      endpointRef: 'provider-dsh:local:respondonly-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1v'),
+      participantId: AGENT_VALID,
+      endpointRef: 'provider-dsh:local:valid-1' as EndpointRef,
       primary: true,
     })
     await ownerAuth.value.organization.command('bindEndpoint', {
@@ -611,6 +676,9 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
     const badConfigs: readonly conductorPlugin.ConductorPluginConfig[] = [
       { bindings: [{ participantId: HUMAN_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
       { bindings: [{ participantId: AGENT_NO_GRANT, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
+      { bindings: [{ participantId: AGENT_WILDCARD, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
+      { bindings: [{ participantId: AGENT_RES_SCOPED, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
+      { bindings: [{ participantId: AGENT_RESPOND_ONLY, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
       { bindings: [{ participantId: AGENT_FOREIGN, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
       { bindings: [{ participantId: AGENT_CH, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId, endpointRef: 'telegram:bot1:10002' as EndpointRef }] },
       { bindings: [{ participantId: AGENT_NON_PRIMARY, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId, endpointRef: 'provider-dsh:local:non-primary-1' as EndpointRef }] },
@@ -618,10 +686,61 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
       {
         bindings: [
           {
-            participantId: AGENT_AMBIG,
+            participantId: AGENT_VALID,
             providerInstanceId: DSH_PID,
             scopeId: 'personal' as ScopeId,
             client: { check: () => ({ ok: true, value: undefined }) },
+          } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
+        ],
+      },
+      // Single-field optional shape validation negatives on an otherwise valid agent.
+      {
+        bindings: [
+          {
+            participantId: AGENT_VALID,
+            providerInstanceId: DSH_PID,
+            scopeId: 'personal' as ScopeId,
+            sessionId: 42,
+          } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
+        ],
+      },
+      {
+        bindings: [
+          {
+            participantId: AGENT_VALID,
+            providerInstanceId: DSH_PID,
+            scopeId: 'personal' as ScopeId,
+            adopt: 'false',
+          } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
+        ],
+      },
+      {
+        bindings: [
+          {
+            participantId: AGENT_VALID,
+            providerInstanceId: DSH_PID,
+            scopeId: 'personal' as ScopeId,
+            toolAttachmentRef: '',
+          } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
+        ],
+      },
+      {
+        bindings: [
+          {
+            participantId: AGENT_VALID,
+            providerInstanceId: DSH_PID,
+            scopeId: 'personal' as ScopeId,
+            title: 123,
+          } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
+        ],
+      },
+      {
+        bindings: [
+          {
+            participantId: AGENT_VALID,
+            providerInstanceId: DSH_PID,
+            scopeId: 'personal' as ScopeId,
+            workspace: { rootPath: '' },
           } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
         ],
       },
@@ -666,6 +785,173 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
     } finally {
       access.dispose()
       db.close()
+    }
+  })
+
+  it('observes a real decision.opened through production DecisionService after Cordis service reload when granted read+respond', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const orgRepo = new OrganizationRepository(orgDb)
+    orgRepo.ensureDefaultPersonalOrg()
+    const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+
+    const coordDb = openCoordinationDb(':memory:')
+    const coordRepo = new CoordinationRepository(coordDb)
+    const decisionRepo = new SqliteDecisionRepository({ dbPath: ':memory:' })
+    const decisionService = createDecisionService({
+      repository: decisionRepo,
+      verifyNativeRequest: async () => ({ ok: true, value: undefined }),
+    })
+    const coordRuntime = createCoordinationRuntime({
+      repository: coordRepo,
+      decisionService,
+    })
+    coordRuntime.registry.register('escalationPolicy', {
+      id: 'pi01-real-decision-policy' as EscalationPolicyId,
+      evaluate: () => ({
+        route: [
+          { stageIndex: 0, kind: 'conductor', approverId: LEAD_P },
+          { stageIndex: 1, kind: 'human', approverId: 'owner' as ParticipantId },
+        ],
+        reason: 'pi01 real decision route',
+      }),
+    })
+
+    const access = createAccessService()
+    access.register('authority', orgRuntime.authority)
+    access.register('view', orgRuntime.viewProvider)
+    const wakes: Array<{ readonly to: ParticipantId; readonly requestId: string }> = []
+    access.register('view', {
+      kind: 'messaging',
+      open: () =>
+        ({
+          command: async (name: string, input: { to: ParticipantId; requestId: string }) => {
+            if (name === 'send') wakes.push({ to: input.to, requestId: input.requestId })
+            return { ok: true, value: { id: 'msg_1', replayed: false } }
+          },
+        }) as never,
+    })
+    const leadRef: SessionRef = {
+      id: toSessionId(DSH_PID, asNativeSessionId('lead-session-real')),
+      providerInstanceId: DSH_PID,
+      nativeId: asNativeSessionId('lead-session-real'),
+    }
+    access.register('view', {
+      kind: 'session',
+      open: () =>
+        ({
+          query: async () => ({ ok: true, value: { ref: leadRef } }),
+          command: async () => ({ ok: true, value: { state: 'completed', sessionId: leadRef.id, created: { sessionRef: leadRef } } }),
+          subscribe: () => () => {},
+        }) as never,
+    })
+
+    const ownerAuth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+    expect(ownerAuth.ok).toBe(true)
+    if (!ownerAuth.ok) return
+    await ownerAuth.value.organization.command('commit', {
+      requestId: asRequestId('pi01-real-seed'),
+      changes: [
+        { kind: 'createParticipant', id: LEAD_P, participantKind: 'agent', name: 'Lead Real' },
+        { kind: 'addMember', memberId: LEAD_P, scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: LEAD_P, capability: 'coordination.decision.read', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: LEAD_P, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+      ],
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-real-bind'),
+      participantId: LEAD_P,
+      endpointRef: 'provider-dsh:local:lead-session-real' as EndpointRef,
+      primary: true,
+    })
+
+    const root = new Context()
+    const gate = createRecoveryGate()
+    const stages = gate.registerOwner('pi01-real-1-5', [
+      'migration-backup',
+      'identity-grants',
+      'provider-register-fence',
+      'native-snapshot-reconcile',
+      'outbox',
+    ])
+    for (const s of [
+      'migration-backup',
+      'identity-grants',
+      'provider-register-fence',
+      'native-snapshot-reconcile',
+      'outbox',
+    ] as const) {
+      stages.start(s)
+      stages.complete(s, 'ready')
+    }
+
+    const mountCoord = () =>
+      root.plugin((c) => {
+        const disposeView = access.register('view', coordRuntime.viewProvider)
+        const sc = c as unknown as { provide(k: string): void; set(k: string, v: unknown): void }
+        sc.provide(COORDINATION_SERVICE_KEY)
+        sc.set(COORDINATION_SERVICE_KEY, coordRuntime.registry)
+        c.effect(() => () => disposeView())
+      })
+
+    const accessFork = root.plugin((c) => {
+      const sc = c as unknown as { provide(k: string): void; set(k: string, v: unknown): void }
+      sc.provide(ACCESS_SERVICE_KEY)
+      sc.set(ACCESS_SERVICE_KEY, access)
+    })
+    const gateFork = root.plugin((c) => {
+      const sc = c as unknown as { provide(k: string): void; set(k: string, v: unknown): void }
+      sc.provide(RECOVERY_GATE_SERVICE_KEY)
+      sc.set(RECOVERY_GATE_SERVICE_KEY, gate.observer)
+      sc.provide(REPORTER_REGISTRY_KEY)
+      sc.set(REPORTER_REGISTRY_KEY, Object.freeze({ registerOwner: gate.registerOwner }))
+    })
+    let coordFork = mountCoord()
+    const conductorFork = root.plugin(conductorPlugin, {
+      bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }],
+    })
+
+    try {
+      await new Promise(r => setTimeout(r, 40))
+      expect(
+        (root.get(CONDUCTOR_STATUS_SERVICE_KEY) as conductorPlugin.ConductorStatusHandle | undefined)?.getStatus(),
+      ).toMatchObject({ state: 'active', activeBindingCount: 1 })
+
+      // Reload coordination service, then open a real Decision through production DecisionService.
+      await coordFork.dispose()
+      await flushMicrotasks()
+      coordFork = mountCoord()
+      await new Promise(r => setTimeout(r, 40))
+
+      const ownerFresh = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+      expect(ownerFresh.ok).toBe(true)
+      if (!ownerFresh.ok) return
+      const opened = await ownerFresh.value.coordination!.command('requestDecision', {
+        requestId: asRequestId('pi01-real-dec-1'),
+        target: {
+          id: toSessionId(DSH_PID, asNativeSessionId('worker-real-1')),
+          providerInstanceId: DSH_PID,
+          nativeId: asNativeSessionId('worker-real-1'),
+        },
+        nativeRequestId: 'nr_pi01_real_1',
+        actionDigest: 'sha256:pi01real1',
+        sessionGeneration: 1,
+        scopeId: 'personal' as ScopeId,
+        expiresAt: new Date(Date.now() + 600_000).toISOString() as IsoTimestamp,
+      })
+      expect(opened.ok).toBe(true)
+      await new Promise(r => setTimeout(r, 50))
+      expect(wakes.length).toBe(1)
+      expect(wakes[0]!.to).toBe(LEAD_P)
+    } finally {
+      await conductorFork.dispose()
+      await coordFork.dispose()
+      await gateFork.dispose()
+      await accessFork.dispose()
+      gate.dispose()
+      access.dispose()
+      decisionRepo.close()
+      coordDb.close()
+      orgDb.close()
     }
   })
 })
