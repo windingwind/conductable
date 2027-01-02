@@ -3,7 +3,7 @@
  * verification, Desktop launch spec, and profile snapshot/rollback survival helpers.
  * All host binary invocations are injected so these tests run deterministically without launching Electron.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -20,6 +20,7 @@ import {
   hasFreshActivity,
   parseDevToolsReadyLine,
   readCrossHostActivationProbeReport,
+  readInstallStoreProbeReport,
   readIsolatedFile,
   resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
@@ -31,6 +32,7 @@ import {
   verifyPackagedDesktopApp,
   verifyUserProfileData,
   writeCrossHostActivationProbeOverlay,
+  writeInstallStoreProbeOverlay,
   writeIsolatedFile,
 } from './install-gate.mjs'
 import { checkPackageHostEngine } from './install-neg-fixtures.mjs'
@@ -634,5 +636,110 @@ describe('cross-host Cordis peer control and fresh per-boot activation probe', (
       dshProviderActive: true,
       cordisVersion: '4.3.1-alpha.3',
     })
+  })
+})
+
+describe('ADR-0014 §3 install store probe overlay, report validation, and dataDir snapshot/restore', () => {
+  it('writes an isolated store-probe overlay and validates seed/verify reports strictly', () => {
+    const workDir = makeTempDir('install-store-probe-')
+    const dshHome = join(workDir, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+
+    const overlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    expect(existsSync(overlay.probeModulePath)).toBe(true)
+    expect(existsSync(overlay.homePatchPath)).toBe(true)
+    expect(readFileSync(overlay.homePatchPath, 'utf8')).toContain('conductable-install-store-probe')
+
+    const reportPath = join(workDir, 'store-probe.json')
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toMatchObject({
+      ok: false,
+      reason: 'missing-report',
+    })
+
+    // Seed report: stale nonce rejected, valid seed accepted
+    writeFileSync(reportPath, JSON.stringify({ nonce: 'old', mode: 'seed', ok: true, bindingEpoch: 1, messageId: 'm1', sessionId: 's1' }))
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toMatchObject({
+      ok: false,
+      reason: 'stale-nonce',
+    })
+    writeFileSync(reportPath, JSON.stringify({ nonce: 'n1', mode: 'seed', ok: true, bindingEpoch: 1, messageId: 'm1', sessionId: 's1' }))
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toEqual({
+      ok: true,
+      reason: 'ok',
+      bindingEpoch: 1,
+      messageId: 'm1',
+      sessionId: 's1',
+    })
+
+    // Verify report: mode mismatch & single-field failure rejected; all-true accepted
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'verify', workDir })).toMatchObject({
+      ok: false,
+      reason: 'mode-mismatch',
+    })
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        nonce: 'n2',
+        mode: 'verify',
+        ok: true,
+        participantFound: true,
+        bindingEpochMatched: true,
+        messageFound: false,
+        sessionFound: true,
+        noVolatilePending: true,
+      }),
+    )
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir })).toMatchObject({
+      ok: false,
+      reason: 'verify-mismatch',
+    })
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        nonce: 'n2',
+        mode: 'verify',
+        ok: true,
+        participantFound: true,
+        bindingEpochMatched: true,
+        messageFound: true,
+        sessionFound: true,
+        noVolatilePending: true,
+      }),
+    )
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir })).toEqual({
+      ok: true,
+      reason: 'ok',
+      participantFound: true,
+      bindingEpochMatched: true,
+      messageFound: true,
+      sessionFound: true,
+      noVolatilePending: true,
+    })
+  })
+
+  it('snapshots and restores host-scoped dataDir SQLite files alongside profileDir and clears stale WAL/SHM', () => {
+    const workDir = makeTempDir('install-datadir-snap-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const dataDir = join(workDir, 'dsh-home', 'data', 'profiles', 'desktop')
+    const snapshotDir = join(workDir, 'snap')
+    mkdirSync(join(dataDir, 'conductable-org'), { recursive: true })
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# base\n', 'utf8')
+    const orgDb = join(dataDir, 'conductable-org', 'org.sqlite')
+    writeFileSync(orgDb, 'base-org-db-bytes', 'utf8')
+
+    const snap = snapshotProfileState({ profileDir, dataDir, snapshotDir, workDir })
+    expect(snap.dataFiles).toHaveLength(1)
+    expect(snap.dataFiles[0]?.path).toBe(join('conductable-org', 'org.sqlite'))
+
+    // Mutate DB and drop stale WAL/SHM sidecars
+    writeFileSync(orgDb, 'mutated-org-db-bytes', 'utf8')
+    writeFileSync(`${orgDb}-wal`, 'stale-wal', 'utf8')
+    writeFileSync(`${orgDb}-shm`, 'stale-shm', 'utf8')
+
+    restoreProfileSnapshot({ profileDir, dataDir, snapshotDir, workDir })
+    expect(readFileSync(orgDb, 'utf8')).toBe('base-org-db-bytes')
+    expect(existsSync(`${orgDb}-wal`)).toBe(false)
+    expect(existsSync(`${orgDb}-shm`)).toBe(false)
   })
 })
