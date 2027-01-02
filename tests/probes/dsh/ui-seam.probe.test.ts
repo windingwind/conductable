@@ -41,6 +41,43 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(base, `${prefix}-`))
 }
 
+interface ParsedBootGraph {
+  readonly entries?: ReadonlyArray<{ readonly id?: string; readonly url?: string }>
+}
+
+/**
+ * Extracts and parses the injected `globalThis["__DSH_BOOT__"]` / `window.__DSH_BOOT__` script
+ * assignment from DSH's index HTML so assertions verify structured boot-graph membership rather
+ * than independent substring presence.
+ */
+function extractDshBootGraph(html: string): ParsedBootGraph | null {
+  const scriptRe = /<script[^>]*>([\s\S]*?)<\/script>/gi
+  let match: RegExpExecArray | null
+  while ((match = scriptRe.exec(html)) !== null) {
+    const body = match[1] ?? ''
+    if (!body.includes('__DSH_BOOT__')) continue
+    const sandbox: Record<string, unknown> = {}
+    sandbox['globalThis'] = sandbox
+    sandbox['window'] = sandbox
+    try {
+      runInNewContext(body, sandbox)
+    } catch {
+      continue
+    }
+    const boot = sandbox['__DSH_BOOT__']
+    if (boot && typeof boot === 'object' && !Array.isArray(boot)) {
+      return boot as ParsedBootGraph
+    }
+  }
+  return null
+}
+
+function hasBootGraphEntry(html: string, id: string, url: string): boolean {
+  const boot = extractDshBootGraph(html)
+  if (!boot?.entries) return false
+  return boot.entries.some((entry) => entry.id === id && entry.url === url)
+}
+
 function writeDisposableUiSeamPlugin(pkgDir: string): string {
   const libDir = join(pkgDir, 'lib')
   mkdirSync(libDir, { recursive: true })
@@ -199,6 +236,16 @@ describe('PI-04 DSH UI extension seam probe (D326, isolated DSH_HOME)', () => {
     }
   })
 
+  it('control: hasBootGraphEntry rejects an unrelated package-name occurrence outside __DSH_BOOT__', () => {
+    const fakeHtml = [
+      '<!doctype html><html><head>',
+      '<script>globalThis["__DSH_BOOT__"]={"rev":"r1","entries":[{"id":"@deepseek-ai/other","url":"plugins/??other.js&rev=1"}],"batches":[]};</script>',
+      `</head><body><!-- ${PROBE_PKG_NAME} plugins/??fake.js --></body></html>`,
+    ].join('')
+    expect(hasBootGraphEntry(fakeHtml, PROBE_PKG_NAME, 'plugins/??fake.js')).toBe(false)
+    expect(hasBootGraphEntry(fakeHtml, '@deepseek-ai/other', 'plugins/??other.js&rev=1')).toBe(true)
+  })
+
   it('verifies native dsh.client + ctx.slots bundle serving and authenticated ctx.webServer routes on the real DSH host', async () => {
     const cliPath = process.env['DSH_CLI']?.trim() || resolveDshCli()
     const dshVersion = getDshVersion(cliPath)
@@ -276,15 +323,14 @@ describe('PI-04 DSH UI extension seam probe (D326, isolated DSH_HOME)', () => {
       expect(setCookie).toBeTruthy()
       const cookieHeader = setCookie!.split(';')[0]!
 
-      // 3. Authenticated GET / injects @conductable/ui-seam-probe into window.__DSH_BOOT__
+      // 3. Authenticated GET / injects @conductable/ui-seam-probe with matching URL into __DSH_BOOT__
+      const entryUrl = String(regEv!['entryUrl'])
       const indexRes = await fetch(`${origin}/`, { headers: { cookie: cookieHeader } })
       expect(indexRes.status).toBe(200)
       const indexHtml = await indexRes.text()
-      expect(indexHtml).toContain('__DSH_BOOT__')
-      expect(indexHtml).toContain(PROBE_PKG_NAME)
+      expect(hasBootGraphEntry(indexHtml, PROBE_PKG_NAME, entryUrl)).toBe(true)
 
       // 4. Authenticated GET /<entryUrl> serves the plugin's browser bundle
-      const entryUrl = String(regEv!['entryUrl'])
       const bundleRes = await fetch(`${origin}/${entryUrl}`, { headers: { cookie: cookieHeader } })
       expect(bundleRes.status).toBe(200)
       const bundleJs = await bundleRes.text()
