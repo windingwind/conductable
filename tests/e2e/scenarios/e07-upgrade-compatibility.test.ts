@@ -112,6 +112,8 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
       ? verifyFrozenBaselineArtifacts({
           baselineDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'],
           baseline,
+          repoRoot: REPO_ROOT,
+          requireCleanProvenance: true,
         })
       : packBaselineFromGitRef({
           repoRoot: REPO_ROOT,
@@ -154,7 +156,7 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
         : 'sub-criterion standinBaselineRehearsal: PASS; frozenV1Unmodified: NOT_VERIFIED (stand-in baseline rebuilt from gitRef, awaiting retained RC artifacts)',
     )
     trace.push({
-      step: 'standinBaselineRehearsal',
+      step: baseline.isRealFrozenRc ? 'frozenV1Unmodified' : 'standinBaselineRehearsal',
       isRealFrozenRc: baseline.isRealFrozenRc,
       frozenV1Status,
       baselineTarballSha256: builtBaseline.manifest.tarballSha256,
@@ -517,7 +519,7 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
       // 5. Emit E07 fake-tier evidence manifest with per-sub-criterion fields
       // ------------------------------------------------------------------
       const subCriteria = {
-        standinBaselineRehearsal: 'PASS',
+        standinBaselineRehearsal: baseline.isRealFrozenRc ? 'NOT_APPLICABLE' : 'PASS',
         frozenV1Unmodified: frozenV1Status,
         v1V2Coexistence: 'PASS',
         incompatibleRangeRefused: 'PASS',
@@ -549,7 +551,9 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
         },
         logs,
         trace,
-        notes: 'E07 fake-tier scenario verified stand-in baseline consumer reuse, v1+test-v2 coexistence, incompatible range refusal with zero partial registration, byte-for-byte user patch preservation (SHA-256), and persisted template/worker-name survival across simulated upgrade/rollback; frozenV1Unmodified (on stand-in) and realDshPluginInstallUpgrade remain NOT_VERIFIED until retained RC artifacts and host-tier E07 are wired.',
+        notes: baseline.isRealFrozenRc
+          ? 'E07 fake-tier scenario verified retained frozen RC consumer reuse (zero compilation, clean provenance), v1+test-v2 coexistence, incompatible range refusal with zero partial registration, byte-for-byte user patch preservation (SHA-256), and persisted template/worker-name survival across simulated upgrade/rollback; realDshPluginInstallUpgrade remains NOT_VERIFIED in this fake tier (covered by tests/host/e2e/e07-upgrade-compatibility.host.test.ts and scripts/test-install.mjs).'
+          : 'E07 fake-tier scenario verified stand-in baseline consumer reuse, v1+test-v2 coexistence, incompatible range refusal with zero partial registration, byte-for-byte user patch preservation (SHA-256), and persisted template/worker-name survival across simulated upgrade/rollback; frozenV1Unmodified (on stand-in) and realDshPluginInstallUpgrade remain NOT_VERIFIED in this fake tier.',
         evidenceRoot,
         caseSlug: 'e07-fake-upgrade-compat',
       })
@@ -558,7 +562,7 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
       expect(evidence.manifest.status).toBe('PASS')
       const persistedSub = (evidence.manifest.actual as Record<string, unknown>)['subCriteria'] as Record<string, string>
       expect(persistedSub['frozenV1Unmodified']).toBe(baseline.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED')
-      expect(persistedSub['standinBaselineRehearsal']).toBe('PASS')
+      expect(persistedSub['standinBaselineRehearsal']).toBe(baseline.isRealFrozenRc ? 'NOT_APPLICABLE' : 'PASS')
       expect(persistedSub['realDshPluginInstallUpgrade']).toBe('NOT_VERIFIED')
     } finally {
       await composed.dispose()

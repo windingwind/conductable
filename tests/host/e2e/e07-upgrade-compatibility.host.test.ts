@@ -151,15 +151,22 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
       workDir,
       ...(trimmedFrozenDir ? { frozenDir: trimmedFrozenDir } : {}),
     })
-    const baselineApiTarballPath = trimmedFrozenDir
-      ? verifyFrozenBaselineArtifacts({ baselineDir: trimmedFrozenDir, baseline: baselineDesc }).tarballPath
-      : (() => {
-          const baseRoot = resolve(dirname(prepared.compiledConsumerPath), '../..')
-          const manifest = JSON.parse(readFileSync(join(baseRoot, 'baseline-manifest.json'), 'utf8')) as {
-            tarball: string
-          }
-          return resolve(baseRoot, manifest.tarball)
-        })()
+    expect(prepared.isRealFrozenRc).toBe(baselineDesc.isRealFrozenRc)
+    const baselineApiTarballPath =
+      baselineDesc.isRealFrozenRc || trimmedFrozenDir
+        ? verifyFrozenBaselineArtifacts({
+            baselineDir: trimmedFrozenDir,
+            baseline: baselineDesc,
+            repoRoot: REPO_ROOT,
+            requireCleanProvenance: baselineDesc.isRealFrozenRc,
+          }).tarballPath
+        : (() => {
+            const baseRoot = resolve(dirname(prepared.compiledConsumerPath), '../..')
+            const manifest = JSON.parse(readFileSync(join(baseRoot, 'baseline-manifest.json'), 'utf8')) as {
+              tarball: string
+            }
+            return resolve(baseRoot, manifest.tarball)
+          })()
     const baselineApiTarballSha256 = sha256Hex(readFileSync(baselineApiTarballPath))
     const rcPluginTarball = createFrozenRcPluginTarball({
       destTarball: join(workDir, 'e07-frozen-rc-consumer.tgz'),
@@ -456,5 +463,8 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     })
     expect(ev.manifest.test).toBe('E07')
     expect(ev.manifest.status).toBe('PASS')
+    const persistedSub = (ev.manifest.actual as Record<string, unknown>)['subCriteria'] as Record<string, string>
+    expect(persistedSub['frozenV1Unmodified']).toBe(usedRetainedSource ? 'PASS' : 'NOT_VERIFIED')
+    expect(persistedSub['standinBaselineRehearsal']).toBe(usedRetainedSource ? 'NOT_APPLICABLE' : 'PASS')
   }, 150_000)
 })
