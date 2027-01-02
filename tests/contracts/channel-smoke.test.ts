@@ -4,7 +4,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -471,26 +471,25 @@ globalThis.fetch = async (input, init) => {
       'utf8',
     )
 
-    const beforeDirs = new Set(existsSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) : [])
-    const beforeFs = new Set(existsSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) : [])
+    // Run in isolated temporary cwd (symlinking tests/) so repoRoot/artifacts/evidence is never touched
+    // and concurrent sibling runs under artifacts/evidence/E04-feishu/ survive untouched.
+    symlinkSync(resolve(repoRoot, 'tests'), join(workDir, 'tests'))
+    const siblingDir = join(workDir, 'artifacts/evidence/E04-feishu/concurrent-sibling')
+    mkdirSync(siblingDir, { recursive: true })
+    writeFileSync(join(siblingDir, 'manifest.json'), '{"status":"NOT_VERIFIED"}\n', 'utf8')
 
     const child = spawnSync(
       process.execPath,
       ['--import', pathToFileURL(preloadPath).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
-      { cwd: repoRoot, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHome }, encoding: 'utf8' },
+      { cwd: workDir, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHome }, encoding: 'utf8' },
     )
     expect(child.status).toBe(1)
     expect(child.stderr).toContain('removed tainted evidence directory')
     expect(child.stderr).not.toContain(tgToken)
 
-    // No new E04-channels run directory survives on disk
-    const afterDirs = existsSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) : []
-    expect(afterDirs.filter((d) => !beforeDirs.has(d))).toEqual([])
-
-    // Clean up the companion E04-feishu NOT_VERIFIED directory created by this test run
-    const afterFs = existsSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) : []
-    for (const d of afterFs.filter((x) => !beforeFs.has(x))) {
-      rmSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu', d), { recursive: true, force: true })
-    }
+    // No tainted E04-channels run directory survives on disk, and the concurrent sibling survives untouched.
+    const chEvRoot = join(workDir, 'artifacts/evidence/E04-channels')
+    expect(existsSync(chEvRoot) ? readdirSync(chEvRoot) : []).toEqual([])
+    expect(existsSync(join(siblingDir, 'manifest.json'))).toBe(true)
   })
 })
