@@ -36,10 +36,40 @@ export interface SessionPluginConfig {
    * or provider stages ready on behalf of their actual owners.
    */
   readonly allowStandaloneRecovery?: boolean
+  /**
+   * Optional explicit list of Stage 1 (`migration-backup`) owner plugin IDs that must complete
+   * before Stage 1 can advance to `'ready'` (ADR-0012 §1). When omitted, `@conductable/session`
+   * automatically discovers mounted peer storage plugins from the Cordis registry.
+   */
+  readonly expectedStage1Owners?: readonly string[]
+  /**
+   * Fail-closed timeout (ms) for declared Stage 1 (`migration-backup`) peer owners to register
+   * and complete (defaults to `10_000` ms when peer Stage 1 owners are declared).
+   */
+  readonly stage1RegistrationTimeoutMs?: number
 }
 
 /** Internal Cordis service key for stage-owner registration (never exposed on `conductableRecoveryGateV1`). */
 const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
+
+/** Known sibling storage plugins that own Stage 1 (`migration-backup`) SQLite databases. */
+const KNOWN_STAGE1_OWNER_PLUGINS: ReadonlySet<string> = new Set([
+  'conductable-organization',
+  'conductable-messaging',
+  'conductable-coordination',
+])
+
+function discoverMountedStage1Owners(ctx: Context): string[] {
+  const reg = (ctx as unknown as { registry?: { values?: () => Iterable<{ name?: unknown }> } }).registry
+  if (!reg || typeof reg.values !== 'function') return []
+  const found: string[] = []
+  for (const runtime of reg.values()) {
+    if (typeof runtime?.name === 'string' && KNOWN_STAGE1_OWNER_PLUGINS.has(runtime.name)) {
+      found.push(runtime.name)
+    }
+  }
+  return found
+}
 
 const SAFE_PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -78,6 +108,7 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
     const disposeView = access.register('view', { kind: 'session', open: principal => session.openView(principal) })
     const abortController = new AbortController()
     let disposed = false
+    let stage1Timeout: ReturnType<typeof setTimeout> | undefined
 
     // Publish services and internal reporter registry BEFORE advancing any recovery stage so
     // sibling plugins applied in the same boot turn can register as Stage 1–5 owners without CONFLICT.
@@ -110,14 +141,45 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
         'provider-register-fence',
         'native-snapshot-reconcile',
       ])
+      if (config?.expectedStage1Owners && config.expectedStage1Owners.length > 0) {
+        recoveryGate.declareOwners('migration-backup', config.expectedStage1Owners)
+      }
       sessionMigrationOwner.start('migration-backup')
 
       queueMicrotask(() => {
         if (disposed) return
         try {
+          if (config?.expectedStage1Owners === undefined) {
+            const discoveredPeers = discoverMountedStage1Owners(ctx)
+            if (discoveredPeers.length > 0) {
+              recoveryGate.declareOwners('migration-backup', discoveredPeers)
+            }
+          }
           sessionMigrationOwner.complete('migration-backup', 'ready')
         } catch {
           return
+        }
+        const stage1AfterSession = recoveryGate.observer
+          .snapshot()
+          .stages.find(s => s.stage === 'migration-backup')?.status
+        if (stage1AfterSession === 'running') {
+          const timeoutMs = config?.stage1RegistrationTimeoutMs ?? 10_000
+          stage1Timeout = setTimeout(() => {
+            if (disposed) return
+            recoveryGate.failStageIfIncomplete('migration-backup', {
+              reason: 'stage1-owner-timeout',
+            })
+          }, timeoutMs)
+          stage1Timeout.unref()
+          void recoveryGate.observer
+            .waitFor('migration-backup', { signal: abortController.signal })
+            .then(() => {
+              if (stage1Timeout) {
+                clearTimeout(stage1Timeout)
+                stage1Timeout = undefined
+              }
+            })
+            .catch(() => {})
         }
         void (async () => {
           try {
@@ -159,6 +221,10 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
 
     ctx.effect(() => () => {
       disposed = true
+      if (stage1Timeout) {
+        clearTimeout(stage1Timeout)
+        stage1Timeout = undefined
+      }
       abortController.abort()
       disposeView()
       if (ownsGate) recoveryGate.dispose()
