@@ -91,6 +91,9 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
       order: ['session', 'organization', 'messaging', 'agent-tools'],
       dataDir: join(workDir, 'runtime-data'),
       configs: {
+        'agent-tools': {
+          agentTransportIds: [],
+        },
         messaging: {
           pollIntervalMs: 50,
           getTurnTrigger: participantId => turnTriggers.get(participantId),

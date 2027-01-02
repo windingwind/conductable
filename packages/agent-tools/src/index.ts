@@ -14,7 +14,14 @@ import {
   type AuthorityAdapterV1,
   type BoundClientV1,
 } from '@conductable/api-v1/access'
-import { asRequestId, conductableError, fail, type ResultV1 } from '@conductable/api-v1/common'
+import {
+  asRequestId,
+  conductableError,
+  fail,
+  isConductableErrorV1,
+  type Cursor,
+  type ResultV1,
+} from '@conductable/api-v1/common'
 import {
   MESSAGING_SERVICE_KEY,
   type EndpointProviderId,
@@ -167,10 +174,35 @@ function logUnavailable(reason: string): void {
   console.warn(`[conductable-agent-tools] UNAVAILABLE: ${reason}`)
 }
 
+async function verifyAgentParticipant(
+  owner: BoundClientV1,
+  participantId: string,
+): Promise<ResultV1<void>> {
+  let cursor: Cursor | undefined
+  for (let pageCount = 0; pageCount < 100; pageCount += 1) {
+    const res = await owner.organization.query('participants', {
+      kind: 'agent',
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    })
+    if (!res.ok) return res
+    if (res.value.items.some(p => p.id === participantId)) {
+      return { ok: true, value: undefined }
+    }
+    if (!res.value.nextCursor || res.value.nextCursor === cursor) break
+    cursor = res.value.nextCursor
+  }
+  return fail(
+    conductableError('FORBIDDEN', `Execution endpoints can only be bound to agent participants (refused '${participantId}')`),
+  )
+}
+
 /**
  * Creates a default `BindExecutionEndpointFn` that authenticates as the host local owner via
- * `getOwnerClient` and invokes `organization.command('bindEndpoint', ...)`, retrying once with a
- * fresh owner client if the cached client predates organization view registration or was invalidated.
+ * `getOwnerClient`, verifies the target participant has `kind === 'agent'` (refusing human
+ * participants with `FORBIDDEN`), and invokes `organization.command('bindEndpoint', ...)`.
+ * Retries once with a fresh owner client only on `UNAVAILABLE` or when the cached owner client
+ * was invalidated (`!owner.check().ok`).
  */
 export function createOwnerExecutionEndpointBinder(options: {
   readonly getOwnerClient: () => Promise<ResultV1<BoundClientV1>>
@@ -181,24 +213,30 @@ export function createOwnerExecutionEndpointBinder(options: {
   return async ({ participantId, endpointRef }) => {
     const attemptBind = async () => {
       const ownerRes = await options.getOwnerClient()
-      if (!ownerRes.ok) return ownerRes
-      return ownerRes.value.organization.command('bindEndpoint', {
+      if (!ownerRes.ok) return { res: ownerRes, invalidated: false }
+      const owner = ownerRes.value
+      const kindCheck = await verifyAgentParticipant(owner, participantId)
+      if (!kindCheck.ok) {
+        return { res: kindCheck, invalidated: !owner.check().ok }
+      }
+      const res = await owner.organization.command('bindEndpoint', {
         requestId: asRequestId(`agent-tools-bind:${participantId}:${endpointRef}:${randomUUID()}`),
         participantId,
         endpointRef,
         replaceActiveExecution: true,
       })
+      return { res, invalidated: !owner.check().ok }
     }
-    let res = await attemptBind()
-    if (!res.ok && (res.error.code === 'UNAVAILABLE' || res.error.code === 'FORBIDDEN')) {
+    let attempt = await attemptBind()
+    if (!attempt.res.ok && (attempt.res.error.code === 'UNAVAILABLE' || attempt.invalidated)) {
       options.clearOwnerClient()
-      res = await attemptBind()
+      attempt = await attemptBind()
     }
-    if (!res.ok && (res.error.code === 'UNAVAILABLE' || res.error.code === 'FORBIDDEN')) {
+    if (!attempt.res.ok && attempt.res.error.code === 'UNAVAILABLE') {
       options.clearOwnerClient()
-      warn(`organization bindEndpoint failed (${res.error.code}): ${res.error.message}`)
+      warn(`organization bindEndpoint failed (UNAVAILABLE): ${attempt.res.error.message}`)
     }
-    return res
+    return attempt.res
   }
 }
 
@@ -454,17 +492,30 @@ export function apply(ctx: Context, config?: AgentToolsPluginConfig): void {
       messaging => {
         currentMessaging = messaging
         const transportIds = config?.agentTransportIds ?? DEFAULT_AGENT_TRANSPORT_IDS
-        const transportDisposers = transportIds.map(id =>
-          messaging.register(
-            'endpoint',
-            createAgentEndpointTransport({
-              id,
-              getSessionClient,
-              lookupSessionRef: rt.attachments.lookupSessionRef,
-              ...(correlationStore ? { correlationStore } : {}),
-            }),
-          ),
-        )
+        const transportDisposers: Array<() => void> = []
+        for (const id of transportIds) {
+          try {
+            transportDisposers.push(
+              messaging.register(
+                'endpoint',
+                createAgentEndpointTransport({
+                  id,
+                  getSessionClient,
+                  lookupSessionRef: rt.attachments.lookupSessionRef,
+                  ...(correlationStore ? { correlationStore } : {}),
+                }),
+              ),
+            )
+          } catch (err) {
+            if (isConductableErrorV1(err) && err.code === 'CONFLICT') {
+              console.warn(
+                `[conductable-agent-tools] CONFLICT: endpoint transport '${id}' is already registered; skipping default registration`,
+              )
+              continue
+            }
+            throw err
+          }
+        }
         reportStatus()
         return () => {
           for (const d of transportDisposers) d()

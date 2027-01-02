@@ -106,6 +106,7 @@ function createStubAccess(opts?: {
   readonly sessionCommands?: Array<{ name: string; input: unknown }>
   readonly bindCommands?: Array<{ participantId: ParticipantId; endpointRef: EndpointRef; replaceActiveExecution?: boolean | undefined }>
   readonly orgViewAvailable?: () => boolean
+  readonly agentParticipantIds?: readonly ParticipantId[]
 }) {
   let authority: AuthorityAdapterV1 | undefined
   const authListeners = new Set<(adapter: AuthorityAdapterV1 | undefined) => void>()
@@ -119,7 +120,18 @@ function createStubAccess(opts?: {
   const makeOwnerClient = (): BoundClientV1 => {
     const invListeners = new Set<() => void>()
     const orgClient = {
-      query: async () => fail(conductableError('UNSUPPORTED', 'unused')),
+      query: async (name: string) => {
+        if (opts?.orgViewAvailable && !opts.orgViewAvailable()) {
+          return fail(conductableError('UNAVAILABLE', 'organization view not registered'))
+        }
+        if (name === 'participants') {
+          const ids = opts?.agentParticipantIds ?? (['p_worker', 'p_agent'] as ParticipantId[])
+          return ok({
+            items: ids.map(id => ({ id, kind: 'agent', name: id, status: 'active' })),
+          })
+        }
+        return fail(conductableError('UNSUPPORTED', 'unused'))
+      },
       command: async (name: string, input: Record<string, unknown>) => {
         if (opts?.orgViewAvailable && !opts.orgViewAvailable()) {
           return fail(conductableError('UNAVAILABLE', 'organization view not registered'))
@@ -238,6 +250,9 @@ function createStubMessagingRegistry() {
     register(kind: string, target: unknown): Disposer {
       if (kind === 'endpoint') {
         const t = target as EndpointTransportV1
+        if (transports.has(t.id)) {
+          throw conductableError('CONFLICT', `endpoint transport already registered: ${t.id}`)
+        }
         transports.set(t.id, t)
         return () => {
           if (transports.get(t.id) === t) transports.delete(t.id)
@@ -462,6 +477,17 @@ describe('@conductable/agent-tools PI-01 production wiring', () => {
     ])
     expect(warnings).toHaveLength(0)
 
+    // Non-agent (human) participant is refused FORBIDDEN with zero bindEndpoint calls and no unnecessary retry.
+    const clearsBeforeHuman = clears
+    const resHuman = await binder({
+      participantId: 'p_human' as ParticipantId,
+      endpointRef: 'codex:local:sess-human' as EndpointRef,
+    })
+    expect(resHuman.ok).toBe(false)
+    if (!resHuman.ok) expect(resHuman.error.code).toBe('FORBIDDEN')
+    expect(bindCommands).toHaveLength(1)
+    expect(clears).toBe(clearsBeforeHuman)
+
     // When organization remains unavailable across retry, fails loudly with UNAVAILABLE + diagnostic warning.
     orgReady = false
     const res2 = await binder({
@@ -471,5 +497,40 @@ describe('@conductable/agent-tools PI-01 production wiring', () => {
     expect(res2.ok).toBe(false)
     if (!res2.ok) expect(res2.error.code).toBe('UNAVAILABLE')
     expect(warnings.some(w => w.includes('organization bindEndpoint failed (UNAVAILABLE)'))).toBe(true)
+  })
+
+  it('logs CONFLICT and skips duplicate default transport when another plugin already registered the same id', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const ctx = new Context()
+    const accessStub = createStubAccess()
+    const authStub = createStubAuthority()
+    const sessionStub = createStubSessionRegistry()
+    const messagingStub = createStubMessagingRegistry()
+
+    try {
+      ctx.provide(ACCESS_SERVICE_KEY as never, accessStub.service)
+      ctx.provide(SESSION_SERVICE_KEY as never, sessionStub.registry)
+      ctx.provide(MESSAGING_SERVICE_KEY as never, messagingStub.registry)
+      const disposeAuth = accessStub.service.register('authority', authStub.adapter)
+      const customDsh: EndpointTransportV1 = {
+        id: 'dsh' as EndpointProviderId,
+        deliver: async () => [],
+      }
+      const disposeCustom = messagingStub.registry.register('endpoint', customDsh)
+
+      const pluginFork = ctx.plugin({ name: 'conductable-agent-tools', apply })
+      await flushAsync(10)
+
+      expect(messagingStub.transports.get('dsh' as EndpointProviderId)).toBe(customDsh)
+      expect(messagingStub.transports.has('codex' as EndpointProviderId)).toBe(true)
+      expect(messagingStub.transports.has('claude' as EndpointProviderId)).toBe(true)
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("CONFLICT: endpoint transport 'dsh'"))
+
+      await pluginFork.dispose()
+      disposeCustom()
+      disposeAuth()
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })
