@@ -168,6 +168,10 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
       try {
         registered.push(access.register('authority', runtime.authority))
         registered.push(access.register('view', runtime.viewProvider))
+        // Provide OrganizationRegistryV1 only after authority + view are registered so Cordis
+        // dependents injecting conductableOrganizationV1 cannot sign in before Stage 2 is ready,
+        // and roll back both registrations if publication itself fails.
+        ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
       } catch (err) {
         for (let i = registered.length - 1; i >= 0; i -= 1) {
           try {
@@ -179,9 +183,6 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
         throw err
       }
       disposers.push(...registered)
-      // Provide OrganizationRegistryV1 only after authority + view are registered so Cordis
-      // dependents injecting conductableOrganizationV1 cannot sign in before Stage 2 is ready.
-      ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
     }
 
     if (orgGateHandle && registeredStage1) {

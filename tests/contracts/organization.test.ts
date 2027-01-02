@@ -1056,5 +1056,63 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         for (const d of disposers) await d()
       }
     }
+
+    // 6. Publication failure (ctx.provide throws for ORGANIZATION_SERVICE_KEY) rolls back both authority and view
+    {
+      const { ctx, provided, disposers } = makeStage2FakeCtx()
+      applySessionPlugin(ctx, { dbPath: ':memory:' })
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const realAccess = provided.get(ACCESS_SERVICE_KEY) as AccessServiceV1
+      realAccess.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify() {
+          return { endpointRef: DEFAULT_OWNER_ENDPOINT_REF, epoch: 1 }
+        },
+      })
+
+      const unregistered: string[] = []
+      const trackedAccess: AccessServiceV1 = {
+        apiVersion: realAccess.apiVersion,
+        authenticate: realAccess.authenticate.bind(realAccess),
+        register(kind: string, item: unknown) {
+          const dispose = (realAccess.register as (k: string, v: unknown) => () => void)(kind, item)
+          return () => {
+            unregistered.push(kind)
+            dispose()
+          }
+        },
+      }
+      provided.set(ACCESS_SERVICE_KEY, trackedAccess)
+
+      const origProvide = (ctx as unknown as { provide: (k: string, v: unknown) => void }).provide
+      ;(ctx as unknown as { provide: (k: string, v: unknown) => void }).provide = (k, v) => {
+        if (k === ORGANIZATION_SERVICE_KEY) throw new Error('injected-org-provide-failure')
+        origProvide(k, v)
+      }
+
+      applyOrganizationPlugin(ctx, { dbPath: ':memory:' })
+      try {
+        const stage2 = await gate.waitFor('identity-grants')
+        expect(stage2.status).toBe('failed')
+        expect(gate.snapshot().stages.slice(2).map(s => s.status)).toEqual([
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+        ])
+        expect(unregistered).toEqual(['view', 'authority'])
+        expect(provided.get(ORGANIZATION_SERVICE_KEY)).toBeUndefined()
+        const authRes = await realAccess.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-pubfail',
+        })
+        expect(authRes.ok).toBe(false)
+        if (!authRes.ok) expect(authRes.error.code).toBe('UNAVAILABLE')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
   })
 })
