@@ -11,7 +11,14 @@
  * - Never embed raw tokens or host filesystem paths in responses or error messages.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { conductableError, fail, ok, type ResultV1 } from '@conductable/api-v1/common'
+import {
+  conductableError,
+  fail,
+  isConductableErrorCode,
+  ok,
+  type ConductableErrorCode,
+  type ResultV1,
+} from '@conductable/api-v1/common'
 
 export const name = 'conductable-ui'
 
@@ -297,9 +304,15 @@ export function createUiRemoteSurface(options: UiRemoteSurfaceOptions): UiRemote
       } catch {
         return fail(conductableError('UNAVAILABLE', 'remote surface command handler failed'))
       }
-      if (!result.ok) {
-        const code = result.error.code
-        const safeMessage = SAFE_PUBLIC_ERROR_MESSAGES[code] ?? 'remote command failed'
+      if (!result || typeof result !== 'object' || !result.ok) {
+        const rawCode = (result as { error?: { code?: unknown } } | null | undefined)?.error?.code
+        const code: ConductableErrorCode = isConductableErrorCode(rawCode)
+          ? rawCode
+          : 'UNAVAILABLE'
+        const safeMessage =
+          isConductableErrorCode(rawCode) && SAFE_PUBLIC_ERROR_MESSAGES[code]
+            ? SAFE_PUBLIC_ERROR_MESSAGES[code]
+            : 'remote surface command handler failed'
         return fail(conductableError(code, safeMessage))
       }
       return result as ResultV1<T>

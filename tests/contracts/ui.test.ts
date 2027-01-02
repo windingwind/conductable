@@ -168,6 +168,7 @@ describe('R06 / EXT-02 / E06: @conductable/ui read-only projection and authorize
         if (token === 'tok-proj-throw') return { principalId: 'human:throw-proj', mode: 'personal' }
         if (token === 'tok-cmd-throw') return { principalId: 'human:throw-cmd', mode: 'personal' }
         if (token === 'tok-cmd-reject') return { principalId: 'human:reject-cmd', mode: 'personal' }
+        if (token === 'tok-cmd-bad-code') return { principalId: 'human:bad-code', mode: 'personal' }
         return null
       },
       getProjection(principal): UiProjectionSnapshotV1 {
@@ -195,6 +196,9 @@ describe('R06 / EXT-02 / E06: @conductable/ui read-only projection and authorize
         }
         if (principal.principalId === 'human:reject-cmd') {
           return Promise.reject(new Error(`async command leaked ${SENTINEL}`))
+        }
+        if (principal.principalId === 'human:bad-code') {
+          return { ok: false, error: { code: SENTINEL, message: SENTINEL } } as never
         }
         if (decisionId === 'dec-b-only' && principal.scopeId !== 'scope:B') {
           return fail(
@@ -263,11 +267,14 @@ describe('R06 / EXT-02 / E06: @conductable/ui read-only projection and authorize
       } as never),
       await surface.command('/decisions/dec-b-only/resolve', 'tok-cmd-throw', { action: 'approve' }),
       await surface.command('/decisions/dec-b-only/resolve', 'tok-cmd-reject', { action: 'approve' }),
+      await surface.command('/decisions/dec-b-only/resolve', 'tok-cmd-bad-code', { action: 'approve' }),
     ]
     for (const res of checks) {
       expect(res.ok).toBe(false)
       expect(JSON.stringify(res)).not.toContain(SENTINEL)
     }
+    const badCodeRes = checks[checks.length - 1]!
+    if (!badCodeRes.ok) expect(badCodeRes.error.code).toBe('UNAVAILABLE')
 
     surface.dispose()
   })

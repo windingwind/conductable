@@ -3,7 +3,8 @@
  * `examples/custom-client`; R06, R07, EXT-01, EXT-02, COMP-03, ADR-0009).
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { writeEvidence } from '../../scripts/lib/evidence.mjs'
@@ -86,7 +87,7 @@ function walkSourceFiles(dir: string): string[] {
   if (!existsSync(dir)) return []
   const out: string[] = []
   for (const name of readdirSync(dir)) {
-    if (name === 'node_modules' || name === 'lib') continue
+    if (name === 'node_modules') continue
     const full = join(dir, name)
     const st = statSync(full)
     if (st.isDirectory()) out.push(...walkSourceFiles(full))
@@ -95,15 +96,18 @@ function walkSourceFiles(dir: string): string[] {
   return out
 }
 
-function checkZeroCoreImports(): boolean {
-  const apiPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'packages/api-v1/package.json'), 'utf8')) as PackageJsonLike
+function checkZeroCoreImports(
+  rootDir = REPO_ROOT,
+  exampleRels: readonly string[] = ['examples/provider', 'examples/policy', 'examples/custom-client'],
+): boolean {
+  const apiPkg = JSON.parse(readFileSync(join(rootDir, 'packages/api-v1/package.json'), 'utf8')) as PackageJsonLike
   const apiExports = Object.keys(apiPkg.exports ?? {})
     .filter((k) => k !== './package.json' && !k.endsWith('.yml'))
     .map((k) => (k === '.' ? '@conductable/api-v1' : `@conductable/api-v1/${k.slice(2)}`))
 
   const workspaceNameByDir = new Map<string, string>()
   for (const group of ['packages', 'examples'] as const) {
-    const groupDir = join(REPO_ROOT, group)
+    const groupDir = join(rootDir, group)
     if (!existsSync(groupDir)) continue
     for (const entry of readdirSync(groupDir)) {
       const pkgDir = join(groupDir, entry)
@@ -114,8 +118,8 @@ function checkZeroCoreImports(): boolean {
     }
   }
 
-  for (const rel of ['examples/provider', 'examples/policy', 'examples/custom-client']) {
-    const pkgDir = join(REPO_ROOT, rel)
+  for (const rel of exampleRels) {
+    const pkgDir = join(rootDir, rel)
     const pkgJson = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')) as PackageJsonLike
     if (findForbiddenConductableDeps(pkgJson, '@conductable/api-v1', pkgDir, workspaceNameByDir).length > 0) {
       return false
@@ -124,7 +128,7 @@ function checkZeroCoreImports(): boolean {
     for (const file of walkSourceFiles(join(pkgDir, 'src'))) {
       const refs = extractModuleReferences(readFileSync(file, 'utf8'), file)
       const violations = checkFileModuleRefs(file, refs, {
-        rootDir: REPO_ROOT,
+        rootDir,
         pkgDir,
         pkgRel: rel,
         apiExports,
@@ -549,6 +553,38 @@ describe('EXT-01 / COMP-03: @conductable/example-policy', () => {
     ext01State.externalPolicyVerified = true
     ext01State.zeroCoreImports = checkZeroCoreImports()
     expect(ext01State.zeroCoreImports).toBe(true)
+  })
+
+  it('EXT-01 scanner traverses nested src/lib/ directories and rejects relative core imports', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'ext01-nested-lib-'))
+    try {
+      mkdirSync(join(tmpRoot, 'packages/api-v1'), { recursive: true })
+      mkdirSync(join(tmpRoot, 'packages/session/lib'), { recursive: true })
+      mkdirSync(join(tmpRoot, 'examples/provider/src/lib'), { recursive: true })
+      writeFileSync(
+        join(tmpRoot, 'packages/api-v1/package.json'),
+        JSON.stringify({ name: '@conductable/api-v1', exports: { '.': './lib/index.js' } }),
+      )
+      writeFileSync(
+        join(tmpRoot, 'packages/session/package.json'),
+        JSON.stringify({ name: '@conductable/session' }),
+      )
+      writeFileSync(
+        join(tmpRoot, 'examples/provider/package.json'),
+        JSON.stringify({ name: '@conductable/example-provider', dependencies: { '@conductable/api-v1': 'workspace:^' } }),
+      )
+      writeFileSync(
+        join(tmpRoot, 'examples/provider/src/index.ts'),
+        `export type { SessionPluginConfig } from './lib/config.js'\n`,
+      )
+      writeFileSync(
+        join(tmpRoot, 'examples/provider/src/lib/config.ts'),
+        `export type { SessionPluginConfig } from '../../../../packages/session/lib/index.js'\n`,
+      )
+      expect(checkZeroCoreImports(tmpRoot, ['examples/provider'])).toBe(false)
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 })
 
