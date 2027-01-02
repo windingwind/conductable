@@ -245,14 +245,15 @@ export function loadProfileChannelCredentials(options = {}) {
   const dc = parsed.discord && typeof parsed.discord === 'object' ? parsed.discord : null
   const fs = parsed.feishu && typeof parsed.feishu === 'object' ? parsed.feishu : null
 
+  const isOptionalNonBlank = (v) => v === undefined || v === null || v === '' || isNonBlankString(v)
   const telegramReady = Boolean(
-    tg && isNonBlankString(tg.botToken) && isNonBlankString(tg.botId) && isNonBlankString(tg.groupChatId) && isNonBlankString(tg.expectedHumanUserId),
+    tg && isNonBlankString(tg.botToken) && isNonBlankString(tg.botId) && isNonBlankString(tg.expectedHumanUserId) && isOptionalNonBlank(tg.groupChatId),
   )
   const discordReady = Boolean(
-    dc && isNonBlankString(dc.botToken) && isNonBlankString(dc.appId) && isNonBlankString(dc.channelId) && isNonBlankString(dc.expectedHumanUserId),
+    dc && isNonBlankString(dc.botToken) && isNonBlankString(dc.appId) && isNonBlankString(dc.expectedHumanUserId) && isOptionalNonBlank(dc.channelId),
   )
   const feishuReady = Boolean(
-    fs && isNonBlankString(fs.appId) && isNonBlankString(fs.appSecret) && isNonBlankString(fs.groupChatId) && isNonBlankString(fs.expectedHumanOpenId),
+    fs && isNonBlankString(fs.appId) && isNonBlankString(fs.appSecret) && isNonBlankString(fs.expectedHumanOpenId) && isOptionalNonBlank(fs.groupChatId),
   )
 
   if (!telegramReady && !discordReady && !feishuReady) {
@@ -264,6 +265,11 @@ export function loadProfileChannelCredentials(options = {}) {
     telegram: telegramReady ? tg : null,
     discord: discordReady ? dc : null,
     feishu: feishuReady ? fs : null,
+    modes: {
+      telegram: telegramReady ? (isNonBlankString(tg.groupChatId) ? 'group' : 'dm') : null,
+      discord: discordReady ? (isNonBlankString(dc.channelId) ? 'group' : 'dm') : null,
+      feishu: feishuReady ? (isNonBlankString(fs.groupChatId) ? 'group' : 'dm') : null,
+    },
   }
 }
 
@@ -289,24 +295,26 @@ function textMatchesChallenge(text, challenge) {
   return typeof text === 'string' && text.includes(challenge)
 }
 
-async function runTelegramProbe(cfg, opts) {
+export async function runTelegramProbe(cfg, opts) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  const mode = isNonBlankString(cfg.groupChatId) ? 'group' : 'dm'
   const expectedRef = `telegram:${cfg.botId}:${cfg.expectedHumanUserId}`
   if (!parseChannelEndpointRef(expectedRef)) {
-    return { status: 'FAILED', reason: 'configured telegram expectedHumanUserId is not canonical', senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, reason: 'configured telegram expectedHumanUserId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
+  const targetChatId = mode === 'group' ? String(cfg.groupChatId) : String(cfg.expectedHumanUserId)
   const base = (opts.telegramBaseUrl ?? 'https://api.telegram.org').replace(/\/+$/, '')
   const promptText = `[conductable E04-channels] Reply to this message with "${opts.challenge}".`
   const send = await fetchJsonWithDeadline(
     fetchFn,
     `${base}/bot${cfg.botToken}/sendMessage`,
-    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: cfg.groupChatId, text: promptText }) },
+    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: targetChatId, text: promptText }) },
     deadline,
   )
   if (send.timedOut || !send.ok || !send.json?.ok || !send.json?.result?.message_id) {
-    return { status: 'FAILED', reason: send.timedOut ? 'telegram sendMessage timed out' : `telegram sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, reason: send.timedOut ? 'telegram sendMessage timed out' : `telegram sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
   }
   const promptMessageId = send.json.result.message_id
   let offset = 0
@@ -323,45 +331,67 @@ async function runTelegramProbe(cfg, opts) {
       if (typeof u.update_id === 'number') offset = Math.max(offset, u.update_id + 1)
       const msg = u.message
       if (!msg || msg.from?.is_bot) continue
-      if (String(msg.chat?.id ?? '') !== String(cfg.groupChatId)) continue
+      if (mode === 'dm') {
+        if (msg.chat?.type !== 'private') continue
+        if (String(msg.chat?.id ?? '') !== String(cfg.expectedHumanUserId)) continue
+      } else {
+        if (msg.chat?.type === 'private') continue
+        if (String(msg.chat?.id ?? '') !== String(cfg.groupChatId)) continue
+      }
       if (msg.reply_to_message?.message_id !== promptMessageId) continue
       if (!textMatchesChallenge(msg.text, opts.challenge)) continue
       const candidateRef = `telegram:${cfg.botId}:${String(msg.from?.id ?? '')}`
       if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-        return { status: 'OBSERVED', promptMessageId, replyMessageId: msg.message_id, senderBindingVerified: true, challengeMatched: true }
+        return { status: 'OBSERVED', mode, promptMessageId, replyMessageId: msg.message_id, senderBindingVerified: true, challengeMatched: true }
       }
     }
     const rem = deadline - Date.now()
     if (rem <= 0) break
     await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)))
   }
-  return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Telegram human reply to prompt', senderBindingVerified: false, challengeMatched: false }
+  return { status: 'FAILED', mode, promptMessageId, reason: 'timed out waiting for registered Telegram human reply to prompt', senderBindingVerified: false, challengeMatched: false }
 }
 
-async function runDiscordProbe(cfg, opts) {
+export async function runDiscordProbe(cfg, opts) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  const mode = isNonBlankString(cfg.channelId) ? 'group' : 'dm'
   const expectedRef = `discord:${cfg.appId}:${cfg.expectedHumanUserId}`
   if (!parseChannelEndpointRef(expectedRef)) {
-    return { status: 'FAILED', reason: 'configured discord expectedHumanUserId is not canonical', senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, reason: 'configured discord expectedHumanUserId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
   const base = (opts.discordBaseUrl ?? 'https://discord.com/api/v10').replace(/\/+$/, '')
   const headers = { authorization: `Bot ${cfg.botToken}`, 'content-type': 'application/json' }
+  let targetChannelId = mode === 'group' ? String(cfg.channelId) : ''
+  if (mode === 'dm') {
+    const dm = await fetchJsonWithDeadline(
+      fetchFn,
+      `${base}/users/@me/channels`,
+      { method: 'POST', headers, body: JSON.stringify({ recipient_id: cfg.expectedHumanUserId }) },
+      deadline,
+    )
+    const dmId = isNonBlankString(dm.json?.id) ? String(dm.json.id) : ''
+    const dmTypeOk = dm.json?.type === 1 && !dm.json?.guild_id
+    if (dm.timedOut || !dm.ok || !dmId || !dmTypeOk) {
+      return { status: 'FAILED', mode, reason: dm.timedOut ? 'discord create DM timed out' : `discord create DM failed (HTTP ${dm.status})`, senderBindingVerified: false, challengeMatched: false }
+    }
+    targetChannelId = dmId
+  }
   const send = await fetchJsonWithDeadline(
     fetchFn,
-    `${base}/channels/${encodeURIComponent(cfg.channelId)}/messages`,
+    `${base}/channels/${encodeURIComponent(targetChannelId)}/messages`,
     { method: 'POST', headers, body: JSON.stringify({ content: `[conductable E04-channels] Reply to this message with "${opts.challenge}".` }) },
     deadline,
   )
   if (send.timedOut || !send.ok || !send.json?.id) {
-    return { status: 'FAILED', reason: send.timedOut ? 'discord sendMessage timed out' : `discord sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, reason: send.timedOut ? 'discord sendMessage timed out' : `discord sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
   }
   const promptMessageId = String(send.json.id)
   while (Date.now() <= deadline) {
     const list = await fetchJsonWithDeadline(
       fetchFn,
-      `${base}/channels/${encodeURIComponent(cfg.channelId)}/messages?after=${encodeURIComponent(promptMessageId)}&limit=10`,
+      `${base}/channels/${encodeURIComponent(targetChannelId)}/messages?after=${encodeURIComponent(promptMessageId)}&limit=10`,
       { headers },
       deadline,
     )
@@ -369,32 +399,34 @@ async function runDiscordProbe(cfg, opts) {
     const msgs = Array.isArray(list.json) ? list.json : []
     for (const m of msgs) {
       if (!m?.author || m.author.bot) continue
+      if (mode === 'dm' && m.guild_id) continue
       if (String(m.message_reference?.message_id ?? '') !== promptMessageId) continue
       if (!textMatchesChallenge(m.content, opts.challenge)) continue
       const candidateRef = `discord:${cfg.appId}:${String(m.author.id ?? '')}`
       if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-        return { status: 'OBSERVED', promptMessageId, replyMessageId: String(m.id), senderBindingVerified: true, challengeMatched: true }
+        return { status: 'OBSERVED', mode, promptMessageId, replyMessageId: String(m.id), senderBindingVerified: true, challengeMatched: true }
       }
     }
     const rem = deadline - Date.now()
     if (rem <= 0) break
     await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)))
   }
-  return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Discord human reply to prompt', senderBindingVerified: false, challengeMatched: false }
+  return { status: 'FAILED', mode, promptMessageId, reason: 'timed out waiting for registered Discord human reply to prompt', senderBindingVerified: false, challengeMatched: false }
 }
 
-async function runFeishuProbe(cfg, opts, secretBag) {
+export async function runFeishuProbe(cfg, opts, secretBag) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const WsCtor = opts.wsImpl ?? globalThis.WebSocket
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  const mode = isNonBlankString(cfg.groupChatId) ? 'group' : 'dm'
   const domain = cfg.domain === 'lark' ? 'lark' : 'feishu'
   const base = (opts.feishuBaseUrl ?? FEISHU_DOMAINS[domain]).replace(/\/+$/, '')
   const expectedRef = `feishu:${cfg.appId}:${cfg.expectedHumanOpenId}`
   if (!parseChannelEndpointRef(expectedRef)) {
-    return { status: 'FAILED', reason: 'configured feishu expectedHumanOpenId is not canonical', senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, reason: 'configured feishu expectedHumanOpenId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
   if (typeof WsCtor !== 'function') {
-    return { status: 'FAILED', reason: 'WebSocket implementation is unavailable for Feishu long-connection', senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, reason: 'WebSocket implementation is unavailable for Feishu long-connection', senderBindingVerified: false, challengeMatched: false }
   }
 
   let tenantToken = ''
@@ -408,13 +440,13 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       deadline,
     )
     if (tok.timedOut || !tok.ok || tok.json?.code !== 0 || !isNonBlankString(tok.json?.tenant_access_token)) {
-      return { status: 'FAILED', reason: tok.timedOut ? 'feishu token timed out' : `feishu tenant_access_token failed (HTTP ${tok.status})`, senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, reason: tok.timedOut ? 'feishu token timed out' : `feishu tenant_access_token failed (HTTP ${tok.status})`, senderBindingVerified: false, challengeMatched: false }
     }
     tenantToken = tok.json.tenant_access_token
     secretBag.push({ label: 'feishuTenantAccessToken', value: tenantToken })
 
     // Use Feishu long-connection (WebSocket) for im.message.receive_v1 so only minimal ADR-0013 §A.2
-    // scopes (im:message:send_as_bot + im:message.group_at_msg:readonly) are required—no chat history scope.
+    // scopes (im:message:send_as_bot + p2p_msg:readonly / group_at_msg:readonly) are required—no chat history scope.
     const wsEp = await fetchJsonWithDeadline(
       fetchFn,
       `${base}/callback/ws/endpoint`,
@@ -423,7 +455,7 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     )
     const wsUrl = wsEp.json?.data?.URL
     if (wsEp.timedOut || !wsEp.ok || wsEp.json?.code !== 0 || !isNonBlankString(wsUrl)) {
-      return { status: 'FAILED', reason: wsEp.timedOut ? 'feishu ws endpoint timed out' : `feishu ws endpoint failed (HTTP ${wsEp.status})`, senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, reason: wsEp.timedOut ? 'feishu ws endpoint timed out' : `feishu ws endpoint failed (HTTP ${wsEp.status})`, senderBindingVerified: false, challengeMatched: false }
     }
     let serviceId = 0
     try {
@@ -432,10 +464,11 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       const ticket = parsedWsUrl.searchParams.get('ticket')
       if (isNonBlankString(ticket)) secretBag.push({ label: 'feishuWsTicket', value: ticket })
     } catch {
-      return { status: 'FAILED', reason: 'feishu ws endpoint returned invalid URL', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, reason: 'feishu ws endpoint returned invalid URL', senderBindingVerified: false, challengeMatched: false }
     }
 
     let promptMessageId = ''
+    let p2pChatId = ''
     const bufferedEvents = []
     const chunkCache = new Map()
     let resolveMatch = null
@@ -450,7 +483,13 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       const msg = ev?.message
       if (!ev || !msg) return false
       if (ev.sender?.sender_type !== 'user') return false
-      if (msg.chat_id !== cfg.groupChatId) return false
+      if (mode === 'dm') {
+        if (msg.chat_type !== 'p2p') return false
+        if (p2pChatId && msg.chat_id !== p2pChatId) return false
+      } else {
+        if (msg.chat_type === 'p2p') return false
+        if (msg.chat_id !== cfg.groupChatId) return false
+      }
       if (!isNonBlankString(msg.message_id) || msg.message_id === promptMessageId) return false
       const replyTarget = msg.parent_id ?? msg.root_id
       if (replyTarget !== promptMessageId) return false
@@ -464,13 +503,15 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       }
       const text = typeof parsedContent?.text === 'string' ? parsedContent.text : ''
       if (!textMatchesChallenge(text, opts.challenge)) return false
-      const mentions = Array.isArray(msg.mentions) ? msg.mentions : []
-      const hasMentionEvidence = mentions.some((m) => isNonBlankString(m?.key) && text.includes(m.key))
-      if (!hasMentionEvidence) return false
+      if (mode === 'group') {
+        const mentions = Array.isArray(msg.mentions) ? msg.mentions : []
+        const hasMentionEvidence = mentions.some((m) => isNonBlankString(m?.key) && text.includes(m.key))
+        if (!hasMentionEvidence) return false
+      }
       const senderOpenId = ev.sender?.sender_id?.open_id ?? ''
       const candidateRef = `feishu:${cfg.appId}:${String(senderOpenId)}`
       if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-        resolveMatch({ status: 'OBSERVED', promptMessageId, replyMessageId: msg.message_id, senderBindingVerified: true, challengeMatched: true })
+        resolveMatch({ status: 'OBSERVED', mode, promptMessageId, replyMessageId: msg.message_id, senderBindingVerified: true, challengeMatched: true })
         return true
       }
       return false
@@ -495,7 +536,7 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       ws.addEventListener('close', onFail, { once: true })
     })
     if (!opened) {
-      return { status: 'FAILED', reason: 'feishu long-connection WebSocket failed to open before deadline', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, reason: 'feishu long-connection WebSocket failed to open before deadline', senderBindingVerified: false, challengeMatched: false }
     }
 
     const pingSec = Number(wsEp.json?.data?.ClientConfig?.PingInterval ?? 120)
@@ -561,23 +602,32 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     })
 
     const headers = { authorization: `Bearer ${tenantToken}`, 'content-type': 'application/json' }
+    const receiveIdType = mode === 'group' ? 'chat_id' : 'open_id'
+    const receiveId = mode === 'group' ? cfg.groupChatId : cfg.expectedHumanOpenId
+    const promptText =
+      mode === 'group'
+        ? `[conductable E04-feishu] Reply to this message and @mention this bot with "${opts.challenge}".`
+        : `[conductable E04-feishu] Reply to this message with "${opts.challenge}".`
     const send = await fetchJsonWithDeadline(
       fetchFn,
-      `${base}/open-apis/im/v1/messages?receive_id_type=chat_id`,
+      `${base}/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`,
       {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          receive_id: cfg.groupChatId,
+          receive_id: receiveId,
           msg_type: 'text',
-          content: JSON.stringify({ text: `[conductable E04-feishu] Reply to this message and @mention this bot with "${opts.challenge}".` }),
+          content: JSON.stringify({ text: promptText }),
         }),
       },
       deadline,
     )
     promptMessageId = isNonBlankString(send.json?.data?.message_id) ? send.json.data.message_id : ''
+    if (mode === 'dm' && isNonBlankString(send.json?.data?.chat_id)) {
+      p2pChatId = send.json.data.chat_id
+    }
     if (send.timedOut || !send.ok || send.json?.code !== 0 || !promptMessageId) {
-      return { status: 'FAILED', reason: send.timedOut ? 'feishu sendMessage timed out' : `feishu sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, reason: send.timedOut ? 'feishu sendMessage timed out' : `feishu sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
     }
 
     for (const evJson of bufferedEvents) {
@@ -585,9 +635,13 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     }
     bufferedEvents.length = 0
 
+    const timeoutReason =
+      mode === 'group'
+        ? 'timed out waiting for registered Feishu human @mention reply via long-connection'
+        : 'timed out waiting for registered Feishu human DM reply via long-connection'
     const rem = deadline - Date.now()
     if (rem <= 0) {
-      return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human @mention reply via long-connection', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, promptMessageId, reason: timeoutReason, senderBindingVerified: false, challengeMatched: false }
     }
     let timeoutHandle = null
     const wsClosedPromise = new Promise((r) => {
@@ -605,9 +659,9 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     if (timeoutHandle) clearTimeout(timeoutHandle)
     if (outcome && !outcome.closed) return outcome
     if (outcome?.closed) {
-      return { status: 'FAILED', promptMessageId, reason: 'feishu long-connection closed before receiving reply', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, promptMessageId, reason: 'feishu long-connection closed before receiving reply', senderBindingVerified: false, challengeMatched: false }
     }
-    return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human @mention reply via long-connection', senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, promptMessageId, reason: timeoutReason, senderBindingVerified: false, challengeMatched: false }
   } finally {
     if (pingTimer) clearInterval(pingTimer)
     try {

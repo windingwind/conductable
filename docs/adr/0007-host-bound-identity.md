@@ -33,6 +33,12 @@ an OS sandbox and does not isolate trusted plugins or same-UID processes.
    platforms and UI resolve identity from their authenticated connection. The local owner credential is
    a random secret created on first start in the profile data directory (mode 0600). No default owner
    view and no fixed owner credential.
+   - *Amendment (2027-01-02, D326 PI-02):* `api-v1/access` adds the additive `RemoteUiCredentialV1`
+     (`kind: 'remoteUi'`, `{ ingressId, token }`), `REMOTE_UI_INGRESS_ID`, and
+     `RemoteUiIngressVerifierV1` / `createRemoteUiIngressVerifier` so `@conductable/ui` and remote
+     clients authenticate through `AccessServiceV1.authenticate` into a `BoundClientV1` with the same
+     organization-backed authority and immediate binding-invalidation semantics as channels and
+     agent-tools, rather than maintaining a parallel principal model.
 4. **Organization absent** (owner decision D300(d); internal record). No service falls back to "any identity": only the local owner credential
    authenticates; external ingress (agent tools, channels) returns `UNAVAILABLE`.
 5. **Checked on every use.** Every query, command and subscription checks authority and binding
