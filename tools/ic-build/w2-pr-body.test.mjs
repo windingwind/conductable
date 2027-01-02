@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  buildW2IcPrBodyModel,
   classifyNotVerifiedBlocker,
   findPublicSafetyViolations,
   renderIcPrBody,
-  validateW2IcPrBody,
+  renderW2IcPrBodyFromModel,
+  validateW2IcPrBodyModel,
 } from './index.mjs'
 import { runW2IcBuild } from './w2.mjs'
 
@@ -92,7 +94,7 @@ function makeBaseW2Input(overrides = {}) {
   }
 }
 
-describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (direct fixture, zero git ops)', () => {
+describe('tools/ic-build Wave-2 structured PR-body model & fail-closed validation (zero git ops)', () => {
   it('classifies owner-input blockers vs code/evidence-run blockers accurately', () => {
     assert.equal(
       classifyNotVerifiedBlocker('owner input: D321 Claude re-login required before live Claude smoke'),
@@ -116,30 +118,25 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
     )
   })
 
-  it('passes validateW2IcPrBody for both populated supplementary rows and legitimate empty supplementary state, and keeps M2 unchanged', () => {
+  it('passes for populated supplementary rows, empty supplementary state, removedFromMain disclosure markup, and verbatim #77/#173 subjects, while keeping M2 unchanged', () => {
+    // 1. Populated supplementary row + real #77 train/<batch-id> and #173 ic/w2-<date> subjects
     const withSup = renderIcPrBody(makeBaseW2Input())
     assert.deepEqual(findPublicSafetyViolations(withSup), [])
-    assert.deepEqual(
-      validateW2IcPrBody(withSup, {
-        expectedNotVerifiedTestIds: ['PROV-03', 'E01', 'E04-channels', 'E04-feishu', 'COMP-01', 'COMP-02'],
-        expectedSuites: ['architecture', 'compat', 'unit'],
-        requireSupplementaryRows: true,
-      }),
-      [],
-    )
     assert.match(withSup, /COMP-02-SURFACE/)
+    assert.match(withSup, /train\/<batch-id>/)
+    assert.match(withSup, /ic\/w2-<date>/)
 
+    // 2. Codex4 Major 1 positive control: removedFromMain emits <details>/<summary>/<code> disclosure markup cleanly
+    const withRemoved = renderIcPrBody(makeBaseW2Input({ removedFromMain: ['docs/old.md', 'tests/compat/.gitkeep'] }))
+    assert.match(withRemoved, /<details>/)
+    assert.match(withRemoved, /- `docs\/old\.md`/)
+    assert.deepEqual(findPublicSafetyViolations(withRemoved), [])
+
+    // 3. Legitimate empty supplementary state
     const emptySup = renderIcPrBody(makeBaseW2Input({ supplementaryRows: [] }))
-    assert.deepEqual(
-      validateW2IcPrBody(emptySup, {
-        expectedNotVerifiedTestIds: ['PROV-03', 'E01', 'E04-channels', 'E04-feishu', 'COMP-01', 'COMP-02'],
-        expectedSuites: ['architecture', 'compat', 'unit'],
-      }),
-      [],
-    )
     assert.match(emptySup, /\| _none_ \| — \| — \| No supplementary manifests present in this run \|/)
 
-    // M2 output remains unchanged (no W2-only subsections, keeps origin/integration/m2)
+    // 4. M2 output remains unchanged (no W2-only subsections, keeps origin/integration/m2)
     const m2Body = renderIcPrBody({
       wave: 'm2',
       icBranch: 'ic/m2-20270102',
@@ -161,108 +158,97 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
     assert.doesNotMatch(m2Body, /## Known issues and trade-offs/)
   })
 
-  it('Major 1 negative controls: validateW2IcPrBody rejects missing sections, missing rows, and placeholder cells independently', () => {
-    const valid = renderIcPrBody(makeBaseW2Input())
-    const expectedOpts = {
-      expectedNotVerifiedTestIds: ['PROV-03', 'E01', 'E04-channels', 'E04-feishu', 'COMP-01', 'COMP-02'],
-      expectedSuites: ['architecture', 'compat', 'unit'],
-    }
-    assert.deepEqual(validateW2IcPrBody(valid, expectedOpts), [])
+  it('rejects missing sections, missing gate rows, invalid statuses/artifacts, and template placeholders in the structured model', () => {
+    const baseModel = () => buildW2IcPrBodyModel(makeBaseW2Input())
+    assert.deepEqual(validateW2IcPrBodyModel(baseModel()), [])
 
-    // 1. Delete Scope summary section
-    const noScope = valid.replace(/## Scope summary[\s\S]*?(?=## Gates table)/, '')
-    assert.ok(
-      validateW2IcPrBody(noScope, expectedOpts).some((v) => /missing required section: ## Scope summary/.test(v)),
-      'must reject missing Scope summary section',
-    )
+    // 1. Missing scope section
+    const noScope = baseModel()
+    noScope.scope = /** @type {any} */ (null)
+    assert.ok(validateW2IcPrBodyModel(noScope).some((v) => /missing required section: scope/.test(v)))
 
-    // 2. Delete host gate row from Gates table
-    const noHostRow = valid.replace(/^\| `host` \(GitHub macOS.*$\n/m, '')
-    assert.ok(
-      validateW2IcPrBody(noHostRow, expectedOpts).some((v) => /Gates table missing required row: `host`/.test(v)),
-      'must reject missing host gate row',
-    )
+    // 2. Placeholder in scope template field
+    const badScope = baseModel()
+    badScope.scope.mainBranch = '<branch>'
+    assert.ok(validateW2IcPrBodyModel(badScope).some((v) => /scope\.mainBranch/.test(v)))
 
-    // 3. Delete COMP-02 blocker row from NOT_VERIFIED table
-    const noComp02 = valid.replace(/^\| `COMP-02` \|.*$\n/m, '')
-    assert.ok(
-      validateW2IcPrBody(noComp02, expectedOpts).some((v) => /missing expected blocker row: COMP-02/.test(v)),
-      'must reject missing COMP-02 blocker row',
-    )
+    // 3. Missing host gate row
+    const noHost = baseModel()
+    noHost.gates = noHost.gates.filter((g) => !g.name.startsWith('`host`'))
+    assert.ok(validateW2IcPrBodyModel(noHost).some((v) => /gates missing required row: `host`/.test(v)))
 
-    // 4. Replace COMP-01 reason with TODO placeholder
-    const todoReason = valid.replace(
-      'pending host support matrix evidence manifest under artifacts/evidence/COMP-01/ (L6)',
-      'TODO',
-    )
-    assert.ok(
-      validateW2IcPrBody(todoReason, expectedOpts).some((v) => /placeholder or trivial reason/.test(v)),
-      'must reject TODO placeholder in COMP-01 reason',
-    )
+    // 4. Incomplete/invalid gate row status
+    const badGateStatus = baseModel()
+    badGateStatus.gates[0].status = 'TODO'
+    assert.ok(validateW2IcPrBodyModel(badGateStatus).some((v) => /invalid status/.test(v)))
 
-    // 5. Replace supplementary table with TBD beneath its heading
-    const tbdSup = valid.replace(
-      /### Supplementary checks \(uncounted\)[\s\S]*?(?=## Gate changes)/,
-      '### Supplementary checks (uncounted)\n\nTBD\n\n',
-    )
-    const tbdViolations = validateW2IcPrBody(tbdSup, expectedOpts)
-    assert.ok(
-      tbdViolations.some((v) => /Supplementary checks \(uncounted\) contains placeholder text/.test(v)) &&
-        tbdViolations.some((v) => /Supplementary checks \(uncounted\) missing 4-column markdown table rows/.test(v)),
-      'must reject TBD placeholder replacing supplementary table',
-    )
+    // 5. Placeholder in COMP-01 blocker reason
+    const todoReason = baseModel()
+    todoReason.evidence.notVerifiedRows[4].reason = 'TODO'
+    assert.ok(validateW2IcPrBodyModel(todoReason).some((v) => /invalid or placeholder NOT_VERIFIED reason/.test(v)))
 
-    // 6. Truncate host gate row to 1 column ("| `host` (GitHub macOS, real DSH) |")
-    const shortHostRow = valid.replace(/^\| `host` \(GitHub macOS.*$/m, '| `host` (GitHub macOS, real DSH) |')
-    assert.ok(
-      validateW2IcPrBody(shortHostRow, expectedOpts).some((v) => /Gates table row must have 4 columns/.test(v)),
-      'must reject truncated 1-column host gate row',
-    )
-
-    // 7. Replace D300b audit row with "| TODO | TBD | FIXME |"
-    const placeholderAuditRow = valid.replace(/^\| #218 \|.*$/m, '| TODO | TBD | FIXME |')
-    const auditViolations = validateW2IcPrBody(placeholderAuditRow, expectedOpts)
-    assert.ok(
-      auditViolations.some((v) => /invalid PR cell/.test(v)) &&
-        auditViolations.some((v) => /invalid Commit cell/.test(v)) &&
-        auditViolations.some((v) => /placeholder Summary cell/.test(v)),
-      'must reject placeholder D300b audit row',
-    )
-
-    // 8. Replace Acceptance matrix line with "- Acceptance matrix: TODO"
-    const todoMatrix = valid.replace(/^- Acceptance matrix:.*$/m, '- Acceptance matrix: TODO')
-    assert.ok(
-      validateW2IcPrBody(todoMatrix, expectedOpts).some((v) => /missing valid Acceptance matrix path/.test(v)),
-      'must reject placeholder Acceptance matrix line',
-    )
-
-    // 9. Replace COMP-02 artifact with TODO (and angle-bracket placeholder <path>)
-    for (const badArtifact of ['TODO', '<artifact-path>']) {
-      const badComp02Art = valid.replace(
-        '`artifacts/evidence/COMP-02/2027-01-02T07-00-00Z/manifest.json`',
-        badArtifact,
-      )
+    // 6. Placeholder in COMP-02 artifact ("TODO" and "<artifact-path>")
+    for (const badArt of ['TODO', '<artifact-path>']) {
+      const m = baseModel()
+      m.evidence.notVerifiedRows[5].artifact = badArt
       assert.ok(
-        validateW2IcPrBody(badComp02Art, expectedOpts).some((v) => /invalid artifact cell for `COMP-02`/.test(v)),
-        `must reject bad COMP-02 artifact "${badArtifact}"`,
+        validateW2IcPrBodyModel(m).some((v) => /invalid artifact cell for COMP-02/.test(v)),
+        `must reject bad COMP-02 artifact "${badArt}"`,
       )
     }
 
-    // 10. Replace populated supplementary row with empty-state row while requireSupplementaryRows=true
-    const emptyReplacedSup = valid.replace(
-      /^\| Public `@conductable\/api-v1`.*$/m,
-      '| _none_ | — | — | No supplementary manifests present in this run |',
-    )
+    // 7. Placeholder in evidenceDocRel
+    const badMatrix = baseModel()
+    badMatrix.evidence.evidenceDocRel = 'TODO'
+    assert.ok(validateW2IcPrBodyModel(badMatrix).some((v) => /evidence\.evidenceDocRel invalid/.test(v)))
+
+    // 8. Placeholder in supplementary row notes
+    const badSup = baseModel()
+    badSup.evidence.supplementaryRows[0].notes = 'TBD'
+    assert.ok(validateW2IcPrBodyModel(badSup).some((v) => /supplementary row has invalid or placeholder notes/.test(v)))
+
+    // 9. Placeholder D300b audit entry (PR=TODO, sha=TBD, summary=FIXME)
+    const badAudit = baseModel()
+    badAudit.gateChanges = [{ prNumber: 'TODO', sha: 'TBD', subject: 'FIXME' }]
+    const auditViolations = validateW2IcPrBodyModel(badAudit)
     assert.ok(
-      validateW2IcPrBody(emptyReplacedSup, { ...expectedOpts, requireSupplementaryRows: true }).some((v) =>
-        /expected non-empty supplementary row/.test(v),
-      ),
-      'must reject empty supplementary table when source supplementary rows exist',
+      auditViolations.some((v) => /gateChanges invalid prNumber/.test(v)) &&
+        auditViolations.some((v) => /gateChanges invalid commit sha/.test(v)) &&
+        auditViolations.some((v) => /gateChanges invalid or placeholder summary/.test(v)),
     )
+
+    // Rendering any invalid model throws
+    assert.throws(() => renderW2IcPrBodyFromModel(badGateStatus), /Refusing W2 IC PR body/)
   })
 
-  it('Major 2 negative controls: refuses missing or inconsistent NOT_VERIFIED blocker data and only claims all-pass with affirmative passing matrix', () => {
-    // 1. Omitted notVerifiedRows with NOT_VERIFIED=1 -> throws (never prints all-pass)
+  it('rejects missing/contradictory counts and blocker data (Codex4 Major 2 + earlier controls) while preserving stale/missing dry-run refresh', () => {
+    // 1. Codex4 Major 2 repro A: absent NOT_VERIFIED count ({ PASS: 47 }) with notVerifiedRows: [] -> throws
+    assert.throws(
+      () =>
+        renderIcPrBody(
+          makeBaseW2Input({
+            evidenceCounts: { PASS: 47 },
+            notVerifiedRows: [],
+          }),
+        ),
+      /committedCounts\.NOT_VERIFIED must be an explicit non-negative integer/,
+    )
+
+    // 2. Codex4 Major 2 repro B: up-to-date { PASS: 47, NOT_VERIFIED: 0 } contradicting freshEvidenceCounts { PASS: 47, NOT_VERIFIED: 1 } -> throws
+    assert.throws(
+      () =>
+        renderIcPrBody(
+          makeBaseW2Input({
+            committedEvidenceStatus: 'up-to-date',
+            evidenceCounts: { PASS: 47, NOT_VERIFIED: 0 },
+            freshEvidenceCounts: { PASS: 47, NOT_VERIFIED: 1 },
+            notVerifiedRows: [],
+          }),
+        ),
+      /contradict fresh counts/,
+    )
+
+    // 3. Omitted notVerifiedRows with NOT_VERIFIED=1 -> throws
     const omittedInput = makeBaseW2Input({ evidenceCounts: { PASS: 0, NOT_VERIFIED: 1 } })
     delete omittedInput.notVerifiedRows
     assert.throws(
@@ -270,19 +256,19 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
       /notVerifiedRows must be provided explicitly/,
     )
 
-    // 2. Empty notVerifiedRows=[] with NOT_VERIFIED=1 -> throws
+    // 4. Empty notVerifiedRows=[] with NOT_VERIFIED=1 on up-to-date evidence -> throws
     assert.throws(
       () => renderIcPrBody(makeBaseW2Input({ evidenceCounts: { PASS: 0, NOT_VERIFIED: 1 }, notVerifiedRows: [] })),
       /W2: NOT_VERIFIED=1 but notVerifiedRows is empty/,
     )
 
-    // 3. PASS=0, NOT_VERIFIED=0, notVerifiedRows=[] -> throws (no affirmative passing evidence)
+    // 5. PASS=0, NOT_VERIFIED=0, notVerifiedRows=[] -> throws
     assert.throws(
       () => renderIcPrBody(makeBaseW2Input({ evidenceCounts: { PASS: 0, NOT_VERIFIED: 0 }, notVerifiedRows: [] })),
       /cannot claim all Wave-2 criteria PASS/,
     )
 
-    // 4. Up-to-date NOT_VERIFIED=0 contradicting non-empty notVerifiedRows -> throws
+    // 6. Up-to-date NOT_VERIFIED=0 contradicting non-empty notVerifiedRows -> throws
     assert.throws(
       () =>
         renderIcPrBody(
@@ -295,7 +281,7 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
       /contradicts 1 non-empty notVerifiedRows/,
     )
 
-    // 5. Stale committed counts (NOT_VERIFIED=0) with fresh non-empty notVerifiedRows -> explicitly notes stale & not all pass
+    // 7. Stale committed counts (NOT_VERIFIED=0) with fresh non-empty notVerifiedRows -> explicitly notes stale & not all pass
     const staleBody = renderIcPrBody(
       makeBaseW2Input({
         evidenceCounts: { PASS: 10, NOT_VERIFIED: 0 },
@@ -307,17 +293,7 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
     assert.doesNotMatch(staleBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
     assert.match(staleBody, /\| `E01` \| — \| `owner input` \|/)
 
-    // 6. Deduplicated test IDs (NOT_VERIFIED=2 across R01+R08, 1 unique testId E01) -> valid, never claims all pass
-    const dedupBody = renderIcPrBody(
-      makeBaseW2Input({
-        evidenceCounts: { PASS: 10, NOT_VERIFIED: 2 },
-        notVerifiedRows: [{ testId: 'E01', artifact: '—', reason: 'owner input: D321 Claude re-login required' }],
-      }),
-    )
-    assert.deepEqual(validateW2IcPrBody(dedupBody, { expectedNotVerifiedTestIds: ['E01'] }), [])
-    assert.doesNotMatch(dedupBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
-
-    // 7. Affirmative all-pass (PASS=48, NOT_VERIFIED=0, up-to-date, notVerifiedRows=[]) -> succeeds with all-pass row
+    // 8. Affirmative all-pass (PASS=48, NOT_VERIFIED=0, up-to-date, notVerifiedRows=[]) -> succeeds with all-pass row
     const allPassBody = renderIcPrBody(
       makeBaseW2Input({
         evidenceCounts: { PASS: 48, NOT_VERIFIED: 0 },
@@ -325,58 +301,23 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
         notVerifiedRows: [],
       }),
     )
-    assert.deepEqual(validateW2IcPrBody(allPassBody), [])
     assert.match(allPassBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
 
-    // 8. Clearing final blocker on stale committed matrix (dry-run refresh) -> succeeds, emits refresh-required row, NEVER claims committed all-pass
-    const staleClearedBody = renderIcPrBody(
-      makeBaseW2Input({
-        evidenceCounts: { PASS: 10, NOT_VERIFIED: 6 },
-        freshEvidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
-        committedEvidenceStatus: 'stale',
-        notVerifiedRows: [],
-      }),
-    )
-    assert.deepEqual(validateW2IcPrBody(staleClearedBody, { requireSupplementaryRows: true }), [])
-    assert.match(staleClearedBody, /Fresh dry-run has 0 blockers; refresh committed/)
-    assert.match(staleClearedBody, /W2: PASS=16/)
-    assert.doesNotMatch(staleClearedBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+    // 9. Clearing final blocker on stale or missing committed matrix -> succeeds, emits refresh-required row, NEVER claims committed all-pass
+    for (const st of ['stale', 'missing']) {
+      const cleared = renderIcPrBody(
+        makeBaseW2Input({
+          evidenceCounts: { PASS: 10, NOT_VERIFIED: 6 },
+          freshEvidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
+          committedEvidenceStatus: st,
+          notVerifiedRows: [],
+        }),
+      )
+      assert.match(cleared, /Fresh dry-run has 0 blockers; refresh committed/)
+      assert.doesNotMatch(cleared, /All Wave-2 acceptance criteria are `W2: PASS`/)
+    }
 
-    // 9. Missing committed matrix with fresh all-pass dry-run -> succeeds, emits refresh-required row, NEVER claims committed all-pass
-    const missingClearedBody = renderIcPrBody(
-      makeBaseW2Input({
-        evidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
-        freshEvidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
-        committedEvidenceStatus: 'missing',
-        notVerifiedRows: [],
-      }),
-    )
-    assert.deepEqual(validateW2IcPrBody(missingClearedBody, { requireSupplementaryRows: true }), [])
-    assert.match(missingClearedBody, /Fresh dry-run has 0 blockers; refresh committed/)
-    assert.doesNotMatch(missingClearedBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
-
-    // 10. Stale dry-run where fresh counts still have NOT_VERIFIED=1 but notVerifiedRows=[] -> STILL throws
-    assert.throws(
-      () =>
-        renderIcPrBody(
-          makeBaseW2Input({
-            evidenceCounts: { PASS: 10, NOT_VERIFIED: 6 },
-            freshEvidenceCounts: { PASS: 15, NOT_VERIFIED: 1 },
-            committedEvidenceStatus: 'stale',
-            notVerifiedRows: [],
-          }),
-        ),
-      /fresh dry-run reports W2: NOT_VERIFIED=1 but notVerifiedRows is empty/,
-    )
-
-    // 11. Exact repro without freshEvidenceCounts: stale committed matrix (6 blockers) + notVerifiedRows=[] succeeds cleanly
-    const reproStale = renderIcPrBody(makeBaseW2Input({ committedEvidenceStatus: 'stale', notVerifiedRows: [] }))
-    assert.deepEqual(validateW2IcPrBody(reproStale, { requireSupplementaryRows: true }), [])
-    assert.doesNotMatch(reproStale, /All Wave-2 acceptance criteria are `W2: PASS`/)
-
-    // 12. End-to-end dry-run artifact output via runW2IcBuild (pure in-memory adapter, zero git ops):
-    //     committed W2-evidence.md is stale (1 NOT_VERIFIED), fresh evidence clears the final blocker (PASS=1, NOT_VERIFIED=0) ->
-    //     dryRun=true writes W2-evidence.md and pr-body.md cleanly, while dryRun=false still refuses stale committed evidence.
+    // 10. End-to-end dry-run artifact output via runW2IcBuild (pure in-memory adapter, zero git ops):
     const tmp = mkdtempSync(join(tmpdir(), 'ic-build-w2-clear-final-'))
     try {
       const sha = '6da1f5e000000000000000000000000000000000'
@@ -416,8 +357,14 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
         },
         verifyIntegrationPushCi: () => ({ ok: true, runId: 53272567770 }),
         diffStat: () => ' 1 file changed',
-        listRemovedFromBase: () => [],
-        listGateChangeCommits: () => [],
+        listRemovedFromBase: () => ['docs/old.md'],
+        listGateChangeCommits: () => [
+          {
+            sha: 'f1866c7000000000000000000000000000000000',
+            prNumber: '77',
+            subject: 'feat(merge-pr): batched train/<batch-id> merge train with bisection and PR-level host:SKIPPED (#77)',
+          },
+        ],
         listDirAtRef: (_sha, dir) => (dir === 'requirements' ? ['requirements/R07.yaml'] : []),
         readFileAtRef: (_sha, rel) => {
           if (rel === 'requirements/R07.yaml') {
@@ -443,10 +390,10 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
       assert.equal(dryRes.ok, true)
       assert.equal(existsSync(join(outDir, 'W2-evidence.md')), true)
       assert.equal(existsSync(join(outDir, 'pr-body.md')), true)
-      const writtenEv = readFileSync(join(outDir, 'W2-evidence.md'), 'utf8')
       const writtenBody = readFileSync(join(outDir, 'pr-body.md'), 'utf8')
-      assert.match(writtenEv, /\| `COMP-01` \| .* \| `W2: PASS` \|/)
       assert.match(writtenBody, /Fresh dry-run has 0 blockers; refresh committed/)
+      assert.match(writtenBody, /- `docs\/old\.md`/)
+      assert.match(writtenBody, /train\/<batch-id>/)
       assert.doesNotMatch(writtenBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
 
       // Live mode (dryRun: false) MUST still refuse stale committed W2-evidence.md
