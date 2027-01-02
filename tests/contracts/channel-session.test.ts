@@ -116,6 +116,7 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
 
     const callOrder: string[] = []
     const out = makeBufferStream()
+    const pairCodeCanary = `PAIR_SESS_${randomBytes(6).toString('hex')}`
     const res = await runGuidedChannelSession({
       dshHome,
       profile: 'web',
@@ -126,15 +127,20 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
       pollIntervalMs: 5,
       stdout: out.stream,
       wsImpl: makeFakeFeishuWsCtor(challenge) as unknown as typeof WebSocket,
+      extraSecrets: [{ label: 'pairingCode', value: pairCodeCanary }],
+      pairingHandler: async () => {
+        callOrder.push('g3:pair')
+        return { status: 'OBSERVED', senderBindingVerified: true, challengeMatched: true }
+      },
       extraSteps: [
         {
-          id: 'g3-pairing-placeholder',
-          phase: 'G3',
+          id: 'g1-command-placeholder',
+          phase: 'G1',
           channel: null,
-          title: 'Pairing check',
-          instructions: () => 'Human: confirm pairing code.',
+          title: 'Command check',
+          instructions: () => 'Human: run /status.',
           run: async () => {
-            callOrder.push('g3')
+            callOrder.push('g1')
             return { status: 'OBSERVED', senderBindingVerified: true, challengeMatched: true }
           },
         },
@@ -183,11 +189,12 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
     })
 
     expect(res.exitCode).toBe(0)
-    expect(callOrder).toEqual(['telegram:send', 'telegram:poll', 'discord:dm', 'discord:send', 'discord:poll', 'feishu:token', 'feishu:send', 'g3'])
-    expect(out.read()).toContain('[Step 1/4] Telegram live reply & sender binding (dm mode)')
-    expect(out.read()).toContain('[Step 2/4] Discord live reply & sender binding (dm mode)')
-    expect(out.read()).toContain('[Step 3/4] Feishu/Lark live reply & sender binding (dm mode)')
-    expect(out.read()).toContain('[Step 4/4] Pairing check')
+    expect(callOrder).toEqual(['telegram:send', 'telegram:poll', 'discord:dm', 'discord:send', 'discord:poll', 'feishu:token', 'feishu:send', 'g3:pair', 'g1'])
+    expect(out.read()).toContain('[Step 1/5] Telegram live reply & sender binding (dm mode)')
+    expect(out.read()).toContain('[Step 2/5] Discord live reply & sender binding (dm mode)')
+    expect(out.read()).toContain('[Step 3/5] Feishu/Lark live reply & sender binding (dm mode)')
+    expect(out.read()).toContain('[Step 4/5] Channel DM /pair <code> binding')
+    expect(out.read()).toContain('[Step 5/5] Command check')
     expect(existsSync(res.manifestPath)).toBe(true)
 
     const manifest = JSON.parse(readFileSync(res.manifestPath, 'utf8')) as {
@@ -196,12 +203,13 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
       steps: Array<{ id: string; status: string }>
     }
     expect(manifest.status).toBe('NOT_VERIFIED')
-    expect(manifest.plannedPhases).toEqual({ G2: 'active', G3: 'active', G1: 'pending' })
+    expect(manifest.plannedPhases).toEqual({ G2: 'active', G3: 'active', G1: 'active' })
     expect(manifest.steps.map((s) => `${s.id}:${s.status}`)).toEqual([
       'g2-telegram-connectivity:OBSERVED',
       'g2-discord-connectivity:OBSERVED',
       'g2-feishu-connectivity:OBSERVED',
-      'g3-pairing-placeholder:OBSERVED',
+      'g3-channel-pairing:OBSERVED',
+      'g1-command-placeholder:OBSERVED',
     ])
 
     // Validate emitted manifest against tools/evidence-index scanEvidenceDir

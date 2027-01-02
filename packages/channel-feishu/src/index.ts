@@ -15,7 +15,12 @@ import {
 } from '@conductable/api-v1/access'
 import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
-import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import {
+  ORGANIZATION_SERVICE_KEY,
+  type OrganizationRegistryV1,
+  type ParticipantId,
+  type ScopeId,
+} from '@conductable/api-v1/organization'
 import { FeishuAssertionStore, type FeishuAssertionStoreOptions } from './assertions.js'
 import {
   FEISHU_DOMAIN_BASE_URLS,
@@ -87,6 +92,7 @@ export const name = 'conductable-channel-feishu'
 export const inject = {
   [ACCESS_SERVICE_KEY]: { required: false },
   [MESSAGING_SERVICE_KEY]: { required: false },
+  [ORGANIZATION_SERVICE_KEY]: { required: false },
 } as const
 
 /** Optional configuration for activating `@conductable/channel-feishu` as a Cordis plugin. */
@@ -172,6 +178,7 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
   const dbPath = resolveFeishuDbPath(ctx as unknown as FeishuProfilePathContext, config?.dbPath)
   const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
   const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
+  const organization = ctx.get(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1 | undefined
   const appId = config?.appId ?? 'cli_unconfigured'
   const apiClient =
     config?.apiClient ??
@@ -196,6 +203,7 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
     dbPath,
     apiClient,
     ...(access ? { access } : {}),
+    ...(organization ? { organization } : {}),
     ...(config?.mode !== undefined ? { mode: config.mode } : {}),
     ...(config?.ingressId !== undefined ? { ingressId: config.ingressId } : {}),
     ...(config?.encryptKey !== undefined ? { encryptKey: config.encryptKey } : {}),
@@ -215,6 +223,19 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
     }
     if (messaging) {
       disposers.push(messaging.register('endpoint', runtime.transport))
+    }
+    if (typeof ctx.inject === 'function') {
+      ctx.inject([ORGANIZATION_SERVICE_KEY], (subCtx) => {
+        const org = subCtx.get(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1
+        runtime.setOrganization(org)
+        const disposePair = org.registerPairingIngress?.('feishu', runtime.ingressVerifier)
+        subCtx.effect(() => () => {
+          disposePair?.()
+          runtime.setOrganization(undefined)
+        })
+      })
+    } else if (organization?.registerPairingIngress) {
+      disposers.push(organization.registerPairingIngress('feishu', runtime.ingressVerifier))
     }
     if (config?.inboundSource) {
       const stopSource = config.inboundSource.start({

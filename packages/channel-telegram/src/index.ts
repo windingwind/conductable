@@ -14,7 +14,12 @@ import {
 } from '@conductable/api-v1/access'
 import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
-import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import {
+  ORGANIZATION_SERVICE_KEY,
+  type OrganizationRegistryV1,
+  type ParticipantId,
+  type ScopeId,
+} from '@conductable/api-v1/organization'
 import {
   TelegramAssertionStore,
   type TelegramAssertionStoreOptions,
@@ -60,6 +65,7 @@ export const name = 'conductable-channel-telegram'
 export const inject = {
   [ACCESS_SERVICE_KEY]: { required: false },
   [MESSAGING_SERVICE_KEY]: { required: false },
+  [ORGANIZATION_SERVICE_KEY]: { required: false },
 } as const
 
 /** Optional configuration for activating `@conductable/channel-telegram` as a Cordis plugin. */
@@ -113,6 +119,7 @@ export function apply(ctx: Context, config?: TelegramPluginConfig): void {
   const dbPath = resolveTelegramDbPath(ctx as unknown as TelegramProfilePathContext, config?.dbPath)
   const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
   const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
+  const organization = ctx.get(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1 | undefined
   const botId = config?.botId ?? 'default'
   const apiClient =
     config?.apiClient ??
@@ -129,6 +136,7 @@ export function apply(ctx: Context, config?: TelegramPluginConfig): void {
     dbPath,
     apiClient,
     ...(access ? { access } : {}),
+    ...(organization ? { organization } : {}),
     ...(config?.ingressId !== undefined ? { ingressId: config.ingressId } : {}),
     ...(config?.webhookSecret !== undefined ? { webhookSecret: config.webhookSecret } : {}),
     ...(config?.botToken !== undefined ? { botTokenForRedaction: config.botToken } : {}),
@@ -146,6 +154,19 @@ export function apply(ctx: Context, config?: TelegramPluginConfig): void {
     }
     if (messaging) {
       disposers.push(messaging.register('endpoint', runtime.transport))
+    }
+    if (typeof ctx.inject === 'function') {
+      ctx.inject([ORGANIZATION_SERVICE_KEY], (subCtx) => {
+        const org = subCtx.get(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1
+        runtime.setOrganization(org)
+        const disposePair = org.registerPairingIngress?.('telegram', runtime.ingressVerifier)
+        subCtx.effect(() => () => {
+          disposePair?.()
+          runtime.setOrganization(undefined)
+        })
+      })
+    } else if (organization?.registerPairingIngress) {
+      disposers.push(organization.registerPairingIngress('telegram', runtime.ingressVerifier))
     }
   } catch (err) {
     for (const d of disposers.toReversed()) d()

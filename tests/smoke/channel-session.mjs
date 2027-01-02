@@ -110,6 +110,20 @@ export function buildDefaultSessionSteps() {
           : 'Human: open your Feishu DM with the test bot and reply directly to the prompt message with the challenge token (or press the card button when prompted in later phases).',
       run: (ctx) => runFeishuProbe(ctx.credentials.feishu, ctx.probeOpts, ctx.secretBag),
     },
+    {
+      id: 'g3-channel-pairing',
+      phase: 'G3',
+      channel: null,
+      title: 'Channel DM /pair <code> binding',
+      instructions: () =>
+        'Human: send "/pair <code>" in a direct message (DM) to the bot (never in a group; never paste the code into agent chat).',
+      run: async (ctx) => {
+        if (typeof ctx.pairingHandler !== 'function') {
+          return { status: 'NOT_VERIFIED', reason: 'live pairing handler not attached', senderBindingVerified: false, challengeMatched: false }
+        }
+        return ctx.pairingHandler(ctx)
+      },
+    },
   ]
 }
 
@@ -162,7 +176,7 @@ export async function runGuidedChannelSession(options = {}) {
   const steps = [...buildDefaultSessionSteps(), ...(options.extraSteps ?? [])]
   const plannedPhases = {
     G2: 'active',
-    G3: steps.some((s) => s.phase === 'G3') ? 'active' : 'pending',
+    G3: typeof options.pairingHandler === 'function' || steps.some((s) => s.phase === 'G3' && s.id !== 'g3-channel-pairing') ? 'active' : 'pending',
     G1: steps.some((s) => s.phase === 'G1') ? 'active' : 'pending',
   }
 
@@ -186,6 +200,11 @@ export async function runGuidedChannelSession(options = {}) {
   }
 
   const secretBag = collectSecrets(loaded)
+  if (Array.isArray(options.extraSecrets)) {
+    for (const s of options.extraSecrets) {
+      if (s && isNonBlank(s.label) && isNonBlank(s.value)) secretBag.push({ label: s.label, value: s.value })
+    }
+  }
   const stepResults = []
   const probeOpts = {
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -228,7 +247,7 @@ export async function runGuidedChannelSession(options = {}) {
     emit(`  -> ${step.instructions(mode)}\n`)
     let res
     try {
-      res = await step.run({ credentials: loaded, mode, probeOpts, secretBag, emit })
+      res = await step.run({ credentials: loaded, mode, probeOpts, secretBag, emit, pairingHandler: options.pairingHandler })
     } catch {
       res = { status: 'FAILED', mode, reason: 'step execution error', senderBindingVerified: false, challengeMatched: false }
     }

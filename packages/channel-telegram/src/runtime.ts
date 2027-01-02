@@ -27,10 +27,19 @@ import type {
   MessageRecordV1,
   OutboundDeliveryV1,
 } from '@conductable/api-v1/messaging'
-import type { EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type { EndpointRef, OrganizationRegistryV1, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import { TelegramAssertionStore } from './assertions.js'
 import type { TelegramApiClient } from './client.js'
 import { buildTelegramEndpointRef } from './endpoint-ref.js'
+import {
+  GENERIC_PAIRING_DM_ONLY_NOTICE,
+  GENERIC_PAIRING_FAILURE_NOTICE,
+  GENERIC_PAIRING_SUCCESS_NOTICE,
+  PairingRateLimiter,
+  parseTelegramPairingCommand,
+  scrubTelegramPairingText,
+  type PairingRateLimitOptions,
+} from './pairing.js'
 import { redactTelegramSecrets } from './redact.js'
 import { TelegramChannelStore } from './store.js'
 
@@ -88,6 +97,7 @@ export interface TelegramDecisionCallbackInput {
 /** Result returned by `TelegramChannelRuntime.handleInboundUpdate`. */
 export type TelegramInboundOutcome =
   | { readonly kind: 'dispatched'; readonly requestId: string }
+  | { readonly kind: 'paired'; readonly requestId: string; readonly externalNotice: string }
   | { readonly kind: 'duplicate'; readonly eventId: string }
   | {
       readonly kind: 'rejected'
@@ -102,6 +112,8 @@ export interface TelegramChannelRuntimeOptions {
   readonly dbPath: string
   readonly apiClient: TelegramApiClient
   readonly access?: AccessServiceV1
+  readonly organization?: OrganizationRegistryV1
+  readonly pairingRateLimit?: PairingRateLimitOptions
   readonly ingressId?: IngressId
   readonly webhookSecret?: string
   /** Optional bot token value registered solely for redaction scrubbing in errors/receipts/SQLite. */
@@ -121,6 +133,7 @@ export interface TelegramChannelRuntime {
   readonly ingressId: IngressId
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setOrganization(organization: OrganizationRegistryV1 | undefined): void
   handleInboundUpdate(update: TelegramInboundUpdate, meta?: TelegramInboundMeta): Promise<TelegramInboundOutcome>
   getLastUpdateId(): number | undefined
   dispose(): void
@@ -198,6 +211,8 @@ export function createTelegramChannelRuntime(
     ...(options.webhookSecret ? [options.webhookSecret] : []),
   ]
   const scrub = (text: string) => redactTelegramSecrets(text, secretsToRedact)
+  const pairingLimiter = new PairingRateLimiter(clock, options.pairingRateLimit)
+  let activeOrganization: OrganizationRegistryV1 | undefined = options.organization
   const inFlight = new Map<string, Promise<void>>()
 
   const transport: EndpointTransportV1 = {
@@ -391,6 +406,76 @@ export function createTelegramChannelRuntime(
       // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
       store.recordInboundPending(eventId, now, cursor)
 
+      // Handle DM-only owner-issued `/pair <code>` before bound-participant authentication (D325).
+      const pairCmd = !isCallback && typeof update.message?.text === 'string'
+        ? parseTelegramPairingCommand(update.message.text)
+        : undefined
+      if (pairCmd) {
+        if (update.message?.chat.type !== 'private') {
+          store.clearInboundPending(now, cursor)
+          return {
+            kind: 'rejected',
+            code: 'FORBIDDEN',
+            externalNotice: GENERIC_PAIRING_DM_ONLY_NOTICE,
+            message: 'pairing is only allowed in a direct message',
+          }
+        }
+        if (!pairingLimiter.consume(endpointRef, eventId)) {
+          store.clearInboundPending(now, cursor)
+          return {
+            kind: 'rejected',
+            code: 'FORBIDDEN',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing rate limit exceeded',
+          }
+        }
+        if (pairCmd.code.length === 0 || /\s/.test(pairCmd.code)) {
+          store.clearInboundPending(now, cursor)
+          return {
+            kind: 'rejected',
+            code: 'INVALID',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing failed',
+          }
+        }
+        if (!activeOrganization?.redeemPairingCode) {
+          return {
+            kind: 'rejected',
+            code: 'UNAVAILABLE',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing service unavailable',
+          }
+        }
+        const pairAssertion = assertions.mint(endpointRef)
+        let redeemRes
+        try {
+          redeemRes = await activeOrganization.redeemPairingCode({
+            code: pairCmd.code,
+            credential: { kind: 'channelIdentity', ingressId, assertion: pairAssertion },
+          })
+        } catch {
+          return {
+            kind: 'rejected',
+            code: 'UNAVAILABLE',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing service temporarily unavailable',
+          }
+        }
+        if (!redeemRes.ok) {
+          if (redeemRes.error.code !== 'UNAVAILABLE' && redeemRes.error.code !== 'IN_DOUBT') {
+            store.clearInboundPending(now, cursor)
+          }
+          return {
+            kind: 'rejected',
+            code: redeemRes.error.code,
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: scrubTelegramPairingText(redeemRes.error.message, secretsToRedact, pairCmd.code),
+          }
+        }
+        store.recordInboundSuccess(eventId, requestId, now, cursor)
+        return { kind: 'paired', requestId, externalNotice: GENERIC_PAIRING_SUCCESS_NOTICE }
+      }
+
       if (!options.access) {
         return {
           kind: 'rejected',
@@ -528,12 +613,16 @@ export function createTelegramChannelRuntime(
     ingressId,
     ingressVerifier,
     transport,
+    setOrganization(next: OrganizationRegistryV1 | undefined): void {
+      activeOrganization = next
+    },
     handleInboundUpdate,
     getLastUpdateId(): number | undefined {
       const val = store.getCursor('last_update_id')
       return val === undefined ? undefined : Number(val)
     },
     dispose(): void {
+      pairingLimiter.clear()
       assertions.dispose()
       store.close()
     },
