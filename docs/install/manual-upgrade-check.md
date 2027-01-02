@@ -12,10 +12,11 @@ Per owner decision `D316` (`2027-01-01`) and [ADR-0014](../adr/0014-install-upgr
   - Upgrade host target: `0.4.1-alpha.2`
   - Verify SHA-256 and vendor signature before launching (Authenticode on Windows; vendor checksum / GPG signature on Linux).
 - **Clean conductable checkout**: `git status --porcelain` is empty (`gitDirty: false`); record the 40-character commit SHA (`git rev-parse HEAD`).
-- **Two verified conductable tarball sets** (matching `scripts/test-install.mjs`):
-  - Base package set (`<base-ver>`, e.g. `0.0.0`) and candidate package set (`<candidate-ver>`, e.g. `0.0.1`), each produced by `pnpm pack:all` and verified against its `SHA256SUMS`. Record the exact tarball SHA-256s per [ADR-0014 §4b](../adr/0014-install-upgrade-packaged-desktop.md).
+- **Two verified conductable tarball sets**:
+  - Base package set (`<base-ver>`, e.g. `0.0.0`), produced from the base checkout via `pnpm pack:all` (`scripts/pack-all.mjs` packs the checkout's existing package versions) and verified against its `SHA256SUMS`.
+  - Candidate package set (`<candidate-ver>`, e.g. `0.0.1`), produced either by running `pnpm pack:all` on the candidate release checkout, or — for a single-commit rehearsal matching `scripts/test-install.mjs:152-168` — by rewriting the base tarball closure from `<base-ver>` to `<candidate-ver>` and recording the per-package SHA-256 hashes of the generated set. Record the exact base and candidate tarball SHA-256s per [ADR-0014 §4b](../adr/0014-install-upgrade-packaged-desktop.md).
   - Serve both versions over a disposable loopback registry (`@conductable:registry=http://127.0.0.1:<port>`).
-- **Retained frozen RC consumer (`E07`)**: when verifying `E07`, obtain the retained frozen COMP-01 RC consumer tarball (`@conductable/e07-frozen-rc-consumer`) and its pinned `dist/consumer.js` SHA-256 digest. If omitted, set `frozenRcConsumerUnmodified: false` and leave `E07` `NOT_VERIFIED`.
+- **Retained frozen RC consumer (`E07`)**: when verifying `E07`, obtain the retained frozen COMP-01 RC consumer tarball (`@conductable/e07-frozen-rc-consumer`) and its pinned `dist/consumer.js` SHA-256 digest. Note that the wrapper plugin (`scripts/lib/install-e07-rc.mjs:186-189`) returns early unless `CONDUCTABLE_E07_RC_PROBE_OUT`, `CONDUCTABLE_E07_RC_PROBE_NONCE`, and `CONDUCTABLE_E07_RC_PROFILE_DIR` are set in the Desktop launch environment. If omitted or if no fresh report is written, set `frozenRcConsumerUnmodified: false` and leave `E07` `NOT_VERIFIED`.
 
 ## 2. Step-by-Step Procedure (`0.4.1-alpha.1` → `0.4.1-alpha.2` → Rollback)
 
@@ -28,9 +29,14 @@ Per owner decision `D316` (`2027-01-01`) and [ADR-0014](../adr/0014-install-upgr
    ```
    *(When verifying `E07`, also install the retained frozen RC consumer plugin and record its `dist/consumer.js` SHA-256.)*
 3. Launch packaged DSH Desktop `0.4.1-alpha.1` directly with `--user-data-dir=<disposable-dir>` and `--profile desktop`.
+   - *(When verifying `E07`)*: set fresh per-boot environment variables before launch (`scripts/lib/install-e07-rc.mjs:186-189`):
+     - `CONDUCTABLE_E07_RC_PROBE_OUT=<disposable-dir>/e07-rc-stage1.json` (fresh file path)
+     - `CONDUCTABLE_E07_RC_PROBE_NONCE=<unique-stage1-nonce>`
+     - `CONDUCTABLE_E07_RC_PROFILE_DIR=<DSH_HOME>/profiles/desktop`
 4. **Observe (`INSTALL-01` clean install)**:
    - `dsh --profile desktop --dump-config` lists all installed `@conductable/*` plugin IDs at `<base-ver>`.
    - Packaged Desktop activates cleanly with zero fatal `startup-*.log` errors and zero unresolved Cordis service-pending warnings.
+   - *(When verifying `E07`)*: confirm the freshly written `CONDUCTABLE_E07_RC_PROBE_OUT` JSON matches `<unique-stage1-nonce>`, the pinned `dist/consumer.js` `consumerSha256`, `apiV1Version === "<base-ver>"`, and `ok === true` with the expected COMP-01 `consumerOutput`.
 
 ### Stage 2 — Seed User State, Record Patch Hash, and Snapshot Backup
 
@@ -53,17 +59,17 @@ Per owner decision `D316` (`2027-01-01`) and [ADR-0014](../adr/0014-install-upgr
      ```sh
      dsh plugin --profile desktop add @conductable/bundle@<candidate-ver>
      ```
-   - Relaunch DSH Desktop `0.4.1-alpha.1` against the same isolated `DSH_HOME` and `--user-data-dir`.
+   - Relaunch DSH Desktop `0.4.1-alpha.1` against the same isolated `DSH_HOME` and `--user-data-dir`. When verifying `E07`, set a **new** disposable `CONDUCTABLE_E07_RC_PROBE_OUT` path, a **new** `CONDUCTABLE_E07_RC_PROBE_NONCE`, and `CONDUCTABLE_E07_RC_PROFILE_DIR=<DSH_HOME>/profiles/desktop`.
    - **Observe**: installed `@conductable/bundle` version is now `<candidate-ver>`, activation succeeds with zero fatal `startup-*.log` errors, and all seeded records survive before changing the host.
    - Shut down `0.4.1-alpha.1` cleanly.
 2. **Stage 3b — Cross-host DSH Desktop upgrade (`0.4.1-alpha.1` → `0.4.1-alpha.2`)**:
-   - Launch unmodified packaged DSH Desktop `0.4.1-alpha.2` against the **same** isolated `DSH_HOME` and `--user-data-dir`.
+   - Launch unmodified packaged DSH Desktop `0.4.1-alpha.2` against the **same** isolated `DSH_HOME` and `--user-data-dir`. When verifying `E07`, set another **new** disposable `CONDUCTABLE_E07_RC_PROBE_OUT` path, a **new** `CONDUCTABLE_E07_RC_PROBE_NONCE`, and `CONDUCTABLE_E07_RC_PROFILE_DIR=<DSH_HOME>/profiles/desktop`.
    - **Observe (`INSTALL-01` / `E07` upgrade)**:
      - Clean activation on `0.4.1-alpha.2` with zero fatal `startup-*.log` errors.
      - Operator patch/config SHA-256 matches Stage 2 **byte-for-byte**.
      - Seeded session bindings, organization template history, user-edited participant name, and durable messages are intact.
      - Any pre-upgrade volatile native request is expired/rejected on replay, never resurrected.
-     - *(When verifying `E07`)*: confirm the retained RC consumer's `dist/consumer.js` SHA-256 is unchanged (zero recompilation) and confirm fresh activation against the upgraded `@conductable/api-v1@<candidate-ver>` returns the expected COMP-01 contract output.
+     - *(When verifying `E07`, matching `scripts/test-install.mjs:510-535`)*: inspect the freshly written `CONDUCTABLE_E07_RC_PROBE_OUT` report on both Stage 3a and Stage 3b and confirm: (a) `nonce` matches that boot's `CONDUCTABLE_E07_RC_PROBE_NONCE`, (b) `consumerSha256` matches the pinned `dist/consumer.js` SHA-256 (zero recompilation), (c) `apiV1Version` equals `<candidate-ver>`, and (d) `ok === true` with the expected COMP-01 `consumerOutput`. If no fresh report with a matching nonce is produced, set `frozenRcConsumerUnmodified: false` and leave `E07` `NOT_VERIFIED`.
 
 ### Stage 4 — Backup-Restore Rollback (`0.4.1-alpha.2` / `<candidate-ver>` → `0.4.1-alpha.1` / `<base-ver>`)
 
@@ -87,8 +93,8 @@ Per owner decision `D316` (`2027-01-01`) and [ADR-0014](../adr/0014-install-upgr
    - Attempt `dsh plugin --profile desktop add` with a negative fixture declaring `engines.dsh: ">=0.5.0"`.
    - **Observe**: DSH host rejects installation/activation naming the incompatible `engines.dsh` range without crashing the host or corrupting the profile.
 3. **Incompatible runtime `apiRange` registry refusal (`incompatibleApiRangeRefused`, separate check)**:
-   - Install an installable negative fixture (valid `engines.dsh`) whose runtime `ProviderRegistrationV1.apiRange` targets `^2.0.0` against a v1-only host.
-   - **Observe**: runtime session registry refuses registration with structured `UNSUPPORTED` while healthy plugins in the same profile keep running. (This check is recorded separately and cannot substitute for `incompatibleHostEngineRefused`.)
+   - Install `@conductable/install-neg-apirange@<base-ver>` (valid `engines.dsh`, runtime `ProviderRegistrationV1.apiRange: "^2.0.0"` against a v1-only host). Because the fixture catches the refusal internally and only writes its report when `CONDUCTABLE_NEG_APIRANGE_OUT` is set (`scripts/lib/install-neg-fixtures.mjs:353-355`), launch Desktop with a fresh disposable `CONDUCTABLE_NEG_APIRANGE_OUT=<disposable-dir>/neg-apirange-probe.json`.
+   - **Observe (matching `scripts/test-install.mjs:639-652`)**: inspect the freshly written `CONDUCTABLE_NEG_APIRANGE_OUT` JSON and confirm `activatedInHost === true`, `errorCode === "UNSUPPORTED"`, `negProviderAbsent === true` (rejected provider absent from registry), `healthyProviderRegistered === true`, and `dshProviderActive === true` (healthy providers remain active). Uninstall `@conductable/install-neg-apirange` afterward and confirm healthy plugins remain intact. If no fresh report is produced or any field fails, leave `incompatibleApiRangeRefused: false` (unverified / `FAIL`). This check is recorded separately and cannot substitute for `incompatibleHostEngineRefused`.
 
 ## 3. Recording the Result (Fields-Only Evidence JSON)
 
@@ -99,7 +105,7 @@ artifacts/evidence/INSTALL-01/<YYYYMMDDTHHMMSSZ>-<windows|linux>/manifest.json
 ```
 
 **Operator status rule (default `NOT_VERIFIED`):**
-`tools/evidence-index` and `tools/ic-build` currently validate manifest structure, commit match, clean-tree (`gitDirty === false`), and `mode === "real"`, but do **not** yet automatically enforce `operatorAttestation` or per-check `actual.*` booleans (automated enforcement in `tools/ic-build` is tracked separately). Therefore, **the operator must set `status` honestly before running the indexer**:
+`tools/evidence-index` and `tools/ic-build` currently validate manifest structure, commit match, clean-tree (`gitDirty === false`), and a real mode (`tools/ic-build`'s `REAL_MODES` accepts `"real"` and `"real-l3"`; manual Windows/Linux checks must record `"mode": "real"`), but do **not** yet automatically enforce `operatorAttestation` or per-check `actual.*` booleans (automated enforcement in `tools/ic-build` is tracked separately). Therefore, **the operator must set `status` honestly before running the indexer**:
 
 - Default to `"NOT_VERIFIED"` (including for any unexecuted platform).
 - Set `"FAIL"` if any stage or check failed.
