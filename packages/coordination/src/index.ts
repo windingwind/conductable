@@ -33,7 +33,11 @@ import {
   resolveCoordinationDbPath,
   type JournalMode,
 } from './infra/sqlite.js'
-import { createDecisionService, type NativeRequestVerifier } from './domain/decision-service.js'
+import {
+  createDecisionService,
+  type NativeRequestVerifier,
+  type ParticipantKindResolver,
+} from './domain/decision-service.js'
 import { SqliteDecisionRepository } from './infra/sqlite-decision-repository.js'
 import {
   registerCoordinationStage1Owner,
@@ -68,6 +72,7 @@ export interface CoordinationPluginConfig {
   readonly revokeTaskGrant?: RevokeTaskGrantFn
   readonly deliverTaskReport?: DeliverTaskReportFn
   readonly verifyNativeRequest?: NativeRequestVerifier
+  readonly resolveParticipantKind?: ParticipantKindResolver
   readonly resolveSessionClient?: (principal: AccessPrincipalV1) => SessionClientV1 | undefined
   readonly subscribeSessionEvents?: (listener: (event: RuntimeEventV1) => void) => Disposer
   readonly autoDispatchDecisionApply?: boolean
@@ -97,6 +102,60 @@ function resolveDecisionDbPath(taskDbPath: string, override?: string): string {
     : `${taskDbPath}-decisions.sqlite`
 }
 
+function createOrgParticipantKindResolver(ctx: Context): ParticipantKindResolver {
+  let ownerOrgPromise:
+    | Promise<
+        | {
+            query(
+              name: 'participants',
+              input: { readonly cursor?: string; readonly limit?: number },
+            ): Promise<{
+              readonly ok: boolean
+              readonly value?: {
+                readonly items: readonly { readonly id: ParticipantId; readonly kind: 'agent' | 'human' | 'service' }[]
+                readonly nextCursor?: string
+              }
+            }>
+          }
+        | undefined
+      >
+    | undefined
+
+  return async (participantId: ParticipantId) => {
+    const services = ctx as unknown as {
+      [ACCESS_SERVICE_KEY]?: AccessServiceV1 & { getOwnerSecret?: () => string }
+      get?: (key: string) => unknown
+    }
+    const access =
+      services[ACCESS_SERVICE_KEY] ??
+      (services.get?.(ACCESS_SERVICE_KEY) as (AccessServiceV1 & { getOwnerSecret?: () => string }) | undefined)
+    if (!access || typeof access.getOwnerSecret !== 'function' || typeof access.authenticate !== 'function') {
+      return undefined
+    }
+    if (!ownerOrgPromise) {
+      ownerOrgPromise = access
+        .authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+        .then((res) => (res.ok ? (res.value.organization as never) : undefined))
+        .catch(() => undefined)
+    }
+    const org = await ownerOrgPromise
+    if (!org) {
+      ownerOrgPromise = undefined
+      return undefined
+    }
+    let cursor: string | undefined
+    for (let page = 0; page < 50; page += 1) {
+      const res = await org.query('participants', cursor ? { cursor, limit: 200 } : { limit: 200 })
+      if (!res.ok || !res.value) return undefined
+      const hit = res.value.items.find((p) => p.id === participantId)
+      if (hit) return hit.kind
+      if (!res.value.nextCursor) return undefined
+      cursor = res.value.nextCursor
+    }
+    return undefined
+  }
+}
+
 /** Activates `@conductable/coordination` inside a Cordis host and registers cleanup on dispose. */
 export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   const stage1 = registerCoordinationStage1Owner(ctx, Boolean(config?.recoveryReporter))
@@ -123,8 +182,17 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   let stage5Started = false
   let decisionDispatchAllowed = false
   try {
+    const accessCheck = (
+      (ctx as unknown as { [ACCESS_SERVICE_KEY]?: { getOwnerSecret?: unknown }; get?: (k: string) => unknown })[
+        ACCESS_SERVICE_KEY
+      ] ?? (ctx as unknown as { get?: (k: string) => unknown }).get?.(ACCESS_SERVICE_KEY)
+    ) as { getOwnerSecret?: unknown } | undefined
+    const resolveParticipantKind =
+      config?.resolveParticipantKind ??
+      (typeof accessCheck?.getOwnerSecret === 'function' ? createOrgParticipantKindResolver(ctx) : undefined)
     decisionService = createDecisionService({
       repository: activeDecisionRepo,
+      ...(resolveParticipantKind ? { resolveParticipantKind } : {}),
       ...(config?.verifyNativeRequest ? { verifyNativeRequest: config.verifyNativeRequest } : {}),
       ...(config?.resolveSessionClient ? { resolveSessionClient: config.resolveSessionClient } : {}),
       ...(config?.clock ? { clock: config.clock } : {}),
@@ -284,6 +352,7 @@ export {
   type DecisionServiceHandle,
   type DecisionServiceOptions,
   type NativeRequestVerifier,
+  type ParticipantKindResolver,
 } from './domain/decision-service.js'
 export {
   deterministicApplyRequestId,
