@@ -1749,7 +1749,7 @@ process.exit(1)
           rotatedBindingFenced: true,
         },
       })
-      // DEC-03 using Codex #179 nested manifest shape
+      // DEC-03 using Codex #179 nested manifest shape + explicit cross-provider digest alignment
       writeRun(evOk, 'DEC-03', '2027-01-02T01-00-10Z', {
         mode: 'real-l3',
         command: 'pnpm test:probes tests/probes/codex/l3-codex-decisions.test.ts',
@@ -1764,6 +1764,7 @@ process.exit(1)
           staleConflict: {
             staleRevisionConflict: true,
             staleDigestConflict: true,
+            resolveRequestCallsOnConflict: 0,
             sideEffectsOnConflict: 0,
           },
           applyOnce: {
@@ -1772,6 +1773,7 @@ process.exit(1)
             resolveRequestCalls: 1,
             approvedDeliveries: 1,
           },
+          crossProviderDigestAligned: true,
         },
       })
       writeRun(evOk, 'EXT-01', '2027-01-02T01-00-11Z', {
@@ -1924,6 +1926,235 @@ process.exit(1)
       assert.match(negRes.markdown, /\| `E07` \| .* \| `W2: NOT_VERIFIED` \| companion test ID E07-compat incomplete .*frozen v1 artifact loaded unchanged/)
       assert.match(negRes.markdown, /\| `DEC-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: stale actionDigest rejected with CONFLICT/)
       assert.match(negRes.markdown, /\| `EXT-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: read-only UI projection over public @conductable\/api-v1/)
+
+      // Table-driven regression controls covering all Codex2 review findings (Majors 1-6, Minor, Follow-up)
+      const regressionCases = [
+        {
+          name: 'E01 rejects duplicate provider array ["dsh","dsh","dsh"]',
+          row: 'E01',
+          live: true,
+          actual: {
+            dshSessionCreated: true,
+            codexSessionCreated: true,
+            claudeSessionCreated: true,
+            providerReloadedOrUninstalled: true,
+            otherOwnersUnaffected: true,
+            postLifecycleTurnsCompleted: 3,
+            liveProvidersCompleted: ['dsh', 'dsh', 'dsh'],
+          },
+          reasonRe: /missing: post-lifecycle turns completed across live providers/,
+        },
+        {
+          name: 'E05 rejects crashPoints=[null]',
+          row: 'E05',
+          live: true,
+          actual: {
+            observedOrder: ['migration-backup', 'identity-grants', 'provider-register-fence', 'native-snapshot-reconcile', 'outbox', 'automation'],
+            recoveryOrderVerified: true,
+            recoveredDomains: { inbox: true, identity: true, tasks: true, decisions: true },
+            crashPoints: [null],
+            duplicateSideEffects: 0,
+            noDuplicateSideEffects: true,
+            pendingNativeApprovals: {
+              dsh: { outcome: 'expired', staleReuseBlocked: true, sideEffectsAfterRestart: 0 },
+              codex: { outcome: 'expired', decisionStatusAfterRestart: 'expired', staleReuseBlocked: true, sideEffectsAfterRestart: 0 },
+              claude: { outcome: 'correlated_resume', correlated: true, fileWrittenBeforeResume: false, fileWrittenAfterResume: true },
+            },
+          },
+          reasonRe: /missing: named crash points with zero duplicate side effects/,
+        },
+        {
+          name: 'E05 rejects expired_fail_safe Claude outcome when fileWrittenAfterResume=true',
+          row: 'E05',
+          live: true,
+          actual: {
+            observedOrder: ['migration-backup', 'identity-grants', 'provider-register-fence', 'native-snapshot-reconcile', 'outbox', 'automation'],
+            recoveryOrderVerified: true,
+            recoveredDomains: { inbox: true, identity: true, tasks: true, decisions: true },
+            crashPoints: ['before-outbox-write'],
+            duplicateSideEffects: 0,
+            noDuplicateSideEffects: true,
+            pendingNativeApprovals: {
+              dsh: { outcome: 'expired', staleReuseBlocked: true, sideEffectsAfterRestart: 0 },
+              codex: { outcome: 'expired', decisionStatusAfterRestart: 'expired', staleReuseBlocked: true, sideEffectsAfterRestart: 0 },
+              claude: { outcome: 'expired_fail_safe', correlated: true, fileWrittenBeforeResume: false, fileWrittenAfterResume: true },
+            },
+          },
+          reasonRe: /missing: pending native approvals across DSH, Codex, and Claude safely reconciled/,
+        },
+        {
+          name: 'E06 rejects subCriteria FAIL even when legacy boolean is true',
+          row: 'E06',
+          live: true,
+          actual: {
+            templateUserEditsPreserved: true,
+            subCriteria: {
+              personalDefaultZeroSetup: 'PASS',
+              teamTemplatePreviewApply: 'PASS',
+              templateReapplyIdempotent: 'PASS',
+              templateUserEditsPreserved: 'FAIL',
+              templateConflictExplicit: 'PASS',
+              thirdPartyTarballLifecycle: 'PASS',
+            },
+          },
+          reasonRe: /missing: user configuration edits preserved/,
+        },
+        {
+          name: 'E07 rejects upgradedCleanly=false even with passing E07-compat',
+          row: 'E07',
+          live: true,
+          actual: { upgradedCleanly: false },
+          extraRuns: [
+            {
+              testId: 'E07-compat',
+              actual: {
+                isRealFrozenRc: true,
+                frozenV1UnmodifiedLoaded: true,
+                v2FacadeCoexists: true,
+                sharedRegistryVerified: true,
+                sharedAuthorizationVerified: true,
+                sharedDataVerified: true,
+                v2ConsumerUnmodifiedLoaded: true,
+                incompatibleV1Refused: true,
+                incompatibleV2Refused: true,
+                noPartialRegistration: true,
+                subcriteria: {
+                  'E07-compat.frozen-v1-unchanged': 'PASS',
+                  'E07-compat.v2-facade-coexistence': 'PASS',
+                  'E07-compat.incompatible-version-refusal': 'PASS',
+                },
+              },
+            },
+          ],
+          reasonRe: /missing: live extension upgrade completed cleanly/,
+        },
+        {
+          name: 'E07 rejects E07-compat with deleted subcriteria object',
+          row: 'E07',
+          live: true,
+          actual: { upgradedCleanly: true },
+          extraRuns: [
+            {
+              testId: 'E07-compat',
+              actual: {
+                isRealFrozenRc: true,
+                frozenV1UnmodifiedLoaded: true,
+                v2FacadeCoexists: true,
+                sharedRegistryVerified: true,
+                sharedAuthorizationVerified: true,
+                sharedDataVerified: true,
+                v2ConsumerUnmodifiedLoaded: true,
+                incompatibleV1Refused: true,
+                incompatibleV2Refused: true,
+                noPartialRegistration: true,
+              },
+            },
+          ],
+          reasonRe: /companion test ID E07-compat incomplete/,
+        },
+        {
+          name: 'DEC-03 rejects approvedDeliveries=2',
+          row: 'DEC-03',
+          mode: 'real-l3',
+          actual: {
+            nativeApprovalBound: { decisionOpened: true, nativeRequestIdBound: true, actionDigestBoundAndFormatted: true, actionDigestSensitiveToArgs: true, generationBound: true },
+            staleConflict: { staleDigestConflict: true, resolveRequestCallsOnConflict: 0, sideEffectsOnConflict: 0 },
+            applyOnce: { replayIdempotent: true, resolveRequestCalls: 1, approvedDeliveries: 2 },
+            crossProviderDigestAligned: true,
+          },
+          reasonRe: /missing: exact digest approval applied/,
+        },
+        {
+          name: 'DEC-03 rejects resolveRequestCallsOnConflict=1',
+          row: 'DEC-03',
+          mode: 'real-l3',
+          actual: {
+            nativeApprovalBound: { decisionOpened: true, nativeRequestIdBound: true, actionDigestBoundAndFormatted: true, actionDigestSensitiveToArgs: true, generationBound: true },
+            staleConflict: { staleDigestConflict: true, resolveRequestCallsOnConflict: 1, sideEffectsOnConflict: 0 },
+            applyOnce: { replayIdempotent: true, resolveRequestCalls: 1, approvedDeliveries: 1 },
+            crossProviderDigestAligned: true,
+          },
+          reasonRe: /missing: stale actionDigest rejected with CONFLICT/,
+        },
+        {
+          name: 'DEC-03 rejects crossProviderDigestAligned=false',
+          row: 'DEC-03',
+          mode: 'real-l3',
+          actual: {
+            nativeApprovalBound: { decisionOpened: true, nativeRequestIdBound: true, actionDigestBoundAndFormatted: true, actionDigestSensitiveToArgs: true, generationBound: true },
+            staleConflict: { staleDigestConflict: true, resolveRequestCallsOnConflict: 0, sideEffectsOnConflict: 0 },
+            applyOnce: { replayIdempotent: true, resolveRequestCalls: 1, approvedDeliveries: 1 },
+            crossProviderDigestAligned: false,
+          },
+          reasonRe: /missing: cross-provider actionDigest alignment/,
+        },
+        {
+          name: 'DEC-01 rejects malformed nestedConductorLevels=[2]',
+          row: 'DEC-01',
+          actual: {
+            nestedConductorLevels: [2],
+            serialEscalationPreservesDecisionId: true,
+            conductorDisabledManualApproval: true,
+          },
+          reasonRe: /missing: nested DSH conductor levels/,
+        },
+        {
+          name: 'DEC-02 rejects malformed domainRoutedHumans=[2]',
+          row: 'DEC-02',
+          actual: {
+            domainRoutedHumans: [2],
+            staleRevisionConflict: true,
+            rotatedBindingFenced: true,
+          },
+          reasonRe: /missing: multiple human decision makers routed by domain/,
+        },
+        {
+          name: 'E04 rejects contradicted securityBoundaries flag',
+          row: 'E04',
+          live: true,
+          actual: {
+            nestedConductorEscalated: true,
+            twoHumansDomainRouted: true,
+            plainTextBlockedApproval: true,
+            crossDomainBlocked: true,
+            imposterBlocked: false,
+            revokedEndpointBlocked: true,
+            subCriteria: { securityBoundaries: 'PASS' },
+          },
+          reasonRe: /missing: negative security checks/,
+        },
+        {
+          name: 'EXT-01 rejects missing zeroCoreImports',
+          row: 'EXT-01',
+          actual: {
+            externalProviderVerified: true,
+            externalPolicyVerified: true,
+            zeroCoreImports: false,
+          },
+          reasonRe: /missing: zero core package modifications or internal imports/,
+        },
+      ]
+
+      for (const [idx, tc] of regressionCases.entries()) {
+        const caseDir = join(tmp, `artifacts/evidence-reg-${idx}`)
+        writeRun(
+          caseDir,
+          tc.row,
+          '2027-01-02T01-02-01Z',
+          { ...(tc.mode ? { mode: tc.mode } : {}), actual: tc.actual },
+          Boolean(tc.live),
+        )
+        for (const extra of tc.extraRuns ?? []) {
+          writeRun(caseDir, extra.testId, '2027-01-02T01-02-02Z', { command: 'pnpm test:compat', actual: extra.actual })
+        }
+        const caseRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: caseDir, candidateSha: sha })
+        const rowLine = caseRes.markdown
+          .split(/\r?\n/)
+          .find((line) => line.includes(`| \`${tc.row}\` |`))
+        assert.ok(rowLine, `${tc.name}: expected row for ${tc.row}`)
+        assert.match(rowLine, /\| `W2: NOT_VERIFIED` \|/, `${tc.name}: must render W2: NOT_VERIFIED`)
+        assert.match(rowLine, tc.reasonRe, `${tc.name}: expected matching missing reason`)
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

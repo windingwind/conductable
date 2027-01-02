@@ -37,6 +37,40 @@ import {
 const DEC03_MODES = ['deterministic', 'real', 'real-l3']
 const STRICT_REAL_ONLY_MODES = ['real']
 const SCRIPTED_MODEL_RE = /(?:^|[^a-z0-9])(probe-1|scripted|fake|mock|stub|synthetic)(?:$|[^a-z0-9])/i
+const REQUIRED_LIVE_PROVIDERS = ['dsh', 'codex', 'claude']
+
+/** @param {unknown} value @param {number} min */
+function isSafeIntAtLeast(value, min) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min
+}
+
+/** @param {unknown} value */
+function hasAllThreeProviders(value) {
+  if (!Array.isArray(value)) return false
+  const seen = new Set()
+  for (const item of value) {
+    if (typeof item !== 'string') return false
+    const norm = item.trim().toLowerCase()
+    if (!norm) return false
+    if (norm === 'dsh' || norm === 'provider-dsh' || norm.startsWith('provider-dsh:')) seen.add('dsh')
+    else if (norm === 'codex' || norm === 'provider-codex' || norm.startsWith('provider-codex:')) seen.add('codex')
+    else if (norm === 'claude' || norm === 'provider-claude' || norm.startsWith('provider-claude:')) seen.add('claude')
+  }
+  return REQUIRED_LIVE_PROVIDERS.every((p) => seen.has(p))
+}
+
+/**
+ * Evaluates a canonical `subCriteria.*` status alongside legacy/alias boolean flags while
+ * rejecting any contradiction (an explicit non-PASS status or explicit `false` boolean
+ * always fails closed and can never be masked by an alias).
+ * @param {unknown} subCriteriaVal
+ * @param {...unknown} boolAliases
+ */
+function checkBooleanOrSubcriterion(subCriteriaVal, ...boolAliases) {
+  if (subCriteriaVal !== undefined && subCriteriaVal !== 'PASS') return false
+  if (boolAliases.some((v) => v === false)) return false
+  return subCriteriaVal === 'PASS' || boolAliases.some((v) => v === true)
+}
 const EXPECTED_REC01_ORDER = [
   'migration-backup',
   'identity-grants',
@@ -543,10 +577,13 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                Number(a?.nestedConductorLevels) >= 2 ||
-                a?.nestedConductorsVerified === true ||
-                sc?.nestedConductors === 'PASS'
+              if (a?.nestedConductorLevels !== undefined && !isSafeIntAtLeast(a.nestedConductorLevels, 2)) {
+                return false
+              }
+              return checkBooleanOrSubcriterion(
+                sc?.nestedConductors,
+                a?.nestedConductorsVerified,
+                isSafeIntAtLeast(a?.nestedConductorLevels, 2) ? true : undefined,
               )
             },
           },
@@ -555,10 +592,10 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                a?.serialEscalationPreservesDecisionId === true ||
-                a?.escalatedPreservingDecisionId === true ||
-                sc?.serialEscalation === 'PASS'
+              return checkBooleanOrSubcriterion(
+                sc?.serialEscalation,
+                a?.serialEscalationPreservesDecisionId,
+                a?.escalatedPreservingDecisionId,
               )
             },
           },
@@ -567,10 +604,10 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                a?.conductorDisabledManualApproval === true ||
-                a?.manualFallbackVerified === true ||
-                sc?.conductorDisabledFallback === 'PASS'
+              return checkBooleanOrSubcriterion(
+                sc?.conductorDisabledFallback,
+                a?.conductorDisabledManualApproval,
+                a?.manualFallbackVerified,
               )
             },
           },
@@ -592,10 +629,13 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                Number(a?.domainRoutedHumans) >= 2 ||
-                a?.twoHumanDomainRoutingVerified === true ||
-                sc?.twoHumanDomainRouting === 'PASS'
+              if (a?.domainRoutedHumans !== undefined && !isSafeIntAtLeast(a.domainRoutedHumans, 2)) {
+                return false
+              }
+              return checkBooleanOrSubcriterion(
+                sc?.twoHumanDomainRouting,
+                a?.twoHumanDomainRoutingVerified,
+                isSafeIntAtLeast(a?.domainRoutedHumans, 2) ? true : undefined,
               )
             },
           },
@@ -604,10 +644,10 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                a?.staleRevisionConflict === true ||
-                a?.revisionCasVerified === true ||
-                sc?.revisionCas === 'PASS'
+              return checkBooleanOrSubcriterion(
+                sc?.revisionCas,
+                a?.staleRevisionConflict,
+                a?.revisionCasVerified,
               )
             },
           },
@@ -616,10 +656,10 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                a?.rotatedBindingFenced === true ||
-                a?.staleRotationForbidden === true ||
-                sc?.rotatedBindingFencing === 'PASS'
+              return checkBooleanOrSubcriterion(
+                sc?.rotatedBindingFencing,
+                a?.rotatedBindingFenced,
+                a?.staleRotationForbidden,
               )
             },
           },
@@ -659,11 +699,15 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.staleConflict)
-              return (
-                a?.staleDigestConflict === true ||
-                a?.staleDigestRejected === true ||
-                (sc?.staleDigestConflict === true && sc?.sideEffectsOnConflict === 0)
-              )
+              if (a?.staleDigestConflict === false || a?.staleDigestRejected === false) return false
+              if (sc) {
+                return (
+                  sc.staleDigestConflict === true &&
+                  sc.sideEffectsOnConflict === 0 &&
+                  sc.resolveRequestCallsOnConflict === 0
+                )
+              }
+              return a?.staleDigestConflict === true || a?.staleDigestRejected === true
             },
           },
           {
@@ -671,12 +715,17 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const ao = asRecord(a?.applyOnce)
+              if (a?.exactApprovalApplied === false) return false
+              if (ao) {
+                return (
+                  ao.approvedDeliveries === 1 &&
+                  ao.resolveRequestCalls === 1 &&
+                  ao.replayIdempotent === true
+                )
+              }
               return (
-                (Number(a?.bridgeAppliedCount) >= 1 && a?.fileContentMatches === true) ||
-                a?.exactApprovalApplied === true ||
-                (Number(ao?.approvedDeliveries) >= 1 &&
-                  Number(ao?.resolveRequestCalls) === 1 &&
-                  ao?.replayIdempotent === true)
+                (isSafeIntAtLeast(a?.bridgeAppliedCount, 1) && a?.fileContentMatches === true) ||
+                a?.exactApprovalApplied === true
               )
             },
           },
@@ -684,12 +733,11 @@ export const W2_ACCEPTANCE_TEST_META = {
             label: 'cross-provider actionDigest alignment (RFC 8785 canonical JSON)',
             check: (m) => {
               const a = asRecord(m.actual)
-              const nb = asRecord(a?.nativeApprovalBound)
-              return (
-                a?.crossProviderDigestAligned === true ||
-                a?.actionDigestAligned === true ||
-                (nb?.actionDigestBoundAndFormatted === true && nb?.actionDigestSensitiveToArgs === true)
-              )
+              if (!a) return false
+              if (a.crossProviderDigestAligned === false || a.actionDigestAligned === false) {
+                return false
+              }
+              return a.crossProviderDigestAligned === true || a.actionDigestAligned === true
             },
           },
         ],
@@ -710,7 +758,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return a?.externalProviderVerified === true || sc?.externalProvider === 'PASS'
+              return checkBooleanOrSubcriterion(sc?.externalProvider, a?.externalProviderVerified)
             },
           },
           {
@@ -718,7 +766,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return a?.externalPolicyVerified === true || sc?.externalPolicy === 'PASS'
+              return checkBooleanOrSubcriterion(sc?.externalPolicy, a?.externalPolicyVerified)
             },
           },
           {
@@ -726,7 +774,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return a?.zeroCoreImports === true || sc?.zeroCoreImports === 'PASS'
+              return checkBooleanOrSubcriterion(sc?.zeroCoreImports, a?.zeroCoreImports)
             },
           },
         ],
@@ -747,7 +795,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return a?.customClientVerified === true || sc?.customClient === 'PASS'
+              return checkBooleanOrSubcriterion(sc?.customClient, a?.customClientVerified)
             },
           },
           {
@@ -755,7 +803,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return a?.uiProjectionVerified === true || sc?.uiProjection === 'PASS'
+              return checkBooleanOrSubcriterion(sc?.uiProjection, a?.uiProjectionVerified)
             },
           },
           {
@@ -763,7 +811,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return a?.unauthorizedRejected === true || sc?.unauthorizedRejected === 'PASS'
+              return checkBooleanOrSubcriterion(sc?.unauthorizedRejected, a?.unauthorizedRejected)
             },
           },
         ],
@@ -811,11 +859,11 @@ export const W2_ACCEPTANCE_TEST_META = {
               const a = asRecord(m.actual)
               const turnsDone =
                 a?.postLifecycleTurnsCompleted === true ||
-                (typeof a?.postLifecycleTurnsCompleted === 'number' && a.postLifecycleTurnsCompleted >= 1)
+                isSafeIntAtLeast(a?.postLifecycleTurnsCompleted, 1)
               const providersDone =
                 a?.liveProvidersCompleted === true ||
-                (typeof a?.liveProvidersCompleted === 'number' && a.liveProvidersCompleted >= 3) ||
-                (Array.isArray(a?.liveProvidersCompleted) && a.liveProvidersCompleted.length >= 3)
+                isSafeIntAtLeast(a?.liveProvidersCompleted, 3) ||
+                hasAllThreeProviders(a?.liveProvidersCompleted)
               return turnsDone && providersDone
             },
           },
@@ -839,8 +887,7 @@ export const W2_ACCEPTANCE_TEST_META = {
               const a = asRecord(m.actual)
               return (
                 a?.allThreeHarnessesActive === true &&
-                typeof a?.distinctHarnessSenders === 'number' &&
-                a.distinctHarnessSenders >= 3
+                isSafeIntAtLeast(a?.distinctHarnessSenders, 3)
               )
             },
           },
@@ -853,8 +900,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const ringCountOk =
-                a?.ringMessagesExchanged === true ||
-                (typeof a?.ringMessagesExchanged === 'number' && a.ringMessagesExchanged >= 3)
+                a?.ringMessagesExchanged === true || isSafeIntAtLeast(a?.ringMessagesExchanged, 3)
               return (
                 a?.dshToCodexDelivered === true &&
                 a?.codexToClaudeDelivered === true &&
@@ -890,10 +936,10 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                a?.nestedConductorEscalated === true ||
-                a?.escalatedPreservingDecisionId === true ||
-                sc?.nestedConductorEscalation === 'PASS'
+              return checkBooleanOrSubcriterion(
+                sc?.nestedConductorEscalation,
+                a?.nestedConductorEscalated,
+                a?.escalatedPreservingDecisionId,
               )
             },
           },
@@ -902,10 +948,10 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                a?.twoHumansDomainRouted === true ||
-                a?.twoHumanDomainRoutingVerified === true ||
-                sc?.twoHumanDomainRouting === 'PASS'
+              return checkBooleanOrSubcriterion(
+                sc?.twoHumanDomainRouting,
+                a?.twoHumansDomainRouted,
+                a?.twoHumanDomainRoutingVerified,
               )
             },
           },
@@ -914,12 +960,19 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return (
-                (a?.plainTextBlockedApproval === true &&
-                  a?.crossDomainBlocked === true &&
-                  a?.imposterBlocked === true &&
-                  a?.revokedEndpointBlocked === true) ||
-                sc?.securityBoundaries === 'PASS'
+              const allFlagsTrue =
+                a?.plainTextBlockedApproval === true &&
+                a?.crossDomainBlocked === true &&
+                a?.imposterBlocked === true &&
+                a?.revokedEndpointBlocked === true
+              const anyFlagFalse =
+                a?.plainTextBlockedApproval === false ||
+                a?.crossDomainBlocked === false ||
+                a?.imposterBlocked === false ||
+                a?.revokedEndpointBlocked === false
+              return checkBooleanOrSubcriterion(
+                sc?.securityBoundaries,
+                anyFlagFalse ? false : allFlagsTrue ? true : undefined,
               )
             },
           },
@@ -1005,6 +1058,7 @@ export const W2_ACCEPTANCE_TEST_META = {
               return (
                 Array.isArray(a?.crashPoints) &&
                 a.crashPoints.length >= 1 &&
+                a.crashPoints.every((cp) => typeof cp === 'string' && cp.trim().length > 0) &&
                 a?.duplicateSideEffects === 0 &&
                 a?.noDuplicateSideEffects === true
               )
@@ -1028,15 +1082,17 @@ export const W2_ACCEPTANCE_TEST_META = {
                 codex?.decisionStatusAfterRestart === 'expired' &&
                 codex?.staleReuseBlocked === true &&
                 codex?.sideEffectsAfterRestart === 0
-              const claudeOk =
-                typeof claude?.outcome === 'string' &&
-                claude.outcome.trim().length > 0 &&
-                ((claude?.correlated === true &&
-                  claude?.fileWrittenBeforeResume === false &&
-                  claude?.fileWrittenAfterResume === true) ||
-                  (claude?.outcome === 'expired_fail_safe' &&
-                    claude?.fileWrittenBeforeResume === false &&
-                    claude?.fileWrittenAfterResume === false))
+              let claudeOk = false
+              if (claude?.outcome === 'correlated_resume') {
+                claudeOk =
+                  claude.correlated === true &&
+                  claude.fileWrittenBeforeResume === false &&
+                  claude.fileWrittenAfterResume === true
+              } else if (claude?.outcome === 'expired_fail_safe') {
+                claudeOk =
+                  claude.fileWrittenBeforeResume === false &&
+                  claude.fileWrittenAfterResume === false
+              }
               return dshOk && codexOk && claudeOk
             },
           },
@@ -1059,7 +1115,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return sc?.personalDefaultZeroSetup === 'PASS' || a?.personalDefaultZeroSetup === true
+              return checkBooleanOrSubcriterion(sc?.personalDefaultZeroSetup, a?.personalDefaultZeroSetup)
             },
           },
           {
@@ -1067,7 +1123,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return sc?.teamTemplatePreviewApply === 'PASS' || a?.teamTemplatePreviewApply === true
+              return checkBooleanOrSubcriterion(sc?.teamTemplatePreviewApply, a?.teamTemplatePreviewApply)
             },
           },
           {
@@ -1075,7 +1131,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return sc?.templateReapplyIdempotent === 'PASS' || a?.templateReapplyIdempotent === true
+              return checkBooleanOrSubcriterion(sc?.templateReapplyIdempotent, a?.templateReapplyIdempotent)
             },
           },
           {
@@ -1083,7 +1139,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return sc?.templateUserEditsPreserved === 'PASS' || a?.templateUserEditsPreserved === true
+              return checkBooleanOrSubcriterion(sc?.templateUserEditsPreserved, a?.templateUserEditsPreserved)
             },
           },
           {
@@ -1091,7 +1147,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return sc?.templateConflictExplicit === 'PASS' || a?.templateConflictExplicit === true
+              return checkBooleanOrSubcriterion(sc?.templateConflictExplicit, a?.templateConflictExplicit)
             },
           },
           {
@@ -1099,7 +1155,7 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return sc?.thirdPartyTarballLifecycle === 'PASS' || a?.thirdPartyTarballLifecycle === true
+              return checkBooleanOrSubcriterion(sc?.thirdPartyTarballLifecycle, a?.thirdPartyTarballLifecycle)
             },
           },
         ],
@@ -1112,6 +1168,20 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: REAL_MODES,
     requireLiveScenarioEligibility: true,
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'live extension upgrade completed cleanly',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.liveUpgrade, a?.upgradedCleanly)
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
     additionalTestIds: [
       {
         testId: 'E07-compat',
@@ -1127,7 +1197,7 @@ export const W2_ACCEPTANCE_TEST_META = {
                   return (
                     a?.isRealFrozenRc === true &&
                     a?.frozenV1UnmodifiedLoaded === true &&
-                    (sc?.['E07-compat.frozen-v1-unchanged'] ?? 'PASS') === 'PASS'
+                    sc?.['E07-compat.frozen-v1-unchanged'] === 'PASS'
                   )
                 },
               },
@@ -1142,7 +1212,7 @@ export const W2_ACCEPTANCE_TEST_META = {
                     a?.sharedAuthorizationVerified === true &&
                     a?.sharedDataVerified === true &&
                     a?.v2ConsumerUnmodifiedLoaded === true &&
-                    (sc?.['E07-compat.v2-facade-coexistence'] ?? 'PASS') === 'PASS'
+                    sc?.['E07-compat.v2-facade-coexistence'] === 'PASS'
                   )
                 },
               },
@@ -1155,7 +1225,7 @@ export const W2_ACCEPTANCE_TEST_META = {
                     a?.incompatibleV1Refused === true &&
                     a?.incompatibleV2Refused === true &&
                     a?.noPartialRegistration === true &&
-                    (sc?.['E07-compat.incompatible-version-refusal'] ?? 'PASS') === 'PASS'
+                    sc?.['E07-compat.incompatible-version-refusal'] === 'PASS'
                   )
                 },
               },
