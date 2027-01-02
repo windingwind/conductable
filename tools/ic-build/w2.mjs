@@ -336,8 +336,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:compat',
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
-    evidenceTestId: 'COMP-HOST',
-    defaultReason: 'pending host support matrix evidence manifest under artifacts/evidence/COMP-HOST/ (L6)',
+    defaultReason: 'pending host support matrix evidence manifest under artifacts/evidence/COMP-01/ (L6)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -364,13 +363,12 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:compat',
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
-    evidenceTestId: 'COMP-01',
-    defaultReason: 'awaiting frozen RC candidate tarball baseline (L8)',
+    defaultReason: 'awaiting frozen RC candidate tarball baseline under artifacts/evidence/COMP-02/ (L6/L8)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
           {
-            label: 'real frozen RC baseline with retained artifacts and matching unmodified consumer',
+            label: 'real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples (same run)',
             check: (m) => {
               const a = asRecord(m.actual)
               const e = asRecord(m.expected)
@@ -382,7 +380,8 @@ export const W2_ACCEPTANCE_TEST_META = {
                   ? a.usedRetainedFrozenArtifacts
                   : e?.usedRetainedFrozenArtifacts === true
               const consumerMatches = a?.unmodifiedConsumerMatches === true
-              return isRealFrozen && usedRetained && consumerMatches
+              const examplesRunnable = a?.frozenExamplesRunnableVerified === true
+              return isRealFrozen && usedRetained && consumerMatches && examplesRunnable
             },
           },
         ],
@@ -1198,11 +1197,57 @@ export const W2_ACCEPTANCE_TEST_META = {
       evaluateSubcriteria(
         [
           {
-            label: 'live extension upgrade completed cleanly',
+            label: 'frozen v1 extension runs unmodified (E07)',
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return checkBooleanOrSubcriterion(sc?.liveUpgrade, a?.upgradedCleanly)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.frozenV1Unmodified)
+            },
+          },
+          {
+            label: 'v1 and v2 extension coexistence (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.v1V2Coexistence)
+            },
+          },
+          {
+            label: 'incompatible API ranges refused (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.incompatibleRangeRefused)
+            },
+          },
+          {
+            label: 'upgrade preserves durable data and user patches (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.upgradePreservesDataAndPatches)
+            },
+          },
+          {
+            label: 'rollback restores previous version cleanly (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.rollbackRestoresPreviousVersion)
+            },
+          },
+          {
+            label: 'real DSH plugin install and upgrade verified (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.realDshPluginInstallUpgrade)
             },
           },
         ],
@@ -1532,14 +1577,14 @@ export function generateW2Evidence({
   const supplementaryRows = []
   /** @type {Array<{ check: string, artifact: string, status: string, notes: string }>} */
   const supplementarySummaries = []
-  const comp02Supplementary = byTestId.get('COMP-02')
+  const comp02Supplementary = byTestId.get('COMP-02-SURFACE')
   if (comp02Supplementary) {
     const supDetails = readManifestDetails(
       evidenceDir,
       join(comp02Supplementary.testId, comp02Supplementary.latestRun, 'manifest.json'),
     )
     const supCommit = supDetails?.commit || comp02Supplementary.commit
-    const supFailed = listSameCommitFailedRuns(evidenceDir, 'COMP-02', acceptedShas)
+    const supFailed = listSameCommitFailedRuns(evidenceDir, 'COMP-02-SURFACE', acceptedShas)
     const supActual = asRecord(supDetails?.actual)
     const isPackedSurface =
       supActual?.sourceMode === 'packed-tarball'

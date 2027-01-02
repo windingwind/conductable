@@ -1136,14 +1136,22 @@ process.exit(1)
         rmSync(m2MiniTmp, { recursive: true, force: true })
       }
 
-      // 2. Populate W2 manifests: COMP-HOST, COMP-03 (complete), PROV-03 (with deferResume correlated_resume),
-      //    MSG-02 (L5 + L8 companion), REC-02 (#153 backup + 3 crash points), REC-01 (startup gates), DEC-03 (digest alignment)
-      writeM('COMP-HOST', '2027-01-02T00-00-01Z', {
+      // 2. Populate W2 manifests: COMP-01 (host matrix), COMP-02 (frozen RC), COMP-02-SURFACE (supplementary),
+      //    COMP-03 (complete), PROV-03 (with deferResume correlated_resume), MSG-02, REC-02, REC-01, DEC-03
+      writeM('COMP-01', '2027-01-02T00-00-01Z', {
         actual: {
           passedCases: 15,
           dshCliChecked: true,
           detectedDshCliVersion: '0.4.1-alpha.1',
           detectedCordisVersion: '4.3.1-alpha.1',
+        },
+      })
+      writeM('COMP-02-SURFACE', '2027-01-02T00-00-01Z-surface', {
+        actual: {
+          sourceMode: 'packed-tarball',
+          browserBundleVerified: true,
+          dtsStrictBundlerVerified: true,
+          deepImportsRejected: true,
         },
       })
       writeM('COMP-03', '2027-01-02T00-00-02Z-api-range', {
@@ -1200,9 +1208,9 @@ process.exit(1)
         command: 'pnpm test:contract',
         actual: { cooldownVerified: true, hopLimitVerified: true, budgetVerified: true },
       })
-      writeM('COMP-01', '2027-01-02T00-00-01Z-frozen', {
+      writeM('COMP-02', '2027-01-02T00-00-01Z-frozen', {
         expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true, unmodifiedConsumerMatches: true },
-        actual: { unmodifiedConsumerMatches: true },
+        actual: { unmodifiedConsumerMatches: true, frozenExamplesRunnableVerified: true },
       })
       writeM('REC-01', '2027-01-02T00-00-07Z', {
         requirement: 'R08',
@@ -1313,9 +1321,11 @@ process.exit(1)
       writeFileSync(join(evDir, 'E04-feishu/2027-01-02T00-00-10Z/trace.jsonl'), '{"event":"feishu"}\n')
 
       const w2Res = generateW2Evidence({ repoRoot: tmp, evidenceDir: evDir, candidateSha: sha })
-      // All 8 newly-wired W2 IDs pass with affirmative subcriteria (incl. COMP-02 frozen RC producer shape)
-      assert.match(w2Res.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*COMP-HOST.* \| `W2: PASS` \|/)
-      assert.match(w2Res.markdown, /\| Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .*COMP-01.* \| `W2: PASS` \|/)
+      // All 8 newly-wired W2 IDs pass with affirmative subcriteria, each reading strictly from its own manifest dir
+      assert.match(w2Res.markdown, /\| Host support matrix alignment \| `COMP-01` \| .*artifacts\/evidence\/COMP-01\/.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /\| Frozen RC tarball compatibility without recompilation \| `COMP-02` \| .*artifacts\/evidence\/COMP-02\/.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /\| API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .*artifacts\/evidence\/COMP-03\/.* \| `W2: PASS` \|/)
+      assert.match(w2Res.markdown, /Public `@conductable\/api-v1` packed-tarball browser safety.*artifacts\/evidence\/COMP-02-SURFACE\/.* \| `Supplementary: PASS` \|/)
       assert.match(w2Res.markdown, /\| API-range negotiation rejects incompatible versions cleanly \| `COMP-03` \| .*COMP-03.* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Real Claude Code provider.* \| `PROV-03` \| .* \| `W2: PASS` \|/)
       assert.match(w2Res.markdown, /\| Wakeup batching.* \| `MSG-02` \| .* \| `W2: PASS` \|/)
@@ -1392,11 +1402,11 @@ process.exit(1)
         actual: { openedDecisionCount: 1, decisionBound: false, staleDigestConflict: true, bridgeAppliedCount: 1, fileContentMatches: true, crossProviderDigestAligned: true },
       })
       // (e) COMP-02 contradictory fixture: expected true but actual.usedRetainedFrozenArtifacts=false MUST stay W2: NOT_VERIFIED
-      writeW2Neg('COMP-01', '2027-01-02T00-00-24Z', {
+      writeW2Neg('COMP-02', '2027-01-02T00-00-24Z', {
         requirement: 'R07',
         mode: 'deterministic',
         expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true },
-        actual: { usedRetainedFrozenArtifacts: false, unmodifiedConsumerMatches: true },
+        actual: { usedRetainedFrozenArtifacts: false, unmodifiedConsumerMatches: true, frozenExamplesRunnableVerified: true },
       })
       // (f) REC-01 with exact order, generationFenced=false + providerOwnershipRestored=true MUST stay W2: NOT_VERIFIED
       writeW2Neg('REC-01', '2027-01-02T00-00-25Z', {
@@ -1444,7 +1454,7 @@ process.exit(1)
       assert.match(w2Neg.markdown, /\| `REC-01` \| .* \| `W2: NOT_VERIFIED` \| .*missing: generation fencing and stale-approval rejection \|/)
       assert.match(w2Neg.markdown, /\| `REC-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: pre-migration SQLite backup.*crash point 1.*crash point 2.* \|/)
       assert.match(w2Neg.markdown, /\| `DEC-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: decision bound to nativeRequestId, actionDigest, and sessionGeneration \|/)
-      assert.match(w2Neg.markdown, /\| `COMP-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: real frozen RC baseline with retained artifacts and matching unmodified consumer \|/)
+      assert.match(w2Neg.markdown, /\| `COMP-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\) \|/)
       assert.match(w2Neg.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| manifest mode "real-l3" at 389ddda is not in accepted modes \[real\] for E01 \|/)
       assert.match(w2Neg.markdown, /\| `E02` \| .* \| `W2: NOT_VERIFIED` \| live scenario eligibility failed \(ADR-0008 §6\); missing: traceFile not found on disk \|/)
 
@@ -1562,7 +1572,7 @@ process.exit(1)
       writeFileSync(join(tmp, 'requirements/R01.yaml'), 'id: R01\ntitle: "Providers"\nacceptance_tests: [E01]\n')
       writeFileSync(join(tmp, 'requirements/R03.yaml'), 'id: R03\ntitle: "Messaging"\nacceptance_tests: [E02]\n')
       writeFileSync(join(tmp, 'requirements/R05.yaml'), 'id: R05\ntitle: "Decisions"\nacceptance_tests: [DEC-01, DEC-02, DEC-03, E04]\n')
-      writeFileSync(join(tmp, 'requirements/R07.yaml'), 'id: R07\ntitle: "Extensibility"\nacceptance_tests: [EXT-01, EXT-02, E06, E07]\n')
+      writeFileSync(join(tmp, 'requirements/R07.yaml'), 'id: R07\ntitle: "Extensibility"\nacceptance_tests: [EXT-01, EXT-02, COMP-02, E06, E07]\n')
       writeFileSync(join(tmp, 'requirements/R08.yaml'), 'id: R08\ntitle: "Recovery"\nacceptance_tests: [E05]\n')
       writeFileSync(join(tmp, 'docs/assumptions.md'), '# Assumptions\n')
 
@@ -1711,7 +1721,15 @@ process.exit(1)
         },
         true,
       )
-      writeRun(evOk, 'E07', '2027-01-02T01-00-06Z', { actual: { upgradedCleanly: true } }, true)
+      const e07FullSubCriteria = {
+        frozenV1Unmodified: 'PASS',
+        v1V2Coexistence: 'PASS',
+        incompatibleRangeRefused: 'PASS',
+        upgradePreservesDataAndPatches: 'PASS',
+        rollbackRestoresPreviousVersion: 'PASS',
+        realDshPluginInstallUpgrade: 'PASS',
+      }
+      writeRun(evOk, 'E07', '2027-01-02T01-00-06Z', { actual: { subCriteria: e07FullSubCriteria } }, true)
       writeRun(evOk, 'E07-compat', '2027-01-02T01-00-07Z', {
         command: 'pnpm test:compat',
         actual: {
@@ -1881,7 +1899,7 @@ process.exit(1)
         },
         true,
       )
-      writeRun(evNeg, 'E07', '2027-01-02T01-01-05Z', { actual: { upgradedCleanly: true } }, true)
+      writeRun(evNeg, 'E07', '2027-01-02T01-01-05Z', { actual: { subCriteria: e07FullSubCriteria } }, true)
       writeRun(evNeg, 'E07-compat', '2027-01-02T01-01-06Z', {
         command: 'pnpm test:compat',
         actual: {
@@ -1997,10 +2015,15 @@ process.exit(1)
           reasonRe: /missing: user configuration edits preserved/,
         },
         {
-          name: 'E07 rejects upgradedCleanly=false even with passing E07-compat',
+          name: 'E07 rejects realDshPluginInstallUpgrade=NOT_VERIFIED even with passing E07-compat',
           row: 'E07',
           live: true,
-          actual: { upgradedCleanly: false },
+          actual: {
+            subCriteria: {
+              ...e07FullSubCriteria,
+              realDshPluginInstallUpgrade: 'NOT_VERIFIED',
+            },
+          },
           extraRuns: [
             {
               testId: 'E07-compat',
@@ -2023,13 +2046,13 @@ process.exit(1)
               },
             },
           ],
-          reasonRe: /missing: live extension upgrade completed cleanly/,
+          reasonRe: /missing: real DSH plugin install and upgrade verified \(E07\)/,
         },
         {
           name: 'E07 rejects E07-compat with deleted subcriteria object',
           row: 'E07',
           live: true,
-          actual: { upgradedCleanly: true },
+          actual: { subCriteria: e07FullSubCriteria },
           extraRuns: [
             {
               testId: 'E07-compat',
@@ -2219,19 +2242,84 @@ process.exit(1)
           },
           reasonRe: /missing: exact digest approval applied/,
         },
+        {
+          name: 'COMP-02 rejects frozenExamplesRunnableVerified=false even when real frozen RC consumer passes',
+          row: 'COMP-02',
+          actual: {
+            isRealFrozenRc: true,
+            usedRetainedFrozenArtifacts: true,
+            unmodifiedConsumerMatches: true,
+            frozenApiConsumerStatus: 'PASS',
+            frozenExamplesLoaded: true,
+            frozenExamplesRunnableVerified: false,
+          },
+          reasonRe: /missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\)/,
+        },
+        {
+          name: 'COMP-02 rejects split runs (primary retained+non-runnable, companion source-rebuilt+runnable)',
+          row: 'COMP-02',
+          actual: {
+            isRealFrozenRc: true,
+            usedRetainedFrozenArtifacts: true,
+            unmodifiedConsumerMatches: true,
+            frozenExamplesRunnableVerified: false,
+          },
+          extraRuns: [
+            {
+              testId: 'COMP-02',
+              runId: '2027-01-02T01-01-59Z-companion-rebuilt',
+              actual: {
+                isRealFrozenRc: true,
+                usedRetainedFrozenArtifacts: false,
+                unmodifiedConsumerMatches: true,
+                frozenExamplesRunnableVerified: true,
+              },
+            },
+          ],
+          reasonRe: /missing: real frozen RC baseline with retained artifacts, matching unmodified consumer, and runnable frozen examples \(same run\)/,
+        },
+        {
+          name: 'COMP-01 does not read legacy COMP-HOST manifest and COMP-02 does not read COMP-02-SURFACE',
+          row: 'COMP-02',
+          evidenceTestId: 'COMP-02-SURFACE',
+          actual: {
+            sourceMode: 'packed-tarball',
+            browserBundleVerified: true,
+            dtsStrictBundlerVerified: true,
+            deepImportsRejected: true,
+          },
+          extraRuns: [
+            {
+              testId: 'COMP-HOST',
+              runId: '2027-01-02T01-02-00Z',
+              actual: {
+                passedCases: 15,
+                dshCliChecked: true,
+                detectedDshCliVersion: '0.4.1-alpha.1',
+                detectedCordisVersion: '4.3.1-alpha.1',
+              },
+            },
+          ],
+          reasonRe: /awaiting frozen RC candidate tarball baseline under artifacts\/evidence\/COMP-02\//,
+        },
       ]
 
       for (const [idx, tc] of regressionCases.entries()) {
         const caseDir = join(tmp, `artifacts/evidence-reg-${idx}`)
         writeRun(
           caseDir,
-          tc.row,
+          tc.evidenceTestId ?? tc.row,
           '2027-01-02T01-02-01Z',
           { ...(tc.mode ? { mode: tc.mode } : {}), actual: tc.actual },
           Boolean(tc.live),
         )
         for (const extra of tc.extraRuns ?? []) {
-          writeRun(caseDir, extra.testId, '2027-01-02T01-02-02Z', { command: 'pnpm test:compat', actual: extra.actual })
+          writeRun(
+            caseDir,
+            extra.testId,
+            extra.runId ?? '2027-01-02T01-02-02Z',
+            { command: 'pnpm test:compat', actual: extra.actual },
+          )
         }
         const caseRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: caseDir, candidateSha: sha })
         const rowLine = caseRes.markdown
