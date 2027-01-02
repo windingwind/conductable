@@ -40,6 +40,10 @@ import {
 } from '../../scripts/compat/pack-rc-baseline.mjs'
 import { composeCordisPlugins } from '../e2e/support/compose.js'
 import { emitCompatEvidence } from './compat-evidence.js'
+import {
+  verifyRunnableExamplesInRealComposition,
+  type PackedExampleTarball,
+} from './comp01-runnable-examples.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const COMP01_CMD = 'corepack pnpm@11.28.5 exec vitest run tests/compat/comp01-baseline-tarball.test.ts'
@@ -103,31 +107,56 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     )
     let frozenExamplesLoaded = false
     const frozenExamplePackages: string[] = []
+    const verifiedExampleTarballs: PackedExampleTarball[] = []
     if (baseline.isRealFrozenRc && Array.isArray(baseline.examples) && baseline.examples.length > 0) {
-      const exampleProbeDir = makeTempDir('comp01-example-probe')
-      tempDirs.push(exampleProbeDir)
-      for (const ex of baseline.examples) {
-        const exPath = resolve(frozenDir!, ex.tarball)
-        expect(existsSync(exPath), `Retained example tarball missing: ${exPath}`).toBe(true)
-        expect(sha256Hex(readFileSync(exPath)), `Example SHA-256 mismatch for ${ex.packageName}`).toBe(ex.tarballSha256)
-        const extractedEx = extractTarballToNodeModules(exPath, exampleProbeDir, ex.packageName)
-        const exPkg = JSON.parse(readFileSync(join(extractedEx, 'package.json'), 'utf8')) as {
-          name?: string
-          version?: string
-          main?: string
-          exports?: Record<string, unknown>
+      if (baseline.examplesRunnableInBaseline === true) {
+        // Runnable examples import `@conductable/api-v1/*`, so they are staged alongside the
+        // candidate `@conductable/api-v1` tarball and loaded/executed in step 4 below rather than
+        // imported bare before `@conductable/api-v1` is installed.
+        for (const ex of baseline.examples) {
+          const exPath = resolve(frozenDir!, ex.tarball)
+          expect(existsSync(exPath), `Retained example tarball missing: ${exPath}`).toBe(true)
+          expect(sha256Hex(readFileSync(exPath)), `Example SHA-256 mismatch for ${ex.packageName}`).toBe(ex.tarballSha256)
+          frozenExamplePackages.push(ex.packageName)
+          verifiedExampleTarballs.push({
+            packageName: ex.packageName,
+            packageVersion: ex.packageVersion,
+            tarballPath: exPath,
+            tarballSha256: ex.tarballSha256,
+          })
         }
-        expect(exPkg.name).toBe(ex.packageName)
-        expect(exPkg.version).toBe(ex.packageVersion)
-        const entryRel =
-          typeof exPkg.exports?.['.'] === 'object' && exPkg.exports['.'] !== null
-            ? String((exPkg.exports['.'] as Record<string, unknown>)['default'])
-            : (exPkg.main ?? './lib/index.js')
-        const loadedMod = (await import(pathToFileURL(join(extractedEx, entryRel)).href)) as Record<string, unknown>
-        expect(Object.keys(loadedMod).length).toBeGreaterThan(0)
-        frozenExamplePackages.push(ex.packageName)
+      } else {
+        const exampleProbeDir = makeTempDir('comp01-example-probe')
+        tempDirs.push(exampleProbeDir)
+        for (const ex of baseline.examples) {
+          const exPath = resolve(frozenDir!, ex.tarball)
+          expect(existsSync(exPath), `Retained example tarball missing: ${exPath}`).toBe(true)
+          expect(sha256Hex(readFileSync(exPath)), `Example SHA-256 mismatch for ${ex.packageName}`).toBe(ex.tarballSha256)
+          const extractedEx = extractTarballToNodeModules(exPath, exampleProbeDir, ex.packageName)
+          const exPkg = JSON.parse(readFileSync(join(extractedEx, 'package.json'), 'utf8')) as {
+            name?: string
+            version?: string
+            main?: string
+            exports?: Record<string, unknown>
+          }
+          expect(exPkg.name).toBe(ex.packageName)
+          expect(exPkg.version).toBe(ex.packageVersion)
+          const entryRel =
+            typeof exPkg.exports?.['.'] === 'object' && exPkg.exports['.'] !== null
+              ? String((exPkg.exports['.'] as Record<string, unknown>)['default'])
+              : (exPkg.main ?? './lib/index.js')
+          const loadedMod = (await import(pathToFileURL(join(extractedEx, entryRel)).href)) as Record<string, unknown>
+          expect(Object.keys(loadedMod).length).toBeGreaterThan(0)
+          frozenExamplePackages.push(ex.packageName)
+          verifiedExampleTarballs.push({
+            packageName: ex.packageName,
+            packageVersion: ex.packageVersion,
+            tarballPath: exPath,
+            tarballSha256: ex.tarballSha256,
+          })
+        }
+        frozenExamplesLoaded = frozenExamplePackages.length === baseline.examples.length
       }
-      frozenExamplesLoaded = frozenExamplePackages.length === baseline.examples.length
     }
     expect(verifiedManifest.resolvedCommit).toBe(baseline.gitRef)
     expect(verifiedManifest.resolvedCommit).not.toBe(resolveGitCommit(REPO_ROOT, 'HEAD'))
@@ -212,12 +241,30 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
       await composed.dispose()
     }
 
-    // 4. Emit honest COMP-01 evidence manifest recording baseline, consumer, AND candidate tarball hashes.
-    // Even with a real frozen M2 RC api-v1 baseline (isRealFrozenRc=true), full W2 COMP-02 PASS
-    // requires runnable frozen example plugins (examplesRunnableInBaseline=true) per ADR-0009.
+    // 4. When a baseline freezes runnable examples (`examplesRunnableInBaseline: true`), COMP-01 PASS
+    // requires actually loading and running all three unmodified frozen example tarballs against
+    // the current `@conductable/api-v1` tarball inside the real composed Cordis runtime.
+    let frozenExamplesRunnableVerified = false
+    if (baseline.isRealFrozenRc && baseline.examplesRunnableInBaseline === true) {
+      const runnableDir = makeTempDir('comp01-runnable-examples')
+      tempDirs.push(runnableDir)
+      const runnableResult = await verifyRunnableExamplesInRealComposition({
+        apiTarballPath: currentTar.tarballPath,
+        expectedApiTarballSha256: currentTar.tarballSha256,
+        examples: verifiedExampleTarballs,
+        workDir: runnableDir,
+      })
+      expect(runnableResult.policyDeniedAndRestored).toBe(true)
+      expect(runnableResult.customClientVerified).toBe(true)
+      expect(runnableResult.providerSessionId.length).toBeGreaterThan(0)
+      frozenExamplesLoaded = runnableResult.verifiedPackages.length === 3
+      frozenExamplesRunnableVerified = frozenExamplesLoaded
+    }
+
+    // 5. Emit honest COMP-01 evidence manifest recording baseline, consumer, AND candidate tarball hashes.
+    // Even with a real frozen M2 RC api-v1 baseline (isRealFrozenRc=true), full COMP-01 PASS
+    // requires runnable frozen example plugins (examplesRunnableInBaseline=true) per ADR-0009 (A-L6-03).
     const consumerStatus = resolveComp01Status({ baseline, usedRetainedFrozenArtifacts })
-    const frozenExamplesRunnableVerified =
-      baseline.isRealFrozenRc && baseline.examplesRunnableInBaseline === true && frozenExamplesLoaded
     const status =
       consumerStatus === 'PASS' && frozenExamplesRunnableVerified ? 'PASS' : 'NOT_VERIFIED'
     const evidence = emitCompatEvidence({
@@ -254,7 +301,7 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         status === 'PASS'
           ? `COMP-01 PASS: retained frozen RC artifacts for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}) and all runnable frozen examples verified against independently pinned hashes with zero compilation of frozen artifacts.`
           : consumerStatus === 'PASS'
-            ? `COMP-01 frozen api-v1 consumer PASS for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}, isRealFrozenRc=true, zero compilation, all 3 M2 W0 example tarballs hash-verified and loaded); aggregate COMP-02 status remains NOT_VERIFIED until a Wave-2 RC freezes full runnable provider/policy/client examples (examplesRunnableInBaseline=true).`
+            ? `COMP-01 frozen api-v1 consumer PASS for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}, isRealFrozenRc=true, zero compilation, all 3 M2 W0 example tarballs hash-verified and loaded); COMP-01 status remains NOT_VERIFIED until a Wave-2 RC freezes full runnable provider/policy/client examples (examplesRunnableInBaseline=true).`
             : `COMP-01 source-rebuilt rehearsal verified against stand-in baseline ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}); remains NOT_VERIFIED until retained frozen RC artifacts are pinned and supplied via CONDUCTABLE_COMP01_FROZEN_DIR.`,
     })
 
@@ -325,6 +372,8 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         ...standin,
         baselineId: 'rc-retained-sim',
         isRealFrozenRc: true,
+        examplesRunnableInBaseline: false,
+        examples: [],
         gitDirty: false,
         retainedArtifactsDir: null,
         pinnedTarballSha256: frozenBuild.manifest.tarballSha256,

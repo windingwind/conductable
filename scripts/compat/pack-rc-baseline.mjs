@@ -41,6 +41,19 @@ const DEFAULT_BASELINE_REL = 'fixtures/legacy-plugins/comp01-baseline.json'
 const PACKAGE_REPO_ROOT = resolve(fileURLToPath(import.meta.url), '../../..')
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
+/** Required third-party example packages for a runnable frozen-RC baseline (`COMP-01` / ADR-0009). */
+export const REQUIRED_COMP01_EXAMPLE_PACKAGES = Object.freeze([
+  '@conductable/example-provider',
+  '@conductable/example-policy',
+  '@conductable/example-custom-client',
+])
+
+const EXAMPLE_PACKAGE_DIRS = Object.freeze([
+  { packageName: '@conductable/example-provider', relDir: 'examples/provider' },
+  { packageName: '@conductable/example-policy', relDir: 'examples/policy' },
+  { packageName: '@conductable/example-custom-client', relDir: 'examples/custom-client' },
+])
+
 /**
  * Invokes the pinned pnpm (`npm_execpath` when invoked via pnpm, otherwise `corepack pnpm`).
  * @param {readonly string[]} args
@@ -130,6 +143,41 @@ export function validateComp01Baseline(parsed, sourceLabel = 'comp01-baseline') 
       if (obj[pinField] !== undefined && obj[pinField] !== null && !SHA256_HEX_RE.test(String(obj[pinField]))) {
         throw new Error(`COMP-01 baseline has invalid optional "${pinField}": ${sourceLabel}`)
       }
+    }
+  }
+  if (obj.examples !== undefined) {
+    if (!Array.isArray(obj.examples)) {
+      throw new Error(`COMP-01 baseline field "examples" must be an array: ${sourceLabel}`)
+    }
+    for (const [idx, rawEx] of obj.examples.entries()) {
+      if (!rawEx || typeof rawEx !== 'object') {
+        throw new Error(`COMP-01 baseline examples[${idx}] must be an object: ${sourceLabel}`)
+      }
+      const ex = /** @type {Record<string, unknown>} */ (rawEx)
+      for (const f of ['packageName', 'packageVersion', 'tarball']) {
+        if (typeof ex[f] !== 'string' || String(ex[f]).trim().length === 0) {
+          throw new Error(`COMP-01 baseline examples[${idx}] missing string "${f}": ${sourceLabel}`)
+        }
+      }
+      if (typeof ex.bytes !== 'number' || !Number.isInteger(ex.bytes) || ex.bytes <= 0) {
+        throw new Error(`COMP-01 baseline examples[${idx}] requires positive integer "bytes": ${sourceLabel}`)
+      }
+      if (typeof ex.tarballSha256 !== 'string' || !SHA256_HEX_RE.test(ex.tarballSha256)) {
+        throw new Error(`COMP-01 baseline examples[${idx}] requires 64-hex "tarballSha256": ${sourceLabel}`)
+      }
+    }
+  }
+  if (obj.isRealFrozenRc && obj.examplesRunnableInBaseline === true) {
+    const present = new Set(
+      Array.isArray(obj.examples)
+        ? obj.examples.map((e) => /** @type {{ packageName: string }} */ (e).packageName)
+        : [],
+    )
+    const missing = REQUIRED_COMP01_EXAMPLE_PACKAGES.filter((pkg) => !present.has(pkg))
+    if (missing.length > 0) {
+      throw new Error(
+        `COMP-01 baseline with examplesRunnableInBaseline=true is missing required examples (${missing.join(', ')}): ${sourceLabel}`,
+      )
     }
   }
   return /** @type {Comp01Baseline} */ (obj)
@@ -253,6 +301,51 @@ export function packCurrentApiV1Tarball(repoRoot, outDir) {
   const contractReportSha256 = sha256Hex(buildApiReport(apiPkgDir))
   const packed = packContentAddressedTarball(apiPkgDir, join(resolve(outDir), 'current-tarballs'))
   return { ...packed, contractReportSha256 }
+}
+
+/**
+ * Packs the current working tree's three example packages (`examples/provider`, `examples/policy`,
+ * `examples/custom-client`) into tarballs inside `outDir/current-examples` without mutating source.
+ * @param {string} repoRoot
+ * @param {string} outDir
+ */
+export function packCurrentExampleTarballs(repoRoot, outDir) {
+  const root = resolve(repoRoot)
+  const destDir = join(resolve(outDir), 'current-examples')
+  mkdirSync(destDir, { recursive: true })
+  /** @type {Array<{ packageName: string, packageVersion: string, tarballPath: string, tarballSha256: string, bytes: number }>} */
+  const packed = []
+  for (const entry of EXAMPLE_PACKAGE_DIRS) {
+    const pkgDir = join(root, entry.relDir)
+    const pkgJson = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
+    if (pkgJson.name !== entry.packageName) {
+      throw new Error(`Expected ${entry.packageName} in ${pkgDir}, found ${String(pkgJson.name)}`)
+    }
+    const tmpDir = join(destDir, `.pack-${entry.packageName.replace(/[^a-z0-9-]/gi, '-')}`)
+    rmSync(tmpDir, { recursive: true, force: true })
+    mkdirSync(tmpDir, { recursive: true })
+    try {
+      const packOut = runPnpm(['pack', '--pack-destination', tmpDir, '--json'], { cwd: pkgDir })
+      const packInfo = JSON.parse(packOut)
+      const rawName = String(packInfo.filename ?? '').split(/[\\/]/).pop() ?? ''
+      if (!rawName) throw new Error(`pnpm pack did not report a tarball filename for ${entry.packageName}`)
+      const rawPath = join(tmpDir, rawName)
+      const buf = readFileSync(rawPath)
+      const tarballSha256 = sha256Hex(buf)
+      const tarballPath = join(destDir, rawName)
+      copyFileSync(rawPath, tarballPath)
+      packed.push({
+        packageName: entry.packageName,
+        packageVersion: String(pkgJson.version ?? '0.0.0'),
+        tarballPath,
+        tarballSha256,
+        bytes: statSync(tarballPath).size,
+      })
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+  return packed
 }
 
 /**
@@ -526,12 +619,43 @@ export function verifyFrozenBaselineArtifacts(opts) {
     )
   }
 
+  /** @type {Array<{ packageName: string, packageVersion: string, tarballPath: string, tarballSha256: string, bytes: number }>} */
+  const verifiedExamples = []
+  if (Array.isArray(baseline.examples) && baseline.examples.length > 0) {
+    for (const ex of baseline.examples) {
+      const exPath = resolve(baseDir, ex.tarball)
+      if (!existsSync(exPath)) {
+        throw new Error(`Retained frozen example tarball missing for ${ex.packageName}: ${exPath}`)
+      }
+      const exBytes = readFileSync(exPath)
+      if (exBytes.length !== ex.bytes) {
+        throw new Error(
+          `Retained frozen example byte-length mismatch for ${ex.packageName}: expected ${ex.bytes}, got ${exBytes.length}`,
+        )
+      }
+      const actualExSha = sha256Hex(exBytes)
+      if (actualExSha !== ex.tarballSha256) {
+        throw new Error(
+          `Retained frozen example SHA-256 mismatch for ${ex.packageName}: expected ${ex.tarballSha256}, got ${actualExSha}`,
+        )
+      }
+      verifiedExamples.push({
+        packageName: ex.packageName,
+        packageVersion: ex.packageVersion,
+        tarballPath: exPath,
+        tarballSha256: actualExSha,
+        bytes: exBytes.length,
+      })
+    }
+  }
+
   return {
     manifest,
     manifestPath,
     tarballPath,
     consumerDir: join(baseDir, 'consumer'),
     compiledEntry,
+    examples: verifiedExamples,
   }
 }
 
