@@ -40,6 +40,10 @@ import {
 } from '../../scripts/compat/pack-rc-baseline.mjs'
 import { composeCordisPlugins } from '../e2e/support/compose.js'
 import { emitCompatEvidence } from './compat-evidence.js'
+import {
+  verifyRunnableExamplesInRealComposition,
+  type PackedExampleTarball,
+} from './comp01-runnable-examples.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
 const COMP01_CMD = 'corepack pnpm@11.28.5 exec vitest run tests/compat/comp01-baseline-tarball.test.ts'
@@ -103,6 +107,7 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     )
     let frozenExamplesLoaded = false
     const frozenExamplePackages: string[] = []
+    const verifiedExampleTarballs: PackedExampleTarball[] = []
     if (baseline.isRealFrozenRc && Array.isArray(baseline.examples) && baseline.examples.length > 0) {
       const exampleProbeDir = makeTempDir('comp01-example-probe')
       tempDirs.push(exampleProbeDir)
@@ -126,6 +131,12 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         const loadedMod = (await import(pathToFileURL(join(extractedEx, entryRel)).href)) as Record<string, unknown>
         expect(Object.keys(loadedMod).length).toBeGreaterThan(0)
         frozenExamplePackages.push(ex.packageName)
+        verifiedExampleTarballs.push({
+          packageName: ex.packageName,
+          packageVersion: ex.packageVersion,
+          tarballPath: exPath,
+          tarballSha256: ex.tarballSha256,
+        })
       }
       frozenExamplesLoaded = frozenExamplePackages.length === baseline.examples.length
     }
@@ -212,12 +223,29 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
       await composed.dispose()
     }
 
-    // 4. Emit honest COMP-01 evidence manifest recording baseline, consumer, AND candidate tarball hashes.
+    // 4. When a baseline freezes runnable examples (`examplesRunnableInBaseline: true`), COMP-01 PASS
+    // requires actually loading and running all three unmodified frozen example tarballs against
+    // the current `@conductable/api-v1` tarball inside the real composed Cordis runtime.
+    let frozenExamplesRunnableVerified = false
+    if (baseline.isRealFrozenRc && baseline.examplesRunnableInBaseline === true) {
+      const runnableDir = makeTempDir('comp01-runnable-examples')
+      tempDirs.push(runnableDir)
+      const runnableResult = await verifyRunnableExamplesInRealComposition({
+        apiTarballPath: currentTar.tarballPath,
+        expectedApiTarballSha256: currentTar.tarballSha256,
+        examples: verifiedExampleTarballs,
+        workDir: runnableDir,
+      })
+      expect(runnableResult.policyDeniedAndRestored).toBe(true)
+      expect(runnableResult.customClientVerified).toBe(true)
+      expect(runnableResult.providerSessionId.length).toBeGreaterThan(0)
+      frozenExamplesRunnableVerified = frozenExamplesLoaded && runnableResult.verifiedPackages.length === 3
+    }
+
+    // 5. Emit honest COMP-01 evidence manifest recording baseline, consumer, AND candidate tarball hashes.
     // Even with a real frozen M2 RC api-v1 baseline (isRealFrozenRc=true), full W2 COMP-02 PASS
-    // requires runnable frozen example plugins (examplesRunnableInBaseline=true) per ADR-0009.
+    // requires runnable frozen example plugins (examplesRunnableInBaseline=true) per ADR-0009 (A-L6-03).
     const consumerStatus = resolveComp01Status({ baseline, usedRetainedFrozenArtifacts })
-    const frozenExamplesRunnableVerified =
-      baseline.isRealFrozenRc && baseline.examplesRunnableInBaseline === true && frozenExamplesLoaded
     const status =
       consumerStatus === 'PASS' && frozenExamplesRunnableVerified ? 'PASS' : 'NOT_VERIFIED'
     const evidence = emitCompatEvidence({
@@ -325,6 +353,8 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         ...standin,
         baselineId: 'rc-retained-sim',
         isRealFrozenRc: true,
+        examplesRunnableInBaseline: false,
+        examples: [],
         gitDirty: false,
         retainedArtifactsDir: null,
         pinnedTarballSha256: frozenBuild.manifest.tarballSha256,
