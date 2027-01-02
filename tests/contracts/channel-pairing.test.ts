@@ -279,18 +279,32 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
     const expiredCode = org.issue('discord', 'p_human_dc2', 5_000)
     const tgCode = org.issue('telegram', 'p_human_tg', 30_000)
 
-    // Guild channel refused without calling redeemPairingCode
+    // Guild channel WITH guildId refused without calling redeemPairingCode
     const guildRes = await runtime.handleInboundEvent({
       kind: 'message',
       sequence: 1,
       messageId: 'm1',
       channelId: '990000000000000077',
       guildId: '550000000000000001',
+      isDm: false,
       author: { id: '980000000000000002' },
       content: `/pair ${validCode}`,
     })
     expect(guildRes.kind).toBe('rejected')
     expect(guildRes.kind === 'rejected' && guildRes.externalNotice).toBe('Pairing is only available in a direct message.')
+    expect(org.getRedeemCalls()).toBe(0)
+
+    // Guild channel WITHOUT guildId (e.g. REST-polled guild message missing guild_id and isDm) MUST ALSO fail closed!
+    const missingGuildIdRes = await runtime.handleInboundEvent({
+      kind: 'message',
+      sequence: 10,
+      messageId: 'm1b',
+      channelId: '990000000000000077',
+      author: { id: '980000000000000002' },
+      content: `/pair ${validCode}`,
+    })
+    expect(missingGuildIdRes.kind).toBe('rejected')
+    expect(missingGuildIdRes.kind === 'rejected' && missingGuildIdRes.externalNotice).toBe('Pairing is only available in a direct message.')
     expect(org.getRedeemCalls()).toBe(0)
 
     // Bot impostor refused
@@ -299,18 +313,20 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
       sequence: 2,
       messageId: 'm2',
       channelId: '770000000000000001',
+      isDm: true,
       author: { id: '980000000000000002', bot: true },
       content: `/pair ${validCode}`,
     })
     expect(botRes.kind).toBe('rejected')
     expect(org.getRedeemCalls()).toBe(0)
 
-    // DM success (guildId omitted)
+    // DM success (positive isDm: true, no guildId)
     const okRes = await runtime.handleInboundEvent({
       kind: 'message',
       sequence: 3,
       messageId: 'm3',
       channelId: '770000000000000001',
+      isDm: true,
       author: { id: '980000000000000002' },
       content: `/pair ${validCode}`,
     })
@@ -322,6 +338,7 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
       sequence: 4,
       messageId: 'm4',
       channelId: '770000000000000001',
+      isDm: true,
       author: { id: '980000000000000002' },
       content: `/pair ${validCode}`,
     })
@@ -333,6 +350,7 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
       sequence: 5,
       messageId: 'm5',
       channelId: '770000000000000001',
+      isDm: true,
       author: { id: '980000000000000002' },
       content: `/pair ${validCode}`,
     })
@@ -346,6 +364,7 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
       sequence: 6,
       messageId: 'm6',
       channelId: '770000000000000001',
+      isDm: true,
       author: { id: '980000000000000002' },
       content: `/pair ${expiredCode}`,
     })
@@ -356,6 +375,7 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
       sequence: 7,
       messageId: 'm7',
       channelId: '770000000000000001',
+      isDm: true,
       author: { id: '980000000000000002' },
       content: `/pair ${tgCode}`,
     })
@@ -363,7 +383,7 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
 
     disposeSlot()
     runtime.dispose()
-    const serialized = JSON.stringify([guildRes, botRes, okRes, replayRes, rlRes, expRes, wrongChRes])
+    const serialized = JSON.stringify([guildRes, missingGuildIdRes, botRes, okRes, replayRes, rlRes, expRes, wrongChRes])
     for (const c of [validCode, expiredCode, tgCode]) {
       assertCodeAbsentFromDbAndText(dbPath, serialized, c)
     }

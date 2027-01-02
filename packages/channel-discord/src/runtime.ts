@@ -57,6 +57,8 @@ export type DiscordInboundEvent =
       readonly messageId: string
       readonly channelId: string
       readonly guildId?: string
+      /** Positive DM evidence stamped by ingress (true ONLY for verified DM channel type === 1). */
+      readonly isDm?: boolean
       readonly author?: DiscordUser
       readonly content: string
     }
@@ -515,9 +517,11 @@ export function createDiscordChannelRuntime(
       store.recordInboundPending(eventId, now, cursor)
 
       // Handle DM-only owner-issued `/pair <code>` before bound-participant authentication (D325).
+      // Require POSITIVE DM evidence (`isDm === true && guildId === undefined`) so REST-polled
+      // guild messages lacking `guild_id` fail closed and never redeem a pairing code.
       const pairCmd = event.kind === 'message' ? parseDiscordPairingCommand(event.content) : undefined
       if (pairCmd && event.kind === 'message') {
-        if (event.guildId !== undefined) {
+        if (event.isDm !== true || event.guildId !== undefined) {
           store.clearInboundPending(now, cursor)
           return {
             kind: 'rejected',
