@@ -8,6 +8,7 @@ import { createScriptedAdapter, emit } from './driver-common.mjs'
 import { runCrashBoot1, runCrashBoot2 } from './scenario-crash.mjs'
 import { runE01HostScenario, runE02HostScenario } from './scenario-e01-e02.mjs'
 import { runE06Boot1, runE06Boot2 } from './scenario-e06.mjs'
+import { runE07Boot1, runE07Boot2, runE07Boot3 } from './scenario-e07.mjs'
 import { runIsolationScenario } from './scenario-isolation.mjs'
 import { runMessagingLoopsScenario } from './scenario-messaging-loops.mjs'
 
@@ -50,6 +51,9 @@ export function apply(ctx) {
       else if (scenario === 'e02-host') await runE02HostScenario(ctx, mods, tracePath)
       else if (scenario === 'e06-boot1') await runE06Boot1(ctx, mods, tracePath, statePath)
       else if (scenario === 'e06-boot2') await runE06Boot2(ctx, mods, tracePath, statePath)
+      else if (scenario === 'e07-boot1') await runE07Boot1(ctx, mods, tracePath, statePath)
+      else if (scenario === 'e07-boot2') await runE07Boot2(ctx, mods, tracePath, statePath)
+      else if (scenario === 'e07-boot3') await runE07Boot3(ctx, mods, tracePath, statePath)
       else if (scenario === 'crash-boot1') await runCrashBoot1(ctx, mods, tracePath, statePath)
       else if (scenario === 'crash-boot2') await runCrashBoot2(ctx, mods, tracePath, statePath)
       else if (scenario === 'messaging-loops') await runMessagingLoopsScenario(ctx, mods, tracePath)
