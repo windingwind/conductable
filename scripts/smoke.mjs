@@ -8,8 +8,8 @@
 //   export async function run(): Promise<SmokeResult>
 //   SmokeResult = { status, expected, actual, versions?, environment?, trace?, sideEffects?, notes? }
 // Exit codes: PASS 0, FAIL 1, unknown target 2, BLOCKED / NOT_VERIFIED / NOT_APPLICABLE 3.
-import { existsSync, rmSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { STATUSES, writeEvidence } from './lib/evidence.mjs'
@@ -43,10 +43,13 @@ let finalStatus =
 if (typeof driver?.postWriteVerify === 'function') {
   const verified = await driver.postWriteVerify(dir)
   if (verified && verified.ok === false) {
-    // Replace the published manifest with a minimal safe failure record (never spreading tainted outcome).
+    // Wipe tainted run directory, write a minimal secret-free FAIL manifest with a fixed safe command
+    // (never reading process.argv), sweep any non-manifest files, then run finalCheck before exiting 1.
+    rmSync(dir, { recursive: true, force: true })
     writeEvidence({
       ...declared,
       runId,
+      command: `pnpm test:smoke:${target}`,
       mode: 'real',
       status: 'FAIL',
       expected: null,
@@ -55,26 +58,17 @@ if (typeof driver?.postWriteVerify === 'function') {
       sideEffects: null,
       notes: 'secret leak detected',
     })
+    for (const entry of readdirSync(dir)) {
+      if (entry !== 'manifest.json') rmSync(join(dir, entry), { recursive: true, force: true })
+    }
     const finalVerified = await driver.postWriteVerify(dir, { finalCheck: true })
     if (finalVerified && finalVerified.ok === false) {
-      // Remove all tainted files in the run directory, then retain only a minimal secret-free FAIL manifest
-      // so IC assembly (listSameCommitFailedRuns) still observes the failure.
       rmSync(dir, { recursive: true, force: true })
-      writeEvidence({
-        ...declared,
-        runId,
-        mode: 'real',
-        status: 'FAIL',
-        expected: null,
-        actual: { canaryScanClean: false, redactedOnCanaryHit: true },
-        trace: [],
-        sideEffects: null,
-        notes: 'secret leak detected',
-      })
-      console.error(`[smoke:${target}] FAIL (exit=FAIL): secret leak detected; scrubbed run directory and kept minimal FAIL manifest. Evidence: ${dir}`)
+      console.error(`[smoke:${target}] FAIL (exit=FAIL): secret leak detected; final verification failed and removed tainted directory.`)
       process.exit(EXIT_CODES.FAIL)
     }
-    finalStatus = 'FAIL'
+    console.error(`[smoke:${target}] FAIL (exit=FAIL): secret leak detected; scrubbed run directory and kept minimal FAIL manifest. Evidence: ${dir}`)
+    process.exit(EXIT_CODES.FAIL)
   }
 }
 console.error(`[smoke:${target}] ${finalStatus === 'FAIL' ? 'FAIL' : outcome.status} (exit=${finalStatus}). Evidence: ${dir}`)

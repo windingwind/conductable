@@ -435,7 +435,7 @@ globalThis.fetch = async (input, init) => {
   it('dispatcher subprocess scrubs tainted files on persistent E04-channels or E04-feishu canary hits, keeps minimal secret-free FAIL manifests, and preserves sibling runs', () => {
     const repoRoot = resolve(import.meta.dirname, '../..')
 
-    // Case A: Persistent hit in E04-channels (extra tainted file planted on first manifest write)
+    // Case A: Every-write persistent hit in E04-channels (leaked-extra.txt planted on EVERY manifest write)
     const dshHomeA = makeTempDir('conductable-smoke-persist-ch-home-')
     const workDirA = makeTempDir('conductable-smoke-persist-ch-cwd-')
     const tgToken = `TG_PERSIST_${randomBytes(8).toString('hex')}`
@@ -449,11 +449,9 @@ globalThis.fetch = async (input, init) => {
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 const origWrite = fs.writeFileSync;
-let planted = false;
 fs.writeFileSync = function (file, data, opts) {
   const res = origWrite.call(this, file, data, opts);
-  if (!planted && typeof file === 'string' && file.endsWith('E04-channels' + path.sep + path.basename(path.dirname(file)) + path.sep + 'manifest.json')) {
-    planted = true;
+  if (typeof file === 'string' && file.endsWith('E04-channels' + path.sep + path.basename(path.dirname(file)) + path.sep + 'manifest.json')) {
     origWrite.call(this, path.join(path.dirname(file), 'leaked-extra.txt'), ${JSON.stringify(tgToken)}, 'utf8');
   }
   return res;
@@ -492,11 +490,12 @@ globalThis.fetch = async (input, init) => {
     expect(readdirSync(chDirA)).toEqual(['manifest.json'])
     const chManifestA = JSON.parse(readFileSync(join(chDirA, 'manifest.json'), 'utf8'))
     expect(chManifestA.status).toBe('FAIL')
+    expect(chManifestA.command).toBe('pnpm test:smoke:channels')
     expect(chManifestA.notes).toBe('secret leak detected')
     expect(readFileSync(join(chDirA, 'manifest.json'), 'utf8')).not.toContain(tgToken)
     expect(readFileSync(join(siblingA, 'manifest.json'), 'utf8')).toBe('{"status":"NOT_VERIFIED"}\n')
 
-    // Case B: Persistent hit in E04-feishu (extra tainted file planted inside E04-feishu/<runId>/)
+    // Case B: Every-write persistent hit in E04-feishu (extra.txt planted on EVERY E04-feishu manifest write)
     const dshHomeB = makeTempDir('conductable-smoke-persist-fs-home-')
     const workDirB = makeTempDir('conductable-smoke-persist-fs-cwd-')
     const fsSecret = `FS_PERSIST_${randomBytes(8).toString('hex')}`
@@ -511,11 +510,9 @@ globalThis.fetch = async (input, init) => {
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 const origWrite = fs.writeFileSync;
-let planted = false;
 fs.writeFileSync = function (file, data, opts) {
   const res = origWrite.call(this, file, data, opts);
-  if (!planted && typeof file === 'string' && file.endsWith('E04-feishu' + path.sep + path.basename(path.dirname(file)) + path.sep + 'trace.jsonl')) {
-    planted = true;
+  if (typeof file === 'string' && file.endsWith('E04-feishu' + path.sep + path.basename(path.dirname(file)) + path.sep + 'manifest.json')) {
     origWrite.call(this, path.join(path.dirname(file), 'extra.txt'), ${JSON.stringify(fsSecret)}, 'utf8');
   }
   return res;

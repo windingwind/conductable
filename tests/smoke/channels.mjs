@@ -342,7 +342,15 @@ function writeRowArtifacts(testId, runId, payload, traceLines, evidenceRoot, wri
     if (evidenceRoot) {
       writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: testId, mode: 'real', ...payload, trace: [tracePath] }, null, 2) + '\n', 'utf8')
     } else {
-      writeEvidence({ requirement: 'R06', test: testId, mode: 'real', runId, ...payload, trace: [tracePath] })
+      writeEvidence({
+      requirement: 'R06',
+      test: testId,
+      command: 'pnpm test:smoke:channels',
+      mode: 'real',
+      runId,
+      ...payload,
+      trace: [tracePath],
+    })
     }
   }
   return { dir, logPath, tracePath }
@@ -484,18 +492,32 @@ export async function runChannelsLiveSmoke(options = {}) {
     writeRowArtifacts('E04-feishu', runId, finalFs, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, true)
     const rescan = scanEvidenceForSecrets([finalCh, finalFs], [chDir.dir, fsDir.dir], secretBag)
     if (!rescan.clean) {
-      // Wipe all tainted files in the current run directories only, then keep minimal secret-free FAIL manifests.
+      // Wipe all tainted files in the current run directories only, write minimal secret-free FAIL
+      // manifests with a fixed safe command, sweep any non-manifest files, and verify final bytes.
       rmSync(chDir.dir, { recursive: true, force: true })
       rmSync(fsDir.dir, { recursive: true, force: true })
+      const sweepToManifestOnly = (d) => {
+        if (!existsSync(d)) return
+        for (const entry of readdirSync(d)) {
+          if (entry !== 'manifest.json') rmSync(join(d, entry), { recursive: true, force: true })
+        }
+      }
       if (options.evidenceRoot) {
         if (writeChannelsManifest) {
           mkdirSync(chDir.dir, { recursive: true })
-          writeFileSync(join(chDir.dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: 'E04-channels', runId, mode: 'real', ...finalCh, trace: [] }, null, 2) + '\n', 'utf8')
+          writeFileSync(join(chDir.dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: 'E04-channels', runId, command: 'pnpm test:smoke:channels', mode: 'real', ...finalCh, trace: [] }, null, 2) + '\n', 'utf8')
+          sweepToManifestOnly(chDir.dir)
         }
         mkdirSync(fsDir.dir, { recursive: true })
-        writeFileSync(join(fsDir.dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: 'E04-feishu', runId, mode: 'real', ...finalFs, trace: [] }, null, 2) + '\n', 'utf8')
+        writeFileSync(join(fsDir.dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: 'E04-feishu', runId, command: 'pnpm test:smoke:channels', mode: 'real', ...finalFs, trace: [] }, null, 2) + '\n', 'utf8')
+        sweepToManifestOnly(fsDir.dir)
       } else {
-        writeEvidence({ requirement: 'R06', test: 'E04-feishu', runId, mode: 'real', ...finalFs, trace: [] })
+        writeEvidence({ requirement: 'R06', test: 'E04-feishu', runId, command: 'pnpm test:smoke:channels', mode: 'real', ...finalFs, trace: [] })
+        sweepToManifestOnly(fsDir.dir)
+      }
+      const postSweep = scanEvidenceForSecrets([], [fsDir.dir], secretBag)
+      if (!postSweep.clean) {
+        rmSync(fsDir.dir, { recursive: true, force: true })
       }
       lastRunSecrets = secretBag
       return {
@@ -536,13 +558,14 @@ export async function postWriteVerify(writtenDir, opts = {}) {
   const scan = scanEvidenceForSecrets([], [writtenDir], lastRunSecrets)
   if (opts.finalCheck) {
     lastRunSecrets = []
-    return scan.clean ? { ok: true } : { ok: false, reason: `final canary check failed (${scan.hitCount} hit(s))` }
+    const files = existsSync(writtenDir) ? readdirSync(writtenDir) : []
+    if (!scan.clean || files.length !== 1 || files[0] !== 'manifest.json') {
+      return { ok: false, reason: 'final post-write verification failed' }
+    }
+    return { ok: true }
   }
   if (!scan.clean) {
-    // Overwrite log/trace in writtenDir with minimal safe failure lines before dispatcher rewrites manifest.json.
-    writeFileSync(join(writtenDir, 'redacted.log'), '[E04-channels] status=FAIL canaryScanClean=false\n', 'utf8')
-    writeFileSync(join(writtenDir, 'trace.jsonl'), `${JSON.stringify({ event: 'smoke/canary_fail', hitCount: scan.hitCount })}\n`, 'utf8')
-    return { ok: false, reason: `post-write canary scan failed (${scan.hitCount} secret hit(s))` }
+    return { ok: false, reason: 'secret leak detected' }
   }
   lastRunSecrets = []
   return { ok: true }
