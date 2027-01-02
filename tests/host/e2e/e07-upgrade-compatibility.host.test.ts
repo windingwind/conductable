@@ -22,7 +22,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { extractTarballToNodeModules } from '../../../scripts/compat/build-rc-fixture.mjs'
-import { packCurrentApiV1Tarball } from '../../../scripts/compat/pack-rc-baseline.mjs'
+import { loadComp01Baseline, packCurrentApiV1Tarball } from '../../../scripts/compat/pack-rc-baseline.mjs'
 import {
   E07_FROZEN_RC_PKG_NAME,
   createFrozenRcPluginTarball,
@@ -101,6 +101,14 @@ function findProfileSqlitePath(homeDir: string, filename: string): string {
   return out
 }
 
+function ensureBaselineCommitAvailable(repoRoot: string, gitRef: string): void {
+  try {
+    execFileSync('git', ['rev-parse', '--verify', `${gitRef}^{commit}`], { cwd: repoRoot, stdio: 'ignore' })
+  } catch {
+    execFileSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', gitRef], { cwd: repoRoot, stdio: 'ignore' })
+  }
+}
+
 describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2 coexistence, rollback)', () => {
   const hosts: IsolatedDshHost[] = []
   const tempDirs: string[] = []
@@ -128,6 +136,9 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     mkdirSync(backupDir, { recursive: true })
 
     // Prepare L4's packed unmodified COMP-01 RC consumer plugin tarball + current @conductable/api-v1 tarball.
+    if (!process.env['CONDUCTABLE_COMP01_FROZEN_DIR']) {
+      ensureBaselineCommitAvailable(REPO_ROOT, loadComp01Baseline(REPO_ROOT).gitRef)
+    }
     const prepared = prepareComp01FrozenConsumer({
       repoRoot: REPO_ROOT,
       workDir,
