@@ -251,7 +251,7 @@ describe('COMP-02: packed-tarball api-v1 browser safety, declaration portability
     ) as { name?: string; exports?: Record<string, unknown> }
     expect(packedPkg.name).toBe('@conductable/api-v1')
     publicEntryPoints = Object.entries(packedPkg.exports ?? {})
-      .filter(([key, target]) => key !== './package.json' && typeof target === 'object' && target !== null)
+      .filter(([key, target]) => key !== './package.json' && key !== './internal' && typeof target === 'object' && target !== null)
       .map(([key]) => key)
       .toSorted()
   })

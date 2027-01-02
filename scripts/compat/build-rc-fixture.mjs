@@ -79,7 +79,9 @@ export function buildFrozenRcFixture(opts) {
     )
   }
 
-  const actualExports = Object.keys(pkgJson.exports ?? {}).toSorted()
+  const actualExports = Object.keys(pkgJson.exports ?? {})
+    .filter(k => k !== './internal')
+    .toSorted()
   if (JSON.stringify(actualExports) !== JSON.stringify([...spec.expectedExports].toSorted())) {
     throw new Error(
       `Frozen RC exports mismatch: expected ${JSON.stringify(spec.expectedExports)}, got ${JSON.stringify(actualExports)}`,

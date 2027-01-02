@@ -61,6 +61,22 @@ describe('buildApiReport', () => {
     expect(report).not.toContain('sourceMappingURL')
   })
 
+  it('excludes the Tier 2 ./internal subpath and lib/internal/** declarations from the public report', () => {
+    const withInternalExports = {
+      ...baseExports,
+      './internal': { types: './lib/internal/index.d.ts', default: './lib/internal/index.js' },
+    }
+    const withInternalFiles = {
+      ...base,
+      'internal/index.d.ts': 'export declare const INTERNAL_RECOVERY_PROTOCOL_VERSION = 1;\n',
+      'internal/index.js': 'export const INTERNAL_RECOVERY_PROTOCOL_VERSION = 1;\n',
+    }
+    const report = buildApiReport(fakePackage(withInternalFiles, withInternalExports))
+    expect(report).toBe(buildApiReport(fakePackage(base)))
+    expect(report).not.toContain('./internal')
+    expect(report).not.toContain('INTERNAL_RECOVERY_PROTOCOL_VERSION')
+  })
+
   it('refuses an unbuilt package with a named error', () => {
     expect(() => buildApiReport(fakePackage({}))).toThrow(ApiReportError)
   })
