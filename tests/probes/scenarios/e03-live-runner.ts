@@ -5,15 +5,21 @@
  * cycle refusal (`CONFLICT`), cross-group membership (`scope_alpha` + `scope_beta`), independent
  * reporting route to a human auditor (and unroutable `deadLetter`), bounded grant expiry and
  * scoped revocation, unauthorized org-mutation refusal (`FORBIDDEN`), and a real coordination
- * task + independent report + explicit completion across all three real providers (DSH, Codex,
- * Claude Code) over real SQLite-backed `@conductable/{session,organization,coordination,agent-tools}`.
+ * task + bound-participant independent report + explicit completion across all three real
+ * providers (DSH, Codex, Claude Code) over real SQLite-backed
+ * `@conductable/{session,organization,coordination}`.
  *
  * Strict D309 credential isolation:
  * - Never boots or writes directly in `~/.dsh`, `~/.codex`, `~/.claude`, or any D309 test home.
- * - DSH: disposable `0700` isolated host with read-only `0600` `.credentials.yaml` copy (`createRealDshLiveSession`).
- * - Codex: disposable `0700` `CODEX_HOME` with read-only `0600` `auth.json` (+ optional `config.toml`) copy.
+ * - DSH: disposable `0700` isolated host with read-only `0600` `.credentials.yaml` copy
+ *   (`dsh-home-copy.ts`), unconditionally removed even when `KEEP_DSH_TMP=1`.
+ * - Codex: disposable `0700` `CODEX_HOME` cloned BEFORE any Codex CLI invocation (`--version`,
+ *   `login status`, `app-server`), with pre-mkdir containment checks and `0600` regular files.
  * - Claude: `#215`'s `cloneClaudeAuthToDisposableConfigDir` (`0700` dir, `0600` auth files) +
  *   `assertNotDesignatedClaudeTestHome` + `applyIsolatedClaudeProcessEnv`, disposed in `finally`.
+ * - Note on token rotation: if Codex or Claude rotates OAuth refresh tokens inside a disposable
+ *   clone, the read-only source test home will not receive the rotated token (re-provision the
+ *   source home if its refresh token expires).
  * - Fails closed (`NOT_VERIFIED`, `credentialsPresent: false`) when any test home is missing.
  */
 import { randomBytes } from 'node:crypto'
@@ -24,7 +30,9 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import {
@@ -34,6 +42,7 @@ import {
   nowIsoTimestamp,
   type CommandReceiptV1,
 } from '../../../packages/api-v1/src/common/index.js'
+import type { EndpointRef, ParticipantId } from '../../../packages/api-v1/src/organization/index.js'
 import {
   asNativeSessionId,
   asProviderInstanceId,
@@ -44,7 +53,6 @@ import {
   type SessionObservation,
   type SessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
-import type { EndpointRef, ParticipantId } from '../../../packages/api-v1/src/organization/index.js'
 import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../packages/agent-tools/src/index.js'
 import {
   CoordinationRepository,
@@ -57,7 +65,13 @@ import {
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../../packages/organization/src/index.js'
-import { createClaudeProvider } from '../../../packages/provider-claude/src/index.js'
+import {
+  ClaudeSdkTransport,
+  createClaudeProvider,
+  resolveClaudeConfig,
+  type ClaudeProviderConfig,
+  type ClaudeRuntimeTransport,
+} from '../../../packages/provider-claude/src/index.js'
 import {
   CodexRuntimeProvider,
   spawnCodexAppServer,
@@ -73,16 +87,26 @@ import {
   assertNotDesignatedClaudeTestHome,
   cloneClaudeAuthToDisposableConfigDir,
 } from '../../integration/claude/p0-b-support.mjs'
+import {
+  createIsolatedDshHost,
+  type BootedDshProcess,
+  type IsolatedDshHost,
+} from '../../integration/support/index.js'
 import { buildIsolatedCodexEnv } from '../codex/codex-env-isolation.mjs'
-import { createRealDshLiveSession } from '../ring/dsh-live-session.js'
+import { buildDshRingDriverPlugin } from '../ring/dsh-live-session.js'
 import type { LiveHarnessSession } from '../ring/live-ring-runner.js'
-import { createRingEnvironment } from '../ring/ring-orchestrator.js'
 import type { ModelIdentity, ProbeEvidenceManifest, WrittenProbeEvidence } from '../support/evidence.js'
 import {
   HarnessIsolationError,
   assertNotOwnerHarnessHome,
   resolveCanonicalPath,
 } from '../support/isolation.js'
+import {
+  cleanupDisposableDshHost,
+  copyDshCredentialsReadOnly,
+  preflightDshTestHome,
+  verifyDshSourceHomeUntouched,
+} from './dsh-home-copy.js'
 import {
   DEFAULT_CLAUDE_MODEL,
   DEFAULT_EVIDENCE_ROOT,
@@ -91,6 +115,7 @@ import {
   preflightThreeHomesIsolated,
   recordAttempt,
   unwrapOk,
+  verifyLiveSessionBinding,
   type LiveAttemptRecord,
 } from './e01-e02-live-helpers.js'
 import { emitScenarioProbeEvidence, evaluateReleaseGateEligibility } from './release-gate.js'
@@ -125,10 +150,22 @@ function isSameOrInside(candidate: string, base: string): boolean {
   return candidate === base || candidate.startsWith(base + sep)
 }
 
+function assertNoParentOverlap(parentDir: string, forbiddenDir: string, code: string): void {
+  const canonicalParent = resolveCanonicalPath(parentDir)
+  const canonicalForbidden = resolveCanonicalPath(forbiddenDir)
+  if (isSameOrInside(canonicalParent, canonicalForbidden) || isSameOrInside(canonicalForbidden, canonicalParent)) {
+    throw new HarnessIsolationError(
+      code,
+      'Refusing disposable Codex clone parent that overlaps CONDUCTABLE_TEST_CODEX_HOME.',
+    )
+  }
+}
+
 /**
  * Clones ONLY regular non-symlink Codex auth/config files (`auth.json`, optional `config.toml`)
- * into a fresh mode-`0700` directory under `artifacts/tmp/` with mode `0600` files, rejecting
- * `~/.codex` and any direct use of `CONDUCTABLE_TEST_CODEX_HOME`.
+ * into a fresh mode-`0700` directory under `artifacts/tmp/` with mode `0600` files, checking
+ * containment BEFORE `mkdirSync`/`mkdtempSync` and rejecting `~/.codex` or any overlap with
+ * `CONDUCTABLE_TEST_CODEX_HOME`.
  */
 export function cloneCodexAuthToDisposableHome(
   sourceCodexHome: string,
@@ -136,26 +173,34 @@ export function cloneCodexAuthToDisposableHome(
 ): DisposableCodexHomeClone {
   const canonicalSource = assertNotOwnerHarnessHome(sourceCodexHome, 'codex')
   const tmpBase = join(REPO_ROOT, 'artifacts', 'tmp', 'disposable-codex-home')
+
+  // Guard parent directory overlap BEFORE mkdirSync / mkdtempSync.
+  assertNotOwnerHarnessHome(tmpBase, 'codex')
+  assertNoParentOverlap(tmpBase, canonicalSource, 'TEST_CODEX_HOME_DIRECT_USE_FORBIDDEN')
+  const envCodexRaw = sourceEnv['CONDUCTABLE_TEST_CODEX_HOME']?.trim()
+  if (envCodexRaw) {
+    assertNoParentOverlap(tmpBase, envCodexRaw, 'TEST_CODEX_HOME_DIRECT_USE_FORBIDDEN')
+  }
+
+  // Validate source auth.json BEFORE creating any disposable directory.
+  const srcAuthPath = join(canonicalSource, 'auth.json')
+  if (!existsSync(srcAuthPath)) {
+    throw new HarnessIsolationError(
+      'MISSING_CODEX_AUTH',
+      'Source CONDUCTABLE_TEST_CODEX_HOME lacks regular auth.json.',
+    )
+  }
+  const srcAuthStat = lstatSync(srcAuthPath)
+  if (srcAuthStat.isSymbolicLink() || !srcAuthStat.isFile()) {
+    throw new HarnessIsolationError(
+      'SYMLINK_CODEX_AUTH_FORBIDDEN',
+      'Refusing symlink or non-regular auth.json in CONDUCTABLE_TEST_CODEX_HOME.',
+    )
+  }
+
   mkdirSync(tmpBase, { recursive: true })
   const destDir = mkdtempSync(join(tmpBase, 'e03-codex-'))
   chmodSync(destDir, 0o700)
-
-  const canonicalDest = assertNotOwnerHarnessHome(destDir, 'codex')
-  if (isSameOrInside(canonicalDest, canonicalSource)) {
-    rmSync(destDir, { recursive: true, force: true })
-    throw new HarnessIsolationError(
-      'TEST_CODEX_HOME_DIRECT_USE_FORBIDDEN',
-      'Refusing to run Codex directly inside source CONDUCTABLE_TEST_CODEX_HOME.',
-    )
-  }
-  const envCodexRaw = sourceEnv['CONDUCTABLE_TEST_CODEX_HOME']?.trim()
-  if (envCodexRaw && isSameOrInside(canonicalDest, resolveCanonicalPath(envCodexRaw))) {
-    rmSync(destDir, { recursive: true, force: true })
-    throw new HarnessIsolationError(
-      'TEST_CODEX_HOME_DIRECT_USE_FORBIDDEN',
-      'Refusing to run Codex directly inside CONDUCTABLE_TEST_CODEX_HOME.',
-    )
-  }
 
   const copiedFiles: string[] = []
   try {
@@ -163,25 +208,11 @@ export function cloneCodexAuthToDisposableHome(
       const srcPath = join(canonicalSource, filename)
       if (!existsSync(srcPath)) continue
       const st = lstatSync(srcPath)
-      if (st.isSymbolicLink() || !st.isFile()) {
-        if (filename === 'auth.json') {
-          throw new HarnessIsolationError(
-            'SYMLINK_CODEX_AUTH_FORBIDDEN',
-            'Refusing symlink or non-regular auth.json in CONDUCTABLE_TEST_CODEX_HOME.',
-          )
-        }
-        continue
-      }
+      if (st.isSymbolicLink() || !st.isFile()) continue
       const destPath = join(destDir, filename)
       copyFileSync(srcPath, destPath)
       chmodSync(destPath, 0o600)
       copiedFiles.push(filename)
-    }
-    if (!copiedFiles.includes('auth.json')) {
-      throw new HarnessIsolationError(
-        'MISSING_CODEX_AUTH',
-        'Source CONDUCTABLE_TEST_CODEX_HOME lacks regular auth.json.',
-      )
     }
   } catch (err) {
     rmSync(destDir, { recursive: true, force: true })
@@ -201,8 +232,38 @@ export function cloneCodexAuthToDisposableHome(
 }
 
 /**
+ * Wraps a `ClaudeRuntimeTransport` to capture the real observed `init.model` from the Claude Code
+ * SDK `init` stream event rather than trusting the requested default model string.
+ */
+function wrapClaudeTransportForModelObservation(
+  inner: ClaudeRuntimeTransport,
+  onModel: (modelId: string) => void,
+): ClaudeRuntimeTransport {
+  return {
+    startTurn(input) {
+      const handle = inner.startTurn(input)
+      return {
+        ...handle,
+        events: {
+          async *[Symbol.asyncIterator]() {
+            for await (const ev of handle.events) {
+              if (ev.kind === 'init' && typeof ev.model === 'string' && ev.model.trim().length > 0) {
+                onModel(ev.model.trim())
+              }
+              yield ev
+            }
+          },
+        },
+      }
+    },
+    listHistory: inner.listHistory.bind(inner),
+  }
+}
+
+/**
  * Creates a live Claude provider session for E03 strictly inside `#215`'s disposable `0700`
- * config clone (never pointing `CLAUDE_CONFIG_DIR` at `CONDUCTABLE_TEST_CLAUDE_HOME`).
+ * config clone (never pointing `CLAUDE_CONFIG_DIR` at `CONDUCTABLE_TEST_CLAUDE_HOME`) and
+ * captures the observed `init.model` from the Claude SDK transport.
  */
 export async function createClaudeE03Session(params: {
   readonly homeDir: string
@@ -211,22 +272,29 @@ export async function createClaudeE03Session(params: {
 }): Promise<{
   readonly provider: ReturnType<typeof createClaudeProvider>
   readonly configDir: string
+  getObservedModelId(): string | null
   dispose(): Promise<void>
 }> {
   const disposable = cloneClaudeAuthToDisposableConfigDir(params.homeDir, undefined, params.sourceEnv)
   let restoreEnv: (() => void) | null = null
   let provider: ReturnType<typeof createClaudeProvider> | null = null
+  let observedModelId: string | null = null
   try {
     assertNotDesignatedClaudeTestHome(disposable.configDir, params.sourceEnv)
     restoreEnv = applyIsolatedClaudeProcessEnv(disposable.configDir, params.sourceEnv)
-    provider = createClaudeProvider({
+    const config: ClaudeProviderConfig = {
       providerInstanceId: asProviderInstanceId('claude:e03-live'),
       defaultWorkspace: { rootPath: params.workspace },
       model: DEFAULT_CLAUDE_MODEL,
       configDir: disposable.configDir,
       settingSources: ['user', 'project'],
       permissionMode: 'default',
+    }
+    const baseTransport = new ClaudeSdkTransport(resolveClaudeConfig(config))
+    const observedTransport = wrapClaudeTransportForModelObservation(baseTransport, (m) => {
+      observedModelId = m
     })
+    provider = createClaudeProvider(config, observedTransport)
   } catch (err) {
     if (restoreEnv) restoreEnv()
     disposable.dispose()
@@ -237,6 +305,7 @@ export async function createClaudeE03Session(params: {
   return {
     provider,
     configDir: disposable.configDir,
+    getObservedModelId: () => observedModelId,
     async dispose() {
       if (disposed) return
       disposed = true
@@ -247,6 +316,130 @@ export async function createClaudeE03Session(params: {
         disposable.dispose()
       }
     },
+  }
+}
+
+interface DshReadyPayload {
+  readonly ok: boolean
+  readonly port?: number
+  readonly nativeId?: string
+  readonly modelId?: string
+  readonly error?: string
+}
+
+async function waitForReadyFile(path: string, timeoutMs = 60_000): Promise<DshReadyPayload> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(path)) {
+      return JSON.parse(readFileSync(path, 'utf8')) as DshReadyPayload
+    }
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  return { ok: false, error: `Timed out after ${timeoutMs}ms waiting for E03 DSH driver` }
+}
+
+/**
+ * Boots an isolated disposable DSH host for E03 using `dsh-home-copy.ts` (`cliPath` bound to
+ * preflight, `0600` read-only `.credentials.yaml` copy, and unconditional `cleanupDisposableDshHost`
+ * on BOTH startup failure and disposal even when `KEEP_DSH_TMP=1`).
+ */
+export async function createDisposableDshE03Session(params: {
+  readonly sourceDshHome: string
+  readonly dshVersion: string
+  readonly cliPath: string
+  readonly sourceEnv: NodeJS.ProcessEnv
+}): Promise<
+  LiveHarnessSession & {
+    readonly hostHomeDir: string
+  }
+> {
+  const controlToken = randomBytes(24).toString('hex')
+  const dummyBridgeToken = randomBytes(24).toString('hex')
+  let host: IsolatedDshHost | null = null
+  let proc: BootedDshProcess | null = null
+  try {
+    host = await createIsolatedDshHost({ prefix: 'e03-dsh-live-', cliPath: params.cliPath })
+    copyDshCredentialsReadOnly(params.sourceDshHome, host.homeDir, params.sourceEnv)
+
+    const pluginDir = join(host.homeDir, 'e03-dsh-driver-plugin')
+    mkdirSync(pluginDir, { recursive: true })
+    writeFileSync(
+      join(pluginDir, 'package.json'),
+      JSON.stringify(
+        {
+          name: 'conductable-ring-dsh-live',
+          version: '0.0.0',
+          type: 'module',
+          main: 'index.js',
+          dsh: { bundle: { patch: './cordis.patch.yml' } },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    writeFileSync(
+      join(pluginDir, 'cordis.patch.yml'),
+      '- insert:\n    - id: conductable-ring-dsh-live\n      name: conductable-ring-dsh-live\n',
+      'utf8',
+    )
+    writeFileSync(join(pluginDir, 'index.js'), buildDshRingDriverPlugin(params.dshVersion), 'utf8')
+
+    await host.pluginAdd(pluginDir)
+    const readyFile = join(host.homeDir, 'e03-dsh-ready.json')
+    proc = await host.boot({
+      extraEnv: {
+        CONDUCTABLE_RING_DSH_READY: readyFile,
+        CONDUCTABLE_RING_BRIDGE_URL: 'http://127.0.0.1:1',
+        CONDUCTABLE_RING_BRIDGE_TOKEN: dummyBridgeToken,
+        CONDUCTABLE_RING_CONTROL_TOKEN: controlToken,
+      },
+    })
+    const ready = await waitForReadyFile(readyFile, 60_000)
+    if (!ready.ok || !ready.port || !ready.nativeId || !ready.modelId) {
+      throw new Error(`E03 DSH driver failed to start: ${ready.error ?? 'missing ready fields'}`)
+    }
+
+    const controlUrl = `http://127.0.0.1:${ready.port}`
+    const bootedHost = host
+    const bootedProc = proc
+    host = null
+    proc = null
+
+    return {
+      harness: 'dsh',
+      nativeId: ready.nativeId,
+      modelId: ready.modelId,
+      hostHomeDir: bootedHost.homeDir,
+      async runPrompt(prompt: string, requestId: string): Promise<void> {
+        const resp = await fetch(`${controlUrl}/prompt`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${controlToken}`,
+          },
+          body: JSON.stringify({ prompt, requestId }),
+        })
+        const data = (await resp.json()) as { ok?: boolean; error?: string }
+        if (!resp.ok || !data.ok) {
+          throw new Error(`E03 DSH turn failed (${resp.status}): ${data.error ?? 'unknown error'}`)
+        }
+      },
+      async dispose(): Promise<void> {
+        try {
+          await bootedProc.shutdown()
+        } finally {
+          await cleanupDisposableDshHost(bootedHost)
+        }
+      },
+    }
+  } catch (err) {
+    try {
+      if (proc) await proc.shutdown()
+    } finally {
+      if (host) await cleanupDisposableDshHost(host)
+    }
+    throw err
   }
 }
 
@@ -356,14 +549,14 @@ function createDshE03RegistryAdapter(
 
 /**
  * Runs the `mode=real` E03 scenario (4-level hierarchy, cross-group membership, independent
- * reporting, bounded grant expiry/revocation, coordination task/report, and real DSH + Codex +
- * Claude provider sessions), emitting an `E03` manifest under `evidenceRoot`.
+ * reporting, bounded grant expiry/revocation, real DSH + Codex + Claude provider sessions bound
+ * to the hierarchy, and delegated task/report completion), emitting an `E03` manifest under
+ * `evidenceRoot`.
  */
 export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE03RunResult> {
   const sourceEnv = options.env ?? process.env
   const evidenceRoot = options.evidenceRoot ?? DEFAULT_EVIDENCE_ROOT
   const attempts: LiveAttemptRecord[] = []
-  const preflight = preflightThreeHomesIsolated(sourceEnv)
 
   const expected = {
     fourLevelAcyclicHierarchy: true,
@@ -374,33 +567,70 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
     boundedGrantExpiryAndRevocation: true,
     unauthorizedMutationRefused: true,
     realProvidersExecuted: true,
+    sessionBindingsVerified: true,
     taskAndIndependentReportCompleted: true,
     liveProvidersCompleted: 3,
   }
 
-  const expectedDshVersion = sourceEnv['DSH_EXPECTED_VERSION']?.trim() || '0.4.1-alpha.1'
-  const preflightReasons = !preflight.ok
-    ? [...preflight.reasons]
-    : preflight.versions['dsh'] !== expectedDshVersion
-      ? [
-          `Observed DSH CLI version "${String(preflight.versions['dsh'])}" does not match pinned DSH_EXPECTED_VERSION "${expectedDshVersion}"`,
-        ]
-      : []
+  // 1. Preflight DSH (including DSH_EXPECTED_VERSION pin) and clone Codex auth BEFORE any Codex
+  //    CLI invocation so `codex --version` / `codex login status` NEVER touch the source home.
+  const dshPreflight = preflightDshTestHome(sourceEnv)
+  const rawCodexHome = sourceEnv['CONDUCTABLE_TEST_CODEX_HOME']?.trim() ?? ''
+  let codexClone: DisposableCodexHomeClone | null = null
+  let codexCloneDir: string | null = null
+  let earlyReasons: string[] = []
 
-  if (!preflight.ok || preflightReasons.length > 0) {
+  if (!dshPreflight.ok) {
+    earlyReasons.push(...dshPreflight.reasons)
+  }
+  if (!rawCodexHome) {
+    earlyReasons.push('CONDUCTABLE_TEST_CODEX_HOME is not set')
+  } else {
+    try {
+      codexClone = cloneCodexAuthToDisposableHome(rawCodexHome, sourceEnv)
+      codexCloneDir = codexClone.codexHome
+    } catch (err) {
+      earlyReasons.push(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const preflightEnv: NodeJS.ProcessEnv = codexClone
+    ? { ...sourceEnv, CONDUCTABLE_TEST_CODEX_HOME: codexClone.codexHome }
+    : sourceEnv
+  const preflight =
+    earlyReasons.length === 0 ? preflightThreeHomesIsolated(preflightEnv) : null
+
+  if (!dshPreflight.ok || !codexClone || !preflight || !preflight.ok) {
+    if (codexClone) {
+      codexClone.dispose()
+      codexClone = null
+    }
+    const reasons =
+      earlyReasons.length > 0
+        ? earlyReasons
+        : preflight && !preflight.ok
+          ? [...preflight.reasons]
+          : ['Three-home preflight failed']
     const emitted = await emitScenarioProbeEvidence({
       requirement: 'R02',
       testId: 'E03',
       status: 'NOT_VERIFIED',
       credentialsPresent: false,
-      versions: { ...preflight.versions, node: process.version },
+      versions: {
+        dsh: dshPreflight.dshVersion,
+        ...(preflight ? preflight.versions : {}),
+        node: process.version,
+      },
       command: E03_LIVE_COMMAND,
       expected,
-      actual: { preflightReady: false, reasons: preflightReasons, attempts },
-      sideEffects: { liveProvidersLaunched: false },
-      logs: [`[E03-live] NOT_VERIFIED: ${preflightReasons.join('; ')}`],
-      trace: [{ phase: 'preflight', ready: false, reasons: preflightReasons }],
-      notes: `NOT_VERIFIED: ${preflightReasons.join('; ')}`,
+      actual: { preflightReady: false, reasons, attempts },
+      sideEffects: {
+        liveProvidersLaunched: false,
+        disposableCodexCloneCleaned: codexCloneDir === null ? true : !existsSync(codexCloneDir),
+      },
+      logs: [`[E03-live] NOT_VERIFIED: ${reasons.join('; ')}`],
+      trace: [{ phase: 'preflight', ready: false, reasons }],
+      notes: `NOT_VERIFIED: ${reasons.join('; ')}`,
       evidenceRoot,
       caseSlug: 'e03-live-not-verified',
     })
@@ -421,22 +651,16 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
   mkdirSync(claudeWorkspace, { recursive: true })
 
   let clockMs = Date.now()
-
   const trace: Record<string, unknown>[] = []
   const logs: string[] = []
   const models: ModelIdentity[] = []
-
-  const ringEnv = await createRingEnvironment({
-    dshNativeId: 'e03-dsh-initial',
-    codexNativeId: 'e03-codex-initial',
-    claudeNativeId: 'e03-claude-initial',
-  })
 
   const access = createAccessService({ ownerSecretStore: new InMemoryOwnerSecretStore() })
   const sessionRepo = new SqliteSessionRepository({ dbPath: join(scratch, 'e03-sessions.sqlite') })
   const sessionReg = createSessionRegistry({ repository: sessionRepo })
   const orgDb = openOrganizationDb(join(scratch, 'e03-org.sqlite'))
   const orgRepo = new OrganizationRepository(orgDb)
+  orgRepo.ensureDefaultPersonalOrg()
   const orgRuntime = createOrganizationRuntime({ repository: orgRepo, clock: () => clockMs })
   const coordDb = openCoordinationDb(join(scratch, 'e03-coord.sqlite'))
   const coordRepo = new CoordinationRepository(coordDb)
@@ -464,6 +688,9 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
         credential.context && typeof credential.context === 'object'
           ? (credential.context as Record<string, unknown>)
           : null
+      if (typeof ctxRec?.['endpointRef'] === 'string' && ctxRec['endpointRef'].trim().length > 0) {
+        return { endpointRef: ctxRec['endpointRef'].trim() as EndpointRef }
+      }
       const agent = typeof ctxRec?.['agent'] === 'string' ? ctxRec['agent'].trim() : ''
       return agent ? { endpointRef: `dsh:${agent}` as EndpointRef } : undefined
     },
@@ -493,20 +720,20 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
     }
   }
 
-  let dshSession: LiveHarnessSession | null = null
+  let dshSession: (LiveHarnessSession & { readonly hostHomeDir: string }) | null = null
+  let dshHostHomeDir: string | null = null
   let disposeDshReg: (() => void) | null = null
-  let codexClone: DisposableCodexHomeClone | null = null
-  let codexCloneDir: string | null = null
   let codexProvider: CodexRuntimeProvider | null = null
   let disposeCodexReg: (() => void) | null = null
   let claudeSession: Awaited<ReturnType<typeof createClaudeE03Session>> | null = null
   let claudeConfigDir: string | null = null
   let disposeClaudeReg: (() => void) | null = null
   let livePassed = false
+  const teardownErrors: unknown[] = []
 
   try {
-    // 1. Seed 4-level acyclic hierarchy (Root -> Lead -> Sublead -> Worker), cross-group
-    //    membership, and independent human auditor report route.
+    // 2. Seed 4-level acyclic hierarchy (Root -> Lead -> Sublead -> Worker), cross-group
+    //    membership, and independent human auditor report routes.
     unwrapOk(
       await owner.organization.command('commit', {
         requestId: asRequestId('e03-live-seed'),
@@ -526,6 +753,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
           { kind: 'addMember', memberId: 'p_worker', scopeId: 'scope_beta' },
           { kind: 'grantCapability', principalId: 'p_human_audit', capability: 'read', scopeId: 'scope_alpha' },
           { kind: 'addReportRoute', from: 'p_worker', to: 'p_human_audit', scopeId: 'scope_alpha' },
+          { kind: 'addReportRoute', from: 'p_sublead', to: 'p_human_audit', scopeId: 'scope_alpha' },
         ],
       }),
       'e03 seed hierarchy',
@@ -538,7 +766,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       betaMembers.items.some((p) => p.id === 'p_worker')
     if (!crossGroupOk) throw new Error('E03 cross-group membership check failed')
 
-    // 2. Cycle attempt (Worker manages Root) MUST be rejected with CONFLICT.
+    // 3. Cycle attempt (Worker manages Root) MUST be rejected with CONFLICT.
     const cycleRes = await owner.organization.command('commit', {
       requestId: asRequestId('e03-live-cycle'),
       changes: [{ kind: 'setManager', memberId: 'p_root', managerId: 'p_worker', scopeId: 'scope_alpha' }],
@@ -547,7 +775,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       throw new Error(`Expected CONFLICT for cycle attempt, got ${JSON.stringify(cycleRes)}`)
     }
 
-    // 3. Independent reporting route resolves directly to p_human_audit; unrouted dead-letters.
+    // 4. Independent reporting route resolves directly to p_human_audit; unrouted dead-letters.
     const route = unwrapOk(
       await owner.organization.query('resolveReportRecipients', {
         subjectParticipantId: 'p_worker' as ParticipantId,
@@ -575,7 +803,8 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       throw new Error(`Expected deadLetter for scope_unrouted, got ${JSON.stringify(unrouted)}`)
     }
 
-    // 4. Bounded grant expiry, scoped revocation, and unauthorized org mutation refusal.
+    // 5. Bounded grant expiry, scoped revocation (verifying beta is still allowed after alpha
+    //    expires and immediately before revoking beta), and unauthorized org mutation refusal.
     unwrapOk(
       await owner.organization.command('bindEndpoint', {
         requestId: asRequestId('e03-live-bind-worker'),
@@ -636,6 +865,17 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
     )
     if (afterExpiry.allowed) throw new Error('Expected worker denied in scope_alpha after expiry')
 
+    const betaBeforeRevoke = unwrapOk(
+      await workerClient.organization.query('explainAuthority', {
+        action: 'organization.read',
+        scopeId: 'scope_beta',
+      }),
+      'explainAuthority beta before revoke',
+    )
+    if (!betaBeforeRevoke.allowed) {
+      throw new Error('Expected worker still allowed in scope_beta after scope_alpha expiry and before revocation')
+    }
+
     unwrapOk(
       await owner.organization.command('commit', {
         requestId: asRequestId('e03-live-revoke-beta'),
@@ -665,18 +905,26 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       cycleCode: cycleRes.error.code,
       alphaRecipients: route.recipients,
       unroutedDeadLetter: unrouted.deadLetter,
+      betaAllowedBeforeRevoke: betaBeforeRevoke.allowed,
       unauthorizedCode: unauthMut.error.code,
     })
 
-    // 5. Boot real DSH, Codex (disposable 0700 clone), and Claude (#215 disposable 0700 clone)
-    //    and execute real turns bound to Root (DSH), Lead (Codex), and Sublead (Claude).
+    // 6. Boot real DSH (disposable 0700 host), Codex (disposable 0700 clone), and Claude (#215
+    //    disposable 0700 clone), execute live turns, and bind the REAL live session endpoints to
+    //    p_root (DSH), p_lead (Codex), and p_sublead (Claude).
     const nonce = `E03LIVE-${randomBytes(4).toString('hex').toUpperCase()}`
 
     dshSession = await recordAttempt(attempts, 'dsh-boot', 'dsh', 'e03-dsh-boot', () =>
-      createRealDshLiveSession({ env: ringEnv, homeDir: preflight.dshHome }),
+      createDisposableDshE03Session({
+        sourceDshHome: dshPreflight.dshHome,
+        dshVersion: dshPreflight.dshVersion,
+        cliPath: dshPreflight.cliPath,
+        sourceEnv,
+      }),
     )
+    dshHostHomeDir = dshSession.hostHomeDir
     const dshId = asProviderInstanceId('dsh:e03-live')
-    const dshAdapter = createDshE03RegistryAdapter(dshId, preflight.versions['dsh'] ?? '0.4.1-alpha.1', dshSession)
+    const dshAdapter = createDshE03RegistryAdapter(dshId, dshPreflight.dshVersion, dshSession)
     disposeDshReg = sessionReg.register('provider', {
       id: dshId,
       apiRange: '^1.0.0',
@@ -686,8 +934,6 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
     await sessionReg.reconcileProvider(dshId)
     models.push({ provider: 'dsh', modelId: dshSession.modelId, kind: 'real' })
 
-    codexClone = cloneCodexAuthToDisposableHome(preflight.codexHome, sourceEnv)
-    codexCloneDir = codexClone.codexHome
     let codexModelId: string | null = null
     const codexEnv = buildIsolatedCodexEnv(codexClone.codexHome, sourceEnv)
     const codexId = asProviderInstanceId('codex:e03-live')
@@ -726,7 +972,6 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       capabilities: claudeSession.provider.describe().supportedCapabilities,
       implementation: claudeSession.provider,
     })
-    models.push({ provider: 'claude', modelId: DEFAULT_CLAUDE_MODEL, kind: 'real' })
 
     const dshCreated = unwrapOk(
       await owner.session.command('create', {
@@ -780,50 +1025,158 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
         `Acknowledge E03 hierarchy sublead turn with token: ${nonce}`,
       ),
     )
+    const observedClaudeModel = claudeSession.getObservedModelId()
+    if (!observedClaudeModel) {
+      throw new Error('Claude SDK transport did not emit an observed init.model during E03 live run')
+    }
+    models.push({ provider: 'claude', modelId: observedClaudeModel, kind: 'real' })
+
+    // Bind the ACTUAL live session refs to p_root, p_lead, and p_sublead and verify each binding.
+    const dshView = unwrapOk(await owner.session.query('get', { sessionId: dshCreated.sessionId! }), 'get dsh session')
+    const codexView = unwrapOk(await owner.session.query('get', { sessionId: codexCreated.sessionId! }), 'get codex session')
+    const claudeView = unwrapOk(await owner.session.query('get', { sessionId: claudeCreated.sessionId! }), 'get claude session')
+
+    const dshEndpoint = `${dshView.ref.providerInstanceId}:${dshView.ref.nativeId}` as EndpointRef
+    const codexEndpoint = `${codexView.ref.providerInstanceId}:${codexView.ref.nativeId}` as EndpointRef
+    const claudeEndpoint = `${claudeView.ref.providerInstanceId}:${claudeView.ref.nativeId}` as EndpointRef
+
+    unwrapOk(
+      await owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('e03-bind-root-live'),
+        participantId: 'p_root' as ParticipantId,
+        endpointRef: dshEndpoint,
+        primary: true,
+      }),
+      'bind p_root live session',
+    )
+    unwrapOk(
+      await owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('e03-bind-lead-live'),
+        participantId: 'p_lead' as ParticipantId,
+        endpointRef: codexEndpoint,
+        primary: true,
+      }),
+      'bind p_lead live session',
+    )
+    unwrapOk(
+      await owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('e03-bind-sublead-live'),
+        participantId: 'p_sublead' as ParticipantId,
+        endpointRef: claudeEndpoint,
+        primary: true,
+      }),
+      'bind p_sublead live session',
+    )
+
+    const rootBindings = unwrapOk(
+      await owner.organization.query('bindings', { participantId: 'p_root' as ParticipantId, status: 'active' }),
+      'bindings p_root',
+    )
+    const leadBindings = unwrapOk(
+      await owner.organization.query('bindings', { participantId: 'p_lead' as ParticipantId, status: 'active' }),
+      'bindings p_lead',
+    )
+    const subleadBindings = unwrapOk(
+      await owner.organization.query('bindings', { participantId: 'p_sublead' as ParticipantId, status: 'active' }),
+      'bindings p_sublead',
+    )
+
+    for (const [label, check] of [
+      ['p_root/dsh', verifyLiveSessionBinding(rootBindings.items, dshView.ref)],
+      ['p_lead/codex', verifyLiveSessionBinding(leadBindings.items, codexView.ref)],
+      ['p_sublead/claude', verifyLiveSessionBinding(subleadBindings.items, claudeView.ref)],
+    ] as const) {
+      if (!check.ok) {
+        throw new Error(`E03 live session binding check failed for ${label}: matched=${String(check.matchedEndpointRef)}`)
+      }
+    }
+
     trace.push({
-      step: 'live-providers-completed',
+      step: 'live-providers-bound-and-completed',
       dshSessionId: dshCreated.sessionId,
       codexSessionId: codexCreated.sessionId,
       claudeSessionId: claudeCreated.sessionId,
       models,
     })
 
-    // 6. Coordination task, delegation to p_worker, independent report to p_human_audit,
-    //    and explicit task completion (R04).
+    // 7. Coordination task: resolve report routes dynamically from organization for p_sublead,
+    //    delegate to p_sublead, authenticate p_sublead via its REAL bound Claude session endpoint,
+    //    claim assignment, submit independent report AS p_sublead, verify author & auditor delivery,
+    //    and explicitly complete the task (R04).
     const coord = owner.coordination
     if (!coord) throw new Error('Expected owner.coordination bound view')
+    const subleadRoute = unwrapOk(
+      await owner.organization.query('resolveReportRecipients', {
+        subjectParticipantId: 'p_sublead' as ParticipantId,
+        scopeId: 'scope_alpha',
+      }),
+      'resolveReportRecipients p_sublead',
+    )
+    if (
+      subleadRoute.deadLetter ||
+      !subleadRoute.recipients.includes('p_human_audit' as ParticipantId) ||
+      subleadRoute.recipients.includes('p_lead' as ParticipantId) ||
+      subleadRoute.recipients.includes('p_root' as ParticipantId)
+    ) {
+      throw new Error(`Unexpected p_sublead report route: ${JSON.stringify(subleadRoute)}`)
+    }
+
     const taskCreated = unwrapOk(
       await coord.command('createTask', {
         requestId: asRequestId('e03-live-create-task'),
         scopeId: 'scope_alpha',
         title: 'E03 Live Hierarchy Verification Task',
-        goal: `Verify 4-level hierarchy with live providers (${nonce})`,
+        goal: `Verify 4-level hierarchy with live bound providers (${nonce})`,
         mode: 'exclusive',
         completionCriteria: {
-          summary: 'Live providers executed and independent report delivered to p_human_audit',
+          summary: 'Live bound providers executed and independent report delivered to p_human_audit',
           requiresReviewer: false,
         },
-        reportRoutes: ['p_human_audit' as ParticipantId],
+        reportRoutes: subleadRoute.recipients,
       }),
       'createTask',
     )
     const taskId = taskCreated.data.id
-    unwrapOk(
+    const delegated = unwrapOk(
       await coord.command('delegate', {
         requestId: asRequestId('e03-live-delegate'),
         taskId,
-        participantId: 'p_worker' as ParticipantId,
+        participantId: 'p_sublead' as ParticipantId,
       }),
-      'delegate',
+      'delegate to p_sublead',
+    )
+
+    const subleadClient = unwrapOk(
+      await access.authenticate({
+        kind: 'hostCall',
+        ingressId: AGENT_TOOLS_DSH_INGRESS_ID,
+        context: { endpointRef: claudeEndpoint },
+      }),
+      'auth p_sublead via bound live Claude endpoint',
+    )
+    if (!subleadClient.coordination) {
+      throw new Error('Expected subleadClient.coordination bound view')
+    }
+    unwrapOk(
+      await subleadClient.coordination.command('claimAssignment', {
+        requestId: asRequestId('e03-live-sublead-claim'),
+        taskId,
+        assignmentId: delegated.data.id,
+      }),
+      'p_sublead claimAssignment',
     )
     const reportSubmitted = unwrapOk(
-      await coord.command('submitReport', {
+      await subleadClient.coordination.command('submitReport', {
         requestId: asRequestId('e03-live-report'),
         taskId,
-        summary: `E03 live hierarchy report (${nonce})`,
+        assignmentId: delegated.data.id,
+        summary: `E03 live hierarchy report from bound p_sublead (${nonce})`,
       }),
-      'submitReport',
+      'p_sublead submitReport',
     )
+    if (reportSubmitted.data.author !== ('p_sublead' as ParticipantId)) {
+      throw new Error(`Expected report author=p_sublead, got ${String(reportSubmitted.data.author)}`)
+    }
     while ((await coordRuntime.processOutboxOnce()) === 'processed') {
       // Drain report delivery outbox rows.
     }
@@ -831,10 +1184,12 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       !deliveredReports.some(
         (r) =>
           r.taskId === taskId &&
-          r.recipients.includes('p_human_audit' as ParticipantId),
+          r.recipients.includes('p_human_audit' as ParticipantId) &&
+          !r.recipients.includes('p_lead' as ParticipantId) &&
+          !r.recipients.includes('p_root' as ParticipantId),
       )
     ) {
-      throw new Error('Expected independent task report delivery to p_human_audit')
+      throw new Error('Expected independent task report delivery solely to p_human_audit')
     }
     const taskBeforeComplete = unwrapOk(
       await coord.query('getTask', { taskId }),
@@ -847,7 +1202,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
         expectedRevision: taskBeforeComplete.revision,
         evidence: {
           kind: 'verification',
-          summary: 'E03 live hierarchy and independent report verified',
+          summary: 'E03 live bound hierarchy and independent report verified',
         },
       }),
       'completeTask',
@@ -863,38 +1218,61 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       step: 'coordination-task-and-report',
       taskId,
       reportId: reportSubmitted.data.id,
+      reportAuthorId: reportSubmitted.data.author,
       taskState: completedTask.state,
       deliveredReportsCount: deliveredReports.length,
     })
 
     logs.push('[E03-live] verified 4-level acyclic hierarchy, cycle CONFLICT, cross-group membership, independent human report route + deadLetter, bounded grant expiry/revocation, and unauthorized FORBIDDEN')
-    logs.push(`[E03-live] completed live turns across DSH (${dshSession.modelId}), Codex (${codexModelId}), and Claude (${DEFAULT_CLAUDE_MODEL}) plus coordination task & independent report`)
+    logs.push(`[E03-live] completed live turns across bound DSH (${dshSession.modelId}), Codex (${codexModelId}), and Claude (${observedClaudeModel}) plus bound-participant task & independent report`)
     livePassed = true
   } finally {
-    if (disposeClaudeReg) disposeClaudeReg()
-    if (claudeSession) await claudeSession.dispose()
-    if (disposeCodexReg) disposeCodexReg()
-    if (codexProvider) await codexProvider.dispose()
-    if (codexClone) codexClone.dispose()
-    if (disposeDshReg) disposeDshReg()
-    if (dshSession) await dshSession.dispose()
-    disposeIngress()
-    disposeCoordView()
-    disposeOrgView()
-    disposeSessionView()
-    disposeAuthority()
-    coordDb.close()
-    orgDb.close()
-    sessionRepo.close()
-    await ringEnv.close()
-    rmSync(scratch, { recursive: true, force: true })
+    const runSafe = async (fn: () => void | Promise<void>) => {
+      try {
+        await fn()
+      } catch (err) {
+        teardownErrors.push(err)
+      }
+    }
+    if (disposeClaudeReg) await runSafe(() => disposeClaudeReg!())
+    if (claudeSession) await runSafe(() => claudeSession!.dispose())
+    if (disposeCodexReg) await runSafe(() => disposeCodexReg!())
+    if (codexProvider) await runSafe(() => codexProvider!.dispose())
+    if (codexClone) await runSafe(() => codexClone!.dispose())
+    if (disposeDshReg) await runSafe(() => disposeDshReg!())
+    if (dshSession) await runSafe(() => dshSession!.dispose())
+    await runSafe(() => disposeIngress())
+    await runSafe(() => disposeCoordView())
+    await runSafe(() => disposeOrgView())
+    await runSafe(() => disposeSessionView())
+    await runSafe(() => disposeAuthority())
+    await runSafe(() => coordDb.close())
+    await runSafe(() => orgDb.close())
+    await runSafe(() => sessionRepo.close())
+    await runSafe(() => rmSync(scratch, { recursive: true, force: true }))
   }
 
+  if (teardownErrors.length > 0) {
+    throw teardownErrors[0]
+  }
+
+  const disposableDshHostCleaned = dshHostHomeDir !== null && !existsSync(dshHostHomeDir)
   const disposableCodexCloneCleaned = codexCloneDir !== null && !existsSync(codexCloneDir)
   const disposableClaudeCloneCleaned = claudeConfigDir !== null && !existsSync(claudeConfigDir)
-  if (!livePassed || !disposableCodexCloneCleaned || !disposableClaudeCloneCleaned) {
+  const dshSourceHomeUntouched = verifyDshSourceHomeUntouched(
+    dshPreflight.dshHome,
+    dshPreflight.sourceCredsSha256,
+    dshPreflight.sourceEntries,
+  )
+  if (
+    !livePassed ||
+    !disposableDshHostCleaned ||
+    !disposableCodexCloneCleaned ||
+    !disposableClaudeCloneCleaned ||
+    !dshSourceHomeUntouched
+  ) {
     throw new Error(
-      `E03 live post-cleanup invariant failed: livePassed=${livePassed} codexCleaned=${disposableCodexCloneCleaned} claudeCleaned=${disposableClaudeCloneCleaned}`,
+      `E03 live post-cleanup invariant failed: livePassed=${livePassed} dshCleaned=${disposableDshHostCleaned} codexCleaned=${disposableCodexCloneCleaned} claudeCleaned=${disposableClaudeCloneCleaned} dshSourceUntouched=${dshSourceHomeUntouched}`,
     )
   }
 
@@ -907,6 +1285,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
     boundedGrantExpiryAndRevocation: 'PASS',
     unauthorizedMutationRefused: 'PASS',
     realProvidersExecuted: 'PASS',
+    sessionBindingsVerified: 'PASS',
     taskAndIndependentReportCompleted: 'PASS',
   } as const
 
@@ -916,7 +1295,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
     status: 'PASS',
     credentialsPresent: true,
     models,
-    versions: { ...preflight.versions, node: process.version },
+    versions: { ...preflight.versions, dsh: dshPreflight.dshVersion, node: process.version },
     command: E03_LIVE_COMMAND,
     expected,
     actual: {
@@ -929,18 +1308,21 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       boundedGrantExpiryAndRevocation: true,
       unauthorizedMutationRefused: true,
       realProvidersExecuted: true,
+      sessionBindingsVerified: true,
       taskAndIndependentReportCompleted: true,
       liveProvidersCompleted: 3,
       attempts,
     },
     sideEffects: {
+      disposableDshHostCleaned,
       disposableCodexCloneCleaned,
       disposableClaudeCloneCleaned,
+      dshSourceHomeUntouched,
     },
     logs,
     trace,
     notes:
-      'Real three-provider E03 run (mode=real, disposable DSH/Codex/Claude clones) verified 4-level acyclic hierarchy, cross-group membership, independent reporting, bounded grant expiry/revocation, and coordination task/report completion.',
+      'Real three-provider E03 run (mode=real, disposable DSH/Codex/Claude clones) verified 4-level acyclic hierarchy, cross-group membership, independent reporting, bounded grant expiry/revocation, live bound provider sessions, and bound-participant coordination task/report completion.',
     evidenceRoot,
     caseSlug: 'e03-live',
   })
