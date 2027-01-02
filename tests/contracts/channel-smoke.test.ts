@@ -146,7 +146,7 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
       feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
     })
 
-    // First verify stale/unrelated messages from the CORRECT user do NOT count as replies,
+    // First verify stale/unrelated/spoofed messages from the CORRECT user do NOT count as replies,
     // and Feishu uses long-connection WS (NEVER GET /im/v1/messages?container_id_type=chat history)
     let feishuHistoryCalls = 0
     const staleWs = makeFakeFeishuWsCtor([
@@ -157,19 +157,61 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
           message: { message_id: 'om_stale_1', chat_id: 'oc_smoke_group_01', content: '{"text":"unrelated"}' },
         },
       }),
+      // Challenge placed only in an unrelated JSON field (not text) MUST NOT match
       makeFeishuEventFrame({
         header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
         event: {
           sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
           message: {
-            message_id: 'om_nested_1',
+            message_id: 'om_extra_1',
             chat_id: 'oc_smoke_group_01',
-            parent_id: 'om_other',
-            root_id: 'om_prompt_1',
-            content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
+            parent_id: 'om_prompt_1',
+            mentions: [{ key: '@_user_1' }],
+            content: JSON.stringify({ text: '@_user_1 not the challenge', extra: challenge }),
           },
         },
       }, 2n),
+      // Missing @mention evidence MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: 'om_nomention_1',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            content: JSON.stringify({ text: challenge }),
+          },
+        },
+      }, 3n),
+      // Missing header.app_id MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: 'om_noapp_1',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            mentions: [{ key: '@_user_1' }],
+            content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
+          },
+        },
+      }, 4n),
+      // Blank message_id MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: '   ',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            mentions: [{ key: '@_user_1' }],
+            content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
+          },
+        },
+      }, 5n),
     ])
     const staleRes = await runChannelsLiveSmoke({
       dshHome,
@@ -219,6 +261,7 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
               message_id: 'om_reply_1',
               chat_id: 'oc_smoke_group_01',
               parent_id: 'om_prompt_1',
+              mentions: [{ key: '@_user_1' }],
               content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
             },
           },
@@ -447,7 +490,7 @@ globalThis.fetch = async (input, init) => {
           header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
           event: {
             sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
-            message: { message_id: 'om_reply_1', chat_id: 'oc_smoke_group_01', parent_id: 'om_prompt_1', content: JSON.stringify({ text: `@_user_1 ${challenge}` }) },
+            message: { message_id: 'om_reply_1', chat_id: 'oc_smoke_group_01', parent_id: 'om_prompt_1', mentions: [{ key: '@_user_1' }], content: JSON.stringify({ text: `@_user_1 ${challenge}` }) },
           },
         }),
       ]) as unknown as typeof WebSocket,
@@ -647,7 +690,7 @@ globalThis.fetch = async (input, init) => {
       if (activeWs?.readyState === 1) {
         activeWs.dispatchEvent(new MessageEvent('message', { data: makeFrame({
           header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
-          event: { sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } }, message: { message_id: 'om_reply_1', chat_id: 'oc_smoke_group_01', parent_id: 'om_prompt_1', content: JSON.stringify({ text: lastChallenge }) } },
+          event: { sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } }, message: { message_id: 'om_reply_1', chat_id: 'oc_smoke_group_01', parent_id: 'om_prompt_1', mentions: [{ key: '@_user_1' }], content: JSON.stringify({ text: '@_user_1 ' + lastChallenge }) } },
         }) }));
       }
     }, 5);

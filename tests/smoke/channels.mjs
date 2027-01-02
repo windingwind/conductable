@@ -445,17 +445,28 @@ async function runFeishuProbe(cfg, opts, secretBag) {
 
     const tryMatchEvent = (evJson) => {
       if (!promptMessageId || !evJson || evJson.header?.event_type !== 'im.message.receive_v1') return false
-      if (evJson.header?.app_id && evJson.header.app_id !== cfg.appId) return false
+      if (evJson.header?.app_id !== cfg.appId) return false
       const ev = evJson.event
       const msg = ev?.message
       if (!ev || !msg) return false
       if (ev.sender?.sender_type !== 'user') return false
       if (msg.chat_id !== cfg.groupChatId) return false
-      if (msg.message_id === promptMessageId) return false
+      if (!isNonBlankString(msg.message_id) || msg.message_id === promptMessageId) return false
       const replyTarget = msg.parent_id ?? msg.root_id
       if (replyTarget !== promptMessageId) return false
-      const bodyContent = typeof msg.content === 'string' ? msg.content : ''
-      if (!textMatchesChallenge(bodyContent, opts.challenge)) return false
+      if (msg.message_type !== undefined && msg.message_type !== 'text') return false
+      if (typeof msg.content !== 'string') return false
+      let parsedContent
+      try {
+        parsedContent = JSON.parse(msg.content)
+      } catch {
+        return false
+      }
+      const text = typeof parsedContent?.text === 'string' ? parsedContent.text : ''
+      if (!textMatchesChallenge(text, opts.challenge)) return false
+      const mentions = Array.isArray(msg.mentions) ? msg.mentions : []
+      const hasMentionEvidence = mentions.some((m) => isNonBlankString(m?.key) && text.includes(m.key))
+      if (!hasMentionEvidence) return false
       const senderOpenId = ev.sender?.sender_id?.open_id ?? ''
       const candidateRef = `feishu:${cfg.appId}:${String(senderOpenId)}`
       if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
@@ -515,7 +526,8 @@ async function runFeishuProbe(cfg, opts, secretBag) {
         const seq = Number(headerMap.get('seq') ?? 0)
         const mid = headerMap.get('message_id') ?? ''
         if (sum > 1 && mid) {
-          const slots = chunkCache.get(mid) ?? new Array(sum).fill(null)
+          if (!Number.isInteger(sum) || sum > 64 || !Number.isInteger(seq) || seq < 0 || seq >= sum) return
+          const slots = chunkCache.get(mid) ?? Array.from({ length: sum }, () => null)
           slots[seq] = payloadBytes
           chunkCache.set(mid, slots)
           if (slots.some((s) => s === null)) return

@@ -16,21 +16,10 @@
  */
 import { randomBytes } from 'node:crypto'
 import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeSync,
+  chmodSync, closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync,
+  mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { parseChannelEndpointRef } from '../../packages/api-v1/lib/organization/index.js'
@@ -60,7 +49,43 @@ export function resolveCredentialsPath(dshHome, profileName = 'web') {
   return resolve(dshHome, 'data', 'profiles', profileName, 'conductable-channels', 'credentials.json')
 }
 
-/** Parse CLI arguments. Rejects unknown flags so secrets can never be passed on argv. */
+/**
+ * Verify that no existing descendant along `data/profiles/<profile>/conductable-channels[/credentials.json]`
+ * is a symlink and that every existing path stays contained within `dshHome`.
+ */
+export function assertSafeProfilePath(dshHome, profileName = 'web') {
+  const credPath = resolveCredentialsPath(dshHome, profileName)
+  const root = resolve(dshHome)
+  const rootReal = existsSync(root) ? realpathSync(root) : null
+  const segments = ['data', 'profiles', profileName, 'conductable-channels', 'credentials.json']
+  let cur = root
+  for (let i = 0; i < segments.length; i++) {
+    cur = join(cur, segments[i])
+    let st
+    try {
+      st = lstatSync(cur)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error('refusing symlinked path under dsh-home')
+    }
+    const isFileSlot = i === segments.length - 1
+    if (isFileSlot ? !st.isFile() : !st.isDirectory()) {
+      throw new Error('unexpected file type under dsh-home')
+    }
+    if (rootReal !== null) {
+      const segReal = realpathSync(cur)
+      const rel = relative(rootReal, segReal)
+      if (rel.startsWith('..') || rel === '') {
+        throw new Error('credential path escapes dsh-home')
+      }
+    }
+  }
+  return credPath
+}
+
+/** Parse CLI arguments. Rejects unknown flags and requires explicit --dsh-home or CONDUCTABLE_TEST_DSH_HOME. */
 export function parseArgs(argv, env = process.env) {
   let channel = null
   let check = false
@@ -82,11 +107,11 @@ export function parseArgs(argv, env = process.env) {
     } else if (arg === '-h' || arg === '--help') {
       return { ok: false, help: true, error: '' }
     } else if (arg.startsWith('-')) {
-      return { ok: false, error: `unknown option: ${arg}` }
+      return { ok: false, error: 'unknown option' }
     } else if (CHANNELS.has(arg) && channel === null) {
       channel = arg
     } else {
-      return { ok: false, error: `unexpected argument: ${arg}` }
+      return { ok: false, error: 'unexpected argument' }
     }
   }
 
@@ -97,7 +122,10 @@ export function parseArgs(argv, env = process.env) {
     return { ok: false, error: 'invalid --profile name' }
   }
   const envHome = typeof env.CONDUCTABLE_TEST_DSH_HOME === 'string' ? env.CONDUCTABLE_TEST_DSH_HOME.trim() : ''
-  const resolvedHome = dshHome ?? (envHome || join(homedir(), '.dsh'))
+  const resolvedHome = dshHome ?? envHome
+  if (!isNonBlank(resolvedHome)) {
+    return { ok: false, error: '--dsh-home or CONDUCTABLE_TEST_DSH_HOME is required' }
+  }
   return { ok: true, channel, check, dshHome: resolvedHome, profile }
 }
 
@@ -105,10 +133,28 @@ export function parseArgs(argv, env = process.env) {
  * Atomically merge `sectionData` into `credentials.json` under `channel`, enforcing dir mode 0700
  * and file mode 0600 (on POSIX) while preserving all other sections untouched.
  */
-export function saveChannelSection(credPath, channel, sectionData) {
+export function saveChannelSection(credPath, channel, sectionData, opts = {}) {
   if (!CHANNELS.has(channel)) throw new Error(`unsupported channel: ${channel}`)
+  if (opts.dshHome) {
+    assertSafeProfilePath(opts.dshHome, opts.profile ?? 'web')
+  }
   const dir = dirname(credPath)
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    const dirStat = lstatSync(dir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error('conductable-channels directory must be a real directory (symlinks are refused)')
+    }
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+    } else {
+      throw err
+    }
+  }
+  const postDirStat = lstatSync(dir)
+  if (postDirStat.isSymbolicLink() || !postDirStat.isDirectory()) {
+    throw new Error('conductable-channels directory must be a real directory (symlinks are refused)')
+  }
   if (process.platform !== 'win32') chmodSync(dir, 0o700)
 
   let existing = {}
@@ -143,18 +189,8 @@ export function saveChannelSection(credPath, channel, sectionData) {
     renameSync(tmpPath, credPath)
     if (process.platform !== 'win32') chmodSync(credPath, 0o600)
   } catch (err) {
-    if (fd !== null) {
-      try {
-        closeSync(fd)
-      } catch {
-        /* ignore */
-      }
-    }
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath)
-    } catch {
-      /* ignore */
-    }
+    if (fd !== null) { try { closeSync(fd) } catch { /* ignore */ } }
+    try { if (existsSync(tmpPath)) unlinkSync(tmpPath) } catch { /* ignore */ }
     throw err
   }
   return Object.keys(sectionData)
@@ -353,6 +389,12 @@ async function configureFeishu(deps) {
 
 /** Check which channel sections are complete without printing any values. */
 export function checkChannelCredentials(options = {}) {
+  try {
+    assertSafeProfilePath(options.dshHome, options.profile ?? 'web')
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'unsafe credential path'
+    return { ok: false, reason, sections: { telegram: false, discord: false, feishu: false } }
+  }
   const loaded = loadProfileChannelCredentials({ dshHome: options.dshHome, profileName: options.profile })
   const status = {
     telegram: Boolean(loaded.ok && loaded.telegram),
@@ -416,13 +458,13 @@ export async function runChannelCredentialsCli(argv = process.argv.slice(2), dep
   }
 
   try {
+    const credPath = assertSafeProfilePath(parsed.dshHome, parsed.profile)
     let sectionData
     if (parsed.channel === 'telegram') sectionData = await configureTelegram(runnerDeps)
     else if (parsed.channel === 'discord') sectionData = await configureDiscord(runnerDeps)
     else sectionData = await configureFeishu(runnerDeps)
 
-    const credPath = resolveCredentialsPath(parsed.dshHome, parsed.profile)
-    const fields = saveChannelSection(credPath, parsed.channel, sectionData)
+    const fields = saveChannelSection(credPath, parsed.channel, sectionData, { dshHome: parsed.dshHome, profile: parsed.profile })
     const redactedList = fields.map((f) => `${f}=[REDACTED]`).join(', ')
     stdout.write(`saved ${parsed.channel}: fields ${redactedList}\n`)
     return 0

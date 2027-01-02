@@ -265,8 +265,44 @@ describe('tests/smoke/channel-credentials.mjs owner-run credential CLI', () => {
     assertNoSecretLeaks(child.stdout + child.stderr, [{ label: 'pipedSecret', value: pipedSecret }])
     expect(existsSync(resolveCredentialsPath(dshHome, 'web'))).toBe(false)
 
-    // Unknown secret flags on argv are rejected
-    expect(parseArgs(['telegram', '--bot-token', 'abc']).ok).toBe(false)
+    // Missing --dsh-home and CONDUCTABLE_TEST_DSH_HOME MUST fail closed in both write and --check modes with zero I/O
+    expect(parseArgs(['feishu'], {}).ok).toBe(false)
+    expect(parseArgs(['--check'], {}).ok).toBe(false)
+    const noHomeWrite = await runChannelCredentialsCli(['feishu'], {
+      env: {},
+      stdin: { isTTY: true },
+      stdout: makeBufferStream().stream,
+      stderr: makeBufferStream().stream,
+      fetchImpl: spyFetch,
+    })
+    const noHomeCheck = await runChannelCredentialsCli(['--check'], {
+      env: {},
+      stdin: { isTTY: false },
+      stdout: makeBufferStream().stream,
+      stderr: makeBufferStream().stream,
+      fetchImpl: spyFetch,
+    })
+    expect(noHomeWrite).toBe(2)
+    expect(noHomeCheck).toBe(2)
+    expect(fetchCalls).toBe(0)
+
+    // Rejected unknown flags and stray positional args MUST NOT echo canaries in subprocess output
+    const argCanaryFlag = `FLAG_CANARY_${randomBytes(8).toString('hex')}`
+    const argCanaryPos = `POS_CANARY_${randomBytes(8).toString('hex')}`
+    const flagChild = spawnSync(
+      process.execPath,
+      [resolve(repoRoot, 'tests/smoke/channel-credentials.mjs'), 'telegram', `--bot-token=${argCanaryFlag}`, '--dsh-home', dshHome],
+      { encoding: 'utf8' },
+    )
+    const posChild = spawnSync(
+      process.execPath,
+      [resolve(repoRoot, 'tests/smoke/channel-credentials.mjs'), 'telegram', argCanaryPos, '--dsh-home', dshHome],
+      { encoding: 'utf8' },
+    )
+    expect(flagChild.status).toBe(2)
+    expect(posChild.status).toBe(2)
+    assertNoSecretLeaks(flagChild.stdout + flagChild.stderr, [{ label: 'argCanaryFlag', value: argCanaryFlag }])
+    assertNoSecretLeaks(posChild.stdout + posChild.stderr, [{ label: 'argCanaryPos', value: argCanaryPos }])
 
     // Symlink target at credentials.json is refused
     const symHome = makeTempDir('conductable-cred-sym-')
@@ -276,6 +312,34 @@ describe('tests/smoke/channel-credentials.mjs owner-run credential CLI', () => {
     writeFileSync(targetFile, '{}', 'utf8')
     symlinkSync(targetFile, credPath)
     expect(() => saveChannelSection(credPath, 'telegram', { botToken: 'x', botId: '1', groupChatId: '-1', expectedHumanUserId: '2' })).toThrow(/symlink/i)
+
+    // Symlinked conductable-channels directory is refused in both write and --check, leaving target dir mode & contents untouched
+    const symDirHome = makeTempDir('conductable-cred-symdir-')
+    const outsideDir = makeTempDir('conductable-cred-outside-')
+    if (process.platform !== 'win32') chmodSync(outsideDir, 0o755)
+    const profileDir = join(symDirHome, 'data', 'profiles', 'web')
+    mkdirSync(profileDir, { recursive: true })
+    symlinkSync(outsideDir, join(profileDir, 'conductable-channels'))
+
+    const symWriteCode = await runChannelCredentialsCli(['telegram', '--dsh-home', symDirHome], {
+      stdin: { isTTY: true },
+      stdout: makeBufferStream().stream,
+      stderr: makeBufferStream().stream,
+      fetchImpl: spyFetch,
+    })
+    const symCheckCode = await runChannelCredentialsCli(['--check', '--dsh-home', symDirHome], {
+      stdin: { isTTY: false },
+      stdout: makeBufferStream().stream,
+      stderr: makeBufferStream().stream,
+      fetchImpl: spyFetch,
+    })
+    expect(symWriteCode).toBe(1)
+    expect(symCheckCode).toBe(1)
+    expect(fetchCalls).toBe(0)
+    expect(readdirSync(outsideDir)).toEqual([])
+    if (process.platform !== 'win32') {
+      expect(statSync(outsideDir).mode & 0o777).toBe(0o755)
+    }
   })
 
   it('prints only HTTP status on platform errors, rejects Discord appId mismatch, and hides echoed secret bytes in TTY reader', async () => {
