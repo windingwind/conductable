@@ -5,8 +5,11 @@
  */
 import { conductableError, fail, isNonEmptyString, ok, validateStrictObject, type Brand, type ResultV1 } from '../common/index.js'
 
-/** Identifier of a registered ingress verifier (e.g. agent-tools, a channel adapter, the DSH tool adapter). */
+/** Identifier of a registered ingress verifier (e.g. agent-tools, a channel adapter, the DSH tool adapter, UI). */
 export type IngressId = Brand<string, 'IngressId'>
+
+/** Default ingress id for `@conductable/ui` remote and UI connections (ADR-0007 §3, D326 PI-02). */
+export const REMOTE_UI_INGRESS_ID = 'ui-remote' as IngressId
 
 /** Local owner secret: random, created on first start in the profile data directory (mode 0600). */
 export interface LocalOwnerCredentialV1 {
@@ -46,12 +49,23 @@ export interface HostCallCredentialV1 {
   readonly context: unknown
 }
 
+/** Remote or UI connection credential verified by a UI ingress (ADR-0007 §3, D326 PI-02). */
+export interface RemoteUiCredentialV1 {
+  /** Credential discriminant. */
+  readonly kind: 'remoteUi'
+  /** UI or remote ingress verifier that verifies the credential. */
+  readonly ingressId: IngressId
+  /** Opaque bearer token presented by the remote or UI caller. */
+  readonly token: string
+}
+
 /** Every credential accepted by `AccessServiceV1.authenticate`. */
 export type AccessCredentialV1 =
   | LocalOwnerCredentialV1
   | EndpointBindingCredentialV1
   | ChannelIdentityCredentialV1
   | HostCallCredentialV1
+  | RemoteUiCredentialV1
 
 /** Credentials that a registered ingress verifier vouches for. */
 export type IngressCredentialV1 = Exclude<AccessCredentialV1, LocalOwnerCredentialV1>
@@ -64,6 +78,7 @@ const SECRET_FIELD: Readonly<Record<AccessCredentialV1['kind'], string>> = {
   endpointBinding: 'token',
   channelIdentity: 'assertion',
   hostCall: 'context',
+  remoteUi: 'token',
 }
 
 function invalid(message: string): ResultV1<never> {
