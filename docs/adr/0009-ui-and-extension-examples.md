@@ -77,7 +77,7 @@ Enforced mechanically by `tests/architecture/` (ADR-0003):
 
 | ID | Question | Blocks |
 | --- | --- | --- |
-| Q-01 / Q-05 | Target DSH RC/stable version, npm scope/distribution channel, and package license for `packages/ui` and `examples/*`. | `COMP-02`, `E07`, R1 packaging |
+| Q-01 / Q-05 | *Partially settled (`D316`, `D323`)*: npm scope `@conductable/*` on `https://registry.npmjs.org/` (`D316`, ADR-0014), MIT license (`D323`), R1 target versions `@conductable/api-v1` `1.0.0` / others `0.1.0` (`D323`). Final R1 stable DSH version remains open pending upstream release. | `COMP-02`, `E07`, R1 packaging |
 | Q-03 | Post-1.0 deprecation window policy for `@conductable/api-v1` (ADR-0004 proposes ≥ 6 months + 2 stable minors). | `api-v1` 1.0 freeze |
 | Q-07 (new) | Should `packages/ui` expose remote access over DSH `web` loopback only in R1, or also ship a documented reverse-proxy/TLS configuration template for public ingress (spec p.29)? | `packages/ui` remote ingress scope |
 | Q-08 (new) | Confirm the exact default role/escalation structure of the `team-two-level-conductor` template (spec p.31) before freezing `OrgTemplateV1`. | `E06` template implementation |

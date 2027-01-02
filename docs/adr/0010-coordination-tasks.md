@@ -1,6 +1,6 @@
 # ADR-0010: Coordination tasks, assignments, runs, attempts and E03 contract (`@conductable/coordination`)
 
-Status: **Proposed** (Wave-2 design; no package code yet)  
+Status: **Implemented (Wave 2)** (owner approval pending for `@conductable/api-v1` freeze)  
 Owner approval: required for `@conductable/api-v1` contract additions and open questions (§Open questions)  
 Scope: `packages/coordination`, `@conductable/api-v1/coordination`, `@conductable/api-v1/access` — **R04** (`TASK-01`..`TASK-03`, `E03`; `spec pp.12-15, 27, 36-37`). R05 decisions and escalation share `@conductable/coordination` (`spec p.12`) and will be specified in a companion ADR without changing the R04 model below.
 

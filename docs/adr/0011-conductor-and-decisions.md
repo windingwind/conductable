@@ -238,12 +238,13 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
 3. **Escalation timeout ownership**: should stage-timeout auto-escalation timers run in
    `@conductable/coordination` (deterministic, still escalates to humans when `@conductable/conductor`
    is disabled) rather than `@conductable/conductor`? (Proposed: `@conductable/coordination`.)
-4. **Direct human override of an active conductor stage**: may an authorized human later on the
-   route decide a `pending` Decision at the current `revision` via CAS without waiting for the
-   conductor to escalate first? (Proposed: yes, matching `spec p.28`.)
-5. **Escalation policy cardinality**: should `CoordinationRegistryV1.register('escalationPolicy', ...)`
-   allow a single active policy plugin (like `AuthorityAdapterV1` / `ToolAttachmentResolverV1`) or
-   multiple domain-scoped policies ordered by priority?
+4. **Direct human override of an active conductor stage** — *Settled (`D325` / implemented)*: an
+   authorized human later on the route may decide a `pending` Decision at the current `revision`
+   via CAS without waiting for the conductor to escalate first (matching `spec p.28`).
+5. **Escalation policy cardinality** — *Settled in code (`packages/coordination/src/domain/routing.ts`)*:
+   `CoordinationRegistryV1.register('escalationPolicy', ...)` accepts multiple registrations keyed
+   by unique `policy.id` (duplicate `id` throws `CONFLICT`) and evaluates the first active policy
+   in registration order.
 
 ## Consequences
 

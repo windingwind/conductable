@@ -172,16 +172,19 @@ decision D298; additive-only after the R1 public freeze per ADR-0004):
 
 ## Open questions for the owner
 
-1. **Test bots and human identities (`Q-04`)**: Provisioning of dedicated Telegram and Discord test
-   bots, two real human test accounts, and isolated test chat/guild for `test:smoke:channels` and
-   `E04-channels`.
-2. **Default transport mode for R1**: Confirm outbound-only connections (Telegram long-polling +
-   Discord Gateway WebSocket) as the default R1 mode so no public HTTP ingress is required out of the
-   box, with public webhook mode optional (behind TLS + rate limit + signature verification).
-3. **Human endpoint pairing UX**: Confirm whether R1 pairs human Telegram/Discord accounts via a
-   one-time owner-issued pairing code or explicit owner `bindEndpoint` command in UI/CLI.
-4. **API v1 contract additions**: Confirm adding `EndpointRoutingPolicyV1` (`register('endpointPolicy')`)
-   and the canonical channel `EndpointRef` rule inside pre-freeze `@conductable/api-v1`.
+1. **Test bots and human identities (`Q-04`)** — *Partially settled (`D315`, `D325`)*: DM-only live
+   smoke mode (`G2`) and the owner-run channel-credentials CLI have landed; full multi-human live
+   `E04-channels` / `E04-feishu` runs remain gated on provisioning the owner's dedicated test bots
+   and second human account.
+2. **Default transport mode for R1** — *Settled (`D315`, `D325`)*: outbound-only connections
+   (Telegram long-polling, Discord Gateway WebSocket, Feishu/Lark long-connection WebSocket) are
+   the default R1 mode so no public HTTP ingress is required out of the box; public webhook mode
+   is optional (behind TLS + rate limit + signature/encryption verification).
+3. **Human endpoint pairing UX** — *Settled (`D325`, G3)*: R1 pairs human channel accounts via a
+   one-time owner-issued pairing code (`/pair`) in addition to explicit owner `bindEndpoint`.
+4. **API v1 contract additions** — *Settled (implemented in `@conductable/api-v1`)*:
+   `EndpointRoutingPolicyV1` (`register('endpointPolicy')`) and canonical `telegram` / `discord` /
+   `feishu` `EndpointRef` rules have landed in pre-freeze `@conductable/api-v1`.
 
 ---
 

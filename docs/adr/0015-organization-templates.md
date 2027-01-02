@@ -1,6 +1,6 @@
 # ADR-0015: Organization templates (`personal-default` and `team-two-level-conductor`)
 
-Status: **Proposed** (Wave-2 design; no package code yet)  
+Status: **Implemented (Wave 2)** (owner approval pending for `@conductable/api-v1` freeze)  
 Owner approval: required for `@conductable/api-v1/organization` contract additions  
 Scope: `packages/organization`, `@conductable/api-v1/organization` — **R06**, **R07**, **E06** (`spec pp.25, 36`).
 

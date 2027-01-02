@@ -16,10 +16,11 @@ Template: Context · Decision · Alternatives considered · Consequences · Evid
 | [0005](0005-storage.md) | Durable storage backend | Accepted |
 | [0006](0006-tool-attachment.md) | Scoped tool attachment and credential isolation | Accepted (#20) |
 | [0007](0007-host-bound-identity.md) | Host-bound identity, scoped authority and v1 contract alignment | Accepted (owner D298) |
-| [0008](0008-e2e-scenario-drivers-and-evidence.md) | Wave-2 E01/E02/E05 scenario drivers and evidence-index integration | Proposed |
-| [0009](0009-ui-and-extension-examples.md) | Wave-2 DSH UI, authorized remote surface, and extension examples | Proposed (owner approval required) |
-| [0010](0010-coordination-tasks.md) | Coordination tasks, assignments, runs, attempts and E03 contract | Proposed |
-| [0011](0011-conductor-and-decisions.md) | Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`) | Proposed |
-| [0012](0012-restart-recovery-order.md) | Real-host restart recovery order and observable startup gates (REC-01) | Proposed |
-| [0014](0014-install-upgrade-packaged-desktop.md) | Packaged DSH Desktop install, upgrade, and rollback gate (INSTALL-01) | Proposed (owner approval required) |
-| [0015](0015-organization-templates.md) | Organization templates (`personal-default` and `team-two-level-conductor`, E06) | Proposed (owner approval required) |
+| [0008](0008-e2e-scenario-drivers-and-evidence.md) | Wave-2 E01/E02/E05 scenario drivers and evidence-index integration | Implemented (Wave 2; §7 settled except R1 host pin) |
+| [0009](0009-ui-and-extension-examples.md) | Wave-2 DSH UI, authorized remote surface, and extension examples | Proposed (owner approval required; Q-01/Q-05 partially settled by D316/D323) |
+| [0010](0010-coordination-tasks.md) | Coordination tasks, assignments, runs, attempts and E03 contract | Implemented (Wave 2; owner approval pending for api-v1 freeze) |
+| [0011](0011-conductor-and-decisions.md) | Conductor automation and Decisions (`packages/conductor`, R05 `DEC-01..03`) | Implemented (Wave 2; Q4 settled by D325, Q5 settled in code) |
+| [0012](0012-restart-recovery-order.md) | Real-host restart recovery order and observable startup gates (REC-01) | Implemented (Wave 2; REC-01 PASS on real host) |
+| [0013](0013-channels-ingress-and-routing.md) | Channel adapters (Telegram, Discord, Feishu/Lark) — ingress, routing, and approval callbacks | Implemented (Wave 2; Feishu amended by D315; Q2/Q3/Q4 settled) |
+| [0014](0014-install-upgrade-packaged-desktop.md) | Packaged DSH Desktop install, upgrade, and rollback gate (INSTALL-01) | Accepted (D316; Q3 hosted macOS CI pending) |
+| [0015](0015-organization-templates.md) | Organization templates (`personal-default` and `team-two-level-conductor`, E06) | Implemented (Wave 2; owner approval pending for api-v1 freeze) |
