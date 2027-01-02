@@ -739,7 +739,7 @@ globalThis.fetch = async (input, init) => {
       feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, expectedHumanOpenId: 'ou_smokehuman_001' },
     })
 
-    // Negative control: group replies MUST NEVER count in DM mode
+    // Negative control 1: group/wrong-chat replies MUST NEVER count in DM mode (assert EVERY platform independently)
     const groupRejectedRes = await runChannelsLiveSmoke({
       dshHome,
       evidenceRoot,
@@ -748,19 +748,34 @@ globalThis.fetch = async (input, init) => {
       timeoutMs: 40,
       pollIntervalMs: 10,
       wsImpl: makeFakeFeishuWsCtor([
+        // Feishu (a): wrong chat_type ('group') with expected p2p chat_id
         makeFeishuEventFrame({
           header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
           event: {
             sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
             message: {
               message_id: 'om_group_reply',
-              chat_id: 'oc_some_group',
+              chat_id: 'oc_p2p_01',
               chat_type: 'group',
               parent_id: 'om_dm_prompt',
               content: JSON.stringify({ text: challenge }),
             },
           },
         }),
+        // Feishu (b): valid chat_type ('p2p') with wrong chat_id
+        makeFeishuEventFrame({
+          header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+          event: {
+            sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+            message: {
+              message_id: 'om_wrong_p2p',
+              chat_id: 'oc_other_p2p',
+              chat_type: 'p2p',
+              parent_id: 'om_dm_prompt',
+              content: JSON.stringify({ text: challenge }),
+            },
+          },
+        }, 2n),
       ]) as unknown as typeof WebSocket,
       fetchImpl: (async (input: string | URL) => {
         const url = String(input)
@@ -769,7 +784,12 @@ globalThis.fetch = async (input, init) => {
           return new Response(
             JSON.stringify({
               ok: true,
-              result: [{ update_id: 1, message: { message_id: 602, chat: { id: -100999, type: 'supergroup' }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 601 }, text: challenge } }],
+              result: [
+                // Telegram (a): non-private chat with expected chat.id
+                { update_id: 1, message: { message_id: 602, chat: { id: 10001, type: 'supergroup' }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 601 }, text: challenge } },
+                // Telegram (b): private chat with wrong chat.id
+                { update_id: 2, message: { message_id: 603, chat: { id: 99999, type: 'private' }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 601 }, text: challenge } },
+              ],
             }),
             { status: 200 },
           )
@@ -787,6 +807,47 @@ globalThis.fetch = async (input, init) => {
     })
     expect(groupRejectedRes.channels.status).toBe('FAIL')
     expect(groupRejectedRes.feishu.status).toBe('FAIL')
+    const rejCh = groupRejectedRes.channels.actual.liveConnectivity as {
+      telegram: { status: string; mode: string }
+      discord: { status: string; mode: string }
+    }
+    const rejFs = groupRejectedRes.feishu.actual.liveConnectivity as { feishu: { status: string; mode: string; reason?: string } }
+    expect(rejCh.telegram.status).toBe('FAILED')
+    expect(rejCh.telegram.mode).toBe('dm')
+    expect(rejCh.discord.status).toBe('FAILED')
+    expect(rejCh.discord.mode).toBe('dm')
+    expect(rejFs.feishu.status).toBe('FAILED')
+    expect(rejFs.feishu.mode).toBe('dm')
+    expect(rejFs.feishu.reason).toContain('DM reply')
+
+    // Negative control 2: Discord POST /users/@me/channels with missing type OR non-DM type (0) MUST fail with ZERO message calls
+    for (const [label, payload] of [
+      ['missing-type', { id: '770000000000000001' }],
+      ['guild-type', { id: '770000000000000001', type: 0 }],
+    ] as const) {
+      let dcMessageCalls = 0
+      const dcOnlyHome = makeTempDir(`conductable-smoke-dc-${label}-`)
+      writeProfileCreds(dcOnlyHome, {
+        discord: { botToken: dcToken, appId: '120000000000000001', expectedHumanUserId: '980000000000000002' },
+      })
+      const dcBad = await runChannelsLiveSmoke({
+        dshHome: dcOnlyHome,
+        evidenceRoot,
+        runId: `run-dc-${label}`,
+        challenge,
+        timeoutMs: 100,
+        pollIntervalMs: 10,
+        fetchImpl: (async (input: string | URL) => {
+          const url = String(input)
+          if (url.endsWith('/users/@me/channels')) return new Response(JSON.stringify(payload), { status: 200 })
+          if (url.includes('/channels/')) dcMessageCalls++
+          return new Response('should not be called', { status: 500 })
+        }) as unknown as typeof fetch,
+      })
+      expect(dcMessageCalls).toBe(0)
+      expect(dcBad.channels.status).toBe('FAIL')
+      expect((dcBad.channels.actual.liveConnectivity as { discord: { status: string; mode: string } }).discord.status).toBe('FAILED')
+    }
 
     // Positive DM-only control across all three platforms
     let sentTgChatId = ''

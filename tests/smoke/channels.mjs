@@ -295,7 +295,7 @@ function textMatchesChallenge(text, challenge) {
   return typeof text === 'string' && text.includes(challenge)
 }
 
-async function runTelegramProbe(cfg, opts) {
+export async function runTelegramProbe(cfg, opts) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
@@ -352,7 +352,7 @@ async function runTelegramProbe(cfg, opts) {
   return { status: 'FAILED', mode, promptMessageId, reason: 'timed out waiting for registered Telegram human reply to prompt', senderBindingVerified: false, challengeMatched: false }
 }
 
-async function runDiscordProbe(cfg, opts) {
+export async function runDiscordProbe(cfg, opts) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
@@ -372,7 +372,7 @@ async function runDiscordProbe(cfg, opts) {
       deadline,
     )
     const dmId = isNonBlankString(dm.json?.id) ? String(dm.json.id) : ''
-    const dmTypeOk = dm.json?.type === undefined || dm.json.type === 1
+    const dmTypeOk = dm.json?.type === 1 && !dm.json?.guild_id
     if (dm.timedOut || !dm.ok || !dmId || !dmTypeOk) {
       return { status: 'FAILED', mode, reason: dm.timedOut ? 'discord create DM timed out' : `discord create DM failed (HTTP ${dm.status})`, senderBindingVerified: false, challengeMatched: false }
     }
@@ -414,7 +414,7 @@ async function runDiscordProbe(cfg, opts) {
   return { status: 'FAILED', mode, promptMessageId, reason: 'timed out waiting for registered Discord human reply to prompt', senderBindingVerified: false, challengeMatched: false }
 }
 
-async function runFeishuProbe(cfg, opts, secretBag) {
+export async function runFeishuProbe(cfg, opts, secretBag) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const WsCtor = opts.wsImpl ?? globalThis.WebSocket
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
@@ -536,7 +536,7 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       ws.addEventListener('close', onFail, { once: true })
     })
     if (!opened) {
-      return { status: 'FAILED', reason: 'feishu long-connection WebSocket failed to open before deadline', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, reason: 'feishu long-connection WebSocket failed to open before deadline', senderBindingVerified: false, challengeMatched: false }
     }
 
     const pingSec = Number(wsEp.json?.data?.ClientConfig?.PingInterval ?? 120)
@@ -635,9 +635,13 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     }
     bufferedEvents.length = 0
 
+    const timeoutReason =
+      mode === 'group'
+        ? 'timed out waiting for registered Feishu human @mention reply via long-connection'
+        : 'timed out waiting for registered Feishu human DM reply via long-connection'
     const rem = deadline - Date.now()
     if (rem <= 0) {
-      return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human @mention reply via long-connection', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, promptMessageId, reason: timeoutReason, senderBindingVerified: false, challengeMatched: false }
     }
     let timeoutHandle = null
     const wsClosedPromise = new Promise((r) => {
@@ -655,9 +659,9 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     if (timeoutHandle) clearTimeout(timeoutHandle)
     if (outcome && !outcome.closed) return outcome
     if (outcome?.closed) {
-      return { status: 'FAILED', promptMessageId, reason: 'feishu long-connection closed before receiving reply', senderBindingVerified: false, challengeMatched: false }
+      return { status: 'FAILED', mode, promptMessageId, reason: 'feishu long-connection closed before receiving reply', senderBindingVerified: false, challengeMatched: false }
     }
-    return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human @mention reply via long-connection', senderBindingVerified: false, challengeMatched: false }
+    return { status: 'FAILED', mode, promptMessageId, reason: timeoutReason, senderBindingVerified: false, challengeMatched: false }
   } finally {
     if (pingTimer) clearInterval(pingTimer)
     try {
