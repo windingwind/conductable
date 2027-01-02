@@ -1,7 +1,7 @@
 # ADR-0008: Wave-2 E01/E02/E05 scenario drivers and evidence-index integration
 
-Status: **Proposed**. Owner approval: required for the open questions in §7 (evidence-index mode
-separation and pre-Wave-2 `E05` status reporting).
+Status: **Implemented (Wave 2)**. Owner approval: pending only for the final R1 stable DSH host
+pin in §7 Q3 (§7 Q1/Q2/Q4 settled).
 Scope: Wave-2 design for end-to-end acceptance drivers `E01` (multi-provider lifecycle), `E02`
 (active direct communication), and `E05` (host/provider crash & restart recovery) layered over the
 M2 packages, and how their outputs feed `tools/evidence-index`.
@@ -138,20 +138,18 @@ masquerade as release evidence (`spec pp.13, 35`).
 
 ## 7. Open questions for the owner
 
-1. **Pre-Wave-2 `E05` test ID:** before `@conductable/coordination` (durable tasks and decisions)
-   lands, should M2-layer `E05` runs emit under a scoped ID (e.g. `E05-core`) or emit under `E05`
-   with `status: 'NOT_VERIFIED'` listing the missing coordination domain?
-2. **Mode separation in `tools/evidence-index`:** `scanEvidenceDir` currently picks the single
-   latest valid run per `<TEST-ID>`. Should `tools/evidence-index` separate `fake`/`scripted` from
-   `real` (either by distinct `<TEST-ID>` suffixes such as `E01-fake` vs `E01`, or by adding a
-   `Mode` column / per-mode latest row) so a local deterministic run cannot shadow a real
-   acceptance manifest?
-3. **Target RC host and credential provisioning:** target DSH RC/stable version and whether real
-   `E01`/`E02`/`E05` acceptance runs execute in a dedicated credentialed runner or supervised
-   owner-machine runs (tracks `Q-01`, `Q-02` in `docs/assumptions.md`).
-4. **Harness-specific volatile approval criteria in `E05`:** confirm acceptance expectation for
-   Codex volatile approvals (safe expiry / `in_doubt`) and Claude deferred approvals (resume only
-   if verified on the pinned SDK version; otherwise safe expiry) (`spec p.36`).
+1. **Pre-Wave-2 `E05` test ID** — *Settled (Wave 2 implemented)*: `@conductable/coordination` has
+   landed, so `E05` emits directly under `E05` with full coordination recovery checks.
+2. **Mode separation in `tools/evidence-index`** — *Settled in code*: `tools/ic-build/w2.mjs`
+   enforces per-row `allowedModes` (`mode=fake` is never accepted for release `PASS`) and ADR-0008
+   §6 live-scenario eligibility (`credentialsPresent === true`, real `models[]`, non-empty traces).
+3. **Target RC host and credential provisioning** — *Partially settled (`D309`, `D316`)*: live
+   credentials are isolated in dedicated test homes (`D309`) and acceptance runs execute on
+   supervised owner-machine / `macos-latest` runners (`D316`); the final R1 stable DSH Desktop
+   version remains pending upstream release (tracks `Q-01`, `Q-02` in `docs/assumptions.md`).
+4. **Harness-specific volatile approval criteria in `E05`** — *Settled in code*: Codex volatile
+   approvals expire safely / reconcile as `in_doubt`; Claude `PreToolUse` defer/resume is verified
+   on the pinned SDK (`PROV-03` `deferResume.outcome === 'correlated_resume'`, `spec p.36`).
 
 ## 8. Alternatives considered & consequences
 

@@ -4,21 +4,27 @@ DSH-native agent organization infrastructure: a set of independently installable
 (DSH) plugins that let humans and DSH / Codex / Claude Code sessions act as stable participants with
 management, reporting, tasks, direct messaging and authorization as separate, composable concerns.
 
-> Status: **W0 bootstrap** — workspace, boundaries, gates and evidence plumbing exist;
-> no R1 capability is implemented. Normative spec: the internal spec v0.4 (not published;
-> `spec p.N` references point to it), summarized in [`AGENTS.md`](AGENTS.md). Requirements: [`requirements/`](requirements/).
+> Status: **Wave 2 / Production Integration (`D326`)** — M2 core packages (`api-v1`, `session`,
+> `provider-dsh`/`-codex`/`-claude`, `organization`, `messaging`, `agent-tools`) are merged on
+> `main`; Wave-2 capabilities (`coordination`, `conductor`, `channel-telegram`/`-discord`/`-feishu`,
+> `ui`, runnable examples, `INSTALL-01`, `COMP-01..03`, `E01–E07`) are implemented on
+> `integration/w2`, with production default wiring and release hardening (`PI-01..08`, `CLEAN-01`)
+> underway prior to R1. Normative spec: the internal spec v0.4 (not published; `spec p.N`
+> references point to it), summarized in [`AGENTS.md`](AGENTS.md). Requirements:
+> [`requirements/`](requirements/). License: [MIT](LICENSE) (`D323`).
 
 ## Layout
 
 ```
-packages/    14 independently packable DSH plugin packages (see docs/architecture.md)
-examples/    third-party provider / policy / custom-client examples (api-v1 only)
-tests/       architecture | contracts | integration | e2e | security | compat
-fixtures/    redacted traces (per provider/version), org, db, legacy-plugins (frozen RC tarballs)
-requirements/ R01–R08 acceptance contracts (pending owner confirmation; scope locked — do not edit to make tests pass)
-docs/        architecture, adr/, api/, ops/, upstream-matrix, assumptions
-artifacts/   p0/ observations (tracked); evidence/, packages/, tmp/ are generated (ignored)
-scripts/     gate runners, packing, evidence writer
+packages/     15 independently packable @conductable/* packages (13 DSH plugins + api-v1 + bundle; see docs/architecture.md)
+examples/     third-party provider / policy / custom-client examples (api-v1 only; private pre-release fixtures)
+tests/        architecture | contracts | integration | host | probes | e2e | security | compat | smoke
+fixtures/     redacted traces (per provider/version), org, db, legacy-plugins (frozen RC baseline & consumer)
+requirements/ R01–R08 acceptance contracts (owner-confirmed; scope locked — do not edit to make tests pass)
+docs/         architecture, adr/, api/, ops/, delivery/, upstream-matrix, assumptions
+tools/        audit-matrix | evidence-index | ic-build | ic-dryrun | merge-pr | pr-loop
+artifacts/    p0/ observations (tracked); evidence/, packages/, tmp/ are generated (ignored)
+scripts/      gate runners, packing, install gate, compat/re-pin & R1 distribution readiness checks, evidence writer
 ```
 
 ## Quick start

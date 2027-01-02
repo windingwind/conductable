@@ -1,6 +1,6 @@
 # ADR-0012: Real-host restart recovery order and observable startup gates (REC-01)
 
-Status: **Proposed** (Wave-2 design; `REC-01` remains `NOT_VERIFIED` until the Stage 5 and Stage 6 startup gates are implemented and verified on the real DSH host).
+Status: **Implemented (Wave 2)** (Stages 1–6 startup gates implemented and `REC-01` verified `PASS` on real DSH host).
 Owner approval: not required for internal gate wiring; required before freezing any new `@conductable/api-v1` service surface (ADR-0004).
 References: `spec p.29`, `spec p.30`, `spec p.32`, ADR-0005, ADR-0006, ADR-0007, `tests/host/recovery/rec-01-restart-order.test.ts`, `tests/host/recovery/rec-02-crash-in-doubt.test.ts`.
 
