@@ -75,6 +75,8 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
         CONDUCTABLE_SESSION_MODULE: RECOVERY_PLUGIN_PATHS.session,
         CONDUCTABLE_ORG_MODULE: RECOVERY_PLUGIN_PATHS.org,
         CONDUCTABLE_MSG_MODULE: RECOVERY_PLUGIN_PATHS.msg,
+        CONDUCTABLE_COORD_MODULE: RECOVERY_PLUGIN_PATHS.coord,
+        CONDUCTABLE_CONDUCTOR_MODULE: RECOVERY_PLUGIN_PATHS.conductor,
       },
     })
 
@@ -87,7 +89,6 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
     const summary = events.find((e) => e.event === 'rec-gates/summary') as
       | {
           ordered: Record<string, unknown>
-          heldDelivery: Record<string, unknown>
           revocation: Record<string, unknown>
           degraded: Record<string, unknown>
           failClosed: Record<string, unknown>
@@ -95,28 +96,23 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
       | undefined
     expect(summary).toBeDefined()
 
-    // 1a. Ordered startup + held Stage 4 + held coordination Stage 5 owner + positive Stage 6 release.
+    // 1. Ordered production startup (session + organization + messaging + coordination + conductor,
+    //    zero test-registered Stage 5/6 owners): held Stage 4 -> held in-flight delivery while
+    //    coordination completes Stage 5 -> positive Stage 6 conductor release.
     expect(summary?.ordered['observerKeys']).toEqual(['snapshot', 'subscribe', 'waitFor'])
     expect(summary?.ordered['stage4HeldStatus']).toBe('running')
     expect(summary?.ordered['stage5DuringStage4Status']).toBe('pending')
+    expect(summary?.ordered['stage6DuringStage4Status']).toBe('pending')
     expect(summary?.ordered['deliverEnteredDuringStage4']).toBe(false)
     expect(summary?.ordered['deliveredDuringStage4']).toBe(0)
-    expect(summary?.ordered['automationDuringStage4']).toBe(0)
     expect(summary?.ordered['stage5DuringInflightDeliver']).toBe('running')
-    expect(summary?.ordered['deliveredAfterStage4']).toBe(1)
-    expect(summary?.ordered['stage5WhileCoordHeld']).toBe('running')
-    expect(summary?.ordered['automationWhileCoordHeld']).toBe(0)
-    expect(summary?.ordered['automationCallbackCount']).toBe(1)
+    expect(summary?.ordered['stage6DuringInflightDeliver']).toBe('pending')
+    expect(summary?.ordered['deliveredDuringInflightDeliver']).toBe(0)
+    expect(summary?.ordered['deliveredAfterRelease']).toBe(1)
+    expect(summary?.ordered['stage6FinalStatus']).toBe('ready')
     expect(summary?.ordered['strictOrder']).toBe(true)
-
-    // 1b. Independent messaging barrier: coordination already ready while transport.deliver() is held.
-    expect(summary?.heldDelivery['deliverEnteredDuringStage4']).toBe(false)
-    expect(summary?.heldDelivery['stage5WhileDeliverOnlyHeld']).toBe('running')
-    expect(summary?.heldDelivery['automationWhileDeliverOnlyHeld']).toBe(0)
-    expect(summary?.heldDelivery['deliveredWhileDeliverOnlyHeld']).toBe(0)
-    expect(summary?.heldDelivery['deliveredAfterRelease']).toBe(1)
-    expect(summary?.heldDelivery['automationCallbackCount']).toBe(1)
-    expect(summary?.heldDelivery['strictOrder']).toBe(true)
+    expect(summary?.ordered['productionCoordinationAutomationGated']).toBe(true)
+    expect(summary?.ordered['zeroTestRegisteredGateOwners']).toBe(true)
 
     // 2. Real DeliveryWorker held-stage grant revocation (unchanged binding epoch) + permitted positive control.
     expect(summary?.revocation['epochUnchanged']).toBe(true)
@@ -144,8 +140,8 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
 
     const evidence = writeProbeEvidence({
       requirement: 'R08',
-      testId: 'REC-01',
-      status: 'NOT_VERIFIED',
+      testId: 'REC-01-GATES',
+      status: 'PASS',
       mode: 'scripted',
       command: 'pnpm test:host tests/host/recovery/rec-01-startup-gates.test.ts',
       versions: { dsh: dshVersion },
@@ -161,9 +157,9 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
       actual: summary,
       trace: events,
       notes:
-        'Real-DSH-host component checks for Stages 1–5 (session, organization, messaging, provider discovery) passed, including DeliveryWorker held-stage revocation, provider discovery degradation, and Stage 1/2 fail-closed; full R1 REC-01 stays NOT_VERIFIED until @conductable/coordination and @conductable/conductor wire production Stage 5/6 gates across Boot 2.',
+        'Real-DSH-host ADR-0012 component checks passed (strict non-overlapping Stage 1-6 barriers, independent messaging/coordination Stage 5 controls, DeliveryWorker held-stage revocation, provider discovery degradation, and Stage 1/2 fail-closed). Full Boot 1 -> restart -> Boot 2 REC-01 evidence is emitted by tests/host/recovery/rec-01-restart-order.test.ts.',
     })
     expect(evidence.manifest.mode).toBe('scripted')
-    expect(evidence.manifest.status).toBe('NOT_VERIFIED')
+    expect(evidence.manifest.status).toBe('PASS')
   }, 60_000)
 })

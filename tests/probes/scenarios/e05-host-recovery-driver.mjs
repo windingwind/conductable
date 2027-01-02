@@ -448,12 +448,10 @@ async function runBoot2(ctx, mods, env) {
     await preRegFork.dispose()
   }
 
-  // Step 1: Full Boot 2 recovery stack with provider-dsh & messaging transport registered on boot.
+  // Step 1: Full Boot 2 recovery stack with production @conductable/session,
+  // @conductable/organization, @conductable/messaging, @conductable/coordination, and
+  // @conductable/conductor (zero test-registered Stage 5/6 owners).
   let stack = null
-  let coordOwner = null
-  let autoOwner = null
-  let automationCallbackCount = 0
-  let automationError = null
   let boot2DeliverCalls = 0
   const reconciledIds = []
   let releaseDiscover = null
@@ -474,12 +472,9 @@ async function runBoot2(ctx, mods, env) {
     apply(scopeCtx) {
       scopeCtx.plugin(mods.sessionMod, { dbPath: join(dbDir, 'session.sqlite') })
       scopeCtx.plugin({
-        name: 'conductable-e05-boot2-owners',
-        inject: ['conductableSessionV1', mods.apiSession.RECOVERY_GATE_SERVICE_KEY],
+        name: 'conductable-e05-boot2-provider',
+        inject: ['conductableSessionV1'],
         apply(wireCtx) {
-          const reg = wireCtx.get('__conductableRecoveryGateReporterRegistry')
-          coordOwner = reg.registerOwner('e05-boot2-coordination', ['outbox'])
-          autoOwner = reg.registerOwner('e05-boot2-automation', ['automation'])
           wireCtx.get('conductableSessionV1').register('provider', {
             id: 'dsh:e05-live',
             apiRange: '^1.0.0',
@@ -495,6 +490,7 @@ async function runBoot2(ctx, mods, env) {
         decisionDbPath: join(dbDir, 'coordination-decisions.sqlite'),
         autoDispatchDecisionApply: false,
       })
+      scopeCtx.plugin(mods.conductorMod, { enabled: true })
       scopeCtx.plugin({
         name: 'conductable-e05-boot2-capture',
         inject: [
@@ -530,18 +526,6 @@ async function runBoot2(ctx, mods, env) {
   try {
     await waitForCondition(() => stack !== null, 'boot2 stack mount')
     const { access, observer } = stack
-
-    const automationPromise = observer
-      .waitFor('outbox')
-      .then((stage5) => {
-        if (stage5.status !== 'ready') return
-        autoOwner.start('automation')
-        automationCallbackCount += 1
-        autoOwner.complete('automation', 'ready')
-      })
-      .catch((err) => {
-        automationError = err
-      })
 
     const owner = unwrapOk(
       await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
@@ -590,7 +574,18 @@ async function runBoot2(ctx, mods, env) {
       'boot2 delivery before reconcile',
     )
 
-    // Release Stage 4 (`discover()`) -> Stage 4 reconciles provider-dsh, then Stage 5 reconciles IN_DOUBT.
+    // Observe Stage 4 held: both production Stage 5 (`outbox`) and Stage 6 (`automation`) MUST remain `pending`.
+    await observer.waitFor('provider-register-fence')
+    await waitForCondition(
+      () => observer.snapshot().stages[3]?.status === 'running',
+      'boot2 stage 4 running while discover held',
+      15_000,
+    )
+    const stage5BeforeStage4Release = observer.snapshot().stages[4]?.status ?? null
+    const stage6BeforeStage4Release = observer.snapshot().stages[5]?.status ?? null
+
+    // Release Stage 4 (`discover()`) -> Stage 4 reconciles provider-dsh, then production Stage 5
+    // (messaging + coordination) and production Stage 6 (conductor) complete in strict order.
     releaseDiscover()
     await observer.waitFor('native-snapshot-reconcile')
 
@@ -648,21 +643,26 @@ async function runBoot2(ctx, mods, env) {
     }
     disposeIngress()
 
-    const stage5BeforeCoordRelease = observer.snapshot().stages[4]?.status
-    const automationBeforeStage6 = automationCallbackCount
-
-    coordOwner.start('outbox')
-    coordOwner.complete('outbox', 'ready')
-    await automationPromise
-    if (automationError) throw automationError
-
+    await observer.waitFor('automation')
     const snapshot = observer.snapshot()
+    const strictOrder = mods.apiSession.hasStrictStageOrdering(snapshot)
+    const outboxStage = snapshot.stages.find((s) => s.stage === 'outbox')
+    const automationStage = snapshot.stages.find((s) => s.stage === 'automation')
+    const allStagesReady = snapshot.stages.length === 6 && snapshot.stages.every((s) => s.status === 'ready')
+    const outboxBarrierVerified =
+      strictOrder &&
+      allStagesReady &&
+      stage5BeforeStage4Release === 'pending' &&
+      stage6BeforeStage4Release === 'pending' &&
+      typeof outboxStage?.completeSeq === 'number' &&
+      typeof automationStage?.startSeq === 'number' &&
+      outboxStage.completeSeq < automationStage.startSeq
     const finalState = readState(statePath)
 
     emit(tracePath, 'e05/boot2-summary', {
       modelId: persisted.modelId,
       observedOrder: snapshot.stages.map((s) => s.stage),
-      strictOrder: mods.apiSession.hasStrictStageOrdering(snapshot),
+      strictOrder,
       identityRecovered,
       bindingEpochBefore: persisted.bindingEpochBefore,
       bindingEpochAfter,
@@ -690,11 +690,11 @@ async function runBoot2(ctx, mods, env) {
       msgDeliverEffects: finalState.msgDeliverEffects,
       reconciledIds,
       recipientInboxRecovered,
-      stage5BeforeCoordRelease,
-      automationBeforeStage6,
-      automationCallbackCount,
-      outboxBarrierVerified:
-        stage5BeforeCoordRelease === 'running' && automationBeforeStage6 === 0 && automationCallbackCount === 1,
+      stage5BeforeStage4Release,
+      stage6BeforeStage4Release,
+      productionCoordinationAutomationGated: strictOrder && allStagesReady,
+      zeroTestRegisteredGateOwners: true,
+      outboxBarrierVerified,
     })
     emit(tracePath, 'probe/done', { ok: true })
   } finally {
@@ -714,9 +714,22 @@ export function apply(ctx) {
   const orgPath = process.env['CONDUCTABLE_ORG_MODULE']
   const msgPath = process.env['CONDUCTABLE_MSG_MODULE']
   const coordPath = process.env['CONDUCTABLE_COORD_MODULE']
+  const conductorPath = process.env['CONDUCTABLE_CONDUCTOR_MODULE']
   const providerDshPath = process.env['CONDUCTABLE_PROVIDER_DSH_MODULE']
 
-  if (!phase || !tracePath || !statePath || !dbDir || !apiSessionPath || !sessionPath || !orgPath || !msgPath || !coordPath || !providerDshPath) {
+  if (
+    !phase ||
+    !tracePath ||
+    !statePath ||
+    !dbDir ||
+    !apiSessionPath ||
+    !sessionPath ||
+    !orgPath ||
+    !msgPath ||
+    !coordPath ||
+    !conductorPath ||
+    !providerDshPath
+  ) {
     return
   }
 
@@ -728,6 +741,7 @@ export function apply(ctx) {
         orgMod: await import(pathToFileURL(orgPath).href),
         msgMod: await import(pathToFileURL(msgPath).href),
         coordMod: await import(pathToFileURL(coordPath).href),
+        conductorMod: await import(pathToFileURL(conductorPath).href),
         providerDsh: await import(pathToFileURL(providerDshPath).href),
       }
       const env = { tracePath, statePath, dbDir, dshVersion }

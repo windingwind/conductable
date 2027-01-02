@@ -117,6 +117,7 @@ async function runRealDshHostRestart(
     CONDUCTABLE_ORG_MODULE: resolve(REPO_ROOT, 'packages/organization/lib/index.js'),
     CONDUCTABLE_MSG_MODULE: resolve(REPO_ROOT, 'packages/messaging/lib/index.js'),
     CONDUCTABLE_COORD_MODULE: resolve(REPO_ROOT, 'packages/coordination/lib/index.js'),
+    CONDUCTABLE_CONDUCTOR_MODULE: resolve(REPO_ROOT, 'packages/conductor/lib/index.js'),
     CONDUCTABLE_PROVIDER_DSH_MODULE: resolve(REPO_ROOT, 'packages/provider-dsh/lib/index.js'),
   }
 
@@ -416,24 +417,37 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     caseSlug: 'e05-live-three-harness',
   })
 
-  // Keep full R1 REC-01 honestly NOT_VERIFIED until production @conductable/coordination and
-  // @conductable/conductor wire Stage 5/6 startup gates across Boot 2 (ADR-0012 §4).
-  // Derive component summary strictly from the actual checks rather than assuming pass.
+  // Derive REC-01 status strictly from real Boot 2 production gate observations
+  // (@conductable/session, @conductable/organization, @conductable/messaging,
+  // @conductable/coordination, and @conductable/conductor with zero test-registered Stage 5/6 owners).
   const recChecks = evaluated.rec01ComponentActual
   const recFailedChecks: string[] = []
   if (recChecks['strictOrder'] !== true) recFailedChecks.push('spec p.32 order')
   if (recChecks['generationFenced'] !== true) recFailedChecks.push('generation fencing')
   if (recChecks['staleApprovalRejected'] !== true) recFailedChecks.push('stale-approval rejection')
   if (recChecks['outboxBarrierVerified'] !== true) recFailedChecks.push('Stage 5 outbox barrier')
+  if (recChecks['gatedSideEffects'] !== 0) recFailedChecks.push('zero gated side effects')
+  if (recChecks['productionCoordinationAutomationGated'] !== true) {
+    recFailedChecks.push('production Stage 5/6 gating')
+  }
+  if (recChecks['zeroTestRegisteredGateOwners'] !== true) {
+    recFailedChecks.push('zero test-registered gate owners')
+  }
+  const hasRealDshModel =
+    typeof dshRun.result.modelId === 'string' && dshRun.result.modelId.trim().length > 0
+  const rec01Status: EvidenceStatus =
+    recFailedChecks.length > 0 ? 'FAIL' : hasRealDshModel ? 'PASS' : 'NOT_VERIFIED'
   const rec01Notes =
-    recFailedChecks.length === 0
-      ? 'Real DSH host Boot 1 -> Boot 2 component checks observed (spec p.32 order, generation fencing, stale-approval rejection, Stage 5 outbox reconcile); full R1 REC-01 stays NOT_VERIFIED until @conductable/coordination and @conductable/conductor wire production Stage 5/6 startup gates.'
-      : `Real DSH host Boot 1 -> Boot 2 component check failures (${recFailedChecks.join(', ')}); full R1 REC-01 stays NOT_VERIFIED until component failures are fixed and production Stage 5/6 startup gates are wired.`
+    rec01Status === 'PASS'
+      ? 'Real DSH host Boot 1 -> restart -> Boot 2 REC-01 passed with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners).'
+      : recFailedChecks.length > 0
+        ? `Real DSH host Boot 1 -> Boot 2 REC-01 failures (${recFailedChecks.join(', ')}).`
+        : 'Real DSH model ID missing from Boot 2 summary; REC-01 stays NOT_VERIFIED.'
 
   const rec01Written: WrittenProbeEvidence = writeProbeEvidence({
     requirement: 'R08',
     testId: 'REC-01',
-    status: 'NOT_VERIFIED',
+    status: rec01Status,
     mode: 'real',
     credentialsPresent: true,
     models: dshRun.result.modelId ? [{ provider: 'dsh', modelId: dshRun.result.modelId, kind: 'real' }] : [],
@@ -446,6 +460,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
       gatedSideEffects: 0,
       outboxBarrierVerified: true,
       productionCoordinationAutomationGated: true,
+      zeroTestRegisteredGateOwners: true,
     },
     actual: evaluated.rec01ComponentActual,
     sideEffects: {
@@ -457,7 +472,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     trace: dshRun.trace,
     notes: rec01Notes,
     rootDir: evidenceRoot,
-    caseSlug: 'rec-01-live-boot2-component',
+    caseSlug: 'rec-01-live-boot2',
   })
 
   return {

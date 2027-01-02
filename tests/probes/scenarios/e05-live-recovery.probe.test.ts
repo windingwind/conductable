@@ -64,9 +64,10 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
       msgDeliverEffects: 1,
       reconciledIds: ['del-1'],
       recipientInboxRecovered: true,
-      stage5BeforeCoordRelease: 'running',
-      automationBeforeStage6: 0,
-      automationCallbackCount: 1,
+      stage5BeforeStage4Release: 'pending',
+      stage6BeforeStage4Release: 'pending',
+      productionCoordinationAutomationGated: true,
+      zeroTestRegisteredGateOwners: true,
       outboxBarrierVerified: true,
     },
     codex: {
@@ -122,7 +123,8 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
       decisions: true,
     })
     expect(passEval.e05Actual['duplicateSideEffects']).toBe(0)
-    expect(passEval.rec01ComponentActual['productionCoordinationAutomationGated']).toBe(false)
+    expect(passEval.rec01ComponentActual['productionCoordinationAutomationGated']).toBe(true)
+    expect(passEval.rec01ComponentActual['zeroTestRegisteredGateOwners']).toBe(true)
 
     // Verify emitted E05 manifest passes release-gate eligibility when mode='real' + real models.
     const evidenceRoot = makeTempDir('e05-eval-manifest')
@@ -317,8 +319,7 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     expect(res.e05Manifest.status).toBe('PASS')
     expect(res.e05Manifest.mode).toBe('real')
     expect(res.releaseGateEligible).toBe(true)
-    // Full R1 REC-01 stays honestly NOT_VERIFIED until production coordination/conductor gates wire in.
-    expect(res.rec01Manifest?.status).toBe('NOT_VERIFIED')
+    expect(res.rec01Manifest?.status).toBe('PASS')
     expect(res.rec01Manifest?.mode).toBe('real')
   }, 360_000)
 })

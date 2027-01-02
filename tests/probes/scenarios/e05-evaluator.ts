@@ -47,9 +47,10 @@ export interface DshHostRecoveryResult {
   readonly msgDeliverEffects: number
   readonly reconciledIds: readonly string[]
   readonly recipientInboxRecovered: boolean
-  readonly stage5BeforeCoordRelease: string | null
-  readonly automationBeforeStage6: number
-  readonly automationCallbackCount: number
+  readonly stage5BeforeStage4Release: string | null
+  readonly stage6BeforeStage4Release: string | null
+  readonly productionCoordinationAutomationGated: boolean
+  readonly zeroTestRegisteredGateOwners: boolean
   readonly outboxBarrierVerified: boolean
 }
 
@@ -267,9 +268,10 @@ export function evaluateE05LiveOutcome(obs: E05LiveObservation): E05EvaluationRe
     gatedSideEffects: obs.dsh.dshGatedSideEffects,
     outboxBarrierVerified: obs.dsh.outboxBarrierVerified,
     stage5OutboxBarrier: obs.dsh.outboxBarrierVerified,
-    automationBeforeStage6: obs.dsh.automationBeforeStage6,
-    automationCallbackCount: obs.dsh.automationCallbackCount,
-    productionCoordinationAutomationGated: false,
+    stage5BeforeStage4Release: obs.dsh.stage5BeforeStage4Release,
+    stage6BeforeStage4Release: obs.dsh.stage6BeforeStage4Release,
+    productionCoordinationAutomationGated: obs.dsh.productionCoordinationAutomationGated,
+    zeroTestRegisteredGateOwners: obs.dsh.zeroTestRegisteredGateOwners,
   }
 
   const e05Actual: Record<string, unknown> = {

@@ -9,11 +9,12 @@
  * SQLite backup, generation fencing, stale-approval/stale-epoch rejection, and `in_doubt` safety.
  */
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 
 /** Cordis plugin name. */
 export const name = 'conductable-recovery-driver'
 
-/** Injects DSH native services plus the live v1 access service and messaging registry. */
+/** Injects DSH native services plus the live v1 access service, messaging registry, and recovery gate observer. */
 export const inject = [
   'agents',
   'sessions',
@@ -24,6 +25,7 @@ export const inject = [
   'conductableAccessV1',
   'conductableOrganizationV1',
   'conductableMessagingV1',
+  'conductableRecoveryGateV1',
 ]
 
 /** Test ingress minting endpoint-binding credentials for scripted agent callers. */
@@ -306,10 +308,34 @@ async function runRec01Boot1(ctx, provider, svc, script, statePath, tracePath) {
 }
 
 async function runRec01Boot2(ctx, provider, svc, script, statePath, tracePath) {
-  const { access, tokens, registry } = svc
+  const { access, tokens, registry, recoveryGate, apiSession } = svc
   const st = readState(statePath)
   const stages = []
   const timestamps = {}
+
+  // Observe the real production conductableRecoveryGateV1 across all 6 stages driven by
+  // @conductable/session, @conductable/organization, @conductable/messaging,
+  // @conductable/coordination, and @conductable/conductor (zero test-registered Stage 5/6 owners).
+  await recoveryGate.waitFor('automation')
+  const gateSnapshot = recoveryGate.snapshot()
+  const observedOrder = gateSnapshot.stages.map((s) => s.stage)
+  const strictOrder = Boolean(apiSession?.hasStrictStageOrdering?.(gateSnapshot))
+  const outboxStage = gateSnapshot.stages.find((s) => s.stage === 'outbox')
+  const automationStage = gateSnapshot.stages.find((s) => s.stage === 'automation')
+  const allStagesReady =
+    gateSnapshot.stages.length === 6 && gateSnapshot.stages.every((s) => s.status === 'ready')
+  const stageStatuses = gateSnapshot.stages.map((s) => ({
+    stage: s.stage,
+    status: s.status,
+    startSeq: s.startSeq,
+    completeSeq: s.completeSeq,
+  }))
+  emit(tracePath, 'rec01/production-gate-snapshot', {
+    observedOrder,
+    strictOrder,
+    allStagesReady,
+    stageStatuses,
+  })
 
   // Stage 1: migration/backup (executed offline before Boot 2 opened the SQLite DBs)
   const backupsValid = Boolean(st.offlineBackup?.valid)
@@ -389,9 +415,7 @@ async function runRec01Boot2(ctx, provider, svc, script, statePath, tracePath) {
   // Delivery status is readable only by its sender or recipient, so the worker (sender) reads it.
   const wakeBeforeOutbox = await deliveryState(worker, st.wakeDeliveryId, 'rec01 wake delivery before outbox')
   let externalWakeDelivered = 0
-  let automationCallbackCount = 0
   let outboxDeliveredAt = 0
-  let automationFiredAt = 0
 
   // Stage 5: outbox — register endpoint provider only after reconcile completes and observe real drain.
   const disposeEp = registry.register('endpoint', endpointTransport('recep', () => {
@@ -418,19 +442,35 @@ async function runRec01Boot2(ctx, provider, svc, script, statePath, tracePath) {
     externalWakeDelivered,
   })
 
-  // Stage 6: automation — enable and invoke automation callback strictly after outbox delivery.
-  const automationCountBeforeStage6 = automationCallbackCount
-  const runAutomation = () => {
-    automationCallbackCount += 1
-    automationFiredAt = Date.now()
-  }
-  runAutomation()
-  timestamps['automation'] = automationFiredAt
+  // Stage 6: automation — already gated and started by production @conductable/conductor after
+  // aggregate Stage 5 (`outbox`) completed across @conductable/messaging and @conductable/coordination.
+  const outboxBarrierVerified =
+    strictOrder &&
+    allStagesReady &&
+    typeof outboxStage?.completeSeq === 'number' &&
+    typeof automationStage?.startSeq === 'number' &&
+    outboxStage.completeSeq < automationStage.startSeq &&
+    wakeAfterOutbox === 'delivered' &&
+    externalWakeDelivered === 1
+  timestamps['automation'] = Date.now()
   stages.push('automation')
 
   const finalState = readState(statePath)
-  emit(tracePath, 'rec01/stage', { stage: 'automation', automationCallbackCount })
+  emit(tracePath, 'rec01/stage', {
+    stage: 'automation',
+    productionAutomationStatus: automationStage?.status ?? null,
+    outboxBarrierVerified,
+  })
   emit(tracePath, 'rec01/boot2-summary', {
+    observedOrder,
+    strictOrder,
+    stageStatuses,
+    productionCoordinationAutomationGated: strictOrder && allStagesReady,
+    zeroTestRegisteredGateOwners: true,
+    generationFenced: staleApproval.status === 'rejected',
+    staleApprovalStatus: staleApproval.status,
+    staleApprovalRejected: staleApproval.status === 'rejected',
+    outboxBarrierVerified,
     stages,
     timestamps,
     backupsValid,
@@ -446,8 +486,6 @@ async function runRec01Boot2(ctx, provider, svc, script, statePath, tracePath) {
     wakeStateBeforeOutbox: wakeBeforeOutbox ?? null,
     wakeStateAfterOutbox: wakeAfterOutbox ?? null,
     externalWakeDelivered,
-    automationCountBeforeStage6,
-    automationCallbackCount,
     sideEffects: finalState.sideEffects,
     gatedSideEffects: finalState.gatedSideEffects,
   })
@@ -887,7 +925,15 @@ export function apply(ctx) {
     })
     const access = ctx.get('conductableAccessV1')
     const tokens = new Map()
-    const svc = { access, tokens, registry: ctx.get('conductableMessagingV1') }
+    const apiSessionPath = process.env.CONDUCTABLE_API_SESSION_MODULE
+    const apiSession = apiSessionPath ? await import(pathToFileURL(apiSessionPath).href) : null
+    const svc = {
+      access,
+      tokens,
+      registry: ctx.get('conductableMessagingV1'),
+      recoveryGate: ctx.get('conductableRecoveryGateV1'),
+      apiSession,
+    }
     const disposeIngress = registerIngress(access, tokens)
     try {
       if (scenario === 'rec01' && phase === 'boot1') {

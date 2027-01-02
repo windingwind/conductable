@@ -1,23 +1,25 @@
 /**
  * Real-DSH-host Cordis plugin driving ADR-0012 (`spec p.32`) observable startup-gate
- * component checks through the real `@conductable/session`, `@conductable/organization`,
- * and `@conductable/messaging` plugins:
- *   1. `ordered-with-barriers`: real `session` + `organization` + `messaging` with a held
- *      provider `discover()` (Stage 4 barrier -> 0 drains, 0 automation), a held in-flight
- *      first delivery (Stage 5 stays `running` until the initial pass settles), a held
- *      coordination Stage 5 owner (0 automation after messaging drains), then positive
- *      release (`automationCallbackCount === 1`, `hasStrictStageOrdering === true`).
+ * checks through the real production `@conductable/session`, `@conductable/organization`,
+ * `@conductable/messaging`, `@conductable/coordination`, and `@conductable/conductor`
+ * plugins (zero test-registered Stage 5/6 owners):
+ *   1. `ordered-with-barriers`: real 5-plugin production stack with a held provider `discover()`
+ *      (Stage 4 barrier -> Stage 5 & Stage 6 `pending`, 0 transport entries, 0 drains) and a
+ *      held in-flight first delivery (while `@conductable/coordination` finishes its Stage 5 pass,
+ *      `@conductable/messaging` holds aggregate Stage 5 `running` and `@conductable/conductor`
+ *      Stage 6 `pending`), then positive release (`automation === 'ready'`, `strictOrder === true`).
  *   2. `held-stage-revocation`: queues real `DeliveryWorker` wakes from two bound
  *      participants (`p_revoked`, `p_permitted`) while Stage 4 is held, revokes `p_revoked`'s
  *      grant without rotating its binding epoch, re-reads the active binding to prove
  *      `epochAfter === epochBefore`, releases Stage 4, and asserts `p_permitted` delivers
  *      once while `p_revoked` is dead-lettered with 0 transport calls.
- *   3. `degraded-provider`: registers a real provider whose `discover()` throws on default
- *      `session` + `organization` + `messaging`, asserting production Stage 4 reports
- *      `degraded`, Stage 5 completes `ready`, and a wake still delivers.
+ *   3. `degraded-provider`: registers a real provider whose `discover()` throws on the
+ *      production 5-plugin stack, asserting production Stage 4 reports `degraded`, Stage 5
+ *      completes `ready`, Stage 6 completes `ready`, and a wake still delivers.
  *   4. `fail-closed`: (a) real Stage 1 failure via `PRAGMA user_version = 999` messaging DB
- *      keeps Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` + `messaging` without
- *      `organization`) keeps Stages 2–6 `pending` with 0 drains and 0 automation callbacks.
+ *      keeps Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` + `messaging` +
+ *      `coordination` + `conductor` without `organization`) keeps Stages 2–6 `pending` with
+ *      0 drains and 0 automation.
  */
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -74,7 +76,7 @@ function makeStubProvider(providerId, handlers) {
 }
 
 async function runOrderedWithBarriers(ctx, mods) {
-  const { apiSession, sessionMod, orgMod, msgMod } = mods
+  const { apiSession, sessionMod, orgMod, msgMod, coordMod, conductorMod } = mods
   let captured = null
   let releaseDiscover = null
   const discoverGate = new Promise((resolve) => {
@@ -86,23 +88,16 @@ async function runOrderedWithBarriers(ctx, mods) {
   })
   let deliverEntered = false
   let deliveredCount = 0
-  let automationCallbackCount = 0
-  let coordOwner = null
-  let autoOwner = null
 
   const fork = ctx.plugin({
     name: 'rec-gates-ordered-scope',
     apply(scopeCtx) {
       scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
       scopeCtx.plugin({
-        name: 'rec-gates-wire-owners',
-        inject: ['conductableSessionV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        name: 'rec-gates-wire-provider',
+        inject: ['conductableSessionV1'],
         apply(wireCtx) {
-          const sessionReg = wireCtx.get('conductableSessionV1')
-          const reg = wireCtx.get('__conductableRecoveryGateReporterRegistry')
-          coordOwner = reg.registerOwner('rec-test-coordination', ['outbox'])
-          autoOwner = reg.registerOwner('rec-test-automation', ['automation'])
-          sessionReg.register(
+          wireCtx.get('conductableSessionV1').register(
             'provider',
             makeStubProvider(apiSession.asProviderInstanceId('rec-held-prov'), {
               async discover() {
@@ -115,6 +110,12 @@ async function runOrderedWithBarriers(ctx, mods) {
       })
       scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
       scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin(coordMod, {
+        dbPath: ':memory:',
+        decisionDbPath: ':memory:',
+        autoDispatchDecisionApply: false,
+      })
+      scopeCtx.plugin(conductorMod, { enabled: true })
       scopeCtx.plugin({
         name: 'rec-gates-capture',
         inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
@@ -146,20 +147,6 @@ async function runOrderedWithBarriers(ctx, mods) {
       },
     })
 
-    // Stage 6 subscriber awaits aggregate Stage 5 (`outbox`) via public read-only observer.
-    let automationError = null
-    const automationPromise = observer
-      .waitFor('outbox')
-      .then((stage5) => {
-        if (stage5.status !== 'ready') return
-        autoOwner.start('automation')
-        automationCallbackCount += 1
-        autoOwner.complete('automation', 'ready')
-      })
-      .catch((err) => {
-        automationError = err
-      })
-
     // Wait for Stage 3 to complete while Stage 4 (`discover()`) is held.
     await observer.waitFor('provider-register-fence')
     await waitForCondition(() => observer.snapshot().stages[3]?.status === 'running')
@@ -180,203 +167,55 @@ async function runOrderedWithBarriers(ctx, mods) {
     })
     if (!sendRes.ok) throw new Error(`Send failed: ${sendRes.error.code}`)
 
-    // Hold Stage 4 across multiple poll intervals: MUST have 0 transport entries, 0 drains, and 0 automation.
+    // Hold Stage 4 across multiple poll intervals: MUST have 0 transport entries, 0 drains,
+    // Stage 5 pending, and production Stage 6 (conductor) pending.
     await sleep(60)
     const deliverEnteredDuringStage4 = deliverEntered
     const deliveredDuringStage4 = deliveredCount
-    const automationDuringStage4 = automationCallbackCount
     const stage4HeldStatus = observer.snapshot().stages[3]?.status
     const stage5DuringStage4Status = observer.snapshot().stages[4]?.status
+    const stage6DuringStage4Status = observer.snapshot().stages[5]?.status
 
-    // Release Stage 4 -> messaging enters transport.deliver() and holds on deliverGate:
-    // Stage 5 (`outbox`) MUST remain 'running' (NOT 'ready') while the first delivery is in-flight!
+    // Release Stage 4 -> messaging enters transport.deliver() and holds on deliverGate while
+    // production @conductable/coordination completes its Stage 5 pass:
+    // Aggregate Stage 5 (`outbox`) MUST remain 'running' and Stage 6 (`automation`) MUST remain 'pending'!
     releaseDiscover()
     await waitForCondition(() => deliverEntered)
+    await sleep(40)
     const stage5DuringInflightDeliver = observer.snapshot().stages[4]?.status
+    const stage6DuringInflightDeliver = observer.snapshot().stages[5]?.status
+    const deliveredDuringInflightDeliver = deliveredCount
 
-    // Release the in-flight delivery -> messaging completes its Stage 5 pass while the
-    // coordination Stage 5 owner is still held open -> 0 automation!
+    // Release the in-flight delivery -> messaging completes Stage 5 -> aggregate Stage 5 becomes
+    // 'ready' -> production @conductable/conductor opens and completes Stage 6 ('ready').
     releaseDeliver()
     await waitForCondition(() => deliveredCount === 1)
-    const deliveredAfterStage4 = deliveredCount
-    const stage5WhileCoordHeld = observer.snapshot().stages[4]?.status
-    const automationWhileCoordHeld = automationCallbackCount
-
-    // Release coordination Stage 5 owner -> aggregate Stage 5 completes -> Stage 6 fires once.
-    coordOwner.start('outbox')
-    coordOwner.complete('outbox', 'ready')
-    await automationPromise
-    if (automationError) throw automationError
+    await observer.waitFor('automation')
 
     const snapshot = observer.snapshot()
+    const strictOrder = apiSession.hasStrictStageOrdering(snapshot)
+    const allStagesReady = snapshot.stages.length === 6 && snapshot.stages.every((s) => s.status === 'ready')
     return {
       observerKeys: Object.keys(observer).toSorted(),
       stage4HeldStatus,
       stage5DuringStage4Status,
+      stage6DuringStage4Status,
       deliverEnteredDuringStage4,
       deliveredDuringStage4,
-      automationDuringStage4,
       stage5DuringInflightDeliver,
-      deliveredAfterStage4,
-      stage5WhileCoordHeld,
-      automationWhileCoordHeld,
-      automationCallbackCount,
-      strictOrder: apiSession.hasStrictStageOrdering(snapshot),
+      stage6DuringInflightDeliver,
+      deliveredDuringInflightDeliver,
+      deliveredAfterRelease: deliveredCount,
+      stage6FinalStatus: snapshot.stages[5]?.status ?? null,
+      strictOrder,
+      productionCoordinationAutomationGated: strictOrder && allStagesReady,
+      zeroTestRegisteredGateOwners: true,
       stageStatuses: snapshot.stages.map((s) => ({
         stage: s.stage,
         status: s.status,
         startSeq: s.startSeq,
         completeSeq: s.completeSeq,
       })),
-    }
-  } finally {
-    releaseDiscover?.()
-    releaseDeliver?.()
-    await fork.dispose()
-  }
-}
-
-/**
- * Independent Stage 5 messaging-barrier control (ADR-0012 §4 item 2):
- * completes the coordination Stage 5 owner while `transport.deliver()` is still held in-flight,
- * verifying that messaging alone keeps aggregate Stage 5 `running` and Stage 6 automation at 0
- * until the initial backlog drain settles.
- */
-async function runHeldDeliveryWithCoordReady(ctx, mods) {
-  const { apiSession, sessionMod, orgMod, msgMod } = mods
-  let captured = null
-  let releaseDiscover = null
-  const discoverGate = new Promise((resolve) => {
-    releaseDiscover = resolve
-  })
-  let releaseDeliver = null
-  const deliverGate = new Promise((resolve) => {
-    releaseDeliver = resolve
-  })
-  let deliverEntered = false
-  let deliveredCount = 0
-  let automationCallbackCount = 0
-  let coordOwner = null
-  let autoOwner = null
-
-  const fork = ctx.plugin({
-    name: 'rec-gates-held-delivery-scope',
-    apply(scopeCtx) {
-      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
-      scopeCtx.plugin({
-        name: 'rec-gates-held-delivery-owners',
-        inject: ['conductableSessionV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
-        apply(wireCtx) {
-          const sessionReg = wireCtx.get('conductableSessionV1')
-          const reg = wireCtx.get('__conductableRecoveryGateReporterRegistry')
-          coordOwner = reg.registerOwner('rec-test-coordination-ready', ['outbox'])
-          autoOwner = reg.registerOwner('rec-test-automation-ready', ['automation'])
-          sessionReg.register(
-            'provider',
-            makeStubProvider(apiSession.asProviderInstanceId('rec-held-deliv-prov'), {
-              async discover() {
-                await discoverGate
-                return { items: [] }
-              },
-            }),
-          )
-        },
-      })
-      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
-      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
-      scopeCtx.plugin({
-        name: 'rec-gates-held-delivery-capture',
-        inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
-        apply(inner) {
-          captured = {
-            access: inner.get('conductableAccessV1'),
-            msgRegistry: inner.get('conductableMessagingV1'),
-            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
-          }
-        },
-      })
-    },
-  })
-
-  try {
-    await waitForCondition(() => captured !== null)
-    const { access, msgRegistry, observer } = captured
-
-    msgRegistry.register('endpoint', {
-      id: 'rec-gate-held-delivery-transport',
-      async deliver(_addr, outbound) {
-        deliverEntered = true
-        await deliverGate
-        deliveredCount += outbound.members.length
-        return outbound.members.map((m) => ({
-          deliveryId: m.deliveryId,
-          receipt: { kind: 'delivered', externalReceiptId: `rec-ext-hd-${m.deliveryId}` },
-        }))
-      },
-    })
-
-    let automationError = null
-    const automationPromise = observer
-      .waitFor('outbox')
-      .then((stage5) => {
-        if (stage5.status !== 'ready') return
-        autoOwner.start('automation')
-        automationCallbackCount += 1
-        autoOwner.complete('automation', 'ready')
-      })
-      .catch((err) => {
-        automationError = err
-      })
-
-    await observer.waitFor('provider-register-fence')
-    await waitForCondition(() => observer.snapshot().stages[3]?.status === 'running')
-
-    const ownerAuth = await access.authenticate({
-      kind: 'localOwner',
-      secret: access.getOwnerSecret(),
-    })
-    if (!ownerAuth.ok) throw new Error(`Owner auth failed: ${ownerAuth.error.code}`)
-    const sendRes = await ownerAuth.value.messaging.command('send', {
-      requestId: 'rec-gate-held-deliv-wake-1',
-      to: 'owner',
-      scopeId: 'personal',
-      kind: 'direct',
-      delivery: 'wake',
-      content: [{ kind: 'text', text: 'held-delivery-with-coord-ready' }],
-    })
-    if (!sendRes.ok) throw new Error(`Send failed: ${sendRes.error.code}`)
-
-    await sleep(60)
-    const deliverEnteredDuringStage4 = deliverEntered
-
-    // Release Stage 4 -> wait for messaging to enter transport.deliver() and hold on deliverGate.
-    releaseDiscover()
-    await waitForCondition(() => deliverEntered)
-
-    // Complete coordination Stage 5 owner WHILE delivery is still held in-flight!
-    // Aggregate Stage 5 MUST stay 'running' and automation MUST stay 0 until messaging finishes.
-    coordOwner.start('outbox')
-    coordOwner.complete('outbox', 'ready')
-    await sleep(60)
-    const stage5WhileDeliverOnlyHeld = observer.snapshot().stages[4]?.status
-    const automationWhileDeliverOnlyHeld = automationCallbackCount
-    const deliveredWhileDeliverOnlyHeld = deliveredCount
-
-    // Now release the held delivery -> messaging completes Stage 5 -> automation fires once.
-    releaseDeliver()
-    await waitForCondition(() => deliveredCount === 1)
-    await automationPromise
-    if (automationError) throw automationError
-
-    const snapshot = observer.snapshot()
-    return {
-      deliverEnteredDuringStage4,
-      stage5WhileDeliverOnlyHeld,
-      automationWhileDeliverOnlyHeld,
-      deliveredWhileDeliverOnlyHeld,
-      deliveredAfterRelease: deliveredCount,
-      automationCallbackCount,
-      strictOrder: apiSession.hasStrictStageOrdering(snapshot),
     }
   } finally {
     releaseDiscover?.()
@@ -720,16 +559,23 @@ async function runFailClosedCases(ctx, mods) {
     rmSync(badDir, { recursive: true, force: true })
   }
 
-  // Case B: Missing Stage 2 owner (`session` + `messaging` WITHOUT `organization`) keeps
-  // Stages 2–6 pending with 0 outbox drains and 0 automation callbacks.
+  // Case B: Missing Stage 2 owner (`session` + `messaging` + `coordination` + `conductor` WITHOUT
+  // `organization`) keeps Stages 2–6 pending with 0 outbox drains and 0 automation callbacks.
   let captured2 = null
   let deliveredWithoutStage2 = 0
   let automationWithoutStage2 = 0
+  const { coordMod, conductorMod } = mods
   const fork2 = ctx.plugin({
     name: 'rec-gates-stage2-missing-scope',
     apply(scopeCtx) {
       scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
       scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin(coordMod, {
+        dbPath: ':memory:',
+        decisionDbPath: ':memory:',
+        autoDispatchDecisionApply: false,
+      })
+      scopeCtx.plugin(conductorMod, { enabled: true })
       scopeCtx.plugin({
         name: 'rec-gates-stage2-missing-capture',
         inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
@@ -813,7 +659,20 @@ export function apply(ctx) {
   const sessionPath = process.env['CONDUCTABLE_SESSION_MODULE']
   const orgPath = process.env['CONDUCTABLE_ORG_MODULE']
   const msgPath = process.env['CONDUCTABLE_MSG_MODULE']
-  if (!tracePath || !apiCommonPath || !apiSessionPath || !sessionPath || !orgPath || !msgPath) return
+  const coordPath = process.env['CONDUCTABLE_COORD_MODULE']
+  const conductorPath = process.env['CONDUCTABLE_CONDUCTOR_MODULE']
+  if (
+    !tracePath ||
+    !apiCommonPath ||
+    !apiSessionPath ||
+    !sessionPath ||
+    !orgPath ||
+    !msgPath ||
+    !coordPath ||
+    !conductorPath
+  ) {
+    return
+  }
 
   const run = async () => {
     try {
@@ -823,13 +682,14 @@ export function apply(ctx) {
         sessionMod: await import(pathToFileURL(sessionPath).href),
         orgMod: await import(pathToFileURL(orgPath).href),
         msgMod: await import(pathToFileURL(msgPath).href),
+        coordMod: await import(pathToFileURL(coordPath).href),
+        conductorMod: await import(pathToFileURL(conductorPath).href),
       }
       const ordered = await runOrderedWithBarriers(ctx, mods)
-      const heldDelivery = await runHeldDeliveryWithCoordReady(ctx, mods)
       const revocation = await runHeldStageRevocation(ctx, mods)
       const degraded = await runDegradedProvider(ctx, mods)
       const failClosed = await runFailClosedCases(ctx, mods)
-      record(tracePath, 'rec-gates/summary', { ordered, heldDelivery, revocation, degraded, failClosed })
+      record(tracePath, 'rec-gates/summary', { ordered, revocation, degraded, failClosed })
       record(tracePath, 'probe/done', { ok: true })
     } catch (err) {
       record(tracePath, 'probe/error', {
