@@ -10,7 +10,8 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import {
   resolveCanonicalPath,
@@ -257,9 +258,39 @@ function checkCodexPreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
   }
 }
 
+const REPO_ROOT = resolve(import.meta.dirname, '../../..')
+
+/**
+ * Reads the Claude Code CLI version bundled inside `@anthropic-ai/claude-agent-sdk`
+ * (the binary the provider actually executes) rather than any `claude` binary on PATH.
+ */
+export function readBundledClaudeSdkVersion(repoRoot: string = REPO_ROOT): string | null {
+  try {
+    const req = createRequire(import.meta.url)
+    const entryPath = req.resolve('@anthropic-ai/claude-agent-sdk', {
+      paths: [resolve(repoRoot, 'packages/provider-claude'), repoRoot],
+    })
+    const sdkDir = dirname(entryPath)
+    const manifestPath = join(sdkDir, 'manifest.json')
+    const pkgPath = join(sdkDir, 'package.json')
+    const manifestRaw = existsSync(manifestPath)
+      ? (JSON.parse(readFileSync(manifestPath, 'utf8')) as { version?: unknown })
+      : null
+    const pkgRaw = existsSync(pkgPath)
+      ? (JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown })
+      : null
+    const cliVersion = typeof manifestRaw?.version === 'string' ? manifestRaw.version.trim() : ''
+    const sdkVersion = typeof pkgRaw?.version === 'string' ? pkgRaw.version.trim() : ''
+    if (!cliVersion) return null
+    return sdkVersion ? `${cliVersion} (Claude Code; SDK ${sdkVersion})` : `${cliVersion} (Claude Code)`
+  } catch {
+    return null
+  }
+}
+
 function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
   const home = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', env)
-  const version = runVersion('claude', ['--version'])
+  const version = readBundledClaudeSdkVersion()
   if (!home.ok) {
     const apiKeyOnly = Boolean(env.CONDUCTABLE_TEST_ANTHROPIC_API_KEY?.trim())
     return {
@@ -296,7 +327,7 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
     ready: Boolean(version),
     homeDir: home.homeDir,
     cliVersion: version,
-    reason: version ? null : 'claude CLI not found',
+    reason: version ? null : '@anthropic-ai/claude-agent-sdk bundled Claude Code version not found',
   }
 }
 

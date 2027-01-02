@@ -8,6 +8,7 @@
  * bounded timeout and per-item failure isolation.
  */
 import { randomUUID } from 'node:crypto'
+import { conductableError, type ConductableErrorV1 } from '@conductable/api-v1/common'
 import type {
   DeliveryId,
   DeliveryReceiptV1,
@@ -68,6 +69,8 @@ export interface DeliveryWorkerOptions {
   readonly revalidateSenderAsync?: AsyncSenderRevalidator
   readonly getSenderAuthorityKey?: (message: MessageRecordV1) => string
   readonly onMessageSettled?: (messageId: MessageId) => void
+  /** Optional structured error observer invoked on wakeup budget exhaustion or hop-limit suppression (MSG-02). */
+  readonly onWakeupError?: (deliveryId: DeliveryId, error: ConductableErrorV1) => void
   readonly isTargetRunning?: TargetRunningProbe
   readonly clock?: () => number
   readonly leaseMs?: number
@@ -80,11 +83,11 @@ export interface DeliveryWorkerOptions {
 /** Result of processing one outbox item. */
 export type ProcessOutcome =
   | { readonly kind: 'idle' }
-  | { readonly kind: 'delivered'; readonly deliveryId: DeliveryId; readonly wake: boolean }
-  | { readonly kind: 'deferred'; readonly deliveryId: DeliveryId; readonly reason: string }
+  | { readonly kind: 'delivered'; readonly deliveryId: DeliveryId; readonly wake: boolean; readonly error?: ConductableErrorV1 }
+  | { readonly kind: 'deferred'; readonly deliveryId: DeliveryId; readonly reason: string; readonly error?: ConductableErrorV1 }
   | { readonly kind: 'in_doubt'; readonly deliveryId: DeliveryId; readonly reason: string }
   | { readonly kind: 'retried'; readonly deliveryId: DeliveryId; readonly errorCode: string }
-  | { readonly kind: 'dead_letter'; readonly deliveryId: DeliveryId; readonly errorCode: string }
+  | { readonly kind: 'dead_letter'; readonly deliveryId: DeliveryId; readonly errorCode: string; readonly error?: ConductableErrorV1 }
 
 /** Serialize an `EndpointAddressV1` into a stable key persisted in `deliveries.endpoint_ref`. */
 export function encodeEndpointKey(address: EndpointAddressV1): string {
@@ -131,6 +134,25 @@ interface PostCommitCleanupTransport extends EndpointTransportV1 {
   confirmSettled?(deliveryIds: readonly DeliveryId[]): void
 }
 
+interface SuppressedWakeContext {
+  readonly budget: number
+  readonly recentWakeCount: number
+  readonly budgetWindowMs: number
+  readonly retryAfterMs?: number
+}
+
+function buildSuppressedWakeError(item: ClaimedOutboxItem, ctx: SuppressedWakeContext): ConductableErrorV1 {
+  return conductableError('UNAVAILABLE', 'wakeup budget exhausted', {
+    reason: 'wakeup-budget-exhausted',
+    participantId: item.delivery.recipientId,
+    scopeId: item.message.scopeId,
+    budget: ctx.budget,
+    recentWakeCount: ctx.recentWakeCount,
+    budgetWindowMs: ctx.budgetWindowMs,
+    ...(ctx.retryAfterMs !== undefined ? { retryAfterMs: ctx.retryAfterMs } : {}),
+  })
+}
+
 /** Outbox delivery worker that persists uncertain state before external I/O. */
 export class DeliveryWorker {
   private readonly repository: MessagingRepository
@@ -143,6 +165,7 @@ export class DeliveryWorker {
   private readonly revalidateSenderAsync?: AsyncSenderRevalidator
   private readonly getSenderAuthorityKey?: (message: MessageRecordV1) => string
   private readonly onMessageSettled?: (messageId: MessageId) => void
+  private readonly onWakeupError?: (deliveryId: DeliveryId, error: ConductableErrorV1) => void
   private readonly isTargetRunning: TargetRunningProbe
   private readonly now: () => number
   private readonly leaseMs: number
@@ -162,6 +185,7 @@ export class DeliveryWorker {
     if (options.revalidateSenderAsync !== undefined) this.revalidateSenderAsync = options.revalidateSenderAsync
     if (options.getSenderAuthorityKey !== undefined) this.getSenderAuthorityKey = options.getSenderAuthorityKey
     if (options.onMessageSettled !== undefined) this.onMessageSettled = options.onMessageSettled
+    if (options.onWakeupError !== undefined) this.onWakeupError = options.onWakeupError
     this.isTargetRunning = options.isTargetRunning ?? (() => false)
     this.now = options.clock ?? (() => Date.now())
     this.leaseMs = options.leaseMs ?? 10_000
@@ -181,6 +205,9 @@ export class DeliveryWorker {
 
     const policy = this.getWakeupPolicy() ?? DEFAULT_WAKEUP_POLICY
     const lastWakeAt = this.repository.lastWakeTime(claimed.delivery.recipientId)
+    const windowStart = ts - policy.budgetWindowMs
+    const recentWakeCount = this.repository.countRecentWakes(claimed.delivery.recipientId, windowStart)
+    const earliestWakeInWindow = this.repository.earliestWakeTime(claimed.delivery.recipientId, windowStart)
     const decision = decideWakeup({
       policy,
       deliveryMode: claimed.message.delivery,
@@ -188,24 +215,53 @@ export class DeliveryWorker {
       targetRunning: this.isTargetRunning(claimed.delivery.recipientId),
       enqueuedAt: Date.parse(claimed.message.createdAt),
       ...(lastWakeAt !== undefined ? { lastWakeAt } : {}),
-      recentWakeCount: this.repository.countRecentWakes(claimed.delivery.recipientId, ts - policy.budgetWindowMs),
+      recentWakeCount,
+      ...(earliestWakeInWindow !== undefined ? { earliestWakeInWindow } : {}),
       now: ts,
     })
 
     if (decision.kind === 'suppress_loop') {
-      this.repository.failOrDeadLetter(claimed.delivery.id, claimed.outboxId, false, decision.reason, claimed.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
-      return { kind: 'dead_letter', deliveryId: claimed.delivery.id, errorCode: decision.reason }
+      const hopError = conductableError('FORBIDDEN', decision.reason, {
+        reason: 'hop-limit-exceeded',
+        participantId: claimed.delivery.recipientId,
+        scopeId: claimed.message.scopeId,
+        hopCount: claimed.message.hopCount,
+        maxHops: policy.maxHops,
+      })
+      this.repository.failOrDeadLetter(claimed.delivery.id, claimed.outboxId, false, JSON.stringify(hopError), claimed.delivery.attempts, this.maxAttempts, this.retryDelayMs, ts)
+      this.onMessageSettled?.(claimed.message.id)
+      this.notifyWakeupError(claimed.delivery.id, hopError)
+      return { kind: 'dead_letter', deliveryId: claimed.delivery.id, errorCode: decision.reason, error: hopError }
     }
     if (decision.kind === 'batch') {
       this.repository.deferOutbox(claimed.delivery.id, claimed.outboxId, decision.deferUntil, ts)
       return { kind: 'deferred', deliveryId: claimed.delivery.id, reason: decision.reason }
     }
 
+    const suppressedWake: SuppressedWakeContext | undefined =
+      decision.kind === 'queue_inbox' && decision.reason === 'wakeup-budget-exhausted'
+        ? {
+            budget: policy.perParticipantBudget,
+            recentWakeCount,
+            budgetWindowMs: policy.budgetWindowMs,
+            ...(decision.retryAfterMs !== undefined ? { retryAfterMs: decision.retryAfterMs } : {}),
+          }
+        : undefined
+
     const batchPeers =
       claimed.message.delivery === 'batch'
         ? this.repository.claimDueBatchForRecipient(claimed.delivery.recipientId, claimed.outboxId, policy.maxHops, ts, this.leaseMs)
         : []
-    return this.dispatchClaimed(claimed, batchPeers, decision.kind === 'wake', ts)
+    return this.dispatchClaimed(claimed, batchPeers, decision.kind === 'wake', ts, suppressedWake)
+  }
+
+  private notifyWakeupError(deliveryId: DeliveryId, error: ConductableErrorV1): void {
+    if (!this.onWakeupError) return
+    try {
+      void Promise.resolve(this.onWakeupError(deliveryId, error)).catch(() => {})
+    } catch {
+      // Isolate synchronous and asynchronous observer failures so delivery, settlement, and ProcessOutcome are unaffected.
+    }
   }
 
   private async resolveOrderedCandidates(
@@ -307,6 +363,7 @@ export class DeliveryWorker {
     peers: readonly ClaimedOutboxItem[],
     shouldWake: boolean,
     ts: number,
+    suppressedWake?: SuppressedWakeContext,
   ): Promise<ProcessOutcome> {
     const resolved = await this.resolveOrderedCandidates(primary.message)
     const { fromPolicy, candidates } = resolved
@@ -364,16 +421,25 @@ export class DeliveryWorker {
         for (const peer of compatiblePeers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
         return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
       }
-      if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
+      const primaryErr = suppressedWake ? buildSuppressedWakeError(primary, suppressedWake) : undefined
+      if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts, primaryErr ? JSON.stringify(primaryErr) : undefined)) {
         return { kind: 'idle' }
       }
       this.onMessageSettled?.(primary.message.id)
+      if (primaryErr) this.notifyWakeupError(primary.delivery.id, primaryErr)
       for (const peer of compatiblePeers) {
-        if (this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)) {
+        const peerErr = suppressedWake ? buildSuppressedWakeError(peer, suppressedWake) : undefined
+        if (this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts, peerErr ? JSON.stringify(peerErr) : undefined)) {
           this.onMessageSettled?.(peer.message.id)
+          if (peerErr) this.notifyWakeupError(peer.delivery.id, peerErr)
         }
       }
-      return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
+      return {
+        kind: 'delivered',
+        deliveryId: primary.delivery.id,
+        wake: false,
+        ...(primaryErr !== undefined ? { error: primaryErr } : {}),
+      }
     }
 
     // ADR-0012 §1: revalidate sender authority AFTER routing and BEFORE selecting the live transport.
@@ -407,24 +473,36 @@ export class DeliveryWorker {
 
     const initialEpKey = encodeEndpointKey(firstCandidate.address)
     if (this.repository.hasSentToEndpoint(primaryItem.delivery.id, initialEpKey)) {
-      if (!this.repository.markDeliveredIfClaimed(primaryItem.delivery.id, primaryItem.outboxId, primaryItem.claimedUntil, initialEpKey, undefined, ts)) {
+      const primaryErr = suppressedWake ? buildSuppressedWakeError(primaryItem, suppressedWake) : undefined
+      if (!this.repository.markDeliveredIfClaimed(primaryItem.delivery.id, primaryItem.outboxId, primaryItem.claimedUntil, initialEpKey, undefined, ts, primaryErr ? JSON.stringify(primaryErr) : undefined)) {
         return { kind: 'idle' }
       }
+      if (primaryErr) this.notifyWakeupError(primaryItem.delivery.id, primaryErr)
       for (const peer of eligiblePeers) {
-        this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, initialEpKey, undefined, ts)
+        const peerErr = suppressedWake ? buildSuppressedWakeError(peer, suppressedWake) : undefined
+        if (this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, initialEpKey, undefined, ts, peerErr ? JSON.stringify(peerErr) : undefined)) {
+          if (peerErr) this.notifyWakeupError(peer.delivery.id, peerErr)
+        }
       }
-      return { kind: 'delivered', deliveryId: primaryItem.delivery.id, wake: false }
+      return {
+        kind: 'delivered',
+        deliveryId: primaryItem.delivery.id,
+        wake: false,
+        ...(primaryErr !== undefined ? { error: primaryErr } : {}),
+      }
     }
 
-    // Persist every member's IN_DOUBT state + wake batch metadata BEFORE external I/O,
+    // Persist every member's IN_DOUBT state + wake batch metadata + per-member suppression error BEFORE external I/O,
     // so every member is independently reconcilable and a confirmed wake counts once per batch.
     const wakeBatchId = shouldWake ? `wkb_${randomUUID()}` : undefined
-    if (!this.repository.beginExternalAttempt(primaryItem.delivery.id, primaryItem.outboxId, primaryItem.claimedUntil, initialEpKey, ts, undefined, shouldWake, wakeBatchId)) {
+    const primarySuppressedJson = suppressedWake ? JSON.stringify(buildSuppressedWakeError(primaryItem, suppressedWake)) : undefined
+    if (!this.repository.beginExternalAttempt(primaryItem.delivery.id, primaryItem.outboxId, primaryItem.claimedUntil, initialEpKey, ts, undefined, shouldWake, wakeBatchId, primarySuppressedJson)) {
       return { kind: 'idle' }
     }
-    const activePeers = eligiblePeers.filter(p =>
-      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, initialEpKey, ts, undefined, shouldWake, wakeBatchId),
-    )
+    const activePeers = eligiblePeers.filter(p => {
+      const peerSuppressedJson = suppressedWake ? JSON.stringify(buildSuppressedWakeError(p, suppressedWake)) : undefined
+      return this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, initialEpKey, ts, undefined, shouldWake, wakeBatchId, peerSuppressedJson)
+    })
     let activeItems: ClaimedOutboxItem[] = [primaryItem, ...activePeers]
 
     let chosenTransport = firstTransport
@@ -492,7 +570,7 @@ export class DeliveryWorker {
       if (!allNonRetryableFailed) break
     }
 
-    return this.settleMemberReceipts(activeItems, chosenTransport, chosenEpKey, shouldWake, wakeBatchId, memberReceipts)
+    return this.settleMemberReceipts(activeItems, chosenTransport, chosenEpKey, shouldWake, wakeBatchId, memberReceipts, suppressedWake)
   }
 
   private settleMemberReceipts(
@@ -502,14 +580,19 @@ export class DeliveryWorker {
     shouldWake: boolean,
     wakeBatchId: string | undefined,
     receipts: readonly MemberReceiptV1[],
+    suppressedWake?: SuppressedWakeContext,
   ): ProcessOutcome {
     const primary = items[0]
     if (!primary) return { kind: 'idle' }
     const afterTs = this.now()
     const byId = indexMemberReceipts(receipts)
+    const memberErrors = suppressedWake
+      ? items.map(item => buildSuppressedWakeError(item, suppressedWake))
+      : undefined
 
-    const entries: BatchSettlementEntry[] = items.map(item => {
+    const entries: BatchSettlementEntry[] = items.map((item, idx) => {
       const receipt = byId.get(item.delivery.id) ?? { kind: 'in_doubt', reason: 'missing-member-receipt' }
+      const itemErr = memberErrors?.[idx]
       if (receipt.kind === 'delivered') {
         return {
           kind: 'delivered',
@@ -517,6 +600,7 @@ export class DeliveryWorker {
           outboxId: item.outboxId,
           endpointRef: epKey,
           ...(receipt.externalReceiptId !== undefined ? { externalReceiptId: receipt.externalReceiptId } : {}),
+          ...(itemErr !== undefined ? { lastErrorJson: JSON.stringify(itemErr) } : {}),
         }
       }
       if (receipt.kind === 'in_doubt') {
@@ -527,6 +611,7 @@ export class DeliveryWorker {
           endpointRef: epKey,
           reason: receipt.reason,
           detachFromBatchParent: true,
+          ...(itemErr !== undefined ? { suppressedErrorJson: JSON.stringify(itemErr) } : {}),
         }
       }
       return {
@@ -552,7 +637,11 @@ export class DeliveryWorker {
       const e = entries[i]
       const item = items[i]
       if (!e || !item) continue
-      if (e.kind === 'delivered' || (e.kind === 'failed' && (!e.retryable || e.attempts >= e.maxAttempts))) {
+      if (e.kind === 'delivered') {
+        this.onMessageSettled?.(item.message.id)
+        const itemErr = memberErrors?.[i]
+        if (itemErr) this.notifyWakeupError(item.delivery.id, itemErr)
+      } else if (e.kind === 'failed' && (!e.retryable || e.attempts >= e.maxAttempts)) {
         this.onMessageSettled?.(item.message.id)
       }
     }
@@ -571,7 +660,13 @@ export class DeliveryWorker {
 
     const primaryReceipt = byId.get(primary.delivery.id) ?? { kind: 'in_doubt', reason: 'missing-member-receipt' }
     if (primaryReceipt.kind === 'delivered') {
-      return { kind: 'delivered', deliveryId: primary.delivery.id, wake: shouldWake }
+      const primaryErr = memberErrors?.[0]
+      return {
+        kind: 'delivered',
+        deliveryId: primary.delivery.id,
+        wake: shouldWake,
+        ...(primaryErr !== undefined ? { error: primaryErr } : {}),
+      }
     }
     if (primaryReceipt.kind === 'in_doubt') {
       return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: primaryReceipt.reason }
@@ -594,10 +689,11 @@ export class DeliveryWorker {
         if (!outcome) continue
         const ts = this.now()
         if (this.repository.resolveInDoubtOutcome(delivery.id, outcome, ts)) {
-          if (
-            outcome.kind === 'delivered'
-            || (outcome.kind === 'failed' && (!outcome.retryable || delivery.attempts >= this.maxAttempts))
-          ) {
+          if (outcome.kind === 'delivered') {
+            this.onMessageSettled?.(delivery.messageId)
+            const restored = this.repository.deliveryStatus(delivery.id)?.lastError
+            if (restored) this.notifyWakeupError(delivery.id, restored)
+          } else if (outcome.kind === 'failed' && (!outcome.retryable || delivery.attempts >= this.maxAttempts)) {
             this.onMessageSettled?.(delivery.messageId)
           }
           ;(transport as PostCommitCleanupTransport).confirmSettled?.([delivery.id])

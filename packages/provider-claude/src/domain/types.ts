@@ -3,6 +3,7 @@
  * @conductable/provider-claude. Keeps internal transport abstractions decoupled from Cordis.
  */
 import { createHash } from 'node:crypto'
+import { canonicalJson, type JsonValue } from '@conductable/api-v1/common'
 import type {
   HistoryEntryV1,
   ProviderInstanceId,
@@ -241,17 +242,32 @@ export interface ClaudeRuntimeTransport {
   clearPendingSession?(nativeId: string): Promise<void>
 }
 
-/** Computes a deterministic SHA-256 digest binding `(toolName, input)` without leaking payloads. */
-export function computeActionDigest(toolName: string, input: Readonly<Record<string, unknown>>): string {
-  const canonical = canonicalJson({ toolName, input })
-  return createHash('sha256').update(canonical).digest('hex')
+function toCanonicalJsonValue(value: unknown): JsonValue {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value)
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : toCanonicalJsonValue(item)))
+  if (typeof value === 'object') {
+    const out: Record<string, JsonValue> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        Object.defineProperty(out, k, {
+          value: toCanonicalJsonValue(v),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      }
+    }
+    return out
+  }
+  return String(value)
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  const entries = Object.entries(value as Record<string, unknown>)
-    .toSorted(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`)
-  return `{${entries.join(',')}}`
+/**
+ * Computes a deterministic `sha256:<hex>` action digest using RFC 8785 canonical JSON
+ * (`@conductable/api-v1/common`'s `canonicalJson`), binding `(toolName, input)` without leaking payloads.
+ */
+export function computeActionDigest(toolName: string, input: Readonly<Record<string, unknown>>): string {
+  const canonical = canonicalJson(toCanonicalJsonValue({ toolName, input }))
+  return `sha256:${createHash('sha256').update(canonical).digest('hex')}`
 }

@@ -75,7 +75,7 @@ const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
 /** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0015). */
 const LANE_OWNERSHIP = {
-  1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
+  1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/', 'tests/host/conductor-decisions/'],
   2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'tests/host/recovery/rec-02', 'docs/upstream-matrix.md'],
   3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'tests/e2e/scenarios/e03', 'docs/upstream-matrix.md'],
   4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'docs/adr/0014-', 'scripts/test-install.mjs', 'scripts/lib/install-', 'scripts/pack-all.mjs', 'tests/install/'],
@@ -340,6 +340,110 @@ export function evaluateChecks(checks, { allowSkippedHost = true } = {}) {
     pending,
     failing,
   }
+}
+
+/**
+ * Extracts the reason from a GitHub check-run warning annotation titled `host skipped` (#81).
+ * Returns null if no `host skipped` annotation is present.
+ * @param {readonly { title?: string | null, message?: string | null }[]} annotations
+ * @returns {string | null}
+ */
+export function findHostSkippedReason(annotations) {
+  if (!Array.isArray(annotations)) return null
+  for (const ann of annotations) {
+    const title = String(ann?.title ?? '').trim().toLowerCase()
+    if (title === 'host skipped') {
+      return String(ann?.message ?? '').trim() || 'host skipped (no reason provided)'
+    }
+  }
+  return null
+}
+
+/**
+ * Extracts the numeric GitHub check-run ID from a `statusCheckRollup` entry
+ * (either `databaseId` or `/job/<id>` / `/check-runs/<id>` in `detailsUrl`).
+ * @param {{ databaseId?: number | string | null, detailsUrl?: string | null, targetUrl?: string | null }} check
+ * @returns {number | null}
+ */
+export function extractCheckRunId(check) {
+  const direct = Number(check?.databaseId ?? 0)
+  if (Number.isInteger(direct) && direct > 0) return direct
+  const url = String(check?.detailsUrl ?? check?.targetUrl ?? '')
+  const match = /\/(?:job|check-runs)\/(\d+)\b/.exec(url)
+  if (!match?.[1]) return null
+  const parsed = Number(match[1])
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+/**
+ * Validates and flattens a `gh api --paginate --slurp` check-run annotations payload.
+ * Requires a non-empty array of page arrays containing plain objects (including `[[]]` for an empty page).
+ * @param {unknown} parsed
+ * @returns {{ ok: true, annotations: Record<string, unknown>[] } | { ok: false, error: string }}
+ */
+export function parsePaginatedAnnotations(parsed) {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return { ok: false, error: 'malformed paginated annotations response (expected array of pages)' }
+  }
+  const annotations = []
+  for (const page of parsed) {
+    if (!Array.isArray(page)) {
+      return { ok: false, error: 'malformed paginated annotations response (non-array page element)' }
+    }
+    for (const item of page) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, error: 'malformed paginated annotations response (non-object annotation item)' }
+      }
+      annotations.push(/** @type {Record<string, unknown>} */ (item))
+    }
+  }
+  return { ok: true, annotations }
+}
+
+/**
+ * Verifies that a `host=SUCCESS` check run on a single PR does not carry a `host skipped`
+ * warning annotation (#81). Fails closed when `host=SUCCESS` and the adapter lacks
+ * `getCheckRunAnnotations`, the check-run ID is missing, or annotations are unreadable/malformed.
+ * Intentional path-filtered `host=SKIPPED` is unaffected (returns `{ ok: true }`).
+ * @param {readonly any[]} checks
+ * @param {{ getCheckRunAnnotations?: (checkRunId: number) => { ok: boolean, annotations?: any[], error?: string } }} adapter
+ * @returns {{ ok: boolean, reason?: string }}
+ */
+export function checkSinglePrHostAnnotations(checks, adapter) {
+  const hostCheck = latestChecksByName(checks).find(
+    (c) => String(c.name || c.context || '') === 'host',
+  )
+  if (!hostCheck) return { ok: true }
+  const outcome = String(hostCheck.conclusion ?? hostCheck.status ?? '').trim().toUpperCase()
+  if (outcome !== 'SUCCESS') return { ok: true }
+  if (typeof adapter?.getCheckRunAnnotations !== 'function') {
+    return {
+      ok: false,
+      reason: 'NOT_VERIFIED: host annotation lookup unavailable (cannot verify host skipped annotations)',
+    }
+  }
+  const checkRunId = extractCheckRunId(hostCheck)
+  if (!checkRunId) {
+    return {
+      ok: false,
+      reason: 'NOT_VERIFIED: host check-run ID missing (cannot verify host skipped annotations)',
+    }
+  }
+  const annRes = adapter.getCheckRunAnnotations(checkRunId)
+  if (!annRes?.ok || !Array.isArray(annRes.annotations)) {
+    return {
+      ok: false,
+      reason: `NOT_VERIFIED: unable to read host check-run annotations (${annRes?.error ?? 'malformed response'})`,
+    }
+  }
+  const skippedReason = findHostSkippedReason(annRes.annotations)
+  if (skippedReason) {
+    return {
+      ok: false,
+      reason: `NOT_VERIFIED: host job was SKIPPED (${skippedReason})`,
+    }
+  }
+  return { ok: true }
 }
 
 /** @param {{ state?: string, body?: string }} review @returns {'approve' | 'request-changes' | 'comment'} */
@@ -852,6 +956,19 @@ export function createLiveAdapter({ repo, baseBranch, cwd }) {
         checks: Array.isArray(parsed.statusCheckRollup) ? parsed.statusCheckRollup : [],
       }
     },
+    getCheckRunAnnotations(checkRunId) {
+      try {
+        const raw = execFileSync(
+          'gh',
+          ['api', '--paginate', '--slurp', `repos/${repo}/check-runs/${checkRunId}/annotations`],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: EXEC_TIMEOUT_MS },
+        )
+        const parsed = JSON.parse(raw)
+        return parsePaginatedAnnotations(parsed)
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    },
     updateBranch(prNumber) {
       execFileSync('gh', ['pr', 'update-branch', String(prNumber), '--repo', repo], {
         encoding: 'utf8',
@@ -1120,6 +1237,16 @@ export async function runMergePr(options) {
       }
     }
 
+    const dryHostAnn = checkSinglePrHostAnnotations(pr.checks, adapter)
+    if (!dryHostAnn.ok) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `${dryHostAnn.reason} on ${pr.headRefOid.slice(0, 7)}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
     const acceptedHeads = collectAcceptedHeads(pr.headRefOid, baseRef, adapter)
     const verdictResult = evaluateVerdicts(pr, acceptedHeads, { reviewerOverrides })
     if (!verdictResult.ok) {
@@ -1249,7 +1376,18 @@ export async function runMergePr(options) {
           headRefOid: targetHead,
         }
       }
-      if (checkResult.ok) break
+      if (checkResult.ok) {
+        const pollHostAnn = checkSinglePrHostAnnotations(pr.checks, adapter)
+        if (!pollHostAnn.ok) {
+          return {
+            ok: false,
+            action: 'refused',
+            message: `${pollHostAnn.reason} on ${targetHead.slice(0, 7)}`,
+            headRefOid: targetHead,
+          }
+        }
+        break
+      }
 
       const statusLine = `[merge-train] PR #${prNumber} waiting for CI on ${targetHead.slice(0, 7)}: pending=[${checkResult.pending.join(', ')}] missing=[${checkResult.missing.join(', ')}]`
       if (now() >= ciDeadline) {
@@ -1300,6 +1438,16 @@ export async function runMergePr(options) {
         ok: false,
         action: 'refused',
         message: `checks not green on ${pr.headRefOid.slice(0, 7)}: ${parts.join('; ')}`,
+        headRefOid: pr.headRefOid,
+      }
+    }
+
+    const finalHostAnn = checkSinglePrHostAnnotations(pr.checks, adapter)
+    if (!finalHostAnn.ok) {
+      return {
+        ok: false,
+        action: 'refused',
+        message: `${finalHostAnn.reason} on ${pr.headRefOid.slice(0, 7)}`,
         headRefOid: pr.headRefOid,
       }
     }

@@ -1,7 +1,9 @@
 name: ci
-# Triggers: pull_request and push only. Never pull_request_target: fork PRs must run with the
-# read-only token and without secrets (the repo is public; outside-contributor workflows need approval).
+# Triggers: pull_request and push, plus workflow_call from retarget-to-main.yml (a PR retargeted to
+# main without a new commit). Never pull_request_target: fork PRs must run with the read-only token and
+# without secrets (the repo is public; outside-contributor workflows need approval).
 on:
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
@@ -119,25 +121,31 @@ jobs:
             api-base.txt
             api-head.txt
             api.diff
-      # Host scheduling (PRs only): host runs per PR only for the real-host harness, provider-dsh,
-      # plugin wiring (each package's cordis.patch.yml / package.json) and shared build/suite inputs.
-      # Package *source* changes are host-tested on the batched merge-train tip (train/**) before merge
-      # and on the integration push after it, by design. A scheduling optimisation, not the host gate.
+      # Host scheduling: always on integration, merge-train and main pushes and on PRs into main. Other
+      # PRs run host only for the real-host harness, provider-dsh, plugin wiring (each package's
+      # cordis.patch.yml / package.json) and shared build/suite inputs; their package *source* changes
+      # are host-tested on the batched merge-train tip (train/**) before merge and on the integration
+      # push after it. A scheduling optimisation, never applied to anything that reaches main.
       - id: scope
         if: ${{ !cancelled() }}
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HOST_PATHS: '^(tests/host/|tests/integration/support/|tests/probes/support/|packages/provider-dsh/|packages/[^/]+/(cordis\.patch\.yml|package\.json)$|scripts/with-host-lock\.mjs|scripts/run-suite\.mjs|scripts/lib/(host-lock|suite-runner)\.mjs|vitest\.config\.ts|tests/(suites|pending-gates)\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|tsconfig[^/]*\.json|\.node-version|\.github/workflows/)'
         run: |
           case "$EVENT:$REF" in
-            push:refs/heads/integration/*|push:refs/heads/train/*) run=true ;;
+            push:refs/heads/main|push:refs/heads/integration/*|push:refs/heads/train/*) run=true ;;
             pull_request:*)
-              # --no-renames: a move out of a watched path must still report the watched (deleted) path.
-              changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
-              printf '%s\n' "$changed"
-              if grep -Eq "$HOST_PATHS" <<<"$changed"; then run=true; else run=false; fi ;;
+              if [ "$BASE_REF" = main ]; then
+                run=true
+              else
+                # --no-renames: a move out of a watched path must still report the watched (deleted) path.
+                changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
+                printf '%s\n' "$changed"
+                if grep -Eq "$HOST_PATHS" <<<"$changed"; then run=true; else run=false; fi
+              fi ;;
             *) run=false ;;
           esac
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -148,7 +156,8 @@ jobs:
   # credentials. DSH is downloaded on every run from the owner-provided mirror, pinned by version,
   # SHA-256 and Developer ID team (A-17); the DMG is never cached, uploaded as an artifact or
   # committed. A missing pin or an unavailable source skips: "host: SKIPPED (reason)" with a warning,
-  # exit 0, suite not run. A skip is NOT a pass: release must treat it as NOT_VERIFIED (A-16). Any
+  # exit 0, suite not run. A skip is NOT a pass: release must treat it as NOT_VERIFIED (A-16). On a
+  # push to main or a PR into main a skip is not allowed: it fails the job instead (A-16). Any
   # local, checksum, bundle or signature failure fails the job. No fallback to any self-hosted runner. Runs after verify, when verify's scope step says so
   # (always on integration and merge-train pushes). It inherits the workflow concurrency group.
   host:
@@ -162,6 +171,8 @@ jobs:
     outputs:
       ran: ${{ steps.dsh.outputs.ready }}
     env:
+      # Anything that reaches main must really run the host suite: no skip (A-16).
+      HOST_SKIP_FORBIDDEN: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' }}
       DSH_VERSION: 0.4.1-alpha.1
       # Owner-provided source (decision D305): a third-party GitHub mirror of the vendor DMG, because the
       # vendor host (download.deepseek.com) was unreachable. Trust comes from the pinned SHA-256 plus the
@@ -183,6 +194,7 @@ jobs:
           }
           skip() {
             trap - ERR
+            if [ "$HOST_SKIP_FORBIDDEN" = true ]; then fail "$1; a skip is not allowed for main (A-16)"; fi
             echo "::warning title=host skipped::$1"
             echo "host: SKIPPED ($1)" >> "$GITHUB_STEP_SUMMARY"
             echo "ready=false" >> "$GITHUB_OUTPUT"
@@ -252,10 +264,120 @@ jobs:
       - if: steps.dsh.outputs.ready == 'true'
         run: pnpm test:host
 
-  # Detection only, not prevention: branch protection is unavailable for this private repo on the
-  # current GitHub plan. scripts/ci/check-main-via-pr.mjs fails when a push to main contains any
-  # commit that is not the squash-merge commit of a merged PR into main, or when main was forced,
+  # Detection only, not prevention: branch protection is not enabled on main.
+  # scripts/ci/check-main-via-pr.mjs fails when a push to main contains any commit that is not the squash-merge commit of a merged PR into main, or when main was forced,
   # reset or recreated. A failure must be repaired by a revert PR.
+  install:
+    needs: verify
+    # Proposed by L4 in #183 (ADR-0014, D316); about 5 min. Runs on pushes to main, integration/* and
+    # train/*, and on PRs into main. Like host, anything that reaches main may not skip (A-16).
+    if: >-
+      needs.verify.result == 'success' && (
+        github.ref == 'refs/heads/main' ||
+        startsWith(github.ref, 'refs/heads/integration/') ||
+        startsWith(github.ref, 'refs/heads/train/') ||
+        github.base_ref == 'main'
+      )
+    runs-on: macos-latest
+    timeout-minutes: 30
+    outputs:
+      ran: ${{ steps.dsh.outputs.ready }}
+    env:
+      INSTALL_SKIP_FORBIDDEN: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' }}
+      DSH_VERSION: 0.4.1-alpha.1
+      DSH_DMG_URL: https://github.com/LinJianKun/deepseek-harness-desktop-mirror/releases/download/v0.4.1-alpha.1/deepseek-harness-0.4.1-alpha.1-mac-arm64.dmg
+      DSH_DMG_SHA256: a0307cf95b6ab72a0208fa65fe472fd594ba5fa4acc2ca76b8b2fc2c4952f750
+      DSH_VERSION_2: 0.4.1-alpha.2
+      DSH_DMG2_URL: https://github.com/LinJianKun/deepseek-harness-desktop-mirror/releases/download/v0.4.1-alpha.2/deepseek-harness-0.4.1-alpha.2-mac-arm64.dmg
+      DSH_DMG2_SHA256: 3dcd9ffb0754e716a53b556002ca0751428a0445d7bc364ea718e0fee2c0a574
+      DSH_TEAM_ID: NAN929V4UM
+    steps:
+      - id: dsh
+        name: fetch and verify pinned DSH alpha.1 + alpha.2 DMGs (never cached/re-hosted)
+        run: |
+          fail() {
+            trap - ERR
+            echo "::error title=install DSH integrity::$1"
+            echo "install: FAILED ($1)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          skip_or_fail_main() {
+            trap - ERR
+            if [ "$INSTALL_SKIP_FORBIDDEN" = true ]; then
+              fail "main requires verified DMGs (mirror unavailable): $1"
+            fi
+            echo "::warning title=install skipped (NOT_VERIFIED)::$1"
+            echo "install: NOT_VERIFIED ($1)" >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          fetch_and_verify_dmg() {
+            local ver="$1" url="$2" sha="$3" out_app="$4"
+            local mnt="$RUNNER_TEMP/mnt-$ver" dmg="$RUNNER_TEMP/dsh-$ver.dmg"
+            mkdir -p "$mnt" "$(dirname "$out_app")"
+            curl -sSfL --retry 2 --retry-delay 5 --retry-max-time 600 --connect-timeout 20 --max-time 280 \
+              -o "$dmg" "$url" || {
+                local rc=$?
+                case "$rc" in
+                  5|6|7|22|28|35|47|52|55|56|92) skip_or_fail_main "mirror unavailable for $ver (curl exit $rc)" ;;
+                  *) fail "local download failure for $ver (curl exit $rc)" ;;
+                esac
+              }
+            local actual
+            actual="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+            [ "$actual" = "$sha" ] || fail "SHA-256 mismatch for DSH $ver: got $actual"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || fail "hdiutil attach failed ($ver)"
+            local src_app
+            src_app="$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)"
+            [ -n "$src_app" ] || fail "no .app bundle in DMG ($ver)"
+            ditto "$src_app" "$out_app" || fail "ditto failed ($ver)"
+            hdiutil detach "$mnt" >/dev/null || fail "hdiutil detach failed ($ver)"
+            rm -f "$dmg"
+            codesign --verify --deep --strict "$out_app" || fail "codesign failed ($ver)"
+            local team
+            team="$(codesign -dv "$out_app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+            [ "$team" = "$DSH_TEAM_ID" ] || fail "TeamIdentifier '$team' != $DSH_TEAM_ID ($ver)"
+            spctl --assess --type execute "$out_app" || fail "spctl rejected $ver"
+          }
+          # Same preflight as host (A-16): a missing pin skips, except for main; a malformed SHA fails.
+          [ -n "$DSH_VERSION" ] && [ -n "$DSH_DMG_URL" ] && [ -n "$DSH_DMG_SHA256" ] \
+            && [ -n "$DSH_VERSION_2" ] && [ -n "$DSH_DMG2_URL" ] && [ -n "$DSH_DMG2_SHA256" ] && [ -n "$DSH_TEAM_ID" ] \
+            || skip_or_fail_main "DSH versions, download URLs, SHA-256s or team id not pinned"
+          [[ "$DSH_DMG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "pinned alpha.1 SHA-256 is not 64 lowercase hex digits"
+          [[ "$DSH_DMG2_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "pinned alpha.2 SHA-256 is not 64 lowercase hex digits"
+          fetch_and_verify_dmg "$DSH_VERSION" "$DSH_DMG_URL" "$DSH_DMG_SHA256" "$RUNNER_TEMP/dsh-alpha1/DeepSeek Harness.app"
+          fetch_and_verify_dmg "$DSH_VERSION_2" "$DSH_DMG2_URL" "$DSH_DMG2_SHA256" "$RUNNER_TEMP/dsh-alpha2/DeepSeek Harness.app"
+          {
+            echo "DSH_APP=$RUNNER_TEMP/dsh-alpha1/DeepSeek Harness.app"
+            echo "DSH_APP_UPGRADE=$RUNNER_TEMP/dsh-alpha2/DeepSeek Harness.app"
+          } >> "$GITHUB_ENV"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - if: steps.dsh.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: steps.dsh.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - if: steps.dsh.outputs.ready == 'true'
+        run: corepack enable
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.dsh.outputs.ready == 'true'
+        run: pnpm build
+      - if: steps.dsh.outputs.ready == 'true'
+        run: |
+          rc=0
+          pnpm test:install || rc=$?
+          # Exit 3 = NOT_VERIFIED: a hard fail for main and PRs into main; a warning elsewhere
+          if [ "$rc" -eq 3 ] && [ "$INSTALL_SKIP_FORBIDDEN" != true ]; then
+            echo "::warning title=install skipped (NOT_VERIFIED)::pnpm test:install exited 3 (NOT_VERIFIED)"
+            exit 0
+          fi
+          exit "$rc"
+
   main-via-pr:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

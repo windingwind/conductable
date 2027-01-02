@@ -84,6 +84,8 @@ export interface WriteProbeEvidenceInput {
   readonly now?: () => Date
   /** Optional git commit override; defaults to `git rev-parse HEAD`. */
   readonly gitCommit?: string | null
+  /** Optional dirty-tree flag override; defaults to `git status --porcelain` non-empty check. */
+  readonly gitDirty?: boolean | null
   /** Optional extra environment fields merged into `manifest.environment`. */
   readonly environment?: Readonly<Record<string, unknown>>
 }
@@ -97,6 +99,7 @@ export interface ProbeEvidenceManifest {
   readonly credentialsPresent: boolean | null
   readonly models: readonly ModelIdentity[]
   readonly conductableCommit: string | null
+  readonly gitDirty: boolean | null
   readonly versions: Readonly<Record<string, string | null>>
   readonly environment: Readonly<Record<string, unknown>>
   readonly command: string
@@ -145,6 +148,19 @@ function readGitCommit(): string | null {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim()
+  } catch {
+    // Non-git environment or unavailable git binary; record null per manifest schema.
+    return null
+  }
+}
+
+function readGitDirty(): boolean | null {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return out.trim().length > 0
   } catch {
     // Non-git environment or unavailable git binary; record null per manifest schema.
     return null
@@ -254,6 +270,7 @@ export function writeProbeEvidence(input: WriteProbeEvidenceInput): WrittenProbe
     credentialsPresent: input.credentialsPresent ?? null,
     models: input.models ? [...input.models] : [],
     conductableCommit: input.gitCommit !== undefined ? input.gitCommit : readGitCommit(),
+    gitDirty: input.gitDirty !== undefined ? input.gitDirty : readGitDirty(),
     versions: normalizeVersions(input.versions, redaction),
     environment: redactJson(
       { os: process.platform, arch: process.arch, node: process.version, ...input.environment },

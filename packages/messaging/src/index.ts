@@ -14,9 +14,10 @@ import {
   type AuthorityRequestV1,
   type IngressId,
 } from '@conductable/api-v1/access'
-import type { ResultV1 } from '@conductable/api-v1/common'
+import type { ConductableErrorV1, ResultV1 } from '@conductable/api-v1/common'
 import {
   MESSAGING_SERVICE_KEY,
+  type DeliveryId,
   type MessageRecordV1,
   type MessagingRegistryV1,
 } from '@conductable/api-v1/messaging'
@@ -63,6 +64,7 @@ export interface MessagingPluginConfig {
   readonly lookupActiveBindings?: ActiveBindingsLookup
   readonly getTurnTrigger?: TurnTriggerLookup
   readonly isTargetRunning?: TargetRunningProbe
+  readonly onWakeupError?: (deliveryId: DeliveryId, error: ConductableErrorV1) => void
   readonly revalidateSender?: SenderRevalidator
   readonly onBeforeOutboxInsert?: () => void
   /**
@@ -377,6 +379,7 @@ export function apply(ctx: Context, config?: MessagingPluginConfig): void {
       ...(config?.lookupActiveBindings !== undefined ? { lookupActiveBindings: config.lookupActiveBindings } : {}),
       ...(config?.getTurnTrigger !== undefined ? { getTurnTrigger: config.getTurnTrigger } : {}),
       ...(config?.isTargetRunning !== undefined ? { isTargetRunning: config.isTargetRunning } : {}),
+      ...(config?.onWakeupError !== undefined ? { onWakeupError: config.onWakeupError } : {}),
       ...(config?.revalidateSender !== undefined ? { revalidateSender: config.revalidateSender } : {}),
       ...(config?.retryDelayMs !== undefined ? { retryDelayMs: config.retryDelayMs } : {}),
     })

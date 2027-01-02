@@ -15,11 +15,12 @@ import {
   type WrittenProbeEvidence,
 } from '../../probes/support/evidence.js'
 
-/** Input descriptor for emitting and index-validating an E01–E05 fake scenario manifest. */
+/** Input descriptor for emitting and index-validating an E01–E07 / MSG-02 fake scenario manifest. */
 export interface ScenarioEvidenceInput {
-  readonly requirement: 'R01' | 'R02' | 'R03' | 'R04' | 'R05' | 'R06' | 'R08'
-  readonly testId: 'E01' | 'E02' | 'E03' | 'E04' | 'E05'
+  readonly requirement: 'R01' | 'R02' | 'R03' | 'R04' | 'R05' | 'R06' | 'R07' | 'R08'
+  readonly testId: 'E01' | 'E02' | 'E03' | 'E04' | 'E05' | 'E06' | 'E07' | 'MSG-02'
   readonly status: EvidenceStatus
+  readonly mode?: 'fake' | 'deterministic'
   readonly command: string
   readonly expected: Record<string, unknown>
   readonly actual: Record<string, unknown>
@@ -60,11 +61,12 @@ export async function emitAndValidateScenarioEvidence(
     throw new RangeError('ADR-0008 requires non-empty logs and trace inputs so all three artifacts are emitted.')
   }
 
+  const mode = input.mode ?? 'fake'
   const written = writeProbeEvidence({
     requirement: input.requirement,
     testId: input.testId,
     status: input.status,
-    mode: 'fake',
+    mode,
     command: input.command,
     versions: {
       node: process.version,
@@ -89,7 +91,7 @@ export async function emitAndValidateScenarioEvidence(
 
   const manifest = JSON.parse(readFileSync(written.manifestPath, 'utf8')) as ProbeEvidenceManifest
   expect(manifest.test).toBe(input.testId)
-  expect(manifest.mode).toBe('fake')
+  expect(manifest.mode).toBe(mode)
   expect(manifest.status).toBe(input.status)
   expect(manifest.traceCount).toBe(input.trace.length)
 

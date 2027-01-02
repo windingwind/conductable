@@ -38,9 +38,26 @@ describe('decideWakeup', () => {
       targetRunning: false,
       enqueuedAt: 10_000,
       recentWakeCount: 5,
+      earliestWakeInWindow: 4_000,
       now: 10_000,
     })
-    expect(overBudget).toEqual({ kind: 'queue_inbox', reason: 'wakeup-budget-exhausted' })
+    expect(overBudget).toEqual({
+      kind: 'queue_inbox',
+      reason: 'wakeup-budget-exhausted',
+      retryAfterMs: 54_000,
+    })
+
+    const zeroBudget = decideWakeup({
+      policy: { ...DEFAULT_WAKEUP_POLICY, perParticipantBudget: 0 },
+      deliveryMode: 'wake',
+      hopCount: 0,
+      targetRunning: false,
+      enqueuedAt: 10_000,
+      recentWakeCount: 0,
+      earliestWakeInWindow: 4_000,
+      now: 10_000,
+    })
+    expect(zeroBudget).toEqual({ kind: 'queue_inbox', reason: 'wakeup-budget-exhausted' })
   })
 
   it('anchors batch window to enqueuedAt and releases once elapsed', () => {

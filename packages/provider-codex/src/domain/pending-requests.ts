@@ -6,7 +6,13 @@
  * never alias, and binds digests to the connection incarnation so reloads cannot replay.
  */
 import { createHash } from 'node:crypto'
-import { conductableError, type ConductableErrorV1, type IsoTimestamp } from '@conductable/api-v1/common'
+import {
+  canonicalJson,
+  conductableError,
+  type ConductableErrorV1,
+  type IsoTimestamp,
+  type JsonValue,
+} from '@conductable/api-v1/common'
 import {
   asNativeSessionId,
   makeSessionRef,
@@ -44,17 +50,31 @@ export function encodeWireRequestId(id: RequestId): string {
   return JSON.stringify(id)
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  const entries = Object.entries(value as Record<string, unknown>).toSorted(([a], [b]) => a.localeCompare(b))
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`
+function toJsonValue(value: unknown): JsonValue {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : toJsonValue(item)))
+  if (typeof value === 'object') {
+    const out: { [key: string]: JsonValue } = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        Object.defineProperty(out, k, {
+          value: toJsonValue(v),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+    }
+    return out
+  }
+  return null
 }
 
-/** Computes a deterministic SHA-256 action digest binding method, payload, and optional incarnation. */
+/** Computes a deterministic SHA-256 action digest binding method, payload, and optional incarnation via api-v1 canonicalJson. */
 export function computeActionDigest(method: string, params: unknown, incarnationId?: string): string {
   const payload = incarnationId ? { incarnationId, method, params } : { method, params }
-  const hash = createHash('sha256').update(canonicalJson(payload)).digest('hex')
+  const hash = createHash('sha256').update(canonicalJson(toJsonValue(payload))).digest('hex')
   return `sha256:${hash}`
 }
 

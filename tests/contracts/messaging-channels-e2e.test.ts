@@ -819,4 +819,156 @@ describe('W2 (ADR-0013): messaging <-> fake-channel E2E (inbound auth, webhook i
       orgDb.close()
     }
   })
+
+  it('ADR-0013 §A.5/§A.6: maps feishu:<appId>:<openId> to accountId=<appId>:<openId> across default failover and policy routing', async () => {
+    const orgDb = openOrganizationDb(':memory:')
+    const msgDb = openMessagingDb(':memory:')
+    try {
+      const orgRepo = new OrganizationRepository(orgDb)
+      const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+      const msgRepo = new MessagingRepository(msgDb)
+      const msgRuntime = createMessagingRuntime({
+        repository: msgRepo,
+        lookupActiveBindings: participantId => orgRepo.listBindings({ participantId, status: 'active' }),
+      })
+
+      const access = createTestAccessService()
+      access.register('authority', orgRuntime.authority)
+      access.register('view', orgRuntime.viewProvider)
+      access.register('view', msgRuntime.viewProvider)
+
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).organization
+      const ownerMsg = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('feishu-init'),
+          changes: [{ kind: 'createParticipant', id: 'p_feishu', participantKind: 'human', name: 'Feishu User' }],
+        }),
+      )
+      unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('feishu-bind-a'),
+          participantId: 'p_feishu',
+          endpointRef: 'feishu:cli_appA:ou_12345678',
+          primary: true,
+        }),
+      )
+      unwrapOk(
+        await owner.command('bindEndpoint', {
+          requestId: asRequestId('feishu-bind-b'),
+          participantId: 'p_feishu',
+          endpointRef: 'feishu:cli_appB:ou_12345678',
+          primary: false,
+        }),
+      )
+
+      const delivered: Array<{ providerId: string; accountId: string; deliveryId: string }> = []
+      const dW = msgRuntime.registry.register('wakeupPolicy', {
+        id: 'feishu-wakeup',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 10,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: false,
+      })
+      const dFs = msgRuntime.registry.register('endpoint', {
+        id: 'feishu',
+        async deliver(addr, out) {
+          for (const m of out.members) {
+            delivered.push({ providerId: addr.providerId, accountId: addr.accountId, deliveryId: m.deliveryId })
+          }
+          if (addr.accountId === 'cli_appA:ou_12345678') {
+            return out.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'failed' as const, retryable: false, errorCode: 'APP_ROTATED' },
+            }))
+          }
+          return out.members.map(m => ({
+            deliveryId: m.deliveryId,
+            receipt: { kind: 'delivered' as const, externalReceiptId: `fs-${m.deliveryId}` },
+          }))
+        },
+      })
+
+      try {
+        // 1. Default routing preserves appId in accountId so cli_appA and cli_appB do not collide, and fails over cleanly
+        const def = unwrapOk(
+          await ownerMsg.command('send', {
+            requestId: asRequestId('feishu-default-failover'),
+            to: 'p_feishu',
+            scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'app rotation failover' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await msgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: def.deliveryId })
+        expect(delivered.filter(d => d.deliveryId === def.deliveryId)).toEqual([
+          { providerId: 'feishu', accountId: 'cli_appA:ou_12345678', deliveryId: def.deliveryId },
+          { providerId: 'feishu', accountId: 'cli_appB:ou_12345678', deliveryId: def.deliveryId },
+        ])
+
+        // 2. Policy routing validates `<appId>:<openId>` via parseBindingEndpointRef in filterPolicyCandidatesByActiveBindings
+        let mode: 'valid' | 'bare-open-id' = 'valid'
+        const dPolicy = msgRuntime.registry.register('endpointPolicy', {
+          id: 'feishu-policy',
+          select() {
+            return [
+              {
+                endpointRef: 'feishu:cli_appB:ou_12345678',
+                address: {
+                  providerId: 'feishu',
+                  accountId: mode === 'valid' ? 'cli_appB:ou_12345678' : 'ou_12345678',
+                },
+              },
+            ]
+          },
+        })
+        try {
+          const polValid = unwrapOk(
+            await ownerMsg.command('send', {
+              requestId: asRequestId('feishu-policy-valid'),
+              to: 'p_feishu',
+              scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'policy valid' }],
+              delivery: 'wake',
+            }),
+          )
+          expect(await msgRuntime.worker.processOnce()).toMatchObject({ kind: 'delivered', deliveryId: polValid.deliveryId })
+          expect(delivered.filter(d => d.deliveryId === polValid.deliveryId)).toEqual([
+            { providerId: 'feishu', accountId: 'cli_appB:ou_12345678', deliveryId: polValid.deliveryId },
+          ])
+
+          // Bare openId without appId prefix is rejected by active-binding validation and defers without calling transport
+          mode = 'bare-open-id'
+          const polInvalid = unwrapOk(
+            await ownerMsg.command('send', {
+              requestId: asRequestId('feishu-policy-bare'),
+              to: 'p_feishu',
+              scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'policy bare openId' }],
+              delivery: 'wake',
+            }),
+          )
+          expect(await msgRuntime.worker.processOnce()).toMatchObject({
+            kind: 'deferred',
+            deliveryId: polInvalid.deliveryId,
+            reason: 'endpoint-provider-missing',
+          })
+          expect(delivered.filter(d => d.deliveryId === polInvalid.deliveryId)).toEqual([])
+        } finally {
+          dPolicy()
+        }
+      } finally {
+        dFs()
+        dW()
+      }
+    } finally {
+      msgDb.close()
+      orgDb.close()
+    }
+  })
 })

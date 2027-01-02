@@ -4,20 +4,52 @@
  * Pure helpers with no host I/O so approval binding and transcript mapping are trivially testable.
  */
 import { createHash } from 'node:crypto'
+import { canonicalJson, type JsonValue } from '@conductable/api-v1/common'
 import type { HistoryEntryV1, PendingRequestKind } from '@conductable/api-v1/session'
 import type { DshSessionEvent } from '../infra/dsh-host-port.js'
 
-function canonicalizeValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalizeValue)
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const key of Object.keys(value as Record<string, unknown>).toSorted()) {
-      const v = (value as Record<string, unknown>)[key]
-      if (v !== undefined) out[key] = canonicalizeValue(v)
+function normalizeForCanonicalJson(value: unknown): JsonValue {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`RFC 8785 canonical JSON cannot encode non-finite number: ${String(value)}`)
+    }
+    return Object.is(value, -0) ? 0 : value
+  }
+  if (typeof value === 'boolean' || typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    const out: JsonValue[] = []
+    for (let i = 0; i < value.length; i += 1) {
+      out.push(normalizeForCanonicalJson(value[i]))
     }
     return out
   }
-  return value
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    // Preserve own keys including "__proto__" without prototype mutation, omitting undefined values.
+    const out = Object.create(null) as Record<string, JsonValue>
+    for (const key of Object.keys(obj)) {
+      const v = obj[key]
+      if (v === undefined) continue
+      Object.defineProperty(out, key, {
+        value: normalizeForCanonicalJson(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    }
+    return out
+  }
+  return null
+}
+
+/**
+ * Serializes a JSON-compatible value into RFC 8785 (JCS) canonical JSON using `@conductable/api-v1`'s
+ * shared `canonicalJson` serializer after normalizing `undefined` values while preserving own keys
+ * (including `"__proto__"` and integer-like keys such as `"10"` before `"2"`).
+ */
+export function canonicalJsonRfc8785(value: unknown): string {
+  return canonicalJson(normalizeForCanonicalJson(value))
 }
 
 /** Computes a deterministic SHA-256 digest binding a volatile native request's kind and payload. */
@@ -25,7 +57,7 @@ export function computeActionDigest(
   kind: PendingRequestKind,
   payload: Readonly<Record<string, unknown>>,
 ): string {
-  const canonical = JSON.stringify(canonicalizeValue({ kind, payload }))
+  const canonical = canonicalJsonRfc8785({ kind, payload })
   return `sha256:${createHash('sha256').update(canonical).digest('hex')}`
 }
 
