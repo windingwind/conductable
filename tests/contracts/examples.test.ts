@@ -6,7 +6,18 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterAll, describe, expect, it } from 'vitest'
+import {
+  ACCESS_SERVICE_KEY,
+  createRemoteUiIngressVerifier,
+  type AccessServiceV1,
+} from '../../packages/api-v1/src/access/index.js'
+import {
+  asEscalationPolicyId,
+  COORDINATION_SERVICE_KEY,
+  type CoordinationRegistryV1,
+} from '../../packages/api-v1/src/coordination/index.js'
 import { writeEvidence } from '../../scripts/lib/evidence.mjs'
 import { parseAndValidateManifest } from '../../tools/evidence-index/index.mjs'
 import { extractModuleReferences } from '../../scripts/architecture/import-scanner.js'
@@ -29,17 +40,24 @@ import {
 } from '../../packages/api-v1/src/common/index.js'
 import {
   asNativeSessionId,
+  asProviderInstanceId,
   makeSessionRef,
   type ProviderRegistrationV1,
   type RuntimeEventV1,
   type SessionRegistryV1,
 } from '../../packages/api-v1/src/session/index.js'
-import type {
-  AuthorityPolicyV1,
-  OrganizationRegistryV1,
-  ParticipantId,
-  ScopeId,
+import {
+  TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID,
+  type AuthorityPolicyV1,
+  type EndpointRef,
+  type OrganizationRegistryV1,
+  type ParticipantId,
+  type ScopeId,
 } from '../../packages/api-v1/src/organization/index.js'
+import * as coordPlugin from '../../packages/coordination/src/index.js'
+import * as orgPlugin from '../../packages/organization/src/index.js'
+import * as sessionPlugin from '../../packages/session/src/index.js'
+import type { AccessServiceHandle } from '../../packages/session/src/index.js'
 import {
   apply as applyExampleProvider,
   buildExampleProviderRegistration,
@@ -680,88 +698,156 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
   })
 
   it('connects ExampleCustomClient to @conductable/ui authorized remote surface, executes command, reads UI projection, and rejects invalid/revoked tokens', async () => {
-    const decisions = new Map<string, { decisionId: string; status: 'pending' | 'approved' | 'denied'; domain: string; decidedBy?: string; reason?: string }>([
-      ['dec-1', { decisionId: 'dec-1', status: 'pending', domain: 'security' }],
-    ])
-    let resolveCalls = 0
-    const surface = createUiRemoteSurface({
-      authenticateToken(token) {
-        return token === 'tok-alice'
-          ? { principalId: 'human:alice', mode: 'organization', scopeId: 'scope:sec' }
-          : null
-      },
-      getProjection(principal): UiProjectionSnapshotV1 {
-        return {
-          apiVersion: UI_REMOTE_API_VERSION,
-          mode: principal.mode,
-          principalId: principal.principalId,
-          sessions: [],
-          organization: {
-            mode: principal.mode,
-            activeTemplateId: 'team-two-level-conductor',
-            participantCount: 4,
-            userOverridesPreserved: true,
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ext02-ui-surface-'))
+    const ctx = new Context()
+    const sessFork = ctx.plugin(sessionPlugin, {
+      dbPath: join(tmpDir, 'session.sqlite'),
+    })
+    const orgFork = ctx.plugin(orgPlugin, { dbPath: join(tmpDir, 'org.sqlite') })
+    const coordFork = ctx.plugin(coordPlugin, {
+      dbPath: join(tmpDir, 'coord.sqlite'),
+      decisionDbPath: join(tmpDir, 'decisions.sqlite'),
+      verifyNativeRequest: async () => ok(undefined),
+    })
+    try {
+      await sessFork.await()
+      await orgFork.await()
+      await coordFork.await()
+
+      const access = ctx.get(ACCESS_SERVICE_KEY as never) as unknown as AccessServiceHandle & AccessServiceV1
+      const ownerAuth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+      expect(ownerAuth.ok).toBe(true)
+      if (!ownerAuth.ok) throw new Error('owner auth failed')
+      const owner = ownerAuth.value
+
+      const preview = await owner.organization.query('previewTemplate', {
+        templateId: TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID,
+      })
+      expect(preview.ok).toBe(true)
+      if (!preview.ok) throw new Error('preview failed')
+      const applied = await owner.organization.command('applyTemplate', {
+        requestId: asRequestId('ext02-apply-team'),
+        templateId: TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID,
+        expectedRevision: preview.value.baseOrganizationRevision,
+        planDigest: preview.value.planDigest,
+      })
+      expect(applied.ok).toBe(true)
+
+      const seed = await owner.organization.command('commit', {
+        requestId: asRequestId('ext02-seed-alice'),
+        changes: [
+          { kind: 'createParticipant', id: 'human:alice', participantKind: 'human', name: 'Alice' },
+          { kind: 'grantCapability', principalId: 'human:alice', capability: 'organization.read', scopeId: 'team' },
+          { kind: 'grantCapability', principalId: 'human:alice', capability: 'organization.read', scopeId: 'personal' },
+          { kind: 'grantCapability', principalId: 'human:alice', capability: 'session.list', scopeId: 'team' },
+          { kind: 'grantCapability', principalId: 'human:alice', capability: 'session.list', scopeId: 'personal' },
+          { kind: 'grantCapability', principalId: 'human:alice', capability: 'coordination.decision.read', scopeId: 'team' },
+          { kind: 'grantCapability', principalId: 'human:alice', capability: 'coordination.decision.respond', scopeId: 'team' },
+        ],
+      })
+      expect(seed.ok).toBe(true)
+
+      const aliceEndpoint = 'ui:ext02-alice' as EndpointRef
+      const bind = await owner.organization.command('bindEndpoint', {
+        requestId: asRequestId('ext02-bind-alice'),
+        participantId: 'human:alice' as ParticipantId,
+        endpointRef: aliceEndpoint,
+        primary: true,
+      })
+      expect(bind.ok).toBe(true)
+
+      const coordReg = ctx.get(COORDINATION_SERVICE_KEY as never) as unknown as CoordinationRegistryV1
+      coordReg.register('escalationPolicy', {
+        id: asEscalationPolicyId('ext02-sec-policy'),
+        evaluate: () => ({
+          route: [{ stageIndex: 0, approverId: 'human:alice' as ParticipantId, kind: 'human', domain: 'security' }],
+          reason: 'route security decisions to human:alice',
+        }),
+      })
+
+      const decRes = await owner.coordination!.command('requestDecision', {
+        requestId: asRequestId('ext02-open-dec'),
+        target: makeSessionRef(asProviderInstanceId('dsh:local'), asNativeSessionId('sess-ext02-1')),
+        nativeRequestId: 'nr-ext02-1',
+        actionDigest: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        sessionGeneration: 1,
+        scopeId: 'team' as ScopeId,
+        domain: 'security',
+        expiresAt: asIsoTimestamp(new Date(Date.now() + 300_000).toISOString()),
+      })
+      expect(decRes.ok).toBe(true)
+      if (!decRes.ok) throw new Error('requestDecision failed')
+      const decisionId = decRes.value.decision.id
+
+      const disposeIngress = access.register(
+        'ingress',
+        createRemoteUiIngressVerifier({
+          verifyToken(token) {
+            return token === 'tok-alice' ? { endpointRef: aliceEndpoint } : undefined
           },
-          decisions: [...decisions.values()],
+        }),
+      )
+      const surface = createUiRemoteSurface({ access })
+
+      try {
+        // 1. Authenticated handshake + read-only UI projection + authenticated decision command
+        const client = new ExampleCustomClient({ transport: surface, authToken: 'tok-alice' })
+        expect((await client.connect()).ok).toBe(true)
+        const proj = await client.queryState<UiProjectionSnapshotV1>('/ui/projection')
+        expect(proj.ok).toBe(true)
+        if (proj.ok) {
+          expect(proj.value.apiVersion).toBe(UI_REMOTE_API_VERSION)
+          expect(proj.value.mode).toBe('organization')
+          expect(proj.value.organization.activeTemplateId).toBe(TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID)
+          expect(proj.value.organization.userOverridesPreserved).toBe(true)
         }
-      },
-      resolveDecision({ decisionId, principal, action, reason }) {
-        resolveCalls += 1
-        const updated = {
-          decisionId,
-          status: action === 'deny' ? ('denied' as const) : ('approved' as const),
-          domain: 'security',
-          decidedBy: principal.principalId,
-          ...(reason !== undefined ? { reason } : {}),
+
+        const cmd = await client.submitCommand<{ status: string; decidedBy?: string }>(
+          `/decisions/${decisionId}/resolve`,
+          {
+            action: 'approve',
+            reason: 'verified via real UI surface',
+          },
+        )
+        expect(cmd.ok).toBe(true)
+        if (cmd.ok) {
+          expect(cmd.value.status).toBe('approved')
+          expect(cmd.value.decidedBy).toBe('human:alice')
         }
-        decisions.set(decisionId, updated)
-        return ok(updated)
-      },
-    })
 
-    // 1. Authenticated handshake + read-only UI projection + authenticated decision command
-    const client = new ExampleCustomClient({ transport: surface, authToken: 'tok-alice' })
-    expect((await client.connect()).ok).toBe(true)
-    const proj = await client.queryState<UiProjectionSnapshotV1>('/ui/projection')
-    expect(proj.ok).toBe(true)
-    if (proj.ok) {
-      expect(proj.value.mode).toBe('organization')
-      expect(proj.value.organization.activeTemplateId).toBe('team-two-level-conductor')
-      expect(proj.value.organization.userOverridesPreserved).toBe(true)
+        // 2. Invalid token rejected on real UI surface
+        const invalidClient = new ExampleCustomClient({ transport: surface, authToken: 'tok-invalid' })
+        const invalidConn = await invalidClient.connect()
+        expect(invalidConn.ok).toBe(false)
+        if (!invalidConn.ok) expect(invalidConn.error.code).toBe('FORBIDDEN')
+
+        // 3. Post-revocation query AND command rejected on real UI surface with zero side effects
+        surface.revokeToken('tok-alice')
+        const revokedQuery = await client.queryState('/ui/projection')
+        expect(revokedQuery.ok).toBe(false)
+        if (!revokedQuery.ok) expect(revokedQuery.error.code).toBe('FORBIDDEN')
+
+        const revokedCmd = await client.submitCommand(`/decisions/${decisionId}/resolve`, { action: 'deny' })
+        expect(revokedCmd.ok).toBe(false)
+        if (!revokedCmd.ok) expect(revokedCmd.error.code).toBe('FORBIDDEN')
+
+        const persisted = await owner.coordination!.query('getDecision', { decisionId })
+        expect(persisted.ok).toBe(true)
+        if (persisted.ok) expect(persisted.value.status).toBe('approved')
+      } finally {
+        surface.dispose()
+        disposeIngress()
+      }
+
+      ext02State.customClientVerified = true
+      ext02State.uiProjectionVerified = true
+      ext02State.unauthorizedRejected = true
+    } finally {
+      await coordFork.dispose()
+      await orgFork.dispose()
+      await sessFork.dispose()
+      rmSync(tmpDir, { recursive: true, force: true })
     }
-
-    const cmd = await client.submitCommand<{ status: string; decidedBy?: string }>('/decisions/dec-1/resolve', {
-      action: 'approve',
-      reason: 'verified via real UI surface',
-    })
-    expect(cmd.ok).toBe(true)
-    if (cmd.ok) {
-      expect(cmd.value.status).toBe('approved')
-      expect(cmd.value.decidedBy).toBe('human:alice')
-    }
-    expect(resolveCalls).toBe(1)
-
-    // 2. Invalid token rejected on real UI surface
-    const invalidClient = new ExampleCustomClient({ transport: surface, authToken: 'tok-invalid' })
-    const invalidConn = await invalidClient.connect()
-    expect(invalidConn.ok).toBe(false)
-    if (!invalidConn.ok) expect(invalidConn.error.code).toBe('FORBIDDEN')
-
-    // 3. Post-revocation query AND command rejected on real UI surface with zero side effects
-    surface.revokeToken('tok-alice')
-    const revokedQuery = await client.queryState('/ui/projection')
-    expect(revokedQuery.ok).toBe(false)
-    if (!revokedQuery.ok) expect(revokedQuery.error.code).toBe('FORBIDDEN')
-
-    const revokedCmd = await client.submitCommand('/decisions/dec-1/resolve', { action: 'deny' })
-    expect(revokedCmd.ok).toBe(false)
-    if (!revokedCmd.ok) expect(revokedCmd.error.code).toBe('FORBIDDEN')
-    expect(resolveCalls).toBe(1)
-
-    surface.dispose()
-    ext02State.customClientVerified = true
-    ext02State.uiProjectionVerified = true
-    ext02State.unauthorizedRejected = true
   })
 })
 
