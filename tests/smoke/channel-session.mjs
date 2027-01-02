@@ -124,6 +124,10 @@ function collectSecrets(loaded) {
   return bag
 }
 
+function buildBaseVersions() {
+  return { node: process.versions.node }
+}
+
 function writeSingleManifest(dir, manifest) {
   mkdirSync(dir, { recursive: true })
   const manifestPath = join(dir, 'manifest.json')
@@ -171,7 +175,8 @@ export async function runGuidedChannelSession(options = {}) {
       mode: 'real',
       runId,
       status: 'NOT_VERIFIED',
-      environment: { credentialsPresent: false },
+      versions: buildBaseVersions(),
+      environment: { credentialsPresent: false, os: process.platform, arch: process.arch },
       plannedPhases,
       steps: steps.map((s) => ({ id: s.id, phase: s.phase, channel: s.channel, status: 'NOT_VERIFIED', reason: loaded.reason })),
       notes: loaded.reason,
@@ -194,10 +199,19 @@ export async function runGuidedChannelSession(options = {}) {
     challenge,
   }
 
+  let secretLeakDetected = false
   let capturedOutput = ''
   const emit = (line) => {
-    capturedOutput += line
-    stdout.write(line)
+    const text = String(line)
+    if (!scanEvidenceForSecrets([text], [], secretBag).clean) {
+      secretLeakDetected = true
+      const safeLine = '[suppressed: secret leak detected]\n'
+      capturedOutput += safeLine
+      stdout.write(safeLine)
+      return
+    }
+    capturedOutput += text
+    stdout.write(text)
   }
 
   emit(`=== Conductable Guided Channel Session (${runId}) ===\n`)
@@ -212,21 +226,45 @@ export async function runGuidedChannelSession(options = {}) {
     const mode = step.channel ? (loaded.modes?.[step.channel] ?? 'dm') : null
     emit(`[Step ${num}] ${step.title}${mode ? ` (${mode} mode)` : ''}\n`)
     emit(`  -> ${step.instructions(mode)}\n`)
-    const res = await step.run({ credentials: loaded, mode, probeOpts, secretBag, emit })
-    emit(`  => Result: ${res.status}${res.reason ? ` (${res.reason})` : ''}\n`)
+    let res
+    try {
+      res = await step.run({ credentials: loaded, mode, probeOpts, secretBag, emit })
+    } catch {
+      res = { status: 'FAILED', mode, reason: 'step execution error', senderBindingVerified: false, challengeMatched: false }
+    }
+    let safeReason = res?.reason
+    if (safeReason && !scanEvidenceForSecrets([safeReason], [], secretBag).clean) {
+      secretLeakDetected = true
+      safeReason = 'secret leak detected'
+    }
+    const stepStatus = res?.status ?? 'FAILED'
+    emit(`  => Result: ${stepStatus}${safeReason ? ` (${safeReason})` : ''}\n`)
     stepResults.push({
       id: step.id,
       phase: step.phase,
       channel: step.channel ?? null,
-      mode: res.mode ?? mode,
-      status: res.status,
-      senderBindingVerified: Boolean(res.senderBindingVerified),
-      challengeMatched: Boolean(res.challengeMatched),
-      ...(res.reason ? { reason: res.reason } : {}),
+      mode: res?.mode ?? mode,
+      status: stepStatus,
+      senderBindingVerified: Boolean(res?.senderBindingVerified),
+      challengeMatched: Boolean(res?.challengeMatched),
+      ...(safeReason ? { reason: safeReason } : {}),
     })
   }
 
-  const anyFailed = stepResults.some((r) => r.status === 'FAILED' || r.status === 'FAIL')
+  const anyFailed = secretLeakDetected || stepResults.some((r) => r.status === 'FAILED' || r.status === 'FAIL')
+  const makeRedactedFailManifest = () => ({
+    requirement: 'R06',
+    test: 'E04-channel-session',
+    command: 'node tests/smoke/channel-session.mjs',
+    mode: 'real',
+    runId,
+    status: 'FAIL',
+    versions: buildBaseVersions(),
+    environment: { credentialsPresent: true, os: process.platform, arch: process.arch },
+    actual: { canaryScanClean: false, redactedOnCanaryHit: true },
+    notes: 'secret leak detected',
+  })
+
   let manifest = {
     requirement: 'R06',
     test: 'E04-channel-session',
@@ -234,30 +272,32 @@ export async function runGuidedChannelSession(options = {}) {
     mode: 'real',
     runId,
     status: anyFailed ? 'FAIL' : 'NOT_VERIFIED',
-    environment: { credentialsPresent: true, modes: loaded.modes },
+    versions: buildBaseVersions(),
+    environment: { credentialsPresent: true, os: process.platform, arch: process.arch, modes: loaded.modes },
     plannedPhases,
     steps: stepResults,
-    actual: { canaryScanClean: true },
+    actual: { canaryScanClean: !secretLeakDetected },
     notes: anyFailed
       ? 'One or more guided channel session steps failed.'
       : 'Guided live connectivity observed; aggregate acceptance stays NOT_VERIFIED until full E04/G3/G1 checks complete.',
   }
 
-  let manifestPath = writeSingleManifest(runDir, manifest)
-  const scan = scanEvidenceForSecrets([manifest, capturedOutput], [runDir], secretBag)
-  if (!scan.clean) {
+  // Pre-write canary scan prevents tainted bytes from ever landing on disk.
+  const preScan = scanEvidenceForSecrets([manifest, capturedOutput], [], secretBag)
+  if (secretLeakDetected || !preScan.clean) {
     rmSync(runDir, { recursive: true, force: true })
-    manifest = {
-      requirement: 'R06',
-      test: 'E04-channel-session',
-      command: 'node tests/smoke/channel-session.mjs',
-      mode: 'real',
-      runId,
-      status: 'FAIL',
-      environment: { credentialsPresent: true },
-      actual: { canaryScanClean: false, redactedOnCanaryHit: true },
-      notes: 'secret leak detected',
-    }
+    manifest = makeRedactedFailManifest()
+    const manifestPath = writeSingleManifest(runDir, manifest)
+    const postRedactedScan = scanEvidenceForSecrets([manifest], [runDir], secretBag)
+    if (!postRedactedScan.clean) rmSync(runDir, { recursive: true, force: true })
+    return { runId, exitCode: 1, manifest, manifestPath, dir: runDir }
+  }
+
+  let manifestPath = writeSingleManifest(runDir, manifest)
+  const postScan = scanEvidenceForSecrets([manifest, capturedOutput], [runDir], secretBag)
+  if (!postScan.clean) {
+    rmSync(runDir, { recursive: true, force: true })
+    manifest = makeRedactedFailManifest()
     manifestPath = writeSingleManifest(runDir, manifest)
     return { runId, exitCode: 1, manifest, manifestPath, dir: runDir }
   }

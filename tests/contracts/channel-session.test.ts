@@ -14,6 +14,7 @@ import {
   runGuidedChannelSessionCli,
 } from '../smoke/channel-session.mjs'
 import { encodePbbp2Frame, expandSecretForms } from '../smoke/channels.mjs'
+import { scanEvidenceDir } from '../../tools/evidence-index/index.mjs'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -203,6 +204,11 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
       'g3-pairing-placeholder:OBSERVED',
     ])
 
+    // Validate emitted manifest against tools/evidence-index scanEvidenceDir
+    const indexed = scanEvidenceDir(evidenceRoot)
+    expect(indexed.violations).toEqual([])
+    expect(indexed.entries).toHaveLength(1)
+
     const allText = out.read() + readFileSync(res.manifestPath, 'utf8')
     for (const [label, value] of [
       ['tgToken', tgToken],
@@ -236,6 +242,9 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
     expect(code).toBe(3)
     expect(fetchCalls).toBe(0)
     expect(existsSync(join(evidenceRoot, 'E04-channel-session', 'run-empty', 'manifest.json'))).toBe(true)
+    const emptyIndexed = scanEvidenceDir(evidenceRoot)
+    expect(emptyIndexed.violations).toEqual([])
+    expect(emptyIndexed.entries).toHaveLength(1)
 
     const repoRoot = resolve(import.meta.dirname, '../..')
     const canary = `SESS_FLAG_${randomBytes(8).toString('hex')}`
@@ -246,5 +255,97 @@ describe('tests/smoke/channel-session.mjs guided live channel session (D325)', (
     )
     expect(child.status).toBe(2)
     expect(child.stdout + child.stderr).not.toContain(canary)
+  })
+
+  it('suppresses secret leaks before stdout/disk write (both ctx.emit and returned reason) and catches thrown WebSocket/step errors into a valid FAIL manifest', async () => {
+    const dshHome = makeTempDir('conductable-sess-guard-')
+    const tgToken = `TG_GUARD_${randomBytes(8).toString('hex')}`
+    const fsSecret = `FS_GUARD_${randomBytes(8).toString('hex')}`
+    const fsTenant = `FS_GTT_${randomBytes(8).toString('hex')}`
+    writeProfileCreds(dshHome, {
+      telegram: { botToken: tgToken, botId: 'bot42', expectedHumanUserId: '10001' },
+    })
+
+    // Case 1: step calls ctx.emit(tgToken) AND returns { status: 'FAILED', reason: tgToken }
+    const leakEvRoot = makeTempDir('conductable-sess-leak-ev-')
+    const leakOut = makeBufferStream()
+    const leakRes = await runGuidedChannelSession({
+      dshHome,
+      profile: 'web',
+      evidenceRoot: leakEvRoot,
+      runId: 'run-leak-guard',
+      challenge: 'ack-leak1234',
+      timeoutMs: 500,
+      pollIntervalMs: 5,
+      stdout: leakOut.stream,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 601 } }), { status: 200 })
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [{ update_id: 1, message: { message_id: 602, chat: { id: 10001, type: 'private' }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 601 }, text: 'ack-leak1234' } }],
+          }),
+          { status: 200 },
+        )
+      }) as unknown as typeof fetch,
+      extraSteps: [
+        {
+          id: 'g3-leaky-step',
+          phase: 'G3',
+          channel: null,
+          title: 'Leaky step',
+          instructions: () => 'Human: test.',
+          run: async (ctx: { emit: (s: string) => void }) => {
+            ctx.emit(`leaked line ${tgToken}\n`)
+            return { status: 'FAILED', reason: `bad ${tgToken}`, senderBindingVerified: false, challengeMatched: false }
+          },
+        },
+      ],
+    })
+    expect(leakRes.exitCode).toBe(1)
+    expect(leakRes.manifest.status).toBe('FAIL')
+    const leakIndexed = scanEvidenceDir(leakEvRoot)
+    expect(leakIndexed.violations).toEqual([])
+    expect(leakIndexed.entries).toHaveLength(1)
+    const leakAll = leakOut.read() + readFileSync(leakRes.manifestPath, 'utf8')
+    for (const form of expandSecretForms('tgToken', tgToken)) {
+      expect(leakAll).not.toContain(form.needle)
+    }
+
+    // Case 2: throwing WebSocket constructor in Feishu probe is caught and produces a valid combined FAIL manifest
+    const throwHome = makeTempDir('conductable-sess-throw-')
+    const throwEvRoot = makeTempDir('conductable-sess-throw-ev-')
+    writeProfileCreds(throwHome, {
+      feishu: { domain: 'feishu', appId: 'cli_throwA', appSecret: fsSecret, expectedHumanOpenId: 'ou_sesshuman_001' },
+    })
+    const throwOut = makeBufferStream()
+    const throwRes = await runGuidedChannelSession({
+      dshHome: throwHome,
+      profile: 'web',
+      evidenceRoot: throwEvRoot,
+      runId: 'run-ws-throw',
+      challenge: 'ack-throw1234',
+      timeoutMs: 500,
+      stdout: throwOut.stream,
+      wsImpl: function ThrowingWs() {
+        throw new SyntaxError(`bad ws url ${fsSecret}`)
+      } as unknown as typeof WebSocket,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        return new Response(JSON.stringify({ code: 0, data: { URL: 'https://not-a-ws.invalid/ws?service_id=42', ClientConfig: { PingInterval: 120 } } }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    expect(throwRes.exitCode).toBe(1)
+    expect(existsSync(throwRes.manifestPath)).toBe(true)
+    expect(throwRes.manifest.status).toBe('FAIL')
+    const throwIndexed = scanEvidenceDir(throwEvRoot)
+    expect(throwIndexed.violations).toEqual([])
+    expect(throwIndexed.entries).toHaveLength(1)
+    const throwAll = throwOut.read() + readFileSync(throwRes.manifestPath, 'utf8')
+    for (const form of expandSecretForms('fsSecret', fsSecret)) {
+      expect(throwAll).not.toContain(form.needle)
+    }
   })
 })
