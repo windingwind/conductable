@@ -193,7 +193,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     command: 'pnpm test:smoke:claude',
     scope: 'w2',
     allowedModes: REAL_MODES,
-    defaultReason: 'no release-candidate manifest under artifacts/evidence/PROV-03/',
+    defaultReason: 'owner input: D321 Claude re-login required before live Claude smoke/defer-resume run (no manifest under artifacts/evidence/PROV-03/)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -326,6 +326,10 @@ export const W2_ACCEPTANCE_TEST_META = {
         ],
         [primaryDetails, ...companionDetails],
       ),
+  },
+  'MSG-03': {
+    ...ACCEPTANCE_TEST_META['MSG-03'],
+    defaultReason: 'owner input: D321 Claude re-login required before live three-harness ring run (no manifest under artifacts/evidence/MSG-03/)',
   },
   'COMP-01': {
     criterion: 'Host support matrix alignment',
@@ -853,7 +857,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
-    defaultReason: 'pending real three-provider E01 manifest',
+    defaultReason: 'owner input: D321 Claude re-login required before live three-provider E01 run (no manifest under artifacts/evidence/E01/)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -899,7 +903,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
-    defaultReason: 'pending real three-provider E02 manifest',
+    defaultReason: 'owner input: D321 Claude re-login required before live three-provider E02 run (no manifest under artifacts/evidence/E02/)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -1008,7 +1012,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: REAL_MODES,
     requireLiveScenarioEligibility: true,
-    defaultReason: 'pending real Telegram and Discord channel smoke manifest (L7)',
+    defaultReason: 'owner input: Telegram and Discord test bot credentials required before live channel smoke (L7)',
   },
   'E04-feishu': {
     criterion: 'Real Feishu/Lark channel adapter with distinct human identity and two-human routing (D315)',
@@ -1016,7 +1020,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: REAL_MODES,
     requireLiveScenarioEligibility: true,
-    defaultReason: 'pending real Feishu/Lark channel smoke manifest (L7, D315)',
+    defaultReason: 'owner input: Feishu/Lark test app credentials required before live channel smoke (L7, D315)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -1045,7 +1049,7 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
-    defaultReason: 'pending real-host E05 recovery manifest',
+    defaultReason: 'owner input: D321 Claude re-login required before live three-provider E05 recovery run (no manifest under artifacts/evidence/E05/)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -1342,6 +1346,8 @@ export function generateW2Evidence({
 
   const counts = { PASS: 0, NOT_VERIFIED: 0 }
   let rowCount = 0
+  /** @type {Map<string, { testId: string, artifact: string, reason: string }>} */
+  const notVerifiedByTestId = new Map()
 
   const lines = [
     '# Wave-2 Integration Candidate — Acceptance Evidence',
@@ -1507,7 +1513,12 @@ export function generateW2Evidence({
       }
 
       if (rowStatus === 'W2: PASS') counts.PASS += 1
-      else counts.NOT_VERIFIED += 1
+      else {
+        counts.NOT_VERIFIED += 1
+        if (!notVerifiedByTestId.has(testId)) {
+          notVerifiedByTestId.set(testId, { testId, artifact: artifactCell, reason: note })
+        }
+      }
       rowCount += 1
 
       lines.push(
@@ -1519,6 +1530,8 @@ export function generateW2Evidence({
 
   // Supplementary checks (never counted in R01–R08 PASS totals)
   const supplementaryRows = []
+  /** @type {Array<{ check: string, artifact: string, status: string, notes: string }>} */
+  const supplementarySummaries = []
   const comp02Supplementary = byTestId.get('COMP-02')
   if (comp02Supplementary) {
     const supDetails = readManifestDetails(
@@ -1545,9 +1558,17 @@ export function generateW2Evidence({
     const supNote = supCleanMatch
       ? `run \`${escapeCell(comp02Supplementary.latestRun)}\` (${escapeCell(supCommit.slice(0, 7))}, mode=${escapeCell(supDetails?.mode || 'deterministic')}); informational only, not counted in R01–R08 PASS totals`
       : `informational only (status=${comp02Supplementary.status}, commit=${supCommit.slice(0, 7) || 'unknown'}, gitDirty=${String(supDetails?.gitDirty)})`
+    const supCheck =
+      'Public `@conductable/api-v1` packed-tarball browser safety, declaration portability, and deep-import rejection'
     supplementaryRows.push(
-      `| Public \`@conductable/api-v1\` packed-tarball browser safety, declaration portability, and deep-import rejection | \`${escapeCell(supDetails?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp02Supplementary.path)}\` | \`${supStatus}\` | ${escapeCell(supNote)} |`,
+      `| ${supCheck} | \`${escapeCell(supDetails?.command || 'pnpm test:compat')}\` | \`${escapeCell(comp02Supplementary.path)}\` | \`${supStatus}\` | ${escapeCell(supNote)} |`,
     )
+    supplementarySummaries.push({
+      check: supCheck,
+      artifact: `\`${escapeCell(comp02Supplementary.path)}\``,
+      status: supStatus,
+      notes: supNote,
+    })
   }
   if (supplementaryRows.length > 0) {
     lines.push('## Supplementary checks (not counted in R01–R08 PASS totals)')
@@ -1597,6 +1618,8 @@ export function generateW2Evidence({
     counts,
     rowCount,
     tradeOffCount: tradeOffs.length,
+    notVerifiedRows: [...notVerifiedByTestId.values()],
+    supplementaryRows: supplementarySummaries,
   }
 }
 

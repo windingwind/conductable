@@ -1307,9 +1307,17 @@ export function generateM2Evidence({
   }
 }
 
+const OWNER_INPUT_BLOCKER_RE = /\b(owner input|D321|re-login|bot credentials|test app credentials|frozen RC candidate tarball|Wave-2 RC)\b/i
+
+/** @param {string} reason */
+export function classifyNotVerifiedBlocker(reason) {
+  return OWNER_INPUT_BLOCKER_RE.test(String(reason ?? '')) ? 'owner input' : 'code / evidence run'
+}
+
 /**
- * Renders the draft PR body for `ic/m2-<yyyymmdd>` -> `main`.
+ * Renders the draft PR body for `ic/m2-<yyyymmdd>` or `ic/w2-<yyyymmdd>` -> `main`.
  * @param {{
+ *   wave?: 'm2' | 'w2',
  *   icBranch: string,
  *   mainBranch: string,
  *   integrationBranch: string,
@@ -1323,6 +1331,9 @@ export function generateM2Evidence({
  *   evidenceCounts: Record<string, number>,
  *   committedEvidenceStatus?: 'up-to-date' | 'stale' | 'missing',
  *   gateChanges: readonly { sha: string, prNumber: string | null, subject: string }[],
+ *   notVerifiedRows?: readonly { testId: string, artifact: string, reason: string }[],
+ *   supplementaryRows?: readonly { check: string, artifact: string, status: string, notes: string }[],
+ *   tradeOffCount?: number,
  * }} data
  * @returns {string}
  */
@@ -1370,6 +1381,11 @@ export function renderIcPrBody(data) {
     `| \`api-diff\` (PR-only step in \`verify\`) | \`packages/api-v1/**\` public surface diff | no | \`PENDING\` (runs on IC PR to \`${data.mainBranch}\`) |`,
   )
   lines.push(`| \`host\` (GitHub macOS, real DSH) | \`tests/host/**/*.test.ts\` | no | \`PASS\` (run \`${data.ciRunId}\`, real DSH) |`)
+  if (isW2) {
+    lines.push(
+      `| \`install\` (GitHub macOS, packaged DSH DMG, D316) | \`scripts/test-install.mjs\`, \`tests/install/**/*.test.ts\` | no | \`ACTIVE\` (runs on \`main\` / IC PR) |`,
+    )
+  }
   for (const suiteName of Object.keys(data.suites).toSorted()) {
     const patterns = (data.suites[suiteName] ?? []).map((p) => `\`${p}\``).join(', ')
     const isPending = pendingSet.has(suiteName)
@@ -1400,10 +1416,45 @@ export function renderIcPrBody(data) {
   )
   lines.push('')
 
+  if (isW2) {
+    const nvRows = Array.isArray(data.notVerifiedRows) ? data.notVerifiedRows : []
+    lines.push('### `NOT_VERIFIED` rows and blockers')
+    lines.push('')
+    lines.push('| Test ID | Latest Artifact | Blocker | Reason |')
+    lines.push('| --- | --- | --- | --- |')
+    if (nvRows.length === 0) {
+      lines.push('| _none_ | — | — | All Wave-2 acceptance criteria are `W2: PASS` |')
+    } else {
+      for (const row of nvRows) {
+        const blocker = classifyNotVerifiedBlocker(row.reason)
+        lines.push(
+          `| \`${escapeCell(row.testId)}\` | ${row.artifact} | \`${blocker}\` | ${escapeCell(row.reason)} |`,
+        )
+      }
+    }
+    lines.push('')
+
+    const supRows = Array.isArray(data.supplementaryRows) ? data.supplementaryRows : []
+    lines.push('### Supplementary checks (uncounted)')
+    lines.push('')
+    lines.push('| Check | Latest Artifact | Status | Notes |')
+    lines.push('| --- | --- | --- | --- |')
+    if (supRows.length === 0) {
+      lines.push('| _none_ | — | — | No supplementary manifests present in this run |')
+    } else {
+      for (const s of supRows) {
+        lines.push(
+          `| ${escapeCell(s.check)} | ${s.artifact} | \`${escapeCell(s.status)}\` | ${escapeCell(s.notes)} |`,
+        )
+      }
+    }
+    lines.push('')
+  }
+
   lines.push('## Gate changes since `main` (owner decision D300b audit list)')
   lines.push('')
   lines.push(
-    'Every commit touching `.github/`, `tests/pending-gates.json`, `tests/suites.json`, `tests/architecture/`, `scripts/architecture/`, `scripts/run-suite.mjs`, `scripts/lib/suite-runner.mjs`, or `tools/merge-pr/` between `origin/main` and `origin/integration/m2` for post-merge audit:',
+    `Every commit touching \`.github/\`, \`tests/pending-gates.json\`, \`tests/suites.json\`, \`tests/architecture/\`, \`scripts/architecture/\`, \`scripts/run-suite.mjs\`, \`scripts/lib/suite-runner.mjs\`, or \`tools/merge-pr/\` between \`origin/${data.mainBranch}\` and \`origin/${data.integrationBranch}\` for post-merge audit:`,
   )
   lines.push('')
   lines.push('| PR | Commit | Summary |')
@@ -1417,6 +1468,17 @@ export function renderIcPrBody(data) {
     }
   }
   lines.push('')
+
+  if (isW2) {
+    lines.push('## Known issues and trade-offs')
+    lines.push('')
+    lines.push('- **Owner-input blockers for remaining live Wave-2 gates:**')
+    lines.push('  - `D321` Claude test-home re-login (`CONDUCTABLE_TEST_CLAUDE_HOME`): required for live `PROV-03`, `MSG-03`, `E01`, `E02`, and `E05` runs.')
+    lines.push('  - Telegram and Discord test bot credentials: required for live `E04-channels` smoke.')
+    lines.push('  - Feishu/Lark test app credentials (`D315`): required for live `E04-feishu` smoke.')
+    lines.push(`- **Recorded trade-offs:** ${Number(data.tradeOffCount ?? 0)} trade-off(s) in \`docs/assumptions.md\` and \`docs/assumptions/L*.md\` (full table in [\`${evidenceDocRel}#known-limits\`](${evidenceDocRel}#known-limits)).`)
+    lines.push('')
+  }
 
   const markdown = lines.join('\n')
   const leakViolations = findPublicSafetyViolations(markdown)
@@ -1821,6 +1883,9 @@ export function runIcBuild(options = {}) {
     evidenceCounts: linkedCounts,
     committedEvidenceStatus,
     gateChanges,
+    notVerifiedRows: generatedEvidence.notVerifiedRows ?? [],
+    supplementaryRows: generatedEvidence.supplementaryRows ?? [],
+    tradeOffCount: generatedEvidence.tradeOffCount ?? 0,
   })
 
   mkdirSync(outDir, { recursive: true })
