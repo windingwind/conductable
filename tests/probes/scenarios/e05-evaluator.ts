@@ -49,6 +49,8 @@ export interface DshHostRecoveryResult {
   readonly recipientInboxRecovered: boolean
   readonly stage5BeforeStage4Release: string | null
   readonly stage6BeforeStage4Release: string | null
+  readonly conductorSubscribeCalls: number
+  readonly conductorStartedAfterStage5: boolean
   readonly productionCoordinationAutomationGated: boolean
   readonly zeroTestRegisteredGateOwners: boolean
   readonly outboxBarrierVerified: boolean
@@ -266,10 +268,15 @@ export function evaluateE05LiveOutcome(obs: E05LiveObservation): E05EvaluationRe
     staleApprovalRejected: obs.dsh.staleApprovalRejected && dshStaleCodeValid,
     staleApprovalErrorCode: obs.dsh.staleApprovalErrorCode,
     gatedSideEffects: obs.dsh.dshGatedSideEffects,
+    boot2DeliverCalls: obs.dsh.boot2DeliverCalls,
+    reconciledDeliveryCount: obs.dsh.reconciledIds.length,
+    exactSingleReconcile,
     outboxBarrierVerified: obs.dsh.outboxBarrierVerified,
     stage5OutboxBarrier: obs.dsh.outboxBarrierVerified,
     stage5BeforeStage4Release: obs.dsh.stage5BeforeStage4Release,
     stage6BeforeStage4Release: obs.dsh.stage6BeforeStage4Release,
+    conductorSubscribeCalls: obs.dsh.conductorSubscribeCalls,
+    conductorStartedAfterStage5: obs.dsh.conductorStartedAfterStage5,
     productionCoordinationAutomationGated: obs.dsh.productionCoordinationAutomationGated,
     zeroTestRegisteredGateOwners: obs.dsh.zeroTestRegisteredGateOwners,
   }
@@ -307,4 +314,31 @@ export function evaluateE05LiveOutcome(obs: E05LiveObservation): E05EvaluationRe
   }
 
   return { status, failures, missingModels, e05Actual, rec01ComponentActual }
+}
+
+/** Pure evaluator for the REC-01 Boot 2 manifest status emitted alongside live E05. */
+export function evaluateRec01Status(
+  rec01Actual: Readonly<Record<string, unknown>>,
+  dshModelId: string | null | undefined,
+): { readonly status: EvidenceStatus; readonly failedChecks: readonly string[] } {
+  const failedChecks: string[] = []
+  if (rec01Actual['strictOrder'] !== true) failedChecks.push('spec p.32 order')
+  if (rec01Actual['generationFenced'] !== true) failedChecks.push('generation fencing')
+  if (rec01Actual['staleApprovalRejected'] !== true) failedChecks.push('stale-approval rejection')
+  if (rec01Actual['outboxBarrierVerified'] !== true) failedChecks.push('Stage 5 outbox barrier')
+  if (rec01Actual['gatedSideEffects'] !== 0) failedChecks.push('zero gated side effects')
+  if (rec01Actual['boot2DeliverCalls'] !== 0) failedChecks.push('zero Boot 2 blind resends')
+  if (rec01Actual['exactSingleReconcile'] !== true) failedChecks.push('exact single IN_DOUBT reconcile')
+  if (rec01Actual['conductorStartedAfterStage5'] !== true) {
+    failedChecks.push('production conductor runtime.start() after Stage 5')
+  }
+  if (rec01Actual['productionCoordinationAutomationGated'] !== true) {
+    failedChecks.push('production Stage 5/6 gating')
+  }
+  if (rec01Actual['zeroTestRegisteredGateOwners'] !== true) {
+    failedChecks.push('zero test-registered gate owners')
+  }
+  if (failedChecks.length > 0) return { status: 'FAIL', failedChecks }
+  if (!isNonBlankModel(dshModelId)) return { status: 'NOT_VERIFIED', failedChecks }
+  return { status: 'PASS', failedChecks }
 }

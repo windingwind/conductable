@@ -1,27 +1,28 @@
 /**
- * REC-01 (R08 / ADR-0012): Real-DSH-host observable startup-gate component checks.
+ * REC-01 (R08 / ADR-0012): Real-DSH-host observable startup-gate barrier & negative-control checks.
  *
  * Boots the unmodified pinned DSH CLI in a disposable isolated `DSH_HOME` under `artifacts/tmp/`
- * and exercises the real built `@conductable/session`, `@conductable/organization`, and
- * `@conductable/messaging` plugins on the real Cordis host runtime:
- * 1. Strict non-overlapping six-stage ordering via `conductableRecoveryGateV1` with independent
- *    Stage 5 controls: held Stage 4 provider discovery (0 transport entries, 0 drains, 0 automation),
- *    held Stage 5 coordination owner after delivery settles (0 automation), and a separate boot with
- *    coordination already ready while `transport.deliver()` is held in-flight (Stage 5 stays
- *    `running` and 0 automation until delivery settles), followed by positive Stage 6 release.
- * 2. Real `DeliveryWorker` held-stage grant revocation (unchanged active-binding epoch re-read
+ * and exercises all five real built production plugins (`@conductable/session`,
+ * `@conductable/organization`, `@conductable/messaging`, `@conductable/coordination`, and
+ * `@conductable/conductor`) on the real Cordis host runtime with zero test-registered Stage 5/6 owners:
+ * 1. Independent held-coordination Stage 5 barrier: queues both a real messaging wake and a real
+ *    coordination task report (`deliverTaskReport`) with a configured `@conductable/conductor`
+ *    binding (`subscribeDecisions` spy), releases messaging first while coordination stays held
+ *    (Stage 5 `running`, Stage 6 `pending`, 0 conductor subscriptions), then releases coordination
+ *    and verifies `conductorSubscribeCalls === 1`, `automation === 'ready'`, and strict 6-stage order.
+ * 2. Complementary held-messaging Stage 5 barrier: coordination finishes its report first while
+ *    messaging `transport.deliver()` stays held (Stage 5 `running`, Stage 6 `pending`, 0 conductor
+ *    subscriptions), then releases messaging and verifies `conductorSubscribeCalls === 1`.
+ * 3. Real `DeliveryWorker` held-stage grant revocation (unchanged active-binding epoch re-read
  *    from `@conductable/organization`) -> 0 transport calls for revoked sender alongside a
  *    permitted positive control.
- * 3. Real provider discovery failure -> production Stage 4 `degraded`, Stage 5 `ready`, wake
+ * 4. Real provider discovery failure -> production Stage 4 `degraded`, Stage 5 `ready`, wake
  *    delivers, and snapshot detail redacts secrets/local paths.
- * 4. Fail-closed checks: (a) Stage 1 bad-schema component check (`PRAGMA user_version = 999`
- *    messaging DB invoked via direct plugin `apply` calls inside the DSH process) failing Stage 1
- *    closed with Stages 2–6 `pending`, and (b) Cordis-mounted missing Stage 2 owner (`session` +
- *    `messaging` without `organization`) where Stage 1 reaches `ready`, a valid wake is persisted
- *    as `accepted` (undelivered), and Stages 2–6 stay `pending` with 0 drains and 0 automation callbacks.
- *
- * Full R1 `REC-01` remains `NOT_VERIFIED` until `@conductable/coordination` and
- * `@conductable/conductor` wire into `conductableRecoveryGateV1` on Boot 2.
+ * 5. Fail-closed negative controls: (a) Stage 1 bad-schema messaging DB (`PRAGMA user_version = 999`)
+ *    failing Stage 1 closed with Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` +
+ *    `messaging` + `coordination` + `conductor` without `organization`) keeping Stages 2–6 `pending`;
+ *    and (c) injected Stage 2 authority-load failure after Stage 1 succeeds keeping Stage 1 `ready`,
+ *    Stage 2 `failed`, and Stages 3–6 `pending` with 0 deliveries and 0 conductor subscriptions.
  */
 import { writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -89,6 +90,7 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
     const summary = events.find((e) => e.event === 'rec-gates/summary') as
       | {
           ordered: Record<string, unknown>
+          heldDelivery: Record<string, unknown>
           revocation: Record<string, unknown>
           degraded: Record<string, unknown>
           failClosed: Record<string, unknown>
@@ -96,23 +98,40 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
       | undefined
     expect(summary).toBeDefined()
 
-    // 1. Ordered production startup (session + organization + messaging + coordination + conductor,
-    //    zero test-registered Stage 5/6 owners): held Stage 4 -> held in-flight delivery while
-    //    coordination completes Stage 5 -> positive Stage 6 conductor release.
+    // 1a. Production 5-plugin ordered startup + held Stage 4 + independent held coordination
+    //     deliverTaskReport after messaging drains + real conductor runtime.start() subscription.
     expect(summary?.ordered['observerKeys']).toEqual(['snapshot', 'subscribe', 'waitFor'])
     expect(summary?.ordered['stage4HeldStatus']).toBe('running')
     expect(summary?.ordered['stage5DuringStage4Status']).toBe('pending')
     expect(summary?.ordered['stage6DuringStage4Status']).toBe('pending')
     expect(summary?.ordered['deliverEnteredDuringStage4']).toBe(false)
+    expect(summary?.ordered['coordDeliverEnteredDuringStage4']).toBe(false)
     expect(summary?.ordered['deliveredDuringStage4']).toBe(0)
+    expect(summary?.ordered['conductorSubscribesDuringStage4']).toBe(0)
     expect(summary?.ordered['stage5DuringInflightDeliver']).toBe('running')
-    expect(summary?.ordered['stage6DuringInflightDeliver']).toBe('pending')
-    expect(summary?.ordered['deliveredDuringInflightDeliver']).toBe(0)
+    expect(summary?.ordered['stage5WhileCoordHeld']).toBe('running')
+    expect(summary?.ordered['stage6WhileCoordHeld']).toBe('pending')
+    expect(summary?.ordered['conductorSubscribesWhileCoordHeld']).toBe(0)
+    expect(summary?.ordered['coordDeliveredWhileCoordHeld']).toBe(0)
     expect(summary?.ordered['deliveredAfterRelease']).toBe(1)
+    expect(summary?.ordered['coordDeliveredAfterRelease']).toBe(1)
+    expect(summary?.ordered['conductorSubscribeCalls']).toBe(1)
     expect(summary?.ordered['stage6FinalStatus']).toBe('ready')
     expect(summary?.ordered['strictOrder']).toBe(true)
     expect(summary?.ordered['productionCoordinationAutomationGated']).toBe(true)
     expect(summary?.ordered['zeroTestRegisteredGateOwners']).toBe(true)
+
+    // 1b. Complementary independent messaging barrier: production coordination finishes its report
+    //     while messaging transport.deliver() is still held in-flight.
+    expect(summary?.heldDelivery['deliverEnteredDuringStage4']).toBe(false)
+    expect(summary?.heldDelivery['coordDeliveredWhileDeliverOnlyHeld']).toBe(1)
+    expect(summary?.heldDelivery['stage5WhileDeliverOnlyHeld']).toBe('running')
+    expect(summary?.heldDelivery['stage6WhileDeliverOnlyHeld']).toBe('pending')
+    expect(summary?.heldDelivery['conductorSubscribesWhileDeliverOnlyHeld']).toBe(0)
+    expect(summary?.heldDelivery['deliveredWhileDeliverOnlyHeld']).toBe(0)
+    expect(summary?.heldDelivery['deliveredAfterRelease']).toBe(1)
+    expect(summary?.heldDelivery['conductorSubscribeCalls']).toBe(1)
+    expect(summary?.heldDelivery['strictOrder']).toBe(true)
 
     // 2. Real DeliveryWorker held-stage grant revocation (unchanged binding epoch) + permitted positive control.
     expect(summary?.revocation['epochUnchanged']).toBe(true)
@@ -137,6 +156,11 @@ describe('REC-01 (R08 / ADR-0012): real-DSH-host observable startup-gate compone
     expect(summary?.failClosed['stage2DownstreamPending']).toBe(true)
     expect(summary?.failClosed['deliveredWithoutStage2']).toBe(0)
     expect(summary?.failClosed['automationWithoutStage2']).toBe(0)
+    expect(summary?.failClosed['stage1ReadyBeforeStage2Fail']).toBe(true)
+    expect(summary?.failClosed['stage2FailedStatus']).toBe('failed')
+    expect(summary?.failClosed['stage2FailedDownstreamPending']).toBe(true)
+    expect(summary?.failClosed['deliveredAfterStage2Fail']).toBe(0)
+    expect(summary?.failClosed['conductorSubscribesAfterStage2Fail']).toBe(0)
 
     const evidence = writeProbeEvidence({
       requirement: 'R08',

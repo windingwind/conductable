@@ -453,6 +453,7 @@ async function runBoot2(ctx, mods, env) {
   // @conductable/conductor (zero test-registered Stage 5/6 owners).
   let stack = null
   let boot2DeliverCalls = 0
+  let conductorSubscribeCalls = 0
   const reconciledIds = []
   let releaseDiscover = null
   const discoverGate = new Promise((resolve) => {
@@ -490,7 +491,25 @@ async function runBoot2(ctx, mods, env) {
         decisionDbPath: join(dbDir, 'coordination-decisions.sqlite'),
         autoDispatchDecisionApply: false,
       })
-      scopeCtx.plugin(mods.conductorMod, { enabled: true })
+      scopeCtx.plugin(mods.conductorMod, {
+        enabled: true,
+        bindings: [
+          {
+            participantId: 'owner',
+            providerInstanceId: 'dsh:e05-live',
+            client: {
+              check: () => ({ ok: true, value: undefined }),
+              onInvalidated: () => () => {},
+              coordination: {
+                subscribeDecisions() {
+                  conductorSubscribeCalls += 1
+                  return () => {}
+                },
+              },
+            },
+          },
+        ],
+      })
       scopeCtx.plugin({
         name: 'conductable-e05-boot2-capture',
         inject: [
@@ -583,6 +602,7 @@ async function runBoot2(ctx, mods, env) {
     )
     const stage5BeforeStage4Release = observer.snapshot().stages[4]?.status ?? null
     const stage6BeforeStage4Release = observer.snapshot().stages[5]?.status ?? null
+    const conductorSubscribesDuringStage4 = conductorSubscribeCalls
 
     // Release Stage 4 (`discover()`) -> Stage 4 reconciles provider-dsh, then production Stage 5
     // (messaging + coordination) and production Stage 6 (conductor) complete in strict order.
@@ -649,9 +669,12 @@ async function runBoot2(ctx, mods, env) {
     const outboxStage = snapshot.stages.find((s) => s.stage === 'outbox')
     const automationStage = snapshot.stages.find((s) => s.stage === 'automation')
     const allStagesReady = snapshot.stages.length === 6 && snapshot.stages.every((s) => s.status === 'ready')
+    const conductorStartedAfterStage5 =
+      conductorSubscribesDuringStage4 === 0 && conductorSubscribeCalls === 1
     const outboxBarrierVerified =
       strictOrder &&
       allStagesReady &&
+      conductorStartedAfterStage5 &&
       stage5BeforeStage4Release === 'pending' &&
       stage6BeforeStage4Release === 'pending' &&
       typeof outboxStage?.completeSeq === 'number' &&
@@ -692,7 +715,9 @@ async function runBoot2(ctx, mods, env) {
       recipientInboxRecovered,
       stage5BeforeStage4Release,
       stage6BeforeStage4Release,
-      productionCoordinationAutomationGated: strictOrder && allStagesReady,
+      conductorSubscribeCalls,
+      conductorStartedAfterStage5,
+      productionCoordinationAutomationGated: strictOrder && allStagesReady && conductorStartedAfterStage5,
       zeroTestRegisteredGateOwners: true,
       outboxBarrierVerified,
     })

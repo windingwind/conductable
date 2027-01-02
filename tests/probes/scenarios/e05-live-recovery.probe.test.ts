@@ -2,10 +2,10 @@
  * Wave-2 live-tier E05 three-harness restart-recovery probe (`tests/probes/scenarios/`,
  * R08 / spec pp.32, 36; ADR-0008, ADR-0012).
  *
- * Deterministic unit tests verify `evaluateE05LiveOutcome` (including unchanged-generation,
- * unrelated-error-code, reconciled-ID, recipient-inbox, binding-epoch/grant, and missing-model
- * controls), `E05` release-gate eligibility, honest `REC-01` `NOT_VERIFIED` component reporting,
- * and fail-closed `NOT_VERIFIED` when credentials are absent.
+ * Deterministic unit tests verify `evaluateE05LiveOutcome` and `evaluateRec01Status` (including
+ * unchanged-generation, unrelated-error-code, blind-resend `boot2DeliverCalls=1`, reconciled-ID,
+ * recipient-inbox, binding-epoch/grant, conductor-start, and missing-model controls), `E05`
+ * release-gate eligibility, and fail-closed `NOT_VERIFIED` when credentials are absent.
  *
  * The live three-harness test runs real DSH (Boot 1 -> restart -> Boot 2 in an isolated disposable
  * `DSH_HOME`), real Codex App Server (same provider ID, restored thread, restart while native
@@ -18,6 +18,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   evaluateE05LiveOutcome,
+  evaluateRec01Status,
   EXPECTED_SPEC_P32_ORDER,
   runE05ClaudeDeferStage,
   runLiveE05Recovery,
@@ -66,6 +67,8 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
       recipientInboxRecovered: true,
       stage5BeforeStage4Release: 'pending',
       stage6BeforeStage4Release: 'pending',
+      conductorSubscribeCalls: 1,
+      conductorStartedAfterStage5: true,
       productionCoordinationAutomationGated: true,
       zeroTestRegisteredGateOwners: true,
       outboxBarrierVerified: true,
@@ -125,6 +128,36 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     expect(passEval.e05Actual['duplicateSideEffects']).toBe(0)
     expect(passEval.rec01ComponentActual['productionCoordinationAutomationGated']).toBe(true)
     expect(passEval.rec01ComponentActual['zeroTestRegisteredGateOwners']).toBe(true)
+    expect(evaluateRec01Status(passEval.rec01ComponentActual, base.dsh.modelId).status).toBe('PASS')
+
+    // REC-01 negative controls: blind resend (boot2DeliverCalls=1), unchanged generation,
+    // unrelated stale error code (UNAVAILABLE), missing conductor start, and missing model.
+    const blindResendEval = evaluateE05LiveOutcome({
+      ...base,
+      dsh: { ...base.dsh, boot2DeliverCalls: 1 },
+    })
+    expect(blindResendEval.status).toBe('FAIL')
+    expect(evaluateRec01Status(blindResendEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
+
+    const unchangedGenEval = evaluateE05LiveOutcome({
+      ...base,
+      dsh: { ...base.dsh, boot2Generation: base.dsh.boot1Generation },
+    })
+    expect(evaluateRec01Status(unchangedGenEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
+
+    const unavailableErrEval = evaluateE05LiveOutcome({
+      ...base,
+      dsh: { ...base.dsh, staleApprovalErrorCode: 'UNAVAILABLE' },
+    })
+    expect(evaluateRec01Status(unavailableErrEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
+
+    const noConductorStartEval = evaluateE05LiveOutcome({
+      ...base,
+      dsh: { ...base.dsh, conductorStartedAfterStage5: false, conductorSubscribeCalls: 0 },
+    })
+    expect(evaluateRec01Status(noConductorStartEval.rec01ComponentActual, base.dsh.modelId).status).toBe('FAIL')
+
+    expect(evaluateRec01Status(passEval.rec01ComponentActual, null).status).toBe('NOT_VERIFIED')
 
     // Verify emitted E05 manifest passes release-gate eligibility when mode='real' + real models.
     const evidenceRoot = makeTempDir('e05-eval-manifest')

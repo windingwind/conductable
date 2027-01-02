@@ -5,8 +5,9 @@
  * Uses strictly designated isolated test homes (`CONDUCTABLE_TEST_DSH_HOME`,
  * `CONDUCTABLE_TEST_CODEX_HOME`, `CONDUCTABLE_TEST_CLAUDE_HOME`; never `~/.dsh`, `~/.codex`,
  * or `~/.claude`). Missing credentials or an unreported live model ID always emit `NOT_VERIFIED`.
- * Full R1 `REC-01` remains `NOT_VERIFIED` until `@conductable/coordination` and
- * `@conductable/conductor` wire production Stage 5/6 startup gates across Boot 2.
+ * Boot 2 mounts all five production plugins (`@conductable/session`, `@conductable/organization`,
+ * `@conductable/messaging`, `@conductable/coordination`, `@conductable/conductor`) with zero
+ * test-registered Stage 5/6 owners so `REC-01` is evaluated strictly from live observations.
  */
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -34,12 +35,13 @@ import {
 import { runRealCodexApprovalRestart } from './e05-codex-restart.js'
 import {
   evaluateE05LiveOutcome,
+  evaluateRec01Status,
   EXPECTED_SPEC_P32_ORDER,
   type DshHostRecoveryResult,
 } from './e05-evaluator.js'
 import { evaluateReleaseGateEligibility } from './release-gate.js'
 
-export { evaluateE05LiveOutcome, EXPECTED_SPEC_P32_ORDER } from './e05-evaluator.js'
+export { evaluateE05LiveOutcome, evaluateRec01Status, EXPECTED_SPEC_P32_ORDER } from './e05-evaluator.js'
 export type {
   ClaudeApprovalRestartResult,
   CodexApprovalRestartResult,
@@ -227,8 +229,8 @@ export interface RunLiveE05Result {
 }
 
 /**
- * Executes the Wave-2 live three-harness E05 restart-recovery suite and records REC-01 Boot 2
- * component observations (`NOT_VERIFIED` until production coordination/conductor gates wire in).
+ * Executes the Wave-2 live three-harness E05 restart-recovery suite and records live REC-01 Boot 2
+ * production gate observations across all five production plugins (zero test-registered Stage 5/6 owners).
  */
 export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promise<RunLiveE05Result> {
   const env = options.env ?? process.env
@@ -420,26 +422,13 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
   // Derive REC-01 status strictly from real Boot 2 production gate observations
   // (@conductable/session, @conductable/organization, @conductable/messaging,
   // @conductable/coordination, and @conductable/conductor with zero test-registered Stage 5/6 owners).
-  const recChecks = evaluated.rec01ComponentActual
-  const recFailedChecks: string[] = []
-  if (recChecks['strictOrder'] !== true) recFailedChecks.push('spec p.32 order')
-  if (recChecks['generationFenced'] !== true) recFailedChecks.push('generation fencing')
-  if (recChecks['staleApprovalRejected'] !== true) recFailedChecks.push('stale-approval rejection')
-  if (recChecks['outboxBarrierVerified'] !== true) recFailedChecks.push('Stage 5 outbox barrier')
-  if (recChecks['gatedSideEffects'] !== 0) recFailedChecks.push('zero gated side effects')
-  if (recChecks['productionCoordinationAutomationGated'] !== true) {
-    recFailedChecks.push('production Stage 5/6 gating')
-  }
-  if (recChecks['zeroTestRegisteredGateOwners'] !== true) {
-    recFailedChecks.push('zero test-registered gate owners')
-  }
-  const hasRealDshModel =
-    typeof dshRun.result.modelId === 'string' && dshRun.result.modelId.trim().length > 0
-  const rec01Status: EvidenceStatus =
-    recFailedChecks.length > 0 ? 'FAIL' : hasRealDshModel ? 'PASS' : 'NOT_VERIFIED'
+  const { status: rec01Status, failedChecks: recFailedChecks } = evaluateRec01Status(
+    evaluated.rec01ComponentActual,
+    dshRun.result.modelId,
+  )
   const rec01Notes =
     rec01Status === 'PASS'
-      ? 'Real DSH host Boot 1 -> restart -> Boot 2 REC-01 passed with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners).'
+      ? 'Real DSH host Boot 1 -> restart -> Boot 2 REC-01 passed with production @conductable/session, @conductable/organization, @conductable/messaging, @conductable/coordination, and @conductable/conductor driving all 6 spec p.32 stages on conductableRecoveryGateV1 (zero test-registered Stage 5/6 owners, production conductor runtime.start() observed, zero Boot 2 blind resends).'
       : recFailedChecks.length > 0
         ? `Real DSH host Boot 1 -> Boot 2 REC-01 failures (${recFailedChecks.join(', ')}).`
         : 'Real DSH model ID missing from Boot 2 summary; REC-01 stays NOT_VERIFIED.'
