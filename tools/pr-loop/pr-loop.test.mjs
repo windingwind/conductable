@@ -1545,12 +1545,12 @@ describe('tools/pr-loop CI-held mode and stall alarm', () => {
     assert.match(ping?.message ?? '', /Cloud CI is held/)
   })
 
-  it('alarms the coordinator when a reviewable head waits >= 20 min without a verdict', () => {
+  it('alarms the coordinator when a reviewable head waits >= 15 min without a verdict', () => {
     const snap = { prs: [pr()], sessions: [], coordinatorSession: coord, ciHeld: true }
-    const early = evaluatePrLoop(snap, { lastSentAt: {} }, Date.parse('2027-01-01T00:45:00Z'))
+    const early = evaluatePrLoop(snap, { lastSentAt: {} }, Date.parse('2027-01-01T00:44:00Z'))
     assert.equal(keys(early).some((k) => k.startsWith('stall-review:')), false)
-    const late = evaluatePrLoop(snap, { lastSentAt: {} }, Date.parse('2027-01-01T00:50:00Z'))
-    const alarm = late.decisions.find((d) => d.key === 'stall-review:pr#90:dsh-codex-review4:c0ffee0')
+    const late = evaluatePrLoop(snap, { lastSentAt: {} }, Date.parse('2027-01-01T00:45:00Z'))
+    const alarm = late.decisions.find((d) => d.key === 'stall-review:pr#90:c0ffee0')
     assert.equal(alarm?.target, coord)
     // No coordinator configured -> no alarm
     const none = evaluatePrLoop({ ...snap, coordinatorSession: null }, { lastSentAt: {} }, T0)
@@ -1720,6 +1720,137 @@ describe('tools/pr-loop check sets', () => {
     assert.equal(areChecksGreen([...v, { name: 'host', conclusion: 'SKIPPED' }]), true)
     assert.equal(areChecksGreen(v), false)
     assert.equal(areCloudChecksGreen([{ name: 'verify', conclusion: 'FAILURE' }]), false)
+  })
+
+  it('ignores a SKIPPED install job (scheduled only for integration/main) but not a red or pending one', async () => {
+    const { areCloudChecksGreen, areChecksGreen } = await import('./index.mjs')
+    const prChecks = [
+      { name: 'verify', conclusion: 'SUCCESS' },
+      { name: 'host', conclusion: 'SUCCESS' },
+      { name: 'install', conclusion: 'SKIPPED' },
+      { name: 'main-via-pr', conclusion: 'SKIPPED' },
+    ]
+    assert.equal(areCloudChecksGreen(prChecks), true)
+    assert.equal(areChecksGreen(prChecks), true)
+    const withInstall = (conclusion) => prChecks.map((c) => (c.name === 'install' ? { name: 'install', conclusion } : c))
+    assert.equal(areCloudChecksGreen(withInstall('FAILURE')), false)
+    assert.equal(areChecksGreen(withInstall('FAILURE')), false)
+    assert.equal(areCloudChecksGreen(withInstall('IN_PROGRESS')), false)
+    assert.equal(areChecksGreen(withInstall('IN_PROGRESS')), false)
+    // A skipped required job never counts as green.
+    assert.equal(areCloudChecksGreen([{ name: 'verify', conclusion: 'SKIPPED' }]), false)
+  })
+})
+
+describe('tools/pr-loop review assignment on integration/w2 (2027-01-02 stall)', () => {
+  const coord = 'coord-session'
+  // Real W2 PR check shape: install (main-only) and retarget-to-main `ci` are SKIPPED.
+  const W2_CHECKS = [
+    { name: 'verify', conclusion: 'SUCCESS' },
+    { name: 'main-via-pr', conclusion: 'SKIPPED' },
+    { name: 'host', conclusion: 'SKIPPED' },
+    { name: 'install', conclusion: 'SKIPPED' },
+    { name: 'ci', conclusion: 'SKIPPED' },
+  ]
+  const at = Date.parse('2027-01-02T12:40:00Z')
+  const w2pr = (number, files, over = {}) => ({
+    number,
+    title: `w2 #${number}`,
+    headRefName: `lane/L${number % 9 + 1}-w2-x`,
+    headRefOid: `${number}`.padEnd(40, 'a'),
+    mergeable: 'MERGEABLE',
+    lastCommitAt: '2027-01-02T12:00:00Z',
+    files,
+    reviews: [],
+    comments: [],
+    checks: W2_CHECKS,
+    ...over,
+  })
+  const reviewers = (status) =>
+    ['dsh-claude-review', 'dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4'].map((title) => ({
+      title,
+      status: typeof status === 'function' ? status(title) : status,
+    }))
+
+  it('treats SKIPPED non-required jobs as neutral and a SKIPPED required job as not green', async () => {
+    const { areCloudChecksGreen, areChecksGreen } = await import('./index.mjs')
+    assert.equal(areCloudChecksGreen(W2_CHECKS), true)
+    assert.equal(areChecksGreen(W2_CHECKS), true)
+    const skippedVerify = W2_CHECKS.map((c) => (c.name === 'verify' ? { ...c, conclusion: 'SKIPPED' } : c))
+    assert.equal(areCloudChecksGreen(skippedVerify), false)
+    assert.equal(areChecksGreen(skippedVerify), false)
+    const redCi = W2_CHECKS.map((c) => (c.name === 'ci' ? { ...c, conclusion: 'FAILURE' } : c))
+    assert.equal(areCloudChecksGreen(redCi), false)
+  })
+
+  it('pings every required reviewer of every open W2 PR without a current-head verdict in one cycle', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pr-loop-w2-'))
+    try {
+      const prs = [
+        w2pr(253, ['packages/api-v1/src/x.ts', 'docs/adr/0016.md']),
+        w2pr(254, ['packages/conductor/src/a.ts']),
+        w2pr(255, ['docs/architecture.md']),
+        w2pr(256, ['packages/session/src/access/credential.ts', 'tests/x.test.mjs']),
+      ]
+      const sent = []
+      const r = runPrLoop({
+        stateFile: join(tmp, 'state.json'),
+        logFile: join(tmp, 'log'),
+        offFile: join(tmp, 'OFF'),
+        coordinatorSession: coord,
+        ciHeld: false,
+        nowMs: at,
+        baseBranches: ['integration/w2'],
+        fetchPrsForBase: () => prs,
+        fetchSessions: () => [],
+        fetchReviewerSessions: () => reviewers('waiting'),
+        fetchBasePushCiForBase: () => null,
+        sendPing: (t, m) => sent.push([t, m]),
+      })
+      const pinged = r.records.filter((x) => x.action === 'ping-reviewer' && x.status === 'sent').map((x) => x.key).toSorted()
+      assert.deepEqual(pinged, [
+        `review:pr#253:dsh-codex-review4:${prs[0].headRefOid.slice(0, 7)}`,
+        `review:pr#254:dsh-codex-review3:${prs[1].headRefOid.slice(0, 7)}`,
+        `review:pr#255:dsh-codex-review4:${prs[2].headRefOid.slice(0, 7)}`,
+        `review:pr#256:dsh-claude-review:${prs[3].headRefOid.slice(0, 7)}`,
+        `review:pr#256:dsh-codex-review3:${prs[3].headRefOid.slice(0, 7)}`,
+      ].toSorted())
+      // All four heads are 40 min old with idle reviewers: one review-wait alarm per PR to the coordinator.
+      assert.equal(r.records.filter((x) => x.key.startsWith('stall-review:') && x.status === 'sent' && x.target === coord).length, 4)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('alarms the coordinator after 15 min even when the CI gate blocks the reviewer ping, if a reviewer is idle', () => {
+    const pending = w2pr(258, ['packages/conductor/src/a.ts'], {
+      checks: [{ name: 'verify', status: 'IN_PROGRESS', conclusion: null }, { name: 'gate-x', conclusion: 'NEUTRAL' }],
+    })
+    const snap = (reviewerSessions, prsOver = pending) => ({ prs: [prsOver], sessions: [], reviewerSessions, coordinatorSession: coord })
+    const r = evaluatePrLoop(snap(reviewers('waiting')), { lastSentAt: {} }, at, undefined, 'integration/w2')
+    assert.equal(r.decisions.some((d) => d.action === 'ping-reviewer'), false)
+    const alarm = r.decisions.find((d) => d.key === `stall-review:pr#258:${pending.headRefOid.slice(0, 7)}`)
+    assert.equal(alarm?.target, coord)
+    assert.match(alarm.message, /NOT sent, cloud checks not green: verify=IN_PROGRESS, gate-x=NEUTRAL/)
+    // No idle reviewer -> no alarm (reviewers are the bottleneck, not the loop).
+    const busy = evaluatePrLoop(snap(reviewers('running')), { lastSentAt: {} }, at, undefined, 'integration/w2')
+    assert.equal(decisionKeys(busy).some((k) => k.startsWith('stall-review:')), false)
+    // Red checks -> lane's problem, no review alarm.
+    const red = w2pr(259, ['docs/a.md'], { checks: [{ name: 'verify', conclusion: 'FAILURE' }] })
+    const redR = evaluatePrLoop(snap(reviewers('waiting'), red), { lastSentAt: {} }, at, undefined, 'integration/w2')
+    assert.equal(decisionKeys(redR).some((k) => k.startsWith('stall-review:')), false)
+    // Under 15 min -> no alarm.
+    const fresh = evaluatePrLoop(snap(reviewers('waiting')), { lastSentAt: {} }, Date.parse('2027-01-02T12:14:00Z'), undefined, 'integration/w2')
+    assert.equal(decisionKeys(fresh).some((k) => k.startsWith('stall-review:')), false)
+  })
+
+  it('suggests a reviewer-overrides line to rebalance a busy Codex reviewer onto an idle one', () => {
+    const p = w2pr(255, ['docs/architecture.md'])
+    const statuses = reviewers((t) => (t === 'dsh-codex-review4' ? 'running' : 'waiting'))
+    const r = evaluatePrLoop({ prs: [p], sessions: [], reviewerSessions: statuses, coordinatorSession: coord }, { lastSentAt: {} }, at, undefined, 'integration/w2')
+    const alarm = r.decisions.find((d) => d.key.startsWith('stall-review:pr#255:'))
+    assert.match(alarm?.message ?? '', /reviewer-overrides\.txt: 255 replace=dsh-codex-review4 with=dsh-codex-review2/)
+    assert.match(alarm.message, /reviewer ping sent/)
   })
 })
 

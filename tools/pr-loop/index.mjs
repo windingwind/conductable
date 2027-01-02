@@ -27,6 +27,12 @@ export const DEFAULT_DEDUPE_MS = DEFAULT_COOLDOWN_MS
 export const DEFAULT_RETRY_BACKOFF_MS = 2_000
 /** Stall alarm: a reviewable head without a verdict, or a green+approved PR left unmerged, this long. */
 export const STALL_PR_MS = 20 * 60 * 1000
+/**
+ * Review-wait alarm: an open PR whose current head still lacks a verdict from a required reviewer
+ * this long while a reviewer session is idle pings the coordinator. Fires whether or not the CI gate
+ * let the reviewer ping out, so a gate that wrongly blocks review pings can no longer stall silently.
+ */
+export const STALL_REVIEW_WAIT_MS = 15 * 60 * 1000
 /** Stall alarm: the base branch has not advanced this long while an open PR is green and approved. */
 export const STALL_BASE_MS = 45 * 60 * 1000
 
@@ -76,6 +82,8 @@ const REQUIRED_CLOUD_CHECK_SETS = [
     'secret-scan',
   ],
 ]
+/** Names of required cloud checks: these must be SUCCESS; a SKIPPED required check never counts. */
+const REQUIRED_CHECK_NAMES = new Set(REQUIRED_CLOUD_CHECK_SETS.flat())
 /** @param {Set<string>} satisfied @param {readonly string[]} [extra] */
 function hasCompleteCheckSet(satisfied, extra = []) {
   return REQUIRED_CLOUD_CHECK_SETS.some((set) => [...set, ...extra].every((req) => satisfied.has(req)))
@@ -274,7 +282,7 @@ export function classifyCommentVerdict(comment) {
 }
 
 const TRUSTED_SHARED_LOGINS = new Set(['windingwind'])
-const REVIEWER_HANDLES = ['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
+export const REVIEWER_HANDLES = ['dsh-codex-review2', 'dsh-codex-review3', 'dsh-codex-review4', 'dsh-claude-review']
 const REVIEWER_HANDLE_SET = new Set(REVIEWER_HANDLES)
 const WORD_TOKEN_RE = /[a-z0-9_-]+/gi
 const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
@@ -446,7 +454,8 @@ function commentCoversAcceptedHead(comment, acceptedHeads) {
 
 /**
  * Checks whether the complete set of cloud CI jobs (`checks`, all 5 `gates (...)` matrix jobs,
- * `api-diff`, `secret-scan`) are green on the PR head. `host` does NOT gate review (#73).
+ * `api-diff`, `secret-scan`) are green on the PR head. `host` does NOT gate review (#73); a
+ * SKIPPED `install` job (scheduled only for integration/main pushes and PRs into main) is ignored.
  * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
  * @returns {boolean}
  */
@@ -457,6 +466,9 @@ export function areCloudChecksGreen(checks) {
     const name = String(check.name || check.context || '')
     if (name === 'host' || name === 'main-via-pr' || name === 'host-scope') continue
     const outcome = String(check.conclusion || check.status || '').toUpperCase()
+    // A SKIPPED non-required job (e.g. `install`, only scheduled for main; `ci` from retarget-to-main)
+    // does not gate review. Red or pending still blocks; a SKIPPED required check never counts.
+    if (outcome === 'SKIPPED' && !REQUIRED_CHECK_NAMES.has(name)) continue
     if (outcome !== 'SUCCESS') return false
     succeeded.add(name)
   }
@@ -480,13 +492,31 @@ export function areChecksGreen(checks) {
       satisfied.add(name)
       continue
     }
-    if (outcome === 'SKIPPED' && (name === 'main-via-pr' || name === 'host' || name === 'host-scope')) {
+    if (outcome === 'SKIPPED' && (name === 'host' || !REQUIRED_CHECK_NAMES.has(name))) {
       satisfied.add(name)
       continue
     }
     return false
   }
   return hasCompleteCheckSet(satisfied, ['host'])
+}
+
+/**
+ * Short list of checks that keep `areCloudChecksGreen` false, for alarm messages.
+ * @param {readonly { name?: string, context?: string, conclusion?: string | null, status?: string | null }[]} checks
+ * @returns {string}
+ */
+export function describeNonGreenChecks(checks) {
+  if (!Array.isArray(checks) || checks.length === 0) return 'no checks reported'
+  const bad = []
+  for (const check of checks) {
+    const name = String(check.name || check.context || '')
+    if (name === 'host' || name === 'main-via-pr' || name === 'host-scope') continue
+    const outcome = String(check.conclusion || check.status || '').toUpperCase()
+    if (outcome === 'SUCCESS' || (outcome === 'SKIPPED' && !REQUIRED_CHECK_NAMES.has(name))) continue
+    bad.push(`${name}=${outcome || 'PENDING'}`)
+  }
+  return bad.length > 0 ? bad.join(', ') : 'required check set incomplete'
 }
 
 /**
@@ -577,6 +607,8 @@ export function evaluatePrLoop(
   const ciHeld = snapshot.ciHeld === true
   let anyMergeReady = false
   const sessionByTitle = new Map(snapshot.sessions.map((s) => [s.title, s]))
+  /** @type {{ title: string, status: string }[] | null} null = reviewer status unknown */
+  const reviewerSessions = Array.isArray(snapshot.reviewerSessions) ? snapshot.reviewerSessions : null
   const lanesWithOpenPr = new Set()
   const rawActions = []
 
@@ -731,6 +763,8 @@ export function evaluatePrLoop(
     let allReviewersApprovedCurrentHead = reviewers.length > 0
     let latestFindingsAt = 0
     const latestApprovedByReviewer = new Map()
+    /** @type {string[]} required reviewers with no verdict on the current (or carried-over) head */
+    const missingReviewers = []
 
     for (const reviewer of reviewers) {
       const matching = (byReviewer.get(reviewer) ?? []).toSorted(
@@ -750,17 +784,8 @@ export function evaluatePrLoop(
             message: `${prefix}Reminder: PR #${pr.number} (head ${shortHead}, branch ${pr.headRefName} -> ${baseBranch}) has commits awaiting review.${heldNote}`,
             reason: `PR #${pr.number} head ${shortHead} awaiting review by ${reviewer}${heldNote ? ' (CI held)' : ''}`,
           })
-          const headAt = Date.parse(pr.lastCommitAt ?? '')
-          if (coordinatorSession && Number.isFinite(headAt) && nowMs - headAt >= STALL_PR_MS) {
-            rawActions.push({
-              action: 'ping-coordinator',
-              key: `stall-review:pr#${pr.number}:${reviewer}:${shortHead}`,
-              target: coordinatorSession,
-              message: `Stall: PR #${pr.number} head ${shortHead} has waited ${Math.floor((nowMs - headAt) / 60000)} min without a verdict from ${reviewer}.`,
-              reason: `PR #${pr.number} head ${shortHead} unreviewed by ${reviewer} for >= ${STALL_PR_MS / 60000} min`,
-            })
-          }
         }
+        missingReviewers.push(reviewer)
       } else if (latest.verdict === 'request-changes') {
         allReviewersApprovedCurrentHead = false
         const ms = Date.parse(latest.submittedAt)
@@ -769,6 +794,42 @@ export function evaluatePrLoop(
         allReviewersApprovedCurrentHead = false
       } else {
         latestApprovedByReviewer.set(reviewer, latest)
+      }
+    }
+
+    // Review-wait alarm (one per PR head): required verdicts missing for >= STALL_REVIEW_WAIT_MS while a
+    // reviewer session is idle. Independent of the CI gate above; skipped only when a check is red
+    // (the lane owns that) or no reviewer is idle (then the queue, not the loop, is the bottleneck).
+    if (coordinatorSession && missingReviewers.length > 0 && !hasRedNonHostChecks(pr.checks)) {
+      const headAt = Date.parse(pr.lastCommitAt ?? '')
+      const idleReviewers = reviewerSessions
+        ? reviewerSessions.filter((s) => s.status === 'waiting').map((s) => s.title).toSorted()
+        : null
+      if (Number.isFinite(headAt) && nowMs - headAt >= STALL_REVIEW_WAIT_MS && (idleReviewers === null || idleReviewers.length > 0)) {
+        const waitedMin = Math.floor((nowMs - headAt) / 60000)
+        const gateNote = cloudChecksGreen || ciHeld
+          ? 'reviewer ping sent'
+          : `reviewer ping NOT sent, cloud checks not green: ${describeNonGreenChecks(pr.checks)}`
+        const idleNote = idleReviewers ? ` Idle reviewers: ${idleReviewers.join(', ')}.` : ''
+        const suggestions = []
+        if (idleReviewers) {
+          const idleCodex = idleReviewers.filter((r) => r.startsWith('dsh-codex-review') && !reviewers.includes(r))
+          for (const missing of missingReviewers) {
+            if (missing.startsWith('dsh-codex-review') && !idleReviewers.includes(missing) && idleCodex.length > 0) {
+              suggestions.push(`${pr.number} replace=${missing} with=${idleCodex[0]}`)
+            }
+          }
+        }
+        const suggestNote = suggestions.length > 0
+          ? ` To rebalance, add to reviewer-overrides.txt: ${suggestions.join('; ')}.`
+          : ''
+        rawActions.push({
+          action: 'ping-coordinator',
+          key: `stall-review:pr#${pr.number}:${shortHead}`,
+          target: coordinatorSession,
+          message: `Stall: PR #${pr.number} head ${shortHead} (-> ${baseBranch}) has waited ${waitedMin} min without a verdict from ${missingReviewers.join(', ')} (${gateNote}).${idleNote}${suggestNote}`,
+          reason: `PR #${pr.number} head ${shortHead} unreviewed by ${missingReviewers.join(', ')} for >= ${STALL_REVIEW_WAIT_MS / 60000} min`,
+        })
       }
     }
 
@@ -1344,6 +1405,22 @@ export function fetchLiveLaneSessions() {
 }
 
 /**
+ * Lists reviewer sessions (`REVIEWER_HANDLES`) with their agent-deck status (`waiting` = idle).
+ * @returns {{ title: string, status: string }[]}
+ */
+export function fetchLiveReviewerSessions() {
+  const raw = execFileSync('agent-deck', ['list', '--json'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: AGENT_DECK_TIMEOUT_MS,
+  })
+  const handles = new Set(REVIEWER_HANDLES)
+  return JSON.parse(raw)
+    .filter((s) => handles.has(String(s.title ?? '')))
+    .map((s) => ({ title: String(s.title), status: String(s.status ?? 'unknown') }))
+}
+
+/**
  * Sends a single reminder ping via `agent-deck session send <target> --no-tag --no-wait`.
  * @param {string} target
  * @param {string} message
@@ -1602,6 +1679,15 @@ export function runPrLoop(options = {}) {
   const reviewerOverrides = overridesData.overrides
 
   const sessions = fetchSessions()
+  // Injected lane sessions (tests) default to "reviewer status unknown" instead of shelling out.
+  const fetchReviewerSessions =
+    options.fetchReviewerSessions ?? (options.fetchSessions ? () => null : fetchLiveReviewerSessions)
+  let reviewerSessions = null
+  try {
+    reviewerSessions = fetchReviewerSessions()
+  } catch (err) {
+    console.error(`[pr-loop] warning: reviewer session status unavailable: ${err instanceof Error ? err.message : String(err)}`)
+  }
   const allDecisions = []
   const lanesWithOpenPrAll = new Set()
   const mergedMergeReadySinceByPr = {}
@@ -1654,7 +1740,7 @@ export function runPrLoop(options = {}) {
     }
 
     const evaluated = evaluatePrLoop(
-      { prs, sessions, basePushCi, coordinatorSession, ciHeld },
+      { prs, sessions, reviewerSessions, basePushCi, coordinatorSession, ciHeld },
       state,
       nowMs,
       cooldownMs,
