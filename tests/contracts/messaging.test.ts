@@ -91,6 +91,7 @@ function setupStandaloneMessaging(options?: {
   reconcileTimeoutMs?: number
   resolveAddress?: (id: string) => EndpointAddressV1 | undefined | Promise<EndpointAddressV1 | undefined>
   onBeforeBatchPeerSettle?: () => void
+  onWakeupError?: (deliveryId: string, error: { readonly code: string; readonly message: string; readonly detail?: Record<string, unknown> }) => void
 }) {
   const db = openMessagingDb(':memory:')
   let notifyEvents: ((events: readonly RecordedInboxEvent[]) => void) | undefined
@@ -103,6 +104,7 @@ function setupStandaloneMessaging(options?: {
     ...(options?.reconcileTimeoutMs !== undefined ? { reconcileTimeoutMs: options.reconcileTimeoutMs } : {}),
     ...(options?.resolveAddress ? { resolveAddress: options.resolveAddress } : {}),
     ...(options?.onBeforeBatchPeerSettle ? { onBeforeBatchPeerSettle: options.onBeforeBatchPeerSettle } : {}),
+    ...(options?.onWakeupError ? { onWakeupError: options.onWakeupError } : {}),
   })
   notifyEvents = runtime.notifyInboxEvents
   const access = createTestAccessService()
@@ -2840,6 +2842,680 @@ describe('MSG-01..02: @conductable/messaging public v1 contract', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('MSG-02: wakeup budget exhaustion surfaces structured ConductableErrorV1, cooldown defers without drop, and hop limit dead-letters with structured reason', async () => {
+    let now = 100_000
+    const wakeupErrors: Array<{ deliveryId: string; error: { code: string; message: string; detail?: Record<string, unknown> } }> = []
+    const deliveredLog: Array<{ deliveryIds: string[]; wake: boolean }> = []
+    const { db, access, runtime } = setupStandaloneMessaging({
+      clock: () => now,
+      resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+      onWakeupError: (deliveryId, error) => {
+        wakeupErrors.push({ deliveryId, error })
+      },
+    })
+    const disposeEp = runtime.registry.register('endpoint', {
+      id: 'fake-ep',
+      async deliver(_addr, outbound) {
+        deliveredLog.push({
+          deliveryIds: outbound.members.map(m => m.deliveryId),
+          wake: outbound.wake,
+        })
+        return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+      },
+    })
+    const disposePolicy = runtime.registry.register('wakeupPolicy', {
+      id: 'msg02-strict',
+      maxHops: 2,
+      cooldownMs: 3_000,
+      batchWindowMs: 1_000,
+      perParticipantBudget: 2,
+      budgetWindowMs: 60_000,
+      queueWhenRunning: true,
+    })
+
+    try {
+      const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+
+      // 1. Wake 1 succeeds at t = 100_000
+      const w1 = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('msg02-w1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'wake-1' }],
+          delivery: 'wake',
+        }),
+      )
+      const o1 = await runtime.worker.processOnce()
+      expect(o1).toEqual({ kind: 'delivered', deliveryId: w1.deliveryId, wake: true })
+      expect(unwrapOk(await owner.query('delivery', { deliveryId: w1.deliveryId })).lastError).toBeUndefined()
+
+      // 2. Wake 2 sent within cooldown (t = 101_000 < 103_000): defers without dropping, then wakes after cooldown
+      now = 101_000
+      const w2 = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('msg02-w2'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'wake-2-cooldown' }],
+          delivery: 'wake',
+        }),
+      )
+      const o2Deferred = await runtime.worker.processOnce()
+      expect(o2Deferred).toEqual({ kind: 'deferred', deliveryId: w2.deliveryId, reason: 'cooldown-active' })
+      expect(unwrapOk(await owner.query('delivery', { deliveryId: w2.deliveryId })).state).toBe('accepted')
+
+      now = 103_000
+      const o2Delivered = await runtime.worker.processOnce()
+      expect(o2Delivered).toEqual({ kind: 'delivered', deliveryId: w2.deliveryId, wake: true })
+      expect(deliveredLog.map(d => d.wake)).toEqual([true, true])
+
+      // 3. Wake 3 after cooldown (t = 110_000) hits perParticipantBudget=2:
+      //    wakes stop (wake=false), no silent drop, structured ConductableErrorV1 surfaces on
+      //    ProcessOutcome.error, delivery.lastError, inbox query, and onWakeupError.
+      now = 110_000
+      const w3 = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('msg02-w3-over-budget'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'wake-3-over-budget' }],
+          delivery: 'wake',
+        }),
+      )
+      const o3 = await runtime.worker.processOnce()
+      const expectedBudgetError = {
+        code: 'UNAVAILABLE',
+        message: 'wakeup budget exhausted',
+        detail: {
+          reason: 'wakeup-budget-exhausted',
+          participantId: 'owner',
+          scopeId: 'personal',
+          budget: 2,
+          recentWakeCount: 2,
+          budgetWindowMs: 60_000,
+          retryAfterMs: 50_000, // earliest wake in window (100_000) + 60_000 - 110_000
+        },
+      }
+      expect(o3).toEqual({
+        kind: 'delivered',
+        deliveryId: w3.deliveryId,
+        wake: false,
+        error: expectedBudgetError,
+      })
+      expect(deliveredLog.at(-1)?.wake).toBe(false)
+
+      const d3 = unwrapOk(await owner.query('delivery', { deliveryId: w3.deliveryId }))
+      expect(d3.state).toBe('delivered')
+      expect(d3.lastError).toEqual(expectedBudgetError)
+
+      const inbox = unwrapOk(await owner.query('inbox', { limit: 10 }))
+      const inboxItem = inbox.items.find(item => item.delivery.id === w3.deliveryId)
+      expect(inboxItem?.delivery.lastError).toEqual(expectedBudgetError)
+      expect(wakeupErrors).toContainEqual({ deliveryId: w3.deliveryId, error: expectedBudgetError })
+
+      // 4. At exact now + retryAfterMs (110_000 + 50_000 = 160_000), wakes resume cleanly without error
+      now = 160_000
+      const w4 = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('msg02-w4-recovered'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'wake-4-recovered' }],
+          delivery: 'wake',
+        }),
+      )
+      const o4 = await runtime.worker.processOnce()
+      expect(o4).toEqual({ kind: 'delivered', deliveryId: w4.deliveryId, wake: true })
+      expect(unwrapOk(await owner.query('delivery', { deliveryId: w4.deliveryId })).lastError).toBeUndefined()
+
+      // 5. Hop limit (maxHops = 2) dead-letters with structured ConductableErrorV1 reason
+      now = 170_000
+      const hop1 = unwrapOk(
+        await owner.command('send', {
+          requestId: asRequestId('msg02-hop-1'),
+          to: 'owner',
+          scopeId: 'personal',
+          kind: 'direct',
+          content: [{ kind: 'text', text: 'hop-1' }],
+          delivery: 'inbox',
+        }),
+      )
+      expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+      runtime.setTurnTrigger('owner', { deliveryId: hop1.deliveryId, hopCount: 0 })
+      const hop2 = unwrapOk(
+        await owner.command('reply', {
+          requestId: asRequestId('msg02-hop-2'),
+          replyTo: hop1.messageId,
+          content: [{ kind: 'text', text: 'hop-2' }],
+        }),
+      )
+      expect((await runtime.worker.processOnce()).kind).toBe('delivered')
+      runtime.setTurnTrigger('owner', { deliveryId: hop2.deliveryId, hopCount: 1 })
+      const hop3 = unwrapOk(
+        await owner.command('reply', {
+          requestId: asRequestId('msg02-hop-3'),
+          replyTo: hop2.messageId,
+          content: [{ kind: 'text', text: 'hop-3-over-limit' }],
+        }),
+      )
+      runtime.clearTurnTrigger('owner')
+      const oHop3 = await runtime.worker.processOnce()
+      const expectedHopError = {
+        code: 'FORBIDDEN',
+        message: 'hop-limit-exceeded:2>=2',
+        detail: {
+          reason: 'hop-limit-exceeded',
+          participantId: 'owner',
+          scopeId: 'personal',
+          hopCount: 2,
+          maxHops: 2,
+        },
+      }
+      expect(oHop3).toEqual({
+        kind: 'dead_letter',
+        deliveryId: hop3.deliveryId,
+        errorCode: 'hop-limit-exceeded:2>=2',
+        error: expectedHopError,
+      })
+      const dHop3 = unwrapOk(await owner.query('delivery', { deliveryId: hop3.deliveryId }))
+      expect(dHop3.state).toBe('dead_letter')
+      expect(dHop3.lastError).toEqual(expectedHopError)
+      expect(wakeupErrors).toContainEqual({ deliveryId: hop3.deliveryId, error: expectedHopError })
+    } finally {
+      disposePolicy()
+      disposeEp()
+      db.close()
+    }
+  })
+
+  it('MSG-02 regressions: per-member batch suppression (same & mixed scope), throwing observer isolation, and IN_DOUBT restore across DB reopen', async () => {
+    // Part A: Same-scope batch + mixed-scope batch (including primary filtered out by revalidateSender)
+    {
+      let now = 200_000
+      const wakeupErrors: Array<{ deliveryId: string; error: { code: string; message: string; detail?: Record<string, unknown> } }> = []
+      let dropPrimaryId: string | undefined
+      const db = openMessagingDb(':memory:')
+      const repo = new MessagingRepository(db, () => now)
+      const runtime = createMessagingRuntime({
+        repository: repo,
+        clock: () => now,
+        resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        revalidateSender: msgs => new Set(msgs.filter(m => m.id !== dropPrimaryId).map(m => m.id)),
+        onWakeupError: (deliveryId, error) => {
+          wakeupErrors.push({ deliveryId, error })
+        },
+      })
+      const access = createTestAccessService()
+      access.register('view', runtime.viewProvider)
+      const disposeEp = runtime.registry.register('endpoint', {
+        id: 'fake-ep',
+        async deliver(_addr, outbound) {
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const disposePolicy = runtime.registry.register('wakeupPolicy', {
+        id: 'msg02-batch',
+        maxHops: 4,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 1,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: true,
+      })
+      try {
+        const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+        // Exhaust budget of 1
+        unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-b-seed'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'seed' }],
+            delivery: 'wake',
+          }),
+        )
+        expect(await runtime.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+
+        // Same-scope batch: both members notify onWakeupError and persist personal scopeId
+        now = 210_000
+        const s1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-same-1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'same-1' }],
+            delivery: 'batch',
+          }),
+        )
+        const s2 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-same-2'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'same-2' }],
+            delivery: 'batch',
+          }),
+        )
+        const oSame = await runtime.worker.processOnce()
+        expect(oSame).toMatchObject({
+          kind: 'delivered',
+          wake: false,
+          error: { code: 'UNAVAILABLE', detail: { reason: 'wakeup-budget-exhausted', scopeId: 'personal', retryAfterMs: 50_000 } },
+        })
+        expect(wakeupErrors.map(e => e.deliveryId).sort()).toEqual([s1.deliveryId, s2.deliveryId].sort())
+
+        // Mixed-scope batch where both survive: each delivery persists & notifies its own scopeId
+        wakeupErrors.length = 0
+        now = 215_000
+        const m1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-mix-1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'mix-personal' }],
+            delivery: 'batch',
+            priority: 2,
+          }),
+        )
+        const m2 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-mix-2'),
+            to: 'owner',
+            scopeId: 'team-alpha',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'mix-team' }],
+            delivery: 'batch',
+            priority: 1,
+          }),
+        )
+        const oMix = await runtime.worker.processOnce()
+        expect(oMix).toMatchObject({
+          kind: 'delivered',
+          deliveryId: m1.deliveryId,
+          wake: false,
+          error: { code: 'UNAVAILABLE', detail: { scopeId: 'personal', retryAfterMs: 45_000 } },
+        })
+        expect(unwrapOk(await owner.query('delivery', { deliveryId: m1.deliveryId })).lastError).toMatchObject({
+          code: 'UNAVAILABLE',
+          detail: { scopeId: 'personal', retryAfterMs: 45_000 },
+        })
+        expect(unwrapOk(await owner.query('delivery', { deliveryId: m2.deliveryId })).lastError).toMatchObject({
+          code: 'UNAVAILABLE',
+          detail: { scopeId: 'team-alpha', retryAfterMs: 45_000 },
+        })
+        expect(wakeupErrors).toEqual([
+          { deliveryId: m1.deliveryId, error: expect.objectContaining({ detail: expect.objectContaining({ scopeId: 'personal' }) }) },
+          { deliveryId: m2.deliveryId, error: expect.objectContaining({ detail: expect.objectContaining({ scopeId: 'team-alpha' }) }) },
+        ])
+
+        // Mixed-scope batch where primary is filtered out by revalidateSender: outcome error matches surviving member's scope
+        wakeupErrors.length = 0
+        now = 220_000
+        const f1 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-filt-1'),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'filt-drop' }],
+            delivery: 'batch',
+            priority: 2,
+          }),
+        )
+        const f2 = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId('reg-filt-2'),
+            to: 'owner',
+            scopeId: 'team-beta',
+            kind: 'direct',
+            content: [{ kind: 'text', text: 'filt-keep' }],
+            delivery: 'batch',
+            priority: 1,
+          }),
+        )
+        dropPrimaryId = f1.messageId
+        const oFilt = await runtime.worker.processOnce()
+        expect(oFilt).toMatchObject({
+          kind: 'delivered',
+          deliveryId: f2.deliveryId,
+          wake: false,
+          error: { code: 'UNAVAILABLE', detail: { scopeId: 'team-beta', retryAfterMs: 40_000 } },
+        })
+        expect(wakeupErrors).toHaveLength(1)
+        expect(wakeupErrors[0]?.deliveryId).toBe(f2.deliveryId)
+      } finally {
+        disposePolicy()
+        disposeEp()
+        db.close()
+      }
+    }
+
+    // Part B: Sync-throwing and async-rejecting onWakeupError observers are both isolated without unhandled rejections
+    for (const mode of ['sync', 'async'] as const) {
+      let now = 300_000
+      let deliverCalls = 0
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      process.on('unhandledRejection', onUnhandled)
+      const { db, access, runtime } = setupStandaloneMessaging({
+        clock: () => now,
+        resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        onWakeupError:
+          mode === 'sync'
+            ? () => {
+                throw new Error('observer-boom-sync')
+              }
+            : (async () => {
+                throw new Error('observer-boom-async')
+              }) as unknown as () => void,
+      })
+      const disposeEp = runtime.registry.register('endpoint', {
+        id: 'fake-ep',
+        async deliver(_addr, outbound) {
+          deliverCalls += 1
+          return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+        },
+      })
+      const disposePolicy = runtime.registry.register('wakeupPolicy', {
+        id: `msg02-throw-${mode}`,
+        maxHops: 1,
+        cooldownMs: 0,
+        batchWindowMs: 0,
+        perParticipantBudget: 0,
+        budgetWindowMs: 60_000,
+        queueWhenRunning: true,
+      })
+      try {
+        const owner = unwrapOk(await access.authenticate(OWNER_CRED)).messaging
+        const bud = unwrapOk(
+          await owner.command('send', {
+            requestId: asRequestId(`reg-throw-budget-${mode}`),
+            to: 'owner',
+            scopeId: 'personal',
+            kind: 'direct',
+            content: [{ kind: 'text', text: `budget with ${mode} throwing observer` }],
+            delivery: 'wake',
+          }),
+        )
+        const oBud = await runtime.worker.processOnce()
+        expect(deliverCalls).toBe(1)
+        expect(oBud).toMatchObject({
+          kind: 'delivered',
+          deliveryId: bud.deliveryId,
+          wake: false,
+          error: { code: 'UNAVAILABLE', detail: { reason: 'wakeup-budget-exhausted', budget: 0 } },
+        })
+
+        runtime.setTurnTrigger('owner', { deliveryId: bud.deliveryId, hopCount: 0 })
+        const hop = unwrapOk(
+          await owner.command('reply', {
+            requestId: asRequestId(`reg-throw-hop-${mode}`),
+            replyTo: bud.messageId,
+            content: [{ kind: 'text', text: `hop with ${mode} throwing observer` }],
+          }),
+        )
+        runtime.clearTurnTrigger('owner')
+        const oHop = await runtime.worker.processOnce()
+        expect(oHop).toMatchObject({
+          kind: 'dead_letter',
+          deliveryId: hop.deliveryId,
+          errorCode: 'hop-limit-exceeded:1>=1',
+          error: { code: 'FORBIDDEN', detail: { reason: 'hop-limit-exceeded', hopCount: 1, maxHops: 1 } },
+        })
+        await new Promise(r => setImmediate(r))
+        expect(unhandled).toEqual([])
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+        disposePolicy()
+        disposeEp()
+        db.close()
+      }
+    }
+
+    // Part C: Suppressed wake -> empty receipt list -> IN_DOUBT keeps uncertain transport error -> DB reopen + reconcile restores suppression error
+    const dir = mkdtempSync(join(tmpdir(), 'conductable-msg-indoubt-suppress-'))
+    const dbPath = join(dir, 'messaging.sqlite')
+    try {
+      let now = 400_000
+      let deliveryId: string
+      const expectedError = {
+        code: 'UNAVAILABLE',
+        message: 'wakeup budget exhausted',
+        detail: {
+          reason: 'wakeup-budget-exhausted',
+          participantId: 'owner',
+          scopeId: 'personal',
+          budget: 1,
+          recentWakeCount: 1,
+          budgetWindowMs: 60_000,
+          retryAfterMs: 50_000,
+        },
+      }
+      {
+        const db1 = openMessagingDb(dbPath)
+        const repo1 = new MessagingRepository(db1, () => now)
+        const rt1 = createMessagingRuntime({
+          repository: repo1,
+          clock: () => now,
+          resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        })
+        const access1 = createTestAccessService()
+        access1.register('view', rt1.viewProvider)
+        let returnEmpty = false
+        const dEp1 = rt1.registry.register('endpoint', {
+          id: 'fake-ep',
+          async deliver(_addr, outbound) {
+            if (returnEmpty) return []
+            return outbound.members.map(m => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
+          },
+        })
+        const dPol1 = rt1.registry.register('wakeupPolicy', {
+          id: 'msg02-reconcile',
+          maxHops: 4,
+          cooldownMs: 0,
+          batchWindowMs: 0,
+          perParticipantBudget: 1,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: true,
+        })
+        try {
+          const owner1 = unwrapOk(await access1.authenticate(OWNER_CRED)).messaging
+          unwrapOk(
+            await owner1.command('send', {
+              requestId: asRequestId('reg-rec-seed'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'seed' }],
+              delivery: 'wake',
+            }),
+          )
+          expect(await rt1.worker.processOnce()).toMatchObject({ kind: 'delivered', wake: true })
+
+          now = 410_000
+          returnEmpty = true
+          const suppressed = unwrapOk(
+            await owner1.command('send', {
+              requestId: asRequestId('reg-rec-suppressed'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'suppressed in-doubt' }],
+              delivery: 'wake',
+            }),
+          )
+          deliveryId = suppressed.deliveryId
+          expect(await rt1.worker.processOnce()).toEqual({
+            kind: 'in_doubt',
+            deliveryId,
+            reason: 'missing-member-receipt',
+          })
+          // While IN_DOUBT, the uncertain transport outcome stays visible
+          const inDoubtStatus = unwrapOk(await owner1.query('delivery', { deliveryId }))
+          expect(inDoubtStatus.state).toBe('IN_DOUBT')
+          expect(inDoubtStatus.lastError).toMatchObject({ message: 'missing-member-receipt' })
+        } finally {
+          dPol1()
+          dEp1()
+          db1.close()
+        }
+      }
+
+      // Reopen DB from disk and reconcile: confirmed delivery restores structured wakeup-budget-exhausted error
+      const reconciledErrors: Array<{ deliveryId: string; error: unknown }> = []
+      const db2 = openMessagingDb(dbPath)
+      const repo2 = new MessagingRepository(db2, () => now)
+      const rt2 = createMessagingRuntime({
+        repository: repo2,
+        clock: () => now,
+        resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        onWakeupError: (id, err) => {
+          reconciledErrors.push({ deliveryId: id, error: err })
+        },
+      })
+      const access2 = createTestAccessService()
+      access2.register('view', rt2.viewProvider)
+      const dEp2 = rt2.registry.register('endpoint', {
+        id: 'fake-ep',
+        async deliver() {
+          return []
+        },
+        async reconcile() {
+          return { kind: 'delivered' as const, externalReceiptId: 'ext-reconciled' }
+        },
+      })
+      try {
+        expect(await rt2.worker.reconcileInDoubt()).toBe(1)
+        const owner2 = unwrapOk(await access2.authenticate(OWNER_CRED)).messaging
+        const finalStatus = unwrapOk(await owner2.query('delivery', { deliveryId }))
+        expect(finalStatus.state).toBe('delivered')
+        expect(finalStatus.lastError).toEqual(expectedError)
+        expect(reconciledErrors).toEqual([{ deliveryId, error: expectedError }])
+      } finally {
+        dEp2()
+        db2.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // Part D: Unsuppressed transport returning an envelope-shaped JSON in_doubt reason keeps original reason visible while IN_DOUBT,
+    // and clears lastError without invoking onWakeupError after DB reopen + confirmed reconciliation.
+    const dirSpoof = mkdtempSync(join(tmpdir(), 'conductable-msg-indoubt-spoof-'))
+    const dbSpoofPath = join(dirSpoof, 'messaging.sqlite')
+    try {
+      const now = 500_000
+      const spoofedReason = JSON.stringify({
+        __inDoubt: true,
+        reason: 'uncertain',
+        suppressedError: { code: 'UNAVAILABLE', message: 'no suppression' },
+      })
+      let spoofDeliveryId: string
+      {
+        const db1 = openMessagingDb(dbSpoofPath)
+        const repo1 = new MessagingRepository(db1, () => now)
+        const rt1 = createMessagingRuntime({
+          repository: repo1,
+          clock: () => now,
+          resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        })
+        const access1 = createTestAccessService()
+        access1.register('view', rt1.viewProvider)
+        const dEp1 = rt1.registry.register('endpoint', {
+          id: 'fake-ep',
+          async deliver(_addr, outbound) {
+            return outbound.members.map(m => ({
+              deliveryId: m.deliveryId,
+              receipt: { kind: 'in_doubt' as const, reason: spoofedReason },
+            }))
+          },
+        })
+        const dPol1 = rt1.registry.register('wakeupPolicy', {
+          id: 'msg02-spoof-budget',
+          maxHops: 4,
+          cooldownMs: 0,
+          batchWindowMs: 0,
+          perParticipantBudget: 3,
+          budgetWindowMs: 60_000,
+          queueWhenRunning: true,
+        })
+        try {
+          const owner1 = unwrapOk(await access1.authenticate(OWNER_CRED)).messaging
+          const sent = unwrapOk(
+            await owner1.command('send', {
+              requestId: asRequestId('reg-spoof-indoubt'),
+              to: 'owner',
+              scopeId: 'personal',
+              kind: 'direct',
+              content: [{ kind: 'text', text: 'unsuppressed spoofed reason' }],
+              delivery: 'wake',
+            }),
+          )
+          spoofDeliveryId = sent.deliveryId
+          expect(await rt1.worker.processOnce()).toEqual({
+            kind: 'in_doubt',
+            deliveryId: spoofDeliveryId,
+            reason: spoofedReason,
+          })
+          const inDoubt = unwrapOk(await owner1.query('delivery', { deliveryId: spoofDeliveryId }))
+          expect(inDoubt.state).toBe('IN_DOUBT')
+          expect(inDoubt.lastError).toEqual({ code: 'UNAVAILABLE', message: spoofedReason })
+        } finally {
+          dPol1()
+          dEp1()
+          db1.close()
+        }
+      }
+
+      const spoofCallbacks: unknown[] = []
+      const db2 = openMessagingDb(dbSpoofPath)
+      const repo2 = new MessagingRepository(db2, () => now)
+      const rt2 = createMessagingRuntime({
+        repository: repo2,
+        clock: () => now,
+        resolveAddress: async p => ({ providerId: 'fake-ep', accountId: p }),
+        onWakeupError: (id, err) => {
+          spoofCallbacks.push({ id, err })
+        },
+      })
+      const access2 = createTestAccessService()
+      access2.register('view', rt2.viewProvider)
+      const dEp2 = rt2.registry.register('endpoint', {
+        id: 'fake-ep',
+        async deliver() {
+          return []
+        },
+        async reconcile() {
+          return { kind: 'delivered' as const, externalReceiptId: 'ext-spoof-ok' }
+        },
+      })
+      try {
+        expect(await rt2.worker.reconcileInDoubt()).toBe(1)
+        const owner2 = unwrapOk(await access2.authenticate(OWNER_CRED)).messaging
+        const finalStatus = unwrapOk(await owner2.query('delivery', { deliveryId: spoofDeliveryId }))
+        expect(finalStatus.state).toBe('delivered')
+        expect(finalStatus.lastError).toBeUndefined()
+        expect(spoofCallbacks).toEqual([])
+      } finally {
+        dEp2()
+        db2.close()
+      }
+    } finally {
+      rmSync(dirSpoof, { recursive: true, force: true })
     }
   })
 })
