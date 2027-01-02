@@ -3,7 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "description": "DSH tools, scoped MCP and agent endpoint bridge with host-bound caller identity.",
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/windingwind/conductable.git",
+    "directory": "packages/agent-tools"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

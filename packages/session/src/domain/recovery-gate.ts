@@ -52,6 +52,19 @@ export interface RecoveryGateRuntime {
     ownerId: string,
     stages: readonly RestartRecoveryStageV1[],
   ): RecoveryStageReporterHandle
+  /**
+   * Pre-declares required owner IDs for `stage` so the stage cannot complete `'ready'` until
+   * every declared owner has registered and reported completion (ADR-0012 §1).
+   */
+  declareOwners(stage: RestartRecoveryStageV1, ownerIds: readonly string[]): void
+  /**
+   * Fails `stage` closed if it has not yet reached a terminal status (e.g. declared owner timeout).
+   * Returns `true` if the stage transitioned to `'failed'`.
+   */
+  failStageIfIncomplete(
+    stage: RestartRecoveryStageV1,
+    detail?: Readonly<Record<string, unknown>>,
+  ): boolean
   /** Disposes the gate, rejecting all pending `waitFor` promises cleanly without leaks. */
   dispose(): void
 }
@@ -124,13 +137,23 @@ function isTerminalStatus(status: RecoveryStageStatusV1): boolean {
 }
 
 /** Creates a new `RecoveryGateRuntime` with separated read-only observer and internal owner reporters. */
-export function createRecoveryGate(options: { readonly now?: () => IsoTimestamp } = {}): RecoveryGateRuntime {
+export function createRecoveryGate(
+  options: {
+    readonly now?: () => IsoTimestamp
+    readonly expectedStageOwners?: Partial<Record<RestartRecoveryStageV1, readonly string[]>>
+  } = {},
+): RecoveryGateRuntime {
   const now = options.now ?? nowIsoTimestamp
   let disposed = false
   let seq = 0
 
   const stageStates = new Map<RestartRecoveryStageV1, MutableStageState>()
   for (const stage of RESTART_RECOVERY_STAGES) {
+    const initialOwners = new Set<string>()
+    for (const raw of options.expectedStageOwners?.[stage] ?? []) {
+      const trimmed = raw.trim()
+      if (trimmed) initialOwners.add(trimmed)
+    }
     stageStates.set(stage, {
       status: 'pending',
       startSeq: null,
@@ -138,7 +161,7 @@ export function createRecoveryGate(options: { readonly now?: () => IsoTimestamp 
       startedAt: null,
       completedAt: null,
       detail: undefined,
-      owners: new Set(),
+      owners: initialOwners,
       ownerOutcomes: new Map(),
     })
   }
@@ -412,9 +435,52 @@ export function createRecoveryGate(options: { readonly now?: () => IsoTimestamp 
     })
   }
 
+  const declareOwners = (stage: RestartRecoveryStageV1, ownerIds: readonly string[]): void => {
+    if (disposed) {
+      throw conductableError('UNAVAILABLE', 'Recovery gate disposed')
+    }
+    const state = stageStates.get(stage)
+    if (!state) {
+      throw conductableError('INVALID', `Unknown recovery stage: ${String(stage)}`)
+    }
+    if (isTerminalStatus(state.status)) {
+      throw conductableError('CONFLICT', `Cannot declare owners for already-completed stage '${stage}'`)
+    }
+    for (const raw of ownerIds) {
+      const trimmed = raw.trim()
+      if (trimmed) state.owners.add(trimmed)
+    }
+  }
+
+  const failStageIfIncomplete = (
+    stage: RestartRecoveryStageV1,
+    detail?: Readonly<Record<string, unknown>>,
+  ): boolean => {
+    if (disposed) return false
+    const state = stageStates.get(stage)
+    if (!state || isTerminalStatus(state.status)) return false
+    const missingOwners = [...state.owners].filter((owner) => !state.ownerOutcomes.has(owner))
+    const at = now()
+    if (state.status === 'pending') {
+      seq += 1
+      state.startSeq = seq
+      state.startedAt = at
+    }
+    mergeDetail(state, 'recovery-gate', { ...detail, ...(missingOwners.length > 0 ? { missingOwners } : {}) })
+    seq += 1
+    state.status = 'failed'
+    state.completeSeq = seq
+    state.completedAt = at
+    emitTransition({ seq, stage, phase: 'complete', status: 'failed', at, ...(state.detail ? { detail: { ...state.detail } } : {}) })
+    resolveWaitersFor(stage)
+    return true
+  }
+
   return {
     observer,
     registerOwner,
+    declareOwners,
+    failStageIfIncomplete,
     dispose(): void {
       if (disposed) return
       disposed = true

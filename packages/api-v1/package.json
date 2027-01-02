@@ -3,7 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "description": "conductable public API v1: DTOs, schemas, service contracts, stable error codes. Contracts only, no implementation.",
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/windingwind/conductable.git",
+    "directory": "packages/api-v1"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

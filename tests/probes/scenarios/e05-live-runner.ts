@@ -5,8 +5,9 @@
  * Uses strictly designated isolated test homes (`CONDUCTABLE_TEST_DSH_HOME`,
  * `CONDUCTABLE_TEST_CODEX_HOME`, `CONDUCTABLE_TEST_CLAUDE_HOME`; never `~/.dsh`, `~/.codex`,
  * or `~/.claude`). Missing credentials or an unreported live model ID always emit `NOT_VERIFIED`.
- * Full R1 `REC-01` remains `NOT_VERIFIED` until `@conductable/coordination` and
- * `@conductable/conductor` wire production Stage 5/6 startup gates across Boot 2.
+ * Boot 2 mounts all five production plugins (`@conductable/session`, `@conductable/organization`,
+ * `@conductable/messaging`, `@conductable/coordination`, `@conductable/conductor`) with zero
+ * test-registered Stage 5/6 owners so `REC-01` is evaluated strictly from live observations.
  */
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -34,12 +35,13 @@ import {
 import { runRealCodexApprovalRestart } from './e05-codex-restart.js'
 import {
   evaluateE05LiveOutcome,
+  evaluateRec01Status,
   EXPECTED_SPEC_P32_ORDER,
   type DshHostRecoveryResult,
 } from './e05-evaluator.js'
 import { evaluateReleaseGateEligibility } from './release-gate.js'
 
-export { evaluateE05LiveOutcome, EXPECTED_SPEC_P32_ORDER } from './e05-evaluator.js'
+export { evaluateE05LiveOutcome, evaluateRec01Status, EXPECTED_SPEC_P32_ORDER } from './e05-evaluator.js'
 export type {
   ClaudeApprovalRestartResult,
   CodexApprovalRestartResult,
@@ -117,6 +119,7 @@ async function runRealDshHostRestart(
     CONDUCTABLE_ORG_MODULE: resolve(REPO_ROOT, 'packages/organization/lib/index.js'),
     CONDUCTABLE_MSG_MODULE: resolve(REPO_ROOT, 'packages/messaging/lib/index.js'),
     CONDUCTABLE_COORD_MODULE: resolve(REPO_ROOT, 'packages/coordination/lib/index.js'),
+    CONDUCTABLE_CONDUCTOR_MODULE: resolve(REPO_ROOT, 'packages/conductor/lib/index.js'),
     CONDUCTABLE_PROVIDER_DSH_MODULE: resolve(REPO_ROOT, 'packages/provider-dsh/lib/index.js'),
   }
 
@@ -226,8 +229,8 @@ export interface RunLiveE05Result {
 }
 
 /**
- * Executes the Wave-2 live three-harness E05 restart-recovery suite and records REC-01 Boot 2
- * component observations (`NOT_VERIFIED` until production coordination/conductor gates wire in).
+ * Executes the Wave-2 live three-harness E05 restart-recovery suite and records live REC-01 Boot 2
+ * production gate observations across all five production plugins (zero test-registered Stage 5/6 owners).
  */
 export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promise<RunLiveE05Result> {
   const env = options.env ?? process.env
@@ -260,7 +263,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     })
     const rec01Written = writeProbeEvidence({
       requirement: 'R08',
-      testId: 'REC-01',
+      testId: 'REC-01-LIVE',
       status: 'NOT_VERIFIED',
       mode: 'real',
       credentialsPresent: false,
@@ -313,7 +316,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     })
     const rec01Written = writeProbeEvidence({
       requirement: 'R08',
-      testId: 'REC-01',
+      testId: 'REC-01-LIVE',
       status: 'NOT_VERIFIED',
       mode: 'real',
       credentialsPresent: false,
@@ -416,24 +419,27 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     caseSlug: 'e05-live-three-harness',
   })
 
-  // Keep full R1 REC-01 honestly NOT_VERIFIED until production @conductable/coordination and
-  // @conductable/conductor wire Stage 5/6 startup gates across Boot 2 (ADR-0012 §4).
-  // Derive component summary strictly from the actual checks rather than assuming pass.
-  const recChecks = evaluated.rec01ComponentActual
-  const recFailedChecks: string[] = []
-  if (recChecks['strictOrder'] !== true) recFailedChecks.push('spec p.32 order')
-  if (recChecks['generationFenced'] !== true) recFailedChecks.push('generation fencing')
-  if (recChecks['staleApprovalRejected'] !== true) recFailedChecks.push('stale-approval rejection')
-  if (recChecks['outboxBarrierVerified'] !== true) recFailedChecks.push('Stage 5 outbox barrier')
+  // Derive live Boot 2 REC-01 component status strictly from real Boot 2 observations.
+  // Live E05 does not run the ADR-0012 §4.6 held-coordination/revocation/Stage-1-2-fail-closed
+  // negative controls (those are executed together with Boot 1 -> Boot 2 by
+  // tests/host/recovery/rec-01-restart-order.test.ts), so emit under `REC-01-LIVE` and keep
+  // status `NOT_VERIFIED` for those unobserved controls (or `FAIL` if any live check fails).
+  const { status: liveBoot2EvalStatus, failedChecks: recFailedChecks } = evaluateRec01Status(
+    evaluated.rec01ComponentActual,
+    dshRun.result.modelId,
+  )
+  const rec01Status: EvidenceStatus = liveBoot2EvalStatus === 'FAIL' ? 'FAIL' : 'NOT_VERIFIED'
   const rec01Notes =
-    recFailedChecks.length === 0
-      ? 'Real DSH host Boot 1 -> Boot 2 component checks observed (spec p.32 order, generation fencing, stale-approval rejection, Stage 5 outbox reconcile); full R1 REC-01 stays NOT_VERIFIED until @conductable/coordination and @conductable/conductor wire production Stage 5/6 startup gates.'
-      : `Real DSH host Boot 1 -> Boot 2 component check failures (${recFailedChecks.join(', ')}); full R1 REC-01 stays NOT_VERIFIED until component failures are fixed and production Stage 5/6 startup gates are wired.`
+    recFailedChecks.length > 0
+      ? `Real DSH host Boot 1 -> Boot 2 REC-01-LIVE failures (${recFailedChecks.join(', ')}).`
+      : liveBoot2EvalStatus === 'PASS'
+        ? 'Real DSH host live Boot 1 -> Boot 2 checks passed (all 6 stages ready, production conductor runtime.start() after Stage 5 ready, generation fencing, zero Boot 2 blind resends); recorded as REC-01-LIVE NOT_VERIFIED because ADR-0012 §4.6 held-coordination/revocation/Stage-1-2-fail-closed controls are verified by tests/host/recovery/rec-01-restart-order.test.ts.'
+        : 'Real DSH model ID missing from Boot 2 summary; REC-01-LIVE stays NOT_VERIFIED.'
 
   const rec01Written: WrittenProbeEvidence = writeProbeEvidence({
     requirement: 'R08',
-    testId: 'REC-01',
-    status: 'NOT_VERIFIED',
+    testId: 'REC-01-LIVE',
+    status: rec01Status,
     mode: 'real',
     credentialsPresent: true,
     models: dshRun.result.modelId ? [{ provider: 'dsh', modelId: dshRun.result.modelId, kind: 'real' }] : [],
@@ -446,6 +452,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
       gatedSideEffects: 0,
       outboxBarrierVerified: true,
       productionCoordinationAutomationGated: true,
+      zeroTestRegisteredGateOwners: true,
     },
     actual: evaluated.rec01ComponentActual,
     sideEffects: {
@@ -457,7 +464,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     trace: dshRun.trace,
     notes: rec01Notes,
     rootDir: evidenceRoot,
-    caseSlug: 'rec-01-live-boot2-component',
+    caseSlug: 'rec-01-live-boot2',
   })
 
   return {

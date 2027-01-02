@@ -45,3 +45,12 @@ node scripts/compat/repin-rc-baseline.mjs --ref HEAD --dry-run
 ```
 
 Dry-run is restricted to scratch space (`artifacts/tmp/` or OS temp dir), refuses non-empty destinations, and writes the verified bundle + `comp01-baseline.dryrun.json` under `artifacts/tmp/repin-dryrun-<baselineId>/`.
+
+## R1 Distribution Readiness & Release-Prep Notes (`ADR-0014` / `D316` / `D323`)
+
+- **License (`D323`):** MIT (`LICENSE` at repo root; copied into each workspace package and verified byte-for-byte in `check-r1-distribution.mjs` so every packed tarball carries `LICENSE`).
+- **R1 target versions (`D323`, applied only in the owner-approved release-prep PR at R1 go):**
+  - `@conductable/api-v1`: `1.0.0`
+  - All other 14 R1 publishable `packages/*` (`session`, `provider-dsh`, `provider-codex`, `provider-claude`, `organization`, `messaging`, `coordination`, `agent-tools`, `conductor`, `channel-telegram`, `channel-discord`, `channel-feishu`, `ui`, `bundle`): `0.1.0`
+- **Remaining release-prep changes (blocked until explicit owner R1 go):** remove `"private": true`, set `"publishConfig": { "access": "public", "provenance": true }`, and bump versions from `0.0.0` to the `D323` targets above.
+- **Audit command (no publish):** `node scripts/compat/check-r1-distribution.mjs [--with-dsh]`

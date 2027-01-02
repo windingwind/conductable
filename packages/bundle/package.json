@@ -3,7 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "description": "Recommended, tested composition of conductable plugins. Configuration only, no business logic.",
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/windingwind/conductable.git",
+    "directory": "packages/bundle"
+  },
   "type": "module",
   "exports": {
     "./cordis.patch.yml": "./cordis.patch.yml",

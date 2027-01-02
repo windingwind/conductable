@@ -38,6 +38,7 @@ import {
   asNativeSessionId,
   asProviderInstanceId,
   makeSessionRef,
+  type RuntimeProviderV1,
 } from '../../../packages/api-v1/src/session/index.js'
 import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../packages/agent-tools/src/index.js'
 import {
@@ -51,11 +52,17 @@ import {
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../../packages/organization/src/index.js'
-import { InMemoryOwnerSecretStore, createAccessService } from '../../../packages/session/src/index.js'
+import {
+  InMemoryOwnerSecretStore,
+  SqliteSessionRepository,
+  createAccessService,
+  createSessionRegistry,
+} from '../../../packages/session/src/index.js'
 import { HarnessIsolationError } from '../support/isolation.js'
 import { unwrapOk, verifyLiveSessionBinding } from './e01-e02-live-helpers.js'
 import {
   cloneCodexAuthToDisposableHome,
+  createAndValidateE03Sessions,
   executeE03BoundTaskAndReport,
   runLiveE03,
 } from './e03-live-runner.js'
@@ -332,6 +339,152 @@ describe('Wave-2 live-tier E03 scenario probe (three-provider org hierarchy, mod
       disposeAuth()
       coordDb.close()
       orgDb.close()
+    }
+
+    // 6. Session-create preflight control: reconciles all 3 providers, passes explicit isolated
+    //    workspaces for Codex & Claude on create, and fails closed BEFORE any live turn when
+    //    create returns an empty/missing sessionId.
+    const sessAccess = createAccessService({ ownerSecretStore: new InMemoryOwnerSecretStore() })
+    const sessRepo = new SqliteSessionRepository({ dbPath: join(scratch, 'ctrl-sessions.sqlite') })
+    const sessReg = createSessionRegistry({ repository: sessRepo })
+    const disposeSessView = sessAccess.register('view', {
+      kind: 'session',
+      open: (principal) => sessReg.openView(principal),
+    })
+    const reconciled: string[] = []
+    const createWorkspaces: Record<string, string | undefined> = {}
+    let sendCalls = 0
+    const makeStubProvider = (
+      id: ReturnType<typeof asProviderInstanceId>,
+      harness: 'dsh' | 'codex' | 'claude',
+      omitSessionRefOnCreate = false,
+    ): RuntimeProviderV1 => {
+      const ref = makeSessionRef(id, asNativeSessionId(`${harness}-native-1`))
+      return {
+        describe: () => ({
+          id,
+          harness,
+          displayName: `${harness} stub`,
+          version: '0.0.0',
+          runtimeVersion: '0.0.0',
+          supportedCapabilities: ['session.discover', 'session.create', 'session.createEmpty', 'session.send'],
+        }),
+        capabilities: async () => ({
+          providerInstanceId: id,
+          generation: 1,
+          observedAt: nowIsoTimestamp(),
+          capabilities: {
+            'session.discover': { supported: true, available: true, authorized: true },
+            'session.create': { supported: true, available: true, authorized: true },
+            'session.createEmpty': { supported: true, available: true, authorized: true },
+            'session.send': { supported: true, available: true, authorized: true },
+          },
+        }),
+        discover: async () => {
+          reconciled.push(id)
+          return { items: [] }
+        },
+        snapshot: async () => ({
+          ref,
+          ownership: 'managed',
+          lifecycle: 'live',
+          nativeState: 'created',
+          activity: 'idle',
+          connectivity: 'connected',
+          title: 'stub',
+          pendingRequests: [],
+          observedAt: nowIsoTimestamp(),
+          source: 'snapshot',
+          confidence: 'authoritative',
+          generation: 1,
+        }),
+        create: async (input) => {
+          createWorkspaces[id] = input.workspace?.rootPath
+          return {
+            requestId: input.requestId,
+            status: 'accepted',
+            ...(omitSessionRefOnCreate ? {} : { data: { sessionRef: ref, nativeState: 'created' } }),
+          }
+        },
+        execute: async (targetRef, command) => {
+          if (command.kind === 'send') sendCalls += 1
+          return { requestId: command.requestId, status: 'accepted', data: { sessionRef: targetRef } }
+        },
+        subscribe: () => () => {},
+      }
+    }
+
+    try {
+      const sessOwner = unwrapOk(
+        await sessAccess.authenticate({ kind: 'localOwner', secret: sessAccess.getOwnerSecret() }),
+        'ctrl sess owner',
+      )
+      const dshId = asProviderInstanceId('dsh:e03-ctrl')
+      const codexId = asProviderInstanceId('codex:e03-ctrl')
+      const claudeId = asProviderInstanceId('claude:e03-ctrl')
+      const d1 = sessReg.register('provider', {
+        id: dshId,
+        apiRange: '^1.0.0',
+        capabilities: ['session.discover', 'session.create', 'session.createEmpty', 'session.send'],
+        implementation: makeStubProvider(dshId, 'dsh'),
+      })
+      const d2 = sessReg.register('provider', {
+        id: codexId,
+        apiRange: '^1.0.0',
+        capabilities: ['session.discover', 'session.create', 'session.createEmpty', 'session.send'],
+        implementation: makeStubProvider(codexId, 'codex'),
+      })
+      const d3 = sessReg.register('provider', {
+        id: claudeId,
+        apiRange: '^1.0.0',
+        capabilities: ['session.discover', 'session.create', 'session.createEmpty', 'session.send'],
+        implementation: makeStubProvider(claudeId, 'claude'),
+      })
+      reconciled.length = 0
+      const createdIds = await createAndValidateE03Sessions({
+        sessionReg: sessReg,
+        owner: sessOwner,
+        dshId,
+        codexId,
+        claudeId,
+        codexWorkspace: '/tmp/e03-codex-ws',
+        claudeWorkspace: '/tmp/e03-claude-ws',
+      })
+      expect(reconciled).toEqual([dshId, codexId, claudeId])
+      expect(createWorkspaces[codexId]).toBe('/tmp/e03-codex-ws')
+      expect(createWorkspaces[claudeId]).toBe('/tmp/e03-claude-ws')
+      expect(createdIds.dshSessionId).toBeTruthy()
+      expect(createdIds.codexSessionId).toBeTruthy()
+      expect(createdIds.claudeSessionId).toBeTruthy()
+      d3()
+
+      // Negative control: provider returning missing sessionId fails in preflight BEFORE any send.
+      const badClaudeId = asProviderInstanceId('claude:e03-ctrl-bad')
+      const dBad = sessReg.register('provider', {
+        id: badClaudeId,
+        apiRange: '^1.0.0',
+        capabilities: ['session.discover', 'session.create', 'session.createEmpty', 'session.send'],
+        implementation: makeStubProvider(badClaudeId, 'claude', true),
+      })
+      await expect(
+        createAndValidateE03Sessions({
+          sessionReg: sessReg,
+          owner: sessOwner,
+          dshId,
+          codexId,
+          claudeId: badClaudeId,
+          codexWorkspace: '/tmp/e03-codex-ws',
+          claudeWorkspace: '/tmp/e03-claude-ws',
+          requestPrefix: 'e03-bad',
+        }),
+      ).rejects.toThrow(/E03 session create preflight failed before live turns/)
+      expect(sendCalls).toBe(0)
+      dBad()
+      d2()
+      d1()
+    } finally {
+      disposeSessView()
+      sessRepo.close()
     }
   })
 
