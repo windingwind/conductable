@@ -3,10 +3,14 @@
  * `@conductable/api-v1/internal` — Tier 2 internal co-versioned Conductable protocol and
  * Tier 3 host (DSH/Cordis) ambient service types.
  *
- * Excluded from the public `scripts/api-report.mjs` surface and forbidden for third-party
- * extensions (`examples/**`). First-party `@conductable/*` plugins MUST import internal
- * service keys, interfaces, and host ambient types from here rather than redeclaring literals
- * or interfaces locally.
+ * INTERNAL ONLY — NO SEMVER STABILITY PROMISE:
+ * Third-party plugins and extensions MUST NOT import `@conductable/api-v1/internal`. This
+ * subpath is excluded from the public `scripts/api-report.mjs` surface, carries no backwards-
+ * compatibility guarantee outside co-versioned first-party `@conductable/*` releases, and is
+ * forbidden in `examples/**` by the architecture gate.
+ *
+ * First-party `@conductable/*` plugins MUST import internal service keys, interfaces, and host
+ * ambient types from here rather than redeclaring literals or interfaces locally.
  */
 import type { AccessServiceV1, AccessSubjectV1, AuthorityRequestV1 } from '../access/index.js'
 import type { CoordinationRegistryV1 } from '../coordination/index.js'
@@ -143,8 +147,20 @@ export interface DshProfileContext {
   readonly home?: unknown
 }
 
-/** Ambient DSH host `dshPath` service shape (Tier 3). */
-export type DshPathFn = (...segments: string[]) => string
+/** Ambient DSH host `dshPath` category directory (mirrors `@deepseek-ai/dsh-home-paths`). */
+export type DshHomeCategory = 'config' | 'data' | 'state' | 'cache' | 'backup'
+
+/** Ambient DSH host `dshPath` location override (mirrors `@deepseek-ai/dsh-home-paths`). */
+export interface DshPathLocation {
+  readonly category: DshHomeCategory
+  readonly dshHome?: string | undefined
+}
+
+/**
+ * Ambient DSH host `dshPath` service shape (Tier 3; mirrors `@deepseek-ai/dsh-home-paths`).
+ * Callers pass a home category (or `{ category, dshHome }`) followed by path segments.
+ */
+export type DshPathFn = (location: DshHomeCategory | DshPathLocation, ...segments: string[]) => string
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

@@ -55,6 +55,14 @@
     "build": "tsc -b",
     "clean": "rm -rf lib *.tsbuildinfo"
   },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "4.3.1-alpha.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.1-alpha.1"
   },

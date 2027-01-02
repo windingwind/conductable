@@ -248,8 +248,19 @@ describe('COMP-02: packed-tarball api-v1 browser safety, declaration portability
     const inspectDir = createCleanTarballConsumer('compat-comp02-inspect-', tarballPath, createdDirs)
     const packedPkg = JSON.parse(
       readFileSync(join(inspectDir, 'node_modules/@conductable/api-v1/package.json'), 'utf8'),
-    ) as { name?: string; exports?: Record<string, unknown> }
+    ) as {
+      name?: string
+      exports?: Record<string, unknown>
+      dependencies?: Record<string, string>
+      peerDependencies?: Record<string, string>
+      peerDependenciesMeta?: Record<string, { optional?: boolean }>
+    }
     expect(packedPkg.name).toBe('@conductable/api-v1')
+    // Public-only consumers must not inherit runtime dependencies, while `@conductable/api-v1/internal`
+    // references `@deepseek-ai/cordis` types and therefore declares it as an optional peer dependency.
+    expect(packedPkg.dependencies ?? {}).toEqual({})
+    expect(packedPkg.peerDependencies?.['@deepseek-ai/cordis']).toBeTruthy()
+    expect(packedPkg.peerDependenciesMeta?.['@deepseek-ai/cordis']?.optional).toBe(true)
     publicEntryPoints = Object.entries(packedPkg.exports ?? {})
       .filter(([key, target]) => key !== './package.json' && key !== './internal' && typeof target === 'object' && target !== null)
       .map(([key]) => key)
