@@ -26,10 +26,19 @@ import type {
   MessageRecordV1,
   OutboundDeliveryV1,
 } from '@conductable/api-v1/messaging'
-import type { EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type { EndpointRef, OrganizationRegistryV1, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import { DiscordAssertionStore } from './assertions.js'
 import type { DiscordApiClient } from './client.js'
 import { buildDiscordEndpointRef } from './endpoint-ref.js'
+import {
+  GENERIC_PAIRING_DM_ONLY_NOTICE,
+  GENERIC_PAIRING_FAILURE_NOTICE,
+  GENERIC_PAIRING_SUCCESS_NOTICE,
+  PairingRateLimiter,
+  parseDiscordPairingCommand,
+  scrubDiscordPairingText,
+  type PairingRateLimitOptions,
+} from './pairing.js'
 import { redactDiscordSecrets } from './redact.js'
 import { verifyDiscordSignature } from './signature.js'
 import { DiscordChannelStore } from './store.js'
@@ -84,6 +93,7 @@ export interface DiscordDecisionCallbackInput {
 /** Result returned by `DiscordChannelRuntime.handleInboundEvent`. */
 export type DiscordInboundOutcome =
   | { readonly kind: 'dispatched'; readonly requestId: string }
+  | { readonly kind: 'paired'; readonly requestId: string; readonly externalNotice: string }
   | { readonly kind: 'duplicate'; readonly eventId: string }
   | {
       readonly kind: 'rejected'
@@ -98,6 +108,8 @@ export interface DiscordChannelRuntimeOptions {
   readonly dbPath: string
   readonly apiClient: DiscordApiClient
   readonly access?: AccessServiceV1
+  readonly organization?: OrganizationRegistryV1
+  readonly pairingRateLimit?: PairingRateLimitOptions
   readonly ingressId?: IngressId
   /** Hex-encoded 32-byte Discord Ed25519 public key for webhook interaction verification. */
   readonly publicKeyHex?: string
@@ -120,6 +132,7 @@ export interface DiscordChannelRuntime {
   readonly ingressId: IngressId
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setOrganization(organization: OrganizationRegistryV1 | undefined): void
   handleInboundEvent(event: DiscordInboundEvent, meta?: DiscordInboundMeta): Promise<DiscordInboundOutcome>
   getLastSequence(): number | undefined
   dispose(): void
@@ -243,6 +256,8 @@ export function createDiscordChannelRuntime(
   const ingressVerifier = assertions.createVerifier(ingressId)
   const secretsToRedact = options.botTokenForRedaction ? [options.botTokenForRedaction] : []
   const scrub = (text: string) => redactDiscordSecrets(text, secretsToRedact)
+  const pairingLimiter = new PairingRateLimiter(clock, options.pairingRateLimit)
+  let activeOrganization: OrganizationRegistryV1 | undefined = options.organization
   const inFlight = new Map<string, Promise<void>>()
 
   const transport: EndpointTransportV1 = {
@@ -499,6 +514,64 @@ export function createDiscordChannelRuntime(
       // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
       store.recordInboundPending(eventId, now, cursor)
 
+      // Handle DM-only owner-issued `/pair <code>` before bound-participant authentication (D325).
+      const pairCmd = event.kind === 'message' ? parseDiscordPairingCommand(event.content) : undefined
+      if (pairCmd && event.kind === 'message') {
+        if (event.guildId !== undefined) {
+          store.clearInboundPending(now, cursor)
+          return {
+            kind: 'rejected',
+            code: 'FORBIDDEN',
+            externalNotice: GENERIC_PAIRING_DM_ONLY_NOTICE,
+            message: 'pairing is only allowed in a direct message',
+          }
+        }
+        if (!pairingLimiter.consume(endpointRef)) {
+          store.clearInboundPending(now, cursor)
+          return {
+            kind: 'rejected',
+            code: 'FORBIDDEN',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing rate limit exceeded',
+          }
+        }
+        if (pairCmd.code.length === 0 || /\s/.test(pairCmd.code)) {
+          store.clearInboundPending(now, cursor)
+          return {
+            kind: 'rejected',
+            code: 'INVALID',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing failed',
+          }
+        }
+        if (!activeOrganization?.redeemPairingCode) {
+          return {
+            kind: 'rejected',
+            code: 'UNAVAILABLE',
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: 'pairing service unavailable',
+          }
+        }
+        const pairAssertion = assertions.mint(endpointRef)
+        const redeemRes = await activeOrganization.redeemPairingCode({
+          code: pairCmd.code,
+          credential: { kind: 'channelIdentity', ingressId, assertion: pairAssertion },
+        })
+        if (!redeemRes.ok) {
+          if (redeemRes.error.code !== 'UNAVAILABLE' && redeemRes.error.code !== 'IN_DOUBT') {
+            store.clearInboundPending(now, cursor)
+          }
+          return {
+            kind: 'rejected',
+            code: redeemRes.error.code,
+            externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+            message: scrubDiscordPairingText(redeemRes.error.message, secretsToRedact, pairCmd.code),
+          }
+        }
+        store.recordInboundSuccess(eventId, requestId, now, cursor)
+        return { kind: 'paired', requestId, externalNotice: GENERIC_PAIRING_SUCCESS_NOTICE }
+      }
+
       if (!options.access) {
         return {
           kind: 'rejected',
@@ -629,12 +702,16 @@ export function createDiscordChannelRuntime(
     ingressId,
     ingressVerifier,
     transport,
+    setOrganization(next: OrganizationRegistryV1 | undefined): void {
+      activeOrganization = next
+    },
     handleInboundEvent,
     getLastSequence(): number | undefined {
       const val = store.getCursor('last_sequence')
       return val === undefined ? undefined : Number(val)
     },
     dispose(): void {
+      pairingLimiter.clear()
       assertions.dispose()
       store.close()
     },

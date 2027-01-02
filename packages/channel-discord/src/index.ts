@@ -14,7 +14,12 @@ import {
 } from '@conductable/api-v1/access'
 import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { MESSAGING_SERVICE_KEY, type MessagingRegistryV1 } from '@conductable/api-v1/messaging'
-import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import {
+  ORGANIZATION_SERVICE_KEY,
+  type OrganizationRegistryV1,
+  type ParticipantId,
+  type ScopeId,
+} from '@conductable/api-v1/organization'
 import {
   DiscordAssertionStore,
   type DiscordAssertionStoreOptions,
@@ -61,6 +66,7 @@ export const name = 'conductable-channel-discord'
 export const inject = {
   [ACCESS_SERVICE_KEY]: { required: false },
   [MESSAGING_SERVICE_KEY]: { required: false },
+  [ORGANIZATION_SERVICE_KEY]: { required: false },
 } as const
 
 /** Optional configuration for activating `@conductable/channel-discord` as a Cordis plugin. */
@@ -113,6 +119,7 @@ export function apply(ctx: Context, config?: DiscordPluginConfig): void {
   const dbPath = resolveDiscordDbPath(ctx as unknown as DiscordProfilePathContext, config?.dbPath)
   const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
   const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
+  const organization = ctx.get(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1 | undefined
   const appId = config?.appId ?? '000000000000000000'
   const apiClient =
     config?.apiClient ??
@@ -129,6 +136,7 @@ export function apply(ctx: Context, config?: DiscordPluginConfig): void {
     dbPath,
     apiClient,
     ...(access ? { access } : {}),
+    ...(organization ? { organization } : {}),
     ...(config?.ingressId !== undefined ? { ingressId: config.ingressId } : {}),
     ...(config?.publicKeyHex !== undefined ? { publicKeyHex: config.publicKeyHex } : {}),
     ...(config?.botToken !== undefined ? { botTokenForRedaction: config.botToken } : {}),
@@ -146,6 +154,19 @@ export function apply(ctx: Context, config?: DiscordPluginConfig): void {
     }
     if (messaging) {
       disposers.push(messaging.register('endpoint', runtime.transport))
+    }
+    if (typeof ctx.inject === 'function') {
+      ctx.inject([ORGANIZATION_SERVICE_KEY], (subCtx) => {
+        const org = subCtx.get(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1
+        runtime.setOrganization(org)
+        const disposePair = org.registerPairingIngress?.('discord', runtime.ingressVerifier)
+        subCtx.effect(() => () => {
+          disposePair?.()
+          runtime.setOrganization(undefined)
+        })
+      })
+    } else if (organization?.registerPairingIngress) {
+      disposers.push(organization.registerPairingIngress('discord', runtime.ingressVerifier))
     }
   } catch (err) {
     for (const d of disposers.toReversed()) d()

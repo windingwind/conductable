@@ -21,11 +21,20 @@ import {
   type ResultV1,
 } from '@conductable/api-v1/common'
 import type { EndpointTransportV1 } from '@conductable/api-v1/messaging'
-import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type { OrganizationRegistryV1, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import { FeishuAssertionStore } from './assertions.js'
 import type { FeishuApiClient } from './client.js'
 import { FeishuNonceCache } from './crypto.js'
 import { FEISHU_OPEN_ID_RE, buildFeishuEndpointRef } from './endpoint-ref.js'
+import {
+  GENERIC_PAIRING_DM_ONLY_NOTICE,
+  GENERIC_PAIRING_FAILURE_NOTICE,
+  GENERIC_PAIRING_SUCCESS_NOTICE,
+  PairingRateLimiter,
+  parseFeishuPairingCommand,
+  scrubFeishuPairingText,
+  type PairingRateLimitOptions,
+} from './pairing.js'
 import { containsFeishuSecret, redactFeishuSecrets } from './redact.js'
 import { FeishuChannelStore } from './store.js'
 import { createFeishuTransport } from './transport.js'
@@ -94,6 +103,7 @@ export interface FeishuDecisionCallbackInput {
 /** Outcome returned by `handleInboundEvent` and `handleHttpWebhook`. */
 export type FeishuInboundOutcome =
   | { readonly kind: 'dispatched'; readonly requestId: string }
+  | { readonly kind: 'paired'; readonly requestId: string; readonly externalNotice: string }
   | { readonly kind: 'duplicate'; readonly eventId: string }
   | {
       readonly kind: 'rejected'
@@ -166,6 +176,8 @@ export interface FeishuChannelRuntimeOptions {
   readonly dbPath: string
   readonly apiClient: FeishuApiClient
   readonly access?: AccessServiceV1
+  readonly organization?: OrganizationRegistryV1
+  readonly pairingRateLimit?: PairingRateLimitOptions
   readonly ingressId?: IngressId
   /** Event intake mode: `'websocket'` (default) or `'http'` (requires both `encryptKey` and `verificationToken`). */
   readonly mode?: FeishuIntakeMode
@@ -195,6 +207,7 @@ export interface FeishuChannelRuntime {
   readonly mode: FeishuIntakeMode
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setOrganization(organization: OrganizationRegistryV1 | undefined): void
   handleInboundEvent(event: FeishuInboundEvent): Promise<FeishuInboundOutcome>
   handleHttpWebhook(input: FeishuHttpWebhookInput): Promise<FeishuInboundOutcome>
   getLastSequence(): number | undefined
@@ -247,6 +260,9 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     ttlSeconds: maxSkewSeconds,
     ...(options.maxNonceCacheEntries !== undefined ? { maxEntries: options.maxNonceCacheEntries } : {}),
   })
+  const ingressVerifier = assertions.createVerifier(ingressId)
+  const pairingLimiter = new PairingRateLimiter(clock, options.pairingRateLimit)
+  let activeOrganization: OrganizationRegistryV1 | undefined = options.organization
   const inFlight = new Set<string>()
   let disposed = false
 
@@ -319,6 +335,70 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     store.recordInboundPending(event.eventId, clock(), cursor)
 
     try {
+      const endpointRef = buildFeishuEndpointRef(options.appId, verifiedOpenId)
+
+      // Handle DM-only owner-issued `/pair <code>` before bound-participant authentication (D325).
+      if (event.kind === 'im.message.receive_v1') {
+        const rawText = extractTextFromFeishuContent(event.content, event.messageType)
+        const pairCmd = parseFeishuPairingCommand(rawText)
+        if (pairCmd) {
+          const requestId = asRequestId(`ch:fs:${event.eventId}`)
+          if (event.chatType !== 'p2p') {
+            store.clearInboundPending(clock(), cursor)
+            return {
+              kind: 'rejected',
+              code: 'FORBIDDEN',
+              externalNotice: GENERIC_PAIRING_DM_ONLY_NOTICE,
+              message: 'pairing is only allowed in a direct message',
+            }
+          }
+          if (!pairingLimiter.consume(endpointRef)) {
+            store.clearInboundPending(clock(), cursor)
+            return {
+              kind: 'rejected',
+              code: 'FORBIDDEN',
+              externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+              message: 'pairing rate limit exceeded',
+            }
+          }
+          if (pairCmd.code.length === 0 || /\s/.test(pairCmd.code)) {
+            store.clearInboundPending(clock(), cursor)
+            return {
+              kind: 'rejected',
+              code: 'INVALID',
+              externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+              message: 'pairing failed',
+            }
+          }
+          if (!activeOrganization?.redeemPairingCode) {
+            return {
+              kind: 'rejected',
+              code: 'UNAVAILABLE',
+              externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+              message: 'pairing service unavailable',
+            }
+          }
+          const pairAssertion = assertions.mint(endpointRef)
+          const redeemRes = await activeOrganization.redeemPairingCode({
+            code: pairCmd.code,
+            credential: { kind: 'channelIdentity', ingressId, assertion: pairAssertion },
+          })
+          if (!redeemRes.ok) {
+            if (!isRetryableOutcome(redeemRes.error.code)) {
+              store.clearInboundPending(clock(), cursor)
+            }
+            return {
+              kind: 'rejected',
+              code: redeemRes.error.code,
+              externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+              message: scrubFeishuPairingText(redeemRes.error.message, activeSecrets(), pairCmd.code),
+            }
+          }
+          store.recordInboundSuccess(event.eventId, requestId, clock(), cursor)
+          return { kind: 'paired', requestId, externalNotice: GENERIC_PAIRING_SUCCESS_NOTICE }
+        }
+      }
+
       if (!options.access) {
         return {
           kind: 'rejected',
@@ -328,7 +408,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
         }
       }
 
-      const endpointRef = buildFeishuEndpointRef(options.appId, verifiedOpenId)
       const assertion = assertions.mint(endpointRef)
       const authRes = await options.access.authenticate({
         kind: 'channelIdentity',
@@ -444,8 +523,11 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
   return {
     ingressId,
     mode,
-    ingressVerifier: assertions.createVerifier(ingressId),
+    ingressVerifier,
     transport,
+    setOrganization(next: OrganizationRegistryV1 | undefined): void {
+      activeOrganization = next
+    },
 
     async handleInboundEvent(event: FeishuInboundEvent): Promise<FeishuInboundOutcome> {
       if (mode === 'http') {
@@ -489,6 +571,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     dispose(): void {
       if (disposed) return
       disposed = true
+      pairingLimiter.clear()
       assertions.dispose()
       nonceCache.clear()
       options.apiClient.dispose?.()
