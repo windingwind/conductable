@@ -432,27 +432,28 @@ globalThis.fetch = async (input, init) => {
     }
   })
 
-  it('dispatcher subprocess removes the published run directory when finalCheck still finds a persistent canary hit', () => {
+  it('dispatcher subprocess scrubs tainted files on persistent E04-channels or E04-feishu canary hits, keeps minimal secret-free FAIL manifests, and preserves sibling runs', () => {
     const repoRoot = resolve(import.meta.dirname, '../..')
-    const dshHome = makeTempDir('conductable-smoke-persist-home-')
-    const workDir = makeTempDir('conductable-smoke-persist-cwd-')
-    const tgToken = `TG_PERSIST_${randomBytes(8).toString('hex')}`
 
-    writeProfileCreds(dshHome, {
+    // Case A: Persistent hit in E04-channels (extra tainted file planted on first manifest write)
+    const dshHomeA = makeTempDir('conductable-smoke-persist-ch-home-')
+    const workDirA = makeTempDir('conductable-smoke-persist-ch-cwd-')
+    const tgToken = `TG_PERSIST_${randomBytes(8).toString('hex')}`
+    writeProfileCreds(dshHomeA, {
       telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
     })
-
-    // Preload plants an extra tainted file inside the E04-channels run directory whenever writeFileSync touches manifest.json
-    const preloadPath = join(workDir, 'stub-persist-hit.mjs')
+    const preloadA = join(workDirA, 'stub-persist-ch.mjs')
     writeFileSync(
-      preloadPath,
+      preloadA,
       `import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 const origWrite = fs.writeFileSync;
+let planted = false;
 fs.writeFileSync = function (file, data, opts) {
   const res = origWrite.call(this, file, data, opts);
-  if (typeof file === 'string' && file.endsWith('E04-channels' + path.sep + path.basename(path.dirname(file)) + path.sep + 'manifest.json')) {
+  if (!planted && typeof file === 'string' && file.endsWith('E04-channels' + path.sep + path.basename(path.dirname(file)) + path.sep + 'manifest.json')) {
+    planted = true;
     origWrite.call(this, path.join(path.dirname(file), 'leaked-extra.txt'), ${JSON.stringify(tgToken)}, 'utf8');
   }
   return res;
@@ -470,26 +471,89 @@ globalThis.fetch = async (input, init) => {
 `,
       'utf8',
     )
+    symlinkSync(resolve(repoRoot, 'tests'), join(workDirA, 'tests'))
+    const siblingA = join(workDirA, 'artifacts/evidence/E04-feishu/concurrent-sibling')
+    mkdirSync(siblingA, { recursive: true })
+    writeFileSync(join(siblingA, 'manifest.json'), '{"status":"NOT_VERIFIED"}\n', 'utf8')
 
-    // Run in isolated temporary cwd (symlinking tests/) so repoRoot/artifacts/evidence is never touched
-    // and concurrent sibling runs under artifacts/evidence/E04-feishu/ survive untouched.
-    symlinkSync(resolve(repoRoot, 'tests'), join(workDir, 'tests'))
-    const siblingDir = join(workDir, 'artifacts/evidence/E04-feishu/concurrent-sibling')
-    mkdirSync(siblingDir, { recursive: true })
-    writeFileSync(join(siblingDir, 'manifest.json'), '{"status":"NOT_VERIFIED"}\n', 'utf8')
-
-    const child = spawnSync(
+    const childA = spawnSync(
       process.execPath,
-      ['--import', pathToFileURL(preloadPath).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
-      { cwd: workDir, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHome }, encoding: 'utf8' },
+      ['--import', pathToFileURL(preloadA).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
+      { cwd: workDirA, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHomeA }, encoding: 'utf8' },
     )
-    expect(child.status).toBe(1)
-    expect(child.stderr).toContain('removed tainted evidence directory')
-    expect(child.stderr).not.toContain(tgToken)
+    expect(childA.status).toBe(1)
+    expect(childA.stderr).toContain('secret leak detected')
+    expect(childA.stderr).not.toContain(tgToken)
 
-    // No tainted E04-channels run directory survives on disk, and the concurrent sibling survives untouched.
-    const chEvRoot = join(workDir, 'artifacts/evidence/E04-channels')
-    expect(existsSync(chEvRoot) ? readdirSync(chEvRoot) : []).toEqual([])
-    expect(existsSync(join(siblingDir, 'manifest.json'))).toBe(true)
+    // Minimal secret-free FAIL manifest survives for IC assembly (listSameCommitFailedRuns), tainted extra file deleted
+    const chRunsA = readdirSync(join(workDirA, 'artifacts/evidence/E04-channels'))
+    expect(chRunsA).toHaveLength(1)
+    const chDirA = join(workDirA, 'artifacts/evidence/E04-channels', chRunsA[0]!)
+    expect(readdirSync(chDirA)).toEqual(['manifest.json'])
+    const chManifestA = JSON.parse(readFileSync(join(chDirA, 'manifest.json'), 'utf8'))
+    expect(chManifestA.status).toBe('FAIL')
+    expect(chManifestA.notes).toBe('secret leak detected')
+    expect(readFileSync(join(chDirA, 'manifest.json'), 'utf8')).not.toContain(tgToken)
+    expect(readFileSync(join(siblingA, 'manifest.json'), 'utf8')).toBe('{"status":"NOT_VERIFIED"}\n')
+
+    // Case B: Persistent hit in E04-feishu (extra tainted file planted inside E04-feishu/<runId>/)
+    const dshHomeB = makeTempDir('conductable-smoke-persist-fs-home-')
+    const workDirB = makeTempDir('conductable-smoke-persist-fs-cwd-')
+    const fsSecret = `FS_PERSIST_${randomBytes(8).toString('hex')}`
+    const fsTenant = `FS_TT_${randomBytes(8).toString('hex')}`
+    writeProfileCreds(dshHomeB, {
+      feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
+    })
+    const preloadB = join(workDirB, 'stub-persist-fs.mjs')
+    writeFileSync(
+      preloadB,
+      `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+const origWrite = fs.writeFileSync;
+let planted = false;
+fs.writeFileSync = function (file, data, opts) {
+  const res = origWrite.call(this, file, data, opts);
+  if (!planted && typeof file === 'string' && file.endsWith('E04-feishu' + path.sep + path.basename(path.dirname(file)) + path.sep + 'trace.jsonl')) {
+    planted = true;
+    origWrite.call(this, path.join(path.dirname(file), 'extra.txt'), ${JSON.stringify(fsSecret)}, 'utf8');
+  }
+  return res;
+};
+syncBuiltinESMExports();
+let lastChallenge = '';
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  const body = typeof init?.body === 'string' ? init.body : '';
+  const m = body.match(/ack-[A-Za-z0-9]+/);
+  if (m) lastChallenge = m[0];
+  if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: ${JSON.stringify(fsTenant)}, expire: 7200 }), { status: 200 });
+  if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 });
+  return new Response(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_reply_1', parent_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: lastChallenge }) } }] } }), { status: 200 });
+};
+`,
+      'utf8',
+    )
+    symlinkSync(resolve(repoRoot, 'tests'), join(workDirB, 'tests'))
+    const siblingB = join(workDirB, 'artifacts/evidence/E04-feishu/concurrent-sibling')
+    mkdirSync(siblingB, { recursive: true })
+    writeFileSync(join(siblingB, 'manifest.json'), '{"status":"NOT_VERIFIED"}\n', 'utf8')
+
+    const childB = spawnSync(
+      process.execPath,
+      ['--import', pathToFileURL(preloadB).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
+      { cwd: workDirB, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHomeB }, encoding: 'utf8' },
+    )
+    expect(childB.status).toBe(1)
+    expect(childB.stderr).not.toContain(fsSecret)
+    const fsRunsB = readdirSync(join(workDirB, 'artifacts/evidence/E04-feishu')).filter((d) => d !== 'concurrent-sibling')
+    expect(fsRunsB).toHaveLength(1)
+    const fsDirB = join(workDirB, 'artifacts/evidence/E04-feishu', fsRunsB[0]!)
+    expect(readdirSync(fsDirB)).toEqual(['manifest.json'])
+    const fsManifestB = JSON.parse(readFileSync(join(fsDirB, 'manifest.json'), 'utf8'))
+    expect(fsManifestB.status).toBe('FAIL')
+    expect(fsManifestB.notes).toBe('secret leak detected')
+    expect(readFileSync(join(fsDirB, 'manifest.json'), 'utf8')).not.toContain(fsSecret)
+    expect(readFileSync(join(siblingB, 'manifest.json'), 'utf8')).toBe('{"status":"NOT_VERIFIED"}\n')
   })
 })

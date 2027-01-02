@@ -14,7 +14,7 @@
  *   `NOT_VERIFIED` on connectivity success (or `FAIL` on any platform/canary failure) until full
  *   adapter-routed two-human E04 / card-callback / group-impersonation acceptance is executed.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { writeEvidence } from '../../scripts/lib/evidence.mjs'
 import { parseChannelEndpointRef } from '../../packages/api-v1/lib/organization/index.js'
@@ -457,7 +457,7 @@ export async function runChannelsLiveSmoke(options = {}) {
   let finalFs = fsPayload
   const scan = scanEvidenceForSecrets([chPayload, fsPayload], [chDir.dir, fsDir.dir], secretBag)
   if (!scan.clean) {
-    const safeReason = `canary scan failed (${scan.hitCount} secret hit(s))`
+    const safeReason = 'secret leak detected'
     // Replace tainted payloads and disk artifacts completely with minimal safe failure records.
     finalCh = {
       status: 'FAIL',
@@ -484,7 +484,27 @@ export async function runChannelsLiveSmoke(options = {}) {
     writeRowArtifacts('E04-feishu', runId, finalFs, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, true)
     const rescan = scanEvidenceForSecrets([finalCh, finalFs], [chDir.dir, fsDir.dir], secretBag)
     if (!rescan.clean) {
-      throw new Error('canary scrub failed to clean emitted artifacts')
+      // Wipe all tainted files in the current run directories only, then keep minimal secret-free FAIL manifests.
+      rmSync(chDir.dir, { recursive: true, force: true })
+      rmSync(fsDir.dir, { recursive: true, force: true })
+      if (options.evidenceRoot) {
+        if (writeChannelsManifest) {
+          mkdirSync(chDir.dir, { recursive: true })
+          writeFileSync(join(chDir.dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: 'E04-channels', runId, mode: 'real', ...finalCh, trace: [] }, null, 2) + '\n', 'utf8')
+        }
+        mkdirSync(fsDir.dir, { recursive: true })
+        writeFileSync(join(fsDir.dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: 'E04-feishu', runId, mode: 'real', ...finalFs, trace: [] }, null, 2) + '\n', 'utf8')
+      } else {
+        writeEvidence({ requirement: 'R06', test: 'E04-feishu', runId, mode: 'real', ...finalFs, trace: [] })
+      }
+      lastRunSecrets = secretBag
+      return {
+        runId,
+        channels: { ...finalCh, runId, trace: [] },
+        feishu: { ...finalFs, runId, trace: [] },
+        cliResult: { ...finalCh, runId, exitStatus: 'FAIL', trace: [] },
+        dirs: [chDir.dir, fsDir.dir],
+      }
     }
   }
 

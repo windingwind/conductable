@@ -36,7 +36,8 @@ if (!declared) {
   process.exit(2)
 }
 const { outcome, exitStatus, driver } = await runTarget(target, declared)
-const { dir } = writeEvidence({ ...outcome, ...declared, mode: 'real' })
+const runId = outcome.runId ?? new Date().toISOString().replace(/[:.]/g, '-')
+const { dir } = writeEvidence({ ...outcome, ...declared, runId, mode: 'real' })
 let finalStatus =
   exitStatus && SEVERITY[exitStatus] > SEVERITY[outcome.status] ? exitStatus : outcome.status
 if (typeof driver?.postWriteVerify === 'function') {
@@ -45,19 +46,32 @@ if (typeof driver?.postWriteVerify === 'function') {
     // Replace the published manifest with a minimal safe failure record (never spreading tainted outcome).
     writeEvidence({
       ...declared,
-      ...(outcome.runId ? { runId: outcome.runId } : {}),
+      runId,
       mode: 'real',
       status: 'FAIL',
       expected: null,
       actual: { canaryScanClean: false, redactedOnCanaryHit: true },
       trace: [],
       sideEffects: null,
-      notes: verified.reason ?? 'post-write verification failed',
+      notes: 'secret leak detected',
     })
     const finalVerified = await driver.postWriteVerify(dir, { finalCheck: true })
     if (finalVerified && finalVerified.ok === false) {
+      // Remove all tainted files in the run directory, then retain only a minimal secret-free FAIL manifest
+      // so IC assembly (listSameCommitFailedRuns) still observes the failure.
       rmSync(dir, { recursive: true, force: true })
-      console.error(`[smoke:${target}] FAIL (exit=FAIL): final post-write verification failed; removed tainted evidence directory.`)
+      writeEvidence({
+        ...declared,
+        runId,
+        mode: 'real',
+        status: 'FAIL',
+        expected: null,
+        actual: { canaryScanClean: false, redactedOnCanaryHit: true },
+        trace: [],
+        sideEffects: null,
+        notes: 'secret leak detected',
+      })
+      console.error(`[smoke:${target}] FAIL (exit=FAIL): secret leak detected; scrubbed run directory and kept minimal FAIL manifest. Evidence: ${dir}`)
       process.exit(EXIT_CODES.FAIL)
     }
     finalStatus = 'FAIL'
