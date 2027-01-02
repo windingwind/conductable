@@ -23,37 +23,59 @@ export const E07_FROZEN_RC_PKG_NAME = '@conductable/e07-frozen-rc-consumer'
 /** Cordis plugin ID declared by `@conductable/e07-frozen-rc-consumer`. */
 export const E07_FROZEN_RC_PLUGIN_ID = 'conductable-e07-frozen-rc-consumer'
 
-const EXPECTED_CONTRACT_KEYS = [
-  'conductableAccessV1',
-  'conductableSessionV1',
-  'conductableOrganizationV1',
-  'conductableMessagingV1',
-  'conductableCoordinationV1',
-]
+/**
+ * Exact deterministic output contract produced by `fixtures/legacy-plugins/rc-consumer/src/consumer.ts`
+ * against `@conductable/api-v1` v1. Shared by both the packed wrapper and `readFrozenRcActivationReport`.
+ */
+export const EXPECTED_COMP01_CONSUMER_OUTPUT = Object.freeze({
+  major: 1,
+  accessApiVersion: '1.0.0',
+  keys: Object.freeze([
+    'conductableAccessV1',
+    'conductableSessionV1',
+    'conductableOrganizationV1',
+    'conductableMessagingV1',
+    'conductableCoordinationV1',
+  ]),
+  rangeOk: true,
+  rangeDenied: false,
+  digest: 'sha256:43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777',
+  sessionId: 'sess_v1_OTpkc2g6bG9jYWw6bmF0aXZlLTE',
+  acceptedOk: true,
+  unsupportedErrorValid: true,
+})
 
 function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex')
 }
 
 /**
- * Validates the exact COMP-01 output contract produced by `fixtures/legacy-plugins/rc-consumer/src/consumer.ts`.
- * Rejects missing, malformed, or contradictory fields instead of accepting any truthy JSON object.
+ * Validates that `output` exactly matches every emitted field of `expected`
+ * (`EXPECTED_COMP01_CONSUMER_OUTPUT` by default), rejecting missing, extra, or drifted fields
+ * including `accessApiVersion`, `digest`, and `sessionId`.
  * @param {unknown} output
+ * @param {Readonly<Record<string, unknown>>} [expected]
  * @returns {boolean}
  */
-export function isValidComp01ConsumerOutput(output) {
+export function isValidComp01ConsumerOutput(output, expected = EXPECTED_COMP01_CONSUMER_OUTPUT) {
   if (!output || typeof output !== 'object' || Array.isArray(output)) return false
   const obj = /** @type {Record<string, unknown>} */ (output)
-  if (obj.major !== 1) return false
-  if (obj.rangeOk !== true) return false
-  if (obj.rangeDenied !== false) return false
-  if (obj.acceptedOk !== true) return false
-  if (obj.unsupportedErrorValid !== true) return false
-  if (typeof obj.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(obj.digest)) return false
-  if (typeof obj.sessionId !== 'string' || obj.sessionId.trim().length === 0) return false
-  if (!Array.isArray(obj.keys) || obj.keys.length !== EXPECTED_CONTRACT_KEYS.length) return false
-  for (let i = 0; i < EXPECTED_CONTRACT_KEYS.length; i += 1) {
-    if (obj.keys[i] !== EXPECTED_CONTRACT_KEYS[i]) return false
+  const exp = /** @type {Record<string, unknown>} */ (expected)
+  const expectedKeys = Object.keys(exp)
+  const actualKeys = Object.keys(obj)
+  if (actualKeys.length !== expectedKeys.length) return false
+  for (const key of expectedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) return false
+    const expVal = exp[key]
+    const actVal = obj[key]
+    if (Array.isArray(expVal)) {
+      if (!Array.isArray(actVal) || actVal.length !== expVal.length) return false
+      for (let i = 0; i < expVal.length; i += 1) {
+        if (actVal[i] !== expVal[i]) return false
+      }
+    } else if (actVal !== expVal) {
+      return false
+    }
   }
   return true
 }
@@ -149,15 +171,8 @@ export function createFrozenRcPluginTarball({
     'import { dirname, join } from "node:path";',
     'import { fileURLToPath } from "node:url";',
     `export const name = ${JSON.stringify(E07_FROZEN_RC_PLUGIN_ID)};`,
-    'const EXPECTED_KEYS = ["conductableAccessV1","conductableSessionV1","conductableOrganizationV1","conductableMessagingV1","conductableCoordinationV1"];',
-    'function isValidComp01(out) {',
-    '  if (!out || typeof out !== "object" || Array.isArray(out)) return false;',
-    '  if (out.major !== 1 || out.rangeOk !== true || out.rangeDenied !== false || out.acceptedOk !== true || out.unsupportedErrorValid !== true) return false;',
-    '  if (typeof out.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(out.digest)) return false;',
-    '  if (typeof out.sessionId !== "string" || out.sessionId.trim().length === 0) return false;',
-    '  if (!Array.isArray(out.keys) || out.keys.length !== EXPECTED_KEYS.length) return false;',
-    '  return EXPECTED_KEYS.every((k, i) => out.keys[i] === k);',
-    '}',
+    `const EXPECTED_COMP01_CONSUMER_OUTPUT = ${JSON.stringify(EXPECTED_COMP01_CONSUMER_OUTPUT)};`,
+    isValidComp01ConsumerOutput.toString(),
     'function resolveProfileApiV1Dir(profileDir) {',
     '  const bundlePkgPath = join(profileDir, "node_modules", "@conductable", "bundle", "package.json");',
     '  const bundleReq = createRequire(bundlePkgPath);',
@@ -192,7 +207,7 @@ export function createFrozenRcPluginTarball({
     '    writeFileSync(stagedConsumer, consumerBytes);',
     '    const stdout = execFileSync(process.execPath, [stagedConsumer], { cwd: stageDir, encoding: "utf8", timeout: 15_000 });',
     '    consumerOutput = JSON.parse(stdout);',
-    '    ok = isValidComp01(consumerOutput);',
+    '    ok = isValidComp01ConsumerOutput(consumerOutput, EXPECTED_COMP01_CONSUMER_OUTPUT);',
     '  } catch {',
     '    ok = false;',
     '  } finally {',

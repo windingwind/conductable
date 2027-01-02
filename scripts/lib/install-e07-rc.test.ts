@@ -3,14 +3,17 @@
  * retained frozen-dir verification (zero build step), byte-for-byte user patch/config digest
  * verification, and live RC consumer activation report + COMP-01 contract validation.
  */
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   E07_FROZEN_RC_PKG_NAME,
   E07_FROZEN_RC_PLUGIN_ID,
+  EXPECTED_COMP01_CONSUMER_OUTPUT,
   createFrozenRcPluginTarball,
   isValidComp01ConsumerOutput,
   prepareComp01FrozenConsumer,
@@ -26,23 +29,10 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-function validComp01Output() {
+function validComp01Output(): Record<string, unknown> {
   return {
-    major: 1,
-    accessApiVersion: '1.0.0',
-    keys: [
-      'conductableAccessV1',
-      'conductableSessionV1',
-      'conductableOrganizationV1',
-      'conductableMessagingV1',
-      'conductableCoordinationV1',
-    ],
-    rangeOk: true,
-    rangeDenied: false,
-    digest: `sha256:${'f'.repeat(64)}`,
-    sessionId: 'dsh:local:native-1',
-    acceptedOk: true,
-    unsupportedErrorValid: true,
+    ...EXPECTED_COMP01_CONSUMER_OUTPUT,
+    keys: [...EXPECTED_COMP01_CONSUMER_OUTPUT.keys],
   }
 }
 
@@ -288,25 +278,40 @@ describe('readFrozenRcActivationReport and COMP-01 contract validation', () => {
       }),
     ).toMatchObject({ ok: false, reason: 'api-v1-version-mismatch' })
 
-    // Contradictory COMP-01 output (major:2, rangeOk:false, rangeDenied:true, acceptedOk:false, unsupportedErrorValid:false)
-    const contradictory = { major: 2, rangeOk: false, rangeDenied: true, acceptedOk: false, unsupportedErrorValid: false }
-    expect(isValidComp01ConsumerOutput(contradictory)).toBe(false)
-    expect(isValidComp01ConsumerOutput({ ok: true })).toBe(false)
-    writeFileSync(
-      reportPath,
-      JSON.stringify({ nonce: 'n1', ok: true, consumerSha256: goodHash, apiV1Version: '0.0.1', consumerOutput: contradictory }),
-    )
-    expect(
-      readFrozenRcActivationReport({
+    // Single-field negative controls: mutate one field at a time on an otherwise valid COMP-01 output.
+    const missingAccessApi = validComp01Output()
+    delete missingAccessApi.accessApiVersion
+    const singleFieldCases: readonly { label: string; output: Record<string, unknown> }[] = [
+      { label: 'wrong accessApiVersion', output: { ...validComp01Output(), accessApiVersion: '2.0.0' } },
+      { label: 'missing accessApiVersion', output: missingAccessApi },
+      { label: 'wrong digest', output: { ...validComp01Output(), digest: `sha256:${'0'.repeat(64)}` } },
+      { label: 'wrong sessionId', output: { ...validComp01Output(), sessionId: 'wrong' } },
+      { label: 'wrong major', output: { ...validComp01Output(), major: 2 } },
+      { label: 'wrong rangeOk', output: { ...validComp01Output(), rangeOk: false } },
+      { label: 'wrong rangeDenied', output: { ...validComp01Output(), rangeDenied: true } },
+      { label: 'wrong acceptedOk', output: { ...validComp01Output(), acceptedOk: false } },
+      { label: 'wrong unsupportedErrorValid', output: { ...validComp01Output(), unsupportedErrorValid: false } },
+      { label: 'extra field', output: { ...validComp01Output(), unexpected: true } },
+    ]
+    for (const tc of singleFieldCases) {
+      expect(isValidComp01ConsumerOutput(tc.output), tc.label).toBe(false)
+      writeFileSync(
         reportPath,
-        expectedNonce: 'n1',
-        expectedConsumerSha256: goodHash,
-        expectedApiV1Version: '0.0.1',
-        workDir,
-      }),
-    ).toMatchObject({ ok: false, reason: 'invalid-consumer-output' })
+        JSON.stringify({ nonce: 'n1', ok: true, consumerSha256: goodHash, apiV1Version: '0.0.1', consumerOutput: tc.output }),
+      )
+      expect(
+        readFrozenRcActivationReport({
+          reportPath,
+          expectedNonce: 'n1',
+          expectedConsumerSha256: goodHash,
+          expectedApiV1Version: '0.0.1',
+          workDir,
+        }),
+        tc.label,
+      ).toMatchObject({ ok: false, reason: 'invalid-consumer-output' })
+    }
 
-    // Valid report with upgraded 0.0.1 API and full COMP-01 contract output
+    // Valid report with upgraded 0.0.1 API and exact COMP-01 contract output
     writeFileSync(
       reportPath,
       JSON.stringify({ nonce: 'n1', ok: true, consumerSha256: goodHash, apiV1Version: '0.0.1', consumerOutput: validComp01Output() }),
@@ -325,5 +330,78 @@ describe('readFrozenRcActivationReport and COMP-01 contract validation', () => {
       consumerSha256: goodHash,
       apiV1Version: '0.0.1',
     })
+  })
+
+  it('packed wrapper apply() rejects single-field COMP-01 drift (accessApiVersion, digest, sessionId) and accepts exact baseline output', async () => {
+    const workDir = makeTempDir('e07-wrapper-apply-')
+    const profileDir = join(workDir, 'profile')
+    const bundleDir = join(profileDir, 'node_modules', '@conductable', 'bundle')
+    const sessionDir = join(profileDir, 'node_modules', '@conductable', 'session')
+    const apiDir = join(profileDir, 'node_modules', '@conductable', 'api-v1')
+    mkdirSync(bundleDir, { recursive: true })
+    mkdirSync(sessionDir, { recursive: true })
+    mkdirSync(apiDir, { recursive: true })
+    writeFileSync(join(bundleDir, 'package.json'), JSON.stringify({ name: '@conductable/bundle', version: '0.0.1' }))
+    writeFileSync(join(sessionDir, 'package.json'), JSON.stringify({ name: '@conductable/session', version: '0.0.1' }))
+    writeFileSync(join(apiDir, 'package.json'), JSON.stringify({ name: '@conductable/api-v1', version: '0.0.1' }))
+
+    const runWrapperCase = async (name: string, emitted: Record<string, unknown>, expectOk: boolean) => {
+      const caseDir = join(workDir, name)
+      mkdirSync(caseDir, { recursive: true })
+      const consumerSrc = `console.log(JSON.stringify(${JSON.stringify(emitted)}));\n`
+      const consumerPath = join(caseDir, 'consumer.js')
+      writeFileSync(consumerPath, consumerSrc, 'utf8')
+      const consumerSha = createHash('sha256').update(consumerSrc).digest('hex')
+      const tgzPath = join(caseDir, 'pkg.tgz')
+      createFrozenRcPluginTarball({
+        destTarball: tgzPath,
+        scratchDir: caseDir,
+        compiledConsumerPath: consumerPath,
+        expectedConsumerSha256: consumerSha,
+        baselineId: 'test',
+        isRealFrozenRc: false,
+      })
+      const extractDir = join(caseDir, 'extracted')
+      mkdirSync(extractDir, { recursive: true })
+      execFileSync('tar', ['-xzf', tgzPath, '-C', extractDir])
+      const mod = (await import(pathToFileURL(join(extractDir, 'package', 'lib', 'index.js')).href)) as {
+        apply: () => void
+      }
+      const reportPath = join(caseDir, 'report.json')
+      const prevOut = process.env.CONDUCTABLE_E07_RC_PROBE_OUT
+      const prevNonce = process.env.CONDUCTABLE_E07_RC_PROBE_NONCE
+      const prevProfile = process.env.CONDUCTABLE_E07_RC_PROFILE_DIR
+      try {
+        process.env.CONDUCTABLE_E07_RC_PROBE_OUT = reportPath
+        process.env.CONDUCTABLE_E07_RC_PROBE_NONCE = `nonce-${name}`
+        process.env.CONDUCTABLE_E07_RC_PROFILE_DIR = profileDir
+        mod.apply()
+      } finally {
+        if (prevOut === undefined) delete process.env.CONDUCTABLE_E07_RC_PROBE_OUT
+        else process.env.CONDUCTABLE_E07_RC_PROBE_OUT = prevOut
+        if (prevNonce === undefined) delete process.env.CONDUCTABLE_E07_RC_PROBE_NONCE
+        else process.env.CONDUCTABLE_E07_RC_PROBE_NONCE = prevNonce
+        if (prevProfile === undefined) delete process.env.CONDUCTABLE_E07_RC_PROFILE_DIR
+        else process.env.CONDUCTABLE_E07_RC_PROFILE_DIR = prevProfile
+      }
+      const rawReport = JSON.parse(readFileSync(reportPath, 'utf8')) as { ok: boolean }
+      expect(rawReport.ok, `wrapper ok (${name})`).toBe(expectOk)
+      const verdict = readFrozenRcActivationReport({
+        reportPath,
+        expectedNonce: `nonce-${name}`,
+        expectedConsumerSha256: consumerSha,
+        expectedApiV1Version: '0.0.1',
+        workDir,
+      })
+      expect(verdict.ok, name).toBe(expectOk)
+    }
+
+    const missingAccessApi = validComp01Output()
+    delete missingAccessApi.accessApiVersion
+    await runWrapperCase('exact-ok', validComp01Output(), true)
+    await runWrapperCase('bad-access-version', { ...validComp01Output(), accessApiVersion: '2.0.0' }, false)
+    await runWrapperCase('missing-access-version', missingAccessApi, false)
+    await runWrapperCase('bad-digest', { ...validComp01Output(), digest: `sha256:${'0'.repeat(64)}` }, false)
+    await runWrapperCase('bad-session-id', { ...validComp01Output(), sessionId: 'wrong' }, false)
   })
 })
