@@ -27,6 +27,95 @@ import { renderEvidenceIndex, scanEvidenceDir } from '../evidence-index/index.mj
 import { findHostSkippedReason } from '../merge-pr/batch.mjs'
 
 const EXEC_TIMEOUT_MS = 30_000
+const PNPM_PACKAGE_MANAGER_RE = /^pnpm@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+.*)?$/
+const PNPM_USER_AGENT_RE = /\bpnpm\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/
+
+/**
+ * Reads the pinned `pnpm` version from `<repoRoot>/package.json`'s `packageManager` field.
+ * Returns `null` when `package.json` is absent or does not pin a `pnpm@<ver>` packageManager.
+ * @param {string} repoRoot
+ * @returns {string | null}
+ */
+export function readPinnedPnpmVersion(repoRoot) {
+  const pkgPath = join(repoRoot, 'package.json')
+  if (!existsSync(pkgPath)) return null
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+    const pm = typeof pkg?.packageManager === 'string' ? pkg.packageManager.trim() : ''
+    const match = PNPM_PACKAGE_MANAGER_RE.exec(pm)
+    return match?.[1] ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Verifies that the active `pnpm` version matches `<repoRoot>/package.json`'s `packageManager`.
+ * Refuses to run when invoked under a mismatched `npm_config_user_agent` (`pnpm/<ver>`) or when
+ * bare `pnpm --version` on `PATH` differs from `packageManager` (preventing false `COMP-01`
+ * failures from bare `pnpm 9.x` instead of `corepack pnpm@11.x`).
+ * @param {{
+ *   repoRoot: string,
+ *   env?: NodeJS.ProcessEnv | Record<string, string | undefined>,
+ *   execVersionFn?: (cmd: string, args: string[]) => string | null,
+ * }} opts
+ * @returns {{ ok: boolean, expected: string | null, actual: string | null, source: string, message?: string }}
+ */
+export function checkPinnedPnpmVersion({
+  repoRoot,
+  env = process.env,
+  execVersionFn,
+}) {
+  const expected = readPinnedPnpmVersion(repoRoot)
+  if (!expected) {
+    return { ok: true, expected: null, actual: null, source: 'unpinned' }
+  }
+
+  const ua = typeof env?.npm_config_user_agent === 'string' ? env.npm_config_user_agent : ''
+  const uaMatch = PNPM_USER_AGENT_RE.exec(ua)
+  if (uaMatch?.[1]) {
+    const actual = uaMatch[1]
+    if (actual === expected) {
+      return { ok: true, expected, actual, source: 'npm_config_user_agent' }
+    }
+    return {
+      ok: false,
+      expected,
+      actual,
+      source: 'npm_config_user_agent',
+      message: `refusing to run tools/ic-build: invoking pnpm ${actual} (npm_config_user_agent) differs from package.json packageManager pnpm@${expected}; re-run with \`corepack pnpm\``,
+    }
+  }
+
+  const runVersion =
+    execVersionFn ??
+    ((cmd, args) => {
+      try {
+        return execFileSync(cmd, args, {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: EXEC_TIMEOUT_MS,
+          env: /** @type {NodeJS.ProcessEnv} */ (env),
+        }).trim()
+      } catch {
+        return null
+      }
+    })
+
+  const rawActual = runVersion('pnpm', ['--version'])
+  const actual = typeof rawActual === 'string' && rawActual.trim().length > 0 ? rawActual.trim() : null
+  if (actual === expected) {
+    return { ok: true, expected, actual, source: 'PATH' }
+  }
+  return {
+    ok: false,
+    expected,
+    actual,
+    source: 'PATH',
+    message: `refusing to run tools/ic-build: active pnpm on PATH (${actual ?? 'unavailable'}) differs from package.json packageManager pnpm@${expected}; re-run via \`corepack pnpm exec node tools/ic-build/cli.mjs ...\` or enable corepack shims`,
+  }
+}
 export const REAL_MODES = ['real', 'real-l3']
 export const DETERMINISTIC_MODES = ['deterministic']
 export const RECOVERY_MODES = ['scripted', 'real', 'real-l3']
@@ -1624,6 +1713,22 @@ export function runIcBuild(options = {}) {
   const outDir = resolve(options.outDir ?? join(repoRoot, isW2 ? 'artifacts/tmp/ic-w2' : 'artifacts/tmp/ic'))
   const evidenceDir = resolve(options.evidenceDir ?? join(repoRoot, 'artifacts/evidence'))
   const icBranch = `${isW2 ? 'ic/w2-' : 'ic/m2-'}${dateStamp}`
+
+  const pnpmCheck = checkPinnedPnpmVersion({
+    repoRoot,
+    env: options.pnpmEnv ?? process.env,
+    execVersionFn: options.execPnpmVersion,
+  })
+  if (!pnpmCheck.ok) {
+    return {
+      ok: false,
+      dryRun,
+      icBranch,
+      mainSha: null,
+      integrationSha: null,
+      message: pnpmCheck.message ?? 'refusing IC assembly: pnpm version mismatch',
+    }
+  }
 
   const adapter = options.adapter ?? createLiveIcAdapter({ repo, repoRoot })
   try {

@@ -9,7 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
-import { collectAcceptedCandidateShas, createLiveIcAdapter, generateM2Evidence, runIcBuild } from './index.mjs'
+import { checkPinnedPnpmVersion, collectAcceptedCandidateShas, createLiveIcAdapter, generateM2Evidence, runIcBuild } from './index.mjs'
 import { generateW2Evidence, runW2IcBuild } from './w2.mjs'
 
 /** @param {readonly string[]} argv */
@@ -108,6 +108,11 @@ function assertSafeDryRunPath(targetPath, repoRoot) {
 try {
   const opts = parseArgs(process.argv.slice(2))
   const repoRoot = process.cwd()
+  const pnpmCheck = checkPinnedPnpmVersion({ repoRoot })
+  if (!pnpmCheck.ok) {
+    process.stderr.write(`${pnpmCheck.message}\n`)
+    process.exit(1)
+  }
   if (opts.dryRun && opts.outDir) {
     assertSafeDryRunPath(opts.outDir, repoRoot)
   }
