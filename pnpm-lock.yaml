@@ -76,6 +76,9 @@ importers:
       '@conductable/channel-discord':
         specifier: workspace:^
         version: link:../channel-discord
+      '@conductable/channel-feishu':
+        specifier: workspace:^
+        version: link:../channel-feishu
       '@conductable/channel-telegram':
         specifier: workspace:^
         version: link:../channel-telegram
@@ -108,6 +111,16 @@ importers:
         version: link:../ui
 
   packages/channel-discord:
+    dependencies:
+      '@conductable/api-v1':
+        specifier: workspace:^
+        version: link:../api-v1
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: 4.3.1-alpha.1
+        version: 4.3.1-alpha.1
+
+  packages/channel-feishu:
     dependencies:
       '@conductable/api-v1':
         specifier: workspace:^

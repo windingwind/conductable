@@ -1,0 +1,4 @@
+# Standalone install layer for @conductable/channel-feishu.
+- insert:
+    - id: conductable-channel-feishu
+      name: '@conductable/channel-feishu'

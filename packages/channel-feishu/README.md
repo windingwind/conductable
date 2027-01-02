@@ -1,0 +1,11 @@
+# `@conductable/channel-feishu`
+
+Feishu / Lark human channel adapter plugin for conductable (`R06`, `AUTH-02`, `E04-feishu`; ADR-0013 Amendment A, owner decision D315).
+
+## Responsibilities
+
+- **Single adapter for Feishu & Lark**: serves `open.feishu.cn` (`domain: 'feishu'`, default) and `open.larksuite.com` (`domain: 'lark'`) with allowlisted official API origins.
+- **Ingress (`IngressVerifierV1`)**: registers a single-use, memory-only `channelIdentity` assertion verifier on `conductableAccessV1`, scoped strictly to canonical `feishu:<appId>:<openId>` endpoint references (`ou_*` only; `oc_*` chat IDs, `om_*` message IDs, and `on_*` union IDs are rejected).
+- **Event intake (`FeishuInboundSource`)**: defaults to `'websocket'` mode; optional `'http'` webhook mode mandates both `Encrypt Key` and `Verification Token`, enforcing encrypted envelopes, constant-time `X-Lark-Signature` checks, `±300s` timestamp freshness, full-window fail-closed nonce replay protection, AES-256-CBC decryption, and constant-time Verification Token validation. `apply()` wires any configured `inboundSource` (`FeishuInboundSource`, e.g. `FakeFeishuInboundSource` in deterministic tests or a live WebSocket/HTTP connector once provisioned) to the runtime and disposes it cleanly on plugin unload.
+- **Credentials**: `appSecret`, `verificationToken`, and `encryptKey` are supplied via profile-local plugin configuration (mode `0600` under the isolated DSH profile, matching `@conductable/channel-telegram` and `@conductable/channel-discord`; never read from `process.env` or committed config). `tenant_access_token` is held exclusively in memory, proactively refreshed before expiry, and cleared on `dispose()`.
+- **Delivery (`EndpointTransportV1`)**: registers `id: 'feishu'` on `conductableMessagingV1`, validating `<appId>:<openId>` on `EndpointAddressV1.accountId` before I/O or reconciliation, reusing persisted `delivered` and `in_doubt` outcomes without blind resends, enforcing `Retry-After` deadlines on `FS_RATE_LIMIT`, persisting `(delivery_id, endpoint_ref)` correlations and monotonic cursor watermarks in profile-scoped SQLite (`ADR-0005`), and scrubbing all four secrets (`appSecret`, `verificationToken`, `encryptKey`, `tenantAccessToken`) from errors, receipts, forwarded payloads, and SQLite rows.
