@@ -2,7 +2,12 @@
  * Contract tests for Wave-2 third-party extension examples (`examples/provider`, `examples/policy`,
  * `examples/custom-client`; R06, R07, EXT-01, EXT-02, COMP-03, ADR-0009).
  */
-import { describe, expect, it } from 'vitest'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { afterAll, describe, expect, it } from 'vitest'
+import { writeEvidence } from '../../scripts/lib/evidence.mjs'
+import { parseAndValidateManifest } from '../../tools/evidence-index/index.mjs'
 import {
   asIsoTimestamp,
   asRequestId,
@@ -43,6 +48,100 @@ import {
   type RemoteCommandPayloadV1,
   type RemoteSurfaceTransportV1,
 } from '../../examples/custom-client/src/index.js'
+import {
+  createUiRemoteSurface,
+  UI_REMOTE_API_VERSION,
+  type UiProjectionSnapshotV1,
+} from '../../packages/ui/src/index.js'
+
+const REPO_ROOT = resolve(import.meta.dirname, '../..')
+const EXAMPLES_CONTRACT_CMD = 'corepack pnpm test:contract'
+
+function detectGitDirty(): boolean {
+  try {
+    const out = execFileSync('git', ['status', '--porcelain'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return out.trim().length > 0
+  } catch {
+    return true
+  }
+}
+
+function readPkgVersion(relPath: string): string {
+  const pkg = JSON.parse(readFileSync(join(REPO_ROOT, relPath), 'utf8')) as { version?: string }
+  return pkg.version ?? 'unknown'
+}
+
+function checkZeroCoreImports(): boolean {
+  for (const rel of [
+    'examples/provider/package.json',
+    'examples/policy/package.json',
+    'examples/custom-client/package.json',
+  ]) {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, rel), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+    const deps = Object.keys(pkg.dependencies ?? {})
+    if (deps.some((d) => d.startsWith('@conductable/') && d !== '@conductable/api-v1')) {
+      return false
+    }
+  }
+  return true
+}
+
+const ext01State = {
+  externalProviderVerified: false,
+  externalPolicyVerified: false,
+  zeroCoreImports: false,
+}
+
+const ext02State = {
+  customClientVerified: false,
+  uiProjectionVerified: false,
+  unauthorizedRejected: false,
+}
+
+function emitExtManifest(testId: 'EXT-01' | 'EXT-02', actual: Record<string, unknown>, passed: boolean, notes: string) {
+  const versions = {
+    node: process.versions.node,
+    cordis: readPkgVersion('node_modules/@deepseek-ai/cordis/package.json'),
+    apiV1: readPkgVersion('packages/api-v1/package.json'),
+  }
+  const payload = {
+    requirement: testId === 'EXT-01' ? 'R07' : 'R06',
+    test: testId,
+    status: passed ? ('PASS' as const) : ('FAIL' as const),
+    mode: 'deterministic' as const,
+    versions,
+    command: EXAMPLES_CONTRACT_CMD,
+    expected:
+      testId === 'EXT-01'
+        ? { externalProviderVerified: true, externalPolicyVerified: true, zeroCoreImports: true }
+        : { customClientVerified: true, uiProjectionVerified: true, unauthorizedRejected: true },
+    actual,
+    notes,
+  }
+  const { dir } = writeEvidence(payload)
+  // Attach gitDirty attestation cleanly so Wave-2 generator accepts the manifest even before M2 forward-sync
+  const manifestPath = join(dir, 'manifest.json')
+  const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+  if (typeof parsed['gitDirty'] !== 'boolean') {
+    parsed['gitDirty'] = detectGitDirty()
+    writeFileSync(manifestPath, JSON.stringify(parsed, null, 2) + '\n')
+  }
+  const runId = dir.split(/[\\/]/).pop() ?? 'unknown'
+  const check = parseAndValidateManifest(readFileSync(manifestPath, 'utf8'), {
+    testId,
+    runId,
+    relPath: `artifacts/evidence/${testId}/${runId}/manifest.json`,
+  })
+  if (check.violations.length > 0) {
+    throw new Error(`${testId} manifest validation failed: ${check.violations.join('; ')}`)
+  }
+}
 
 /** Minimal contract-compliant `SessionRegistryV1` harness enforcing `apiRange` and duplicate checks. */
 function createContractSessionRegistry(apiVersion = '1.0.0'): {
@@ -267,6 +366,7 @@ describe('EXT-01 / COMP-03: @conductable/example-provider', () => {
         decision: { action: 'approve' },
       }),
     ).rejects.toMatchObject({ code: 'UNAVAILABLE' })
+    ext01State.externalProviderVerified = true
   })
 
   it('uses canonical makeSessionRef, rejects cross-provider/mismatched refs, keeps restored IDs distinct, and paginates discover/history (Majors 1, 4)', async () => {
@@ -402,6 +502,9 @@ describe('EXT-01 / COMP-03: @conductable/example-policy', () => {
     // Unload disposes registration cleanly
     for (const fn of disposeHandlers) fn()
     expect(active.size).toBe(0)
+    ext01State.externalPolicyVerified = true
+    ext01State.zeroCoreImports = checkZeroCoreImports()
+    expect(ext01State.zeroCoreImports).toBe(true)
   })
 })
 
@@ -494,5 +597,79 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
     fixture.setServerApiVersion('1.0.0')
     expect((await client.connect()).ok).toBe(true)
     expect((await client.queryState('/decisions')).ok).toBe(true)
+    ext02State.unauthorizedRejected = true
   })
+
+  it('connects ExampleCustomClient to @conductable/ui authorized remote surface and reads UI projection', async () => {
+    const surface = createUiRemoteSurface({
+      authenticateToken(token) {
+        return token === 'tok-alice' ? { principalId: 'human:alice', mode: 'organization' } : null
+      },
+      getProjection(principal): UiProjectionSnapshotV1 {
+        return {
+          apiVersion: UI_REMOTE_API_VERSION,
+          mode: principal.mode,
+          principalId: principal.principalId,
+          sessions: [],
+          organization: {
+            mode: principal.mode,
+            activeTemplateId: 'team-two-level-conductor',
+            participantCount: 4,
+            userOverridesPreserved: true,
+          },
+          decisions: [],
+        }
+      },
+    })
+    const client = new ExampleCustomClient({ transport: surface, authToken: 'tok-alice' })
+    expect((await client.connect()).ok).toBe(true)
+    const proj = await client.queryState<UiProjectionSnapshotV1>('/ui/projection')
+    expect(proj.ok).toBe(true)
+    if (proj.ok) {
+      expect(proj.value.mode).toBe('organization')
+      expect(proj.value.organization.activeTemplateId).toBe('team-two-level-conductor')
+      expect(proj.value.organization.userOverridesPreserved).toBe(true)
+    }
+    surface.dispose()
+    ext02State.customClientVerified = true
+    ext02State.uiProjectionVerified = true
+  })
+})
+
+afterAll(() => {
+  if (process.env['CONDUCTABLE_SKIP_EXT_EVIDENCE'] === '1') return
+  const ext01Ok =
+    ext01State.externalProviderVerified &&
+    ext01State.externalPolicyVerified &&
+    ext01State.zeroCoreImports
+  emitExtManifest(
+    'EXT-01',
+    {
+      ...ext01State,
+      subCriteria: {
+        externalProvider: ext01State.externalProviderVerified ? 'PASS' : 'FAIL',
+        externalPolicy: ext01State.externalPolicyVerified ? 'PASS' : 'FAIL',
+        zeroCoreImports: ext01State.zeroCoreImports ? 'PASS' : 'FAIL',
+      },
+    },
+    ext01Ok,
+    'Deterministic EXT-01 contract suite verified @conductable/example-provider and @conductable/example-policy over @conductable/api-v1 with zero core package imports.',
+  )
+  const ext02Ok =
+    ext02State.customClientVerified &&
+    ext02State.uiProjectionVerified &&
+    ext02State.unauthorizedRejected
+  emitExtManifest(
+    'EXT-02',
+    {
+      ...ext02State,
+      subCriteria: {
+        customClient: ext02State.customClientVerified ? 'PASS' : 'FAIL',
+        uiProjection: ext02State.uiProjectionVerified ? 'PASS' : 'FAIL',
+        unauthorizedRejected: ext02State.unauthorizedRejected ? 'PASS' : 'FAIL',
+      },
+    },
+    ext02Ok,
+    'Deterministic EXT-02 contract suite verified @conductable/example-custom-client over @conductable/ui authorized remote surface, read-only UI projection, and unauthorized/revoked rejection.',
+  )
 })
