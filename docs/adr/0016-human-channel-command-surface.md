@@ -63,35 +63,49 @@ stage), never plain chat text.
 
 ### 3. Per-endpoint reply correlation (`ChannelReplyCorrelationRefV1`)
 
+- **Lookup key, NOT trusted facts**: `ChannelReplyCorrelationRefV1` is a lookup key, never an
+  authoritative fact source.
 - When a channel adapter delivers an outbound message (`DeliveryId`, `MessageId`, `CorrelationId`,
   `ScopeId`, optional `TaskId`) or an independent task report (`ReportId`, `TaskId`, `ScopeId`,
   optional `DeliveryId`/`MessageId`/`CorrelationId`) to a human's bound `EndpointRef`, the adapter
   records `(endpointRef, externalMessageId) -> ChannelReplyCorrelationRefV1` in its profile-scoped
   SQLite store (`ADR-0005`, ADR-0013 §3).
-- When the human replies to that platform message (or runs `/reply <id>`), the adapter looks up the
-  correlation strictly scoped by the authenticated sender's `endpointRef`.
-- `validateChannelReplyCorrelationRefV1(correlation, context.endpointRef)` fails closed with
-  `FORBIDDEN` if `correlation.endpointRef !== context.endpointRef`, preventing cross-user or
-  cross-endpoint thread/report hijacking.
+- When the human replies to that platform message (or runs `/reply <id>`), the dispatcher MUST:
+  1. Validate `correlation.endpointRef === context.endpointRef` (failing closed with `FORBIDDEN` on
+     mismatch), preventing cross-user or cross-endpoint thread/report hijacking.
+  2. Re-resolve the delivery (`deliveryId`) or report (`reportId`) server-side through the
+     authenticated human's `context.client`, confirming the delivery or report was actually
+     delivered to this human.
+  3. Take authoritative `scopeId`, `taskId`, `messageId`, and `correlationId` strictly from the
+     server-side stored record — never trusting `scopeId` or `taskId` carried on the ref.
 
 ### 4. Ambiguity, confirmation, and idempotency
 
-- **Ambiguity (fail closed, never guess)**:
-  - If `@role` or `@participant` resolves to >1 candidate visible to the caller in the target scope,
-    or if `--scope` is omitted and the caller belongs to >1 scope, the dispatcher MUST NOT guess or
+- **Scoped selector resolution & ambiguity (no oracle, never guess)**:
+  - Free-text `@participant` and `@role` selectors MUST resolve ONLY within participants and scopes
+    visible to the sending human's `context.client.organization`.
+  - If `@role` or `@participant` resolves to >1 visible candidate in the target scope, or if
+    `--scope` is omitted and the caller belongs to >1 scope, the dispatcher MUST NOT guess or
     fan-out silently. It returns `ChannelCommandOutcomeV1` `{ kind: 'confirmationRequired', confirmationToken, expiresAt, prompt, options }` with bounded candidate buttons/options.
-  - If `@role` or `@participant` resolves to 0 visible candidates, the dispatcher fails closed with
-    a generic non-leaking error (see §5).
+  - If `@role` or `@participant` resolves to 0 visible candidates — whether the target does not
+    exist or exists outside the human's authorized scope — the dispatcher MUST return the exact
+    same generic refusal (`"Command not permitted or target unavailable."`) so selectors never act
+    as a cross-scope existence oracle.
 - **High-impact confirmation**:
   - `grant` and `revoke` MUST require explicit confirmation (inline button or `/confirm <token>`)
     when `confirmationToken` is absent.
-  - Confirmation tokens are opaque, single-use, short-TTL (default 5 minutes), bound in SQLite to
-    `(endpointRef, commandDigest)`, and re-authorize the live `BoundClientV1` on confirmation so a
-    revoked endpoint or revoked grant cannot execute a previously staged confirmation.
+  - Confirmation tokens are opaque, **single-use**, **short-TTL** (default 5 minutes), **bound to
+    `(endpointRef, commandDigest)`**, and **stored hashed** (e.g. SHA-256 hex, never plaintext) in
+    SQLite. Confirming re-authorizes the live `BoundClientV1` so a revoked endpoint or revoked
+    grant cannot execute a previously staged confirmation.
 - **Idempotency (`eventId -> RequestId`)**:
   - `deriveChannelCommandRequestId(platform, endpointRef, eventId, suffix?)` maps every verified
     platform event (`update_id` / `callback_query.id` / `interaction.id` / `message.id` / `event_id`)
-    to a deterministic `RequestId` (`chcmd_v1:<platform>:<botOrAppId>:<platformUserId>:<eventId>[:<suffix>]`).
+    to a deterministic, collision-free `RequestId`
+    (`chcmd_v1:<platform>:<botOrAppId>:<platformUserId>:<eventId>[:<suffix>]`). The `:` delimiter
+    is reserved and rejected in `eventId` and `suffix` (adapters whose platform event IDs contain
+    `:` or exceed 128 chars pre-hash `eventId` with SHA-256 hex before calling the helper) so
+    distinct `(eventId, suffix)` pairs can never collide.
   - Webhook retries, gateway reconnects, and host restarts replay idempotently through the domain
     services' transactional command ledgers (`ADR-0007 §7`) without duplicate messages, tasks,
     grants, or revocations.
@@ -142,10 +156,11 @@ Recorded in `docs/assumptions/L1.md` (`A-L1-17`–`A-L1-19`):
    first-class role entities beyond participant metadata/relations, that stays an additive
    organization query rather than a channel-layer shortcut.
 3. **Browser-safe deterministic `RequestId` (`A-L1-19`)**: `deriveChannelCommandRequestId` builds
-   a canonical length-bounded string (`chcmd_v1:<platform>:<botOrAppId>:<userId>:<eventId>`) without
-   `node:crypto` to preserve `@conductable/api-v1`'s browser-safe zero-Node-dependency boundary;
-   adapters whose platform event IDs exceed 128 chars or contain arbitrary bytes hash `eventId`
-   (e.g. SHA-256 hex) before calling the helper.
+   a canonical collision-free string (`chcmd_v1:<platform>:<botOrAppId>:<userId>:<eventId>[:<suffix>]`)
+   without `node:crypto`, reserving `:` as the segment delimiter and rejecting `:` in `eventId` and
+   `suffix` to preserve `@conductable/api-v1`'s browser-safe zero-Node-dependency boundary;
+   adapters whose platform event IDs contain `:` or exceed 128 chars or contain arbitrary bytes
+   pre-hash `eventId` (e.g. SHA-256 hex) before calling the helper.
 
 ## Alternatives considered
 

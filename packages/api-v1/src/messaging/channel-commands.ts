@@ -2,9 +2,9 @@
  * Public v1 contract for the human channel command surface (ADR-0016; R06).
  *
  * Defines minimal, additive, identity-free command DTOs (`send`, `reply`, `createTask`,
- * `assignTask`, `grant`, `revoke`), per-endpoint reply correlation references (`delivery` |
- * `report`), deterministic `eventId -> RequestId` derivation, strict runtime validators, and the
- * `ChannelCommandDispatcherV1` ingress contract.
+ * `assignTask`, `grant`, `revoke`), per-endpoint reply correlation lookup keys (`delivery` |
+ * `report`), deterministic `eventId -> RequestId` derivation, strict plain-data snapshot
+ * validators, and the `ChannelCommandDispatcherV1` ingress contract.
  *
  * Security invariants:
  * - Zero command DTOs carry caller, sender, actor, owner, chat, group, channel, or guild
@@ -12,8 +12,10 @@
  * - The authenticated human's `BoundClientV1` (from `AccessServiceV1.authenticate({ kind: 'channelIdentity', ... })`)
  *   is passed out-of-band on `ChannelCommandDispatchContextV1`, so every mapped organization,
  *   messaging, and coordination command runs strictly through the services' own grant checks.
- * - Reply correlation refs are bound to the sending human's canonical `EndpointRef`
- *   (`<platform>:<botOrAppId>:<verifiedPlatformUserId>`).
+ * - `ChannelReplyCorrelationRefV1` is a lookup key, NOT trusted facts: the dispatcher MUST
+ *   re-resolve the delivery or report server-side through `context.client`, verify
+ *   `ref.endpointRef === context.endpointRef` and delivery to the sending human, and take
+ *   authoritative `scopeId` / `taskId` / `messageId` / `correlationId` from the stored record.
  *
  * Browser-safe: zero Node imports.
  */
@@ -67,8 +69,13 @@ export type ChannelRecipientSelectorV1 =
     }
 
 /**
- * Per-endpoint reply correlation reference resolved from an outbound delivery or independent task
- * report previously delivered to the sending human's bound `EndpointRef` (ADR-0016).
+ * Per-endpoint reply correlation lookup key resolved from an outbound delivery or independent task
+ * report previously delivered to the sending human's bound `EndpointRef` (ADR-0016 §3).
+ *
+ * Lookup key, NOT trusted facts: the dispatcher MUST verify `endpointRef === context.endpointRef`,
+ * re-resolve the delivery or report server-side through `context.client`, verify it was delivered
+ * to the authenticated human, and obtain authoritative `scopeId` and `taskId` from the stored
+ * server-side record rather than trusting fields carried on this ref.
  */
 export type ChannelReplyCorrelationRefV1 =
   | {
@@ -76,15 +83,15 @@ export type ChannelReplyCorrelationRefV1 =
       readonly kind: 'delivery'
       /** Canonical bound `EndpointRef` that received the original delivery. */
       readonly endpointRef: EndpointRef
-      /** Outbound delivery identifier delivered to `endpointRef`. */
+      /** Outbound delivery identifier delivered to `endpointRef` (primary lookup key). */
       readonly deliveryId: DeliveryId
-      /** Underlying message identifier passed to `messaging.command('reply', { replyTo })`. */
+      /** Underlying message identifier (re-verified server-side against the stored delivery). */
       readonly messageId: MessageId
-      /** Conversation correlation identifier of the thread. */
+      /** Conversation correlation identifier (re-verified server-side). */
       readonly correlationId: CorrelationId
-      /** Organization scope of the thread. */
+      /** Advisory scope hint; authoritative `scopeId` MUST come from the stored server-side record. */
       readonly scopeId: ScopeId
-      /** Optional linked coordination task identifier. */
+      /** Advisory task hint; authoritative `taskId` MUST come from the stored server-side record. */
       readonly taskId?: TaskId
     }
   | {
@@ -92,11 +99,11 @@ export type ChannelReplyCorrelationRefV1 =
       readonly kind: 'report'
       /** Canonical bound `EndpointRef` that received the report notification. */
       readonly endpointRef: EndpointRef
-      /** Independent report identifier (`@conductable/api-v1/coordination` `ReportId`). */
+      /** Independent report identifier (`@conductable/api-v1/coordination` `ReportId`, primary lookup key). */
       readonly reportId: ReportId
-      /** Coordination task identifier owning the report. */
+      /** Advisory task hint; authoritative `taskId` MUST come from the stored server-side report record. */
       readonly taskId: TaskId
-      /** Organization scope of the report. */
+      /** Advisory scope hint; authoritative `scopeId` MUST come from the stored server-side report record. */
       readonly scopeId: ScopeId
       /** Optional outbound delivery identifier when the report arrived via messaging. */
       readonly deliveryId?: DeliveryId
@@ -115,7 +122,7 @@ export type ChannelCommandV1 =
   | {
       /** Sends a message to a chosen `@participant` or `@role` (`messaging.command('send')`). */
       readonly kind: 'send'
-      /** Recipient selector resolved within the caller's authorized scope. */
+      /** Recipient selector resolved strictly within what the caller can see. */
       readonly recipient: ChannelRecipientSelectorV1
       /** Optional explicit scope; when omitted, an unambiguous single scope is required. */
       readonly scopeId?: ScopeId
@@ -131,7 +138,7 @@ export type ChannelCommandV1 =
   | {
       /** Replies into a correlated thread or task report (`messaging.command('reply')`). */
       readonly kind: 'reply'
-      /** Per-endpoint reply correlation reference bound to the sending human's `EndpointRef`. */
+      /** Per-endpoint reply correlation lookup key re-resolved server-side against `context.client`. */
       readonly correlation: ChannelReplyCorrelationRefV1
       /** Reply content parts (treated strictly as untrusted data). */
       readonly content: readonly ContentPartV1[]
@@ -276,6 +283,16 @@ export type ChannelCommandOutcomeV1 =
 /**
  * Ingress dispatcher contract executed by human channel adapters after platform verification and
  * `AccessServiceV1.authenticate({ kind: 'channelIdentity', ... })` (ADR-0016).
+ *
+ * Implementations MUST:
+ * 1. Validate `command` with `validateChannelCommandV1(command, { expectedEndpointRef: context.endpointRef })`.
+ * 2. For `reply`, treat `command.correlation` strictly as a lookup key: re-resolve the delivery or
+ *    report server-side through `context.client`, confirm it was delivered to the sending human,
+ *    and use the server-side stored `scopeId` and `taskId` rather than trusting fields on the ref.
+ * 3. Resolve `@participant` / `@role` selectors strictly within what `context.client` can see,
+ *    returning the same generic error for not-found and not-visible.
+ * 4. Store confirmation tokens hashed (never plaintext), single-use, short-TTL, and bound to
+ *    `(context.endpointRef, commandDigest)`.
  */
 export interface ChannelCommandDispatcherV1 {
   /**
@@ -311,11 +328,15 @@ const FORBIDDEN_IDENTITY_KEYS: ReadonlySet<string> = new Set([
   'principal',
 ])
 
-const EVENT_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/
+/** Delimiter `:` is reserved for segment separation in `deriveChannelCommandRequestId`. */
+const EVENT_ID_RE = /^[A-Za-z0-9._@/-]{1,128}$/
 const SUFFIX_RE = /^[A-Za-z0-9._-]{1,32}$/
+const MAX_JSON_DEPTH = 16
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
 }
 
 function isWellFormedUnicode(value: string): boolean {
@@ -332,22 +353,172 @@ function isWellFormedUnicode(value: string): boolean {
   return true
 }
 
-function validateStrictObjectKeys(
-  obj: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
+/**
+ * Reads all own enumerable data properties of a plain object into a fresh null-prototype snapshot
+ * WITHOUT invoking any getter/setter accessors. Rejects non-plain prototypes, accessor descriptors,
+ * forbidden identity/secret keys, and (when `allowed` is provided) unknown keys.
+ */
+function readPlainDataObject(
+  value: unknown,
   label: string,
-): ResultV1<void> {
-  for (const key of Object.keys(obj)) {
+  allowed?: ReadonlySet<string>,
+): ResultV1<Record<string, unknown>> {
+  if (!isPlainObject(value)) {
+    return fail(conductableError('INVALID', `${label} must be a plain object`))
+  }
+  const snap: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+  let keys: string[]
+  try {
+    keys = Object.keys(value)
+  } catch {
+    return fail(conductableError('INVALID', `${label} could not be enumerated`))
+  }
+  for (const key of keys) {
     if (FORBIDDEN_IDENTITY_KEYS.has(key)) {
       return fail(
         conductableError('INVALID', `${label} must not declare forbidden identity/secret field '${key}'`),
       )
     }
-    if (!allowed.has(key)) {
+    if (allowed !== undefined && !allowed.has(key)) {
       return fail(conductableError('INVALID', `${label} contains unknown field '${key}'`))
     }
+    let desc: PropertyDescriptor | undefined
+    try {
+      desc = Object.getOwnPropertyDescriptor(value, key)
+    } catch {
+      return fail(conductableError('INVALID', `${label}.${key} descriptor could not be read`))
+    }
+    if (!desc || desc.get !== undefined || desc.set !== undefined) {
+      return fail(conductableError('INVALID', `${label}.${key} must be a plain data property`))
+    }
+    snap[key] = desc.value
   }
-  return ok(undefined)
+  return ok(snap)
+}
+
+/**
+ * Reads an array into a fresh dense snapshot without invoking element getters.
+ */
+function readPlainArray(
+  value: unknown,
+  label: string,
+  minLen: number,
+  maxLen: number,
+): ResultV1<unknown[]> {
+  if (!Array.isArray(value) || value.length < minLen || value.length > maxLen) {
+    return fail(
+      conductableError('INVALID', `${label} must be an array of ${minLen}..${maxLen} items`),
+    )
+  }
+  const out: unknown[] = []
+  for (let i = 0; i < value.length; i += 1) {
+    let desc: PropertyDescriptor | undefined
+    try {
+      desc = Object.getOwnPropertyDescriptor(value, i)
+    } catch {
+      return fail(conductableError('INVALID', `${label}[${i}] descriptor could not be read`))
+    }
+    if (!desc || desc.get !== undefined || desc.set !== undefined) {
+      return fail(conductableError('INVALID', `${label}[${i}] must be a plain data element`))
+    }
+    out.push(desc.value)
+  }
+  return ok(out)
+}
+
+/**
+ * Deeply snapshots and validates a JSON-canonicalizable value (compatible with `canonicalJson`):
+ * rejects `Date`, `BigInt`, `NaN`, `Infinity`, `-Infinity`, `undefined`, functions, symbols,
+ * accessors, non-plain prototypes, lone surrogates, circular references, and depth > 16.
+ */
+function snapshotJsonValue(
+  value: unknown,
+  field: string,
+  depth: number,
+  seen: Set<object>,
+): ResultV1<unknown> {
+  if (depth > MAX_JSON_DEPTH) {
+    return fail(conductableError('INVALID', `${field} exceeds maximum JSON nesting depth (${MAX_JSON_DEPTH})`))
+  }
+  if (value === null || typeof value === 'boolean') return ok(value)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      return fail(conductableError('INVALID', `${field} must be a finite JSON number`))
+    }
+    return ok(Object.is(value, -0) ? 0 : value)
+  }
+  if (typeof value === 'string') {
+    if (!isWellFormedUnicode(value)) {
+      return fail(conductableError('INVALID', `${field} must be a well-formed Unicode string`))
+    }
+    return ok(value)
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return fail(conductableError('INVALID', `${field} must not contain circular references`))
+    }
+    seen.add(value)
+    const itemsRes = readPlainArray(value, field, 0, 256)
+    if (!itemsRes.ok) {
+      seen.delete(value)
+      return itemsRes
+    }
+    const out: unknown[] = []
+    for (let i = 0; i < itemsRes.value.length; i += 1) {
+      const child = snapshotJsonValue(itemsRes.value[i], `${field}[${i}]`, depth + 1, seen)
+      if (!child.ok) {
+        seen.delete(value)
+        return child
+      }
+      out.push(child.value)
+    }
+    seen.delete(value)
+    return ok(out)
+  }
+  if (isPlainObject(value)) {
+    if (seen.has(value)) {
+      return fail(conductableError('INVALID', `${field} must not contain circular references`))
+    }
+    seen.add(value)
+    let keys: string[]
+    try {
+      keys = Object.keys(value)
+    } catch {
+      seen.delete(value)
+      return fail(conductableError('INVALID', `${field} could not be enumerated`))
+    }
+    if (keys.length > 256) {
+      seen.delete(value)
+      return fail(conductableError('INVALID', `${field} exceeds maximum object key count (256)`))
+    }
+    const out: Record<string, unknown> = {}
+    for (const key of keys) {
+      if (!isWellFormedUnicode(key)) {
+        seen.delete(value)
+        return fail(conductableError('INVALID', `${field} contains malformed Unicode key`))
+      }
+      let desc: PropertyDescriptor | undefined
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, key)
+      } catch {
+        seen.delete(value)
+        return fail(conductableError('INVALID', `${field}.${key} descriptor could not be read`))
+      }
+      if (!desc || desc.get !== undefined || desc.set !== undefined) {
+        seen.delete(value)
+        return fail(conductableError('INVALID', `${field}.${key} must be a plain data property`))
+      }
+      const child = snapshotJsonValue(desc.value, `${field}.${key}`, depth + 1, seen)
+      if (!child.ok) {
+        seen.delete(value)
+        return child
+      }
+      out[key] = child.value
+    }
+    seen.delete(value)
+    return ok(out)
+  }
+  return fail(conductableError('INVALID', `${field} must be a JSON-canonicalizable value`))
 }
 
 function validateRequiredText(value: unknown, field: string, maxLen = 4096): ResultV1<string> {
@@ -360,21 +531,20 @@ function validateRequiredText(value: unknown, field: string, maxLen = 4096): Res
 }
 
 function validateRecipientSelector(value: unknown, field: string): ResultV1<ChannelRecipientSelectorV1> {
-  if (!isPlainRecord(value)) {
-    return fail(conductableError('INVALID', `${field} must be an object`))
-  }
-  const kind = value['kind']
+  const raw = readPlainDataObject(value, field)
+  if (!raw.ok) return raw
+  const kind = raw.value['kind']
   if (kind === 'participant') {
-    const keys = validateStrictObjectKeys(value, new Set(['kind', 'participant']), field)
-    if (!keys.ok) return keys
-    const p = validateRequiredText(value['participant'], `${field}.participant`, 128)
+    const strict = readPlainDataObject(value, field, new Set(['kind', 'participant']))
+    if (!strict.ok) return strict
+    const p = validateRequiredText(strict.value['participant'], `${field}.participant`, 128)
     if (!p.ok) return p
     return ok({ kind: 'participant', participant: p.value })
   }
   if (kind === 'role') {
-    const keys = validateStrictObjectKeys(value, new Set(['kind', 'role']), field)
-    if (!keys.ok) return keys
-    const r = validateRequiredText(value['role'], `${field}.role`, 128)
+    const strict = readPlainDataObject(value, field, new Set(['kind', 'role']))
+    if (!strict.ok) return strict
+    const r = validateRequiredText(strict.value['role'], `${field}.role`, 128)
     if (!r.ok) return r
     return ok({ kind: 'role', role: r.value })
   }
@@ -382,45 +552,48 @@ function validateRecipientSelector(value: unknown, field: string): ResultV1<Chan
 }
 
 function validateContentParts(value: unknown, field: string): ResultV1<readonly ContentPartV1[]> {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 32) {
-    return fail(conductableError('INVALID', `${field} must be a non-empty array of at most 32 content parts`))
-  }
-  for (let i = 0; i < value.length; i += 1) {
-    const part = value[i]
-    if (!isPlainRecord(part)) {
-      return fail(conductableError('INVALID', `${field}[${i}] must be an object`))
-    }
-    if (part['kind'] === 'text') {
-      const keys = validateStrictObjectKeys(part, new Set(['kind', 'text']), `${field}[${i}]`)
-      if (!keys.ok) return keys
-      const txt = validateRequiredText(part['text'], `${field}[${i}].text`, 16_384)
+  const arr = readPlainArray(value, field, 1, 32)
+  if (!arr.ok) return arr
+  const out: ContentPartV1[] = []
+  for (let i = 0; i < arr.value.length; i += 1) {
+    const partRes = readPlainDataObject(arr.value[i], `${field}[${i}]`)
+    if (!partRes.ok) return partRes
+    const partKind = partRes.value['kind']
+    if (partKind === 'text') {
+      const strict = readPlainDataObject(arr.value[i], `${field}[${i}]`, new Set(['kind', 'text']))
+      if (!strict.ok) return strict
+      const txt = validateRequiredText(strict.value['text'], `${field}[${i}].text`, 16_384)
       if (!txt.ok) return txt
-    } else if (part['kind'] === 'json') {
-      const keys = validateStrictObjectKeys(part, new Set(['kind', 'value']), `${field}[${i}]`)
-      if (!keys.ok) return keys
-      if (!isPlainRecord(part['value'])) {
-        return fail(conductableError('INVALID', `${field}[${i}].value must be a plain object`))
+      out.push({ kind: 'text', text: txt.value })
+    } else if (partKind === 'json') {
+      const strict = readPlainDataObject(arr.value[i], `${field}[${i}]`, new Set(['kind', 'value']))
+      if (!strict.ok) return strict
+      if (!isPlainObject(strict.value['value'])) {
+        return fail(conductableError('INVALID', `${field}[${i}].value must be a plain JSON object`))
       }
+      const jsonVal = snapshotJsonValue(strict.value['value'], `${field}[${i}].value`, 0, new Set())
+      if (!jsonVal.ok) return jsonVal
+      out.push({ kind: 'json', value: jsonVal.value as Readonly<Record<string, unknown>> })
     } else {
       return fail(conductableError('INVALID', `${field}[${i}].kind must be 'text' or 'json'`))
     }
   }
-  return ok(value as readonly ContentPartV1[])
+  return ok(out)
 }
 
 /**
- * Validates a `ChannelReplyCorrelationRefV1` (`delivery` or `report`), enforcing canonical channel
- * `EndpointRef` syntax and strict key allowlists. When `expectedEndpointRef` is provided, fails
- * closed with `FORBIDDEN` if the correlation belongs to a different endpoint.
+ * Validates a `ChannelReplyCorrelationRefV1` (`delivery` or `report`) into an independent
+ * plain-data snapshot, enforcing canonical channel `EndpointRef` syntax and strict key allowlists
+ * without invoking accessor properties. When `expectedEndpointRef` is provided, fails closed with
+ * `FORBIDDEN` if the correlation belongs to a different endpoint.
  */
 export function validateChannelReplyCorrelationRefV1(
   value: unknown,
   expectedEndpointRef?: EndpointRef,
 ): ResultV1<ChannelReplyCorrelationRefV1> {
-  if (!isPlainRecord(value)) {
-    return fail(conductableError('INVALID', 'correlation must be an object'))
-  }
-  const kind = value['kind']
+  const raw = readPlainDataObject(value, 'correlation')
+  if (!raw.ok) return raw
+  const kind = raw.value['kind']
   if (kind !== 'delivery' && kind !== 'report') {
     return fail(conductableError('INVALID', "correlation.kind must be 'delivery' or 'report'"))
   }
@@ -428,10 +601,11 @@ export function validateChannelReplyCorrelationRefV1(
     kind === 'delivery'
       ? new Set(['kind', 'endpointRef', 'deliveryId', 'messageId', 'correlationId', 'scopeId', 'taskId'])
       : new Set(['kind', 'endpointRef', 'reportId', 'taskId', 'scopeId', 'deliveryId', 'messageId', 'correlationId'])
-  const keys = validateStrictObjectKeys(value, allowed, 'correlation')
-  if (!keys.ok) return keys
+  const strict = readPlainDataObject(value, 'correlation', allowed)
+  if (!strict.ok) return strict
+  const obj = strict.value
 
-  const endpoint = validateRequiredText(value['endpointRef'], 'correlation.endpointRef', 256)
+  const endpoint = validateRequiredText(obj['endpointRef'], 'correlation.endpointRef', 256)
   if (!endpoint.ok) return endpoint
   if (!parseChannelEndpointRef(endpoint.value)) {
     return fail(
@@ -442,226 +616,365 @@ export function validateChannelReplyCorrelationRefV1(
     return fail(conductableError('FORBIDDEN', 'correlation endpointRef does not match authenticated endpoint'))
   }
 
-  const scope = validateRequiredText(value['scopeId'], 'correlation.scopeId', 128)
+  const scope = validateRequiredText(obj['scopeId'], 'correlation.scopeId', 128)
   if (!scope.ok) return scope
 
   if (kind === 'delivery') {
-    for (const reqField of ['deliveryId', 'messageId', 'correlationId'] as const) {
-      const check = validateRequiredText(value[reqField], `correlation.${reqField}`, 256)
+    const deliveryId = validateRequiredText(obj['deliveryId'], 'correlation.deliveryId', 256)
+    if (!deliveryId.ok) return deliveryId
+    const messageId = validateRequiredText(obj['messageId'], 'correlation.messageId', 256)
+    if (!messageId.ok) return messageId
+    const correlationId = validateRequiredText(obj['correlationId'], 'correlation.correlationId', 256)
+    if (!correlationId.ok) return correlationId
+    let taskId: TaskId | undefined
+    if (obj['taskId'] !== undefined) {
+      const check = validateRequiredText(obj['taskId'], 'correlation.taskId', 256)
       if (!check.ok) return check
+      taskId = check.value
     }
-    if (value['taskId'] !== undefined) {
-      const check = validateRequiredText(value['taskId'], 'correlation.taskId', 256)
-      if (!check.ok) return check
-    }
-  } else {
-    for (const reqField of ['reportId', 'taskId'] as const) {
-      const check = validateRequiredText(value[reqField], `correlation.${reqField}`, 256)
-      if (!check.ok) return check
-    }
-    for (const optField of ['deliveryId', 'messageId', 'correlationId'] as const) {
-      if (value[optField] !== undefined) {
-        const check = validateRequiredText(value[optField], `correlation.${optField}`, 256)
-        if (!check.ok) return check
-      }
-    }
+    return ok({
+      kind: 'delivery',
+      endpointRef: endpoint.value,
+      deliveryId: deliveryId.value,
+      messageId: messageId.value,
+      correlationId: correlationId.value,
+      scopeId: scope.value,
+      ...(taskId !== undefined ? { taskId } : {}),
+    })
   }
-  return ok(value as unknown as ChannelReplyCorrelationRefV1)
+
+  const reportId = validateRequiredText(obj['reportId'], 'correlation.reportId', 256)
+  if (!reportId.ok) return reportId
+  const taskId = validateRequiredText(obj['taskId'], 'correlation.taskId', 256)
+  if (!taskId.ok) return taskId
+  let deliveryId: DeliveryId | undefined
+  if (obj['deliveryId'] !== undefined) {
+    const check = validateRequiredText(obj['deliveryId'], 'correlation.deliveryId', 256)
+    if (!check.ok) return check
+    deliveryId = check.value
+  }
+  let messageId: MessageId | undefined
+  if (obj['messageId'] !== undefined) {
+    const check = validateRequiredText(obj['messageId'], 'correlation.messageId', 256)
+    if (!check.ok) return check
+    messageId = check.value
+  }
+  let correlationId: CorrelationId | undefined
+  if (obj['correlationId'] !== undefined) {
+    const check = validateRequiredText(obj['correlationId'], 'correlation.correlationId', 256)
+    if (!check.ok) return check
+    correlationId = check.value
+  }
+  return ok({
+    kind: 'report',
+    endpointRef: endpoint.value,
+    reportId: reportId.value as ReportId,
+    taskId: taskId.value,
+    scopeId: scope.value,
+    ...(deliveryId !== undefined ? { deliveryId } : {}),
+    ...(messageId !== undefined ? { messageId } : {}),
+    ...(correlationId !== undefined ? { correlationId } : {}),
+  })
 }
 
 /**
- * Validates a parsed `ChannelCommandV1` DTO against strict key allowlists, forbidden identity/secret
- * field guards, ISO timestamps, and (for `reply`) optional per-endpoint correlation binding.
+ * Validates a parsed `ChannelCommandV1` DTO into an independent plain-data snapshot against strict
+ * key allowlists, forbidden identity/secret field guards, JSON-canonicalizable content, ISO
+ * timestamps, and (for `reply`) optional per-endpoint correlation binding. Never invokes getters
+ * or returns references to mutable caller inputs.
  */
 export function validateChannelCommandV1(
   value: unknown,
   options?: { readonly expectedEndpointRef?: EndpointRef },
 ): ResultV1<ChannelCommandV1> {
-  if (!isPlainRecord(value)) {
-    return fail(conductableError('INVALID', 'command must be an object'))
-  }
-  const kind = value['kind']
+  const raw = readPlainDataObject(value, 'command')
+  if (!raw.ok) return raw
+  const kind = raw.value['kind']
   if (typeof kind !== 'string') {
     return fail(conductableError('INVALID', 'command.kind must be a string'))
   }
 
   switch (kind) {
     case 'send': {
-      const keys = validateStrictObjectKeys(
+      const strict = readPlainDataObject(
         value,
-        new Set(['kind', 'recipient', 'scopeId', 'content', 'delivery', 'taskId', 'confirmationToken']),
         'send',
+        new Set(['kind', 'recipient', 'scopeId', 'content', 'delivery', 'taskId', 'confirmationToken']),
       )
-      if (!keys.ok) return keys
-      const rec = validateRecipientSelector(value['recipient'], 'send.recipient')
+      if (!strict.ok) return strict
+      const obj = strict.value
+      const rec = validateRecipientSelector(obj['recipient'], 'send.recipient')
       if (!rec.ok) return rec
-      const content = validateContentParts(value['content'], 'send.content')
+      const content = validateContentParts(obj['content'], 'send.content')
       if (!content.ok) return content
-      if (value['scopeId'] !== undefined) {
-        const s = validateRequiredText(value['scopeId'], 'send.scopeId', 128)
+      let scopeId: ScopeId | undefined
+      if (obj['scopeId'] !== undefined) {
+        const s = validateRequiredText(obj['scopeId'], 'send.scopeId', 128)
         if (!s.ok) return s
+        scopeId = s.value
       }
-      if (value['delivery'] !== undefined && (typeof value['delivery'] !== 'string' || !VALID_DELIVERY_MODES.has(value['delivery']))) {
-        return fail(conductableError('INVALID', "send.delivery must be 'inbox', 'wake', or 'batch'"))
+      let delivery: DeliveryMode | undefined
+      if (obj['delivery'] !== undefined) {
+        if (typeof obj['delivery'] !== 'string' || !VALID_DELIVERY_MODES.has(obj['delivery'])) {
+          return fail(conductableError('INVALID', "send.delivery must be 'inbox', 'wake', or 'batch'"))
+        }
+        delivery = obj['delivery'] as DeliveryMode
       }
-      if (value['taskId'] !== undefined) {
-        const t = validateRequiredText(value['taskId'], 'send.taskId', 256)
+      let taskId: TaskId | undefined
+      if (obj['taskId'] !== undefined) {
+        const t = validateRequiredText(obj['taskId'], 'send.taskId', 256)
         if (!t.ok) return t
+        taskId = t.value
       }
-      if (value['confirmationToken'] !== undefined) {
-        const c = validateRequiredText(value['confirmationToken'], 'send.confirmationToken', 256)
+      let confirmationToken: string | undefined
+      if (obj['confirmationToken'] !== undefined) {
+        const c = validateRequiredText(obj['confirmationToken'], 'send.confirmationToken', 256)
         if (!c.ok) return c
+        confirmationToken = c.value
       }
-      return ok(value as unknown as ChannelCommandV1)
+      return ok({
+        kind: 'send',
+        recipient: rec.value,
+        content: content.value,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+        ...(delivery !== undefined ? { delivery } : {}),
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(confirmationToken !== undefined ? { confirmationToken } : {}),
+      })
     }
 
     case 'reply': {
-      const keys = validateStrictObjectKeys(
+      const strict = readPlainDataObject(
         value,
-        new Set(['kind', 'correlation', 'content', 'delivery']),
         'reply',
+        new Set(['kind', 'correlation', 'content', 'delivery']),
       )
-      if (!keys.ok) return keys
-      const corr = validateChannelReplyCorrelationRefV1(value['correlation'], options?.expectedEndpointRef)
+      if (!strict.ok) return strict
+      const obj = strict.value
+      const corr = validateChannelReplyCorrelationRefV1(obj['correlation'], options?.expectedEndpointRef)
       if (!corr.ok) return corr
-      const content = validateContentParts(value['content'], 'reply.content')
+      const content = validateContentParts(obj['content'], 'reply.content')
       if (!content.ok) return content
-      if (value['delivery'] !== undefined && (typeof value['delivery'] !== 'string' || !VALID_DELIVERY_MODES.has(value['delivery']))) {
-        return fail(conductableError('INVALID', "reply.delivery must be 'inbox', 'wake', or 'batch'"))
+      let delivery: DeliveryMode | undefined
+      if (obj['delivery'] !== undefined) {
+        if (typeof obj['delivery'] !== 'string' || !VALID_DELIVERY_MODES.has(obj['delivery'])) {
+          return fail(conductableError('INVALID', "reply.delivery must be 'inbox', 'wake', or 'batch'"))
+        }
+        delivery = obj['delivery'] as DeliveryMode
       }
-      return ok(value as unknown as ChannelCommandV1)
+      return ok({
+        kind: 'reply',
+        correlation: corr.value,
+        content: content.value,
+        ...(delivery !== undefined ? { delivery } : {}),
+      })
     }
 
     case 'createTask': {
-      const keys = validateStrictObjectKeys(
+      const strict = readPlainDataObject(
         value,
-        new Set(['kind', 'scopeId', 'title', 'goal', 'mode', 'assignee', 'completionSummary', 'confirmationToken']),
         'createTask',
+        new Set(['kind', 'scopeId', 'title', 'goal', 'mode', 'assignee', 'completionSummary', 'confirmationToken']),
       )
-      if (!keys.ok) return keys
-      const title = validateRequiredText(value['title'], 'createTask.title', 256)
+      if (!strict.ok) return strict
+      const obj = strict.value
+      const title = validateRequiredText(obj['title'], 'createTask.title', 256)
       if (!title.ok) return title
-      const goal = validateRequiredText(value['goal'], 'createTask.goal', 4096)
+      const goal = validateRequiredText(obj['goal'], 'createTask.goal', 4096)
       if (!goal.ok) return goal
-      if (value['scopeId'] !== undefined) {
-        const s = validateRequiredText(value['scopeId'], 'createTask.scopeId', 128)
+      let scopeId: ScopeId | undefined
+      if (obj['scopeId'] !== undefined) {
+        const s = validateRequiredText(obj['scopeId'], 'createTask.scopeId', 128)
         if (!s.ok) return s
+        scopeId = s.value
       }
-      if (value['mode'] !== undefined && (typeof value['mode'] !== 'string' || !VALID_TASK_MODES.has(value['mode']))) {
-        return fail(conductableError('INVALID', "createTask.mode must be 'exclusive' or 'collaborative'"))
+      let mode: TaskMode | undefined
+      if (obj['mode'] !== undefined) {
+        if (typeof obj['mode'] !== 'string' || !VALID_TASK_MODES.has(obj['mode'])) {
+          return fail(conductableError('INVALID', "createTask.mode must be 'exclusive' or 'collaborative'"))
+        }
+        mode = obj['mode'] as TaskMode
       }
-      if (value['assignee'] !== undefined) {
-        const a = validateRecipientSelector(value['assignee'], 'createTask.assignee')
+      let assignee: ChannelRecipientSelectorV1 | undefined
+      if (obj['assignee'] !== undefined) {
+        const a = validateRecipientSelector(obj['assignee'], 'createTask.assignee')
         if (!a.ok) return a
+        assignee = a.value
       }
-      if (value['completionSummary'] !== undefined) {
-        const cs = validateRequiredText(value['completionSummary'], 'createTask.completionSummary', 1024)
+      let completionSummary: string | undefined
+      if (obj['completionSummary'] !== undefined) {
+        const cs = validateRequiredText(obj['completionSummary'], 'createTask.completionSummary', 1024)
         if (!cs.ok) return cs
+        completionSummary = cs.value
       }
-      if (value['confirmationToken'] !== undefined) {
-        const c = validateRequiredText(value['confirmationToken'], 'createTask.confirmationToken', 256)
+      let confirmationToken: string | undefined
+      if (obj['confirmationToken'] !== undefined) {
+        const c = validateRequiredText(obj['confirmationToken'], 'createTask.confirmationToken', 256)
         if (!c.ok) return c
+        confirmationToken = c.value
       }
-      return ok(value as unknown as ChannelCommandV1)
+      return ok({
+        kind: 'createTask',
+        title: title.value,
+        goal: goal.value,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(assignee !== undefined ? { assignee } : {}),
+        ...(completionSummary !== undefined ? { completionSummary } : {}),
+        ...(confirmationToken !== undefined ? { confirmationToken } : {}),
+      })
     }
 
     case 'assignTask': {
-      const keys = validateStrictObjectKeys(
+      const strict = readPlainDataObject(
         value,
-        new Set(['kind', 'taskId', 'assignee', 'scopeId', 'grantExpiresAt', 'grantCapabilities', 'confirmationToken']),
         'assignTask',
+        new Set(['kind', 'taskId', 'assignee', 'scopeId', 'grantExpiresAt', 'grantCapabilities', 'confirmationToken']),
       )
-      if (!keys.ok) return keys
-      const taskId = validateRequiredText(value['taskId'], 'assignTask.taskId', 256)
+      if (!strict.ok) return strict
+      const obj = strict.value
+      const taskId = validateRequiredText(obj['taskId'], 'assignTask.taskId', 256)
       if (!taskId.ok) return taskId
-      const assignee = validateRecipientSelector(value['assignee'], 'assignTask.assignee')
+      const assignee = validateRecipientSelector(obj['assignee'], 'assignTask.assignee')
       if (!assignee.ok) return assignee
-      if (value['scopeId'] !== undefined) {
-        const s = validateRequiredText(value['scopeId'], 'assignTask.scopeId', 128)
+      let scopeId: ScopeId | undefined
+      if (obj['scopeId'] !== undefined) {
+        const s = validateRequiredText(obj['scopeId'], 'assignTask.scopeId', 128)
         if (!s.ok) return s
+        scopeId = s.value
       }
-      if (value['grantExpiresAt'] !== undefined && !isIsoTimestamp(value['grantExpiresAt'])) {
-        return fail(conductableError('INVALID', 'assignTask.grantExpiresAt must be an ISO-8601 timestamp'))
-      }
-      if (value['grantCapabilities'] !== undefined) {
-        if (!Array.isArray(value['grantCapabilities']) || value['grantCapabilities'].length === 0 || value['grantCapabilities'].length > 32) {
-          return fail(conductableError('INVALID', 'assignTask.grantCapabilities must be a non-empty array of at most 32 strings'))
+      let grantExpiresAt: IsoTimestamp | undefined
+      if (obj['grantExpiresAt'] !== undefined) {
+        if (!isIsoTimestamp(obj['grantExpiresAt'])) {
+          return fail(conductableError('INVALID', 'assignTask.grantExpiresAt must be an ISO-8601 timestamp'))
         }
-        for (let i = 0; i < value['grantCapabilities'].length; i += 1) {
-          const cap = validateRequiredText(value['grantCapabilities'][i], `assignTask.grantCapabilities[${i}]`, 128)
+        grantExpiresAt = obj['grantExpiresAt']
+      }
+      let grantCapabilities: readonly string[] | undefined
+      if (obj['grantCapabilities'] !== undefined) {
+        const arr = readPlainArray(obj['grantCapabilities'], 'assignTask.grantCapabilities', 1, 32)
+        if (!arr.ok) return arr
+        const caps: string[] = []
+        for (let i = 0; i < arr.value.length; i += 1) {
+          const cap = validateRequiredText(arr.value[i], `assignTask.grantCapabilities[${i}]`, 128)
           if (!cap.ok) return cap
+          caps.push(cap.value)
         }
+        grantCapabilities = caps
       }
-      if (value['confirmationToken'] !== undefined) {
-        const c = validateRequiredText(value['confirmationToken'], 'assignTask.confirmationToken', 256)
+      let confirmationToken: string | undefined
+      if (obj['confirmationToken'] !== undefined) {
+        const c = validateRequiredText(obj['confirmationToken'], 'assignTask.confirmationToken', 256)
         if (!c.ok) return c
+        confirmationToken = c.value
       }
-      return ok(value as unknown as ChannelCommandV1)
+      return ok({
+        kind: 'assignTask',
+        taskId: taskId.value,
+        assignee: assignee.value,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+        ...(grantExpiresAt !== undefined ? { grantExpiresAt } : {}),
+        ...(grantCapabilities !== undefined ? { grantCapabilities } : {}),
+        ...(confirmationToken !== undefined ? { confirmationToken } : {}),
+      })
     }
 
     case 'grant': {
-      const keys = validateStrictObjectKeys(
+      const strict = readPlainDataObject(
         value,
-        new Set(['kind', 'grantee', 'capability', 'scopeId', 'resourceRef', 'effect', 'expiresAt', 'confirmationToken']),
         'grant',
+        new Set(['kind', 'grantee', 'capability', 'scopeId', 'resourceRef', 'effect', 'expiresAt', 'confirmationToken']),
       )
-      if (!keys.ok) return keys
-      const grantee = validateRecipientSelector(value['grantee'], 'grant.grantee')
+      if (!strict.ok) return strict
+      const obj = strict.value
+      const grantee = validateRecipientSelector(obj['grantee'], 'grant.grantee')
       if (!grantee.ok) return grantee
-      const cap = validateRequiredText(value['capability'], 'grant.capability', 128)
+      const cap = validateRequiredText(obj['capability'], 'grant.capability', 128)
       if (!cap.ok) return cap
-      const scope = validateRequiredText(value['scopeId'], 'grant.scopeId', 128)
+      const scope = validateRequiredText(obj['scopeId'], 'grant.scopeId', 128)
       if (!scope.ok) return scope
-      if (value['resourceRef'] !== undefined) {
-        const r = validateRequiredText(value['resourceRef'], 'grant.resourceRef', 256)
+      let resourceRef: string | undefined
+      if (obj['resourceRef'] !== undefined) {
+        const r = validateRequiredText(obj['resourceRef'], 'grant.resourceRef', 256)
         if (!r.ok) return r
+        resourceRef = r.value
       }
-      if (value['effect'] !== undefined && (typeof value['effect'] !== 'string' || !VALID_GRANT_EFFECTS.has(value['effect']))) {
-        return fail(conductableError('INVALID', "grant.effect must be 'allow' or 'deny'"))
+      let effect: GrantEffect | undefined
+      if (obj['effect'] !== undefined) {
+        if (typeof obj['effect'] !== 'string' || !VALID_GRANT_EFFECTS.has(obj['effect'])) {
+          return fail(conductableError('INVALID', "grant.effect must be 'allow' or 'deny'"))
+        }
+        effect = obj['effect'] as GrantEffect
       }
-      if (value['expiresAt'] !== undefined && !isIsoTimestamp(value['expiresAt'])) {
-        return fail(conductableError('INVALID', 'grant.expiresAt must be an ISO-8601 timestamp'))
+      let expiresAt: IsoTimestamp | undefined
+      if (obj['expiresAt'] !== undefined) {
+        if (!isIsoTimestamp(obj['expiresAt'])) {
+          return fail(conductableError('INVALID', 'grant.expiresAt must be an ISO-8601 timestamp'))
+        }
+        expiresAt = obj['expiresAt']
       }
-      if (value['confirmationToken'] !== undefined) {
-        const c = validateRequiredText(value['confirmationToken'], 'grant.confirmationToken', 256)
+      let confirmationToken: string | undefined
+      if (obj['confirmationToken'] !== undefined) {
+        const c = validateRequiredText(obj['confirmationToken'], 'grant.confirmationToken', 256)
         if (!c.ok) return c
+        confirmationToken = c.value
       }
-      return ok(value as unknown as ChannelCommandV1)
+      return ok({
+        kind: 'grant',
+        grantee: grantee.value,
+        capability: cap.value,
+        scopeId: scope.value,
+        ...(resourceRef !== undefined ? { resourceRef } : {}),
+        ...(effect !== undefined ? { effect } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(confirmationToken !== undefined ? { confirmationToken } : {}),
+      })
     }
 
     case 'revoke': {
-      const keys = validateStrictObjectKeys(
+      const strict = readPlainDataObject(
         value,
-        new Set(['kind', 'target', 'scopeId', 'confirmationToken']),
         'revoke',
+        new Set(['kind', 'target', 'scopeId', 'confirmationToken']),
       )
-      if (!keys.ok) return keys
-      const target = value['target']
-      if (!isPlainRecord(target)) {
-        return fail(conductableError('INVALID', 'revoke.target must be an object'))
-      }
-      if (target['kind'] === 'grant') {
-        const tk = validateStrictObjectKeys(target, new Set(['kind', 'grantId']), 'revoke.target')
+      if (!strict.ok) return strict
+      const obj = strict.value
+      const targetRaw = readPlainDataObject(obj['target'], 'revoke.target')
+      if (!targetRaw.ok) return targetRaw
+      let target: RevokeTargetV1
+      if (targetRaw.value['kind'] === 'grant') {
+        const tk = readPlainDataObject(obj['target'], 'revoke.target', new Set(['kind', 'grantId']))
         if (!tk.ok) return tk
-        const gid = validateRequiredText(target['grantId'], 'revoke.target.grantId', 256)
+        const gid = validateRequiredText(tk.value['grantId'], 'revoke.target.grantId', 256)
         if (!gid.ok) return gid
-      } else if (target['kind'] === 'binding') {
-        const tk = validateStrictObjectKeys(target, new Set(['kind', 'bindingId']), 'revoke.target')
+        target = { kind: 'grant', grantId: gid.value }
+      } else if (targetRaw.value['kind'] === 'binding') {
+        const tk = readPlainDataObject(obj['target'], 'revoke.target', new Set(['kind', 'bindingId']))
         if (!tk.ok) return tk
-        const bid = validateRequiredText(target['bindingId'], 'revoke.target.bindingId', 256)
+        const bid = validateRequiredText(tk.value['bindingId'], 'revoke.target.bindingId', 256)
         if (!bid.ok) return bid
+        target = { kind: 'binding', bindingId: bid.value }
       } else {
         return fail(conductableError('INVALID', "revoke.target.kind must be 'grant' or 'binding'"))
       }
-      if (value['scopeId'] !== undefined) {
-        const s = validateRequiredText(value['scopeId'], 'revoke.scopeId', 128)
+      let scopeId: ScopeId | undefined
+      if (obj['scopeId'] !== undefined) {
+        const s = validateRequiredText(obj['scopeId'], 'revoke.scopeId', 128)
         if (!s.ok) return s
+        scopeId = s.value
       }
-      if (value['confirmationToken'] !== undefined) {
-        const c = validateRequiredText(value['confirmationToken'], 'revoke.confirmationToken', 256)
+      let confirmationToken: string | undefined
+      if (obj['confirmationToken'] !== undefined) {
+        const c = validateRequiredText(obj['confirmationToken'], 'revoke.confirmationToken', 256)
         if (!c.ok) return c
+        confirmationToken = c.value
       }
-      return ok(value as unknown as ChannelCommandV1)
+      return ok({
+        kind: 'revoke',
+        target,
+        ...(scopeId !== undefined ? { scopeId } : {}),
+        ...(confirmationToken !== undefined ? { confirmationToken } : {}),
+      })
     }
 
     default:
@@ -675,12 +988,13 @@ export function validateChannelCommandV1(
 }
 
 /**
- * Derives a deterministic, browser-safe `RequestId` from a verified channel platform event
- * (`platform`, canonical `endpointRef`, platform-unique `eventId`, and optional step `suffix`
- * such as `'delegate'` for multi-step `createTask` + `delegate`).
+ * Derives a deterministic, collision-free, browser-safe `RequestId` from a verified channel
+ * platform event (`platform`, canonical `endpointRef`, delimiter-free platform-unique `eventId`,
+ * and optional step `suffix` such as `'delegate'` for multi-step `createTask` + `delegate`).
  *
- * Ensures platform webhook retries, gateway reconnects, and restarts replay idempotently through
- * the domain services' transactional command ledgers (ADR-0007 §7, ADR-0016 §4).
+ * `:` is reserved as the segment delimiter and rejected in `eventId` and `suffix` so distinct
+ * `(eventId, suffix)` pairs can never collide. Adapters whose platform event IDs contain `:` or
+ * exceed 128 chars MUST pre-hash `eventId` (e.g. SHA-256 hex) before calling this helper.
  */
 export function deriveChannelCommandRequestId(
   platform: ChannelEndpointPlatform,
@@ -688,20 +1002,23 @@ export function deriveChannelCommandRequestId(
   eventId: string,
   suffix?: string,
 ): ResultV1<RequestId> {
+  if (typeof endpointRef !== 'string') {
+    return fail(conductableError('INVALID', 'endpointRef must be a string'))
+  }
   const parsed = parseChannelEndpointRef(endpointRef)
   if (!parsed || parsed.platform !== platform) {
     return fail(
       conductableError('INVALID', `endpointRef must be a valid canonical '${platform}' channel EndpointRef`),
     )
   }
-  if (!EVENT_ID_RE.test(eventId)) {
+  if (typeof eventId !== 'string' || !EVENT_ID_RE.test(eventId)) {
     return fail(
-      conductableError('INVALID', 'eventId must match /^[A-Za-z0-9._:@/-]{1,128}$/'),
+      conductableError('INVALID', 'eventId must be a string matching /^[A-Za-z0-9._@/-]{1,128}$/ (no colon delimiter)'),
     )
   }
-  if (suffix !== undefined && !SUFFIX_RE.test(suffix)) {
+  if (suffix !== undefined && (typeof suffix !== 'string' || !SUFFIX_RE.test(suffix))) {
     return fail(
-      conductableError('INVALID', 'suffix must match /^[A-Za-z0-9._-]{1,32}$/'),
+      conductableError('INVALID', 'suffix must be a string matching /^[A-Za-z0-9._-]{1,32}$/'),
     )
   }
   const base = `chcmd_v1:${platform}:${parsed.botOrAppId}:${parsed.platformUserId}:${eventId}`
