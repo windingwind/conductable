@@ -2,9 +2,10 @@
  * Live probe runner and deterministic outcome evaluator for PROV-03 Claude `PreToolUse`
  * `defer` / cross-process `resume` evidence (spec pp.24, 32).
  *
- * Spawns two separate Node processes with strictly scrubbed environments (using only the
- * designated `CONDUCTABLE_TEST_CLAUDE_HOME` as `CLAUDE_CONFIG_DIR`) so the restart boundary is a
- * real OS process boundary, and classifies the observed SDK behavior with zero assumptions.
+ * Spawns two separate Node processes with strictly scrubbed environments sharing a disposable
+ * mode-0700 clone under `artifacts/tmp` (auth files copied read-only from `CONDUCTABLE_TEST_CLAUDE_HOME`,
+ * deleted in `finally`, never writing to the test home) so the restart boundary is a real OS
+ * process boundary, and classifies the observed SDK behavior with zero assumptions.
  */
 import { execFile } from 'node:child_process'
 import { join, resolve } from 'node:path'

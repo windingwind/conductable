@@ -17,8 +17,9 @@ import {
   PROBE_MODEL,
   REPO_ROOT,
   TMP_ROOT,
+  assertNotDesignatedClaudeTestHome,
   loadPinnedSdk,
-  prepareProbeEnv,
+  prepareDisposableProbeEnv,
   summarizeMessage,
   writeLine,
   writeTrace,
@@ -30,91 +31,101 @@ const HOST_BOUND_IDENTITY = Object.freeze({
 })
 
 /** Run P0-B.1: preset claude_code, settingSources (user apiKeyHelper + project CLAUDE.md), history, resume. */
-export async function runConfigHistoryProbe(promoteTraces = false) {
+export async function runConfigHistoryProbe(promoteTraces = false, providedEnv = null) {
   const { sdk } = await loadPinnedSdk()
   const ws = createConfigWorkspace()
-  const env = prepareProbeEnv()
+  const prepared = providedEnv ? null : prepareDisposableProbeEnv()
+  const env = providedEnv ?? prepared.env
+  assertNotDesignatedClaudeTestHome(env.CLAUDE_CONFIG_DIR)
   const trace = []
+  try {
+    writeLine('[P0-B.1] Turn 1: create session with preset claude_code + settingSources [user, project, local]')
+    const turn1 = await collectQuery(
+      sdk.query({
+        prompt:
+          'What is the exact value of CONDUCTABLE_P0B_MARKER from CLAUDE.md? Also remember the codeword COBALT-9 for our next turn. Reply in one short sentence without running tools.',
+        options: buildBaseOptions(ws, env, ['user', 'project', 'local'], 2),
+      }),
+      'turn1',
+      trace,
+    )
+    if (!turn1.sessionId) throw new ProbeRuntimeError('P0-B.1: no session_id returned in turn 1')
 
-  writeLine('[P0-B.1] Turn 1: create session with preset claude_code + settingSources [user, project, local]')
-  const turn1 = await collectQuery(
-    sdk.query({
-      prompt:
-        'What is the exact value of CONDUCTABLE_P0B_MARKER from CLAUDE.md? Also remember the codeword COBALT-9 for our next turn. Reply in one short sentence without running tools.',
-      options: buildBaseOptions(ws, env, ['user', 'project', 'local'], 2),
-    }),
-    'turn1',
-    trace,
-  )
-  if (!turn1.sessionId) throw new ProbeRuntimeError('P0-B.1: no session_id returned in turn 1')
+    const history1 = await recordHistorySnapshot(sdk, turn1.sessionId, ws, 'history_check_1', trace)
+    writeLine(`[P0-B.1] Turn 2: resume native session_id=${turn1.sessionId}`)
+    const turn2 = await collectQuery(
+      sdk.query({
+        prompt: 'What was the codeword I asked you to remember in the previous turn? Reply with just the codeword.',
+        options: { ...buildBaseOptions(ws, env, ['user', 'project', 'local'], 2), resume: turn1.sessionId },
+      }),
+      'turn2_resume',
+      trace,
+    )
+    const history2 = await recordHistorySnapshot(sdk, turn1.sessionId, ws, 'history_check_2', trace)
 
-  const history1 = await recordHistorySnapshot(sdk, turn1.sessionId, ws, 'history_check_1', trace)
-  writeLine(`[P0-B.1] Turn 2: resume native session_id=${turn1.sessionId}`)
-  const turn2 = await collectQuery(
-    sdk.query({
-      prompt: 'What was the codeword I asked you to remember in the previous turn? Reply with just the codeword.',
-      options: { ...buildBaseOptions(ws, env, ['user', 'project', 'local'], 2), resume: turn1.sessionId },
-    }),
-    'turn2_resume',
-    trace,
-  )
-  const history2 = await recordHistorySnapshot(sdk, turn1.sessionId, ws, 'history_check_2', trace)
-
-  const checks = {
-    bundledCliVersionMatched: turn1.cliVersion === EXPECTED_BUNDLED_CLI_VERSION && turn2.cliVersion === EXPECTED_BUNDLED_CLI_VERSION,
-    userSettingAuthObserved: Boolean(turn1.apiKeySource && turn1.apiKeySource !== 'none'),
-    markerLoadedFromClaudeMd: String(turn1.result?.result ?? '').includes('ORBIT-42'),
-    sameSessionIdOnResume: turn2.sessionId === turn1.sessionId,
-    codewordRecalledOnResume: String(turn2.result?.result ?? '').includes('COBALT-9'),
-    nativeHistoryPreserved: history1.length >= 2 && history2.length > history1.length,
+    const checks = {
+      bundledCliVersionMatched: turn1.cliVersion === EXPECTED_BUNDLED_CLI_VERSION && turn2.cliVersion === EXPECTED_BUNDLED_CLI_VERSION,
+      userSettingAuthObserved: Boolean(turn1.apiKeySource && turn1.apiKeySource !== 'none'),
+      markerLoadedFromClaudeMd: String(turn1.result?.result ?? '').includes('ORBIT-42'),
+      sameSessionIdOnResume: turn2.sessionId === turn1.sessionId,
+      codewordRecalledOnResume: String(turn2.result?.result ?? '').includes('COBALT-9'),
+      nativeHistoryPreserved: history1.length >= 2 && history2.length > history1.length,
+    }
+    assertAllChecksPassed('P0-B.1', checks)
+    const tracePath = writeTrace('p0-b-1-config-preset-history.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
+    writeLine(`[P0-B.1] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
+    return { checks, tracePath, sessionId: turn1.sessionId }
+  } finally {
+    prepared?.dispose()
   }
-  assertAllChecksPassed('P0-B.1', checks)
-  const tracePath = writeTrace('p0-b-1-config-preset-history.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
-  writeLine(`[P0-B.1] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
-  return { checks, tracePath, sessionId: turn1.sessionId }
 }
 
 /** Run P0-B.2: active scoped SDK MCP tool + workspace-scoped Write allow & deny via canUseTool. */
-export async function runMcpApprovalProbe(promoteTraces = false) {
+export async function runMcpApprovalProbe(promoteTraces = false, providedEnv = null) {
   const { sdk, z } = await loadPinnedSdk()
   const ws = join(TMP_ROOT, `ws2-${Date.now()}`)
   mkdirSync(ws, { recursive: true })
-  const env = prepareProbeEnv()
+  const prepared = providedEnv ? null : prepareDisposableProbeEnv()
+  const env = providedEnv ?? prepared.env
+  assertNotDesignatedClaudeTestHome(env.CLAUDE_CONFIG_DIR)
   const trace = []
   const mcpCalls = []
   const permissionLog = []
   const allowFile = join(ws, 'approved.txt')
   const denyFile = join(ws, 'denied.txt')
+  try {
+    const policy = createScopedApprovalPolicy({
+      workspaceRoot: ws,
+      allowedWritePath: 'approved.txt',
+      expectedWriteContent: 'ALLOW_OK',
+      allowedMcpTool: 'mcp__conductable__conductable_ping',
+      allowedMcpServer: 'conductable',
+    })
+    const conductableServer = createProbeMcpServer(sdk, z, mcpCalls, trace)
+    const canUseTool = createProbeCanUseTool(policy, permissionLog, trace)
 
-  const policy = createScopedApprovalPolicy({
-    workspaceRoot: ws,
-    allowedWritePath: 'approved.txt',
-    expectedWriteContent: 'ALLOW_OK',
-    allowedMcpTool: 'mcp__conductable__conductable_ping',
-    allowedMcpServer: 'conductable',
-  })
-  const conductableServer = createProbeMcpServer(sdk, z, mcpCalls, trace)
-  const canUseTool = createProbeCanUseTool(policy, permissionLog, trace)
+    writeLine('[P0-B.2] Running turn with scoped SDK MCP tool + Write allow + Write deny')
+    const turn = await collectQuery(
+      sdk.query({
+        prompt: buildMcpProbePrompt(allowFile, denyFile),
+        options: {
+          ...buildBaseOptions(ws, env, ['user'], 6),
+          mcpServers: { conductable: conductableServer },
+          canUseTool,
+        },
+      }),
+      'turn',
+      trace,
+    )
 
-  writeLine('[P0-B.2] Running turn with scoped SDK MCP tool + Write allow + Write deny')
-  const turn = await collectQuery(
-    sdk.query({
-      prompt: buildMcpProbePrompt(allowFile, denyFile),
-      options: {
-        ...buildBaseOptions(ws, env, ['user'], 6),
-        mcpServers: { conductable: conductableServer },
-        canUseTool,
-      },
-    }),
-    'turn',
-    trace,
-  )
-
-  const checks = evaluateMcpChecks(turn, mcpCalls, permissionLog, allowFile, denyFile)
-  assertAllChecksPassed('P0-B.2', checks)
-  const tracePath = writeTrace('p0-b-2-mcp-and-canusetool.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
-  writeLine(`[P0-B.2] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
-  return { checks, tracePath }
+    const checks = evaluateMcpChecks(turn, mcpCalls, permissionLog, allowFile, denyFile)
+    assertAllChecksPassed('P0-B.2', checks)
+    const tracePath = writeTrace('p0-b-2-mcp-and-canusetool.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
+    writeLine(`[P0-B.2] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
+    return { checks, tracePath }
+  } finally {
+    prepared?.dispose()
+  }
 }
 
 function createConfigWorkspace() {

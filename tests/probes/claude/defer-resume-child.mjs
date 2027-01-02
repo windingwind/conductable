@@ -5,8 +5,9 @@
  * `phase: 'resume'` (Turn 2 in a fresh Node process: resumes the session and allows ONLY if
  * `(session_id, toolUseID, toolName, actionDigest)` matches Turn 1's deferred tool).
  *
- * Invoked by `tests/probes/claude/defer-resume.ts` with a scrubbed environment containing only
- * the designated `CONDUCTABLE_TEST_CLAUDE_HOME` as `CLAUDE_CONFIG_DIR`.
+ * Invoked by `tests/probes/claude/defer-resume.ts` with a scrubbed environment whose
+ * `CLAUDE_CONFIG_DIR` points at the shared disposable mode-0700 clone under `artifacts/tmp`
+ * (never directly at `CONDUCTABLE_TEST_CLAUDE_HOME`).
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'

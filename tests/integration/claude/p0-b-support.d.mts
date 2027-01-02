@@ -8,6 +8,7 @@ export declare function assertNotDesignatedClaudeTestHome(
 export declare function cloneClaudeAuthToDisposableConfigDir(
   sourceConfigDir: string,
   parentDir?: string,
+  baseEnv?: Readonly<Record<string, string | undefined>>,
 ): { readonly configDir: string; dispose(): void }
 export declare function createEphemeralClaudeConfigDir(parentDir?: string): string
 export declare function stripAmbientAnthropicEnv<T extends Record<string, string | undefined>>(targetEnv: T): T

@@ -2,7 +2,7 @@
  * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
  * CLI argument validation, and sentinel-secret redaction.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -29,7 +29,9 @@ import { buildSubprocessEnv } from '../../../packages/provider-claude/src/infra/
 import {
   applyIsolatedClaudeProcessEnv,
   assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
   createEphemeralClaudeConfigDir,
+  hasClaudeConfigAuth,
   loadPinnedSdk,
   prepareDisposableProbeEnv,
   prepareProbeEnv,
@@ -37,6 +39,8 @@ import {
   summarizeMessage,
   withIsolatedP0bEnv,
 } from './p0-b-support.mjs'
+import { createRealClaudeLiveSession } from '../../probes/ring/live-ring-runner.js'
+import { createResolvedToolAttachment } from '../../../packages/api-v1/src/session/index.js'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 import {
   resolveClaudeProbeAuth,
@@ -607,6 +611,68 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
       rmSync(ambientDir, { recursive: true, force: true })
       rmSync(designatedDir, { recursive: true, force: true })
       rmSync(wsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects ..scratch containment bypass, symlink-only auth, and nested destination before mkdir; isolates MSG-03 ring factory', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'claude-guard-strict-'))
+    const symlinkOnlyHome = mkdtempSync(join(tmpdir(), 'claude-symlink-only-'))
+    const helperTarget = join(fakeHome, 'real-settings.json')
+    try {
+      writeFileSync(helperTarget, JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+      writeFileSync(join(fakeHome, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+
+      // 1. '..scratch' inside test home MUST be rejected (not mistaken for '../').
+      const env = { CONDUCTABLE_TEST_CLAUDE_HOME: fakeHome }
+      expect(() => assertNotDesignatedClaudeTestHome(join(fakeHome, '..scratch'), env)).toThrow(
+        /CONDUCTABLE_TEST_CLAUDE_HOME/,
+      )
+
+      // 2. Destination nested inside source MUST fail BEFORE mkdir/copy (zero files created under source).
+      const beforeEntries = readdirSync(fakeHome).toSorted()
+      expect(() =>
+        cloneClaudeAuthToDisposableConfigDir(fakeHome, join(fakeHome, 'nested-dest'), env),
+      ).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME|inside source/)
+      expect(readdirSync(fakeHome).toSorted()).toEqual(beforeEntries)
+
+      // 3. Symlink-only settings.json MUST NOT authenticate preflight (returns false / NOT_VERIFIED).
+      symlinkSync(helperTarget, join(symlinkOnlyHome, 'settings.json'))
+      expect(hasClaudeConfigAuth(symlinkOnlyHome)).toBe(false)
+      expect(resolveClaudeProbeAuth({ CONDUCTABLE_TEST_CLAUDE_HOME: symlinkOnlyHome })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+
+      // 4. MSG-03 createRealClaudeLiveSession clones auth into a disposable dir and never writes into homeDir.
+      const ringBefore = readdirSync(fakeHome).toSorted()
+      const attachment = createResolvedToolAttachment(
+        {
+          participantId: 'p_ring_guard' as never,
+          bindingId: 'b_ring_guard' as never,
+          epoch: 1,
+          toolsetRef: 'ts_ring_guard' as never,
+          capabilityProfileRef: 'cp_ring_guard' as never,
+        },
+        {
+          kind: 'mcp-stdio',
+          serverName: 'conductable',
+          command: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+          env: {},
+        },
+      )
+      const session = await createRealClaudeLiveSession({ homeDir: fakeHome, attachment })
+      try {
+        expect(readdirSync(fakeHome).toSorted()).toEqual(ringBefore)
+        expect(existsSync(join(fakeHome, 'conductable-pending-sessions.json'))).toBe(false)
+      } finally {
+        await session.dispose()
+      }
+      expect(readdirSync(fakeHome).toSorted()).toEqual(ringBefore)
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true })
+      rmSync(symlinkOnlyHome, { recursive: true, force: true })
     }
   })
 })
