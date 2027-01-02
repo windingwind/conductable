@@ -99,10 +99,12 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   let orgGateHandle: InternalRecoveryStageHandle | undefined
   let registeredStage1 = false
   let registeredStage2 = false
+  let stage1Status: string | undefined
+  let stage2Status: string | undefined
   if (gate && internalRegistry) {
     const snap = gate.snapshot()
-    const stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
-    const stage2Status = snap.stages.find(s => s.stage === 'identity-grants')?.status
+    stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
+    stage2Status = snap.stages.find(s => s.stage === 'identity-grants')?.status
     const stagesToOwn: RestartRecoveryStageV1[] = []
     if (stage1Status === 'pending' || stage1Status === 'running') {
       stagesToOwn.push('migration-backup')
@@ -137,18 +139,33 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
 
   try {
     const repository = new OrganizationRepository(db)
-    repository.ensureDefaultPersonalOrg()
     const runtime = createOrganizationRuntime({ repository })
     ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
     const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
     const disposers: Array<() => void> = []
-    if (access) {
-      disposers.push(access.register('authority', runtime.authority))
-      disposers.push(access.register('view', runtime.viewProvider))
-    }
-
     const abortController = new AbortController()
     let disposed = false
+
+    const activateIdentityGrants = (): void => {
+      repository.ensureDefaultPersonalOrg()
+      if (disposed || !access) return
+      const registered: Array<() => void> = []
+      try {
+        registered.push(access.register('authority', runtime.authority))
+        registered.push(access.register('view', runtime.viewProvider))
+      } catch (err) {
+        for (let i = registered.length - 1; i >= 0; i -= 1) {
+          try {
+            registered[i]?.()
+          } catch {
+            // Best-effort rollback of partial registration on Stage 2 failure.
+          }
+        }
+        throw err
+      }
+      disposers.push(...registered)
+    }
+
     if (orgGateHandle && registeredStage1) {
       orgGateHandle.complete('migration-backup', 'ready')
     }
@@ -159,11 +176,27 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
           const stage1 = await gate.waitFor('migration-backup', { signal: abortController.signal })
           if (disposed || stage1.status !== 'ready') return
           boundHandle.start('identity-grants')
-          boundHandle.complete('identity-grants', 'ready')
+          try {
+            activateIdentityGrants()
+            if (disposed) return
+            boundHandle.complete('identity-grants', 'ready')
+          } catch (err) {
+            if (!disposed) {
+              try {
+                boundHandle.complete('identity-grants', 'failed', {
+                  error: err instanceof Error ? err.name : 'unknown',
+                })
+              } catch {
+                // Ignore gate completion errors while failing Stage 2 closed.
+              }
+            }
+          }
         } catch {
           // Cleanly absorb abort/disposal without unhandled rejections.
         }
       })()
+    } else if (stage1Status !== 'failed' && stage2Status !== 'failed') {
+      activateIdentityGrants()
     }
 
     ctx.effect(() => () => {
