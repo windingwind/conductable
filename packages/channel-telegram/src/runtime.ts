@@ -5,7 +5,7 @@
  * (per-member `MemberReceiptV1[]` settlement + SQLite-backed `reconcile`), inbound webhook/polling
  * verification, deduplication, untrusted text containment, and structured decision callbacks.
  */
-import { timingSafeEqual } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type {
   AccessServiceV1,
   BoundClientV1,
@@ -17,7 +17,9 @@ import {
   conductableError,
   type ConductableErrorCode,
   type ResultV1,
+  type Revision,
 } from '@conductable/api-v1/common'
+import type { DecisionId } from '@conductable/api-v1/coordination'
 import type {
   DeliveryId,
   DeliveryReceiptV1,
@@ -116,17 +118,54 @@ export interface TelegramChannelRuntimeOptions {
   readonly assertionTtlMs?: number
 }
 
+/** Input for registering a compact <=64-byte opaque Telegram `callback_data` reference. */
+export interface TelegramCallbackReferenceInput {
+  readonly expectedSenderUserId: string
+  readonly decisionId: string
+  readonly revision: number
+  readonly actionDigest: string
+  readonly action: 'approve' | 'deny' | 'answer'
+  readonly answer?: string
+  readonly reason?: string
+}
+
 /** Running `@conductable/channel-telegram` runtime handle. */
 export interface TelegramChannelRuntime {
   readonly ingressId: IngressId
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setAccess(access: AccessServiceV1 | undefined): void
+  registerDecisionCallback(input: TelegramCallbackReferenceInput): string
   handleInboundUpdate(update: TelegramInboundUpdate, meta?: TelegramInboundMeta): Promise<TelegramInboundOutcome>
   getLastUpdateId(): number | undefined
   dispose(): void
 }
 
 const GENERIC_AUTH_REFUSAL = 'Access denied.'
+
+function defaultTelegramDecisionCallback(
+  client: BoundClientV1,
+  input: TelegramDecisionCallbackInput,
+): Promise<ResultV1<unknown>> {
+  if (!client.coordination) {
+    return Promise.resolve({
+      ok: false,
+      error: conductableError('UNAVAILABLE', 'coordination service is not available'),
+    })
+  }
+  return client.coordination.command('respondDecision', {
+    requestId: asRequestId(input.requestId),
+    decisionId: input.decisionId as DecisionId,
+    revision: input.revision as Revision,
+    expectedActionDigest: input.actionDigest,
+    decision: {
+      action: input.action,
+      decisionId: input.decisionId,
+      ...(input.answer !== undefined ? { answer: input.answer } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    },
+  })
+}
 
 function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8')
@@ -199,6 +238,9 @@ export function createTelegramChannelRuntime(
   ]
   const scrub = (text: string) => redactTelegramSecrets(text, secretsToRedact)
   const inFlight = new Map<string, Promise<void>>()
+  const callbackRefs = new Map<string, TelegramCallbackReferenceInput>()
+  let activeAccess: AccessServiceV1 | undefined = options.access
+  const decisionCallback = options.onDecisionCallback ?? defaultTelegramDecisionCallback
 
   const transport: EndpointTransportV1 = {
     id: 'telegram',
@@ -391,7 +433,7 @@ export function createTelegramChannelRuntime(
       // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
       store.recordInboundPending(eventId, now, cursor)
 
-      if (!options.access) {
+      if (!activeAccess) {
         return {
           kind: 'rejected',
           code: 'UNAVAILABLE',
@@ -401,7 +443,7 @@ export function createTelegramChannelRuntime(
       }
 
       const assertion = assertions.mint(endpointRef)
-      const authRes = await options.access.authenticate({
+      const authRes = await activeAccess.authenticate({
         kind: 'channelIdentity',
         ingressId,
         assertion,
@@ -426,7 +468,39 @@ export function createTelegramChannelRuntime(
 
       if (isCallback) {
         const rawData = update.callbackQuery?.data ?? ''
-        const parsed = parseDecisionCallbackData(requestId, rawData)
+        let parsed: TelegramDecisionCallbackInput | undefined
+        if (rawData.startsWith('cb:')) {
+          const ref = callbackRefs.get(rawData)
+          if (!ref) {
+            store.clearInboundPending(now, cursor)
+            return {
+              kind: 'rejected',
+              code: 'INVALID',
+              externalNotice: 'Invalid action payload.',
+              message: 'unknown or expired Telegram callback_data reference',
+            }
+          }
+          if (String(from.id) !== ref.expectedSenderUserId) {
+            store.clearInboundPending(now, cursor)
+            return {
+              kind: 'rejected',
+              code: 'FORBIDDEN',
+              externalNotice: GENERIC_AUTH_REFUSAL,
+              message: 'Telegram callback sender does not match registered decision recipient',
+            }
+          }
+          parsed = {
+            requestId,
+            decisionId: ref.decisionId,
+            revision: ref.revision,
+            actionDigest: ref.actionDigest,
+            action: ref.action,
+            ...(ref.answer !== undefined ? { answer: ref.answer } : {}),
+            ...(ref.reason !== undefined ? { reason: ref.reason } : {}),
+          }
+        } else {
+          parsed = parseDecisionCallbackData(requestId, rawData)
+        }
         if (!parsed) {
           store.clearInboundPending(now, cursor)
           return {
@@ -434,14 +508,6 @@ export function createTelegramChannelRuntime(
             code: 'INVALID',
             externalNotice: 'Invalid action payload.',
             message: 'malformed Telegram callback_query payload',
-          }
-        }
-        if (!options.onDecisionCallback) {
-          return {
-            kind: 'rejected',
-            code: 'UNAVAILABLE',
-            externalNotice: 'Decision service is currently unavailable.',
-            message: 'coordination decision handler is not configured',
           }
         }
         if (
@@ -461,7 +527,7 @@ export function createTelegramChannelRuntime(
           ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
           ...(parsed.reason !== undefined ? { reason: scrub(parsed.reason) } : {}),
         }
-        const cbRes = await options.onDecisionCallback(client, safeCallback)
+        const cbRes = await decisionCallback(client, safeCallback)
         if (!cbRes.ok) {
           if (cbRes.error.code !== 'UNAVAILABLE' && cbRes.error.code !== 'IN_DOUBT') {
             store.clearInboundPending(now, cursor)
@@ -473,6 +539,7 @@ export function createTelegramChannelRuntime(
             message: scrub(cbRes.error.message),
           }
         }
+        if (rawData.startsWith('cb:')) callbackRefs.delete(rawData)
         store.recordInboundSuccess(eventId, requestId, now, cursor)
         return { kind: 'dispatched', requestId }
       }
@@ -528,12 +595,26 @@ export function createTelegramChannelRuntime(
     ingressId,
     ingressVerifier,
     transport,
+    setAccess(next: AccessServiceV1 | undefined): void {
+      activeAccess = next
+    },
+    registerDecisionCallback(input: TelegramCallbackReferenceInput): string {
+      if (callbackRefs.size >= 10_000) {
+        const oldest = callbackRefs.keys().next().value
+        if (oldest !== undefined) callbackRefs.delete(oldest)
+      }
+      // Compact 19-byte opaque token (well within Telegram's 64-byte callback_data limit).
+      const token = `cb:${randomBytes(8).toString('hex')}`
+      callbackRefs.set(token, input)
+      return token
+    },
     handleInboundUpdate,
     getLastUpdateId(): number | undefined {
       const val = store.getCursor('last_update_id')
       return val === undefined ? undefined : Number(val)
     },
     dispose(): void {
+      callbackRefs.clear()
       assertions.dispose()
       store.close()
     },

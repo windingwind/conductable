@@ -49,6 +49,12 @@ import {
   type ParsedFeishuAccountId,
   type ParsedFeishuEndpointRef,
 } from './endpoint-ref.js'
+import {
+  createFeishuWebSocketInboundSource,
+  decodeFeishuPbbp2Frame,
+  encodeFeishuPbbp2Frame,
+  type FeishuWebSocketInboundOptions,
+} from './inbound.js'
 import { containsFeishuSecret, redactFeishuSecrets } from './redact.js'
 import {
   FakeFeishuInboundSource,
@@ -101,13 +107,24 @@ export interface FeishuPluginConfig {
   readonly appSecret?: string
   readonly encryptKey?: string
   readonly verificationToken?: string
+  readonly retryDelayMs?: number
   readonly ingressId?: IngressId
   readonly defaultTargetParticipantId?: ParticipantId
   readonly defaultScopeId?: ScopeId
+  readonly fetchImpl?: typeof fetch
+  readonly wsImpl?: typeof WebSocket
   readonly onDecisionCallback?: (
     client: BoundClientV1,
     input: FeishuDecisionCallbackInput,
   ) => Promise<ResultV1<unknown>>
+  readonly onStatus?: (status: FeishuPluginStatus) => void
+}
+
+/** Loud availability status emitted by `@conductable/channel-feishu` (D326 PI-01). */
+export interface FeishuPluginStatus {
+  readonly status: 'ACTIVE' | 'UNAVAILABLE'
+  readonly missingDependencies: readonly string[]
+  readonly inboundActive: boolean
 }
 
 export {
@@ -126,7 +143,10 @@ export {
   createFeishuChannelRuntime,
   createFeishuHttpClient,
   createFeishuTransport,
+  createFeishuWebSocketInboundSource,
+  decodeFeishuPbbp2Frame,
   decryptFeishuPayload,
+  encodeFeishuPbbp2Frame,
   encryptFeishuPayloadForTest,
   parseCardActionValue,
   parseDecryptedFeishuWebhookPayload,
@@ -163,15 +183,14 @@ export {
   type FeishuTransportDependencies,
   type FeishuWebhookParseResult,
   type FeishuWebhookVerificationContext,
+  type FeishuWebSocketInboundOptions,
   type ParsedFeishuAccountId,
   type ParsedFeishuEndpointRef,
 }
 
-/** Activate `@conductable/channel-feishu`, registering ingress, transport, and inbound source with cleanup on dispose. */
+/** Activate `@conductable/channel-feishu`, resolving services via `ctx.inject` with reload re-wiring. */
 export function apply(ctx: Context, config?: FeishuPluginConfig): void {
   const dbPath = resolveFeishuDbPath(ctx as unknown as FeishuProfilePathContext, config?.dbPath)
-  const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
-  const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
   const appId = config?.appId ?? 'cli_unconfigured'
   const apiClient =
     config?.apiClient ??
@@ -180,6 +199,7 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
           appId,
           appSecret: config.appSecret,
           ...(config.domain !== undefined ? { domain: config.domain } : {}),
+          ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
           extraSecretsForRedaction: [
             ...(config.verificationToken ? [config.verificationToken] : []),
             ...(config.encryptKey ? [config.encryptKey] : []),
@@ -187,7 +207,7 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
         })
       : {
           async sendMessage() {
-            return { kind: 'server_error', status: 503, message: 'feishu appSecret not configured' }
+            return { kind: 'server_error' as const, status: 503, message: 'feishu appSecret not configured' }
           },
         })
 
@@ -195,7 +215,6 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
     appId,
     dbPath,
     apiClient,
-    ...(access ? { access } : {}),
     ...(config?.mode !== undefined ? { mode: config.mode } : {}),
     ...(config?.ingressId !== undefined ? { ingressId: config.ingressId } : {}),
     ...(config?.encryptKey !== undefined ? { encryptKey: config.encryptKey } : {}),
@@ -208,32 +227,106 @@ export function apply(ctx: Context, config?: FeishuPluginConfig): void {
     ...(config?.onDecisionCallback !== undefined ? { onDecisionCallback: config.onDecisionCallback } : {}),
   })
 
-  const disposers: Disposer[] = []
-  try {
-    if (access) {
-      disposers.push(access.register('ingress', runtime.ingressVerifier))
+  let hasAccess = false
+  let hasMessaging = false
+  let inboundActive = false
+  const logWarn = (msg: string) => {
+    const logger = (ctx as unknown as { logger?: { warn?: (m: string) => void } }).logger
+    if (typeof logger?.warn === 'function') logger.warn(msg)
+    else console.warn(`[${name}] ${msg}`)
+  }
+  const emitStatus = () => {
+    const missing: string[] = []
+    if (!hasAccess) missing.push(ACCESS_SERVICE_KEY)
+    if (!hasMessaging) missing.push(MESSAGING_SERVICE_KEY)
+    if (!inboundActive) missing.push('appId+appSecret/inboundSource')
+    const status: FeishuPluginStatus = {
+      status: missing.length === 0 ? 'ACTIVE' : 'UNAVAILABLE',
+      missingDependencies: missing,
+      inboundActive,
     }
-    if (messaging) {
-      disposers.push(messaging.register('endpoint', runtime.transport))
+    config?.onStatus?.(status)
+    if (status.status === 'UNAVAILABLE') {
+      logWarn(`UNAVAILABLE: missing dependency/config (${missing.join(', ')})`)
     }
-    if (config?.inboundSource) {
-      const stopSource = config.inboundSource.start({
-        mode: runtime.mode,
-        onEvent: (event) => runtime.handleInboundEvent(event),
-        onHttpWebhook: (input) => runtime.handleHttpWebhook(input),
-      })
-      if (typeof stopSource === 'function') {
-        disposers.push(stopSource)
-      }
-    }
-  } catch (err) {
-    for (const d of disposers.toReversed()) d()
-    runtime.dispose()
-    throw err
   }
 
+  const bindAccess = (access: AccessServiceV1, scopeCtx: Context) => {
+    runtime.setAccess(access)
+    const disposeIngress = access.register('ingress', runtime.ingressVerifier)
+    hasAccess = true
+    emitStatus()
+    scopeCtx.effect(() => () => {
+      disposeIngress()
+      runtime.setAccess(undefined)
+      hasAccess = false
+      emitStatus()
+    })
+  }
+  const bindMessaging = (messaging: MessagingRegistryV1, scopeCtx: Context) => {
+    const disposeTransport = messaging.register('endpoint', runtime.transport)
+    hasMessaging = true
+    emitStatus()
+    scopeCtx.effect(() => () => {
+      disposeTransport()
+      hasMessaging = false
+      emitStatus()
+    })
+  }
+
+  const fallbackDisposers: Disposer[] = []
+  if (typeof ctx.inject === 'function') {
+    ctx.inject([ACCESS_SERVICE_KEY], (subCtx) => {
+      bindAccess(subCtx.get(ACCESS_SERVICE_KEY) as AccessServiceV1, subCtx)
+    })
+    ctx.inject([MESSAGING_SERVICE_KEY], (subCtx) => {
+      bindMessaging(subCtx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1, subCtx)
+    })
+  } else {
+    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
+    const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
+    if (access) {
+      runtime.setAccess(access)
+      const d = access.register('ingress', runtime.ingressVerifier)
+      hasAccess = true
+      fallbackDisposers.push(() => { d(); runtime.setAccess(undefined); hasAccess = false })
+    }
+    if (messaging) {
+      const d = messaging.register('endpoint', runtime.transport)
+      hasMessaging = true
+      fallbackDisposers.push(() => { d(); hasMessaging = false })
+    }
+  }
+
+  const inboundSource: FeishuInboundSource | undefined =
+    config?.inboundSource ??
+    (runtime.mode === 'websocket' && config?.appId && config?.appSecret
+      ? createFeishuWebSocketInboundSource({
+          appId: config.appId,
+          appSecret: config.appSecret,
+          ...(config.domain !== undefined ? { domain: config.domain } : {}),
+          ...(config.retryDelayMs !== undefined ? { retryDelayMs: config.retryDelayMs } : {}),
+          ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+          ...(config.wsImpl ? { wsImpl: config.wsImpl } : {}),
+          onError: (m) => logWarn(`UNAVAILABLE: ${m}`),
+        })
+      : undefined)
+
+  let stopInbound: Disposer | void | undefined
+  if (inboundSource) {
+    stopInbound = inboundSource.start({
+      mode: runtime.mode,
+      onEvent: (event) => runtime.handleInboundEvent(event),
+      onHttpWebhook: (input) => runtime.handleHttpWebhook(input),
+    })
+    inboundActive = true
+  }
+  emitStatus()
+
   ctx.effect(() => () => {
-    for (const d of disposers.toReversed()) d()
+    if (typeof stopInbound === 'function') stopInbound()
+    inboundActive = false
+    for (const d of fallbackDisposers.toReversed()) d()
     runtime.dispose()
   })
 }

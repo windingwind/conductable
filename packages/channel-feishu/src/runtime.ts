@@ -19,7 +19,9 @@ import {
   type ConductableErrorCode,
   type Disposer,
   type ResultV1,
+  type Revision,
 } from '@conductable/api-v1/common'
+import type { DecisionId } from '@conductable/api-v1/coordination'
 import type { EndpointTransportV1 } from '@conductable/api-v1/messaging'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import { FeishuAssertionStore } from './assertions.js'
@@ -195,6 +197,7 @@ export interface FeishuChannelRuntime {
   readonly mode: FeishuIntakeMode
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setAccess(access: AccessServiceV1 | undefined): void
   handleInboundEvent(event: FeishuInboundEvent): Promise<FeishuInboundOutcome>
   handleHttpWebhook(input: FeishuHttpWebhookInput): Promise<FeishuInboundOutcome>
   getLastSequence(): number | undefined
@@ -204,6 +207,30 @@ export interface FeishuChannelRuntime {
 const GENERIC_AUTH_REFUSAL = 'Access denied.'
 const DEFAULT_MAX_TIMESTAMP_SKEW_SECONDS = 300
 const CURSOR_KEY = 'last_sequence'
+
+function defaultFeishuDecisionCallback(
+  client: BoundClientV1,
+  input: FeishuDecisionCallbackInput,
+): Promise<ResultV1<unknown>> {
+  if (!client.coordination) {
+    return Promise.resolve({
+      ok: false,
+      error: conductableError('UNAVAILABLE', 'coordination service is not available'),
+    })
+  }
+  return client.coordination.command('respondDecision', {
+    requestId: asRequestId(input.requestId),
+    decisionId: input.decisionId as DecisionId,
+    revision: input.revision as Revision,
+    expectedActionDigest: input.actionDigest,
+    decision: {
+      action: input.action,
+      decisionId: input.decisionId,
+      ...(input.answer !== undefined ? { answer: input.answer } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    },
+  })
+}
 
 function isRetryableOutcome(code: ConductableErrorCode): boolean {
   return code === 'UNAVAILABLE' || code === 'IN_DOUBT'
@@ -247,7 +274,10 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     ttlSeconds: maxSkewSeconds,
     ...(options.maxNonceCacheEntries !== undefined ? { maxEntries: options.maxNonceCacheEntries } : {}),
   })
+  const ingressVerifier = assertions.createVerifier(ingressId)
   const inFlight = new Set<string>()
+  let activeAccess: AccessServiceV1 | undefined = options.access
+  const decisionCallback = options.onDecisionCallback ?? defaultFeishuDecisionCallback
   let disposed = false
 
   const activeSecrets = (): string[] => {
@@ -319,7 +349,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     store.recordInboundPending(event.eventId, clock(), cursor)
 
     try {
-      if (!options.access) {
+      if (!activeAccess) {
         return {
           kind: 'rejected',
           code: 'UNAVAILABLE',
@@ -330,7 +360,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
 
       const endpointRef = buildFeishuEndpointRef(options.appId, verifiedOpenId)
       const assertion = assertions.mint(endpointRef)
-      const authRes = await options.access.authenticate({
+      const authRes = await activeAccess.authenticate({
         kind: 'channelIdentity',
         ingressId,
         assertion,
@@ -387,14 +417,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
       }
 
       const requestId = asRequestId(`ch:fs:card:${event.eventId}`)
-      if (!options.onDecisionCallback) {
-        return {
-          kind: 'rejected',
-          code: 'UNAVAILABLE',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message: 'onDecisionCallback is not configured',
-        }
-      }
       const val = event.actionValue
       const cbInput: FeishuDecisionCallbackInput = {
         requestId,
@@ -405,7 +427,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
         ...(val.answer !== undefined ? { answer: scrub(val.answer) } : {}),
         ...(val.reason !== undefined ? { reason: scrub(val.reason) } : {}),
       }
-      const cbRes = await options.onDecisionCallback(client, cbInput)
+      const cbRes = await decisionCallback(client, cbInput)
       if (!cbRes.ok) {
         if (!isRetryableOutcome(cbRes.error.code)) {
           store.clearInboundPending(clock(), cursor)
@@ -444,8 +466,11 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
   return {
     ingressId,
     mode,
-    ingressVerifier: assertions.createVerifier(ingressId),
+    ingressVerifier,
     transport,
+    setAccess(next: AccessServiceV1 | undefined): void {
+      activeAccess = next
+    },
 
     async handleInboundEvent(event: FeishuInboundEvent): Promise<FeishuInboundOutcome> {
       if (mode === 'http') {
