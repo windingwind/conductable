@@ -178,8 +178,23 @@ decision D298; additive-only after the R1 public freeze per ADR-0004):
 2. **Default transport mode for R1**: Confirm outbound-only connections (Telegram long-polling +
    Discord Gateway WebSocket) as the default R1 mode so no public HTTP ingress is required out of the
    box, with public webhook mode optional (behind TLS + rate limit + signature verification).
-3. **Human endpoint pairing UX**: Confirm whether R1 pairs human Telegram/Discord accounts via a
-   one-time owner-issued pairing code or explicit owner `bindEndpoint` command in UI/CLI.
+3. **Human endpoint pairing UX — Resolved (owner decision D325)**: Humans are full organization
+   participants. R1 implements owner-issued one-time pairing codes alongside explicit `bindEndpoint`
+   (retained as the admin fallback):
+   - `@conductable/organization` exposes `issuePairingCode(participantId, channel, ttlMs <= 15 min)`
+     and `revokePairingCode(pairingCodeId)` on `OrganizationCommandsV1`, plus single-slot
+     per-channel `registerPairingIngress(channel, verifier)` (duplicate -> `CONFLICT`) and
+     `redeemPairingCode({ code, credential })` on `OrganizationRegistryV1`.
+   - Issued codes are high-entropy single-use secrets returned ONLY on initial issuance
+     (`replayed === false`); only their SHA-256 hash is persisted in SQLite (never plaintext at
+     rest, in idempotency receipts, audit records, outbox, events, logs, or errors).
+   - `@conductable/channel-telegram`, `@conductable/channel-discord`, and
+     `@conductable/channel-feishu` handle `/pair <code>` exclusively in direct messages (`private` /
+     no `guildId` / `p2p`), minting a single-use `channelIdentity` assertion from the
+     platform-verified sender ID. Group/guild/channel `/pair` messages are refused without calling
+     `redeemPairingCode`. All redemption failures (unknown, expired, revoked, replayed, wrong
+     channel, impostor, or per-sender brute-force rate limit) return a uniform generic `FORBIDDEN`
+     with no existence oracle.
 4. **API v1 contract additions**: Confirm adding `EndpointRoutingPolicyV1` (`register('endpointPolicy')`)
    and the canonical channel `EndpointRef` rule inside pre-freeze `@conductable/api-v1`.
 

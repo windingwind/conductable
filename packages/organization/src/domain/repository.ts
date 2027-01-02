@@ -4,7 +4,7 @@
  * Owns atomic transactions across participants, scopes, endpoint bindings,
  * relations, grants, audit records, outbox events, and namespace-keyed idempotency.
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ResolvedBindingV1, VerifiedEndpointV1 } from '@conductable/api-v1/access'
 import {
@@ -14,32 +14,41 @@ import {
   type IsoTimestamp,
   type JsonValue,
 } from '@conductable/api-v1/common'
-import type {
-  AppliedTemplateRecordV1,
-  ApplyTemplateInputV1,
-  ApplyTemplateReceiptV1,
-  AuditEntryV1,
-  AuditPageQueryV1,
-  BindEndpointInputV1,
-  BindEndpointReceiptV1,
-  BindingId,
-  BindingPageQueryV1,
-  BindingRecordV1,
-  CommitInputV1,
-  CommitReceiptV1,
-  GrantId,
-  GrantPageQueryV1,
-  GrantRecordV1,
-  OrganizationTemplateV1,
-  ParticipantId,
-  ParticipantPageQueryV1,
-  ParticipantRecordV1,
-  RelationPageQueryV1,
-  RelationRecordV1,
-  RevocationReceiptV1,
-  RevokeInputV1,
-  ScopeRecordV1,
-  TemplateId,
+import {
+  CHANNEL_ENDPOINT_PLATFORMS,
+  MAX_PAIRING_CODE_TTL_MS,
+  isValidPairingCodeTtlMs,
+  type AppliedTemplateRecordV1,
+  type ApplyTemplateInputV1,
+  type ApplyTemplateReceiptV1,
+  type AuditEntryV1,
+  type AuditPageQueryV1,
+  type BindEndpointInputV1,
+  type BindEndpointReceiptV1,
+  type BindingId,
+  type BindingPageQueryV1,
+  type BindingRecordV1,
+  type ChannelEndpointPlatform,
+  type CommitInputV1,
+  type CommitReceiptV1,
+  type EndpointRef,
+  type GrantId,
+  type GrantPageQueryV1,
+  type GrantRecordV1,
+  type IssuePairingCodeInputV1,
+  type IssuePairingCodeReceiptV1,
+  type OrganizationTemplateV1,
+  type ParticipantId,
+  type ParticipantPageQueryV1,
+  type ParticipantRecordV1,
+  type RelationPageQueryV1,
+  type RelationRecordV1,
+  type RevocationReceiptV1,
+  type RevokeInputV1,
+  type RevokePairingCodeInputV1,
+  type RevokePairingCodeReceiptV1,
+  type ScopeRecordV1,
+  type TemplateId,
 } from '@conductable/api-v1/organization'
 import { withTransaction } from '../infra/sqlite.js'
 import { applyOrganizationChange } from './change-applier.js'
@@ -88,6 +97,22 @@ export interface BindEndpointResult {
   readonly occurredAt: IsoTimestamp
   readonly invalidatedBindingIds: readonly BindingId[]
 }
+
+/** Default maximum failed pairing attempts per verified sender endpoint inside the rate-limit window. */
+export const DEFAULT_PAIRING_MAX_ATTEMPTS = 5
+/** Default brute-force rate-limit window for pairing attempts per sender (15 minutes). */
+export const DEFAULT_PAIRING_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000
+
+/** Result of `redeemPairingCode` in the organization repository. */
+export type RedeemPairingCodeRepoResult =
+  | {
+      readonly ok: true
+      readonly binding: BindingRecordV1
+      readonly sequence: number
+      readonly occurredAt: IsoTimestamp
+      readonly createdNewBinding: boolean
+    }
+  | { readonly ok: false }
 
 /** Result of a `revoke` mutation including event & invalidation metadata. */
 export interface RevokeResult {
@@ -728,6 +753,391 @@ export class OrganizationRepository {
       if (!alreadyApplied) this.appendOutbox('committed', receipt, ts)
       this.saveIdempotencyReceipt(namespace, 'applyTemplate', input.requestId, payloadHash, receipt, ts)
       return { receipt, occurredAt: toIsoTimestamp(ts) }
+    })
+  }
+
+  /**
+   * Issue a single-use, expiring channel pairing code (owner decision D325, ADR-0013 Q3).
+   *
+   * Stores ONLY the SHA-256 hash in SQLite; plaintext `code` is returned only on initial issuance
+   * (`replayed: false`) and omitted from persisted idempotency receipts and audit entries.
+   */
+  issuePairingCode(
+    namespace: IdentityNamespace,
+    actorId: ParticipantId,
+    input: IssuePairingCodeInputV1,
+  ): { readonly receipt: IssuePairingCodeReceiptV1 } {
+    if (!input.requestId || typeof input.requestId !== 'string') {
+      throw new OrganizationError('INVALID', 'requestId is required')
+    }
+    if (!input.participantId || typeof input.participantId !== 'string') {
+      throw new OrganizationError('INVALID', 'participantId is required')
+    }
+    if (!(CHANNEL_ENDPOINT_PLATFORMS as readonly string[]).includes(input.channel)) {
+      throw new OrganizationError('INVALID', `unsupported pairing channel: ${String(input.channel)}`)
+    }
+    const ttlMs = input.ttlMs ?? MAX_PAIRING_CODE_TTL_MS
+    if (!isValidPairingCodeTtlMs(ttlMs)) {
+      throw new OrganizationError('INVALID', `pairing code ttlMs must be an integer in 1..${MAX_PAIRING_CODE_TTL_MS}`)
+    }
+
+    const payloadHash = hashPayload({
+      participantId: input.participantId,
+      channel: input.channel,
+      ttlMs,
+      primary: Boolean(input.primary),
+    })
+
+    return withTransaction(this.db, () => {
+      const replay = this.checkIdempotency<IssuePairingCodeReceiptV1>(
+        namespace,
+        'issuePairingCode',
+        input.requestId,
+        payloadHash,
+      )
+      if (replay) {
+        return {
+          receipt: {
+            requestId: replay.requestId,
+            pairingCodeId: replay.pairingCodeId,
+            participantId: replay.participantId,
+            channel: replay.channel,
+            expiresAt: replay.expiresAt,
+            replayed: true,
+          },
+        }
+      }
+
+      const participant = this.db
+        .prepare('SELECT id FROM participants WHERE id = ?')
+        .get(input.participantId) as { id: string } | undefined
+      if (!participant) {
+        throw new OrganizationError('NOT_FOUND', `participant not found: ${input.participantId}`)
+      }
+
+      const ts = this.now()
+      const expiresAtMs = ts + ttlMs
+      const expiresAt = toIsoTimestamp(expiresAtMs)
+      const pairingCodeId = `pc_${randomUUID()}`
+      const code = randomBytes(24).toString('base64url')
+      const codeHash = createHash('sha256').update(code, 'utf8').digest('hex')
+
+      this.db
+        .prepare(
+          'INSERT INTO pairing_codes (id, participant_id, channel, code_hash, is_primary, expires_at, redeemed_at, redeemed_endpoint_ref, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)',
+        )
+        .run(pairingCodeId, input.participantId, input.channel, codeHash, input.primary ? 1 : 0, expiresAtMs, ts)
+
+      // Persist receipt WITHOUT plaintext `code` so the secret never hits SQLite.
+      const storedReceipt: IssuePairingCodeReceiptV1 = {
+        requestId: input.requestId,
+        pairingCodeId,
+        participantId: input.participantId,
+        channel: input.channel,
+        expiresAt,
+        replayed: false,
+      }
+      this.saveIdempotencyReceipt(namespace, 'issuePairingCode', input.requestId, payloadHash, storedReceipt, ts)
+      this.db
+        .prepare(
+          'INSERT INTO audit_records (id, timestamp, caller_id, caller_epoch, action, scope_id, resource_ref, decision, reason, matched_rule_id) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)',
+        )
+        .run(
+          `aud_${randomUUID()}`,
+          ts,
+          actorId,
+          'organization.issuePairingCode',
+          DEFAULT_PERSONAL_SCOPE_ID,
+          pairingCodeId,
+          'allow',
+          `issued pairing code for channel ${input.channel}`,
+        )
+
+      return { receipt: { ...storedReceipt, code } }
+    })
+  }
+
+  /** Revoke an unredeemed pairing code before expiry (idempotent per requestId). */
+  revokePairingCode(
+    namespace: IdentityNamespace,
+    actorId: ParticipantId,
+    input: RevokePairingCodeInputV1,
+  ): { readonly receipt: RevokePairingCodeReceiptV1 } {
+    if (!input.requestId || typeof input.requestId !== 'string') {
+      throw new OrganizationError('INVALID', 'requestId is required')
+    }
+    if (!input.pairingCodeId || typeof input.pairingCodeId !== 'string') {
+      throw new OrganizationError('INVALID', 'pairingCodeId is required')
+    }
+
+    const payloadHash = hashPayload({ pairingCodeId: input.pairingCodeId })
+
+    return withTransaction(this.db, () => {
+      const replay = this.checkIdempotency<RevokePairingCodeReceiptV1>(
+        namespace,
+        'revokePairingCode',
+        input.requestId,
+        payloadHash,
+      )
+      if (replay) return { receipt: { ...replay, replayed: true } }
+
+      const ts = this.now()
+      const res = this.db
+        .prepare(
+          'UPDATE pairing_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > ?',
+        )
+        .run(ts, input.pairingCodeId, ts)
+      const revoked = Number(res.changes) > 0
+
+      const receipt: RevokePairingCodeReceiptV1 = {
+        requestId: input.requestId,
+        pairingCodeId: input.pairingCodeId,
+        revoked,
+        replayed: false,
+      }
+      this.saveIdempotencyReceipt(namespace, 'revokePairingCode', input.requestId, payloadHash, receipt, ts)
+      this.db
+        .prepare(
+          'INSERT INTO audit_records (id, timestamp, caller_id, caller_epoch, action, scope_id, resource_ref, decision, reason, matched_rule_id) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)',
+        )
+        .run(
+          `aud_${randomUUID()}`,
+          ts,
+          actorId,
+          'organization.revokePairingCode',
+          DEFAULT_PERSONAL_SCOPE_ID,
+          input.pairingCodeId,
+          'allow',
+          revoked ? 'revoked pairing code' : 'pairing code already inactive',
+        )
+
+      return { receipt }
+    })
+  }
+
+  /**
+   * Atomically verify and redeem a one-time pairing code for a platform-verified `endpointRef`,
+   * enforcing per-sender brute-force rate limits, channel scoping, expiry, single-use, revocation,
+   * and impostor protection (rejecting endpoints actively bound to another participant).
+   *
+   * Never records plaintext `code` or its hash in audit entries or error messages.
+   */
+  redeemPairingCode(input: {
+    readonly code: string
+    readonly endpointRef: EndpointRef
+    readonly channel: ChannelEndpointPlatform
+    readonly maxAttemptsPerWindow?: number
+    readonly rateLimitWindowMs?: number
+  }): RedeemPairingCodeRepoResult {
+    const maxAttempts = input.maxAttemptsPerWindow ?? DEFAULT_PAIRING_MAX_ATTEMPTS
+    const windowMs = input.rateLimitWindowMs ?? DEFAULT_PAIRING_RATE_LIMIT_WINDOW_MS
+
+    return withTransaction(this.db, () => {
+      const ts = this.now()
+      const windowStart = ts - windowMs
+
+      this.db
+        .prepare('DELETE FROM pairing_attempts WHERE endpoint_ref = ? AND attempted_at < ?')
+        .run(input.endpointRef, windowStart)
+
+      const attemptsRow = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM pairing_attempts WHERE endpoint_ref = ? AND attempted_at >= ?')
+        .get(input.endpointRef, windowStart) as { cnt: number }
+
+      const recordFailure = (): RedeemPairingCodeRepoResult => {
+        this.db
+          .prepare('INSERT INTO pairing_attempts (endpoint_ref, attempted_at) VALUES (?, ?)')
+          .run(input.endpointRef, ts)
+        this.db
+          .prepare(
+            'INSERT INTO audit_records (id, timestamp, caller_id, caller_epoch, action, scope_id, resource_ref, decision, reason, matched_rule_id) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)',
+          )
+          .run(
+            `aud_${randomUUID()}`,
+            ts,
+            'pairing:unauthenticated',
+            'organization.redeemPairingCode',
+            DEFAULT_PERSONAL_SCOPE_ID,
+            input.endpointRef,
+            'deny',
+            'pairing rejected',
+          )
+        return { ok: false }
+      }
+
+      if (attemptsRow.cnt >= maxAttempts) {
+        return recordFailure()
+      }
+
+      if (
+        typeof input.code !== 'string' ||
+        input.code.length === 0 ||
+        input.code.length > 512 ||
+        /\s/.test(input.code)
+      ) {
+        return recordFailure()
+      }
+
+      const candidateHashHex = createHash('sha256').update(input.code, 'utf8').digest('hex')
+      const row = this.db
+        .prepare(
+          'SELECT id, participant_id, channel, code_hash, is_primary, expires_at, redeemed_at, revoked_at FROM pairing_codes WHERE code_hash = ?',
+        )
+        .get(candidateHashHex) as
+        | {
+            id: string
+            participant_id: string
+            channel: string
+            code_hash: string
+            is_primary: number
+            expires_at: number
+            redeemed_at: number | null
+            revoked_at: number | null
+          }
+        | undefined
+
+      if (!row) return recordFailure()
+
+      const storedBuf = Buffer.from(row.code_hash, 'hex')
+      const candidateBuf = Buffer.from(candidateHashHex, 'hex')
+      if (storedBuf.length !== candidateBuf.length || !timingSafeEqual(storedBuf, candidateBuf)) {
+        return recordFailure()
+      }
+
+      if (
+        row.channel !== input.channel ||
+        row.redeemed_at !== null ||
+        row.revoked_at !== null ||
+        ts >= row.expires_at
+      ) {
+        return recordFailure()
+      }
+
+      const existingActive = this.db
+        .prepare(
+          "SELECT id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at FROM bindings WHERE endpoint_ref = ? AND status = 'active'",
+        )
+        .all(input.endpointRef) as Array<{
+        id: string
+        participant_id: string
+        endpoint_ref: string
+        is_primary: number
+        epoch: number
+        status: 'active' | 'revoked' | 'replaced'
+        created_at: number
+        revoked_at: number | null
+      }>
+
+      if (existingActive.some(b => b.participant_id !== row.participant_id)) {
+        // Impostor or cross-participant hijack attempt: fail closed with generic refusal.
+        return recordFailure()
+      }
+
+      const updateRes = this.db
+        .prepare(
+          'UPDATE pairing_codes SET redeemed_at = ?, redeemed_endpoint_ref = ? WHERE id = ? AND redeemed_at IS NULL AND revoked_at IS NULL',
+        )
+        .run(ts, input.endpointRef, row.id)
+      if (Number(updateRes.changes) !== 1) {
+        return recordFailure()
+      }
+
+      // Clear failed-attempt history for this verified endpoint on successful redemption.
+      this.db.prepare('DELETE FROM pairing_attempts WHERE endpoint_ref = ?').run(input.endpointRef)
+
+      const sameParticipantActive = existingActive[0]
+      let binding: BindingRecordV1
+      let sequence: number
+      let createdNewBinding = false
+
+      if (sameParticipantActive) {
+        const promotePrimary = row.is_primary === 1 && sameParticipantActive.is_primary === 0
+        if (promotePrimary) {
+          this.db
+            .prepare("UPDATE bindings SET is_primary = 0 WHERE participant_id = ? AND status = 'active'")
+            .run(row.participant_id)
+          this.db
+            .prepare('UPDATE bindings SET is_primary = 1 WHERE id = ?')
+            .run(sameParticipantActive.id)
+          this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
+          sequence = this.getOrganizationRevision()
+          binding = {
+            id: sameParticipantActive.id,
+            participantId: sameParticipantActive.participant_id,
+            endpointRef: sameParticipantActive.endpoint_ref,
+            primary: true,
+            epoch: sameParticipantActive.epoch,
+            status: sameParticipantActive.status,
+            createdAt: toIsoTimestamp(sameParticipantActive.created_at),
+          }
+          this.appendOutbox('endpointBound', binding, ts)
+          createdNewBinding = true
+        } else {
+          binding = {
+            id: sameParticipantActive.id,
+            participantId: sameParticipantActive.participant_id,
+            endpointRef: sameParticipantActive.endpoint_ref,
+            primary: sameParticipantActive.is_primary === 1,
+            epoch: sameParticipantActive.epoch,
+            status: sameParticipantActive.status,
+            createdAt: toIsoTimestamp(sameParticipantActive.created_at),
+          }
+          sequence = this.getOrganizationRevision()
+        }
+      } else {
+        if (row.is_primary === 1) {
+          this.db
+            .prepare("UPDATE bindings SET is_primary = 0 WHERE participant_id = ? AND status = 'active'")
+            .run(row.participant_id)
+        }
+        const maxEpochRow = this.db
+          .prepare('SELECT MAX(epoch) AS max_epoch FROM bindings WHERE participant_id = ?')
+          .get(row.participant_id) as { max_epoch: number | null }
+        const epoch = (maxEpochRow.max_epoch ?? 0) + 1
+        const bindingId = `bnd_${randomUUID()}`
+        this.db
+          .prepare(
+            "INSERT INTO bindings (id, participant_id, endpoint_ref, is_primary, epoch, status, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, 'active', ?, NULL)",
+          )
+          .run(bindingId, row.participant_id, input.endpointRef, row.is_primary, epoch, ts)
+
+        this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
+        sequence = this.getOrganizationRevision()
+        binding = {
+          id: bindingId,
+          participantId: row.participant_id,
+          endpointRef: input.endpointRef,
+          primary: row.is_primary === 1,
+          epoch,
+          status: 'active',
+          createdAt: toIsoTimestamp(ts),
+        }
+        this.appendOutbox('endpointBound', binding, ts)
+        createdNewBinding = true
+      }
+
+      this.db
+        .prepare(
+          'INSERT INTO audit_records (id, timestamp, caller_id, caller_epoch, action, scope_id, resource_ref, decision, reason, matched_rule_id) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)',
+        )
+        .run(
+          `aud_${randomUUID()}`,
+          ts,
+          row.participant_id,
+          'organization.redeemPairingCode',
+          DEFAULT_PERSONAL_SCOPE_ID,
+          binding.id,
+          'allow',
+          'pairing code redeemed',
+        )
+
+      return {
+        ok: true,
+        binding,
+        sequence,
+        occurredAt: toIsoTimestamp(ts),
+        createdNewBinding,
+      }
     })
   }
 
