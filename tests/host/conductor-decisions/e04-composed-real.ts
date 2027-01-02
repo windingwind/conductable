@@ -106,6 +106,7 @@ import {
 import { writeHostRestartPatch } from '../support/index.js'
 import {
   assertStrictBridgeApplied,
+  createCorrelatedSendSettlementWaiter,
   createFakeChannelTransport,
   driveNestedConductorEscalation,
   extractCodexModelFromTraces,
@@ -822,16 +823,27 @@ export async function runRealComposedE04(
       resolveDomain: () => 'security',
       resolveApproverApplyPort: () => ok({ resolveRequest: dshSessionPort.resolveRequest }),
     })
+    const dshSendRequestId = 'e04-real-dsh-send'
+    const dshSendWaiter = createCorrelatedSendSettlementWaiter(
+      (listener) => {
+        dshListeners.add(listener)
+        return () => { dshListeners.delete(listener) }
+      },
+      { nativeSessionId: dshReady.sessionRef.nativeId, sendRequestId: dshSendRequestId, timeoutMs: 90_000 },
+    )
     const dshDecPromise = waitForDecisionOpened(workerCoord, dshReady.sessionRef.nativeId, 90_000)
     const dshSendRes = await fetch(`http://127.0.0.1:${dshPort}/send`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${dshToken}` },
       body: JSON.stringify({
-        requestId: 'e04-real-dsh-send',
+        requestId: dshSendRequestId,
         content: 'Call tool e04_real_approval_tool with marker="e04-real-dsh-ok".',
       }),
     })
-    if (!dshSendRes.ok) throw new Error(`DSH /send failed with HTTP ${dshSendRes.status}`)
+    if (!dshSendRes.ok) {
+      dshSendWaiter.cancel()
+      throw new Error(`DSH /send failed with HTTP ${dshSendRes.status}`)
+    }
     const dshDecId = await dshDecPromise
     const dshHumanTuple = await driveNestedConductorEscalation({
       decisionId: dshDecId,
@@ -857,22 +869,8 @@ export async function runRealComposedE04(
       'approve dsh',
     ).decision
     assertStrictBridgeApplied(await dshBridge.applyDecision(dshApproved), 'apply dsh')
-    // Wait for the DSH turn to complete and require observed tool execution === 1.
-    const dshTurnDone = new Promise<void>((res, rej) => {
-      const timer = setTimeout(() => {
-        dshListeners.delete(onEv)
-        rej(new Error('Timed out waiting for DSH turn.completed after approval'))
-      }, 60_000)
-      const onEv = (ev: RuntimeEventV1) => {
-        if (ev.kind === 'turn.completed' && ev.sessionRef?.nativeId === dshReady.sessionRef.nativeId) {
-          clearTimeout(timer)
-          dshListeners.delete(onEv)
-          res()
-        }
-      }
-      dshListeners.add(onEv)
-    })
-    await dshTurnDone
+    // Await correlated command.settled(outcome=completed) for the original send request (registered before /send).
+    await dshSendWaiter.promise
     const dshSnapRes = await fetch(`http://127.0.0.1:${dshPort}/snapshot`, {
       headers: { authorization: `Bearer ${dshToken}` },
     })

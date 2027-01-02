@@ -48,6 +48,7 @@ import { createClaudeDecisionBridge } from '../../../packages/provider-claude/sr
 import { CLAUDE_PID, runRealComposedE04 } from './e04-composed-real.js'
 import {
   assertStrictBridgeApplied,
+  createCorrelatedSendSettlementWaiter,
   createFakeChannelTransport,
   driveNestedConductorEscalation,
   extractCodexModelFromTraces,
@@ -578,6 +579,58 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     expect(wrappedClaude.getObservedModel('sess-with-model')).toBe('claude-haiku-4-5-20251001')
     expect(wrappedClaude.getObservedModel('sess-no-model')).toBeNull()
     expect(wrappedClaude.getObservedModel('sess-unseen')).toBeNull()
+
+    // 5. Pre-send correlated command.settled waiter controls: ignores resolveRequest settlement,
+    //    handles early send settlement before await, and rejects on failed / in-doubt send.
+    const dshSubs = new Set<(ev: RuntimeEventV1) => void>()
+    const dshRef = makeSessionRef(asProviderInstanceId('dsh:e04-real'), asNativeSessionId('dsh-s1'))
+    const emitDshSettled = (requestId: string, outcome: 'completed' | 'failed' | 'in-doubt') => {
+      for (const fn of dshSubs) {
+        fn({
+          kind: 'command.settled',
+          providerInstanceId: dshRef.providerInstanceId,
+          sessionRef: dshRef,
+          generation: 1,
+          sequence: 1,
+          occurredAt: nowIsoTimestamp(),
+          source: 'native-event',
+          confidence: 'authoritative',
+          requestId: asRequestId(requestId),
+          outcome,
+        })
+      }
+    }
+    const earlyWaiter = createCorrelatedSendSettlementWaiter(
+      (fn) => {
+        dshSubs.add(fn)
+        return () => { dshSubs.delete(fn) }
+      },
+      { nativeSessionId: dshRef.nativeId, sendRequestId: 'e04-real-dsh-send', timeoutMs: 2_000 },
+    )
+    // Unrelated resolveRequest settlement must NOT satisfy the send waiter; early send completion MUST.
+    emitDshSettled('resolve-req-1', 'completed')
+    emitDshSettled('e04-real-dsh-send', 'completed')
+    await expect(earlyWaiter.promise).resolves.toBeUndefined()
+
+    const failedWaiter = createCorrelatedSendSettlementWaiter(
+      (fn) => {
+        dshSubs.add(fn)
+        return () => { dshSubs.delete(fn) }
+      },
+      { nativeSessionId: dshRef.nativeId, sendRequestId: 'e04-real-dsh-send-fail', timeoutMs: 2_000 },
+    )
+    emitDshSettled('e04-real-dsh-send-fail', 'failed')
+    await expect(failedWaiter.promise).rejects.toThrow(/non-completed outcome=failed/)
+
+    const inDoubtWaiter = createCorrelatedSendSettlementWaiter(
+      (fn) => {
+        dshSubs.add(fn)
+        return () => { dshSubs.delete(fn) }
+      },
+      { nativeSessionId: dshRef.nativeId, sendRequestId: 'e04-real-dsh-send-indoubt', timeoutMs: 2_000 },
+    )
+    emitDshSettled('e04-real-dsh-send-indoubt', 'in-doubt')
+    await expect(inDoubtWaiter.promise).rejects.toThrow(/non-completed outcome=in-doubt/)
   })
 
   it('writes artifacts/evidence/E04 cleanly (NOT_VERIFIED when D309 test homes are absent)', async () => {

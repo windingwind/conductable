@@ -439,3 +439,66 @@ export function wrapClaudeTransportForModelObservation(inner: ClaudeRuntimeTrans
     },
   }
 }
+
+/**
+ * Registers a pre-send waiter for `command.settled` correlated strictly to `(sendRequestId, nativeSessionId)`.
+ *
+ * Ignores unrelated settlements (such as `resolveRequest` settlements), buffers early settlements
+ * arriving before `await promise`, and rejects on any non-`'completed'` outcome (`failed`, `in-doubt`, etc.).
+ */
+export function createCorrelatedSendSettlementWaiter(
+  subscribe: (listener: (ev: RuntimeEventV1) => void) => () => void,
+  opts: {
+    readonly nativeSessionId: string
+    readonly sendRequestId: string
+    readonly timeoutMs?: number
+  },
+): { readonly promise: Promise<void>; cancel(): void } {
+  let done = false
+  let resolvePromise!: () => void
+  let rejectPromise!: (err: Error) => void
+  const promise = new Promise<void>((res, rej) => {
+    resolvePromise = res
+    rejectPromise = rej
+  })
+  // Prevent unhandled-rejection warnings if an early failure arrives before the caller awaits `promise`.
+  promise.catch(() => undefined)
+
+  const cleanup = () => {
+    clearTimeout(timer)
+    unsub()
+  }
+  const timer = setTimeout(() => {
+    if (done) return
+    done = true
+    unsub()
+    rejectPromise(new Error(`Timed out waiting for command.settled requestId=${opts.sendRequestId}`))
+  }, opts.timeoutMs ?? 60_000)
+
+  const unsub = subscribe((ev) => {
+    if (done) return
+    if (ev.kind !== 'command.settled') return
+    if (ev.requestId !== opts.sendRequestId) return
+    if (ev.sessionRef?.nativeId !== opts.nativeSessionId) return
+    done = true
+    cleanup()
+    if (ev.outcome === 'completed') {
+      resolvePromise()
+    } else {
+      rejectPromise(
+        new Error(
+          `Send command ${opts.sendRequestId} settled with non-completed outcome=${ev.outcome}`,
+        ),
+      )
+    }
+  })
+
+  return {
+    promise,
+    cancel() {
+      if (done) return
+      done = true
+      cleanup()
+    },
+  }
+}
