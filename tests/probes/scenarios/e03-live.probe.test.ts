@@ -16,6 +16,7 @@
  * - Live E03 test calls `ctx.skip(...)` on `NOT_VERIFIED` so missing credentials never report a
  *   passing live run.
  */
+import { randomBytes } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -31,16 +32,33 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { nowIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
+import { asRequestId, nowIsoTimestamp } from '../../../packages/api-v1/src/common/index.js'
 import type { BindingId, BindingRecordV1, EndpointRef, ParticipantId } from '../../../packages/api-v1/src/organization/index.js'
 import {
   asNativeSessionId,
   asProviderInstanceId,
   makeSessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
+import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../packages/agent-tools/src/index.js'
+import {
+  CoordinationRepository,
+  createCoordinationRuntime,
+  openCoordinationDb,
+} from '../../../packages/coordination/src/index.js'
+import {
+  DEFAULT_PERSONAL_SCOPE_ID,
+  OrganizationRepository,
+  createOrganizationRuntime,
+  openOrganizationDb,
+} from '../../../packages/organization/src/index.js'
+import { InMemoryOwnerSecretStore, createAccessService } from '../../../packages/session/src/index.js'
 import { HarnessIsolationError } from '../support/isolation.js'
-import { verifyLiveSessionBinding } from './e01-e02-live-helpers.js'
-import { cloneCodexAuthToDisposableHome, runLiveE03 } from './e03-live-runner.js'
+import { unwrapOk, verifyLiveSessionBinding } from './e01-e02-live-helpers.js'
+import {
+  cloneCodexAuthToDisposableHome,
+  executeE03BoundTaskAndReport,
+  runLiveE03,
+} from './e03-live-runner.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 
@@ -190,7 +208,34 @@ describe('Wave-2 live-tier E03 scenario probe (three-provider org hierarchy, mod
       else process.env['KEEP_DSH_TMP'] = prevKeep
     }
 
-    // 4. Negative control: missing or swapped live session bindings fail verifyLiveSessionBinding.
+    // 4. Throwing-preflight control: outer try/finally MUST clean up the Codex disposable clone
+    //    even if preflightThreeHomes throws before the runner's inner try block.
+    const codexCloneRoot = join(REPO_ROOT, 'artifacts', 'tmp', 'disposable-codex-home')
+    const codexBeforeThrow = existsSync(codexCloneRoot) ? new Set(readdirSync(codexCloneRoot)) : new Set<string>()
+    await expect(
+      runLiveE03({
+        env: {
+          PATH: `${stubBin}:/usr/bin:/bin`,
+          DSH_CLI: dshStub,
+          CONDUCTABLE_TEST_DSH_HOME: fakeDshSource,
+          CONDUCTABLE_TEST_CODEX_HOME: fakeCodexSource,
+          CONDUCTABLE_TEST_CLAUDE_HOME: fakeClaudeSource,
+        },
+        evidenceRoot,
+        preflightThreeHomes: () => {
+          throw new Error('simulated preflight explosion')
+        },
+      }),
+    ).rejects.toThrow(/simulated preflight explosion/)
+    const codexAfterThrow = existsSync(codexCloneRoot)
+      ? readdirSync(codexCloneRoot).filter((d) => !codexBeforeThrow.has(d))
+      : []
+    expect(codexAfterThrow).toEqual([])
+
+    // 5. Full offline control through bound session verification, task-scoped grants,
+    //    token-authenticated ingress, claimAssignment, submitReport (author=p_sublead),
+    //    independent delivery to p_human_audit, and explicit task completion.
+    const dshRef = makeSessionRef(asProviderInstanceId('dsh:e03-live'), asNativeSessionId('dsh-sess-real'))
     const claudeRef = makeSessionRef(asProviderInstanceId('claude:e03-live'), asNativeSessionId('claude-sess-real'))
     const codexRef = makeSessionRef(asProviderInstanceId('codex:e03-live'), asNativeSessionId('codex-sess-real'))
     const subleadBinding: BindingRecordV1 = {
@@ -205,6 +250,89 @@ describe('Wave-2 live-tier E03 scenario probe (three-provider org hierarchy, mod
     expect(verifyLiveSessionBinding([subleadBinding], claudeRef).ok).toBe(true)
     expect(verifyLiveSessionBinding([], claudeRef).ok).toBe(false)
     expect(verifyLiveSessionBinding([subleadBinding], codexRef).ok).toBe(false)
+
+    const access = createAccessService({ ownerSecretStore: new InMemoryOwnerSecretStore() })
+    const orgDb = openOrganizationDb(join(scratch, 'ctrl-org.sqlite'))
+    const orgRepo = new OrganizationRepository(orgDb)
+    orgRepo.ensureDefaultPersonalOrg()
+    const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+    const coordDb = openCoordinationDb(join(scratch, 'ctrl-coord.sqlite'))
+    const coordRepo = new CoordinationRepository(coordDb)
+    const deliveredReports: Array<{ taskId: string; recipients: readonly ParticipantId[] }> = []
+    const coordRuntime = createCoordinationRuntime({
+      repository: coordRepo,
+      deliverTaskReport: async (input) => {
+        deliveredReports.push({ taskId: input.taskId, recipients: input.recipients })
+      },
+    })
+    const tokens = new Map<string, EndpointRef>()
+    const registerIngressToken = (endpointRef: EndpointRef): string => {
+      const token = randomBytes(16).toString('hex')
+      tokens.set(token, endpointRef)
+      return token
+    }
+    const disposeAuth = access.register('authority', orgRuntime.authority)
+    const disposeOrg = access.register('view', orgRuntime.viewProvider)
+    const disposeCoord = access.register('view', coordRuntime.viewProvider)
+    const disposeIng = access.register('ingress', {
+      id: AGENT_TOOLS_DSH_INGRESS_ID,
+      accepts: ['hostCall'],
+      verify: async (credential) => {
+        if (credential.kind !== 'hostCall') return undefined
+        const ctxRec =
+          credential.context && typeof credential.context === 'object'
+            ? (credential.context as Record<string, unknown>)
+            : null
+        const token = typeof ctxRec?.['token'] === 'string' ? ctxRec['token'] : ''
+        const mapped = token ? tokens.get(token) : undefined
+        return mapped ? { endpointRef: mapped } : undefined
+      },
+    })
+    try {
+      const owner = unwrapOk(
+        await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
+        'ctrl owner auth',
+      )
+      unwrapOk(
+        await owner.organization.command('commit', {
+          requestId: asRequestId('ctrl-seed'),
+          changes: [
+            { kind: 'createScope', id: 'scope_alpha', name: 'Alpha Team', parentUnitId: DEFAULT_PERSONAL_SCOPE_ID },
+            { kind: 'createParticipant', id: 'p_root', participantKind: 'agent', name: 'Root' },
+            { kind: 'createParticipant', id: 'p_lead', participantKind: 'agent', name: 'Lead' },
+            { kind: 'createParticipant', id: 'p_sublead', participantKind: 'agent', name: 'Sublead' },
+            { kind: 'createParticipant', id: 'p_human_audit', participantKind: 'human', name: 'Auditor' },
+            { kind: 'setManager', memberId: 'p_lead', managerId: 'p_root', scopeId: 'scope_alpha' },
+            { kind: 'setManager', memberId: 'p_sublead', managerId: 'p_lead', scopeId: 'scope_alpha' },
+            { kind: 'grantCapability', principalId: 'p_human_audit', capability: 'read', scopeId: 'scope_alpha' },
+            { kind: 'addReportRoute', from: 'p_sublead', to: 'p_human_audit', scopeId: 'scope_alpha' },
+          ],
+        }),
+        'ctrl seed',
+      )
+      const flow = await executeE03BoundTaskAndReport({
+        owner,
+        access,
+        coordRuntime,
+        deliveredReports,
+        registerIngressToken,
+        dshRef,
+        codexRef,
+        claudeRef,
+        nonce: 'CTRL1',
+      })
+      expect(flow.reportAuthorId).toBe('p_sublead')
+      expect(flow.taskState).toBe('completed')
+      expect(flow.deliveredReportsCount).toBe(1)
+      expect(deliveredReports[0]?.recipients).toEqual(['p_human_audit'])
+    } finally {
+      disposeIng()
+      disposeCoord()
+      disposeOrg()
+      disposeAuth()
+      coordDb.close()
+      orgDb.close()
+    }
   })
 
   it('E03 (mode=real, three-provider): verifies 4-level acyclic hierarchy, cross-group membership, independent reporting, grant lifecycle, live bound providers, and task/report completion', async (ctx) => {
