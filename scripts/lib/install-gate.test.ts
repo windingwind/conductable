@@ -3,9 +3,10 @@
  * verification, Desktop launch spec, and profile snapshot/rollback survival helpers.
  * All host binary invocations are injected so these tests run deterministically without launching Electron.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   InstallGateError,
@@ -20,6 +21,7 @@ import {
   hasFreshActivity,
   parseDevToolsReadyLine,
   readCrossHostActivationProbeReport,
+  readInstallStoreProbeReport,
   readIsolatedFile,
   resolveCrossHostUpgradeApp,
   restoreProfileSnapshot,
@@ -31,6 +33,7 @@ import {
   verifyPackagedDesktopApp,
   verifyUserProfileData,
   writeCrossHostActivationProbeOverlay,
+  writeInstallStoreProbeOverlay,
   writeIsolatedFile,
 } from './install-gate.mjs'
 import { checkPackageHostEngine } from './install-neg-fixtures.mjs'
@@ -634,5 +637,243 @@ describe('cross-host Cordis peer control and fresh per-boot activation probe', (
       dshProviderActive: true,
       cordisVersion: '4.3.1-alpha.3',
     })
+  })
+})
+
+describe('ADR-0014 §3 install store probe overlay, report validation, and dataDir snapshot/restore', () => {
+  it('writes an isolated store-probe overlay and validates seed/verify reports strictly', () => {
+    const workDir = makeTempDir('install-store-probe-')
+    const dshHome = join(workDir, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+
+    const overlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    expect(existsSync(overlay.probeModulePath)).toBe(true)
+    expect(existsSync(overlay.homePatchPath)).toBe(true)
+    expect(readFileSync(overlay.homePatchPath, 'utf8')).toContain('conductable-install-store-probe')
+
+    const reportPath = join(workDir, 'store-probe.json')
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toMatchObject({
+      ok: false,
+      reason: 'missing-report',
+    })
+
+    // Seed report: stale nonce rejected, valid seed accepted
+    writeFileSync(reportPath, JSON.stringify({ nonce: 'old', mode: 'seed', ok: true, bindingEpoch: 1, messageId: 'm1', sessionId: 's1' }))
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toMatchObject({
+      ok: false,
+      reason: 'stale-nonce',
+    })
+    writeFileSync(reportPath, JSON.stringify({ nonce: 'n1', mode: 'seed', ok: true, bindingEpoch: 1, messageId: 'm1', sessionId: 's1' }))
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toEqual({
+      ok: true,
+      reason: 'ok',
+      bindingEpoch: 1,
+      messageId: 'm1',
+      sessionId: 's1',
+    })
+
+    // Verify report: mode mismatch & single-field failures rejected (lost grant, changed text, demoted ownership); all-true accepted
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'verify', workDir })).toMatchObject({
+      ok: false,
+      reason: 'mode-mismatch',
+    })
+    const validVerify = {
+      nonce: 'n2',
+      mode: 'verify',
+      ok: true,
+      participantFound: true,
+      scopeFound: true,
+      grantFound: true,
+      bindingEpochMatched: true,
+      messageFound: true,
+      messageEpochMatched: true,
+      messageTextMatched: true,
+      sessionFound: true,
+      sessionOwnershipManaged: true,
+    }
+    for (const field of ['scopeFound', 'grantFound', 'messageEpochMatched', 'messageTextMatched', 'sessionOwnershipManaged'] as const) {
+      writeFileSync(reportPath, JSON.stringify({ ...validVerify, [field]: false }))
+      expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir }), field).toMatchObject({
+        ok: false,
+        reason: 'verify-mismatch',
+      })
+    }
+    writeFileSync(reportPath, JSON.stringify(validVerify))
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir })).toEqual({
+      ok: true,
+      reason: 'ok',
+      participantFound: true,
+      scopeFound: true,
+      grantFound: true,
+      bindingEpochMatched: true,
+      messageFound: true,
+      messageEpochMatched: true,
+      messageTextMatched: true,
+      sessionFound: true,
+      sessionOwnershipManaged: true,
+    })
+  })
+
+  it('generated store-probe apply() rejects mutated message.fromBindingEpoch and appended message content parts', async () => {
+    const workDir = makeTempDir('install-store-overlay-exec-')
+    const dshHome = join(workDir, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const overlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    const mod = (await import(pathToFileURL(overlay.probeModulePath).href)) as {
+      apply: (ctx: unknown) => Promise<void> | undefined
+    }
+
+    const runOverlay = async (
+      name: string,
+      opts: { fromBindingEpoch: number; content: readonly Record<string, unknown>[] },
+    ) => {
+      const reportPath = join(workDir, `report-${name}.json`)
+      const nonce = `nonce-${name}`
+      const ownerClient = {
+        organization: {
+          query: async (q: string) => {
+            if (q === 'participants') return { ok: true, value: { items: [{ id: 'p_install_lead', name: 'Install Lead' }] } }
+            if (q === 'scopes') return { ok: true, value: { items: [{ id: 's_install_proj', name: 'Install Project' }] } }
+            if (q === 'grants') {
+              return {
+                ok: true,
+                value: { items: [{ principalId: 'p_install_lead', capability: 'messaging.send', scopeId: 's_install_proj', effect: 'allow' }] },
+              }
+            }
+            if (q === 'bindings') {
+              return {
+                ok: true,
+                value: { items: [{ participantId: 'p_install_lead', endpointRef: 'dsh:install-sess-1', epoch: 1 }] },
+              }
+            }
+            return { ok: false, error: { code: 'INVALID' } }
+          },
+        },
+        messaging: {
+          query: async () => ({
+            ok: true,
+            value: {
+              items: [
+                {
+                  message: {
+                    id: 'msg-1',
+                    from: 'p_install_lead',
+                    fromBindingEpoch: opts.fromBindingEpoch,
+                    content: opts.content,
+                  },
+                },
+              ],
+            },
+          }),
+        },
+        session: {
+          query: async (q: string) => {
+            if (q === 'capabilities') return { ok: true, value: {} }
+            if (q === 'get') return { ok: true, value: { ref: { id: 'sess-1' }, ownership: 'managed', pendingRequests: [] } }
+            return { ok: false, error: { code: 'INVALID' } }
+          },
+        },
+      }
+      const fakeCtx = {
+        conductableAccessV1: {
+          getOwnerSecret: () => 'sec',
+          register: () => () => {},
+          authenticate: async () => ({ ok: true, value: ownerClient }),
+        },
+      }
+      const prev = {
+        out: process.env.CONDUCTABLE_INSTALL_STORE_PROBE_OUT,
+        nonce: process.env.CONDUCTABLE_INSTALL_STORE_PROBE_NONCE,
+        mode: process.env.CONDUCTABLE_INSTALL_STORE_PROBE_MODE,
+        exp: process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED,
+      }
+      try {
+        process.env.CONDUCTABLE_INSTALL_STORE_PROBE_OUT = reportPath
+        process.env.CONDUCTABLE_INSTALL_STORE_PROBE_NONCE = nonce
+        process.env.CONDUCTABLE_INSTALL_STORE_PROBE_MODE = 'verify'
+        process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED = JSON.stringify({
+          bindingEpoch: 1,
+          messageId: 'msg-1',
+          sessionId: 'sess-1',
+        })
+        await mod.apply(fakeCtx)
+      } finally {
+        if (prev.out === undefined) delete process.env.CONDUCTABLE_INSTALL_STORE_PROBE_OUT
+        else process.env.CONDUCTABLE_INSTALL_STORE_PROBE_OUT = prev.out
+        if (prev.nonce === undefined) delete process.env.CONDUCTABLE_INSTALL_STORE_PROBE_NONCE
+        else process.env.CONDUCTABLE_INSTALL_STORE_PROBE_NONCE = prev.nonce
+        if (prev.mode === undefined) delete process.env.CONDUCTABLE_INSTALL_STORE_PROBE_MODE
+        else process.env.CONDUCTABLE_INSTALL_STORE_PROBE_MODE = prev.mode
+        if (prev.exp === undefined) delete process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED
+        else process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED = prev.exp
+      }
+      return readInstallStoreProbeReport({ reportPath, expectedNonce: nonce, expectedMode: 'verify', workDir })
+    }
+
+    const okRes = await runOverlay('exact', {
+      fromBindingEpoch: 1,
+      content: [{ kind: 'text', text: 'install-01 durable across upgrade' }],
+    })
+    expect(okRes.ok).toBe(true)
+
+    const badEpoch = await runOverlay('bad-epoch', {
+      fromBindingEpoch: 2,
+      content: [{ kind: 'text', text: 'install-01 durable across upgrade' }],
+    })
+    expect(badEpoch.ok).toBe(false)
+    expect(badEpoch.messageEpochMatched).toBe(false)
+
+    const appendedContent = await runOverlay('appended-content', {
+      fromBindingEpoch: 1,
+      content: [
+        { kind: 'text', text: 'install-01 durable across upgrade' },
+        { kind: 'text', text: 'extra-tampered-part' },
+      ],
+    })
+    expect(appendedContent.ok).toBe(false)
+    expect(appendedContent.messageTextMatched).toBe(false)
+  })
+
+  it('checkpoints committed WAL-only SQLite rows before snapshot so restore never silently drops WAL data', () => {
+    const workDir = makeTempDir('install-datadir-wal-snap-')
+    const profileDir = join(workDir, 'dsh-home', 'profiles', 'desktop')
+    const dataDir = join(workDir, 'dsh-home', 'data', 'profiles', 'desktop')
+    const snapshotDir = join(workDir, 'snap')
+    mkdirSync(join(dataDir, 'conductable-org'), { recursive: true })
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), '# base\n', 'utf8')
+
+    // Create a WAL-mode SQLite DB with auto-checkpoint disabled, checkpoint TRUNCATE after schema,
+    // then insert a committed row that lives ONLY in the -wal file (reproducing SIGKILL/quiescent WAL).
+    const orgDbPath = join(dataDir, 'conductable-org', 'org.sqlite')
+    const db = new DatabaseSync(orgDbPath)
+    db.exec('PRAGMA journal_mode = WAL;')
+    db.exec('PRAGMA wal_autocheckpoint = 0;')
+    db.exec('CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT NOT NULL);')
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+    db.prepare('INSERT INTO items (id, val) VALUES (?, ?)').run('wal-1', 'committed-in-wal-only')
+    db.close()
+
+    const snap = snapshotProfileState({ profileDir, dataDir, snapshotDir, workDir })
+    expect(snap.dataFiles).toHaveLength(1)
+    expect(snap.dataFiles[0]?.path).toBe(join('conductable-org', 'org.sqlite'))
+
+    // Mutate DB after snapshot and drop stale WAL/SHM sidecars
+    const dbMut = new DatabaseSync(orgDbPath)
+    dbMut.exec('DELETE FROM items;')
+    dbMut.close()
+    writeFileSync(`${orgDbPath}-wal`, 'stale-wal', 'utf8')
+    writeFileSync(`${orgDbPath}-shm`, 'stale-shm', 'utf8')
+
+    restoreProfileSnapshot({ profileDir, dataDir, snapshotDir, workDir })
+    expect(existsSync(`${orgDbPath}-wal`)).toBe(false)
+    expect(existsSync(`${orgDbPath}-shm`)).toBe(false)
+    const dbVerify = new DatabaseSync(orgDbPath, { readOnly: true })
+    try {
+      const row = dbVerify.prepare('SELECT val FROM items WHERE id = ?').get('wal-1') as { val?: string } | undefined
+      expect(row?.val).toBe('committed-in-wal-only')
+    } finally {
+      dbVerify.close()
+    }
   })
 })
