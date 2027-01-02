@@ -22,7 +22,7 @@ const TARGETS = {
 }
 const EXIT_CODES = { PASS: 0, FAIL: 1, BLOCKED: 3, NOT_VERIFIED: 3, NOT_APPLICABLE: 3 }
 /** Result fields a driver may set; target identity and mode always come from the dispatcher. */
-const RESULT_FIELDS = ['status', 'expected', 'actual', 'versions', 'environment', 'trace', 'sideEffects', 'notes']
+const RESULT_FIELDS = ['status', 'runId', 'expected', 'actual', 'versions', 'environment', 'trace', 'sideEffects', 'notes']
 
 class SmokeDriverError extends Error {
   name = 'SmokeDriverError'
@@ -34,25 +34,41 @@ if (!declared) {
   console.error(`unknown smoke target: ${target} (expected one of ${Object.keys(TARGETS).join(', ')})`)
   process.exit(2)
 }
-const outcome = await runTarget(target, declared)
+const { outcome, exitStatus, driver } = await runTarget(target, declared)
 const { dir } = writeEvidence({ ...outcome, ...declared, mode: 'real' })
-console.error(`[smoke:${target}] ${outcome.status}. Evidence: ${dir}`)
-process.exit(EXIT_CODES[outcome.status])
+let finalStatus = exitStatus ?? outcome.status
+if (typeof driver?.postWriteVerify === 'function') {
+  const verified = await driver.postWriteVerify(dir)
+  if (verified && verified.ok === false) {
+    writeEvidence({
+      ...outcome,
+      ...declared,
+      mode: 'real',
+      status: 'FAIL',
+      notes: verified.reason ?? 'post-write verification failed',
+    })
+    finalStatus = 'FAIL'
+  }
+}
+console.error(`[smoke:${target}] ${outcome.status} (exit=${finalStatus}). Evidence: ${dir}`)
+process.exit(EXIT_CODES[finalStatus])
 
 /** Runs the target's driver; a missing driver is NOT_VERIFIED and a throwing driver is FAIL. */
 async function runTarget(name, ids) {
   const driverPath = resolve('tests/smoke', `${name}.mjs`)
   if (!existsSync(driverPath)) {
-    return { status: 'NOT_VERIFIED', notes: `no driver at tests/smoke/${name}.mjs` }
+    return { outcome: { status: 'NOT_VERIFIED', notes: `no driver at tests/smoke/${name}.mjs` } }
   }
   try {
     const driver = await import(pathToFileURL(driverPath).href)
     checkDriverIds(driver, ids, name)
-    return checkResult(await driver.run(), name)
+    const raw = await driver.run()
+    const exitStatus = STATUSES.includes(raw?.exitStatus) ? raw.exitStatus : undefined
+    return { outcome: checkResult(raw, name), exitStatus, driver }
   } catch (error) {
     // Only the error class and message are recorded: drivers must keep secrets out of messages.
     const actual = error instanceof Error ? `${error.name}: ${error.message}` : 'non-Error value thrown'
-    return { status: 'FAIL', actual, notes: 'driver threw' }
+    return { outcome: { status: 'FAIL', actual, notes: 'driver threw' } }
   }
 }
 

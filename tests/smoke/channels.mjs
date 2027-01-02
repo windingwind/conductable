@@ -312,7 +312,8 @@ async function runFeishuProbe(cfg, opts, secretBag) {
       for (const item of items) {
         if (item.message_id === promptMessageId) continue
         if (item.sender?.sender_type !== 'user') continue
-        if (item.parent_id !== promptMessageId && item.root_id !== promptMessageId) continue
+        const replyTarget = item.parent_id ?? item.root_id
+        if (replyTarget !== promptMessageId) continue
         const bodyContent = typeof item.body?.content === 'string' ? item.body.content : ''
         if (!textMatchesChallenge(bodyContent, opts.challenge)) continue
         const candidateRef = `feishu:${cfg.appId}:${String(item.sender?.id ?? '')}`
@@ -347,11 +348,14 @@ function writeRowArtifacts(testId, runId, payload, traceLines, evidenceRoot, wri
   return { dir, logPath, tracePath }
 }
 
+let lastRunSecrets = []
+
 /** Execute the live channel connectivity smoke for `E04-channels` and `E04-feishu`. */
 export async function runChannelsLiveSmoke(options = {}) {
   const runId = options.runId ?? new Date().toISOString().replace(/[:.]/g, '-')
   const challenge = options.challenge ?? `ack-${runId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}`
   const writeChannelsManifest = options.writeChannelsManifest ?? Boolean(options.evidenceRoot)
+  lastRunSecrets = []
   const loaded = loadProfileChannelCredentials(options)
 
   if (!loaded.ok) {
@@ -380,9 +384,10 @@ export async function runChannelsLiveSmoke(options = {}) {
     const chDir = writeRowArtifacts('E04-channels', runId, chPayload, [{ event: 'smoke/skip', reason: loaded.reason }], options.evidenceRoot, writeChannelsManifest)
     const fsDir = writeRowArtifacts('E04-feishu', runId, fsPayload, [{ event: 'smoke/skip', reason: loaded.reason }], options.evidenceRoot, true)
     return {
-      channels: { ...chPayload, trace: [chDir.tracePath] },
-      feishu: { ...fsPayload, trace: [fsDir.tracePath] },
-      cliResult: { ...chPayload, trace: [chDir.tracePath] },
+      runId,
+      channels: { ...chPayload, runId, trace: [chDir.tracePath] },
+      feishu: { ...fsPayload, runId, trace: [fsDir.tracePath] },
+      cliResult: { ...chPayload, runId, exitStatus: 'NOT_VERIFIED', trace: [chDir.tracePath] },
       dirs: [chDir.dir, fsDir.dir],
     }
   }
@@ -460,26 +465,28 @@ export async function runChannelsLiveSmoke(options = {}) {
     writeRowArtifacts('E04-feishu', runId, fsPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, true)
   }
 
-  // Propagate any configured-platform failure (including E04-feishu) to the CLI return status so
-  // scripts/smoke.mjs never exits 0/3 when a configured platform failed.
-  const cliStatus = chPayload.status === 'FAIL' || fsPayload.status === 'FAIL' ? 'FAIL' : chPayload.status
-  const cliResult = {
-    ...chPayload,
-    status: cliStatus,
-    actual: { ...chPayload.actual, feishuStatus: fsPayload.status },
-    trace: [chDir.tracePath],
-  }
-
+  // Keep E04-channels row status independent of E04-feishu while propagating any configured-platform
+  // failure via `exitStatus` so scripts/smoke.mjs exits 1 without corrupting E04-channels's manifest.
+  const exitStatus = chPayload.status === 'FAIL' || fsPayload.status === 'FAIL' ? 'FAIL' : chPayload.status
+  lastRunSecrets = secretBag
   return {
-    channels: { ...chPayload, trace: [chDir.tracePath] },
-    feishu: { ...fsPayload, trace: [fsDir.tracePath] },
-    cliResult,
+    runId,
+    channels: { ...chPayload, runId, trace: [chDir.tracePath] },
+    feishu: { ...fsPayload, runId, trace: [fsDir.tracePath] },
+    cliResult: { ...chPayload, runId, exitStatus, trace: [chDir.tracePath] },
     dirs: [chDir.dir, fsDir.dir],
   }
 }
 
-/** Driver entry point invoked by `scripts/smoke.mjs channels` (single writer for E04-channels manifest). */
+/** Driver entry point invoked by `scripts/smoke.mjs channels` (single writer + shared runId). */
 export async function run() {
   const res = await runChannelsLiveSmoke({ writeChannelsManifest: false })
   return res.cliResult
+}
+
+/** Post-write verification hook invoked by `scripts/smoke.mjs` AFTER the final manifest.json is written. */
+export async function postWriteVerify(writtenDir) {
+  const scan = scanEvidenceForSecrets([], [writtenDir], lastRunSecrets)
+  lastRunSecrets = []
+  return scan.clean ? { ok: true } : { ok: false, reason: `post-write canary scan failed (${scan.hitCount} secret hit(s))` }
 }

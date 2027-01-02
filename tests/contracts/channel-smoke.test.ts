@@ -2,10 +2,12 @@
  * Contract tests for the live channel connectivity smoke runner `tests/smoke/channels.mjs`
  * (`E04-channels`, `E04-feishu`, ADR-0013, D315/D316).
  */
+import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   loadProfileChannelCredentials,
@@ -122,7 +124,19 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
         if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 })
         if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
         if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
-        return new Response(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_stale_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: '{"text":"unrelated"}' } }] } }), { status: 200 })
+        // Reject both unrelated item AND same-thread reply to a different parent (parent_id=om_other, root_id=om_prompt_1)
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                { message_id: 'om_stale_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: '{"text":"unrelated"}' } },
+                { message_id: 'om_nested_1', parent_id: 'om_other', root_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: challenge }) } },
+              ],
+            },
+          }),
+          { status: 200 },
+        )
       }) as unknown as typeof fetch,
     })
     expect(staleRes.channels.status).toBe('FAIL')
@@ -249,10 +263,80 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
     })
     expect(mixedRes.channels.status).toBe('NOT_VERIFIED')
     expect(mixedRes.feishu.status).toBe('FAIL')
-    expect(mixedRes.cliResult.status).toBe('FAIL')
+    expect(mixedRes.cliResult.status).toBe('NOT_VERIFIED')
+    expect(mixedRes.cliResult.exitStatus).toBe('FAIL')
     // Single writer: when writeChannelsManifest=false, E04-channels manifest.json is left to scripts/smoke.mjs
     expect(existsSync(join(evidenceRoot, 'E04-channels', 'run-mixed', 'manifest.json'))).toBe(false)
     expect(existsSync(join(evidenceRoot, 'E04-feishu', 'run-mixed', 'manifest.json'))).toBe(true)
+  })
+
+  it('dispatcher subprocess writes one complete scanned directory per row, keeps row statuses independent, and exits 1 on Feishu failure', () => {
+    const repoRoot = resolve(import.meta.dirname, '../..')
+    const dshHome = makeTempDir('conductable-smoke-cli-home-')
+    const workDir = makeTempDir('conductable-smoke-cli-cwd-')
+    const tgToken = `TG_CLI_${randomBytes(8).toString('hex')}`
+    const dcToken = `DC_CLI_${randomBytes(8).toString('hex')}`
+    const fsSecret = `FS_CLI_${randomBytes(8).toString('hex')}`
+
+    writeProfileCreds(dshHome, {
+      telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
+      discord: { botToken: dcToken, appId: '120000000000000001', channelId: '990000000000000077', expectedHumanUserId: '980000000000000002' },
+      feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
+    })
+
+    // Preload module stubbing globalThis.fetch in the child process so zero external network calls occur
+    const preloadPath = join(workDir, 'stub-fetch.mjs')
+    writeFileSync(
+      preloadPath,
+      `let lastChallenge = '';
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  const body = typeof init?.body === 'string' ? init.body : '';
+  const m = body.match(/ack-[A-Za-z0-9]+/);
+  if (m) lastChallenge = m[0];
+  if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 });
+  if (url.includes('/getUpdates')) return new Response(JSON.stringify({ ok: true, result: [{ update_id: 2, message: { message_id: 503, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 501 }, text: lastChallenge } }] }), { status: 200 });
+  if (url.includes('/channels/990000000000000077/messages?after=')) return new Response(JSON.stringify([{ id: '702', author: { id: '980000000000000002', bot: false }, message_reference: { message_id: '701' }, content: lastChallenge }]), { status: 200 });
+  if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 });
+  return new Response(JSON.stringify({ code: 999, msg: 'feishu auth failed' }), { status: 200 });
+};
+`,
+      'utf8',
+    )
+
+    // Run real scripts/smoke.mjs channels in an isolated evidence cwd (symlinking tests/ + scripts/ + packages/)
+    const child = spawnSync(
+      process.execPath,
+      ['--import', pathToFileURL(preloadPath).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
+      {
+        cwd: repoRoot,
+        env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHome },
+        encoding: 'utf8',
+      },
+    )
+
+    expect(child.status).toBe(1)
+    const match = child.stderr.match(/Evidence:\s*(\S+)/)
+    expect(match).not.toBeNull()
+    const chDir = resolve(repoRoot, match![1]!)
+    const runId = chDir.split('/').pop()!
+    const fsDir = resolve(repoRoot, 'artifacts/evidence/E04-feishu', runId)
+    try {
+      // Single complete directory per row (shared runId) containing manifest.json, redacted.log, trace.jsonl
+      expect(readdirSync(chDir).toSorted()).toEqual(['manifest.json', 'redacted.log', 'trace.jsonl'])
+      expect(readdirSync(fsDir).toSorted()).toEqual(['manifest.json', 'redacted.log', 'trace.jsonl'])
+      const chManifest = JSON.parse(readFileSync(join(chDir, 'manifest.json'), 'utf8'))
+      const fsManifest = JSON.parse(readFileSync(join(fsDir, 'manifest.json'), 'utf8'))
+      expect(chManifest.status).toBe('NOT_VERIFIED')
+      expect(fsManifest.status).toBe('FAIL')
+      for (const s of [tgToken, dcToken, fsSecret]) {
+        expect(JSON.stringify(chManifest)).not.toContain(s)
+        expect(JSON.stringify(fsManifest)).not.toContain(s)
+      }
+    } finally {
+      rmSync(chDir, { recursive: true, force: true })
+      rmSync(fsDir, { recursive: true, force: true })
+    }
   })
 
   it('catches secret leaks via post-run canary scan and fails closed without echoing the secret', async () => {
