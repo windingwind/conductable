@@ -3,9 +3,9 @@
  *
  * Boots the pinned official DSH 0.4.1-alpha.1 CLI in an isolated `DSH_HOME` under `artifacts/tmp/`,
  * mounts real `@conductable/session`, `@conductable/organization`, `@conductable/messaging`,
- * `@conductable/coordination`, `@conductable/conductor`, and `@conductable/provider-codex`'s
- * `createCodexDecisionBridge`, registers fake Telegram/Discord `EndpointTransportV1` transports,
- * verifies all E04 + `DEC-01..03` sub-criteria without fixed sleeps, and emits validated evidence.
+ * `@conductable/coordination`, `@conductable/conductor`, and the Codex, DSH, and Claude decision
+ * bridges, registers fake Telegram/Discord `EndpointTransportV1` transports, verifies all E04 +
+ * `DEC-01..03` sub-criteria without fixed sleeps, and emits validated evidence.
  */
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -21,7 +21,7 @@ const MSG_PLUGIN = resolve(ROOT, 'packages/messaging/lib/index.js')
 const COORD_PLUGIN = resolve(ROOT, 'packages/coordination/lib/index.js')
 const DRIVER_PLUGIN = resolve(import.meta.dirname, 'e04-composed-driver.mjs')
 
-describe('Composed real-DSH-host E04: nested conductors, two domain humans, and Codex decision bridge (R05 DEC-01..03)', () => {
+describe('Composed real-DSH-host E04: nested conductors, two domain humans, and Codex/DSH/Claude decision bridges (R05 DEC-01..03)', () => {
   const hosts: IsolatedDshHost[] = []
 
   afterEach(async () => {
@@ -32,7 +32,7 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
   })
 
   it(
-    'executes E04 + DEC-01..03 across real DSH host, nested conductors, fake channel transports, and Codex decision bridge, emitting structured evidence',
+    'executes E04 + DEC-01..03 across real DSH host, nested conductors, fake channel transports, and Codex/DSH/Claude decision bridges, emitting structured evidence',
     async () => {
       expect(getDshVersion()).toBe('0.4.1-alpha.1')
       expect(existsSync(SESSION_PLUGIN), 'build @conductable/session first').toBe(true)
@@ -94,13 +94,20 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
         expect(dec03).toEqual({
           codexBridgeAppliedExactlyOnce: true,
           dshBridgeAppliedExactlyOnce: true,
-          exactOnceCounts: { 'nr-codex-low': 1, 'nr-codex-sec': 1, 'nr-codex-fin': 1, 'nr-dsh-sec': 1 },
+          claudeBridgeAppliedExactlyOnce: true,
+          exactOnceCounts: {
+            'nr-codex-low': 1,
+            'nr-codex-sec': 1,
+            'nr-codex-fin': 1,
+            'nr-dsh-sec': 1,
+            'nr-claude-fin': 1,
+          },
         })
         expect(e04).toEqual({
           securityHumanAccountId: '200001',
           billingHumanAccountId: '400001',
           telegramDeliveries: 2,
-          discordDeliveries: 1,
+          discordDeliveries: 2,
         })
 
         // Emit structured E04 / DEC-01..03 sub-criterion evidence aligned with L8 (`actual.subCriteria`) and validate via tools/evidence-index.
@@ -113,7 +120,7 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
           'DEC-02.revokedApproverNeverRelayed': 'PASS',
           'DEC-03.codexBridgeAppliedOnce': 'PASS',
           'DEC-03.dshBridgeAppliedOnce': 'PASS',
-          'DEC-03.claudeBridgeAppliedOnce': 'NOT_VERIFIED',
+          'DEC-03.claudeBridgeAppliedOnce': 'PASS',
           'E04.twoHumansDomainRoutedFakeChannels': 'PASS',
           'E04.liveChannelBots': 'NOT_VERIFIED',
         }
@@ -127,20 +134,20 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
             node: process.version,
             conductable: '0.0.0',
             dsh: '0.4.1-alpha.1',
-            providers: 'codex-decision-bridge-v1 + dsh-decision-bridge-v1 (claude bridge pending)',
+            providers: 'codex-decision-bridge-v1 + dsh-decision-bridge-v1 + claude-decision-bridge-v1',
           },
           expected: {
             dec01: { nestedConductorLevels: 2, lowLevelHandledByInnerConductor: true, serialEscalationPreservedDecisionId: true },
             dec02: { concurrentRevisionCasSingleWinner: true, staleActionDigestRefused: true, revokedApproverBlockedAndNeverRelayed: true },
-            dec03: { codexBridgeAppliedExactlyOnce: true, dshBridgeAppliedExactlyOnce: true },
+            dec03: { codexBridgeAppliedExactlyOnce: true, dshBridgeAppliedExactlyOnce: true, claudeBridgeAppliedExactlyOnce: true },
             e04: { twoDomainHumansOverChannelTransports: true },
           },
           actual: { subCriteria, dec01, dec02, dec03, e04 },
           sideEffects: { resolveCounts: dec03['exactOnceCounts'] },
-          logs: ['[E04] composed real-DSH-host nested conductors + two domain humans + Codex & DSH decision bridges passed'],
+          logs: ['[E04] composed real-DSH-host nested conductors + two domain humans + Codex, DSH, and Claude decision bridges passed'],
           trace: events as Record<string, unknown>[],
           notes:
-            'Composed real-DSH-host E04 + DEC-01..03 passed with real mounted access/org services, separate messaging/coordination/conductor runtimes, real Codex & DSH decision bridges, fake Telegram/Discord transports, and scripted session/apply ports; full R1 E04 remains NOT_VERIFIED pending live test bots and Claude provider bridge (#171).',
+            'Composed real-DSH-host E04 + DEC-01..03 passed with real mounted access/org services, separate messaging/coordination/conductor runtimes, real Codex, DSH, and Claude decision bridges, fake Telegram/Discord transports, and scripted session/apply ports; overall E04 remains NOT_VERIFIED pending live test bots and overall DEC-03 stays NOT_VERIFIED in W2 evidence until all three providers share computeActionDigest.',
           rootDir: evidenceRoot,
           caseSlug: 'e04-composed-host',
         })
