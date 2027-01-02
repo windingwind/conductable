@@ -139,7 +139,7 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
           logs: ['[E04] composed real-DSH-host nested conductors + two domain humans + Codex decision bridge passed'],
           trace: events as Record<string, unknown>[],
           notes:
-            'Composed real-DSH-host E04 + DEC-01..03 passed with real session/org/messaging/coordination/conductor/Codex bridge and fake Telegram/Discord transports; full R1 E04 remains NOT_VERIFIED pending live test bots and DSH/Claude provider bridge merges.',
+            'Composed real-DSH-host E04 + DEC-01..03 passed with real mounted access/org services, separate messaging/coordination/conductor runtimes, real Codex decision bridge, fake Telegram/Discord transports, and scripted session/apply ports; full R1 E04 remains NOT_VERIFIED pending live test bots and DSH/Claude provider bridge merges.',
           rootDir: evidenceRoot,
           caseSlug: 'e04-composed-host',
         })

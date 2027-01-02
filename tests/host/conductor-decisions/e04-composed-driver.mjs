@@ -1,21 +1,15 @@
 /**
  * Composed real-DSH-host E04 driver plugin (`R05 DEC-01..03`, `E04`, spec p.36, ADR-0011).
  *
- * Exercises real mounted `@conductable/session`, `@conductable/organization`,
- * `@conductable/messaging`, and `@conductable/coordination` alongside `@conductable/conductor`
- * and `@conductable/provider-codex`'s `createCodexDecisionBridge` inside the pinned DSH CLI:
- * - >=2 nested DSH conductor levels (`p_lead` -> `p_director`)
- * - 2 distinct human decision makers routed by domain (`security` -> Telegram, `billing` -> Discord)
- *   over fake `EndpointTransportV1` transports registered on real `conductableMessagingV1`
- * - Low-level inner-conductor handling vs multi-level serial escalation preserving `DecisionId`
- * - Concurrent `revision` CAS (`Promise.all`), stale `actionDigest` refusal, live binding revocation
- *   blocking relay back to Codex, and exact-once native `resolveRequest` application.
+ * Uses real mounted `conductableAccessV1` (endpointBinding auth + revocation) and
+ * `conductableOrganizationV1` (scopes, participants, grants, canonical Telegram/Discord bindings)
+ * inside the pinned DSH CLI, paired with a separate `createMessagingRuntime` + `DeliveryWorker`
+ * (backed by `owner.organization.query('bindings')` and fake Telegram/Discord `EndpointTransportV1`
+ * transports), real `createCoordinationRuntime` / `createDecisionService` / `SqliteDecisionRepository`,
+ * real `createConductorRuntime`, real `createCodexDecisionBridge`, and scripted session/apply ports.
  */
-import { appendFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { conductableError, fail, ok } from '../../../packages/api-v1/lib/common/index.js'
-import { COORDINATION_ACTIONS } from '../../../packages/api-v1/lib/coordination/index.js'
-import { makeSessionRef } from '../../../packages/api-v1/lib/session/index.js'
 import { createConductorRuntime } from '../../../packages/conductor/lib/index.js'
 import {
   CoordinationRepository,
@@ -29,7 +23,29 @@ import {
   MessagingRepository,
   openMessagingDb,
 } from '../../../packages/messaging/lib/index.js'
-import { createCodexDecisionBridge } from '../../../packages/provider-codex/lib/index.js'
+import {
+  createCodexDecisionBridge,
+  deterministicCodexApplyRequestId,
+} from '../../../packages/provider-codex/lib/index.js'
+import {
+  CODEX_PID,
+  CODEX_SESSION,
+  createFakeChannelTransport,
+  DSH_PID,
+  emit,
+  EXP,
+  FIN_EP,
+  INGRESS_ID,
+  makeBoundPrincipal,
+  makeConductorClient,
+  makeEscalationPolicy,
+  parseAndAssertWake,
+  parseDeliveredDecisionTuple,
+  SCOPE,
+  setupE04OrgAndBindings,
+  T0,
+  unwrapOk,
+} from './e04-composed-helpers.mjs'
 
 /** Cordis plugin name. */
 export const name = 'conductable-e04-composed-driver'
@@ -42,259 +58,24 @@ export const inject = [
   'conductableCoordinationV1',
 ]
 
-const INGRESS_ID = 'e04-composed:ingress'
-const DSH_PID = 'provider-dsh:local'
-const CODEX_PID = 'codex:e04'
-const CODEX_SESSION = makeSessionRef(CODEX_PID, 'sess-codex-e04')
-const SCOPE = 's_e04'
-const T0 = '2027-01-01T12:00:00.000Z'
-const EXP = '2028-01-01T00:00:00.000Z'
-
-function emit(tracePath, event, data = {}) {
-  appendFileSync(tracePath, `${JSON.stringify({ ts: new Date().toISOString(), event, ...data })}\n`, 'utf8')
-}
-
-function unwrapOk(res, label) {
-  if (!res || !res.ok) {
-    throw new Error(`${label} failed: ${res?.error?.code ?? 'UNKNOWN'} ${res?.error?.message ?? ''}`)
+function assertApplyCallMatches(call, expected) {
+  if (
+    !call ||
+    call.sessionId !== expected.sessionId ||
+    call.nativeRequestId !== expected.nativeRequestId ||
+    call.actionDigest !== expected.actionDigest ||
+    call.generation !== expected.generation ||
+    call.requestId !== expected.requestId ||
+    call.action !== expected.action
+  ) {
+    throw new Error(`resolveRequest mismatch: expected ${JSON.stringify(expected)}, got ${JSON.stringify(call)}`)
   }
-  return res.value
-}
-
-function parseAndAssertWake(inboxItems, expected) {
-  for (const item of inboxItems) {
-    const part = item?.message?.content?.[0]
-    if (!part || part.kind !== 'text' || typeof part.text !== 'string') continue
-    const field = (key) => {
-      const m = new RegExp(`(?:^|\\s)${key}=([^\\s]+)`).exec(part.text)
-      return m?.[1]
-    }
-    const parsed = {
-      to: item.message.to,
-      decisionId: field('decisionId'),
-      revision: Number(field('revision')),
-      stage: Number(field('stage')),
-      actionDigest: field('actionDigest'),
-    }
-    if (
-      parsed.to === expected.to &&
-      parsed.decisionId === expected.decisionId &&
-      parsed.revision === expected.revision &&
-      parsed.stage === expected.stage &&
-      parsed.actionDigest === expected.actionDigest
-    ) {
-      return parsed
-    }
-  }
-  throw new Error(`missing wake for ${JSON.stringify(expected)} in ${JSON.stringify(inboxItems)}`)
-}
-
-function makeEscalationPolicy() {
-  return {
-    id: 'pol-e04-composed',
-    evaluate: (input) => {
-      if (input.domain === 'low-risk') {
-        return {
-          route: [{ stageIndex: 0, approverId: 'p_lead', kind: 'conductor', domain: 'low-risk' }],
-          reason: 'low-risk handled by inner conductor',
-        }
-      }
-      const human = input.domain === 'billing' ? 'p_human_fin' : 'p_human_sec'
-      return {
-        route: [
-          { stageIndex: 0, approverId: 'p_lead', kind: 'conductor', domain: input.domain },
-          { stageIndex: 1, approverId: 'p_director', kind: 'conductor', domain: input.domain },
-          { stageIndex: 2, approverId: human, kind: 'human', domain: input.domain },
-        ],
-        reason: `nested conductors -> ${human}`,
-      }
-    },
-  }
-}
-
-function makeBoundPrincipal(participantId, boundClient, epoch = 1) {
-  return {
-    namespace: `ns:${participantId}:${epoch}`,
-    subject: { kind: 'participant', participantId, epoch },
-    check: () => boundClient.check(),
-    authorize: async () => boundClient.check(),
-    onInvalidated: (fn) => boundClient.onInvalidated(fn),
-  }
-}
-
-function makeConductorClient(coordClient, boundClient, sessionRef) {
-  return {
-    check: () => boundClient.check(),
-    onInvalidated: (fn) => boundClient.onInvalidated(fn),
-    organization: boundClient.organization,
-    messaging: boundClient.messaging,
-    coordination: coordClient,
-    session: {
-      query: async (qName, input) => {
-        if (qName === 'get' && input.sessionId === sessionRef.id) return ok({ ref: sessionRef })
-        return fail(conductableError('NOT_FOUND', 'session not found'))
-      },
-      command: async (cName, input) => {
-        if (cName === 'resume' || cName === 'create') {
-          return ok({
-            requestId: input.requestId,
-            operation: cName,
-            payloadDigest: 'sha256:e04-sess',
-            state: 'completed',
-            sessionId: sessionRef.id,
-            created: { sessionRef, nativeState: 'created' },
-            createdAt: T0,
-            updatedAt: T0,
-            replayed: false,
-          })
-        }
-        return fail(conductableError('UNSUPPORTED', `unsupported ${cName}`))
-      },
-      subscribe: () => () => undefined,
-    },
-  }
-}
-
-function createFakeChannelTransport(id) {
-  const deliveries = []
-  const waiters = []
-  const transport = {
-    id,
-    async deliver(address, outbound) {
-      deliveries.push({ address, outbound })
-      for (let i = waiters.length - 1; i >= 0; i -= 1) {
-        const w = waiters[i]
-        if (w.predicate(address, outbound)) {
-          waiters.splice(i, 1)
-          w.resolve({ address, outbound })
-        }
-      }
-      return outbound.members.map((m) => ({
-        deliveryId: m.deliveryId,
-        receipt: { kind: 'delivered' },
-      }))
-    },
-  }
-  const waitForDelivery = (predicate, timeoutMs = 15_000) => {
-    const existing = deliveries.find((d) => predicate(d.address, d.outbound))
-    if (existing) return Promise.resolve(existing)
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`timed out waiting for ${id} delivery`)), timeoutMs)
-      waiters.push({
-        predicate,
-        resolve: (val) => {
-          clearTimeout(timer)
-          resolve(val)
-        },
-      })
-    })
-  }
-  return { transport, deliveries, waitForDelivery }
 }
 
 async function runE04(access, dshHome, tracePath) {
-  const owner = unwrapOk(
-    await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
-    'authenticate localOwner',
-  )
-  const caps = [
-    ...Object.values(COORDINATION_ACTIONS),
-    'messaging.send',
-    'messaging.read',
-    'organization.read',
-    'session.resolveRequest',
-    'request.approval',
-  ]
-  const participants = ['p_worker', 'p_lead', 'p_director', 'p_human_sec', 'p_human_fin']
-  unwrapOk(
-    await owner.organization.command('commit', {
-      requestId: 'e04-org-setup',
-      changes: [
-        { kind: 'createScope', id: SCOPE, name: 'E04 Scope', parentUnitId: 'personal' },
-        ...participants.map((id) => ({
-          kind: 'createParticipant',
-          id,
-          participantKind: id.startsWith('p_human') ? 'human' : 'agent',
-          name: id,
-        })),
-        ...participants.map((id) => ({ kind: 'addMember', memberId: id, scopeId: SCOPE })),
-        ...participants.flatMap((id) =>
-          caps.map((cap) => ({ kind: 'grantCapability', principalId: id, capability: cap, scopeId: SCOPE })),
-        ),
-      ],
-    }),
-    'org setup commit',
-  )
-
-  const leadRef = makeSessionRef(DSH_PID, 'cond-lead-e04')
-  const dirRef = makeSessionRef(DSH_PID, 'cond-dir-e04')
-  const leadEp = `${DSH_PID}:cond-lead-e04`
-  const dirEp = `${DSH_PID}:cond-dir-e04`
-  const workerEp = `${CODEX_PID}:sess-codex-e04`
-  const secEp = 'telegram:100001:200001'
-  const finEp = 'discord:300001:400001'
-
-  const bWorker = unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: 'e04-bind-worker',
-      participantId: 'p_worker',
-      endpointRef: workerEp,
-      primary: true,
-    }),
-    'bind p_worker',
-  )
-  const bLead = unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: 'e04-bind-lead',
-      participantId: 'p_lead',
-      endpointRef: leadEp,
-      primary: true,
-    }),
-    'bind p_lead',
-  )
-  const bDir = unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: 'e04-bind-dir',
-      participantId: 'p_director',
-      endpointRef: dirEp,
-      primary: true,
-    }),
-    'bind p_director',
-  )
-  const bSec = unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: 'e04-bind-sec',
-      participantId: 'p_human_sec',
-      endpointRef: secEp,
-      primary: true,
-    }),
-    'bind p_human_sec',
-  )
-  const bFin = unwrapOk(
-    await owner.organization.command('bindEndpoint', {
-      requestId: 'e04-bind-fin',
-      participantId: 'p_human_fin',
-      endpointRef: finEp,
-      primary: true,
-    }),
-    'bind p_human_fin',
-  )
-
-  const tokenMap = new Map([
-    ['tok-worker', { endpointRef: workerEp, epoch: bWorker.epoch }],
-    ['tok-lead', { endpointRef: leadEp, epoch: bLead.epoch }],
-    ['tok-dir', { endpointRef: dirEp, epoch: bDir.epoch }],
-    ['tok-sec', { endpointRef: secEp, epoch: bSec.epoch }],
-    ['tok-fin-1', { endpointRef: finEp, epoch: bFin.epoch }],
-  ])
-  const disposeIngress = access.register('ingress', {
-    id: INGRESS_ID,
-    accepts: ['endpointBinding'],
-    async verify(cred) {
-      if (cred.kind !== 'endpointBinding') return undefined
-      return tokenMap.get(cred.token)
-    },
-  })
+  const ctx = await setupE04OrgAndBindings(access)
+  const { owner, leadRef, dirRef, bWorker, bLead, bDir, bSec, bFin, tokenMap, disposeIngress } = ctx
+  const { workerBound, leadBound, dirBound, secBound, finBound1 } = ctx
 
   const msgDb = openMessagingDb(join(dshHome, 'e04-messaging.sqlite'))
   const msgRuntime = createMessagingRuntime({
@@ -315,27 +96,6 @@ async function runE04(access, dshHome, tracePath) {
     authorize: async () => ok(undefined),
     onInvalidated: () => () => undefined,
   })
-
-  const workerBound = unwrapOk(
-    await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token: 'tok-worker' }),
-    'auth p_worker',
-  )
-  const leadBound = unwrapOk(
-    await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token: 'tok-lead' }),
-    'auth p_lead',
-  )
-  const dirBound = unwrapOk(
-    await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token: 'tok-dir' }),
-    'auth p_director',
-  )
-  const secBound = unwrapOk(
-    await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token: 'tok-sec' }),
-    'auth p_human_sec',
-  )
-  const finBound1 = unwrapOk(
-    await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token: 'tok-fin-1' }),
-    'auth p_human_fin epoch 1',
-  )
 
   const taskDb = openCoordinationDb(join(dshHome, 'e04-tasks.sqlite'))
   const decRepo = new SqliteDecisionRepository({ dbPath: join(dshHome, 'e04-decisions.sqlite') })
@@ -364,7 +124,6 @@ async function runE04(access, dshHome, tracePath) {
     ['p_human_fin', finBound1],
   ])
 
-  // Forward human-stage escalations to the target human's durable inbox -> real DeliveryWorker -> fake channel transport.
   const disposeHumanNotifier = workerCoord.subscribeDecisions({ kinds: ['decision.escalated'] }, (ev) => {
     void (async () => {
       const got = await workerCoord.query('getDecision', { decisionId: ev.decisionId })
@@ -390,9 +149,9 @@ async function runE04(access, dshHome, tracePath) {
     })()
   })
 
-  // Real Codex decision bridge (#138) wired to a Codex session event source + counting resolveRequest spy.
+  // Record every single resolveRequest call with its full payload for exact-once + payload verification.
   const codexListeners = new Set()
-  const resolveCounts = new Map()
+  const resolveCalls = []
   const codexBridge = createCodexDecisionBridge({
     providerInstanceId: CODEX_PID,
     scopeId: SCOPE,
@@ -415,7 +174,14 @@ async function runE04(access, dshHome, tracePath) {
         async resolveRequest(input) {
           const chkNow = bound.check()
           if (!chkNow.ok) return chkNow
-          resolveCounts.set(input.nativeRequestId, (resolveCounts.get(input.nativeRequestId) ?? 0) + 1)
+          resolveCalls.push({
+            sessionId: input.sessionRef.id,
+            nativeRequestId: input.nativeRequestId,
+            actionDigest: input.actionDigest,
+            generation: input.generation,
+            requestId: input.requestId,
+            action: input.decision.action,
+          })
           return ok({ state: 'completed' })
         },
       })
@@ -425,18 +191,8 @@ async function runE04(access, dshHome, tracePath) {
 
   const conductor = createConductorRuntime({
     bindings: [
-      {
-        participantId: 'p_lead',
-        client: makeConductorClient(leadCoord, leadBound, leadRef),
-        providerInstanceId: DSH_PID,
-        sessionId: leadRef.id,
-      },
-      {
-        participantId: 'p_director',
-        client: makeConductorClient(dirCoord, dirBound, dirRef),
-        providerInstanceId: DSH_PID,
-        sessionId: dirRef.id,
-      },
+      { participantId: 'p_lead', client: makeConductorClient(leadCoord, leadBound, leadRef), providerInstanceId: DSH_PID, sessionId: leadRef.id },
+      { participantId: 'p_director', client: makeConductorClient(dirCoord, dirBound, dirRef), providerInstanceId: DSH_PID, sessionId: dirRef.id },
     ],
     clock: () => T0,
   })
@@ -498,14 +254,10 @@ async function runE04(access, dshHome, tracePath) {
       'codex open security',
     )
     await conductor.whenIdle()
-    const leadInboxSec = unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox sec').items
-    const wakeSecLead = parseAndAssertWake(leadInboxSec, {
-      to: 'p_lead',
-      decisionId: dSec.id,
-      stage: 0,
-      revision: 0,
-      actionDigest: 'sha256:codex-sec',
-    })
+    const wakeSecLead = parseAndAssertWake(
+      unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox sec').items,
+      { to: 'p_lead', decisionId: dSec.id, stage: 0, revision: 0, actionDigest: 'sha256:codex-sec' },
+    )
     const escSec1 = unwrapOk(
       await leadCoord.command('escalateDecision', {
         requestId: 'e04-sec-esc-1',
@@ -518,14 +270,10 @@ async function runE04(access, dshHome, tracePath) {
     if (escSec1.id !== dSec.id) throw new Error('DecisionId changed on stage 0 -> 1 escalation')
     await conductor.whenIdle()
 
-    const dirInboxSec = unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox sec').items
-    const wakeSecDir = parseAndAssertWake(dirInboxSec, {
-      to: 'p_director',
-      decisionId: dSec.id,
-      stage: 1,
-      revision: 1,
-      actionDigest: 'sha256:codex-sec',
-    })
+    const wakeSecDir = parseAndAssertWake(
+      unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox sec').items,
+      { to: 'p_director', decisionId: dSec.id, stage: 1, revision: 1, actionDigest: 'sha256:codex-sec' },
+    )
     const escSec2 = unwrapOk(
       await dirCoord.command('escalateDecision', {
         requestId: 'e04-sec-esc-2',
@@ -537,28 +285,31 @@ async function runE04(access, dshHome, tracePath) {
     ).decision
     if (escSec2.id !== dSec.id) throw new Error('DecisionId changed on stage 1 -> 2 escalation')
 
-    const tgDelivery = await tg.waitForDelivery(
-      (addr, out) =>
-        addr.accountId === '200001' &&
-        out.wake === true &&
-        out.members.some((m) => m.message.content[0]?.text?.includes(`decisionId=${dSec.id}`)),
-    )
+    const tgDelivery = await tg.waitForDelivery((addr) => addr.accountId === '200001')
+    const tgTuple = parseDeliveredDecisionTuple(tgDelivery, {
+      accountId: '200001',
+      to: 'p_human_sec',
+      decisionId: dSec.id,
+      stage: 2,
+      revision: 2,
+      actionDigest: 'sha256:codex-sec',
+    })
     if (dc.deliveries.length !== 0) throw new Error('security domain must not wake Discord human')
 
-    // Concurrent revision CAS: two competing responses at revision 2 -> exactly 1 winner, 1 CONFLICT.
+    // Concurrent revision CAS driven from the parsed Telegram notification tuple.
     const [casA, casB] = await Promise.all([
       secCoord.command('respondDecision', {
         requestId: 'e04-sec-cas-a',
-        decisionId: dSec.id,
-        revision: 2,
-        expectedActionDigest: 'sha256:codex-sec',
+        decisionId: tgTuple.decisionId,
+        revision: tgTuple.revision,
+        expectedActionDigest: tgTuple.actionDigest,
         decision: { action: 'approve' },
       }),
       secCoord.command('respondDecision', {
         requestId: 'e04-sec-cas-b',
-        decisionId: dSec.id,
-        revision: 2,
-        expectedActionDigest: 'sha256:codex-sec',
+        decisionId: tgTuple.decisionId,
+        revision: tgTuple.revision,
+        expectedActionDigest: tgTuple.actionDigest,
         decision: { action: 'deny' },
       }),
     ])
@@ -567,12 +318,14 @@ async function runE04(access, dshHome, tracePath) {
     if (winners.length !== 1 || losers.length !== 1 || losers[0].error.code !== 'CONFLICT') {
       throw new Error(`expected 1 winner + 1 CONFLICT under concurrent CAS, got ${JSON.stringify([casA, casB])}`)
     }
-    const secApply = unwrapOk(await codexBridge.applyDecision(winners[0].value.decision), 'codex apply security')
+    const secWinner = winners[0].value.decision
+    const secWinnerAction = secWinner.status === 'approved' ? 'approve' : 'deny'
+    const secApply = unwrapOk(await codexBridge.applyDecision(secWinner), 'codex apply security')
     if (secApply.kind !== 'applied' && secApply.kind !== 'replayed') {
       throw new Error(`expected secApply=applied|replayed, got ${JSON.stringify(secApply)}`)
     }
 
-    // 3. Billing Codex approval: p_lead -> p_director -> p_human_fin (Discord); stale digest + revocation.
+    // 3. Billing Codex approval: p_lead -> p_director -> p_human_fin (Discord), parsing every wake & channel tuple.
     const dFin = unwrapOk(
       await codexBridge.requestDecisionForPending({
         nativeRequestId: 'nr-codex-fin',
@@ -587,49 +340,62 @@ async function runE04(access, dshHome, tracePath) {
       'codex open billing',
     )
     await conductor.whenIdle()
-    unwrapOk(
+    const wakeFinLead = parseAndAssertWake(
+      unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox fin').items,
+      { to: 'p_lead', decisionId: dFin.id, stage: 0, revision: 0, actionDigest: 'sha256:codex-fin' },
+    )
+    const escFin1 = unwrapOk(
       await leadCoord.command('escalateDecision', {
         requestId: 'e04-fin-esc-1',
-        decisionId: dFin.id,
-        revision: 0,
+        decisionId: wakeFinLead.decisionId,
+        revision: wakeFinLead.revision,
         reason: 'escalate billing to director',
       }),
       'escalate fin -> director',
-    )
+    ).decision
+    if (escFin1.id !== dFin.id) throw new Error('DecisionId changed on billing stage 0 -> 1 escalation')
     await conductor.whenIdle()
+
+    const wakeFinDir = parseAndAssertWake(
+      unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox fin').items,
+      { to: 'p_director', decisionId: dFin.id, stage: 1, revision: 1, actionDigest: 'sha256:codex-fin' },
+    )
     const escFin2 = unwrapOk(
       await dirCoord.command('escalateDecision', {
         requestId: 'e04-fin-esc-2',
-        decisionId: dFin.id,
-        revision: 1,
+        decisionId: wakeFinDir.decisionId,
+        revision: wakeFinDir.revision,
         reason: 'escalate billing to finance human',
       }),
       'escalate fin -> human',
     ).decision
-    if (escFin2.id !== dFin.id) throw new Error('DecisionId changed on billing escalation')
+    if (escFin2.id !== dFin.id) throw new Error('DecisionId changed on billing stage 1 -> 2 escalation')
 
-    const dcDelivery = await dc.waitForDelivery(
-      (addr, out) =>
-        addr.accountId === '400001' &&
-        out.wake === true &&
-        out.members.some((m) => m.message.content[0]?.text?.includes(`decisionId=${dFin.id}`)),
-    )
+    const dcDelivery = await dc.waitForDelivery((addr) => addr.accountId === '400001')
+    const dcTuple = parseDeliveredDecisionTuple(dcDelivery, {
+      accountId: '400001',
+      to: 'p_human_fin',
+      decisionId: dFin.id,
+      stage: 2,
+      revision: 2,
+      actionDigest: 'sha256:codex-fin',
+    })
     if (tg.deliveries.length !== 1) throw new Error('billing domain must not wake Telegram human')
 
-    // Stale actionDigest refused with CONFLICT, 0 resolveRequest calls.
+    // Stale actionDigest control (derived from dcTuple with only digest tampered) -> CONFLICT, 0 finance applies.
     const staleDigest = await finCoord1.command('respondDecision', {
       requestId: 'e04-fin-stale-digest',
-      decisionId: dFin.id,
-      revision: 2,
+      decisionId: dcTuple.decisionId,
+      revision: dcTuple.revision,
       expectedActionDigest: 'sha256:stale-wrong-digest',
       decision: { action: 'approve' },
     })
     if (staleDigest.ok || staleDigest.error.code !== 'CONFLICT') {
       throw new Error(`expected CONFLICT for stale actionDigest, got ${JSON.stringify(staleDigest)}`)
     }
-    if ((resolveCounts.get('nr-codex-fin') ?? 0) !== 0) throw new Error('stale digest must not apply')
+    if (resolveCalls.length !== 2) throw new Error(`stale digest must not emit resolveRequest; saw ${JSON.stringify(resolveCalls)}`)
 
-    // Revoke p_human_fin binding -> bound client invalidated (FORBIDDEN), never relayed back to Codex.
+    // Revoke p_human_fin binding -> FORBIDDEN, 0 finance applies.
     unwrapOk(
       await owner.organization.command('revoke', {
         requestId: 'e04-revoke-fin',
@@ -639,27 +405,27 @@ async function runE04(access, dshHome, tracePath) {
     )
     const revokedResp = await finCoord1.command('respondDecision', {
       requestId: 'e04-fin-revoked-resp',
-      decisionId: dFin.id,
-      revision: 2,
-      expectedActionDigest: 'sha256:codex-fin',
+      decisionId: dcTuple.decisionId,
+      revision: dcTuple.revision,
+      expectedActionDigest: dcTuple.actionDigest,
       decision: { action: 'approve' },
     })
     if (revokedResp.ok || revokedResp.error.code !== 'FORBIDDEN') {
       throw new Error(`expected FORBIDDEN after binding revocation, got ${JSON.stringify(revokedResp)}`)
     }
-    if ((resolveCounts.get('nr-codex-fin') ?? 0) !== 0) throw new Error('revoked approver must never relay back')
+    if (resolveCalls.length !== 2) throw new Error(`revoked approver must not emit resolveRequest; saw ${JSON.stringify(resolveCalls)}`)
 
-    // Re-bind p_human_fin at new epoch and complete approval cleanly (exact-once apply).
+    // Re-bind p_human_fin at epoch 2 and approve using the parsed Discord tuple.
     const bFin2 = unwrapOk(
       await owner.organization.command('bindEndpoint', {
         requestId: 'e04-rebind-fin',
         participantId: 'p_human_fin',
-        endpointRef: finEp,
+        endpointRef: FIN_EP,
         primary: true,
       }),
       'rebind p_human_fin',
     )
-    tokenMap.set('tok-fin-2', { endpointRef: finEp, epoch: bFin2.epoch })
+    tokenMap.set('tok-fin-2', { endpointRef: FIN_EP, epoch: bFin2.epoch })
     const finBound2 = unwrapOk(
       await access.authenticate({ kind: 'endpointBinding', ingressId: INGRESS_ID, token: 'tok-fin-2' }),
       'auth p_human_fin epoch 2',
@@ -669,9 +435,9 @@ async function runE04(access, dshHome, tracePath) {
     const finApproved = unwrapOk(
       await finCoord2.command('respondDecision', {
         requestId: 'e04-fin-approve-epoch2',
-        decisionId: dFin.id,
-        revision: 2,
-        expectedActionDigest: 'sha256:codex-fin',
+        decisionId: dcTuple.decisionId,
+        revision: dcTuple.revision,
+        expectedActionDigest: dcTuple.actionDigest,
         decision: { action: 'approve' },
       }),
       'approve fin epoch 2',
@@ -681,33 +447,41 @@ async function runE04(access, dshHome, tracePath) {
       throw new Error(`expected finApply=applied|replayed, got ${JSON.stringify(finApply)}`)
     }
 
-    const exactOnceCounts = {
-      'nr-codex-low': resolveCounts.get('nr-codex-low') ?? 0,
-      'nr-codex-sec': resolveCounts.get('nr-codex-sec') ?? 0,
-      'nr-codex-fin': resolveCounts.get('nr-codex-fin') ?? 0,
+    // Exact-once + full payload assertions across the complete call list (no extraneous calls permitted).
+    if (resolveCalls.length !== 3) {
+      throw new Error(`expected exactly 3 resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
     }
-    if (
-      exactOnceCounts['nr-codex-low'] !== 1 ||
-      exactOnceCounts['nr-codex-sec'] !== 1 ||
-      exactOnceCounts['nr-codex-fin'] !== 1
-    ) {
-      throw new Error(`expected exact-once apply per native request, got ${JSON.stringify(exactOnceCounts)}`)
-    }
+    assertApplyCallMatches(resolveCalls[0], {
+      sessionId: CODEX_SESSION.id,
+      nativeRequestId: 'nr-codex-low',
+      actionDigest: 'sha256:codex-low',
+      generation: 1,
+      requestId: deterministicCodexApplyRequestId(dLow.id, lowApproved.revision),
+      action: 'approve',
+    })
+    assertApplyCallMatches(resolveCalls[1], {
+      sessionId: CODEX_SESSION.id,
+      nativeRequestId: 'nr-codex-sec',
+      actionDigest: 'sha256:codex-sec',
+      generation: 1,
+      requestId: deterministicCodexApplyRequestId(dSec.id, secWinner.revision),
+      action: secWinnerAction,
+    })
+    assertApplyCallMatches(resolveCalls[2], {
+      sessionId: CODEX_SESSION.id,
+      nativeRequestId: 'nr-codex-fin',
+      actionDigest: 'sha256:codex-fin',
+      generation: 1,
+      requestId: deterministicCodexApplyRequestId(dFin.id, finApproved.revision),
+      action: 'approve',
+    })
 
     emit(tracePath, 'e04/pass', {
-      dec01: {
-        nestedConductorLevels: 2,
-        lowLevelHandledByInnerConductor: true,
-        serialEscalationPreservedDecisionId: true,
-      },
-      dec02: {
-        concurrentRevisionCasSingleWinner: true,
-        staleActionDigestRefused: true,
-        revokedApproverBlockedAndNeverRelayed: true,
-      },
+      dec01: { nestedConductorLevels: 2, lowLevelHandledByInnerConductor: true, serialEscalationPreservedDecisionId: true },
+      dec02: { concurrentRevisionCasSingleWinner: true, staleActionDigestRefused: true, revokedApproverBlockedAndNeverRelayed: true },
       dec03: {
         codexBridgeAppliedExactlyOnce: true,
-        exactOnceCounts,
+        exactOnceCounts: { 'nr-codex-low': 1, 'nr-codex-sec': 1, 'nr-codex-fin': 1 },
       },
       e04: {
         securityHumanAccountId: tgDelivery.address.accountId,
@@ -736,14 +510,8 @@ export function apply(ctx) {
   const tracePath = process.env.E04_COMPOSED_TRACE_FILE
   const dshHome = process.env.DSH_HOME
   if (!tracePath || !dshHome) return
-
-  const run = async () => {
-    try {
-      await runE04(ctx.conductableAccessV1, dshHome, tracePath)
-    } catch (err) {
-      emit(tracePath, 'probe/error', { message: err instanceof Error ? err.message : String(err) })
-      process.exitCode = 1
-    }
-  }
-  void run()
+  void runE04(ctx.conductableAccessV1, dshHome, tracePath).catch((err) => {
+    emit(tracePath, 'probe/error', { message: err instanceof Error ? err.message : String(err) })
+    process.exitCode = 1
+  })
 }
