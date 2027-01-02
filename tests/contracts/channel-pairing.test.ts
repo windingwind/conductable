@@ -509,4 +509,119 @@ describe('G3 channel pairing contract (Telegram, Discord, Feishu)', () => {
       assertCodeAbsentFromDbAndText(dbPath, serialized, c)
     }
   })
+
+  it('preserves retry budget for redelivered DMs across UNAVAILABLE/throw and scrubs thrown redemption errors across all 3 adapters', async () => {
+    const now = 5_000_000
+    const dir = makeTempDir('conductable-pair-retry-')
+    const org = createFakePairingOrg(() => now)
+
+    const tgCode = org.issue('telegram', 'p_tg_r', 60_000)
+    const dcCode = org.issue('discord', 'p_dc_r', 60_000)
+    const fsCode = org.issue('feishu', 'p_fs_r', 60_000)
+
+    const throwingOrg: OrganizationRegistryV1 = {
+      register: () => () => {},
+      async redeemPairingCode(input) {
+        throw new Error(`db crashed on code=${input.code}`)
+      },
+    }
+
+    // 1. Telegram: 5 retries while org absent + 1 throw with code canary -> still pairs on recovery with zero leak
+    const tgDb = join(dir, 'tg-r.sqlite')
+    const tgRt = createTelegramChannelRuntime({
+      botId: 'bot42',
+      dbPath: tgDb,
+      apiClient: new FakeTelegramApiClient(),
+      clock: () => now,
+      pairingRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+    })
+    const dispTg = org.registry.registerPairingIngress!('telegram', tgRt.ingressVerifier)
+    const tgUpdate = {
+      updateId: 100,
+      message: { messageId: 100, from: { id: 10001 }, chat: { id: 10001, type: 'private' as const }, text: `/pair ${tgCode}` },
+    }
+    for (let i = 0; i < 5; i++) {
+      const r = await tgRt.handleInboundUpdate(tgUpdate)
+      expect(r.kind === 'rejected' && r.code).toBe('UNAVAILABLE')
+    }
+    tgRt.setOrganization(throwingOrg)
+    const tgThrowRes = await tgRt.handleInboundUpdate(tgUpdate)
+    expect(tgThrowRes.kind === 'rejected' && tgThrowRes.code).toBe('UNAVAILABLE')
+    expect(tgThrowRes.kind === 'rejected' && tgThrowRes.externalNotice).toBe('Pairing failed.')
+    tgRt.setOrganization(org.registry)
+    const tgOk = await tgRt.handleInboundUpdate(tgUpdate)
+    expect(tgOk.kind).toBe('paired')
+    dispTg()
+    tgRt.dispose()
+    assertCodeAbsentFromDbAndText(tgDb, JSON.stringify([tgThrowRes, tgOk]), tgCode)
+
+    // 2. Discord: 5 retries while org absent + 1 throw with code canary -> still pairs on recovery with zero leak
+    const dcDb = join(dir, 'dc-r.sqlite')
+    const dcRt = createDiscordChannelRuntime({
+      appId: '120000000000000001',
+      dbPath: dcDb,
+      apiClient: new FakeDiscordApiClient(),
+      clock: () => now,
+      pairingRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+    })
+    const dispDc = org.registry.registerPairingIngress!('discord', dcRt.ingressVerifier)
+    const dcEvent = {
+      kind: 'message' as const,
+      sequence: 100,
+      messageId: 'm_retry_1',
+      channelId: '770000000000000001',
+      isDm: true,
+      author: { id: '980000000000000002' },
+      content: `/pair ${dcCode}`,
+    }
+    for (let i = 0; i < 5; i++) {
+      const r = await dcRt.handleInboundEvent(dcEvent)
+      expect(r.kind === 'rejected' && r.code).toBe('UNAVAILABLE')
+    }
+    dcRt.setOrganization(throwingOrg)
+    const dcThrowRes = await dcRt.handleInboundEvent(dcEvent)
+    expect(dcThrowRes.kind === 'rejected' && dcThrowRes.code).toBe('UNAVAILABLE')
+    expect(dcThrowRes.kind === 'rejected' && dcThrowRes.externalNotice).toBe('Pairing failed.')
+    dcRt.setOrganization(org.registry)
+    const dcOk = await dcRt.handleInboundEvent(dcEvent)
+    expect(dcOk.kind).toBe('paired')
+    dispDc()
+    dcRt.dispose()
+    assertCodeAbsentFromDbAndText(dcDb, JSON.stringify([dcThrowRes, dcOk]), dcCode)
+
+    // 3. Feishu: 5 retries while org absent + 1 throw with code canary -> still pairs on recovery with zero leak
+    const fsDb = join(dir, 'fs-r.sqlite')
+    const fsRt = createFeishuChannelRuntime({
+      appId: 'cli_retryA',
+      dbPath: fsDb,
+      apiClient: new FakeFeishuApiClient(),
+      clock: () => now,
+      pairingRateLimit: { maxAttempts: 2, windowMs: 60_000 },
+    })
+    const dispFs = org.registry.registerPairingIngress!('feishu', fsRt.ingressVerifier)
+    const fsEvent = {
+      kind: 'im.message.receive_v1' as const,
+      eventId: 'ev_retry_1',
+      sequence: 100,
+      chatId: 'oc_p2p_1',
+      chatType: 'p2p' as const,
+      messageType: 'text' as const,
+      sender: { openId: 'ou_pairhuman_001', senderType: 'user' as const },
+      content: JSON.stringify({ text: `/pair ${fsCode}` }),
+    }
+    for (let i = 0; i < 5; i++) {
+      const r = await fsRt.handleInboundEvent(fsEvent)
+      expect(r.kind === 'rejected' && r.code).toBe('UNAVAILABLE')
+    }
+    fsRt.setOrganization(throwingOrg)
+    const fsThrowRes = await fsRt.handleInboundEvent(fsEvent)
+    expect(fsThrowRes.kind === 'rejected' && fsThrowRes.code).toBe('UNAVAILABLE')
+    expect(fsThrowRes.kind === 'rejected' && fsThrowRes.externalNotice).toBe('Pairing failed.')
+    fsRt.setOrganization(org.registry)
+    const fsOk = await fsRt.handleInboundEvent(fsEvent)
+    expect(fsOk.kind).toBe('paired')
+    dispFs()
+    fsRt.dispose()
+    assertCodeAbsentFromDbAndText(fsDb, JSON.stringify([fsThrowRes, fsOk]), fsCode)
+  })
 })

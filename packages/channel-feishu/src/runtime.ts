@@ -352,7 +352,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
               message: 'pairing is only allowed in a direct message',
             }
           }
-          if (!pairingLimiter.consume(endpointRef)) {
+          if (!pairingLimiter.consume(endpointRef, event.eventId)) {
             store.clearInboundPending(clock(), cursor)
             return {
               kind: 'rejected',
@@ -379,10 +379,20 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
             }
           }
           const pairAssertion = assertions.mint(endpointRef)
-          const redeemRes = await activeOrganization.redeemPairingCode({
-            code: pairCmd.code,
-            credential: { kind: 'channelIdentity', ingressId, assertion: pairAssertion },
-          })
+          let redeemRes
+          try {
+            redeemRes = await activeOrganization.redeemPairingCode({
+              code: pairCmd.code,
+              credential: { kind: 'channelIdentity', ingressId, assertion: pairAssertion },
+            })
+          } catch {
+            return {
+              kind: 'rejected',
+              code: 'UNAVAILABLE',
+              externalNotice: GENERIC_PAIRING_FAILURE_NOTICE,
+              message: 'pairing service temporarily unavailable',
+            }
+          }
           if (!redeemRes.ok) {
             if (!isRetryableOutcome(redeemRes.error.code)) {
               store.clearInboundPending(clock(), cursor)

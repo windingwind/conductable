@@ -52,12 +52,12 @@ export function scrubDiscordPairingText(
   return out
 }
 
-/** Bounded sliding-window per-sender rate limiter for `/pair` attempts. */
+/** Bounded sliding-window per-sender rate limiter for distinct `/pair` event attempts. */
 export class PairingRateLimiter {
   private readonly maxAttempts: number
   private readonly windowMs: number
   private readonly clock: () => number
-  private readonly attempts = new Map<EndpointRef, number[]>()
+  private readonly attempts = new Map<EndpointRef, Map<string, number>>()
 
   constructor(clock: () => number, opts?: PairingRateLimitOptions) {
     this.clock = clock
@@ -65,25 +65,38 @@ export class PairingRateLimiter {
     this.windowMs = opts?.windowMs ?? DEFAULT_WINDOW_MS
   }
 
-  /** Record an attempt for `sender` and return `true` if allowed, `false` if rate-limited. */
-  consume(sender: EndpointRef): boolean {
+  /**
+   * Record an attempt for `(sender, eventId)` and return `true` if allowed, `false` if rate-limited.
+   * Retries of the same `eventId` (e.g. after transient `UNAVAILABLE`/`IN_DOUBT`) do not consume
+   * additional budget slots.
+   */
+  consume(sender: EndpointRef, eventId: string): boolean {
     const now = this.clock()
     const cutoff = now - this.windowMs
     if (this.attempts.size >= MAX_TRACKED_SENDERS && !this.attempts.has(sender)) {
-      for (const [key, stamps] of this.attempts) {
-        const fresh = stamps.filter((t) => t > cutoff)
-        if (fresh.length === 0) this.attempts.delete(key)
-        else this.attempts.set(key, fresh)
+      for (const [key, map] of this.attempts) {
+        for (const [ev, ts] of map) {
+          if (ts <= cutoff) map.delete(ev)
+        }
+        if (map.size === 0) this.attempts.delete(key)
       }
       if (this.attempts.size >= MAX_TRACKED_SENDERS) return false
     }
-    const existing = (this.attempts.get(sender) ?? []).filter((t) => t > cutoff)
-    if (existing.length >= this.maxAttempts) {
-      this.attempts.set(sender, existing)
+    const map = this.attempts.get(sender) ?? new Map<string, number>()
+    for (const [ev, ts] of map) {
+      if (ts <= cutoff) map.delete(ev)
+    }
+    if (map.has(eventId)) {
+      map.set(eventId, now)
+      this.attempts.set(sender, map)
+      return true
+    }
+    if (map.size >= this.maxAttempts) {
+      this.attempts.set(sender, map)
       return false
     }
-    existing.push(now)
-    this.attempts.set(sender, existing)
+    map.set(eventId, now)
+    this.attempts.set(sender, map)
     return true
   }
 
