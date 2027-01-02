@@ -46,8 +46,10 @@ import {
   loadComp01Baseline,
   packBaselineFromGitRef,
   packCurrentApiV1Tarball,
+  resolveComp01Status,
   runUnmodifiedConsumerAgainstTarball,
   verifyBaselineManifest,
+  verifyFrozenBaselineArtifacts,
 } from '../../../scripts/compat/pack-rc-baseline.mjs'
 import { attachV2Facade } from '../../compat/e07-v2-facade.js'
 import { composeCordisPlugins, unwrapOk } from '../support/compose.js'
@@ -100,21 +102,32 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
     const trace: Record<string, unknown>[] = []
 
     // ------------------------------------------------------------------
-    // 1. Frozen v1 baseline consumer runs unmodified against current api-v1
+    // 1. Baseline v1 consumer runs unmodified against current api-v1
+    //    (stand-in rehearsal stays NOT_VERIFIED for frozenV1Unmodified until
+    //    independently pinned retained RC artifacts are supplied).
     // ------------------------------------------------------------------
     const baseline = loadComp01Baseline(REPO_ROOT)
-    const builtBaseline = packBaselineFromGitRef({
-      repoRoot: REPO_ROOT,
-      gitRef: baseline.gitRef,
-      outDir: baselineDir,
-      baselineId: baseline.baselineId,
-      consumerPath: baseline.consumerPath,
-      packageName: baseline.packageName,
-      expectedPackageVersion: baseline.packageVersion,
-      expectedReportSha256: baseline.contractReportSha256,
-      expectedExports: baseline.expectedExports,
-    })
-    verifyBaselineManifest(builtBaseline.manifestPath, baselineDir)
+    const usedRetainedFrozenArtifacts = baseline.isRealFrozenRc
+    const builtBaseline = baseline.isRealFrozenRc
+      ? verifyFrozenBaselineArtifacts({
+          baselineDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'],
+          baseline,
+        })
+      : packBaselineFromGitRef({
+          repoRoot: REPO_ROOT,
+          gitRef: baseline.gitRef,
+          outDir: baselineDir,
+          baselineId: baseline.baselineId,
+          consumerPath: baseline.consumerPath,
+          packageName: baseline.packageName,
+          expectedPackageVersion: baseline.packageVersion,
+          expectedReportSha256: baseline.contractReportSha256,
+          expectedExports: baseline.expectedExports,
+        })
+    verifyBaselineManifest(
+      builtBaseline.manifestPath,
+      baseline.isRealFrozenRc ? resolve(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']!) : baselineDir,
+    )
 
     const baselineOut = runUnmodifiedConsumerAgainstTarball({
       consumerDir: builtBaseline.consumerDir,
@@ -135,9 +148,18 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
     })
     expect(upgradedOut).toEqual(baselineOut)
 
-    logs.push('sub-criterion frozenV1Unmodified: PASS (pre-compiled baseline RC consumer ran unmodified against current api-v1 tarball)')
+    const frozenV1Status = resolveComp01Status({ baseline, usedRetainedFrozenArtifacts })
+    expect(frozenV1Status).toBe(baseline.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED')
+
+    logs.push(
+      baseline.isRealFrozenRc
+        ? 'sub-criterion frozenV1Unmodified: PASS (retained frozen RC consumer ran unmodified against current api-v1 tarball)'
+        : 'sub-criterion standinBaselineRehearsal: PASS; frozenV1Unmodified: NOT_VERIFIED (stand-in baseline rebuilt from gitRef, awaiting retained RC artifacts)',
+    )
     trace.push({
-      step: 'frozenV1Unmodified',
+      step: 'standinBaselineRehearsal',
+      isRealFrozenRc: baseline.isRealFrozenRc,
+      frozenV1Status,
       baselineTarballSha256: builtBaseline.manifest.tarballSha256,
       currentTarballSha256: currentTar.tarballSha256,
       compiledConsumerSha256: builtBaseline.manifest.compiledConsumerSha256,
@@ -346,6 +368,40 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
         '^3.0.0',
       )
 
+      // Verify zero partial registration: every refused provider and policy ID must still be
+      // cleanly registerable with a compatible range (would throw CONFLICT if partially registered).
+      const cleanOldProv = v2.sessionV2.register(
+        'provider',
+        buildExampleProviderRegistration(badOldProvider, { id: 'example:e07-bad-old', apiRange: '^2.0.0' }),
+      )
+      cleanOldProv()
+      const cleanNewProv = v2.sessionV2.register(
+        'provider',
+        buildExampleProviderRegistration(badNewProvider, { id: 'example:e07-bad-new', apiRange: '^2.0.0' }),
+      )
+      cleanNewProv()
+      const cleanV1Prov = sessionV1Reg.register(
+        'provider',
+        buildExampleProviderRegistration(badNewProvider, { id: 'example:e07-bad-v1', apiRange: '^1.0.0' }),
+      )
+      cleanV1Prov()
+      const cleanOldPolicy = v2.organizationV2.register('policy', {
+        id: 'e07-bad-policy-old' as PolicyId,
+        name: 'Clean Old Policy',
+        apiRange: '^2.0.0',
+        evaluate: () => undefined,
+      })
+      cleanOldPolicy()
+      const cleanNewPolicy = v2.organizationV2.register('policy', {
+        id: 'e07-bad-policy-new' as PolicyId,
+        name: 'Clean New Policy',
+        apiRange: '^2.0.0',
+        evaluate: () => undefined,
+      })
+      cleanNewPolicy()
+      badOldProvider.dispose()
+      badNewProvider.dispose()
+
       // Live v1 and v2 providers still create and read back sessions cleanly after refusals.
       const postRefusalV1 = unwrapOk(
         await owner.session.command('create', {
@@ -464,7 +520,8 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
       // 5. Emit E07 fake-tier evidence manifest with per-sub-criterion fields
       // ------------------------------------------------------------------
       const subCriteria = {
-        frozenV1Unmodified: 'PASS',
+        standinBaselineRehearsal: 'PASS',
+        frozenV1Unmodified: frozenV1Status,
         v1V2Coexistence: 'PASS',
         incompatibleRangeRefused: 'PASS',
         upgradePreservesDataAndPatches: 'PASS',
@@ -495,13 +552,17 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
         },
         logs,
         trace,
-        notes: 'E07 fake-tier scenario verified unmodified baseline v1 consumer, v1+test-v2 coexistence, incompatible range refusal, and byte-for-byte user patch + org data preservation across simulated upgrade/rollback; realDshPluginInstallUpgrade remains NOT_VERIFIED until host-tier E07 composes L4 install/upgrade.',
+        notes: 'E07 fake-tier scenario verified stand-in baseline consumer reuse, v1+test-v2 coexistence, incompatible range refusal with zero partial registration, byte-for-byte user patch preservation (SHA-256), and persisted template/worker-name survival across simulated upgrade/rollback; frozenV1Unmodified (on stand-in) and realDshPluginInstallUpgrade remain NOT_VERIFIED until retained RC artifacts and host-tier E07 are wired.',
         evidenceRoot,
         caseSlug: 'e07-fake-upgrade-compat',
       })
       expect(evidence.manifest.test).toBe('E07')
       expect(evidence.manifest.mode).toBe('fake')
       expect(evidence.manifest.status).toBe('PASS')
+      const persistedSub = (evidence.manifest.actual as Record<string, unknown>)['subCriteria'] as Record<string, string>
+      expect(persistedSub['frozenV1Unmodified']).toBe(baseline.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED')
+      expect(persistedSub['standinBaselineRehearsal']).toBe('PASS')
+      expect(persistedSub['realDshPluginInstallUpgrade']).toBe('NOT_VERIFIED')
     } finally {
       await composed.dispose()
     }
