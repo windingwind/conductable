@@ -52,10 +52,9 @@ import {
 /** Cordis plugin name for `@conductable/coordination`. */
 export const name = 'conductable-coordination'
 
-/** Optional host service injections for bound view, terminal-task fence, and Boot 2 recovery gate. */
+/** Optional host service injections for bound view and Boot 2 recovery gate. */
 export const inject = {
   [ACCESS_SERVICE_KEY]: { required: false },
-  [ORGANIZATION_SERVICE_KEY]: { required: false },
   [RECOVERY_GATE_SERVICE_KEY]: { required: false },
 } as const
 
@@ -154,21 +153,44 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       [ACCESS_SERVICE_KEY]?: AccessServiceV1
       [ORGANIZATION_SERVICE_KEY]?: OrganizationRegistryV1
       provide?: (key: string, value: unknown) => void
+      get?: (key: string) => unknown
+      inject?: (deps: readonly string[], callback: (subCtx: Context) => void) => { dispose?: () => void } | void
     }
     services.provide?.(COORDINATION_SERVICE_KEY, runtime.registry)
 
-    const orgRegistry = services[ORGANIZATION_SERVICE_KEY]
-    if (orgRegistry) {
-      disposers.push(orgRegistry.register('policy', runtime.terminalFencePolicy))
+    const activeRuntime = runtime
+    if (typeof services.inject === 'function') {
+      const orgFork = services.inject([ORGANIZATION_SERVICE_KEY], (orgCtx) => {
+        const reg =
+          (orgCtx as unknown as { [ORGANIZATION_SERVICE_KEY]?: OrganizationRegistryV1 })[ORGANIZATION_SERVICE_KEY] ??
+          ((orgCtx as unknown as { get?: (key: string) => unknown }).get?.(ORGANIZATION_SERVICE_KEY) as
+            | OrganizationRegistryV1
+            | undefined)
+        if (!reg) return
+        const disposeFence = reg.register('policy', activeRuntime.terminalFencePolicy)
+        orgCtx.effect(() => () => disposeFence())
+      })
+      if (orgFork && typeof orgFork.dispose === 'function') {
+        disposers.push(() => orgFork.dispose?.())
+      }
+    } else {
+      const orgRegistry =
+        services[ORGANIZATION_SERVICE_KEY] ??
+        (services.get?.(ORGANIZATION_SERVICE_KEY) as OrganizationRegistryV1 | undefined)
+      if (orgRegistry) {
+        disposers.push(orgRegistry.register('policy', activeRuntime.terminalFencePolicy))
+      }
     }
-    const accessService = services[ACCESS_SERVICE_KEY]
+
+    const accessService =
+      services[ACCESS_SERVICE_KEY] ?? (services.get?.(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined)
     if (accessService) {
-      disposers.push(accessService.register('view', runtime.viewProvider))
+      disposers.push(accessService.register('view', activeRuntime.viewProvider))
     }
 
     const stage5 = startCoordinationStage5Gate({
       ctx,
-      runtime,
+      runtime: activeRuntime,
       stage1,
       restoredLeaseIds,
       ...(config?.recoveryReporter ? { recoveryReporter: config.recoveryReporter } : {}),
@@ -185,7 +207,6 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
     })
     stage5Started = true
 
-    const activeRuntime = runtime
     const activeDecisionService = decisionService
     ctx.effect(() => () => {
       for (const dispose of disposers) dispose()
