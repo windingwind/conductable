@@ -133,9 +133,14 @@ export async function recordAttempt<T>(
   }
 }
 
-function runIsolatedCli(cmd: string, args: readonly string[], env: NodeJS.ProcessEnv): { status: number | null; out: string } {
+function runIsolatedCli(
+  cmd: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): { status: number | null; stdout: string; out: string } {
   const res = spawnSync(cmd, [...args], { env, encoding: 'utf8', timeout: 15_000 })
-  return { status: res.status, out: `${res.stdout ?? ''}${res.stderr ?? ''}`.trim() }
+  const stdout = (res.stdout ?? '').trim()
+  return { status: res.status, stdout, out: `${res.stdout ?? ''}${res.stderr ?? ''}`.trim() }
 }
 
 /**
@@ -195,6 +200,10 @@ export function preflightThreeHomesIsolated(
   const claudeEnv: NodeJS.ProcessEnv = {
     PATH: sourceEnv['PATH'] ?? '/usr/bin:/bin',
     HOME: sourceEnv['HOME'] ?? claudeRes.homeDir,
+    ...(sourceEnv['USER'] ? { USER: sourceEnv['USER'] } : {}),
+    ...(sourceEnv['LOGNAME'] ? { LOGNAME: sourceEnv['LOGNAME'] } : {}),
+    ...(sourceEnv['TMPDIR'] ? { TMPDIR: sourceEnv['TMPDIR'] } : {}),
+    ...(sourceEnv['LANG'] ? { LANG: sourceEnv['LANG'] } : {}),
     CLAUDE_CONFIG_DIR: claudeRes.homeDir,
   }
   const claudeVerRes = runIsolatedCli('claude', ['--version'], claudeEnv)
@@ -205,9 +214,9 @@ export function preflightThreeHomesIsolated(
     let hasAuth = hasUsableClaudeHomeAuth(claudeRes.homeDir)
     if (!hasAuth) {
       const authStatusRes = runIsolatedCli('claude', ['auth', 'status'], claudeEnv)
-      if (authStatusRes.status === 0 && authStatusRes.out) {
+      if (authStatusRes.status === 0 && authStatusRes.stdout) {
         try {
-          const parsed = JSON.parse(authStatusRes.out) as { loggedIn?: unknown }
+          const parsed = JSON.parse(authStatusRes.stdout) as { loggedIn?: unknown }
           if (parsed && typeof parsed === 'object' && parsed.loggedIn === true) hasAuth = true
         } catch {
           // Non-JSON or malformed output is not valid auth.
