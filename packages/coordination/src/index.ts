@@ -133,6 +133,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
 
     let publishEvents: ((events: Parameters<CoordinationRuntime['publishEvents']>[0]) => void) | undefined
     const repository = new CoordinationRepository(activeDb, (events) => publishEvents?.(events))
+    const restoredLeaseIds = repository.listExecutionLeaseIds()
     runtime = createCoordinationRuntime({
       repository,
       decisionService,
@@ -169,6 +170,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       ctx,
       runtime,
       stage1,
+      restoredLeaseIds,
       ...(config?.recoveryReporter ? { recoveryReporter: config.recoveryReporter } : {}),
       ...(config?.allowStandaloneWithoutGate !== undefined
         ? { allowStandaloneWithoutGate: config.allowStandaloneWithoutGate }

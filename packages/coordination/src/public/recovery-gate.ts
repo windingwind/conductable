@@ -168,6 +168,8 @@ export interface StartCoordinationStage5Options {
   readonly allowStandaloneWithoutGate?: boolean
   readonly pollIntervalMs?: number
   readonly restartReconcileOptions?: RestartReconcileOptions
+  /** Snapshot of lease IDs already persisted when this boot opened SQLite (pre-restart leases). */
+  readonly restoredLeaseIds?: ReadonlySet<string>
   /** Invoked when Stage 5 reaches aggregate readiness (or standalone/hot-reload arms). */
   readonly onOutboxReady?: () => void
 }
@@ -348,7 +350,10 @@ export function startCoordinationStage5Gate(
             }
 
             try {
-              runtime.reconcileAfterRestart(options.restartReconcileOptions)
+              runtime.reconcileAfterRestart({
+                ...options.restartReconcileOptions,
+                ...(options.restoredLeaseIds ? { restoredLeaseIds: options.restoredLeaseIds } : {}),
+              })
               await drainStartupBacklog()
             } catch (err) {
               if (!stopped && !abortController.signal.aborted) {

@@ -45,6 +45,13 @@ export interface RestartReconcileOptions {
    * (defaults to `true` for Boot 2 full-host restart; set `false` for same-host plugin reload).
    */
   readonly fenceUnknownProviderGenerations?: boolean
+  /**
+   * Optional snapshot of lease IDs that already existed when the DB was opened on this boot.
+   * When provided, `fenceUnknownProviderGenerations` applies only to leases in this set so live
+   * leases created during the current boot are never fenced as pre-restart leases (expired or
+   * explicitly older-generation leases are still reclaimed).
+   */
+  readonly restoredLeaseIds?: ReadonlySet<string>
 }
 
 /** Fences stale execution leases and marks active runs/attempts whose outcome is unknown as `in-doubt`. */
@@ -62,11 +69,16 @@ export function runReconcileAfterRestart(
     const inDoubtAttemptIds: AttemptId[] = []
 
     const fenceUnknown = options?.fenceUnknownProviderGenerations !== false
+    const restoredIds = options?.restoredLeaseIds
     for (const row of leases) {
       const lease = toLeaseRecord(row)
       const currentGen = gens[lease.sessionRef.providerInstanceId]
       const expired = Date.parse(lease.expiresAt) <= nowMs
-      const staleGen = currentGen !== undefined ? lease.providerGeneration < currentGen : fenceUnknown
+      const isRestored = restoredIds ? restoredIds.has(lease.leaseId) : true
+      const staleGen =
+        currentGen !== undefined
+          ? lease.providerGeneration < currentGen
+          : fenceUnknown && isRestored
       if (!expired && !staleGen) continue
 
       fencedLeaseIds.push(lease.leaseId)

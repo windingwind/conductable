@@ -228,6 +228,12 @@ export class CoordinationRepository {
     return row ? toLeaseRecord(row) : null
   }
 
+  /** Snapshots the IDs of all execution leases currently persisted in SQLite. */
+  listExecutionLeaseIds(): ReadonlySet<string> {
+    const rows = this.db.prepare('SELECT lease_id FROM execution_leases').all() as Array<{ lease_id: string }>
+    return new Set(rows.map((r) => r.lease_id))
+  }
+
   /** Returns an assignment by ID or `undefined`. */
   getAssignment(assignmentId: AssignmentId): AssignmentRecordV1 | undefined {
     const row = this.db.prepare('SELECT * FROM assignments WHERE id = ?').get(assignmentId) as AssignmentRow | undefined

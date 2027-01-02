@@ -11,32 +11,19 @@ import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import { ACCESS_SERVICE_KEY, type AccessPrincipalV1, type AccessServiceV1 } from '@conductable/api-v1/access'
 import {
-  asRequestId,
-  commandPayloadDigest,
-  ok,
-  type IdentityNamespace,
-  type IsoTimestamp,
-  type RequestId,
-  type Revision,
+  asRequestId, commandPayloadDigest, ok,
+  type IdentityNamespace, type IsoTimestamp, type RequestId, type Revision,
 } from '@conductable/api-v1/common'
 import {
-  asEscalationPolicyId,
-  COORDINATION_SERVICE_KEY,
-  type CoordinationClientV1,
-  type CoordinationRegistryV1,
+  asEscalationPolicyId, COORDINATION_SERVICE_KEY,
+  type CoordinationClientV1, type CoordinationRegistryV1,
 } from '@conductable/api-v1/coordination'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import {
-  RECOVERY_GATE_SERVICE_KEY,
-  RESTART_RECOVERY_STAGES,
-  asNativeSessionId,
-  asProviderInstanceId,
-  makeSessionRef,
-  type RecoveryGateObserverV1,
-  type RecoveryStageRecordV1,
-  type RecoveryStageStatusV1,
-  type RestartRecoveryStageV1,
-  type SessionClientV1,
+  RECOVERY_GATE_SERVICE_KEY, RESTART_RECOVERY_STAGES,
+  asNativeSessionId, asProviderInstanceId, makeSessionRef,
+  type RecoveryGateObserverV1, type RecoveryStageRecordV1, type RecoveryStageStatusV1,
+  type RestartRecoveryStageV1, type SessionClientV1,
 } from '@conductable/api-v1/session'
 import { CoordinationRepository, type LedgerContext } from '../domain/repository.js'
 import { openCoordinationDb } from '../infra/sqlite.js'
@@ -125,9 +112,7 @@ function createFakeGate(initial?: Partial<Record<RestartRecoveryStageV1, Recover
     },
   }
   return {
-    observer,
-    registry,
-    events,
+    observer, registry, events,
     releaseStage: (stage: RestartRecoveryStageV1, status: 'ready' | 'degraded' | 'failed') => {
       ensure(stage)
       resolvers.get(stage)?.(rec(stage, status))
@@ -148,32 +133,22 @@ function createFakeContext(entries: ReadonlyArray<[string, unknown]>) {
   } as unknown as AccessServiceV1
   provided.set(ACCESS_SERVICE_KEY, access)
   const ctx = {
-    get: (k: string) => provided.get(k),
-    provide: (k: string, v: unknown) => provided.set(k, v),
+    get: (k: string) => provided.get(k), provide: (k: string, v: unknown) => provided.set(k, v),
     effect: (fn: () => () => Promise<void> | void) => cleanups.push(fn()),
-    logger: { warn: () => {} },
-    [ACCESS_SERVICE_KEY]: access,
+    logger: { warn: () => {} }, [ACCESS_SERVICE_KEY]: access,
   } as unknown as Context
-
   const openView = (participantId: ParticipantId): CoordinationClientV1 => {
     if (!openViewFn) throw new Error('coordination view provider not registered')
     return openViewFn({
       namespace: `ns:${participantId}` as IdentityNamespace,
       subject: { kind: 'participant', participantId, epoch: 1 },
-      epoch: 1,
-      issuedAt: T0,
-      check: () => ok(undefined),
-      authorize: async () => ok(undefined),
-      onInvalidated: () => () => {},
+      epoch: 1, issuedAt: T0, check: () => ok(undefined), authorize: async () => ok(undefined), onInvalidated: () => () => {},
     } as unknown as AccessPrincipalV1)
   }
   return {
-    ctx,
-    openView,
+    ctx, openView,
     getRegistry: () => provided.get(COORDINATION_SERVICE_KEY) as CoordinationRegistryV1,
-    dispose: async () => {
-      for (const fn of cleanups.splice(0)) await fn()
-    },
+    dispose: async () => { for (const fn of cleanups.splice(0)) await fn() },
   }
 }
 
@@ -204,31 +179,21 @@ describe('@conductable/coordination recovery gate regressions (REC-01)', () => {
             appliedNativeRequests.push(input.nativeRequestId)
             const digest = await commandPayloadDigest('resolveRequest', input as never)
             return ok({
-              requestId: input.requestId,
-              operation: 'resolveRequest',
-              payloadDigest: digest,
-              state: 'completed',
-              sessionId: SESSION_1.id,
-              createdAt: T0,
-              updatedAt: T0,
-              replayed: false,
+              requestId: input.requestId, operation: 'resolveRequest', payloadDigest: digest,
+              state: 'completed', sessionId: SESSION_1.id, createdAt: T0, updatedAt: T0, replayed: false,
             })
           }
           return ok({ requestId: input.requestId })
         },
       } as unknown as SessionClientV1
       const { ctx, openView, getRegistry, dispose } = createFakeContext([
-        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
-        [REPORTER_REGISTRY_KEY, gate.registry],
+        [RECOVERY_GATE_SERVICE_KEY, gate.observer], [REPORTER_REGISTRY_KEY, gate.registry],
       ])
       try {
         applyCoordination(ctx, {
-          dbPath: ':memory:',
-          pollIntervalMs: 60_000,
+          dbPath: ':memory:', pollIntervalMs: 60_000,
           ...(autoDispatchDecisionApply !== undefined ? { autoDispatchDecisionApply } : {}),
-          resolveSessionClient: () => fakeSessionClient,
-          verifyNativeRequest: async () => ok(undefined),
-          clock: () => T0,
+          resolveSessionClient: () => fakeSessionClient, verifyNativeRequest: async () => ok(undefined), clock: () => T0,
         })
         getRegistry().register('escalationPolicy', {
           id: asEscalationPolicyId('pol-reg'),
@@ -239,54 +204,30 @@ describe('@conductable/coordination recovery gate regressions (REC-01)', () => {
         })
         const worker = openView('worker-1' as ParticipantId)
         const lead = openView('lead-1' as ParticipantId)
-
-        // Decision 1 resolved while Stage 4 is still pending -> zero dispatches before Stage 4 release.
         const d1 = await worker.command('requestDecision', {
-          requestId: asRequestId('dec-open-1'),
-          scopeId: 'scope-a' as ScopeId,
-          domain: 'security',
-          target: SESSION_1,
-          nativeRequestId: 'nreq-1',
-          actionDigest: 'sha256:d1',
-          sessionGeneration: 1,
-          expiresAt: EXP,
+          requestId: asRequestId('dec-open-1'), scopeId: 'scope-a' as ScopeId, domain: 'security',
+          target: SESSION_1, nativeRequestId: 'nreq-1', actionDigest: 'sha256:d1', sessionGeneration: 1, expiresAt: EXP,
         })
         expect(d1.ok).toBe(true)
         const r1 = await lead.command('respondDecision', {
-          requestId: asRequestId('dec-resp-1'),
-          decisionId: d1.ok ? d1.value.decision.id : ('' as never),
-          revision: 0 as Revision,
-          expectedActionDigest: 'sha256:d1',
-          decision: { action: 'approve' },
+          requestId: asRequestId('dec-resp-1'), decisionId: d1.ok ? d1.value.decision.id : ('' as never),
+          revision: 0 as Revision, expectedActionDigest: 'sha256:d1', decision: { action: 'approve' },
         })
         expect(r1.ok).toBe(true)
         expect(appliedNativeRequests).toEqual([])
-
-        // Release Stage 4 -> Stage 5 drains Decision 1 exactly once.
         gate.releaseStage('native-snapshot-reconcile', 'ready')
         await waitUntil(() => gate.events.includes('complete:conductable-coordination:outbox:ready'))
         expect(appliedNativeRequests).toEqual(['nreq-1'])
-
-        // Release aggregate Stage 5 -> immediate auto-dispatch is restored without waiting on the 60s poll timer.
         gate.releaseStage('outbox', 'ready')
         await new Promise((r) => setTimeout(r, 20))
         const d2 = await worker.command('requestDecision', {
-          requestId: asRequestId('dec-open-2'),
-          scopeId: 'scope-a' as ScopeId,
-          domain: 'security',
-          target: SESSION_1,
-          nativeRequestId: 'nreq-2',
-          actionDigest: 'sha256:d2',
-          sessionGeneration: 1,
-          expiresAt: EXP,
+          requestId: asRequestId('dec-open-2'), scopeId: 'scope-a' as ScopeId, domain: 'security',
+          target: SESSION_1, nativeRequestId: 'nreq-2', actionDigest: 'sha256:d2', sessionGeneration: 1, expiresAt: EXP,
         })
         expect(d2.ok).toBe(true)
         const r2 = await lead.command('respondDecision', {
-          requestId: asRequestId('dec-resp-2'),
-          decisionId: d2.ok ? d2.value.decision.id : ('' as never),
-          revision: 0 as Revision,
-          expectedActionDigest: 'sha256:d2',
-          decision: { action: 'approve' },
+          requestId: asRequestId('dec-resp-2'), decisionId: d2.ok ? d2.value.decision.id : ('' as never),
+          revision: 0 as Revision, expectedActionDigest: 'sha256:d2', decision: { action: 'approve' },
         })
         expect(r2.ok).toBe(true)
         expect(appliedNativeRequests).toEqual(['nreq-1', 'nreq-2'])
@@ -394,8 +335,6 @@ describe('@conductable/coordination recovery gate regressions (REC-01)', () => {
     try {
       applyCoordination(fake.ctx, { dbPath, pollIntervalMs: 10 })
       const view = fake.openView('lead-1' as ParticipantId)
-      await waitUntil(() => true)
-      await new Promise((r) => setTimeout(r, 35))
       const liveLease = await view.query('getSessionLease', { sessionRef: SESSION_1 })
       const liveRuns = await view.query('listRuns', { taskId: liveTaskId as never })
       const expLease = await view.query('getSessionLease', { sessionRef: SESSION_2 })
@@ -493,6 +432,63 @@ describe('@conductable/coordination recovery gate regressions (REC-01)', () => {
       } finally {
         await fake.dispose()
       }
+    }
+  })
+
+  it('Boot 2 Stage 5 preserves live leases created on the current boot while Stage 4 is held, and still fences pre-restart leases', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coord-gate-curboot-'))
+    const dbPath = join(dir, 'coordination.sqlite')
+    const db = openCoordinationDb(dbPath)
+    let staleTaskId = ''
+    try {
+      const repo = new CoordinationRepository(db)
+      const tStale = repo.createTask(makeLedger('ts'), 'lead-1' as ParticipantId, {
+        requestId: asRequestId('ts'), scopeId: 'scope-a' as ScopeId, title: 'Pre-restart Task',
+        goal: 'Fence pre-restart lease', mode: 'exclusive', completionCriteria: { summary: 'Done', requiresReviewer: false },
+      }).data
+      const aStale = repo.claimAssignment(makeLedger('as'), 'worker-2' as ParticipantId, { requestId: asRequestId('as'), taskId: tStale.id }).data
+      repo.startRun(makeLedger('rs'), 'worker-2' as ParticipantId, {
+        requestId: asRequestId('rs'), assignmentId: aStale.id, sessionRef: SESSION_2, maxAttempts: 2, reason: 'previous boot',
+      }, 1)
+      staleTaskId = tStale.id
+    } finally {
+      db.close()
+    }
+    const gate = createFakeGate()
+    const fake = createFakeContext([[RECOVERY_GATE_SERVICE_KEY, gate.observer], [REPORTER_REGISTRY_KEY, gate.registry]])
+    try {
+      applyCoordination(fake.ctx, { dbPath, pollIntervalMs: 10 })
+      const lead = fake.openView('lead-1' as ParticipantId)
+      const worker = fake.openView('worker-1' as ParticipantId)
+      const tCur = await lead.command('createTask', {
+        requestId: asRequestId('tc'), scopeId: 'scope-a' as ScopeId, title: 'Current Boot Task',
+        goal: 'Keep current-boot lease', mode: 'exclusive', completionCriteria: { summary: 'Done', requiresReviewer: false },
+      })
+      expect(tCur.ok).toBe(true)
+      const aCur = await worker.command('claimAssignment', { requestId: asRequestId('ac'), taskId: tCur.ok ? tCur.value.data.id : ('' as never) })
+      expect(aCur.ok).toBe(true)
+      const rCur = await worker.command('startRun', {
+        requestId: asRequestId('rc'), assignmentId: aCur.ok ? aCur.value.data.id : ('' as never),
+        sessionRef: SESSION_1, maxAttempts: 2, reason: 'current boot',
+      })
+      expect(rCur.ok).toBe(true)
+      const curLeaseId = rCur.ok ? rCur.value.data.lease.leaseId : ''
+      const curTaskId = tCur.ok ? tCur.value.data.id : ('' as never)
+
+      gate.releaseStage('native-snapshot-reconcile', 'ready')
+      await waitUntil(() => gate.events.includes('complete:conductable-coordination:outbox:ready'))
+
+      const curLease = await lead.query('getSessionLease', { sessionRef: SESSION_1 })
+      const curRuns = await lead.query('listRuns', { taskId: curTaskId })
+      const staleLease = await lead.query('getSessionLease', { sessionRef: SESSION_2 })
+      const staleRuns = await lead.query('listRuns', { taskId: staleTaskId as never })
+      expect(curLease.ok && curLease.value?.leaseId).toBe(curLeaseId)
+      expect(curRuns.ok && curRuns.value.items[0]?.state).toBe('running')
+      expect(staleLease.ok && staleLease.value).toBeNull()
+      expect(staleRuns.ok && staleRuns.value.items[0]?.state).toBe('in-doubt')
+    } finally {
+      await fake.dispose()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
