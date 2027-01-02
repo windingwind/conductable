@@ -11,6 +11,7 @@
  *   writing to the source home.
  */
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,8 +25,13 @@ import {
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { createIsolatedDshHost } from '../../integration/support/index.js'
 import { HarnessIsolationError } from '../support/isolation.js'
-import { copyDshCredentialsReadOnly, preflightDshTestHome } from './dsh-home-copy.js'
+import {
+  cleanupDisposableDshHost,
+  copyDshCredentialsReadOnly,
+  preflightDshTestHome,
+} from './dsh-home-copy.js'
 import { runLiveE06 } from './e06-live-runner.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -103,15 +109,46 @@ describe('Wave-2 live-tier E06 scenario probe (DSH-only, mode=real)', () => {
     expect(statSync(disposableDest).mode & 0o777).toBe(0o700)
     expect(statSync(copiedPath).mode & 0o777).toBe(0o600)
     expect(readdirSync(fakeSource).toSorted()).toEqual(sourceBeforeEntries)
+
+    // 3. Version pin check: a stub DSH CLI reporting 9.9.9 MUST be refused before boot.
+    const stubCli = join(scratch, 'stub-dsh-cli.sh')
+    writeFileSync(stubCli, '#!/bin/sh\necho "9.9.9"\n', 'utf8')
+    chmodSync(stubCli, 0o755)
+    const mismatchedPin = preflightDshTestHome({
+      CONDUCTABLE_TEST_DSH_HOME: fakeSource,
+      DSH_CLI: stubCli,
+    })
+    expect(mismatchedPin.ok).toBe(false)
+    if (!mismatchedPin.ok) {
+      expect(mismatchedPin.reasons.join(' ')).toContain('DSH_EXPECTED_VERSION')
+    }
+
+    // 4. KEEP_DSH_TMP=1 regression: credential-bearing disposable host MUST still be removed.
+    const prevKeep = process.env['KEEP_DSH_TMP']
+    process.env['KEEP_DSH_TMP'] = '1'
+    try {
+      const credHost = await createIsolatedDshHost({ prefix: 'e06-keep-tmp-reg', profile: 'web' })
+      const copiedCreds = copyDshCredentialsReadOnly(fakeSource, credHost.homeDir, {
+        CONDUCTABLE_TEST_DSH_HOME: fakeSource,
+      })
+      expect(existsSync(copiedCreds)).toBe(true)
+      const cleaned = await cleanupDisposableDshHost(credHost)
+      expect(cleaned).toBe(true)
+      expect(existsSync(credHost.homeDir)).toBe(false)
+      expect(existsSync(copiedCreds)).toBe(false)
+    } finally {
+      if (prevKeep === undefined) delete process.env['KEEP_DSH_TMP']
+      else process.env['KEEP_DSH_TMP'] = prevKeep
+    }
   })
 
-  it('E06 (mode=real, DSH-only): verifies personal zero-setup, team template lifecycle, config retention across restart, live DSH turn, and packed third-party tarballs', async () => {
+  it('E06 (mode=real, DSH-only): verifies personal zero-setup, team template lifecycle, config retention across restart, live DSH turn, and packed third-party tarballs', async (ctx) => {
     const res = await runLiveE06({ env: process.env })
     expect(existsSync(res.written.manifestPath)).toBe(true)
     if (res.status === 'NOT_VERIFIED') {
       expect(res.releaseGateEligible).toBe(false)
       expect(res.manifest.credentialsPresent).toBe(false)
-      return
+      ctx.skip(res.manifest.notes ?? 'CONDUCTABLE_TEST_DSH_HOME not provisioned')
     }
     expect(res.status).toBe('PASS')
     expect(res.releaseGateEligible).toBe(true)

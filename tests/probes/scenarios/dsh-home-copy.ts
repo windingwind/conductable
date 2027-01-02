@@ -7,9 +7,14 @@
  * - Copies only regular non-symlink `.credentials.yaml` with mode `0600` into a disposable
  *   mode-`0700` host directory under `artifacts/tmp/`, and never writes back to the source home.
  */
-import { chmodSync, copyFileSync, existsSync, lstatSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
-import { getDshVersion, resolveDshCli } from '../../integration/support/index.js'
+import {
+  getDshVersion,
+  resolveDshCli,
+  type IsolatedDshHost,
+} from '../../integration/support/index.js'
 import { isReadableDirectory } from '../codex/codex-env-isolation.mjs'
 import { hasUsableDshCredentials } from '../ring/ring-preflight.js'
 import {
@@ -18,13 +23,18 @@ import {
   resolveCanonicalPath,
 } from '../support/index.js'
 
+export const DEFAULT_EXPECTED_DSH_VERSION = '0.4.1-alpha.1'
+
 /** Result of preflighting `CONDUCTABLE_TEST_DSH_HOME` without launching any subprocess. */
 export type IsolatedDshHomePreflight =
   | {
       readonly ok: true
       readonly dshHome: string
       readonly dshVersion: string
+      readonly expectedDshVersion: string
       readonly cliPath: string
+      readonly sourceCredsSha256: string
+      readonly sourceEntries: readonly string[]
     }
   | {
       readonly ok: false
@@ -104,8 +114,9 @@ export function preflightDshTestHome(
 
   let cliPath: string
   let dshVersion: string | null = null
+  const expectedDshVersion = sourceEnv['DSH_EXPECTED_VERSION']?.trim() || DEFAULT_EXPECTED_DSH_VERSION
   try {
-    cliPath = resolveDshCli()
+    cliPath = sourceEnv['DSH_CLI']?.trim() || resolveDshCli()
     dshVersion = getDshVersion(cliPath)
   } catch (err) {
     reasons.push(`Pinned DSH CLI unavailable: ${err instanceof Error ? err.message : String(err)}`)
@@ -115,8 +126,57 @@ export function preflightDshTestHome(
     reasons.push('Unable to determine pinned DSH CLI version')
     return { ok: false, reasons, dshVersion: null }
   }
+  if (dshVersion !== expectedDshVersion) {
+    reasons.push(
+      `Observed DSH CLI version "${dshVersion}" does not match pinned DSH_EXPECTED_VERSION "${expectedDshVersion}"`,
+    )
+    return { ok: false, reasons, dshVersion }
+  }
 
-  return { ok: true, dshHome, dshVersion, cliPath }
+  const sourceCredsSha256 = createHash('sha256').update(readFileSync(credsPath)).digest('hex')
+  const sourceEntries = readdirSync(dshHome).toSorted()
+
+  return {
+    ok: true,
+    dshHome,
+    dshVersion,
+    expectedDshVersion,
+    cliPath,
+    sourceCredsSha256,
+    sourceEntries,
+  }
+}
+
+/**
+ * Verifies that `sourceDshHome` and its `.credentials.yaml` digest and directory entries are
+ * unchanged relative to the preflight snapshot.
+ */
+export function verifyDshSourceHomeUntouched(
+  dshHome: string,
+  expectedCredsSha256: string,
+  expectedEntries: readonly string[],
+): boolean {
+  const credsPath = join(resolve(dshHome), '.credentials.yaml')
+  if (!existsSync(credsPath)) return false
+  const actualSha = createHash('sha256').update(readFileSync(credsPath)).digest('hex')
+  if (actualSha !== expectedCredsSha256) return false
+  const actualEntries = readdirSync(dshHome).toSorted()
+  if (actualEntries.length !== expectedEntries.length) return false
+  return actualEntries.every((entry, idx) => entry === expectedEntries[idx])
+}
+
+/**
+ * Unconditionally cleans up a credential-bearing disposable DSH host directory even when
+ * `KEEP_DSH_TMP=1` is set in the environment, returning `true` only if the host directory no
+ * longer exists on disk.
+ */
+export async function cleanupDisposableDshHost(host: Pick<IsolatedDshHost, 'homeDir' | 'cleanup'>): Promise<boolean> {
+  try {
+    await host.cleanup()
+  } finally {
+    rmSync(host.homeDir, { recursive: true, force: true })
+  }
+  return !existsSync(host.homeDir)
 }
 
 /**

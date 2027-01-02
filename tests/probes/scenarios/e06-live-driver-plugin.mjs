@@ -78,10 +78,10 @@ async function runLiveDshTurn(ctx, providerDshMod, dshVersion, nonce) {
     if (settled.outcome !== 'completed') {
       throw new Error(`Live DSH turn settled with outcome=${String(settled.outcome)}`)
     }
-    let replyMatched = false
+    let replyContainsNonce = false
     if (typeof provider.history === 'function') {
       const hist = await provider.history(ref, { limit: 20 })
-      replyMatched = hist.items.some(
+      replyContainsNonce = hist.items.some(
         entry =>
           entry.role === 'assistant' &&
           typeof entry.content === 'string' &&
@@ -92,7 +92,7 @@ async function runLiveDshTurn(ctx, providerDshMod, dshVersion, nonce) {
       modelId: chosen.id,
       nativeId: ref.nativeId,
       settledOutcome: settled.outcome,
-      replyMatched,
+      replyContainsNonce,
     }
   } finally {
     unsub()

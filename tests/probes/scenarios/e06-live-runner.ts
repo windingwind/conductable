@@ -39,7 +39,12 @@ import {
   type IsolatedDshHost,
 } from '../../integration/support/index.js'
 import type { ProbeEvidenceManifest, WrittenProbeEvidence } from '../support/evidence.js'
-import { copyDshCredentialsReadOnly, preflightDshTestHome } from './dsh-home-copy.js'
+import {
+  cleanupDisposableDshHost,
+  copyDshCredentialsReadOnly,
+  preflightDshTestHome,
+  verifyDshSourceHomeUntouched,
+} from './dsh-home-copy.js'
 import { emitScenarioProbeEvidence, evaluateReleaseGateEligibility } from './release-gate.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -152,7 +157,7 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
       },
       sideEffects: {
         disposableDshHostCleaned: true,
-        sourceHomeUntouched: true,
+        dshHostLaunched: false,
       },
       logs: [`[E06-live] preflight failed closed (NOT_VERIFIED): ${preflight.reasons.join('; ')}`],
       trace: [{ step: 'preflight', ok: false, reasons: preflight.reasons }],
@@ -322,7 +327,7 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
         operatorConfigBoot1Active:
           op1?.['nonce'] === 'e06-live-op-boot1' && op1?.['marker'] === 'e06-live-config-active',
         liveDshTurnSettled: liveTurn['settledOutcome'] === 'completed',
-        liveDshReplyMatched: liveTurn['replyMatched'] === true,
+        liveDshReplyContainsNonce: liveTurn['replyContainsNonce'] === true,
       },
       'E06 live boot1',
     )
@@ -396,6 +401,22 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
       'E06 live boot2',
     )
 
+    // Clean up the credential-bearing disposable host BEFORE emitting the manifest so both
+    // `disposableDshHostCleaned` and `sourceHomeUntouched` are measured facts, not literals.
+    const hostToClean = host
+    host = null
+    const disposableDshHostCleaned = await cleanupDisposableDshHost(hostToClean)
+    const sourceHomeUntouched = verifyDshSourceHomeUntouched(
+      preflight.dshHome,
+      preflight.sourceCredsSha256,
+      preflight.sourceEntries,
+    )
+    if (!disposableDshHostCleaned || !sourceHomeUntouched) {
+      throw new Error(
+        `Post-run isolation check failed: disposableDshHostCleaned=${disposableDshHostCleaned} sourceHomeUntouched=${sourceHomeUntouched}`,
+      )
+    }
+
     const subCriteria = {
       personalDefaultZeroSetup: 'PASS',
       teamTemplatePreviewApply: 'PASS',
@@ -437,7 +458,7 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
         configPatchPreservedByteForByte: true,
         userConfigPatchSha256: initialPatchCheck.digests['user-config-patch'],
         liveDshTurnCompleted: true,
-        liveDshReplyMatched: liveTurn['replyMatched'] === true,
+        liveDshReplyContainsNonce: liveTurn['replyContainsNonce'] === true,
         observedModelId,
         tarballSha256s: {
           coreContractPkg: apiTar.sha256,
@@ -448,16 +469,16 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
       },
       sideEffects: {
         realDshBoots: 2,
-        disposableDshHostCleaned: true,
-        sourceHomeUntouched: true,
+        disposableDshHostCleaned,
+        sourceHomeUntouched,
       },
       logs: [
-        `[E06-live] boot1 verified personal-default zero-setup, team-two-level-conductor preview/apply/idempotency/user-edit/CONFLICT, active operator config patch, and live DSH turn (model=${observedModelId})`,
+        `[E06-live] boot1 verified personal-default zero-setup, team-two-level-conductor preview/apply/idempotency/user-edit/CONFLICT, active operator config patch, and live DSH turn (model=${observedModelId}, nonce containment verified)`,
         '[E06-live] boot2 verified restart persistence of template history, user edits, byte-for-byte operator config patch, and packed third-party provider/policy/custom-client tarball lifecycle',
       ],
       trace,
       notes:
-        'Real pinned DSH host E06 run (mode=real, DSH-only, disposable 0700 host with read-only 0600 .credentials.yaml copy) verified zero-setup personal mode, team template lifecycle, config/edit retention across restart, real DeepSeek LLM turn, and packed third-party tarball lifecycle.',
+        'Real pinned DSH host E06 run (mode=real, DSH-only, disposable 0700 host with read-only 0600 .credentials.yaml copy) verified zero-setup personal mode, team template lifecycle, config/edit retention across restart, real DeepSeek LLM turn (nonce containment), and packed third-party tarball lifecycle.',
       caseSlug: 'e06-live-dsh',
     })
 
@@ -476,7 +497,7 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
       written: emitted.written,
     }
   } finally {
-    if (host) await host.cleanup()
+    if (host) await cleanupDisposableDshHost(host)
     rmSync(workDir, { recursive: true, force: true })
   }
 }
