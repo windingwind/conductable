@@ -29,6 +29,7 @@ import {
   packBaselineFromGitRef,
   packCurrentApiV1Tarball,
   resolveComp01Status,
+  resolveFrozenBaselineDir,
   resolveGitCommit,
   runUnmodifiedConsumerAgainstTarball,
   validateComp01Baseline,
@@ -75,9 +76,10 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     tempDirs.push(outDir)
 
     const usedRetainedFrozenArtifacts = baseline.isRealFrozenRc
+    const frozenDir = baseline.isRealFrozenRc ? resolveFrozenBaselineDir(REPO_ROOT, baseline) : undefined
     const built = baseline.isRealFrozenRc
       ? verifyFrozenBaselineArtifacts({
-          baselineDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'],
+          baselineDir: frozenDir,
           baseline,
         })
       : packBaselineFromGitRef({
@@ -94,8 +96,15 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
 
     const verifiedManifest = verifyBaselineManifest(
       built.manifestPath,
-      baseline.isRealFrozenRc ? resolve(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']!) : outDir,
+      baseline.isRealFrozenRc ? frozenDir! : outDir,
     )
+    if (baseline.isRealFrozenRc && Array.isArray(baseline.examples) && baseline.examples.length > 0) {
+      for (const ex of baseline.examples) {
+        const exPath = resolve(frozenDir!, ex.tarball)
+        expect(existsSync(exPath), `Retained example tarball missing: ${exPath}`).toBe(true)
+        expect(sha256Hex(readFileSync(exPath)), `Example SHA-256 mismatch for ${ex.packageName}`).toBe(ex.tarballSha256)
+      }
+    }
     expect(verifiedManifest.resolvedCommit).toBe(baseline.gitRef)
     expect(verifiedManifest.resolvedCommit).not.toBe(resolveGitCommit(REPO_ROOT, 'HEAD'))
     expect(verifiedManifest.packageVersion).toBe(baseline.packageVersion)

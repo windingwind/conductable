@@ -55,6 +55,7 @@ import {
   packBaselineFromGitRef,
   packCurrentApiV1Tarball,
   resolveComp01Status,
+  resolveFrozenBaselineDir,
   runUnmodifiedConsumerAgainstTarball,
   verifyBaselineManifest,
   verifyFrozenBaselineArtifacts,
@@ -218,9 +219,10 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
 
   it('E07-compat.frozen-v1-unchanged: runs the pinned pre-compiled v1 consumer against current api-v1 tarball and verifies baseline service keys against the v1+v2 Cordis composition', async () => {
     const outDir = makeWorkspaceTmpDir('e07-v1-baseline', createdDirs)
+    const frozenDir = baseline.isRealFrozenRc ? resolveFrozenBaselineDir(REPO_ROOT, baseline) : undefined
     const built = baseline.isRealFrozenRc
       ? verifyFrozenBaselineArtifacts({
-          baselineDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'],
+          baselineDir: frozenDir,
           baseline,
         })
       : packBaselineFromGitRef({
@@ -237,7 +239,7 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
 
     verifyBaselineManifest(
       built.manifestPath,
-      baseline.isRealFrozenRc ? resolve(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']!) : outDir,
+      baseline.isRealFrozenRc ? frozenDir! : outDir,
     )
 
     // Execute the pre-compiled baseline v1 consumer against the current tree's @conductable/api-v1

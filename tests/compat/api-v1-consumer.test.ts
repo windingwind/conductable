@@ -13,12 +13,11 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildFrozenRcFixture,
   runPreCompiledConsumerAgainstTarball,
 } from '../../scripts/compat/build-rc-fixture.mjs'
-import { emitCompatEvidence } from './compat-evidence.js'
 
 const ROOT = resolve(import.meta.dirname, '../..')
 const API_PKG_DIR = join(ROOT, 'packages/api-v1')
@@ -67,39 +66,9 @@ function makeTempConsumerDir(prefix: string): string {
   return dir
 }
 
-describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
-  let comp01Passed = 0
-  let comp01Meta: Record<string, unknown> = {}
-
-  afterAll(() => {
-    // Current-build packed-tarball round trip is development evidence; true frozen-RC compatibility
-    // without recompiling against a previously frozen RC baseline remains NOT_VERIFIED until R1 freeze.
-    const roundTripPassed = comp01Passed === 4
-    const status = roundTripPassed ? 'NOT_VERIFIED' : 'FAIL'
-    emitCompatEvidence({
-      requirement: 'R07',
-      test: 'COMP-01',
-      status,
-      command: 'corepack pnpm test:compat',
-      expected: {
-        frozenBaselineRequired: true,
-        devRoundTripTarballVerifiedBySha256: true,
-        mismatchedVersionRejected: true,
-        deepInternalImportsRejected: true,
-      },
-      actual: {
-        frozenBaselinePresent: false,
-        devRoundTripStatus: roundTripPassed ? 'PASS' : 'FAIL',
-        passedCases: comp01Passed,
-        expectedCases: 4,
-        ...comp01Meta,
-      },
-      notes: roundTripPassed
-        ? 'Development round-trip against freshly packed @conductable/api-v1@0.0.0 passed (SHA-256, version/name checks, and deep-import rejection). Frozen-RC status remains NOT_VERIFIED until an independently frozen RC baseline tarball and pre-compiled consumer exist.'
-        : `Development round-trip failed (${comp01Passed}/4 cases passed); frozen-RC compatibility failed.`,
-    })
-  })
-
+describe('COMP-01 (dev round-trip): api-v1 tarball consumer & tamper checks', () => {
+  // Authoritative COMP-01 evidence manifest is emitted exclusively by
+  // `tests/compat/comp01-baseline-tarball.test.ts` against the pinned frozen RC baseline.
   it('packs frozen-RC tarball, compiles external rc-consumer once, runs pre-compiled JS against SHA-256-verified tarball without recompiling, and rejects tampered SHA-256', () => {
     mkdirSync(TMP_BASE, { recursive: true })
     const outDir = mkdtempSync(join(TMP_BASE, 'compat-rc-fixture-'))
@@ -143,15 +112,6 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
         expectedSha256: '0'.repeat(64),
       }),
     ).toThrow(/Tarball SHA-256 mismatch/)
-
-    comp01Meta = {
-      fixtureId: built.fixtureId,
-      tarball: built.tarball,
-      tarballBytes: built.bytes,
-      tarballSha256: built.sha256,
-      reportSha256: built.reportSha256,
-    }
-    comp01Passed += 1
   })
 
   it('rejects deep imports into unexported internal api-v1 paths in both tsc and Node ESM', () => {
@@ -170,7 +130,6 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
     )
     expect(nodeRes.status).not.toBe(0)
     expect(nodeRes.stderr).toContain('ERR_PACKAGE_PATH_NOT_EXPORTED')
-    comp01Passed += 1
   })
 
   it('rejects a package version mismatch against the pinned RC fixture descriptor', () => {
@@ -185,7 +144,6 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
         specOverride: { packageVersion: '0.0.1' },
       }),
     ).toThrow(/Frozen RC package version mismatch: expected 0\.0\.1, got 0\.0\.0/)
-    comp01Passed += 1
   })
 
   it('rejects a packed tarball whose extracted package.json version mismatches without publishing SHA256SUMS or fixture-manifest.json', () => {
@@ -214,6 +172,5 @@ describe('COMP-01: frozen-RC api-v1 tarball consumer compatibility', () => {
 
     expect(existsSync(join(outDir, 'tarballs/SHA256SUMS'))).toBe(false)
     expect(existsSync(join(outDir, 'tarballs/fixture-manifest.json'))).toBe(false)
-    comp01Passed += 1
   })
 })

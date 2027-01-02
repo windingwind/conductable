@@ -58,6 +58,8 @@ function runPnpm(args, opts) {
  *   baselineId: string,
  *   isRealFrozenRc: boolean,
  *   gitRef: string,
+ *   gitDirty?: boolean,
+ *   retainedArtifactsDir?: string | null,
  *   packageName: string,
  *   packageVersion: string,
  *   consumerPath: string,
@@ -65,6 +67,13 @@ function runPnpm(args, opts) {
  *   pinnedTarballSha256: string | null,
  *   pinnedConsumerSha256: string | null,
  *   expectedExports: string[],
+ *   examples?: Array<{
+ *     packageName: string,
+ *     packageVersion: string,
+ *     tarball: string,
+ *     bytes: number,
+ *     tarballSha256: string,
+ *   }>,
  *   notes?: string,
  * }} Comp01Baseline
  */
@@ -128,6 +137,22 @@ export function loadComp01Baseline(repoRoot, baselineRelPath = DEFAULT_BASELINE_
   const fullPath = resolve(repoRoot, baselineRelPath)
   const parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
   return validateComp01Baseline(parsed, fullPath)
+}
+
+/**
+ * Resolves the retained frozen RC artifact directory from `CONDUCTABLE_COMP01_FROZEN_DIR`
+ * or falls back to `baseline.retainedArtifactsDir` relative to `repoRoot` when configured.
+ * @param {string} repoRoot
+ * @param {Comp01Baseline} baseline
+ * @param {string | undefined} [envDir]
+ * @returns {string | undefined}
+ */
+export function resolveFrozenBaselineDir(repoRoot, baseline, envDir = process.env['CONDUCTABLE_COMP01_FROZEN_DIR']) {
+  if (envDir && envDir.trim().length > 0) return resolve(envDir.trim())
+  if (baseline.retainedArtifactsDir && baseline.retainedArtifactsDir.trim().length > 0) {
+    return resolve(repoRoot, baseline.retainedArtifactsDir.trim())
+  }
+  return undefined
 }
 
 /**

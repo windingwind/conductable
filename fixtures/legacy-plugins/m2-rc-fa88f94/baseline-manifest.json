@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "baselineId": "m2-rc-fa88f94",
+  "gitRef": "fa88f9448e93c3bdff168e284be0330be9e97a19",
+  "resolvedCommit": "fa88f9448e93c3bdff168e284be0330be9e97a19",
+  "packageName": "@conductable/api-v1",
+  "packageVersion": "0.0.0",
+  "contractReportSha256": "966038ca2116f3bca617aa09103d74eef3382d2db7c83360f9e059ceadec2f61",
+  "exports": [
+    ".",
+    "./access",
+    "./common",
+    "./coordination",
+    "./messaging",
+    "./organization",
+    "./package.json",
+    "./session"
+  ],
+  "tarball": "tarballs/conductable-api-v1-2e4873d94aa7.tgz",
+  "tarballSha256": "2e4873d94aa7e005de5a60ab083178d79eb7db19bbac511315e36194ea311942",
+  "tarballBytes": 67321,
+  "compiledConsumer": "consumer/dist/consumer.js",
+  "compiledConsumerSha256": "2b49d4d2cd0fc042c63140e70e3003eb070541d709cf7c9d16eff3a141b89b0c",
+  "gitDirty": false
+}
