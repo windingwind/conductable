@@ -37,6 +37,46 @@ import {
 const DEC03_MODES = ['deterministic', 'real', 'real-l3']
 const STRICT_REAL_ONLY_MODES = ['real']
 const SCRIPTED_MODEL_RE = /(?:^|[^a-z0-9])(probe-1|scripted|fake|mock|stub|synthetic)(?:$|[^a-z0-9])/i
+const REQUIRED_LIVE_PROVIDERS = ['dsh', 'codex', 'claude']
+const PERMITTED_VOLATILE_APPROVAL_OUTCOMES = new Set([
+  'expired',
+  'expired_fail_safe',
+  'reconciled',
+  'reconciled_expired',
+])
+
+/** @param {unknown} value @param {number} min */
+function isSafeIntAtLeast(value, min) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min
+}
+
+/** @param {unknown} value */
+function hasAllThreeProviders(value) {
+  if (!Array.isArray(value)) return false
+  const seen = new Set()
+  for (const item of value) {
+    if (typeof item !== 'string') return false
+    const norm = item.trim().toLowerCase()
+    if (!norm) return false
+    if (norm === 'dsh' || norm === 'provider-dsh' || norm.startsWith('provider-dsh:')) seen.add('dsh')
+    else if (norm === 'codex' || norm === 'provider-codex' || norm.startsWith('provider-codex:')) seen.add('codex')
+    else if (norm === 'claude' || norm === 'provider-claude' || norm.startsWith('provider-claude:')) seen.add('claude')
+  }
+  return REQUIRED_LIVE_PROVIDERS.every((p) => seen.has(p))
+}
+
+/**
+ * Evaluates a canonical `subCriteria.*` status alongside legacy/alias boolean flags while
+ * rejecting any contradiction (an explicit non-PASS status or explicit `false` boolean
+ * always fails closed and can never be masked by an alias).
+ * @param {unknown} subCriteriaVal
+ * @param {...unknown} boolAliases
+ */
+function checkBooleanOrSubcriterion(subCriteriaVal, ...boolAliases) {
+  if (subCriteriaVal !== undefined && subCriteriaVal !== 'PASS') return false
+  if (boolAliases.some((v) => v === false)) return false
+  return subCriteriaVal === 'PASS' || boolAliases.some((v) => v === true)
+}
 const EXPECTED_REC01_ORDER = [
   'migration-backup',
   'identity-grants',
@@ -535,6 +575,51 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending DEC-01 evidence manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'nested DSH conductor levels (>= 2)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.nestedConductorLevels !== undefined && !isSafeIntAtLeast(a.nestedConductorLevels, 2)) {
+                return false
+              }
+              return checkBooleanOrSubcriterion(
+                sc?.nestedConductors,
+                a?.nestedConductorsVerified,
+                isSafeIntAtLeast(a?.nestedConductorLevels, 2) ? true : undefined,
+              )
+            },
+          },
+          {
+            label: 'serial escalation preserving original DecisionId',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(
+                sc?.serialEscalation,
+                a?.serialEscalationPreservesDecisionId,
+                a?.escalatedPreservingDecisionId,
+              )
+            },
+          },
+          {
+            label: 'conductor-disabled manual approval path remains functional',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(
+                sc?.conductorDisabledFallback,
+                a?.conductorDisabledManualApproval,
+                a?.manualFallbackVerified,
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'DEC-02': {
     criterion: 'Multiple human decision makers routed by domain with revision CAS',
@@ -542,13 +627,58 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending DEC-02 evidence manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'multiple human decision makers routed by domain',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.domainRoutedHumans !== undefined && !isSafeIntAtLeast(a.domainRoutedHumans, 2)) {
+                return false
+              }
+              return checkBooleanOrSubcriterion(
+                sc?.twoHumanDomainRouting,
+                a?.twoHumanDomainRoutingVerified,
+                isSafeIntAtLeast(a?.domainRoutedHumans, 2) ? true : undefined,
+              )
+            },
+          },
+          {
+            label: 'sequential revision CAS conflict rejection',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(
+                sc?.revisionCas,
+                a?.staleRevisionConflict,
+                a?.revisionCasVerified,
+              )
+            },
+          },
+          {
+            label: 'rotated primary binding fenced from stale decision completion',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(
+                sc?.rotatedBindingFencing,
+                a?.rotatedBindingFenced,
+                a?.staleRotationForbidden,
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'DEC-03': {
     criterion: 'Decision bound to live native request ID, action digest, and session generation',
     command: 'pnpm test:probes',
     scope: 'w2',
     allowedModes: DEC03_MODES,
-    defaultReason: 'pending DEC-03 action-digest alignment and bridge evidence manifest (L3)',
+    defaultReason: 'pending DEC-03 action-digest alignment and bridge evidence manifest (L2/L3)',
     completenessCheck: (primaryDetails, companionDetails) =>
       evaluateSubcriteria(
         [
@@ -557,11 +687,28 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               if (!a || a.decisionBound === false) return false
+              if (
+                a.nativeRequestIdBound === false ||
+                a.sessionGenerationBound === false ||
+                a.actionDigestBound === false
+              ) {
+                return false
+              }
+              const nb = asRecord(a.nativeApprovalBound)
+              if (nb) {
+                return (
+                  nb.decisionOpened === true &&
+                  nb.nativeRequestIdBound === true &&
+                  nb.actionDigestBoundAndFormatted === true &&
+                  nb.generationBound === true &&
+                  nb.actionDigestSensitiveToArgs !== false
+                )
+              }
               return (
-                a.decisionBound === true ||
                 (a.nativeRequestIdBound === true &&
                   a.sessionGenerationBound === true &&
-                  a.actionDigestBound === true)
+                  a.actionDigestBound === true) ||
+                a.decisionBound === true
               )
             },
           },
@@ -569,6 +716,15 @@ export const W2_ACCEPTANCE_TEST_META = {
             label: 'stale actionDigest rejected with CONFLICT',
             check: (m) => {
               const a = asRecord(m.actual)
+              const sc = asRecord(a?.staleConflict)
+              if (a?.staleDigestConflict === false || a?.staleDigestRejected === false) return false
+              if (sc) {
+                return (
+                  sc.staleDigestConflict === true &&
+                  sc.sideEffectsOnConflict === 0 &&
+                  sc.resolveRequestCallsOnConflict === 0
+                )
+              }
               return a?.staleDigestConflict === true || a?.staleDigestRejected === true
             },
           },
@@ -576,9 +732,22 @@ export const W2_ACCEPTANCE_TEST_META = {
             label: 'exact digest approval applied',
             check: (m) => {
               const a = asRecord(m.actual)
+              if (!a || a.exactApprovalApplied === false) return false
+              if (a.bridgeAppliedCount !== undefined && !isSafeIntAtLeast(a.bridgeAppliedCount, 1)) {
+                return false
+              }
+              if (a.fileContentMatches === false) return false
+              const ao = asRecord(a.applyOnce)
+              if (ao) {
+                return (
+                  ao.approvedDeliveries === 1 &&
+                  ao.resolveRequestCalls === 1 &&
+                  ao.replayIdempotent === true
+                )
+              }
               return (
-                (Number(a?.bridgeAppliedCount) >= 1 && a?.fileContentMatches === true) ||
-                a?.exactApprovalApplied === true
+                (isSafeIntAtLeast(a.bridgeAppliedCount, 1) && a.fileContentMatches === true) ||
+                a.exactApprovalApplied === true
               )
             },
           },
@@ -586,7 +755,11 @@ export const W2_ACCEPTANCE_TEST_META = {
             label: 'cross-provider actionDigest alignment (RFC 8785 canonical JSON)',
             check: (m) => {
               const a = asRecord(m.actual)
-              return a?.crossProviderDigestAligned === true || a?.actionDigestAligned === true
+              if (!a) return false
+              if (a.crossProviderDigestAligned === false || a.actionDigestAligned === false) {
+                return false
+              }
+              return a.crossProviderDigestAligned === true || a.actionDigestAligned === true
             },
           },
         ],
@@ -599,6 +772,36 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending EXT-01 evidence manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'independent external provider package over @conductable/api-v1',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.externalProvider, a?.externalProviderVerified)
+            },
+          },
+          {
+            label: 'independent external policy package over @conductable/api-v1',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.externalPolicy, a?.externalPolicyVerified)
+            },
+          },
+          {
+            label: 'zero core package modifications or internal imports',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.zeroCoreImports, a?.zeroCoreImports)
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'EXT-02': {
     criterion: 'Independent external custom client example over authorized remote surface',
@@ -606,6 +809,36 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: DETERMINISTIC_MODES,
     defaultReason: 'pending EXT-02 evidence manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'independent external custom client over authorized remote surface',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.customClient, a?.customClientVerified)
+            },
+          },
+          {
+            label: 'read-only UI projection over public @conductable/api-v1',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.uiProjection, a?.uiProjectionVerified)
+            },
+          },
+          {
+            label: 'unauthorized or revoked client requests rejected',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.unauthorizedRejected, a?.unauthorizedRejected)
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'INSTALL-01': {
     criterion: 'Clean-profile pack, install, activation, upgrade, and rollback on packaged Desktop host',
@@ -616,19 +849,91 @@ export const W2_ACCEPTANCE_TEST_META = {
   },
   'E01': {
     criterion: 'Provider install/reload/uninstall isolation without stopping other owners sessions',
-    command: 'pnpm test:e2e:fake',
+    command: 'pnpm test:probes',
     scope: 'w2',
     allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real three-provider E01 manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'three live providers created (DSH, Codex, Claude)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.dshSessionCreated === true &&
+                a?.codexSessionCreated === true &&
+                a?.claudeSessionCreated === true
+              )
+            },
+          },
+          {
+            label: 'provider reload/uninstall isolation without stopping other owners',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return a?.providerReloadedOrUninstalled === true && a?.otherOwnersUnaffected === true
+            },
+          },
+          {
+            label: 'post-lifecycle turns completed across live providers',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const turnsDone =
+                a?.postLifecycleTurnsCompleted === true ||
+                isSafeIntAtLeast(a?.postLifecycleTurnsCompleted, 1)
+              const providersDone =
+                a?.liveProvidersCompleted === true ||
+                isSafeIntAtLeast(a?.liveProvidersCompleted, 3) ||
+                hasAllThreeProviders(a?.liveProvidersCompleted)
+              return turnsDone && providersDone
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'E02': {
     criterion: 'End-to-end active multi-harness communication without conductor relay',
-    command: 'pnpm test:e2e:fake',
+    command: 'pnpm test:probes',
     scope: 'w2',
     allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real three-provider E02 manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'all three harnesses actively communicate (distinctHarnessSenders >= 3)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                a?.allThreeHarnessesActive === true &&
+                isSafeIntAtLeast(a?.distinctHarnessSenders, 3)
+              )
+            },
+          },
+          {
+            label: 'zero conductor LLM relay',
+            check: (m) => asRecord(m.actual)?.conductorRelayCount === 0,
+          },
+          {
+            label: 'full three-harness ring delivered (DSH -> Codex -> Claude -> DSH)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const ringCountOk =
+                a?.ringMessagesExchanged === true || isSafeIntAtLeast(a?.ringMessagesExchanged, 3)
+              return (
+                a?.dshToCodexDelivered === true &&
+                a?.codexToClaudeDelivered === true &&
+                a?.claudeToDshDelivered === true &&
+                ringCountOk
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'E03': {
     criterion: 'End-to-end multi-level hierarchy (Root -> Lead -> Sublead -> Worker) and reporting',
@@ -645,6 +950,57 @@ export const W2_ACCEPTANCE_TEST_META = {
     allowedModes: REAL_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real E04 escalation manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'nested conductor escalation preserving DecisionId',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(
+                sc?.nestedConductorEscalation,
+                a?.nestedConductorEscalated,
+                a?.escalatedPreservingDecisionId,
+              )
+            },
+          },
+          {
+            label: 'two-human domain-routed approval',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(
+                sc?.twoHumanDomainRouting,
+                a?.twoHumansDomainRouted,
+                a?.twoHumanDomainRoutingVerified,
+              )
+            },
+          },
+          {
+            label: 'negative security checks (plain-text, cross-domain, imposter, revoked endpoint blocked)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              const allFlagsTrue =
+                a?.plainTextBlockedApproval === true &&
+                a?.crossDomainBlocked === true &&
+                a?.imposterBlocked === true &&
+                a?.revokedEndpointBlocked === true
+              const anyFlagFalse =
+                a?.plainTextBlockedApproval === false ||
+                a?.crossDomainBlocked === false ||
+                a?.imposterBlocked === false ||
+                a?.revokedEndpointBlocked === false
+              return checkBooleanOrSubcriterion(
+                sc?.securityBoundaries,
+                anyFlagFalse ? false : allFlagsTrue ? true : undefined,
+              )
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'E04-channels': {
     criterion: 'Real Telegram and Discord channel adapters with two distinct human identities',
@@ -685,11 +1041,86 @@ export const W2_ACCEPTANCE_TEST_META = {
   },
   'E05': {
     criterion: 'End-to-end host/provider crash recovery and safe reconciliation',
-    command: 'pnpm test:e2e:fake',
+    command: 'pnpm test:probes',
     scope: 'w2',
     allowedModes: STRICT_REAL_ONLY_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending real-host E05 recovery manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: '6-stage startup recovery order verified',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              if (!Array.isArray(a?.observedOrder) || a?.recoveryOrderVerified !== true) return false
+              const order = a.observedOrder
+              return (
+                order.length === EXPECTED_REC01_ORDER.length &&
+                EXPECTED_REC01_ORDER.every((stage, idx) => order[idx] === stage)
+              )
+            },
+          },
+          {
+            label: 'recovered domains (inbox, identity, tasks, decisions)',
+            check: (m) => {
+              const rd = asRecord(asRecord(m.actual)?.recoveredDomains)
+              return (
+                rd?.inbox === true &&
+                rd?.identity === true &&
+                rd?.tasks === true &&
+                rd?.decisions === true
+              )
+            },
+          },
+          {
+            label: 'named crash points with zero duplicate side effects',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              return (
+                Array.isArray(a?.crashPoints) &&
+                a.crashPoints.length >= 1 &&
+                a.crashPoints.every((cp) => typeof cp === 'string' && cp.trim().length > 0) &&
+                a?.duplicateSideEffects === 0 &&
+                a?.noDuplicateSideEffects === true
+              )
+            },
+          },
+          {
+            label: 'pending native approvals across DSH, Codex, and Claude safely reconciled',
+            check: (m) => {
+              const pna = asRecord(asRecord(m.actual)?.pendingNativeApprovals)
+              const dsh = asRecord(pna?.dsh)
+              const codex = asRecord(pna?.codex)
+              const claude = asRecord(pna?.claude)
+              const dshOk =
+                typeof dsh?.outcome === 'string' &&
+                PERMITTED_VOLATILE_APPROVAL_OUTCOMES.has(dsh.outcome) &&
+                dsh?.staleReuseBlocked === true &&
+                dsh?.sideEffectsAfterRestart === 0
+              const codexOk =
+                typeof codex?.outcome === 'string' &&
+                PERMITTED_VOLATILE_APPROVAL_OUTCOMES.has(codex.outcome) &&
+                codex?.decisionStatusAfterRestart === 'expired' &&
+                codex?.staleReuseBlocked === true &&
+                codex?.sideEffectsAfterRestart === 0
+              let claudeOk = false
+              if (claude?.outcome === 'correlated_resume') {
+                claudeOk =
+                  claude.correlated === true &&
+                  claude.fileWrittenBeforeResume === false &&
+                  claude.fileWrittenAfterResume === true
+              } else if (claude?.outcome === 'expired_fail_safe') {
+                claudeOk =
+                  claude.fileWrittenBeforeResume === false &&
+                  claude.fileWrittenAfterResume === false
+              }
+              return dshOk && codexOk && claudeOk
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'E06': {
     criterion: 'Personal and team organization templates with preserved user configuration',
@@ -698,6 +1129,60 @@ export const W2_ACCEPTANCE_TEST_META = {
     allowedModes: REAL_MODES,
     requireLiveScenarioEligibility: true,
     defaultReason: 'pending E06 template and config retention manifest',
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'personal default zero-setup mode',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.personalDefaultZeroSetup, a?.personalDefaultZeroSetup)
+            },
+          },
+          {
+            label: 'team template preview and apply',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.teamTemplatePreviewApply, a?.teamTemplatePreviewApply)
+            },
+          },
+          {
+            label: 'template reapply idempotency',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.templateReapplyIdempotent, a?.templateReapplyIdempotent)
+            },
+          },
+          {
+            label: 'user configuration edits preserved',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.templateUserEditsPreserved, a?.templateUserEditsPreserved)
+            },
+          },
+          {
+            label: 'explicit template conflict handling',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.templateConflictExplicit, a?.templateConflictExplicit)
+            },
+          },
+          {
+            label: 'third-party packed tarball extension lifecycle',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.thirdPartyTarballLifecycle, a?.thirdPartyTarballLifecycle)
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
   },
   'E07': {
     criterion: 'Independent extension compatibility and API-range rejection across upgrades',
@@ -705,6 +1190,72 @@ export const W2_ACCEPTANCE_TEST_META = {
     scope: 'w2',
     allowedModes: REAL_MODES,
     requireLiveScenarioEligibility: true,
+    completenessCheck: (primaryDetails, companionDetails) =>
+      evaluateSubcriteria(
+        [
+          {
+            label: 'live extension upgrade completed cleanly',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              return checkBooleanOrSubcriterion(sc?.liveUpgrade, a?.upgradedCleanly)
+            },
+          },
+        ],
+        [primaryDetails, ...companionDetails],
+      ),
+    additionalTestIds: [
+      {
+        testId: 'E07-compat',
+        allowedModes: DETERMINISTIC_MODES,
+        completenessCheck: (primaryDetails, companionDetails) =>
+          evaluateSubcriteria(
+            [
+              {
+                label: 'frozen v1 artifact loaded unchanged (isRealFrozenRc=true)',
+                check: (m) => {
+                  const a = asRecord(m.actual)
+                  const sc = asRecord(a?.subcriteria)
+                  return (
+                    a?.isRealFrozenRc === true &&
+                    a?.frozenV1UnmodifiedLoaded === true &&
+                    sc?.['E07-compat.frozen-v1-unchanged'] === 'PASS'
+                  )
+                },
+              },
+              {
+                label: 'v2 facade coexistence sharing registry, authz, and data',
+                check: (m) => {
+                  const a = asRecord(m.actual)
+                  const sc = asRecord(a?.subcriteria)
+                  return (
+                    a?.v2FacadeCoexists === true &&
+                    a?.sharedRegistryVerified === true &&
+                    a?.sharedAuthorizationVerified === true &&
+                    a?.sharedDataVerified === true &&
+                    a?.v2ConsumerUnmodifiedLoaded === true &&
+                    sc?.['E07-compat.v2-facade-coexistence'] === 'PASS'
+                  )
+                },
+              },
+              {
+                label: 'incompatible v1 and v2 ranges refused with zero partial registration',
+                check: (m) => {
+                  const a = asRecord(m.actual)
+                  const sc = asRecord(a?.subcriteria)
+                  return (
+                    a?.incompatibleV1Refused === true &&
+                    a?.incompatibleV2Refused === true &&
+                    a?.noPartialRegistration === true &&
+                    sc?.['E07-compat.incompatible-version-refusal'] === 'PASS'
+                  )
+                },
+              },
+            ],
+            [primaryDetails, ...companionDetails],
+          ),
+      },
+    ],
     defaultReason: 'pending E07 frozen-RC extension upgrade manifest',
   },
 }
@@ -827,7 +1378,8 @@ export function generateW2Evidence({
       const additionalIds = Array.isArray(meta.additionalTestIds) ? meta.additionalTestIds : []
       const artifactPaths = []
       if (evidence) artifactPaths.push(`\`${escapeCell(evidence.path)}\``)
-      for (const extraId of additionalIds) {
+      for (const extraSpec of additionalIds) {
+        const extraId = typeof extraSpec === 'string' ? extraSpec : extraSpec.testId
         const extraEv = byTestId.get(extraId)
         if (extraEv) artifactPaths.push(`\`${escapeCell(extraEv.path)}\``)
       }
@@ -871,7 +1423,16 @@ export function generateW2Evidence({
           } else {
             let additionalFailure = null
             const additionalNotes = []
-            for (const extraId of additionalIds) {
+            for (const extraSpec of additionalIds) {
+              const extraId = typeof extraSpec === 'string' ? extraSpec : extraSpec.testId
+              const extraAllowedModes =
+                typeof extraSpec === 'object' && Array.isArray(extraSpec.allowedModes)
+                  ? extraSpec.allowedModes
+                  : allowedModes
+              const extraCompletenessCheck =
+                typeof extraSpec === 'object' && typeof extraSpec.completenessCheck === 'function'
+                  ? extraSpec.completenessCheck
+                  : null
               const extraEv = byTestId.get(extraId)
               const extraDetails = extraEv
                 ? readManifestDetails(evidenceDir, join(extraEv.testId, extraEv.latestRun, 'manifest.json'))
@@ -891,13 +1452,27 @@ export function generateW2Evidence({
                 additionalFailure = `companion test ID ${extraId} missing clean-tree attestation (gitDirty=${String(extraDetails?.gitDirty)})`
                 break
               }
-              if (!allowedModes.includes(extraMode)) {
-                additionalFailure = `companion test ID ${extraId} mode "${extraMode}" not in accepted modes [${allowedModes.join(', ')}]`
+              if (!extraAllowedModes.includes(extraMode)) {
+                additionalFailure = `companion test ID ${extraId} mode "${extraMode}" not in accepted modes [${extraAllowedModes.join(', ')}]`
                 break
               }
               if (extraFailed.length > 0) {
                 additionalFailure = `companion test ID ${extraId} has same-commit FAIL run(s): ${extraFailed.join(', ')}`
                 break
+              }
+              if (extraCompletenessCheck) {
+                const extraCompanions = listCompanionPassingRuns(
+                  evidenceDir,
+                  extraId,
+                  extraEv.latestRun,
+                  acceptedShas,
+                  extraAllowedModes,
+                )
+                const extraIncomplete = extraCompletenessCheck(extraDetails, extraCompanions)
+                if (extraIncomplete) {
+                  additionalFailure = `companion test ID ${extraId} incomplete (${extraIncomplete})`
+                  break
+                }
               }
               additionalNotes.push(`${extraId} run \`${escapeCell(extraEv.latestRun)}\``)
             }
