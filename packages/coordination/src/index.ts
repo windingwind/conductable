@@ -11,7 +11,11 @@ import type { Disposer, IsoTimestamp } from '@conductable/api-v1/common'
 import { COORDINATION_SERVICE_KEY, type CoordinationRegistryV1 } from '@conductable/api-v1/coordination'
 import { ORGANIZATION_SERVICE_KEY, type OrganizationRegistryV1 } from '@conductable/api-v1/organization'
 import type { ParticipantId } from '@conductable/api-v1/organization'
-import type { RuntimeEventV1, SessionClientV1 } from '@conductable/api-v1/session'
+import {
+  RECOVERY_GATE_SERVICE_KEY,
+  type RuntimeEventV1,
+  type SessionClientV1,
+} from '@conductable/api-v1/session'
 import {
   CoordinationRepository,
   type CoordinationOutboxRow,
@@ -32,6 +36,11 @@ import {
 import { createDecisionService, type NativeRequestVerifier } from './domain/decision-service.js'
 import { SqliteDecisionRepository } from './infra/sqlite-decision-repository.js'
 import {
+  registerCoordinationStage1Owner,
+  startCoordinationStage5Gate,
+  type CoordinationRecoveryReporter,
+} from './public/recovery-gate.js'
+import {
   createCoordinationRuntime,
   type CoordinationRuntime,
   type CoordinationRuntimeOptions,
@@ -43,10 +52,11 @@ import {
 /** Cordis plugin name for `@conductable/coordination`. */
 export const name = 'conductable-coordination'
 
-/** Optional host service injections for bound view and terminal-task authority fence registration. */
+/** Optional host service injections for bound view, terminal-task fence, and Boot 2 recovery gate. */
 export const inject = {
   [ACCESS_SERVICE_KEY]: { required: false },
   [ORGANIZATION_SERVICE_KEY]: { required: false },
+  [RECOVERY_GATE_SERVICE_KEY]: { required: false },
 } as const
 
 /** Optional plugin configuration (explicit `dbPath` overrides the profile-scoped default). */
@@ -63,6 +73,15 @@ export interface CoordinationPluginConfig {
   readonly subscribeSessionEvents?: (listener: (event: RuntimeEventV1) => void) => Disposer
   readonly autoDispatchDecisionApply?: boolean
   readonly clock?: () => IsoTimestamp
+  readonly pollIntervalMs?: number
+  readonly restartReconcileOptions?: RestartReconcileOptions
+  /**
+   * Explicit opt-in for isolated standalone tests running without `conductableRecoveryGateV1`
+   * (ADR-0012 §2). Defaults to `false` (fail closed when gate is absent).
+   */
+  readonly allowStandaloneWithoutGate?: boolean
+  /** Optional Stage 5 reporter handle invoked around the initial reconciliation + outbox drain pass. */
+  readonly recoveryReporter?: CoordinationRecoveryReporter
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -81,22 +100,41 @@ function resolveDecisionDbPath(taskDbPath: string, override?: string): string {
 
 /** Activates `@conductable/coordination` inside a Cordis host and registers cleanup on dispose. */
 export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
-  const dbPath = resolveCoordinationDbPath(ctx, config?.dbPath)
-  const db = openCoordinationDb(dbPath, config?.journalMode ?? 'WAL')
+  const stage1 = registerCoordinationStage1Owner(ctx, Boolean(config?.recoveryReporter))
+  let db: ReturnType<typeof openCoordinationDb> | undefined
   let decisionRepo: SqliteDecisionRepository | undefined
   try {
+    const dbPath = resolveCoordinationDbPath(ctx, config?.dbPath)
+    db = openCoordinationDb(dbPath, config?.journalMode ?? 'WAL')
     const decisionDbPath = resolveDecisionDbPath(dbPath, config?.decisionDbPath)
     decisionRepo = new SqliteDecisionRepository({ dbPath: decisionDbPath })
-    const decisionService = createDecisionService({
-      repository: decisionRepo,
+  } catch (err) {
+    stage1.completeStage1Failed(err)
+    decisionRepo?.close()
+    db?.close()
+    throw err
+  }
+  stage1.completeStage1Ready()
+
+  const activeDb = db
+  const activeDecisionRepo = decisionRepo
+  const disposers: Array<() => void> = []
+  let decisionService: ReturnType<typeof createDecisionService> | undefined
+  let runtime: CoordinationRuntime | undefined
+  let stage5Started = false
+  let decisionDispatchAllowed = false
+  try {
+    decisionService = createDecisionService({
+      repository: activeDecisionRepo,
       ...(config?.verifyNativeRequest ? { verifyNativeRequest: config.verifyNativeRequest } : {}),
       ...(config?.resolveSessionClient ? { resolveSessionClient: config.resolveSessionClient } : {}),
       ...(config?.clock ? { clock: config.clock } : {}),
     })
 
     let publishEvents: ((events: Parameters<CoordinationRuntime['publishEvents']>[0]) => void) | undefined
-    const repository = new CoordinationRepository(db, (events) => publishEvents?.(events))
-    const runtime = createCoordinationRuntime({
+    const repository = new CoordinationRepository(activeDb, (events) => publishEvents?.(events))
+    const restoredLeaseIds = repository.listExecutionLeaseIds()
+    runtime = createCoordinationRuntime({
       repository,
       decisionService,
       ...(config?.standaloneOwnerId ? { standaloneOwnerId: config.standaloneOwnerId } : {}),
@@ -108,6 +146,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       ...(config?.autoDispatchDecisionApply !== undefined
         ? { autoDispatchDecisionApply: config.autoDispatchDecisionApply }
         : {}),
+      isDecisionDispatchAllowed: () => decisionDispatchAllowed,
     })
     publishEvents = runtime.publishEvents
 
@@ -118,7 +157,6 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
     }
     services.provide?.(COORDINATION_SERVICE_KEY, runtime.registry)
 
-    const disposers: Array<() => void> = []
     const orgRegistry = services[ORGANIZATION_SERVICE_KEY]
     if (orgRegistry) {
       disposers.push(orgRegistry.register('policy', runtime.terminalFencePolicy))
@@ -128,20 +166,69 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       disposers.push(accessService.register('view', runtime.viewProvider))
     }
 
-    const repoToClose = decisionRepo
+    const stage5 = startCoordinationStage5Gate({
+      ctx,
+      runtime,
+      stage1,
+      restoredLeaseIds,
+      ...(config?.recoveryReporter ? { recoveryReporter: config.recoveryReporter } : {}),
+      ...(config?.allowStandaloneWithoutGate !== undefined
+        ? { allowStandaloneWithoutGate: config.allowStandaloneWithoutGate }
+        : {}),
+      ...(config?.pollIntervalMs !== undefined ? { pollIntervalMs: config.pollIntervalMs } : {}),
+      ...(config?.restartReconcileOptions
+        ? { restartReconcileOptions: config.restartReconcileOptions }
+        : {}),
+      onOutboxReady: () => {
+        decisionDispatchAllowed = true
+      },
+    })
+    stage5Started = true
+
+    const activeRuntime = runtime
+    const activeDecisionService = decisionService
     ctx.effect(() => () => {
       for (const dispose of disposers) dispose()
-      runtime.dispose()
-      decisionService.dispose()
-      repoToClose.close()
-      db.close()
+      const finalize = () => {
+        activeRuntime.dispose()
+        activeDecisionService.dispose()
+        activeDecisionRepo.close()
+        activeDb.close()
+      }
+      const pending = stage5.dispose()
+      if (pending) return pending.then(finalize)
+      finalize()
+      return undefined
     })
   } catch (err) {
-    decisionRepo?.close()
-    db.close()
+    if (!stage5Started && stage1.earlyStage5Reporter) {
+      try {
+        stage1.earlyStage5Reporter.startOutbox()
+        stage1.earlyStage5Reporter.completeOutbox('failed', {
+          error: err instanceof Error ? err.name : 'unknown',
+        })
+      } catch {
+        // Ignore gate errors while propagating plugin setup failure.
+      }
+    }
+    for (const dispose of disposers) {
+      try {
+        dispose()
+      } catch {
+        // Best-effort cleanup on partial activation failure.
+      }
+    }
+    runtime?.dispose()
+    decisionService?.dispose()
+    activeDecisionRepo.close()
+    activeDb.close()
     throw err
   }
 }
+
+export {
+  type CoordinationRecoveryReporter,
+} from './public/recovery-gate.js'
 
 export {
   CoordinationError,
