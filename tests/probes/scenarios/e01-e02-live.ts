@@ -3,19 +3,31 @@
  *
  * Strictly uses designated isolated test homes (`CONDUCTABLE_TEST_DSH_HOME` read-only `.credentials.yaml`
  * copy into `artifacts/tmp/`, `CONDUCTABLE_TEST_CODEX_HOME` with `#132` allowlisted env, and
- * `CONDUCTABLE_TEST_CLAUDE_HOME` via `configDir`), with zero fixed sleeps and per-attempt reporting.
+ * `CONDUCTABLE_TEST_CLAUDE_HOME` via `configDir`), with zero fixed sleeps, correlated turn-outcome
+ * validation, shared `@conductable/session` registry + SQLite retention, full forward+reverse E02
+ * messaging rings, and per-attempt reporting.
  */
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   asRequestId,
+  conductableError,
+  nowIsoTimestamp,
+  type CommandReceiptV1,
+  type RequestId,
   type ResultV1,
 } from '../../../packages/api-v1/src/common/index.js'
 import type { InboxEntryV1 } from '../../../packages/api-v1/src/messaging/index.js'
 import {
+  asNativeSessionId,
   asProviderInstanceId,
+  makeSessionRef,
   type ResolvedToolAttachmentV1,
   type RuntimeEventV1,
+  type RuntimeProviderV1,
+  type SessionId,
+  type SessionObservation,
+  type SessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
 import { DEFAULT_PERSONAL_SCOPE_ID } from '../../../packages/organization/src/index.js'
 import { createClaudeProvider } from '../../../packages/provider-claude/src/index.js'
@@ -25,7 +37,7 @@ import {
 } from '../../../packages/provider-codex/src/index.js'
 import {
   InMemoryOwnerSecretStore,
-  InMemorySessionRepository,
+  SqliteSessionRepository,
   createAccessService,
   createSessionRegistry,
 } from '../../../packages/session/src/index.js'
@@ -72,30 +84,143 @@ export interface LiveScenarioRunResult {
   readonly attempts: readonly LiveAttemptRecord[]
 }
 
+/** Validation summary for E02 forward + reverse ring hops (ADR-0008). */
+export interface E02RingValidation {
+  readonly ok: boolean
+  readonly forwardSends: number
+  readonly forwardReplies: number
+  readonly reverseSends: number
+  readonly reverseReplies: number
+  readonly distinctHarnessSenders: number
+  readonly allHopsReachedProcessed: boolean
+  readonly reasons: readonly string[]
+}
+
+const EXPECTED_FORWARD_EDGES: readonly (readonly ['dsh' | 'codex' | 'claude', 'dsh' | 'codex' | 'claude'])[] = [
+  ['dsh', 'codex'],
+  ['codex', 'claude'],
+  ['claude', 'dsh'],
+]
+
+const EXPECTED_REVERSE_EDGES: readonly (readonly ['dsh' | 'codex' | 'claude', 'dsh' | 'codex' | 'claude'])[] = [
+  ['dsh', 'claude'],
+  ['claude', 'codex'],
+  ['codex', 'dsh'],
+]
+
 function makeScratchDir(prefix: string): string {
   const base = join(REPO_ROOT, 'artifacts', 'tmp')
   mkdirSync(base, { recursive: true })
   return mkdtempSync(join(base, `${prefix}-`))
 }
 
-function waitForProviderEvent(
+/**
+ * Awaits a correlated `command.settled` event for `(sessionId, requestId)` and rejects any
+ * non-completed settlement (`failed`, `in-doubt`, etc.) or non-completed `turn.completed`
+ * (`failed`, `interrupted`, `unknown`) on the same session. Unrelated `requestId`s are ignored.
+ */
+export function awaitSuccessfulSessionTurn(
   subscribe: (cb: (ev: RuntimeEventV1) => void) => () => void,
-  match: (ev: RuntimeEventV1) => boolean,
-  label: string,
-  timeoutMs = 120_000,
-): Promise<RuntimeEventV1> {
+  params: {
+    readonly sessionId: SessionId
+    readonly requestId: RequestId
+    readonly label: string
+    readonly timeoutMs?: number
+  },
+): Promise<{ readonly requestId: RequestId; readonly outcome: 'completed' }> {
+  const timeoutMs = params.timeoutMs ?? 120_000
   return new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
       dispose()
-      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`))
+      rejectPromise(new Error(`Timed out after ${timeoutMs}ms waiting for ${params.label}`))
     }, timeoutMs)
     const dispose = subscribe((ev) => {
-      if (!match(ev)) return
-      clearTimeout(timer)
-      dispose()
-      resolvePromise(ev)
+      if (ev.kind === 'command.settled') {
+        if (ev.requestId !== params.requestId) return
+        clearTimeout(timer)
+        dispose()
+        if (ev.outcome !== 'completed') {
+          rejectPromise(
+            new Error(
+              `${params.label} settled with non-completed outcome=${ev.outcome}${ev.error ? ` (${ev.error.code})` : ''}`,
+            ),
+          )
+          return
+        }
+        resolvePromise({ requestId: ev.requestId, outcome: 'completed' })
+        return
+      }
+      if (ev.kind === 'turn.completed' && ev.sessionRef.id === params.sessionId && ev.outcome !== 'completed') {
+        clearTimeout(timer)
+        dispose()
+        rejectPromise(new Error(`${params.label} turn completed with non-completed outcome=${ev.outcome}`))
+      }
     })
   })
+}
+
+function isProcessedHop(h: RingHopRecord): boolean {
+  return (
+    h.observedStates.length === 3 &&
+    h.observedStates[0] === 'accepted' &&
+    h.observedStates[1] === 'delivered' &&
+    h.observedStates[2] === 'processed'
+  )
+}
+
+/**
+ * Validates that E02 exercised BOTH forward and reverse rings (6 direct sends + 6 linked replies =
+ * 12 hops) with exact parent linkage and `accepted -> delivered -> processed` lifecycle states.
+ */
+export function evaluateE02RingHops(hops: readonly RingHopRecord[]): E02RingValidation {
+  const reasons: string[] = []
+  const forwardSends = hops.filter((h) => h.direction === 'forward' && h.kind === 'send')
+  const forwardReplies = hops.filter((h) => h.direction === 'forward' && h.kind === 'reply')
+  const reverseSends = hops.filter((h) => h.direction === 'reverse' && h.kind === 'send')
+  const reverseReplies = hops.filter((h) => h.direction === 'reverse' && h.kind === 'reply')
+  const distinctHarnessSenders = new Set(hops.map((h) => h.from)).size
+  const allHopsReachedProcessed = hops.length > 0 && hops.every(isProcessedHop)
+
+  const checkDirection = (
+    dir: 'forward' | 'reverse',
+    edges: readonly (readonly ['dsh' | 'codex' | 'claude', 'dsh' | 'codex' | 'claude'])[],
+    sends: readonly RingHopRecord[],
+    replies: readonly RingHopRecord[],
+  ) => {
+    for (const [from, to] of edges) {
+      const send = sends.find((h) => h.from === from && h.to === to && h.replyTo === null)
+      if (!send) {
+        reasons.push(`missing ${dir} send ${from}->${to}`)
+        continue
+      }
+      if (!isProcessedHop(send)) {
+        reasons.push(`${dir} send ${from}->${to} did not reach accepted->delivered->processed`)
+      }
+      const reply = replies.find((h) => h.from === to && h.to === from && h.replyTo === send.messageId)
+      if (!reply) {
+        reasons.push(`missing ${dir} linked reply ${to}->${from} for ${send.messageId}`)
+      } else if (!isProcessedHop(reply)) {
+        reasons.push(`${dir} reply ${to}->${from} did not reach accepted->delivered->processed`)
+      }
+    }
+  }
+
+  checkDirection('forward', EXPECTED_FORWARD_EDGES, forwardSends, forwardReplies)
+  checkDirection('reverse', EXPECTED_REVERSE_EDGES, reverseSends, reverseReplies)
+  if (distinctHarnessSenders !== 3) {
+    reasons.push(`expected 3 distinct harness senders, got ${distinctHarnessSenders}`)
+  }
+
+  return {
+    ok: reasons.length === 0,
+    forwardSends: forwardSends.length,
+    forwardReplies: forwardReplies.length,
+    reverseSends: reverseSends.length,
+    reverseReplies: reverseReplies.length,
+    distinctHarnessSenders,
+    allHopsReachedProcessed,
+    reasons,
+  }
 }
 
 async function recordAttempt<T>(
@@ -151,6 +276,115 @@ function resolveThreeHomes(
     return { ok: false, reasons }
   }
   return { ok: true, dshHome, codexHome, claudeHome }
+}
+
+/**
+ * Adapts a live isolated DSH host session (`createRealDshLiveSession`) into a `RuntimeProviderV1`
+ * so DSH, Codex, and Claude all run through one shared `@conductable/session` registry in E01.
+ */
+function createDshLiveRegistryAdapter(
+  providerInstanceId: ReturnType<typeof asProviderInstanceId>,
+  dshVersion: string,
+  dshSession: LiveHarnessSession,
+): RuntimeProviderV1 {
+  const listeners = new Set<(ev: RuntimeEventV1) => void>()
+  const sessionRef: SessionRef = makeSessionRef(providerInstanceId, asNativeSessionId(dshSession.nativeId))
+  let seq = 0
+  let created = false
+
+  const emit = (partial: Record<string, unknown>) => {
+    seq += 1
+    const ev = {
+      providerInstanceId,
+      generation: 1,
+      sequence: seq,
+      occurredAt: nowIsoTimestamp(),
+      source: 'native-event',
+      confidence: 'authoritative',
+      ...partial,
+    } as unknown as RuntimeEventV1
+    for (const cb of Array.from(listeners)) cb(ev)
+  }
+
+  const observation = (): SessionObservation => ({
+    ref: sessionRef,
+    ownership: 'managed',
+    lifecycle: 'live',
+    nativeState: 'created',
+    activity: 'idle',
+    connectivity: 'connected',
+    title: 'E01 Live DSH Session',
+    pendingRequests: [],
+    observedAt: nowIsoTimestamp(),
+    source: 'snapshot',
+    confidence: 'authoritative',
+    generation: 1,
+  })
+
+  return {
+    describe: () => ({
+      id: providerInstanceId,
+      harness: 'dsh',
+      displayName: 'E01 Live DSH Provider',
+      version: dshVersion,
+      runtimeVersion: dshVersion,
+      supportedCapabilities: ['session.discover', 'session.create', 'session.send'],
+    }),
+    capabilities: async () => ({
+      providerInstanceId,
+      generation: 1,
+      observedAt: nowIsoTimestamp(),
+      capabilities: {
+        'session.discover': { supported: true, available: true, authorized: true },
+        'session.create': { supported: true, available: true, authorized: true },
+        'session.send': { supported: true, available: true, authorized: true },
+      },
+    }),
+    discover: async () => ({ items: created ? [observation()] : [] }),
+    snapshot: async (ref) => {
+      if (ref.id !== sessionRef.id) throw conductableError('NOT_FOUND', `Unknown DSH session ${ref.id}`)
+      return observation()
+    },
+    create: async (input) => {
+      created = true
+      emit({ kind: 'session.observed', sessionRef, observation: observation() })
+      return {
+        requestId: input.requestId,
+        status: 'accepted',
+        data: { sessionRef, nativeState: 'created' },
+      }
+    },
+    execute: async (ref, command): Promise<CommandReceiptV1> => {
+      if (ref.id !== sessionRef.id) {
+        return { requestId: command.requestId, status: 'rejected', error: conductableError('NOT_FOUND', 'Unknown session') }
+      }
+      if (command.kind !== 'send') {
+        return { requestId: command.requestId, status: 'rejected', error: conductableError('UNSUPPORTED', `Unsupported ${command.kind}`) }
+      }
+      void dshSession
+        .runPrompt(command.content, command.requestId)
+        .then(() => {
+          emit({ kind: 'turn.completed', sessionRef, outcome: 'completed' })
+          emit({ kind: 'command.settled', sessionRef, requestId: command.requestId, outcome: 'completed' })
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err)
+          emit({ kind: 'turn.completed', sessionRef, outcome: 'failed' })
+          emit({
+            kind: 'command.settled',
+            sessionRef,
+            requestId: command.requestId,
+            outcome: 'failed',
+            error: conductableError('UNAVAILABLE', msg),
+          })
+        })
+      return { requestId: command.requestId, status: 'accepted' }
+    },
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
 }
 
 /** Creates a live Codex session strictly using `#132`'s allowlisted child env (`buildIsolatedCodexEnv`). */
@@ -217,11 +451,11 @@ async function createAllowlistedCodexLiveSession(params: {
     modelId: reportedModelId,
     async runPrompt(prompt: string, requestId: string): Promise<void> {
       const reqId = asRequestId(requestId)
-      const done = waitForProviderEvent(
-        (cb) => provider.subscribe(cb),
-        (ev) => ev.kind === 'turn.completed' && ev.sessionRef.id === ref.id,
-        `codex:${requestId}`,
-      )
+      const done = awaitSuccessfulSessionTurn((cb) => provider.subscribe(cb), {
+        sessionId: ref.id,
+        requestId: reqId,
+        label: `codex:${requestId}`,
+      })
       const receipt = await provider.execute(
         ref,
         { kind: 'send', requestId: reqId, content: prompt },
@@ -240,8 +474,9 @@ async function createAllowlistedCodexLiveSession(params: {
 }
 
 /**
- * Live-tier E01 (R01): Provider install, reload, and uninstall isolation without stopping other
- * owners' sessions, using real DSH, real Codex (allowlisted env), and real Claude.
+ * Live-tier E01 (R01): Provider install, uninstall, and reload isolation without stopping other
+ * owners' sessions or losing persisted session data, with all three real providers (DSH, Codex,
+ * Claude) registered on one shared `@conductable/session` registry + SQLite repository.
  */
 export async function runLiveE01(options?: {
   readonly env?: NodeJS.ProcessEnv
@@ -254,14 +489,19 @@ export async function runLiveE01(options?: {
   const attempts: LiveAttemptRecord[] = []
 
   const expected = {
+    allThreeProvidersInSharedRegistry: true,
     dshSessionCreated: true,
     codexSessionCreated: true,
     claudeSessionCreated: true,
     claudeUnavailableAfterUninstall: true,
+    claudeSession1RetainedAfterUninstall: true,
     dshAndCodexCompletedDuringClaudeUninstall: true,
     claudeAvailableAfterReload: true,
-    claudeReloadedTurnCompleted: true,
+    claudeSession1RetainedAfterReload: true,
+    claudeSession1HistoryRetainedAfterReload: true,
+    claudeSession1ResumedAfterReload: true,
     codexUnavailableAfterUninstall: true,
+    codexSessionRetainedAfterUninstall: true,
     dshAndClaudeCompletedDuringCodexUninstall: true,
     otherOwnersUnaffected: true,
     liveProvidersCompleted: 3,
@@ -289,11 +529,9 @@ export async function runLiveE01(options?: {
 
   const scratch = makeScratchDir('e01-live')
   const codexWorkspace = join(scratch, 'codex-ws')
-  const claudeWorkspace1 = join(scratch, 'claude-ws-1')
-  const claudeWorkspace2 = join(scratch, 'claude-ws-2')
+  const claudeWorkspace = join(scratch, 'claude-ws')
   mkdirSync(codexWorkspace, { recursive: true })
-  mkdirSync(claudeWorkspace1, { recursive: true })
-  mkdirSync(claudeWorkspace2, { recursive: true })
+  mkdirSync(claudeWorkspace, { recursive: true })
 
   const trace: Record<string, unknown>[] = []
   const logs: string[] = []
@@ -308,7 +546,8 @@ export async function runLiveE01(options?: {
   })
   const ownerSecretStore = new InMemoryOwnerSecretStore()
   const access = createAccessService({ ownerSecretStore })
-  const sessionReg = createSessionRegistry({ repository: new InMemorySessionRepository() })
+  const sessionRepo = new SqliteSessionRepository({ dbPath: join(scratch, 'e01-sessions.sqlite') })
+  const sessionReg = createSessionRegistry({ repository: sessionRepo })
   const disposeView = access.register('view', {
     kind: 'session',
     open: (principal) => sessionReg.openView(principal),
@@ -318,7 +557,21 @@ export async function runLiveE01(options?: {
     'e01 owner auth',
   )
 
+  const sendAndAwaitCompleted = async (sessionId: SessionId, requestIdStr: string, content: string) => {
+    const reqId = asRequestId(requestIdStr)
+    const settled = awaitSuccessfulSessionTurn(
+      (cb) => owner.session.subscribe({ sessionId, kinds: ['command.settled', 'turn.completed'] }, cb),
+      { sessionId, requestId: reqId, label: requestIdStr },
+    )
+    unwrapOk(
+      await owner.session.command('send', { sessionId, requestId: reqId, content }),
+      `${requestIdStr} send`,
+    )
+    await settled
+  }
+
   let dshSession: LiveHarnessSession | null = null
+  let disposeDshReg: (() => void) | null = null
   let codexProvider: CodexRuntimeProvider | null = null
   let disposeCodexReg: (() => void) | null = null
   let claudeProvider1: ReturnType<typeof createClaudeProvider> | null = null
@@ -327,12 +580,20 @@ export async function runLiveE01(options?: {
   let disposeClaudeReg2: (() => void) | null = null
 
   try {
-    // 1. Install all three real providers and create initial live sessions.
-    dshSession = await recordAttempt(attempts, 'dsh-boot-create', 'dsh', 'e01-dsh-create', () =>
+    // 1. Install all three real providers into ONE shared @conductable/session registry.
+    dshSession = await recordAttempt(attempts, 'dsh-boot', 'dsh', 'e01-dsh-boot', () =>
       createRealDshLiveSession({ env: ringEnv, homeDir: homes.dshHome }),
     )
+    const dshId = asProviderInstanceId('dsh:e01-live')
+    const dshAdapter = createDshLiveRegistryAdapter(dshId, preflight.versions['dsh'] ?? '0.4.1-alpha.1', dshSession)
+    disposeDshReg = sessionReg.register('provider', {
+      id: dshId,
+      apiRange: '^1.0.0',
+      capabilities: dshAdapter.describe().supportedCapabilities,
+      implementation: dshAdapter,
+    })
+    await sessionReg.reconcileProvider(dshId)
     models.push({ provider: 'dsh', modelId: dshSession.modelId, kind: 'real' })
-    trace.push({ step: 'install', harness: 'dsh', nativeId: dshSession.nativeId, modelId: dshSession.modelId })
 
     let codexModelId: string | null = null
     const codexEnv = buildIsolatedCodexEnv(homes.codexHome, sourceEnv)
@@ -362,7 +623,7 @@ export async function runLiveE01(options?: {
     claudeProvider1 = createClaudeProvider({
       providerInstanceId: claudeId,
       configDir: homes.claudeHome,
-      defaultWorkspace: { rootPath: claudeWorkspace1 },
+      defaultWorkspace: { rootPath: claudeWorkspace },
       model: DEFAULT_CLAUDE_MODEL,
       settingSources: ['user', 'project'],
       permissionMode: 'default',
@@ -374,6 +635,18 @@ export async function runLiveE01(options?: {
       implementation: claudeProvider1,
     })
     await sessionReg.reconcileProvider(claudeId)
+
+    const dshCreated = await recordAttempt(attempts, 'dsh-create', 'dsh', 'e01-dsh-create', async () =>
+      unwrapOk(
+        await owner.session.command('create', {
+          providerInstanceId: dshId,
+          requestId: asRequestId('e01-dsh-create'),
+          title: 'E01 Live DSH Session',
+        }),
+        'e01 dsh create',
+      ),
+    )
+    const dshSessionId = dshCreated.sessionId!
 
     const codexCreated = await recordAttempt(attempts, 'codex-create', 'codex', 'e01-codex-create', async () =>
       unwrapOk(
@@ -389,62 +662,46 @@ export async function runLiveE01(options?: {
     const codexSessionId = codexCreated.sessionId!
     if (!codexModelId) throw new Error('Codex app-server did not report modelId on create')
     models.push({ provider: 'codex', modelId: codexModelId, kind: 'real' })
-    trace.push({ step: 'install', harness: 'codex', sessionId: codexSessionId, modelId: codexModelId })
 
-    const claudeCreated1 = await recordAttempt(attempts, 'claude-create-1', 'claude', 'e01-claude-create-1', async () =>
+    const claudeCreated = await recordAttempt(attempts, 'claude-create', 'claude', 'e01-claude-create', async () =>
       unwrapOk(
         await owner.session.command('create', {
           providerInstanceId: claudeId,
-          requestId: asRequestId('e01-claude-create-1'),
-          workspace: { rootPath: claudeWorkspace1 },
-          title: 'E01 Live Claude Session 1',
+          requestId: asRequestId('e01-claude-create'),
+          workspace: { rootPath: claudeWorkspace },
+          title: 'E01 Live Claude Session',
         }),
-        'e01 claude create 1',
+        'e01 claude create',
       ),
     )
-    const claudeSessionId1 = claudeCreated1.sessionId!
+    const claudeSessionId = claudeCreated.sessionId!
     models.push({ provider: 'claude', modelId: DEFAULT_CLAUDE_MODEL, kind: 'real' })
-    trace.push({ step: 'install', harness: 'claude', sessionId: claudeSessionId1, modelId: DEFAULT_CLAUDE_MODEL })
 
-    // Initial real turn on all three owners.
+    const listedAll = unwrapOk(await owner.session.query('list', {}), 'e01 list all')
+    const allThreeProvidersInSharedRegistry =
+      listedAll.items.some((s) => s.ref.id === dshSessionId) &&
+      listedAll.items.some((s) => s.ref.id === codexSessionId) &&
+      listedAll.items.some((s) => s.ref.id === claudeSessionId)
+    trace.push({ step: 'install-all', allThreeProvidersInSharedRegistry, total: listedAll.items.length })
+
+    // Initial correlated real turns on all three owners through the shared registry.
     await recordAttempt(attempts, 'dsh-init-turn', 'dsh', 'e01-dsh-init', () =>
-      dshSession!.runPrompt('Reply with E01-DSH-INIT only.', 'e01-dsh-init'),
+      sendAndAwaitCompleted(dshSessionId, 'e01-dsh-init', 'Reply with E01-DSH-INIT only.'),
     )
-    await recordAttempt(attempts, 'codex-init-turn', 'codex', 'e01-codex-init', async () => {
-      const done = waitForProviderEvent(
-        (cb) => codexProvider!.subscribe(cb),
-        (ev) => ev.kind === 'turn.completed' && ev.sessionRef.id === codexSessionId,
-        'e01-codex-init',
-      )
-      unwrapOk(
-        await owner.session.command('send', {
-          sessionId: codexSessionId,
-          requestId: asRequestId('e01-codex-init'),
-          content: 'Reply with E01-CODEX-INIT only.',
-        }),
-        'e01 codex init send',
-      )
-      await done
-    })
-    await recordAttempt(attempts, 'claude-init-turn', 'claude', 'e01-claude-init', async () => {
-      const reqId = asRequestId('e01-claude-init')
-      const settled = waitForProviderEvent(
-        (cb) => claudeProvider1!.subscribe(cb),
-        (ev) => ev.kind === 'command.settled' && ev.sessionRef?.id === claudeSessionId1,
-        'e01-claude-init',
-      )
-      unwrapOk(
-        await owner.session.command('send', {
-          sessionId: claudeSessionId1,
-          requestId: reqId,
-          content: 'Reply with E01-CLAUDE-INIT only.',
-        }),
-        'e01 claude init send',
-      )
-      await settled
-    })
+    await recordAttempt(attempts, 'codex-init-turn', 'codex', 'e01-codex-init', () =>
+      sendAndAwaitCompleted(codexSessionId, 'e01-codex-init', 'Reply with E01-CODEX-INIT only.'),
+    )
+    await recordAttempt(attempts, 'claude-init-turn', 'claude', 'e01-claude-init', () =>
+      sendAndAwaitCompleted(claudeSessionId, 'e01-claude-init', 'Reply with E01-CLAUDE-INIT only.'),
+    )
 
-    // 2. Uninstall Claude while DSH and Codex stay live and continue executing turns.
+    const claudeHistoryBeforeUninstall = unwrapOk(
+      await owner.session.query('history', { sessionId: claudeSessionId }),
+      'claude history before uninstall',
+    )
+
+    // 2. Uninstall Claude: verify Claude capabilities unavailable, original Claude session retained,
+    //    and DSH + Codex continue executing correlated turns without interruption.
     disposeClaudeReg1?.()
     disposeClaudeReg1 = null
     claudeProvider1.dispose()
@@ -452,39 +709,34 @@ export async function runLiveE01(options?: {
 
     const claudeCapsAfterUninstall = await owner.session.query('capabilities', { providerInstanceId: claudeId })
     const claudeUnavailableAfterUninstall = !claudeCapsAfterUninstall.ok
-    trace.push({ step: 'uninstall-claude', claudeUnavailableAfterUninstall })
+    const claudeGetAfterUninstall = await owner.session.query('get', { sessionId: claudeSessionId })
+    const claudeSession1RetainedAfterUninstall =
+      claudeGetAfterUninstall.ok && claudeGetAfterUninstall.value.ref.id === claudeSessionId
+    trace.push({
+      step: 'uninstall-claude',
+      claudeUnavailableAfterUninstall,
+      claudeSession1RetainedAfterUninstall,
+    })
 
     await recordAttempt(attempts, 'dsh-during-claude-uninstall', 'dsh', 'e01-dsh-after-claude-uninstall', () =>
-      dshSession!.runPrompt('Reply with E01-DSH-LIVE only.', 'e01-dsh-after-claude-uninstall'),
+      sendAndAwaitCompleted(dshSessionId, 'e01-dsh-after-claude-uninstall', 'Reply with E01-DSH-LIVE only.'),
     )
-    await recordAttempt(attempts, 'codex-during-claude-uninstall', 'codex', 'e01-codex-after-claude-uninstall', async () => {
-      const done = waitForProviderEvent(
-        (cb) => codexProvider!.subscribe(cb),
-        (ev) => ev.kind === 'turn.completed' && ev.sessionRef.id === codexSessionId,
-        'e01-codex-after-claude-uninstall',
-      )
-      unwrapOk(
-        await owner.session.command('send', {
-          sessionId: codexSessionId,
-          requestId: asRequestId('e01-codex-after-claude-uninstall'),
-          content: 'Reply with E01-CODEX-LIVE only.',
-        }),
-        'e01 codex send after claude uninstall',
-      )
-      await done
-    })
-    const codexObsAfterClaudeUninstall = unwrapOk(
-      await owner.session.query('get', { sessionId: codexSessionId }),
-      'codex get after claude uninstall',
+    await recordAttempt(attempts, 'codex-during-claude-uninstall', 'codex', 'e01-codex-after-claude-uninstall', () =>
+      sendAndAwaitCompleted(codexSessionId, 'e01-codex-after-claude-uninstall', 'Reply with E01-CODEX-LIVE only.'),
     )
+    const dshObs1 = unwrapOk(await owner.session.query('get', { sessionId: dshSessionId }), 'dsh get 1')
+    const codexObs1 = unwrapOk(await owner.session.query('get', { sessionId: codexSessionId }), 'codex get 1')
     const dshAndCodexCompletedDuringClaudeUninstall =
-      codexObsAfterClaudeUninstall.ownership === 'managed' && codexObsAfterClaudeUninstall.lifecycle === 'live'
+      dshObs1.ownership === 'managed' &&
+      dshObs1.lifecycle === 'live' &&
+      codexObs1.ownership === 'managed' &&
+      codexObs1.lifecycle === 'live'
 
-    // 3. Reload Claude provider and complete a real turn without affecting DSH or Codex.
+    // 3. Reload Claude on the SAME workspace: verify original session + history retained & resumed.
     claudeProvider2 = createClaudeProvider({
       providerInstanceId: claudeId,
       configDir: homes.claudeHome,
-      defaultWorkspace: { rootPath: claudeWorkspace2 },
+      defaultWorkspace: { rootPath: claudeWorkspace },
       model: DEFAULT_CLAUDE_MODEL,
       settingSources: ['user', 'project'],
       permissionMode: 'default',
@@ -496,41 +748,37 @@ export async function runLiveE01(options?: {
       implementation: claudeProvider2,
     })
     await sessionReg.reconcileProvider(claudeId)
+
     const claudeCapsAfterReload = await owner.session.query('capabilities', { providerInstanceId: claudeId })
     const claudeAvailableAfterReload = claudeCapsAfterReload.ok
-
-    const claudeCreated2 = await recordAttempt(attempts, 'claude-reload-create', 'claude', 'e01-claude-create-2', async () =>
-      unwrapOk(
-        await owner.session.command('create', {
-          providerInstanceId: claudeId,
-          requestId: asRequestId('e01-claude-create-2'),
-          workspace: { rootPath: claudeWorkspace2 },
-          title: 'E01 Live Claude Session Reloaded',
-        }),
-        'e01 claude reload create',
-      ),
+    const claudeGetAfterReload = await owner.session.query('get', { sessionId: claudeSessionId })
+    const claudeSession1RetainedAfterReload =
+      claudeGetAfterReload.ok &&
+      claudeGetAfterReload.value.ref.id === claudeSessionId &&
+      claudeGetAfterReload.value.ownership === 'managed'
+    const claudeHistoryAfterReload = unwrapOk(
+      await owner.session.query('history', { sessionId: claudeSessionId }),
+      'claude history after reload',
     )
-    const claudeSessionId2 = claudeCreated2.sessionId!
-    await recordAttempt(attempts, 'claude-reload-turn', 'claude', 'e01-claude-reload-send', async () => {
-      const reqId = asRequestId('e01-claude-reload-send')
-      const settled = waitForProviderEvent(
-        (cb) => claudeProvider2!.subscribe(cb),
-        (ev) => ev.kind === 'command.settled' && ev.sessionRef?.id === claudeSessionId2,
-        'e01-claude-reload-send',
-      )
-      unwrapOk(
-        await owner.session.command('send', {
-          sessionId: claudeSessionId2,
-          requestId: reqId,
-          content: 'Reply with E01-CLAUDE-RELOADED only.',
-        }),
-        'e01 claude reload send',
-      )
-      await settled
-    })
-    trace.push({ step: 'reload-claude', claudeAvailableAfterReload, claudeSessionId2 })
+    const claudeSession1HistoryRetainedAfterReload =
+      claudeHistoryBeforeUninstall.items.length > 0 &&
+      claudeHistoryAfterReload.items.length >= claudeHistoryBeforeUninstall.items.length
 
-    // 4. Uninstall Codex while DSH and reloaded Claude stay live and continue executing turns.
+    await recordAttempt(attempts, 'claude-resume-after-reload', 'claude', 'e01-claude-reload-send', () =>
+      sendAndAwaitCompleted(claudeSessionId, 'e01-claude-reload-send', 'Reply with E01-CLAUDE-RELOADED only.'),
+    )
+    const claudeSession1ResumedAfterReload = true
+    trace.push({
+      step: 'reload-claude',
+      claudeAvailableAfterReload,
+      claudeSession1RetainedAfterReload,
+      claudeSession1HistoryRetainedAfterReload,
+      historyBefore: claudeHistoryBeforeUninstall.items.length,
+      historyAfter: claudeHistoryAfterReload.items.length,
+    })
+
+    // 4. Uninstall Codex: verify Codex capabilities unavailable, Codex session retained,
+    //    and DSH + reloaded original Claude session continue executing correlated turns.
     disposeCodexReg?.()
     disposeCodexReg = null
     await codexProvider.dispose()
@@ -538,44 +786,43 @@ export async function runLiveE01(options?: {
 
     const codexCapsAfterUninstall = await owner.session.query('capabilities', { providerInstanceId: codexId })
     const codexUnavailableAfterUninstall = !codexCapsAfterUninstall.ok
-    trace.push({ step: 'uninstall-codex', codexUnavailableAfterUninstall })
+    const codexGetAfterUninstall = await owner.session.query('get', { sessionId: codexSessionId })
+    const codexSessionRetainedAfterUninstall =
+      codexGetAfterUninstall.ok && codexGetAfterUninstall.value.ref.id === codexSessionId
+    trace.push({
+      step: 'uninstall-codex',
+      codexUnavailableAfterUninstall,
+      codexSessionRetainedAfterUninstall,
+    })
 
     await recordAttempt(attempts, 'dsh-during-codex-uninstall', 'dsh', 'e01-dsh-after-codex-uninstall', () =>
-      dshSession!.runPrompt('Reply with E01-DSH-FINAL only.', 'e01-dsh-after-codex-uninstall'),
+      sendAndAwaitCompleted(dshSessionId, 'e01-dsh-after-codex-uninstall', 'Reply with E01-DSH-FINAL only.'),
     )
-    await recordAttempt(attempts, 'claude-during-codex-uninstall', 'claude', 'e01-claude-after-codex-uninstall', async () => {
-      const reqId = asRequestId('e01-claude-after-codex-uninstall')
-      const settled = waitForProviderEvent(
-        (cb) => claudeProvider2!.subscribe(cb),
-        (ev) => ev.kind === 'command.settled' && ev.sessionRef?.id === claudeSessionId2,
-        'e01-claude-after-codex-uninstall',
-      )
-      unwrapOk(
-        await owner.session.command('send', {
-          sessionId: claudeSessionId2,
-          requestId: reqId,
-          content: 'Reply with E01-CLAUDE-FINAL only.',
-        }),
-        'e01 claude send after codex uninstall',
-      )
-      await settled
-    })
-    const claudeObsAfterCodexUninstall = unwrapOk(
-      await owner.session.query('get', { sessionId: claudeSessionId2 }),
-      'claude get after codex uninstall',
+    await recordAttempt(attempts, 'claude-during-codex-uninstall', 'claude', 'e01-claude-after-codex-uninstall', () =>
+      sendAndAwaitCompleted(claudeSessionId, 'e01-claude-after-codex-uninstall', 'Reply with E01-CLAUDE-FINAL only.'),
     )
+    const dshObs2 = unwrapOk(await owner.session.query('get', { sessionId: dshSessionId }), 'dsh get 2')
+    const claudeObs2 = unwrapOk(await owner.session.query('get', { sessionId: claudeSessionId }), 'claude get 2')
     const dshAndClaudeCompletedDuringCodexUninstall =
-      claudeObsAfterCodexUninstall.ownership === 'managed' && claudeObsAfterCodexUninstall.lifecycle === 'live'
+      dshObs2.ownership === 'managed' &&
+      dshObs2.lifecycle === 'live' &&
+      claudeObs2.ownership === 'managed' &&
+      claudeObs2.lifecycle === 'live'
 
     Object.assign(actual, {
+      allThreeProvidersInSharedRegistry,
       dshSessionCreated: true,
       codexSessionCreated: true,
       claudeSessionCreated: true,
       claudeUnavailableAfterUninstall,
+      claudeSession1RetainedAfterUninstall,
       dshAndCodexCompletedDuringClaudeUninstall,
       claudeAvailableAfterReload,
-      claudeReloadedTurnCompleted: true,
+      claudeSession1RetainedAfterReload,
+      claudeSession1HistoryRetainedAfterReload,
+      claudeSession1ResumedAfterReload,
       codexUnavailableAfterUninstall,
+      codexSessionRetainedAfterUninstall,
       dshAndClaudeCompletedDuringCodexUninstall,
       otherOwnersUnaffected:
         dshAndCodexCompletedDuringClaudeUninstall && dshAndClaudeCompletedDuringCodexUninstall,
@@ -584,17 +831,25 @@ export async function runLiveE01(options?: {
     })
 
     if (
+      allThreeProvidersInSharedRegistry &&
       claudeUnavailableAfterUninstall &&
+      claudeSession1RetainedAfterUninstall &&
       dshAndCodexCompletedDuringClaudeUninstall &&
       claudeAvailableAfterReload &&
+      claudeSession1RetainedAfterReload &&
+      claudeSession1HistoryRetainedAfterReload &&
+      claudeSession1ResumedAfterReload &&
       codexUnavailableAfterUninstall &&
+      codexSessionRetainedAfterUninstall &&
       dshAndClaudeCompletedDuringCodexUninstall &&
       models.length === 3
     ) {
       status = 'PASS'
-      logs.push('[E01-live] PASS: real DSH, Codex, and Claude isolated across uninstall/reload without stopping other owners')
+      logs.push(
+        '[E01-live] PASS: real DSH, Codex, and Claude isolated in shared registry with retained session/history across uninstall/reload',
+      )
     } else {
-      logs.push('[E01-live] FAIL: one or more isolation sub-criteria failed')
+      logs.push('[E01-live] FAIL: one or more E01 isolation or retention sub-criteria failed')
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
@@ -609,9 +864,11 @@ export async function runLiveE01(options?: {
     if (claudeProvider2) claudeProvider2.dispose()
     if (disposeCodexReg) disposeCodexReg()
     if (codexProvider) await codexProvider.dispose()
+    if (disposeDshReg) disposeDshReg()
     if (dshSession) await dshSession.dispose()
     disposeView()
     sessionReg.dispose()
+    sessionRepo.close()
     await ringEnv.close()
     rmSync(scratch, { recursive: true, force: true })
   }
@@ -631,7 +888,7 @@ export async function runLiveE01(options?: {
     trace: trace.length > 0 ? trace : [{ step: 'done', status }],
     notes:
       status === 'PASS'
-        ? 'Real three-provider E01 live verification (DSH + Codex allowlisted env + Claude isolated home): install, uninstall, and reload isolation without stopping other owners sessions.'
+        ? 'Real three-provider E01 live verification in one shared @conductable/session SQLite registry (DSH + Codex allowlisted env + Claude isolated home): install, uninstall, reload, retained original session/history, and correlated turn completion.'
         : 'Real three-provider E01 live verification failed; inspect trace and attempts.',
     evidenceRoot,
     caseSlug: 'e01-live',
@@ -647,35 +904,33 @@ export async function runLiveE01(options?: {
   }
 }
 
-function isProcessedHop(h: RingHopRecord): boolean {
-  return (
-    h.observedStates.length === 3 &&
-    h.observedStates[0] === 'accepted' &&
-    h.observedStates[1] === 'delivered' &&
-    h.observedStates[2] === 'processed'
-  )
-}
-
 function findNewInboxEntry(
   env: RingEnvironment,
   from: 'dsh' | 'codex' | 'claude',
   to: 'dsh' | 'codex' | 'claude',
   seenDeliveryIds: ReadonlySet<string>,
   expectedReplyTo: string | null,
+  expectedScopeId: string,
+  expectedTextTag: string,
 ): InboxEntryV1 | null {
   return (
     env.listInboxFor(`p_${to}`).find((entry) => {
       if (seenDeliveryIds.has(entry.delivery.id)) return false
       if (entry.message.from !== `p_${from}`) return false
+      if (entry.message.scopeId !== expectedScopeId) return false
       if ((entry.message.replyTo ?? null) !== expectedReplyTo) return false
-      return true
+      const hasTag = entry.message.content.some(
+        (part) => part.kind === 'text' && part.text.includes(expectedTextTag),
+      )
+      return hasTag
     }) ?? null
   )
 }
 
 /**
- * Live-tier E02 (R03): Active three-harness communication (DSH <-> Codex <-> Claude) through
- * public `conductable_*` messaging tools with zero conductor relay (`conductorTurns: 0`).
+ * Live-tier E02 (R03): Active three-harness communication (DSH <-> Codex <-> Claude) in BOTH
+ * forward and reverse rings (6 direct sends + 6 linked replies = 12 hops) through public
+ * `conductable_*` messaging tools with zero conductor relay (`conductorRelayCount: 0`).
  */
 export async function runLiveE02(options?: {
   readonly env?: NodeJS.ProcessEnv
@@ -691,13 +946,11 @@ export async function runLiveE02(options?: {
     allThreeHarnessesActive: true,
     conductorRelayCount: 0,
     distinctHarnessSenders: 3,
-    dshToCodexDelivered: true,
-    codexToDshReplyDelivered: true,
-    codexToClaudeDelivered: true,
-    claudeToCodexReplyDelivered: true,
-    claudeToDshDelivered: true,
-    dshToClaudeReplyDelivered: true,
-    ringMessagesExchanged: 6,
+    forwardSends: 3,
+    forwardReplies: 3,
+    reverseSends: 3,
+    reverseReplies: 3,
+    ringMessagesExchanged: 12,
     allHopsReachedProcessed: true,
   }
 
@@ -775,6 +1028,7 @@ export async function runLiveE02(options?: {
     const scope = DEFAULT_PERSONAL_SCOPE_ID
 
     const runHop = async (
+      direction: 'forward' | 'reverse',
       from: 'dsh' | 'codex' | 'claude',
       to: 'dsh' | 'codex' | 'claude',
       replyTo: string | null,
@@ -782,17 +1036,18 @@ export async function runLiveE02(options?: {
     ): Promise<RingHopRecord> => {
       const sendReqId = `e02-${tag}-send`
       const ackReqId = `e02-${tag}-ack`
+      const textTag = `E02-${tag}`
       const sendPrompt = replyTo
-        ? `Call conductable_reply replyTo="${replyTo}" delivery="inbox" content=[{"kind":"text","text":"E02-${tag}"}].`
-        : `Call conductable_send to="p_${to}" scopeId="${scope}" kind="direct" delivery="inbox" content=[{"kind":"text","text":"E02-${tag}"}].`
+        ? `Call conductable_reply replyTo="${replyTo}" delivery="inbox" content=[{"kind":"text","text":"${textTag}"}].`
+        : `Call conductable_send to="p_${to}" scopeId="${scope}" kind="direct" delivery="inbox" content=[{"kind":"text","text":"${textTag}"}].`
 
       await recordAttempt(attempts, `${tag}-send`, from, sendReqId, () =>
         sessions[from].runPrompt(sendPrompt, sendReqId),
       )
 
-      const entry = findNewInboxEntry(ringEnv, from, to, seenDeliveryIds, replyTo)
+      const entry = findNewInboxEntry(ringEnv, from, to, seenDeliveryIds, replyTo, scope, textTag)
       if (!entry) {
-        throw new Error(`Expected messaging ledger entry for ${from}->${to} (${tag}) not found`)
+        throw new Error(`Expected messaging ledger entry for ${from}->${to} (${textTag}) in scope ${scope} not found`)
       }
       seenDeliveryIds.add(entry.delivery.id)
 
@@ -810,7 +1065,7 @@ export async function runLiveE02(options?: {
       if (ringEnv.getDeliveryState(entry.delivery.id) === 'processed') observedStates.push('processed')
 
       const hop: RingHopRecord = {
-        direction: 'forward',
+        direction,
         kind: replyTo ? 'reply' : 'send',
         from,
         to,
@@ -824,45 +1079,40 @@ export async function runLiveE02(options?: {
       return hop
     }
 
-    // Active three-harness ring with linked replies and zero conductor relay.
-    const h1 = await runHop('dsh', 'codex', null, 'dsh-to-codex')
-    const r1 = await runHop('codex', 'dsh', h1.messageId, 'codex-reply-dsh')
-    const h2 = await runHop('codex', 'claude', null, 'codex-to-claude')
-    const r2 = await runHop('claude', 'codex', h2.messageId, 'claude-reply-codex')
-    const h3 = await runHop('claude', 'dsh', null, 'claude-to-dsh')
-    const r3 = await runHop('dsh', 'claude', h3.messageId, 'dsh-reply-claude')
+    // Forward ring (DSH -> Codex -> Claude -> DSH), each with a linked reply.
+    for (const [from, to] of EXPECTED_FORWARD_EDGES) {
+      const sent = await runHop('forward', from, to, null, `fwd-${from}-to-${to}`)
+      await runHop('forward', to, from, sent.messageId, `fwd-reply-${to}-to-${from}`)
+    }
+    // Reverse ring (DSH -> Claude -> Codex -> DSH), each with a linked reply.
+    for (const [from, to] of EXPECTED_REVERSE_EDGES) {
+      const sent = await runHop('reverse', from, to, null, `rev-${from}-to-${to}`)
+      await runHop('reverse', to, from, sent.messageId, `rev-reply-${to}-to-${from}`)
+    }
 
-    const distinctSenders = new Set(verifiedHops.map((h) => h.from)).size
-    const allHopsReachedProcessed = verifiedHops.every(isProcessedHop)
-
+    const validation = evaluateE02RingHops(verifiedHops)
     Object.assign(actual, {
-      allThreeHarnessesActive: distinctSenders === 3,
+      allThreeHarnessesActive: validation.distinctHarnessSenders === 3,
       conductorRelayCount: 0,
-      distinctHarnessSenders: distinctSenders,
-      dshToCodexDelivered: isProcessedHop(h1),
-      codexToDshReplyDelivered: isProcessedHop(r1) && r1.replyTo === h1.messageId,
-      codexToClaudeDelivered: isProcessedHop(h2),
-      claudeToCodexReplyDelivered: isProcessedHop(r2) && r2.replyTo === h2.messageId,
-      claudeToDshDelivered: isProcessedHop(h3),
-      dshToClaudeReplyDelivered: isProcessedHop(r3) && r3.replyTo === h3.messageId,
+      distinctHarnessSenders: validation.distinctHarnessSenders,
+      forwardSends: validation.forwardSends,
+      forwardReplies: validation.forwardReplies,
+      reverseSends: validation.reverseSends,
+      reverseReplies: validation.reverseReplies,
       ringMessagesExchanged: verifiedHops.length,
-      allHopsReachedProcessed,
+      allHopsReachedProcessed: validation.allHopsReachedProcessed,
       hops: verifiedHops,
       attempts,
     })
 
-    if (
-      distinctSenders === 3 &&
-      verifiedHops.length === 6 &&
-      allHopsReachedProcessed &&
-      r1.replyTo === h1.messageId &&
-      r2.replyTo === h2.messageId &&
-      r3.replyTo === h3.messageId
-    ) {
+    if (validation.ok) {
       status = 'PASS'
-      logs.push('[E02-live] PASS: all three real harnesses exchanged active messages and linked replies with 0 conductor relay')
+      logs.push(
+        '[E02-live] PASS: all three real harnesses completed forward and reverse active messaging rings (12 hops, 0 conductor relay)',
+      )
     } else {
-      logs.push('[E02-live] FAIL: one or more E02 ring hops failed lifecycle or reply linkage checks')
+      actual['validationReasons'] = validation.reasons
+      logs.push(`[E02-live] FAIL: ${validation.reasons.join('; ')}`)
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
@@ -898,7 +1148,7 @@ export async function runLiveE02(options?: {
     trace: trace.length > 0 ? trace : [{ step: 'done', status }],
     notes:
       status === 'PASS'
-        ? 'Real three-harness E02 live verification (DSH <-> Codex <-> Claude) via public conductable_* messaging tools with 0 conductor relay and accepted->delivered->processed verification.'
+        ? 'Real three-harness E02 live verification (DSH <-> Codex <-> Claude) across both forward and reverse rings (12 hops) via public conductable_* messaging tools with 0 conductor relay and accepted->delivered->processed verification.'
         : 'Real three-harness E02 live verification failed; inspect trace and attempts.',
     evidenceRoot,
     caseSlug: 'e02-live',
