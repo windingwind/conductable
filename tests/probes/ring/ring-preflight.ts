@@ -133,7 +133,7 @@ function runVersion(bin: string, args: readonly string[], env?: NodeJS.ProcessEn
   }
 }
 
-function hasUsableDshCredentials(homeDir: string): boolean {
+export function hasUsableDshCredentials(homeDir: string): boolean {
   const credsPath = join(homeDir, '.credentials.yaml')
   if (!existsSync(credsPath)) return false
   try {
@@ -165,7 +165,7 @@ function hasUsableDshCredentials(homeDir: string): boolean {
   }
 }
 
-function hasUsableClaudeHomeAuth(homeDir: string): boolean {
+export function hasUsableClaudeHomeAuth(homeDir: string): boolean {
   for (const filename of ['.credentials.json', 'auth.json']) {
     const candidate = join(homeDir, filename)
     if (!existsSync(candidate)) continue
