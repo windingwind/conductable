@@ -30,16 +30,19 @@ export function resolveRec01AggregateStatus(
   // - the same pre-seeded due wake drains once on a healthy boot.
   const ok =
     failClosed['stage2SimulatedReporterFailure'] === false &&
+    failClosed['preSeededOutboxDueImmediately'] === true &&
     failClosed['stage1ReadyBeforeStage2Fail'] === true &&
     failClosed['stage2FailedStatus'] === 'failed' &&
     failClosed['stage2FailedDownstreamPending'] === true &&
     failClosed['stage2EndpointAuthCode'] === 'UNAVAILABLE' &&
     failClosed['stage2FailedWakeState'] === 'accepted' &&
+    failClosed['stage2FailedOutboxUnchanged'] === true &&
     failClosed['deliveredAfterStage2Fail'] === 0 &&
     failClosed['conductorSubscribesAfterStage2Fail'] === 0 &&
     failClosed['corruptCoordStage1Status'] === 'failed' &&
     failClosed['corruptCoordDownstreamPending'] === true &&
     failClosed['corruptCoordWakeState'] === 'accepted' &&
+    failClosed['corruptCoordOutboxUnchanged'] === true &&
     failClosed['corruptCoordDelivered'] === 0 &&
     failClosed['corruptCoordConductorSubscribes'] === 0 &&
     failClosed['healthyPreSeededDelivered'] === 1 &&
@@ -149,16 +152,19 @@ export async function runStartupGatesSuite(host: IsolatedDshHost): Promise<{
   expect(summary.failClosed['deliveredWithoutStage2']).toBe(0)
   expect(summary.failClosed['automationWithoutStage2']).toBe(0)
   expect(summary.failClosed['stage2SimulatedReporterFailure']).toBe(false)
+  expect(summary.failClosed['preSeededOutboxDueImmediately']).toBe(true)
   expect(summary.failClosed['stage1ReadyBeforeStage2Fail']).toBe(true)
   expect(summary.failClosed['stage2FailedStatus']).toBe('failed')
   expect(summary.failClosed['stage2FailedDownstreamPending']).toBe(true)
   expect(summary.failClosed['stage2EndpointAuthCode']).toBe('UNAVAILABLE')
   expect(summary.failClosed['stage2FailedWakeState']).toBe('accepted')
+  expect(summary.failClosed['stage2FailedOutboxUnchanged']).toBe(true)
   expect(summary.failClosed['deliveredAfterStage2Fail']).toBe(0)
   expect(summary.failClosed['conductorSubscribesAfterStage2Fail']).toBe(0)
   expect(summary.failClosed['corruptCoordStage1Status']).toBe('failed')
   expect(summary.failClosed['corruptCoordDownstreamPending']).toBe(true)
   expect(summary.failClosed['corruptCoordWakeState']).toBe('accepted')
+  expect(summary.failClosed['corruptCoordOutboxUnchanged']).toBe(true)
   expect(summary.failClosed['corruptCoordDelivered']).toBe(0)
   expect(summary.failClosed['corruptCoordConductorSubscribes']).toBe(0)
   expect(summary.failClosed['healthyPreSeededDelivered']).toBe(1)

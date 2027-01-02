@@ -88,14 +88,43 @@ function makeStubProvider(providerId, handlers) {
   }
 }
 
-function readPersistedDeliveryState(dbPath, deliveryId) {
+const PAST_DUE_EPOCH_MS = 946_684_800_000
+
+function readPersistedOutboxSnapshot(dbPath, deliveryId) {
   const db = new DatabaseSync(dbPath, { readOnly: true })
   try {
-    const row = db.prepare('SELECT state FROM deliveries WHERE id = ?').get(deliveryId)
-    return typeof row?.state === 'string' ? row.state : null
+    const dRow = db
+      .prepare('SELECT state, attempts, next_attempt_at, claimed_until, last_error_code FROM deliveries WHERE id = ?')
+      .get(deliveryId)
+    const oRow = db
+      .prepare('SELECT status, next_attempt_at, claimed_until FROM outbox WHERE delivery_id = ?')
+      .get(deliveryId)
+    return {
+      state: typeof dRow?.state === 'string' ? dRow.state : null,
+      attempts: typeof dRow?.attempts === 'number' ? dRow.attempts : null,
+      deliveryNextAttemptAt: typeof dRow?.next_attempt_at === 'number' ? dRow.next_attempt_at : null,
+      deliveryClaimedUntil: dRow?.claimed_until ?? null,
+      lastErrorCode: dRow?.last_error_code ?? null,
+      outboxStatus: typeof oRow?.status === 'string' ? oRow.status : null,
+      outboxNextAttemptAt: typeof oRow?.next_attempt_at === 'number' ? oRow.next_attempt_at : null,
+      outboxClaimedUntil: oRow?.claimed_until ?? null,
+    }
   } finally {
     db.close()
   }
+}
+
+function isCleanDueOutboxSnapshot(snap) {
+  return (
+    snap.state === 'accepted' &&
+    snap.attempts === 0 &&
+    snap.deliveryNextAttemptAt === PAST_DUE_EPOCH_MS &&
+    snap.deliveryClaimedUntil === null &&
+    snap.lastErrorCode === null &&
+    snap.outboxStatus === 'pending' &&
+    snap.outboxNextAttemptAt === PAST_DUE_EPOCH_MS &&
+    snap.outboxClaimedUntil === null
+  )
 }
 
 function makeConductorBinding(participantId, providerInstanceId, onSubscribe) {
@@ -950,11 +979,35 @@ async function runFailClosedCases(ctx, mods) {
     }
   }
 
+  // Normalize the seeded wake offline so it is guaranteed immediately due (`PAST_DUE_EPOCH_MS`),
+  // with `attempts = 0`, `status = 'pending'`, and `last_error_code = NULL` before copying into
+  // Cases C, D, and E (preventing any seed-boot deferral backoff from masking a failure-time drain).
+  {
+    const seedDb = new DatabaseSync(seedMsgDbPath)
+    try {
+      seedDb
+        .prepare(
+          "UPDATE deliveries SET state = 'accepted', attempts = 0, next_attempt_at = ?, claimed_until = NULL, last_error_code = NULL WHERE id = ?",
+        )
+        .run(PAST_DUE_EPOCH_MS, preSeededDeliveryId)
+      seedDb
+        .prepare(
+          "UPDATE outbox SET status = 'pending', next_attempt_at = ?, claimed_until = NULL WHERE delivery_id = ?",
+        )
+        .run(PAST_DUE_EPOCH_MS, preSeededDeliveryId)
+    } finally {
+      seedDb.close()
+    }
+  }
+  const preSeededOutboxDueImmediately = isCleanDueOutboxSnapshot(
+    readPersistedOutboxSnapshot(seedMsgDbPath, preSeededDeliveryId),
+  )
+
   // Case C: Real production `@conductable/organization` Stage 2 (`identity-grants`) authority-load
   // failure AFTER Stage 1 (`migration-backup`) succeeds, with NO conflicting authority left
   // installed, all five production plugins mounted, and the pre-seeded due wake already in
   // `messaging.sqlite` with a routable transport registered before recovery.
-  // Dropping `participants` on an already-migrated `organization.sqlite` lets Stage 1
+  // Dropping `scopes` on an already-migrated `organization.sqlite` lets Stage 1
   // `openOrganizationDb()` succeed (`user_version` current) and makes Stage 2
   // `ensureDefaultPersonalOrg()` fail cleanly inside production `@conductable/organization`.
   const caseCOrgDbPath = join(fixtureDir, 'case-c-organization.sqlite')
@@ -1052,7 +1105,9 @@ async function runFailClosedCases(ctx, mods) {
   } finally {
     await fork3.dispose()
   }
-  stage2FailedWakeState = readPersistedDeliveryState(caseCMsgDbPath, preSeededDeliveryId)
+  const caseCOutboxAfter = readPersistedOutboxSnapshot(caseCMsgDbPath, preSeededDeliveryId)
+  stage2FailedWakeState = caseCOutboxAfter.state
+  const stage2FailedOutboxUnchanged = isCleanDueOutboxSnapshot(caseCOutboxAfter)
 
   // Case D: Real corrupt `coordination.sqlite` Stage 1 (`migration-backup`) fail-closed check
   // with all five production plugins mounted in real Cordis ordering AND the pre-seeded due wake
@@ -1118,7 +1173,9 @@ async function runFailClosedCases(ctx, mods) {
   } finally {
     await fork4.dispose()
   }
-  corruptCoordWakeState = readPersistedDeliveryState(caseDMsgDbPath, preSeededDeliveryId)
+  const caseDOutboxAfter = readPersistedOutboxSnapshot(caseDMsgDbPath, preSeededDeliveryId)
+  corruptCoordWakeState = caseDOutboxAfter.state
+  const corruptCoordOutboxUnchanged = isCleanDueOutboxSnapshot(caseDOutboxAfter)
 
   // Case E (positive control): mount the EXACT SAME pre-seeded `messaging.sqlite` fixture on a
   // healthy 5-plugin boot with the same `local` transport and verify the pre-seeded wake drains once.
@@ -1167,7 +1224,7 @@ async function runFailClosedCases(ctx, mods) {
   } finally {
     await fork5.dispose()
   }
-  healthyPreSeededWakeState = readPersistedDeliveryState(healthyMsgDbPath, preSeededDeliveryId)
+  healthyPreSeededWakeState = readPersistedOutboxSnapshot(healthyMsgDbPath, preSeededDeliveryId).state
   rmSync(fixtureDir, { recursive: true, force: true })
 
   return {
@@ -1181,16 +1238,19 @@ async function runFailClosedCases(ctx, mods) {
     deliveredWithoutStage2,
     automationWithoutStage2,
     stage2SimulatedReporterFailure: false,
+    preSeededOutboxDueImmediately,
     stage1ReadyBeforeStage2Fail,
     stage2FailedStatus,
     stage2FailedDownstreamPending,
     stage2EndpointAuthCode,
     stage2FailedWakeState,
+    stage2FailedOutboxUnchanged,
     deliveredAfterStage2Fail,
     conductorSubscribesAfterStage2Fail,
     corruptCoordStage1Status,
     corruptCoordDownstreamPending,
     corruptCoordWakeState,
+    corruptCoordOutboxUnchanged,
     corruptCoordDelivered,
     corruptCoordConductorSubscribes,
     healthyPreSeededDelivered,
