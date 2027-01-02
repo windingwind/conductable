@@ -76,17 +76,14 @@ function ensureScratchParent(parentDir?: string): string {
   return base
 }
 
-/** Returns true when `codexHome` has at least one regular non-symlink auth/config file. */
+/** Returns true when `codexHome` has a regular non-symlink `auth.json`. */
 export function hasUsableCodexAuth(codexHome: string): boolean {
   const resolvedSource = resolve(codexHome)
   if (!isReadableDirectory(resolvedSource)) return false
-  for (const rel of CODEX_CLONE_FILES) {
-    const p = join(resolvedSource, rel)
-    if (!existsSync(p)) continue
-    const st = lstatSync(p)
-    if (!st.isSymbolicLink() && st.isFile()) return true
-  }
-  return false
+  const authPath = join(resolvedSource, 'auth.json')
+  if (!existsSync(authPath)) return false
+  const st = lstatSync(authPath)
+  return !st.isSymbolicLink() && st.isFile()
 }
 function isEqualOrInside(candidate: string, ancestor: string): boolean {
   const c = resolve(candidate)
@@ -344,6 +341,7 @@ export function apply(ctx) {
   if (!readyFile || !token || !callbackUrl) return
 
   let executed = 0
+  let callSeq = 0
   ctx.tools.register({
     name: 'e04_real_approval_tool',
     description: 'Records an approved E04 marker string after explicit ctx.approval.request.',
@@ -363,7 +361,8 @@ export function apply(ctx) {
       },
     },
     async execute(args, execution) {
-      const callId = execution?.callId ?? execution?.toolCallId ?? 'e04-call'
+      callSeq += 1
+      const callId = execution?.callId ?? execution?.toolCallId ?? ('e04-call-' + callSeq)
       const outcome = await ctx.approval.request({
         agent: execution?.agent,
         toolName: 'e04_real_approval_tool',
@@ -372,7 +371,7 @@ export function apply(ctx) {
         signal: execution?.signal,
       })
       const marker = String(args?.marker ?? '')
-      if (outcome === 'allow') executed += 1
+      if (outcome === 'allowed-once' || outcome === 'allowed-always') executed += 1
       return { outcome, marker }
     },
   })

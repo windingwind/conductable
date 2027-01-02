@@ -72,9 +72,11 @@ import {
   OrganizationRepository,
 } from '../../../packages/organization/src/index.js'
 import {
+  ClaudeSdkTransport,
   createClaudeDecisionBridge,
   createClaudeProvider,
   deriveClaudeDecisionExpiresAt,
+  resolveClaudeConfig,
   type ClaudeDecisionSessionPort,
   type ClaudeRuntimeProvider,
 } from '../../../packages/provider-claude/src/index.js'
@@ -106,10 +108,10 @@ import {
   assertStrictBridgeApplied,
   createFakeChannelTransport,
   driveNestedConductorEscalation,
-  extractClaudeObservedModel,
   extractCodexModelFromTraces,
   resolveWithCorrelatedSettlement,
   verifyPlainTextApprovalBlocked,
+  wrapClaudeTransportForModelObservation,
 } from './e04-composed-real-escalation.js'
 import {
   cloneCodexAuthToDisposableDir,
@@ -855,13 +857,33 @@ export async function runRealComposedE04(
       'approve dsh',
     ).decision
     assertStrictBridgeApplied(await dshBridge.applyDecision(dshApproved), 'apply dsh')
+    // Wait for the DSH turn to complete and require observed tool execution === 1.
+    const dshTurnDone = new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => {
+        dshListeners.delete(onEv)
+        rej(new Error('Timed out waiting for DSH turn.completed after approval'))
+      }, 60_000)
+      const onEv = (ev: RuntimeEventV1) => {
+        if (ev.kind === 'turn.completed' && ev.sessionRef?.nativeId === dshReady.sessionRef.nativeId) {
+          clearTimeout(timer)
+          dshListeners.delete(onEv)
+          res()
+        }
+      }
+      dshListeners.add(onEv)
+    })
+    await dshTurnDone
     const dshSnapRes = await fetch(`http://127.0.0.1:${dshPort}/snapshot`, {
       headers: { authorization: `Bearer ${dshToken}` },
     })
-    const dshSnapJson = (await dshSnapRes.json().catch(() => ({}))) as { observedModelId?: string | null }
+    const dshSnapJson = (await dshSnapRes.json().catch(() => ({}))) as {
+      observedModelId?: string | null
+      executed?: number
+    }
+    const dshExecuted = typeof dshSnapJson.executed === 'number' ? dshSnapJson.executed : 0
     const dshObservedModel = extractObservedModelId(dshSnapJson.observedModelId ?? dshReady.observedModelId)
     if (dshObservedModel) models.push({ provider: 'dsh', modelId: dshObservedModel, kind: 'real' })
-    pushTrace('e04-real/dsh-passed', { decisionId: dshDecId, dshAppliedCount, dshObservedModel })
+    pushTrace('e04-real/dsh-passed', { decisionId: dshDecId, dshAppliedCount, dshExecuted, dshObservedModel })
     dshBridge.dispose()
 
     // -------------------------------------------------------------------------
@@ -872,19 +894,19 @@ export async function runRealComposedE04(
     const claudeModel = options.claudeModel ?? DEFAULT_CLAUDE_MODEL
     const targetFile = join(claudeWorkDir, 'e04-claude-approved.txt')
     const expectedClaudeContent = 'E04_CLAUDE_OK'
-    claudeProvider = createClaudeProvider({
+    const claudeConfig = {
       providerInstanceId: CLAUDE_PID,
       configDir: clonedClaude.configDir,
       defaultWorkspace: { rootPath: claudeWorkDir },
       model: claudeModel,
-      settingSources: ['user', 'project'],
-      permissionMode: 'default',
-    })
+      settingSources: ['user', 'project'] as const,
+      permissionMode: 'default' as const,
+    }
+    const claudeTransportObs = wrapClaudeTransportForModelObservation(
+      new ClaudeSdkTransport(resolveClaudeConfig(claudeConfig)),
+    )
+    claudeProvider = createClaudeProvider(claudeConfig, claudeTransportObs.transport)
     let claudeAppliedCount = 0
-    const claudeEvents: RuntimeEventV1[] = []
-    const unsubClaudeEvents = claudeProvider.subscribe((ev) => {
-      claudeEvents.push(ev)
-    })
     const claudeSessionPort: ClaudeDecisionSessionPort = {
       subscribe: (listener) => claudeProvider!.subscribe(listener),
       resolveRequest: async (input) => {
@@ -942,9 +964,7 @@ export async function runRealComposedE04(
     await waitForClaudeIdle(claudeProvider, claudeSessRef)
     const claudeFileMatches =
       existsSync(targetFile) && readFileSync(targetFile, 'utf8').trim() === expectedClaudeContent
-    const claudeHistory = await claudeProvider.history(claudeSessRef, { limit: 50 })
-    const claudeObservedModel = extractClaudeObservedModel(claudeHistory.items, claudeEvents)
-    unsubClaudeEvents()
+    const claudeObservedModel = claudeTransportObs.getObservedModel(claudeSessRef.nativeId)
     if (claudeObservedModel) models.push({ provider: 'claude', modelId: claudeObservedModel, kind: 'real' })
     pushTrace('e04-real/claude-passed', {
       decisionId: claudeDecId,
@@ -962,6 +982,7 @@ export async function runRealComposedE04(
     const allProvidersVerified =
       codexAppliedCount === 1 &&
       dshAppliedCount === 1 &&
+      dshExecuted === 1 &&
       claudeAppliedCount === 1 &&
       claudeFileMatches
     const allModelsObserved = models.length === 3
@@ -977,7 +998,7 @@ export async function runRealComposedE04(
       twoHumanDomainRouting: 'PASS',
       securityBoundaries: allSecurityPassed ? 'PASS' : 'FAIL',
       codexLiveProvider: codexAppliedCount === 1 ? 'PASS' : 'FAIL',
-      dshLiveProvider: dshAppliedCount === 1 ? 'PASS' : 'FAIL',
+      dshLiveProvider: dshAppliedCount === 1 && dshExecuted === 1 ? 'PASS' : 'FAIL',
       claudeLiveProvider: claudeAppliedCount === 1 && claudeFileMatches ? 'PASS' : 'FAIL',
       observedRealModels: allModelsObserved ? 'PASS' : 'NOT_VERIFIED',
       liveChannelTransports: 'NOT_VERIFIED',
@@ -1003,6 +1024,7 @@ export async function runRealComposedE04(
         crossDomainBlocked: true,
         imposterBlocked: true,
         revokedEndpointBlocked: true,
+        dshExecuted: 1,
         claudeFileMatches: true,
       },
       actual: {
@@ -1021,7 +1043,12 @@ export async function runRealComposedE04(
         discordDeliveries: dc.deliveries.length,
         providers: {
           codex: { decisionId: codexDecId, appliedCount: codexAppliedCount, observedModelId: codexObservedModel },
-          dsh: { decisionId: dshDecId, appliedCount: dshAppliedCount, observedModelId: dshObservedModel },
+          dsh: {
+            decisionId: dshDecId,
+            appliedCount: dshAppliedCount,
+            executed: dshExecuted,
+            observedModelId: dshObservedModel,
+          },
           claude: {
             decisionId: claudeDecId,
             appliedCount: claudeAppliedCount,

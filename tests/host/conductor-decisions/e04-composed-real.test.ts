@@ -50,10 +50,10 @@ import {
   assertStrictBridgeApplied,
   createFakeChannelTransport,
   driveNestedConductorEscalation,
-  extractClaudeObservedModel,
   extractCodexModelFromTraces,
   parseHumanChannelDelivery,
   resolveWithCorrelatedSettlement,
+  wrapClaudeTransportForModelObservation,
 } from './e04-composed-real-escalation.js'
 import {
   cloneCodexAuthToDisposableDir,
@@ -330,7 +330,7 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       })
       expect(resolveRes.status).toBe(409)
 
-      // Gated tool invocation: zero effects while approval is pending, increments only after allow.
+      // Gated tool invocation: zero effects while approval is pending, increments only after pinned 'allowed-once'.
       let resolveManualApproval!: (v: string) => void
       approvalHandler = () => new Promise<string>((r) => { resolveManualApproval = r })
       const toolPromise = registeredTool!.execute({ marker: 'm1' }, { agent: liveAgent, callId: 'call-1' })
@@ -342,8 +342,8 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       ).json()) as { executed: number; observedModelId: string | null }
       expect(snapBefore.executed).toBe(0)
       expect(snapBefore.observedModelId).toBe('deepseek-reasoner')
-      resolveManualApproval('allow')
-      expect(await toolPromise).toEqual({ outcome: 'allow', marker: 'm1' })
+      resolveManualApproval('allowed-once')
+      expect(await toolPromise).toEqual({ outcome: 'allowed-once', marker: 'm1' })
       const snapAfter = (await (
         await fetch(`http://127.0.0.1:${ready.port}/snapshot`, {
           headers: { authorization: 'Bearer test-tok' },
@@ -541,7 +541,7 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       ),
     ).toThrow(/Unexpected human channel address/)
 
-    // 4. Positive & missing-model extraction controls (Codex traces + Claude history/events).
+    // 4. Positive & missing-model extraction controls (Codex traces + Claude SDK init transport wrapper).
     expect(
       extractCodexModelFromTraces([
         { dir: 'out', frame: { result: { model: 'ignored-outbound' } } },
@@ -549,10 +549,35 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       ]),
     ).toBe('gpt-5.4')
     expect(extractCodexModelFromTraces([{ dir: 'in', frame: { result: {} } }])).toBeNull()
-    expect(
-      extractClaudeObservedModel([{ metadata: { model: 'claude-haiku-4-5-20251001' } }], []),
-    ).toBe('claude-haiku-4-5-20251001')
-    expect(extractClaudeObservedModel([], [])).toBeNull()
+
+    const wrappedClaude = wrapClaudeTransportForModelObservation({
+      startTurn: (params) => ({
+        events: (async function* () {
+          if (params.sessionId === 'sess-with-model') {
+            yield { kind: 'init' as const, nativeSessionId: 'sess-with-model', model: 'claude-haiku-4-5-20251001' }
+          } else {
+            yield { kind: 'init' as const, nativeSessionId: 'sess-no-model' }
+          }
+        })(),
+        interrupt: async () => undefined,
+        close: () => undefined,
+      }),
+      discoverPersisted: async () => [],
+      persistPendingSession: async () => undefined,
+      clearPendingSession: async () => undefined,
+      listHistory: async () => [],
+    })
+    const seenKinds: string[] = []
+    for await (const ev of wrappedClaude.transport.startTurn({ sessionId: 'sess-with-model' } as never).events) {
+      seenKinds.push(ev.kind)
+    }
+    for await (const ev of wrappedClaude.transport.startTurn({ sessionId: 'sess-no-model' } as never).events) {
+      seenKinds.push(ev.kind)
+    }
+    expect(seenKinds).toEqual(['init', 'init'])
+    expect(wrappedClaude.getObservedModel('sess-with-model')).toBe('claude-haiku-4-5-20251001')
+    expect(wrappedClaude.getObservedModel('sess-no-model')).toBeNull()
+    expect(wrappedClaude.getObservedModel('sess-unseen')).toBeNull()
   })
 
   it('writes artifacts/evidence/E04 cleanly (NOT_VERIFIED when D309 test homes are absent)', async () => {

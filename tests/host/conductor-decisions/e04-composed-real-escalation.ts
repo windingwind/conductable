@@ -29,6 +29,7 @@ import type {
 
 type ProviderExecuteReceipt = Awaited<ReturnType<RuntimeProviderV1['execute']>>
 import type { ConductorRuntimeHandle } from '../../../packages/conductor/src/index.js'
+import type { ClaudeRuntimeTransport } from '../../../packages/provider-claude/src/index.js'
 
 /** Recorded delivery on a fake channel `EndpointTransportV1`. */
 export interface FakeChannelDelivery {
@@ -395,23 +396,46 @@ export function extractCodexModelFromTraces(
   return observed
 }
 
-/** Extracts an observed Claude model ID from session history entries or runtime events (never fabricates). */
-export function extractClaudeObservedModel(
-  historyEntries: readonly { readonly metadata?: Readonly<Record<string, unknown>> }[],
-  events: readonly RuntimeEventV1[],
-): string | null {
-  for (let i = historyEntries.length - 1; i >= 0; i -= 1) {
-    const meta = historyEntries[i]?.metadata
-    const m = meta?.['model']
-    if (typeof m === 'string' && m.trim().length > 0) return m.trim()
+/**
+ * Wraps a `ClaudeRuntimeTransport` to capture the real SDK `init` event's `model` field per
+ * `nativeSessionId` at the transport boundary (without altering yielded events or fabricating IDs).
+ */
+export function wrapClaudeTransportForModelObservation(inner: ClaudeRuntimeTransport): {
+  readonly transport: ClaudeRuntimeTransport
+  getObservedModel(nativeSessionId: string): string | null
+} {
+  const observedBySession = new Map<string, string>()
+  const transport: ClaudeRuntimeTransport = {
+    startTurn(params) {
+      const handle = inner.startTurn(params)
+      const wrappedEvents = (async function* () {
+        for await (const ev of handle.events) {
+          if (
+            ev.kind === 'init' &&
+            typeof ev.nativeSessionId === 'string' &&
+            typeof ev.model === 'string' &&
+            ev.model.trim().length > 0
+          ) {
+            observedBySession.set(ev.nativeSessionId, ev.model.trim())
+          }
+          yield ev
+        }
+      })()
+      return {
+        events: wrappedEvents,
+        interrupt: () => handle.interrupt(),
+        close: () => handle.close(),
+      }
+    },
+    ...(inner.discoverPersisted ? { discoverPersisted: inner.discoverPersisted.bind(inner) } : {}),
+    ...(inner.persistPendingSession ? { persistPendingSession: inner.persistPendingSession.bind(inner) } : {}),
+    ...(inner.clearPendingSession ? { clearPendingSession: inner.clearPendingSession.bind(inner) } : {}),
+    listHistory: inner.listHistory.bind(inner),
   }
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i] as unknown as Record<string, unknown> | undefined
-    const detail = ev?.['detail']
-    if (detail && typeof detail === 'object') {
-      const m = (detail as Record<string, unknown>)['model']
-      if (typeof m === 'string' && m.trim().length > 0) return m.trim()
-    }
+  return {
+    transport,
+    getObservedModel(nativeSessionId: string): string | null {
+      return observedBySession.get(nativeSessionId) ?? null
+    },
   }
-  return null
 }
