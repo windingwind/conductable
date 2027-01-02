@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+/**
+ * Single-step COMP-01 frozen-RC baseline re-pinning script (R07 / ADR-0004 / ADR-0009).
+ *
+ * Packs `@conductable/api-v1`, pre-compiles `fixtures/legacy-plugins/rc-consumer`, and builds +
+ * packs the three runnable example plugins (`examples/provider`, `examples/policy`,
+ * `examples/custom-client`) from a pinned `main` commit via `git archive` (zero working-tree
+ * mutation), writes the clean zero-compilation retained artifact bundle, validates and updates
+ * `fixtures/legacy-plugins/comp01-baseline.json` (`isRealFrozenRc: true`,
+ * `examplesRunnableInBaseline: true`), and verifies the retained bundle with zero compilation.
+ *
+ * Usage:
+ *   node scripts/compat/repin-rc-baseline.mjs --ref <40-hex-main-sha> [--baseline-id <id>] [--out <dir>] [--baseline <path>] [--dry-run]
+ */
+import { execFileSync, spawnSync } from 'node:child_process'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { extractTarballToNodeModules, sha256Hex } from './build-rc-fixture.mjs'
+import {
+  packBaselineFromGitRef,
+  resolveGitCommit,
+  validateComp01Baseline,
+  verifyBaselineManifest,
+  verifyFrozenBaselineArtifacts,
+} from './pack-rc-baseline.mjs'
+
+const DEFAULT_BASELINE_REL = 'fixtures/legacy-plugins/comp01-baseline.json'
+const EXAMPLE_ENTRIES = Object.freeze([
+  { packageName: '@conductable/example-provider', relDir: 'examples/provider' },
+  { packageName: '@conductable/example-policy', relDir: 'examples/policy' },
+  { packageName: '@conductable/example-custom-client', relDir: 'examples/custom-client' },
+])
+
+/**
+ * Invokes the pinned pnpm (`npm_execpath` when invoked via pnpm, otherwise `corepack pnpm`).
+ * @param {readonly string[]} args
+ * @param {{ cwd: string }} opts
+ */
+function runPnpm(args, opts) {
+  const execPath = process.env['npm_execpath']
+  if (execPath && execPath.includes('pnpm')) {
+    return execFileSync(process.execPath, [execPath, ...args], { cwd: opts.cwd, encoding: 'utf8' })
+  }
+  return execFileSync('corepack', ['pnpm', ...args], { cwd: opts.cwd, encoding: 'utf8' })
+}
+
+/**
+ * Extracts `paths` from `commit` into `destDir` using `git archive`.
+ * @param {string} repoRoot
+ * @param {string} commit
+ * @param {readonly string[]} paths
+ * @param {string} destDir
+ */
+function archiveFromCommit(repoRoot, commit, paths, destDir) {
+  mkdirSync(destDir, { recursive: true })
+  const archive = execFileSync('git', ['archive', '--format=tar', commit, '--', ...paths], {
+    cwd: repoRoot,
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  const untar = spawnSync('tar', ['-xf', '-', '-C', destDir], { input: archive, encoding: 'utf8' })
+  if (untar.status !== 0) {
+    throw new Error(`Failed to extract git archive for ${commit}: ${untar.stderr}`)
+  }
+}
+
+/**
+ * Symlinks a type/peer dependency from the host repo's `node_modules` into `stageDir/node_modules`
+ * when present so `tsc -b` can compile archived examples offline without a full `pnpm install`.
+ * @param {string} repoRoot
+ * @param {string} stageDir
+ * @param {string} pkgName
+ */
+function linkHostNodeModule(repoRoot, stageDir, pkgName) {
+  const src = join(repoRoot, 'node_modules', ...pkgName.split('/'))
+  if (!existsSync(src)) return
+  const dest = join(stageDir, 'node_modules', ...pkgName.split('/'))
+  mkdirSync(dirname(dest), { recursive: true })
+  if (!existsSync(dest)) {
+    symlinkSync(src, dest, 'dir')
+  }
+}
+
+/**
+ * Builds and packs the three example packages from `commit` against the baseline `@conductable/api-v1`
+ * tarball into `outDir/examples/` and writes `outDir/examples/SHA256SUMS`.
+ * @param {{ repoRoot: string, commit: string, apiTarballPath: string, outDir: string }} opts
+ */
+function packExamplesFromCommit(opts) {
+  const stageDir = mkdtempSync(join(tmpdir(), 'conductable-repin-examples-'))
+  const examplesOutDir = join(opts.outDir, 'examples')
+  rmSync(examplesOutDir, { recursive: true, force: true })
+  mkdirSync(examplesOutDir, { recursive: true })
+
+  try {
+    archiveFromCommit(
+      opts.repoRoot,
+      opts.commit,
+      [
+        'package.json',
+        'pnpm-workspace.yaml',
+        'tsconfig.base.json',
+        'packages/api-v1',
+        ...EXAMPLE_ENTRIES.map((e) => e.relDir),
+      ],
+      stageDir,
+    )
+    extractTarballToNodeModules(opts.apiTarballPath, stageDir, '@conductable/api-v1')
+    linkHostNodeModule(opts.repoRoot, stageDir, '@deepseek-ai/cordis')
+    linkHostNodeModule(opts.repoRoot, stageDir, '@types/node')
+
+    const tscBin = join(opts.repoRoot, 'node_modules/.bin/tsc')
+    const buildRes = spawnSync(
+      tscBin,
+      ['-b', ...EXAMPLE_ENTRIES.map((e) => join(stageDir, e.relDir))],
+      { cwd: stageDir, encoding: 'utf8' },
+    )
+    if (buildRes.status !== 0) {
+      throw new Error(
+        `Failed to compile examples at ${opts.commit}:\n${buildRes.stdout}\n${buildRes.stderr}`,
+      )
+    }
+
+    /** @type {Array<{ packageName: string, packageVersion: string, tarball: string, bytes: number, tarballSha256: string }>} */
+    const examples = []
+    const sumLines = []
+    for (const entry of EXAMPLE_ENTRIES) {
+      const pkgDir = join(stageDir, entry.relDir)
+      const pkgJson = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'))
+      if (pkgJson.name !== entry.packageName) {
+        throw new Error(`Expected ${entry.packageName} in ${pkgDir}, got ${String(pkgJson.name)}`)
+      }
+      const tmpPackDir = join(stageDir, `.pack-${entry.packageName.replace(/[^a-z0-9-]/gi, '-')}`)
+      rmSync(tmpPackDir, { recursive: true, force: true })
+      mkdirSync(tmpPackDir, { recursive: true })
+      const packOut = runPnpm(['pack', '--pack-destination', tmpPackDir, '--json'], { cwd: pkgDir })
+      const packInfo = JSON.parse(packOut)
+      const rawName = String(packInfo.filename ?? '').split(/[\\/]/).pop() ?? ''
+      if (!rawName) {
+        throw new Error(`pnpm pack did not report a tarball filename for ${entry.packageName}`)
+      }
+      const srcTar = join(tmpPackDir, rawName)
+      const destTar = join(examplesOutDir, rawName)
+      copyFileSync(srcTar, destTar)
+      const buf = readFileSync(destTar)
+      const tarballSha256 = sha256Hex(buf)
+      examples.push({
+        packageName: entry.packageName,
+        packageVersion: String(pkgJson.version ?? '0.0.0'),
+        tarball: `examples/${rawName}`,
+        bytes: statSync(destTar).size,
+        tarballSha256,
+      })
+      sumLines.push(`${tarballSha256}  ${rawName}`)
+    }
+    writeFileSync(join(examplesOutDir, 'SHA256SUMS'), `${sumLines.join('\n')}\n`, 'utf8')
+    return examples
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Computes a POSIX repo-relative path when `targetPath` is inside `repoRoot`, or `null` otherwise.
+ * @param {string} repoRoot
+ * @param {string} targetPath
+ * @returns {string | null}
+ */
+function toRepoRelativeOrNull(repoRoot, targetPath) {
+  const rel = relative(resolve(repoRoot), resolve(targetPath))
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null
+  return rel.replace(/\\/g, '/')
+}
+
+/**
+ * Packs a clean zero-compilation COMP-01 frozen-RC baseline (including runnable examples) from
+ * `gitRef`, validates and verifies the retained bundle, and updates `comp01-baseline.json`
+ * (or writes a non-mutating `.dryrun.json` descriptor when `dryRun` is true).
+ *
+ * @param {{
+ *   repoRoot: string,
+ *   gitRef: string,
+ *   baselineId?: string,
+ *   outDir?: string,
+ *   baselinePath?: string,
+ *   dryRun?: boolean,
+ * }} opts
+ */
+export function repinRcBaseline(opts) {
+  const repoRoot = resolve(opts.repoRoot)
+  const commit = resolveGitCommit(repoRoot, opts.gitRef)
+  const shortSha = commit.slice(0, 7)
+  const baselineId = opts.baselineId ?? `w2-rc-${shortSha}`
+  const dryRun = opts.dryRun === true
+
+  const outDir = opts.outDir
+    ? resolve(repoRoot, opts.outDir)
+    : dryRun
+      ? resolve(repoRoot, 'artifacts/tmp', `repin-dryrun-${baselineId}`)
+      : resolve(repoRoot, 'fixtures/legacy-plugins', baselineId)
+
+  rmSync(outDir, { recursive: true, force: true })
+  mkdirSync(outDir, { recursive: true })
+
+  // 1. Pack @conductable/api-v1 and pre-compile rc-consumer from `commit`.
+  const built = packBaselineFromGitRef({
+    repoRoot,
+    gitRef: commit,
+    outDir,
+    baselineId,
+  })
+
+  // 2. Pack the three runnable example plugins from the exact same `commit`.
+  const examples = packExamplesFromCommit({
+    repoRoot,
+    commit,
+    apiTarballPath: built.tarballPath,
+    outDir,
+  })
+
+  // 3. Strip build sources and consumer node_modules so zero compilation is physically enforced.
+  rmSync(join(outDir, 'baseline-src'), { recursive: true, force: true })
+  rmSync(join(outDir, 'consumer', 'src'), { recursive: true, force: true })
+  rmSync(join(outDir, 'consumer', 'tsconfig.json'), { force: true })
+  rmSync(join(outDir, 'consumer', 'node_modules'), { recursive: true, force: true })
+
+  // 4. Construct and validate the pinned COMP-01 baseline descriptor.
+  const retainedRel = dryRun ? null : toRepoRelativeOrNull(repoRoot, outDir)
+  const descriptor = validateComp01Baseline(
+    {
+      baselineId,
+      isRealFrozenRc: true,
+      examplesRunnableInBaseline: true,
+      gitRef: commit,
+      gitDirty: false,
+      retainedArtifactsDir: retainedRel,
+      packageName: built.manifest.packageName,
+      packageVersion: built.manifest.packageVersion,
+      consumerPath: 'fixtures/legacy-plugins/rc-consumer',
+      contractReportSha256: built.manifest.contractReportSha256,
+      pinnedTarballSha256: built.manifest.tarballSha256,
+      pinnedConsumerSha256: built.manifest.compiledConsumerSha256,
+      expectedExports: built.manifest.exports,
+      examples,
+      notes: `Frozen RC baseline packed from clean commit ${commit} (gitDirty=false, examplesRunnableInBaseline=true). Retained artifacts are verified with zero compilation.`,
+    },
+    baselineId,
+  )
+
+  // 5. Verify retained manifest, SHA256SUMS, api-v1 tarball, compiled consumer, and all 3 examples.
+  verifyBaselineManifest(built.manifestPath, outDir)
+  const verified = verifyFrozenBaselineArtifacts({
+    baselineDir: outDir,
+    baseline: descriptor,
+    repoRoot,
+    requireCleanProvenance: true,
+  })
+
+  const descriptorPath = dryRun
+    ? join(outDir, 'comp01-baseline.dryrun.json')
+    : resolve(repoRoot, opts.baselinePath ?? DEFAULT_BASELINE_REL)
+  mkdirSync(dirname(descriptorPath), { recursive: true })
+  writeFileSync(descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`, 'utf8')
+
+  return {
+    dryRun,
+    baselineId,
+    resolvedCommit: commit,
+    outDir,
+    descriptorPath,
+    descriptor,
+    verified,
+  }
+}
+
+function parseCliArgs(argv) {
+  let ref
+  let baselineId
+  let outDir
+  let baselinePath
+  let dryRun = false
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--ref' && argv[i + 1]) {
+      ref = argv[++i]
+    } else if (arg === '--baseline-id' && argv[i + 1]) {
+      baselineId = argv[++i]
+    } else if (arg === '--out' && argv[i + 1]) {
+      outDir = argv[++i]
+    } else if (arg === '--baseline' && argv[i + 1]) {
+      baselinePath = argv[++i]
+    } else if (arg === '--dry-run') {
+      dryRun = true
+    } else {
+      throw new RangeError(`Unknown argument: ${arg}`)
+    }
+  }
+  if (!ref) {
+    throw new RangeError('Missing required --ref <git-commit> argument')
+  }
+  return { ref, baselineId, outDir, baselinePath, dryRun }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const repoRoot = resolve('.')
+  const args = parseCliArgs(process.argv.slice(2))
+  const res = repinRcBaseline({
+    repoRoot,
+    gitRef: args.ref,
+    ...(args.baselineId ? { baselineId: args.baselineId } : {}),
+    ...(args.outDir ? { outDir: args.outDir } : {}),
+    ...(args.baselinePath ? { baselinePath: args.baselinePath } : {}),
+    dryRun: args.dryRun,
+  })
+  process.stdout.write(
+    `${JSON.stringify(
+      {
+        dryRun: res.dryRun,
+        baselineId: res.baselineId,
+        resolvedCommit: res.resolvedCommit,
+        outDir: res.outDir,
+        descriptorPath: res.descriptorPath,
+        tarballSha256: res.descriptor.pinnedTarballSha256,
+        compiledConsumerSha256: res.descriptor.pinnedConsumerSha256,
+        examples: res.descriptor.examples,
+      },
+      null,
+      2,
+    )}\n`,
+  )
+}
