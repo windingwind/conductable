@@ -18,7 +18,6 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  installAndVerifyTarballsInDshProfile,
   packAndAuditR1Packages,
   R1_PUBLISH_PACKAGES,
   resolveDshCliBinary,
@@ -27,6 +26,7 @@ import {
 import {
   assertExactConfiguredPlugins,
   parseDumpConfigPluginEntries,
+  runDshTarballInstallCheck,
 } from '../../scripts/compat/dsh-tarball-install.mjs'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
@@ -145,35 +145,46 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     ).not.toThrow()
   })
 
-  const dshCliForSuite = resolveDshCliBinary()
-  it.skipIf(!dshCliForSuite)(
-    'installs standalone plugin tarballs and @conductable/bundle separately into clean disposable DSH profiles and verifies exact configured entries [NOT_VERIFIED when DSH CLI absent]',
-    async () => {
-      const workDir = makeTempDir('r1-dist-dsh')
-      tempDirs.push(workDir)
-      const packDir = join(workDir, 'packed')
-      const report = packAndAuditR1Packages({ repoRoot: REPO_ROOT, outDir: packDir })
-      expect(report.totalStructuralErrors).toBe(0)
-      expect(report.totalTarballViolations).toBe(0)
+  it('installs standalone plugin tarballs and @conductable/bundle separately into clean disposable DSH profiles when DSH CLI is present, and reports explicit NOT_VERIFIED when absent', async () => {
+    // Always verify absent-CLI path returns explicit NOT_VERIFIED (never PASS).
+    const absentRes = await runDshTarballInstallCheck({
+      dshCli: null,
+      packedPackages: [],
+      workDir: join(REPO_ROOT, 'artifacts/tmp/unused-absent-dsh'),
+    })
+    expect(absentRes.status).toBe('NOT_VERIFIED')
+    expect(absentRes.verificationScope).toBe('configuration')
 
-      const installed = await installAndVerifyTarballsInDshProfile({
-        dshCli: dshCliForSuite!,
-        packedPackages: report.packages,
-        workDir: join(workDir, 'profile-run'),
-      })
-      expect(installed.verificationScope).toBe('configuration')
-      expect(installed.profiles).toEqual(['r1-standalone-check', 'r1-bundle-check'])
-      expect(installed.installedTarballCount).toBe(14)
-      expect(installed.configuredPlugins).toHaveLength(13)
-      expect(installed.configuredPlugins).toContainEqual({
-        id: 'conductable-session',
-        name: '@conductable/session',
-      })
-      expect(installed.configuredPlugins).toContainEqual({
-        id: 'conductable-channel-feishu',
-        name: '@conductable/channel-feishu',
-      })
-    },
-    180_000,
-  )
+    const dshCli = resolveDshCliBinary()
+    if (!dshCli) {
+      return
+    }
+
+    const workDir = makeTempDir('r1-dist-dsh')
+    tempDirs.push(workDir)
+    const packDir = join(workDir, 'packed')
+    const report = packAndAuditR1Packages({ repoRoot: REPO_ROOT, outDir: packDir })
+    expect(report.totalStructuralErrors).toBe(0)
+    expect(report.totalTarballViolations).toBe(0)
+
+    const installed = await runDshTarballInstallCheck({
+      dshCli,
+      packedPackages: report.packages,
+      workDir: join(workDir, 'profile-run'),
+    })
+    expect(installed.status).toBe('PASS')
+    if (installed.status !== 'PASS' || !('profiles' in installed)) return
+    expect(installed.verificationScope).toBe('configuration')
+    expect(installed.profiles).toEqual(['r1-standalone-check', 'r1-bundle-check'])
+    expect(installed.installedTarballCount).toBe(14)
+    expect(installed.configuredPlugins).toHaveLength(13)
+    expect(installed.configuredPlugins).toContainEqual({
+      id: 'conductable-session',
+      name: '@conductable/session',
+    })
+    expect(installed.configuredPlugins).toContainEqual({
+      id: 'conductable-channel-feishu',
+      name: '@conductable/channel-feishu',
+    })
+  }, 180_000)
 })

@@ -306,3 +306,31 @@ export async function installAndVerifyTarballsInDshProfile(opts) {
     await registry.close()
   }
 }
+
+/**
+ * Runs the DSH local-tarball configuration check when `dshCli` is available, or returns an
+ * explicit `NOT_VERIFIED` status (never `PASS`) when the DSH CLI binary is absent.
+ * @param {{
+ *   dshCli: string | null,
+ *   packedPackages: ReadonlyArray<{ name: string, version: string, isPlugin: boolean, tarballPath: string, tarballName: string }>,
+ *   workDir: string,
+ * }} opts
+ */
+export async function runDshTarballInstallCheck(opts) {
+  if (!opts.dshCli) {
+    return {
+      status: 'NOT_VERIFIED',
+      verificationScope: 'configuration',
+      reason: 'dsh CLI binary not installed on this runner',
+    }
+  }
+  const res = await installAndVerifyTarballsInDshProfile({
+    dshCli: opts.dshCli,
+    packedPackages: opts.packedPackages,
+    workDir: opts.workDir,
+  })
+  return {
+    status: 'PASS',
+    ...res,
+  }
+}
