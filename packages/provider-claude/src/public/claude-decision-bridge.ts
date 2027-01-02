@@ -157,22 +157,35 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
     openNativeKeys.add(key)
     openNativeBindingByReq.set(reqKey, nextBinding)
 
+    const rollbackBinding = () => {
+      if (openNativeBindingByReq.get(reqKey) === nextBinding) {
+        if (existingBinding) openNativeBindingByReq.set(reqKey, existingBinding)
+        else openNativeBindingByReq.delete(reqKey)
+      }
+      if (!hadOpenKey) openNativeKeys.delete(key)
+    }
+
     const promise = Promise.resolve()
       .then(async (): Promise<ResultV1<DecisionV1>> => {
-        if (disposed) return fail(conductableError('UNAVAILABLE', 'Claude decision bridge is disposed'))
+        if (disposed) {
+          rollbackBinding()
+          return fail(conductableError('UNAVAILABLE', 'Claude decision bridge is disposed'))
+        }
         if (closedNativeKeys.has(key)) {
+          rollbackBinding()
           return fail(conductableError('EXPIRED', 'Native Claude request closed before intake dispatch'))
         }
-        const res = await options.coordination.command('requestDecision', input)
-        if (!res.ok) {
-          if (openNativeBindingByReq.get(reqKey) === nextBinding) {
-            if (existingBinding) openNativeBindingByReq.set(reqKey, existingBinding)
-            else openNativeBindingByReq.delete(reqKey)
+        try {
+          const res = await options.coordination.command('requestDecision', input)
+          if (!res.ok) {
+            rollbackBinding()
+            return res
           }
-          if (!hadOpenKey) openNativeKeys.delete(key)
-          return res
+          return ok(res.value.decision)
+        } catch (err) {
+          rollbackBinding()
+          throw err
         }
-        return ok(res.value.decision)
       })
       .finally(() => {
         if (inFlightIntake.get(key)?.promise === promise) inFlightIntake.delete(key)
@@ -282,7 +295,10 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
     return ok(outcome)
   }
 
-  const applyDecision = (decision: DecisionV1): Promise<ResultV1<ClaudeDecisionApplyOutcome>> => {
+  const applyDecisionWithEpoch = (
+    decision: DecisionV1,
+    capturedEpoch: number,
+  ): Promise<ResultV1<ClaudeDecisionApplyOutcome>> => {
     const snap = snapshotClaudeDecisionForApply(decision)
     const revKey = `${snap.id}::r${snap.revision}`
     const fingerprint = claudeDecisionApplyFingerprint(snap)
@@ -296,7 +312,6 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
       return existing.promise
     }
 
-    const capturedEpoch = providerEpoch
     const promise = Promise.resolve()
       .then(() => runApply(snap, fingerprint, capturedEpoch))
       .finally(() => {
@@ -305,6 +320,9 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
     inFlightApplies.set(revKey, { fingerprint, promise })
     return promise
   }
+
+  const applyDecision = (decision: DecisionV1): Promise<ResultV1<ClaudeDecisionApplyOutcome>> =>
+    applyDecisionWithEpoch(decision, providerEpoch)
 
   const disposeSession = options.session.subscribe((event) => {
     if (disposed) return
@@ -346,14 +364,16 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
         { scopeId: options.scopeId, kinds: ['decision.decided'] },
         (event) => {
           if (disposed || event.kind !== 'decision.decided') return
+          const capturedEpoch = providerEpoch
           void options.coordination
             .query('getDecision', { decisionId: event.decisionId })
             .then((res) => {
+              if (disposed || providerEpoch !== capturedEpoch) return undefined
               if (!res.ok) {
                 options.onError?.('apply', res.error)
                 return undefined
               }
-              return applyDecision(res.value).then((applyRes) => {
+              return applyDecisionWithEpoch(res.value, capturedEpoch).then((applyRes) => {
                 if (!applyRes.ok) options.onError?.('apply', applyRes.error)
               })
             })
