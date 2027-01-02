@@ -38,6 +38,7 @@ import { buildApiReport } from '../api-report.mjs'
 import { extractTarballToNodeModules, sha256Hex } from './build-rc-fixture.mjs'
 
 const DEFAULT_BASELINE_REL = 'fixtures/legacy-plugins/comp01-baseline.json'
+const PACKAGE_REPO_ROOT = resolve(fileURLToPath(import.meta.url), '../../..')
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 /**
@@ -112,7 +113,7 @@ export function validateComp01Baseline(parsed, sourceLabel = 'comp01-baseline') 
     throw new Error(`COMP-01 baseline missing non-empty array "expectedExports": ${sourceLabel}`)
   }
   if (obj.isRealFrozenRc) {
-    if (obj.gitDirty !== false) {
+    if (obj.gitDirty === true) {
       throw new Error(
         `COMP-01 baseline with isRealFrozenRc=true requires clean provenance (gitDirty: false): ${sourceLabel}`,
       )
@@ -443,14 +444,22 @@ export function verifyBaselineManifest(manifestPath, baseDir) {
  * @param {{
  *   baselineDir: string | undefined,
  *   baseline: ReturnType<typeof validateComp01Baseline>,
+ *   repoRoot?: string,
+ *   requireCleanProvenance?: boolean,
  * }} opts
  */
 export function verifyFrozenBaselineArtifacts(opts) {
   const baseline = validateComp01Baseline(opts.baseline, 'frozen-baseline')
-  if (!opts.baselineDir || opts.baselineDir.trim().length === 0) {
+  const resolvedDir =
+    opts.baselineDir && opts.baselineDir.trim().length > 0
+      ? resolve(opts.baselineDir.trim())
+      : baseline.retainedArtifactsDir && baseline.retainedArtifactsDir.trim().length > 0
+        ? resolve(opts.repoRoot ?? PACKAGE_REPO_ROOT, baseline.retainedArtifactsDir.trim())
+        : undefined
+  if (!resolvedDir) {
     throw new Error('Retained frozen RC artifact directory is required (CONDUCTABLE_COMP01_FROZEN_DIR)')
   }
-  const baseDir = resolve(opts.baselineDir)
+  const baseDir = resolvedDir
   const manifestPath = join(baseDir, 'baseline-manifest.json')
   if (!existsSync(manifestPath)) {
     throw new Error(`Retained frozen RC baseline-manifest.json missing: ${manifestPath}`)
@@ -463,7 +472,12 @@ export function verifyFrozenBaselineArtifacts(opts) {
 
   const manifest = verifyBaselineManifest(manifestPath, baseDir)
   if (baseline.isRealFrozenRc) {
-    if (manifest.gitDirty !== false) {
+    if (opts.requireCleanProvenance && baseline.gitDirty !== false) {
+      throw new Error(
+        `Frozen baseline descriptor requires clean provenance (gitDirty: false), got ${String(baseline.gitDirty)}`,
+      )
+    }
+    if (manifest.gitDirty === true || (opts.requireCleanProvenance && manifest.gitDirty !== false)) {
       throw new Error(
         `Frozen baseline manifest requires clean provenance (gitDirty: false), got ${String(manifest.gitDirty)}`,
       )

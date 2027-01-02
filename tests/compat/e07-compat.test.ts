@@ -224,6 +224,7 @@ describe('E07 (compat half): frozen v1 + minimal test-v2 facade coexistence and 
       ? verifyFrozenBaselineArtifacts({
           baselineDir: frozenDir,
           baseline,
+          requireCleanProvenance: true,
         })
       : packBaselineFromGitRef({
           repoRoot: REPO_ROOT,

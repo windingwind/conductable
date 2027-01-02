@@ -83,6 +83,7 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
       ? verifyFrozenBaselineArtifacts({
           baselineDir: frozenDir,
           baseline,
+          requireCleanProvenance: true,
         })
       : packBaselineFromGitRef({
           repoRoot: REPO_ROOT,
@@ -325,6 +326,7 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         baselineId: 'rc-retained-sim',
         isRealFrozenRc: true,
         gitDirty: false,
+        retainedArtifactsDir: null,
         pinnedTarballSha256: frozenBuild.manifest.tarballSha256,
         pinnedConsumerSha256: frozenBuild.manifest.compiledConsumerSha256,
       },
@@ -333,7 +335,11 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
 
     // Negative control: isRealFrozenRc=true with missing retained directory fails closed.
     expect(() =>
-      verifyFrozenBaselineArtifacts({ baselineDir: undefined, baseline: frozenDescriptor }),
+      verifyFrozenBaselineArtifacts({
+        baselineDir: undefined,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
     ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
 
     // Negative control: retained baseline-manifest.json with gitDirty=true fails closed.
@@ -345,7 +351,27 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     dirtyManifest['gitDirty'] = true
     writeFileSync(dirtyManifestPath, JSON.stringify(dirtyManifest, null, 2) + '\n', 'utf8')
     expect(() =>
-      verifyFrozenBaselineArtifacts({ baselineDir: dirtyCopyDir, baseline: frozenDescriptor }),
+      verifyFrozenBaselineArtifacts({
+        baselineDir: dirtyCopyDir,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
+    ).toThrow(/gitDirty: false/)
+
+    // Negative control: retained baseline-manifest.json with missing gitDirty fails closed when clean provenance is required.
+    const missingDirtyDir = makeTempDir('comp01-missing-dirty')
+    tempDirs.push(missingDirtyDir)
+    cpSync(frozenDir, missingDirtyDir, { recursive: true })
+    const missingDirtyManifestPath = join(missingDirtyDir, 'baseline-manifest.json')
+    const missingDirtyManifest = JSON.parse(readFileSync(missingDirtyManifestPath, 'utf8')) as Record<string, unknown>
+    delete missingDirtyManifest['gitDirty']
+    writeFileSync(missingDirtyManifestPath, JSON.stringify(missingDirtyManifest, null, 2) + '\n', 'utf8')
+    expect(() =>
+      verifyFrozenBaselineArtifacts({
+        baselineDir: missingDirtyDir,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
     ).toThrow(/gitDirty: false/)
 
     // Negative control: retained baseline-manifest.json with mismatched resolvedCommit fails closed.
@@ -357,7 +383,11 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     wrongCommitManifest['resolvedCommit'] = '0'.repeat(40)
     writeFileSync(wrongCommitManifestPath, JSON.stringify(wrongCommitManifest, null, 2) + '\n', 'utf8')
     expect(() =>
-      verifyFrozenBaselineArtifacts({ baselineDir: wrongCommitDir, baseline: frozenDescriptor }),
+      verifyFrozenBaselineArtifacts({
+        baselineDir: wrongCommitDir,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
     ).toThrow(/resolvedCommit mismatch/)
 
     // Positive frozen path: verifies retained artifacts with zero compilation, keeps retained
