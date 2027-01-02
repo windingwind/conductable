@@ -134,7 +134,7 @@ describe('L3(codex): real-model native approval round trip with parameter bindin
       expect(send.status).toBe('accepted')
 
       const pending = (await approvalOpened).request
-      const bindingCheck = verifyNativeApprovalPayloadAndDigest(
+      const bindingCheck = await verifyNativeApprovalPayloadAndDigest(
         rawTraces,
         pending.nativeRequestId,
         'l3-approval-target',

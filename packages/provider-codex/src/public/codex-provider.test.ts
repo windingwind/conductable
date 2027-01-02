@@ -5,7 +5,7 @@
  * receipts, initialPrompt/attachments, question-ID answers, and paginated native discovery.
  */
 import { PassThrough } from 'node:stream'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { asRequestId, isConductableErrorV1, toConductableError } from '@conductable/api-v1/common'
 import type { BindingId, ParticipantId } from '@conductable/api-v1/organization'
 import {
@@ -941,5 +941,246 @@ describe('CodexRuntimeProvider regression suite', () => {
     expect(intRes2.status).toBe('rejected')
     expect(stopFake.receivedFrames.filter((f) => f['method'] === 'turn/interrupt')).toHaveLength(1)
     await provider2.dispose()
+  })
+
+  it('fences async server-request intake per task across same-generation and cross-reconnect completion orders', async () => {
+    const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle)
+    const held: Array<() => void> = []
+    const digestSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation((alg, data) => {
+      return new Promise<ArrayBuffer>((resolve, reject) => {
+        held.push(() => {
+          void origDigest(alg, data).then(resolve, reject)
+        })
+      })
+    })
+    const waitForHeld = async (count: number) => {
+      for (let i = 0; i < 50 && held.length < count; i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+      expect(held.length).toBeGreaterThanOrEqual(count)
+    }
+
+    try {
+      // (a) Same generation: old 42 -> resolved(42) -> new 42, complete new BEFORE old.
+      // Only "new" may open and appear in snapshot (old must never resurrect).
+      const fake1 = createFakeServer()
+      const provider1 = new CodexRuntimeProvider({
+        providerInstanceId: asProviderInstanceId('codex:intake-same-gen'),
+        createTransport: fake1.createTransport,
+      })
+      const opened1: Array<{ nativeRequestId: string; summary: string }> = []
+      provider1.subscribe((ev) => {
+        if (ev.kind === 'request.opened') {
+          opened1.push({ nativeRequestId: ev.request.nativeRequestId, summary: ev.request.summary })
+        }
+      })
+      await provider1.connect()
+      const ref1 = (await provider1.create({ requestId: asRequestId('ig-c1') })).data?.sessionRef
+      if (!ref1) throw new Error('expected ref1')
+
+      fake1.emit({
+        id: 42,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref1.nativeId, turnId: 'u1', itemId: 'i1', reason: 'old' },
+      })
+      await waitForHeld(1)
+      fake1.emit({ method: 'serverRequest/resolved', params: { threadId: ref1.nativeId, requestId: 42 } })
+      fake1.emit({
+        id: 42,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref1.nativeId, turnId: 'u1', itemId: 'i2', reason: 'new' },
+      })
+      await waitForHeld(2)
+
+      // Complete new (index 1) BEFORE old (index 0).
+      held[1]!()
+      await new Promise((r) => setImmediate(r))
+      held[0]!()
+      await new Promise((r) => setImmediate(r))
+
+      const snap1 = await provider1.snapshot(ref1)
+      expect(opened1).toEqual([{ nativeRequestId: '42', summary: 'new' }])
+      expect(snap1.pendingRequests).toHaveLength(1)
+      expect(snap1.pendingRequests[0]?.summary).toBe('new')
+      await provider1.dispose()
+
+      // (b) Across reconnect: old 42 held -> crash -> reconnect -> new 42 held -> resolved(42),
+      // complete old BEFORE new -> neither may open.
+      held.length = 0
+      const fake2 = createFakeServer()
+      const provider2 = new CodexRuntimeProvider({
+        providerInstanceId: asProviderInstanceId('codex:intake-reconnect'),
+        createTransport: fake2.createTransport,
+      })
+      const opened2: Array<{ nativeRequestId: string; summary: string }> = []
+      provider2.subscribe((ev) => {
+        if (ev.kind === 'request.opened') {
+          opened2.push({ nativeRequestId: ev.request.nativeRequestId, summary: ev.request.summary })
+        }
+      })
+      await provider2.connect()
+      const ref2 = (await provider2.create({ requestId: asRequestId('ig-c2') })).data?.sessionRef
+      if (!ref2) throw new Error('expected ref2')
+
+      fake2.emit({
+        id: 42,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref2.nativeId, turnId: 'u1', itemId: 'i1', reason: 'old-gen' },
+      })
+      await waitForHeld(1)
+
+      fake2.crash()
+      await new Promise((r) => setImmediate(r))
+      await provider2.connect()
+
+      fake2.emit({
+        id: 42,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref2.nativeId, turnId: 'u2', itemId: 'i2', reason: 'new-gen' },
+      })
+      await waitForHeld(2)
+      fake2.emit({ method: 'serverRequest/resolved', params: { threadId: ref2.nativeId, requestId: 42 } })
+      await new Promise((r) => setImmediate(r))
+
+      // Complete old (index 0) BEFORE new (index 1).
+      held[0]!()
+      await new Promise((r) => setImmediate(r))
+      held[1]!()
+      await new Promise((r) => setImmediate(r))
+
+      const snap2 = await provider2.snapshot(ref2)
+      expect(opened2).toHaveLength(0)
+      expect(snap2.pendingRequests).toHaveLength(0)
+      await provider2.dispose()
+    } finally {
+      digestSpy.mockRestore()
+    }
+  })
+
+  it('queues current-generation approvals during held reconnect reconciliation and drops those resolved before release', async () => {
+    const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle)
+    const digestDone: Array<Promise<unknown>> = []
+    const digestSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation((alg, data) => {
+      const p = origDigest(alg, data)
+      digestDone.push(p)
+      return p
+    })
+
+    const fake = createFakeServer({ holdThreadRead: true })
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:held-reconcile'),
+      createTransport: fake.createTransport,
+    })
+    const openedIds: string[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'request.opened') openedIds.push(ev.request.nativeRequestId)
+    })
+
+    try {
+      await provider.connect()
+      const ref = (await provider.create({ requestId: asRequestId('hr-c1') })).data?.sessionRef
+      if (!ref) throw new Error('expected ref')
+
+      fake.crash()
+      await new Promise((r) => setImmediate(r))
+
+      // Start reconnect; thread/read is held inside reconcileAfterRestart while initialized===false.
+      const reconnectPromise = provider.connect()
+      for (let i = 0; i < 50 && !fake.receivedFrames.some((f) => f['method'] === 'thread/read'); i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+
+      // Emit approval 11 (remains open) and approval 13 (resolved after digest completes, before reconciliation finishes).
+      fake.emit({
+        id: 11,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i11', reason: 'during-reconcile-open' },
+      })
+      fake.emit({
+        id: 13,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i13', reason: 'during-reconcile-resolved' },
+      })
+      for (let i = 0; i < 50 && digestDone.length < 2; i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+      expect(digestDone).toHaveLength(2)
+      await Promise.all(digestDone)
+      await new Promise((r) => setImmediate(r))
+
+      // Both 11 and 13 have finished hashing and been queued in deferredStartupRequests; resolve 13 before release.
+      fake.emit({ method: 'serverRequest/resolved', params: { threadId: ref.nativeId, requestId: 13 } })
+      await new Promise((r) => setImmediate(r))
+
+      // Neither should have emitted before reconciliation finishes.
+      expect(openedIds).toHaveLength(0)
+
+      fake.releaseHeldThreadReads()
+      await reconnectPromise
+
+      fake.emit({
+        id: 12,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i12', reason: 'after-reconcile' },
+      })
+      for (let i = 0; i < 50 && digestDone.length < 3; i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+      await Promise.all(digestDone)
+      await new Promise((r) => setImmediate(r))
+
+      const snap = await provider.snapshot(ref)
+      expect(openedIds).toEqual(['11', '12'])
+      expect(snap.pendingRequests.map((r) => r.nativeRequestId).toSorted()).toEqual(['11', '12'])
+      await provider.dispose()
+    } finally {
+      digestSpy.mockRestore()
+    }
+  })
+
+  it('fails loudly via JSON-RPC error and payload-free diagnostic log when action digest computation fails', async () => {
+    const fake = createFakeServer()
+    const provider = new CodexRuntimeProvider({
+      providerInstanceId: asProviderInstanceId('codex:digest-fail'),
+      createTransport: fake.createTransport,
+    })
+    const opened: RuntimeEventV1[] = []
+    provider.subscribe((ev) => {
+      if (ev.kind === 'request.opened') opened.push(ev)
+    })
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const digestSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockRejectedValueOnce(new RangeError('synthetic digest failure'))
+
+    try {
+      await provider.connect()
+      const ref = (await provider.create({ requestId: asRequestId('df-c1') })).data?.sessionRef
+      if (!ref) throw new Error('expected ref')
+
+      const secretSentinel = 'TOP_SECRET_PAYLOAD_SHOULD_NOT_BE_LOGGED'
+      fake.emit({
+        id: 99,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i99', reason: secretSentinel },
+      })
+      await new Promise((r) => setTimeout(r, 15))
+
+      const snap = await provider.snapshot(ref)
+      expect(opened).toHaveLength(0)
+      expect(snap.pendingRequests).toHaveLength(0)
+
+      const errFrame = fake.receivedFrames.find((f) => f['id'] === 99 && 'error' in f)
+      expect(errFrame).toBeDefined()
+      expect((errFrame?.['error'] as { code?: number })?.code).toBe(-32602)
+
+      expect(errSpy).toHaveBeenCalledTimes(1)
+      const logged = String(errSpy.mock.calls[0]?.[0] ?? '')
+      expect(logged).toContain('nativeRequestId=99')
+      expect(logged).toContain('item/commandExecution/requestApproval')
+      expect(logged).not.toContain(secretSentinel)
+      await provider.dispose()
+    } finally {
+      digestSpy.mockRestore()
+      errSpy.mockRestore()
+    }
   })
 })
