@@ -133,16 +133,20 @@ async function createAllowlistedCodexE02Session(params: {
         label: `codex:${requestId}`,
         waitFor: 'turn-completed',
       })
-      const receipt = await provider.execute(
-        ref,
-        { kind: 'send', requestId: reqId, content: prompt },
-        { toolAttachment: params.attachment },
-      )
-      if (receipt.status !== 'accepted') {
+      try {
+        const receipt = await provider.execute(
+          ref,
+          { kind: 'send', requestId: reqId, content: prompt },
+          { toolAttachment: params.attachment },
+        )
+        if (receipt.status !== 'accepted') {
+          waiter.cancel()
+          throw new Error(`Codex send rejected: ${receipt.error?.code ?? 'UNKNOWN'}`)
+        }
+        await waiter.promise
+      } finally {
         waiter.cancel()
-        throw new Error(`Codex send rejected: ${receipt.error?.code ?? 'UNKNOWN'}`)
       }
-      await waiter.promise
     },
     async dispose(): Promise<void> {
       disposeApprover()
@@ -205,16 +209,20 @@ async function createClaudeE02Session(params: {
         label: `claude:${requestId}`,
         waitFor: 'command-settled',
       })
-      const receipt = await provider.execute(
-        ref,
-        { kind: 'send', requestId: reqId, content: prompt },
-        { toolAttachment: params.attachment },
-      )
-      if (receipt.status !== 'accepted') {
+      try {
+        const receipt = await provider.execute(
+          ref,
+          { kind: 'send', requestId: reqId, content: prompt },
+          { toolAttachment: params.attachment },
+        )
+        if (receipt.status !== 'accepted') {
+          waiter.cancel()
+          throw new Error(`Claude send rejected: ${receipt.error?.code ?? 'UNKNOWN'}`)
+        }
+        await waiter.promise
+      } finally {
         waiter.cancel()
-        throw new Error(`Claude send rejected: ${receipt.error?.code ?? 'UNKNOWN'}`)
       }
-      await waiter.promise
     },
     async dispose(): Promise<void> {
       disposeApprover()

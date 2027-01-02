@@ -249,11 +249,10 @@ export async function runLiveE01(options?: {
     )
     try {
       unwrapOk(await owner.session.command('send', { sessionId, requestId: reqId, content }), `${requestIdStr} send`)
-    } catch (err) {
+      await waiter.promise
+    } finally {
       waiter.cancel()
-      throw err
     }
-    await waiter.promise
   }
 
   let dshSession: LiveHarnessSession | null = null

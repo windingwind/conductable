@@ -3,7 +3,7 @@
  * verifier, live binding verifier, and bidirectional E02 ring validator for live E01/E02 probes.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   type RequestId,
@@ -18,7 +18,12 @@ import type {
 } from '../../../packages/api-v1/src/session/index.js'
 import { getDshVersion } from '../../integration/support/index.js'
 import { buildIsolatedCodexEnv, isReadableDirectory } from '../codex/codex-env-isolation.mjs'
-import { findAmbientClaudeOverrideVars, type RingHopRecord } from '../ring/ring-preflight.js'
+import {
+  findAmbientClaudeOverrideVars,
+  hasUsableClaudeHomeAuth,
+  hasUsableDshCredentials,
+  type RingHopRecord,
+} from '../ring/ring-preflight.js'
 import {
   resolveIsolatedHarnessHome,
   type ProbeEvidenceManifest,
@@ -165,13 +170,12 @@ export function preflightThreeHomesIsolated(
   }
 
   // Only after all three designated homes exist and are readable do we invoke isolated CLIs.
-  const dshCreds = join(dshHome, '.credentials.yaml')
-  if (!existsSync(dshCreds) || readFileSync(dshCreds, 'utf8').trim().length === 0) {
+  if (!hasUsableDshCredentials(dshHome)) {
     reasons.push('CONDUCTABLE_TEST_DSH_HOME lacks usable .credentials.yaml')
   }
   let dshVersion: string | null = null
   try {
-    dshVersion = getDshVersion()
+    dshVersion = getDshVersion(sourceEnv['DSH_CLI'])
   } catch {
     reasons.push('DSH CLI version check failed')
   }
@@ -198,12 +202,20 @@ export function preflightThreeHomesIsolated(
   if (!claudeVersion) {
     reasons.push('claude CLI unavailable in isolated env')
   } else {
-    const hasAuthFile =
-      existsSync(join(claudeRes.homeDir, '.credentials.json')) ||
-      existsSync(join(claudeRes.homeDir, 'auth.json')) ||
-      existsSync(join(claudeRes.homeDir, '.claude.json'))
-    if (!hasAuthFile) {
-      reasons.push('CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth state')
+    let hasAuth = hasUsableClaudeHomeAuth(claudeRes.homeDir)
+    if (!hasAuth) {
+      const authStatusRes = runIsolatedCli('claude', ['auth', 'status'], claudeEnv)
+      if (authStatusRes.status === 0 && authStatusRes.out) {
+        try {
+          const parsed = JSON.parse(authStatusRes.out) as { loggedIn?: unknown }
+          if (parsed && typeof parsed === 'object' && parsed.loggedIn === true) hasAuth = true
+        } catch {
+          // Non-JSON or malformed output is not valid auth.
+        }
+      }
+    }
+    if (!hasAuth) {
+      reasons.push('CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials')
     }
   }
 
@@ -336,6 +348,10 @@ export function createSessionTurnWaiter(
     },
   )
 
+  // Prevent unhandledRejection if the caller cancels after an early failed/in-doubt settlement
+  // (e.g. dispatch returned a rejected receipt or threw); awaiting `promise` still rejects normally.
+  promise.catch(() => {})
+
   return { promise, cancel: cleanup }
 }
 
@@ -373,15 +389,13 @@ export function verifyRetainedHistoryContinuity(
   return { ok: reasons.length === 0, reasons }
 }
 
-/** Verifies that an active organization binding matches the provider's actual returned `SessionRef`. */
+/** Verifies that an active organization binding matches the exact canonical `<providerInstanceId>:<nativeId>` encoding. */
 export function verifyLiveSessionBinding(
   bindings: readonly BindingRecordV1[],
   expectedSessionRef: SessionRef,
 ): { readonly ok: boolean; readonly matchedEndpointRef: string | null } {
-  const suffix = `:${expectedSessionRef.nativeId}`
-  const match = bindings.find(
-    (b) => b.status === 'active' && (b.endpointRef === expectedSessionRef.id || b.endpointRef.endsWith(suffix)),
-  )
+  const expectedEndpointRef = `${expectedSessionRef.providerInstanceId}:${expectedSessionRef.nativeId}`
+  const match = bindings.find((b) => b.status === 'active' && b.endpointRef === expectedEndpointRef)
   return { ok: Boolean(match), matchedEndpointRef: match?.endpointRef ?? null }
 }
 
