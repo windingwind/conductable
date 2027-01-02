@@ -34,6 +34,11 @@ import {
   createAccessService,
   createSessionRegistry,
 } from '../../../packages/session/src/index.js'
+import {
+  applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
+} from '../../integration/claude/p0-b-support.mjs'
 import { buildIsolatedCodexEnv } from '../codex/codex-env-isolation.mjs'
 import { createRealDshLiveSession } from '../ring/dsh-live-session.js'
 import type { LiveHarnessSession } from '../ring/live-ring-runner.js'
@@ -259,6 +264,8 @@ export async function runLiveE01(options?: {
   let disposeDshReg: (() => void) | null = null
   let codexProvider: CodexRuntimeProvider | null = null
   let disposeCodexReg: (() => void) | null = null
+  let claudeDisposable: ReturnType<typeof cloneClaudeAuthToDisposableConfigDir> | null = null
+  let restoreClaudeEnv: (() => void) | null = null
   let claudeProvider1: ReturnType<typeof createClaudeProvider> | null = null
   let disposeClaudeReg1: (() => void) | null = null
   let claudeProvider2: ReturnType<typeof createClaudeProvider> | null = null
@@ -303,10 +310,14 @@ export async function runLiveE01(options?: {
     })
     await sessionReg.reconcileProvider(codexId)
 
+    claudeDisposable = cloneClaudeAuthToDisposableConfigDir(preflight.claudeHome, undefined, sourceEnv)
+    assertNotDesignatedClaudeTestHome(claudeDisposable.configDir, sourceEnv)
+    restoreClaudeEnv = applyIsolatedClaudeProcessEnv(claudeDisposable.configDir, sourceEnv)
+
     const claudeId = asProviderInstanceId('claude:e01-live')
     claudeProvider1 = createClaudeProvider({
       providerInstanceId: claudeId,
-      configDir: preflight.claudeHome,
+      configDir: claudeDisposable.configDir,
       defaultWorkspace: { rootPath: claudeWorkspace },
       model: DEFAULT_CLAUDE_MODEL,
       settingSources: ['user', 'project'],
@@ -422,10 +433,10 @@ export async function runLiveE01(options?: {
       codexObs1.ownership === 'managed' &&
       codexObs1.lifecycle === 'live'
 
-    // Reload Claude on the SAME workspace; verify retained session/history AND marker recall without repeating marker.
+    // Reload Claude on the SAME workspace & disposable config dir; verify retained session/history AND marker recall without repeating marker.
     claudeProvider2 = createClaudeProvider({
       providerInstanceId: claudeId,
-      configDir: preflight.claudeHome,
+      configDir: claudeDisposable.configDir,
       defaultWorkspace: { rootPath: claudeWorkspace },
       model: DEFAULT_CLAUDE_MODEL,
       settingSources: ['user', 'project'],
@@ -556,10 +567,18 @@ export async function runLiveE01(options?: {
     logs.push(`[E01-live] FAIL: ${message}`)
     trace.push({ step: 'error', message })
   } finally {
-    if (disposeClaudeReg1) disposeClaudeReg1()
-    if (claudeProvider1) claudeProvider1.dispose()
-    if (disposeClaudeReg2) disposeClaudeReg2()
-    if (claudeProvider2) claudeProvider2.dispose()
+    try {
+      if (disposeClaudeReg1) disposeClaudeReg1()
+      if (claudeProvider1) claudeProvider1.dispose()
+      if (disposeClaudeReg2) disposeClaudeReg2()
+      if (claudeProvider2) claudeProvider2.dispose()
+    } finally {
+      try {
+        restoreClaudeEnv?.()
+      } finally {
+        claudeDisposable?.dispose()
+      }
+    }
     if (disposeCodexReg) disposeCodexReg()
     if (codexProvider) await codexProvider.dispose()
     if (disposeDshReg) disposeDshReg()

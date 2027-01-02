@@ -41,6 +41,11 @@ import {
   InMemoryOwnerSecretStore,
   createAccessService,
 } from '../../../packages/session/src/index.js'
+import {
+  applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
+} from '../../integration/claude/p0-b-support.mjs'
 import { buildIsolatedCodexEnv } from '../codex/codex-env-isolation.mjs'
 import { createRealDshLiveSession } from '../ring/dsh-live-session.js'
 import { isAllowedRingToolRequest, type LiveHarnessSession } from '../ring/live-ring-runner.js'
@@ -155,79 +160,108 @@ async function createAllowlistedCodexE02Session(params: {
   }
 }
 
-async function createClaudeE02Session(params: {
+/** Creates a live E02 Claude session pinned to a disposable mode-0700 clone of `homeDir` (never `homeDir` itself). */
+export async function createClaudeE02Session(params: {
   readonly homeDir: string
   readonly workspace: string
   readonly attachment: ResolvedToolAttachmentV1
+  readonly sourceEnv?: NodeJS.ProcessEnv
 }): Promise<LiveSessionWithRef> {
-  const provider = createClaudeProvider({
-    providerInstanceId: asProviderInstanceId('claude:e02-live'),
-    configDir: params.homeDir,
-    defaultWorkspace: { rootPath: params.workspace },
-    model: DEFAULT_CLAUDE_MODEL,
-    settingSources: ['user', 'project'],
-    permissionMode: 'default',
-  })
-  const created = await provider.create(
-    { requestId: asRequestId('e02-claude-create'), workspace: { rootPath: params.workspace } },
-    { toolAttachment: params.attachment },
-  )
-  const ref = created.data?.sessionRef
-  if (!ref) {
-    provider.dispose()
-    throw new Error(`Claude live create failed: ${created.error?.code ?? 'UNKNOWN'}`)
-  }
-  let approveSeq = 0
-  const disposeApprover = provider.subscribe((ev) => {
-    if (ev.kind !== 'request.opened') return
-    const req = ev.request
-    const allowed = isAllowedRingToolRequest('claude', params.attachment.launch.serverName, req.detail)
-    approveSeq += 1
-    void provider
-      .execute(req.sessionRef, {
-        kind: 'resolveRequest',
-        requestId: asRequestId(`e02-claude-approve-${approveSeq}`),
-        nativeRequestId: req.nativeRequestId,
-        actionDigest: req.actionDigest,
-        generation: req.generation,
-        decision: allowed
-          ? { action: 'approve', reason: 'Approved conductable messaging tool on bound MCP server' }
-          : { action: 'deny', reason: 'Denied non-conductable or foreign-server tool' },
-      })
-      .catch(() => {})
-  })
-  return {
-    harness: 'claude',
-    nativeId: ref.nativeId,
-    sessionRef: ref,
-    modelId: DEFAULT_CLAUDE_MODEL,
-    async runPrompt(prompt: string, requestId: string): Promise<void> {
-      const reqId = asRequestId(requestId)
-      const waiter = createSessionTurnWaiter((cb) => provider.subscribe(cb), {
-        sessionId: ref.id,
-        requestId: reqId,
-        label: `claude:${requestId}`,
-        waitFor: 'command-settled',
-      })
+  const disposable = cloneClaudeAuthToDisposableConfigDir(params.homeDir, undefined, params.sourceEnv)
+  let restoreEnv: (() => void) | null = null
+  let provider: ReturnType<typeof createClaudeProvider> | null = null
+  let disposeApprover: (() => void) | null = null
+
+  const cleanupAll = () => {
+    try {
+      disposeApprover?.()
+    } finally {
       try {
-        const receipt = await provider.execute(
-          ref,
-          { kind: 'send', requestId: reqId, content: prompt },
-          { toolAttachment: params.attachment },
-        )
-        if (receipt.status !== 'accepted') {
-          waiter.cancel()
-          throw new Error(`Claude send rejected: ${receipt.error?.code ?? 'UNKNOWN'}`)
-        }
-        await waiter.promise
+        provider?.dispose()
       } finally {
-        waiter.cancel()
+        try {
+          restoreEnv?.()
+        } finally {
+          disposable.dispose()
+        }
       }
-    },
-    async dispose(): Promise<void> {
-      disposeApprover()
-      provider.dispose()
-    },
+    }
+  }
+
+  try {
+    assertNotDesignatedClaudeTestHome(disposable.configDir, params.sourceEnv)
+    restoreEnv = applyIsolatedClaudeProcessEnv(disposable.configDir, params.sourceEnv)
+    provider = createClaudeProvider({
+      providerInstanceId: asProviderInstanceId('claude:e02-live'),
+      configDir: disposable.configDir,
+      defaultWorkspace: { rootPath: params.workspace },
+      model: DEFAULT_CLAUDE_MODEL,
+      settingSources: ['user', 'project'],
+      permissionMode: 'default',
+    })
+    const created = await provider.create(
+      { requestId: asRequestId('e02-claude-create'), workspace: { rootPath: params.workspace } },
+      { toolAttachment: params.attachment },
+    )
+    const ref = created.data?.sessionRef
+    if (!ref) {
+      throw new Error(`Claude live create failed: ${created.error?.code ?? 'UNKNOWN'}`)
+    }
+    const activeProvider = provider
+    let approveSeq = 0
+    disposeApprover = activeProvider.subscribe((ev) => {
+      if (ev.kind !== 'request.opened') return
+      const req = ev.request
+      const allowed = isAllowedRingToolRequest('claude', params.attachment.launch.serverName, req.detail)
+      approveSeq += 1
+      void activeProvider
+        .execute(req.sessionRef, {
+          kind: 'resolveRequest',
+          requestId: asRequestId(`e02-claude-approve-${approveSeq}`),
+          nativeRequestId: req.nativeRequestId,
+          actionDigest: req.actionDigest,
+          generation: req.generation,
+          decision: allowed
+            ? { action: 'approve', reason: 'Approved conductable messaging tool on bound MCP server' }
+            : { action: 'deny', reason: 'Denied non-conductable or foreign-server tool' },
+        })
+        .catch(() => {})
+    })
+    return {
+      harness: 'claude',
+      nativeId: ref.nativeId,
+      sessionRef: ref,
+      modelId: DEFAULT_CLAUDE_MODEL,
+      async runPrompt(prompt: string, requestId: string): Promise<void> {
+        const reqId = asRequestId(requestId)
+        const waiter = createSessionTurnWaiter((cb) => activeProvider.subscribe(cb), {
+          sessionId: ref.id,
+          requestId: reqId,
+          label: `claude:${requestId}`,
+          waitFor: 'command-settled',
+        })
+        try {
+          const receipt = await activeProvider.execute(
+            ref,
+            { kind: 'send', requestId: reqId, content: prompt },
+            { toolAttachment: params.attachment },
+          )
+          if (receipt.status !== 'accepted') {
+            waiter.cancel()
+            throw new Error(`Claude send rejected: ${receipt.error?.code ?? 'UNKNOWN'}`)
+          }
+          await waiter.promise
+        } finally {
+          waiter.cancel()
+        }
+      },
+      async dispose(): Promise<void> {
+        cleanupAll()
+      },
+    }
+  } catch (err) {
+    cleanupAll()
+    throw err
   }
 }
 
@@ -493,6 +527,7 @@ export async function runLiveE02(options?: {
         homeDir: preflight.claudeHome,
         workspace: claudeWorkspace,
         attachment: ringEnv.claudeAttachment,
+        sourceEnv,
       }),
     )
 

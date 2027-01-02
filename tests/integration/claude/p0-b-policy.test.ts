@@ -2,9 +2,9 @@
  * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
  * CLI argument validation, and sentinel-secret redaction.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
 import type { RuntimeEventV1 } from '../../../packages/api-v1/src/session/index.js'
@@ -42,6 +42,8 @@ import {
 } from './p0-b-support.mjs'
 import { createRealClaudeLiveSession } from '../../probes/ring/live-ring-runner.js'
 import { checkRingPreflight } from '../../probes/ring/ring-preflight.js'
+import { preflightThreeHomesIsolated } from '../../probes/scenarios/e01-e02-live-helpers.js'
+import { createClaudeE02Session } from '../../probes/scenarios/e02-live-runner.js'
 import { createResolvedToolAttachment } from '../../../packages/api-v1/src/session/index.js'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 import {
@@ -715,6 +717,111 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         rmSync(symlinkCredHome, { recursive: true, force: true })
         rmSync(authJsonOnlyHome, { recursive: true, force: true })
         rmSync(regularCredHome, { recursive: true, force: true })
+      }
+
+      // 7. E01/E02 live runners & preflight never point CLAUDE_CONFIG_DIR at CONDUCTABLE_TEST_CLAUDE_HOME
+      //    and clone auth into a disposable 0700 dir deleted on dispose/failure.
+      const e02Ws = mkdtempSync(join(tmpdir(), 'claude-e02-guard-ws-'))
+      const stubBin = mkdtempSync(join(tmpdir(), 'claude-e01-e02-stub-bin-'))
+      const dshStubHome = mkdtempSync(join(tmpdir(), 'claude-e01-e02-dsh-'))
+      const codexStubHome = mkdtempSync(join(tmpdir(), 'claude-e01-e02-codex-'))
+      const claudeCfgLog = join(stubBin, 'claude-cfg.log')
+      try {
+        // 7a. E02 createClaudeE02Session clones into disposable 0700 dir, never writes to fakeHome, and cleans up.
+        const beforeE02Entries = readdirSync(fakeHome).toSorted()
+        const beforeE02Clones = existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0
+        const e02Session = await createClaudeE02Session({
+          homeDir: fakeHome,
+          workspace: e02Ws,
+          attachment,
+          sourceEnv: env,
+        })
+        try {
+          expect(readdirSync(fakeHome).toSorted()).toEqual(beforeE02Entries)
+          expect(existsSync(join(fakeHome, 'conductable-pending-sessions.json'))).toBe(false)
+        } finally {
+          await e02Session.dispose()
+        }
+        expect(readdirSync(fakeHome).toSorted()).toEqual(beforeE02Entries)
+        expect(existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0).toBe(beforeE02Clones)
+
+        // 7a-ii. E02 createClaudeE02Session rejects symlink-only/unauthenticated home without modifying
+        //        CLAUDE_CONFIG_DIR, creating disposable dirs, or writing to the home.
+        const savedE02Cfg = process.env['CLAUDE_CONFIG_DIR']
+        process.env['CLAUDE_CONFIG_DIR'] = '/sentinel/prior-e02-claude-dir'
+        try {
+          await expect(
+            createClaudeE02Session({
+              homeDir: symlinkOnlyHome,
+              workspace: e02Ws,
+              attachment,
+              sourceEnv: { CONDUCTABLE_TEST_CLAUDE_HOME: symlinkOnlyHome },
+            }),
+          ).rejects.toThrow()
+          expect(process.env['CLAUDE_CONFIG_DIR']).toBe('/sentinel/prior-e02-claude-dir')
+          expect(existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0).toBe(beforeE02Clones)
+          expect(readdirSync(fakeHome).toSorted()).toEqual(beforeE02Entries)
+        } finally {
+          if (savedE02Cfg === undefined) delete process.env['CLAUDE_CONFIG_DIR']
+          else process.env['CLAUDE_CONFIG_DIR'] = savedE02Cfg
+        }
+
+        // 7b. preflightThreeHomesIsolated runs claude --version in an ephemeral dir (never fakeHome)
+        //     and rejects symlink-only Claude auth.
+        const dshBin = join(stubBin, 'dsh')
+        writeFileSync(dshBin, '#!/bin/sh\necho "0.4.1-stub"\n', 'utf8')
+        chmodSync(dshBin, 0o755)
+        const codexBin = join(stubBin, 'codex')
+        writeFileSync(codexBin, '#!/bin/sh\nif [ "$1" = "login" ]; then echo "Logged in"; exit 0; fi\necho "codex 0.1.0"\n', 'utf8')
+        chmodSync(codexBin, 0o755)
+        const claudeBin = join(stubBin, 'claude')
+        writeFileSync(claudeBin, `#!/bin/sh\necho "$CLAUDE_CONFIG_DIR" >> "${claudeCfgLog}"\necho "2.1.0 (Claude Code)"\n`, 'utf8')
+        chmodSync(claudeBin, 0o755)
+        writeFileSync(join(dshStubHome, '.credentials.yaml'), 'deepseek-account:\n  accessToken: tok\n', 'utf8')
+
+        const preOk = preflightThreeHomesIsolated({
+          PATH: `${stubBin}:/usr/bin:/bin`,
+          DSH_CLI: dshBin,
+          CONDUCTABLE_TEST_DSH_HOME: dshStubHome,
+          CONDUCTABLE_TEST_CODEX_HOME: codexStubHome,
+          CONDUCTABLE_TEST_CLAUDE_HOME: fakeHome,
+        })
+        expect(preOk.ok).toBe(true)
+        const observedClaudeDirs = readFileSync(claudeCfgLog, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+        expect(observedClaudeDirs.length).toBeGreaterThan(0)
+        for (const dir of observedClaudeDirs) {
+          expect(dir).not.toBe(fakeHome)
+          expect(dir).not.toBe(realpathSync(fakeHome))
+        }
+        expect(readdirSync(fakeHome).toSorted()).toEqual(beforeE02Entries)
+
+        const preSymlink = preflightThreeHomesIsolated({
+          PATH: `${stubBin}:/usr/bin:/bin`,
+          DSH_CLI: dshBin,
+          CONDUCTABLE_TEST_DSH_HOME: dshStubHome,
+          CONDUCTABLE_TEST_CODEX_HOME: codexStubHome,
+          CONDUCTABLE_TEST_CLAUDE_HOME: symlinkOnlyHome,
+        })
+        expect(preSymlink.ok).toBe(false)
+
+        // 7c. Static guard: E01 and E02 live runners must use cloneClaudeAuthToDisposableConfigDir
+        //     and must never pass preflight.claudeHome / params.homeDir / claudeRes.homeDir as configDir or CLAUDE_CONFIG_DIR.
+        const scenarioDir = resolve(import.meta.dirname, '../../probes/scenarios')
+        const e01Src = readFileSync(join(scenarioDir, 'e01-live-runner.ts'), 'utf8')
+        const e02Src = readFileSync(join(scenarioDir, 'e02-live-runner.ts'), 'utf8')
+        const helpersSrc = readFileSync(join(scenarioDir, 'e01-e02-live-helpers.ts'), 'utf8')
+        expect(e01Src).toContain('cloneClaudeAuthToDisposableConfigDir')
+        expect(e01Src).toContain('assertNotDesignatedClaudeTestHome')
+        expect(e01Src).not.toMatch(/configDir:\s*preflight\.claudeHome/)
+        expect(e02Src).toContain('cloneClaudeAuthToDisposableConfigDir')
+        expect(e02Src).toContain('assertNotDesignatedClaudeTestHome')
+        expect(e02Src).not.toMatch(/configDir:\s*params\.homeDir/)
+        expect(helpersSrc).not.toMatch(/CLAUDE_CONFIG_DIR:\s*claudeRes\.homeDir/)
+      } finally {
+        rmSync(e02Ws, { recursive: true, force: true })
+        rmSync(stubBin, { recursive: true, force: true })
+        rmSync(dshStubHome, { recursive: true, force: true })
+        rmSync(codexStubHome, { recursive: true, force: true })
       }
     } finally {
       rmSync(fakeHome, { recursive: true, force: true })
