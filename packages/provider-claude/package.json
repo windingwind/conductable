@@ -4,6 +4,11 @@
   "private": true,
   "description": "Claude Code provider (Claude Agent SDK; CLI stream / ACP as documented fallbacks).",
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/windingwind/conductable.git",
+    "directory": "packages/provider-claude"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",

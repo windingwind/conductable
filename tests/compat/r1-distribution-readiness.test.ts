@@ -18,6 +18,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  auditPackageMetadata,
   packAndAuditR1Packages,
   R1_PUBLISH_PACKAGES,
   resolveDshCliBinary,
@@ -125,6 +126,42 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/other.js'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/linux-path.js'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/win-path.js'))).toBe(true)
+
+    // Metadata audit rejects missing or mismatched repository field (required for npm OIDC provenance).
+    const badMetaDir = join(workDir, 'api-v1')
+    mkdirSync(join(badMetaDir, 'lib'), { recursive: true })
+    writeFileSync(
+      join(badMetaDir, 'package.json'),
+      JSON.stringify({
+        name: '@conductable/api-v1',
+        version: '0.0.0',
+        private: true,
+        license: 'UNLICENSED',
+        files: ['lib'],
+        exports: { '.': './lib/index.js' },
+      }),
+    )
+    const missingRepo = auditPackageMetadata(badMetaDir)
+    expect(missingRepo.structuralErrors.some((e) => e.includes('repository must be'))).toBe(true)
+
+    writeFileSync(
+      join(badMetaDir, 'package.json'),
+      JSON.stringify({
+        name: '@conductable/api-v1',
+        version: '0.0.0',
+        private: true,
+        license: 'UNLICENSED',
+        repository: {
+          type: 'git',
+          url: 'https://github.com/windingwind/conductable.git',
+          directory: 'packages/wrong-dir',
+        },
+        files: ['lib'],
+        exports: { '.': './lib/index.js' },
+      }),
+    )
+    const wrongRepoDir = auditPackageMetadata(badMetaDir)
+    expect(wrongRepoDir.structuralErrors.some((e) => e.includes('packages/api-v1'))).toBe(true)
 
     // Dump-config parser rejects wrong-suffix IDs and wrong package names on the same entry,
     // while accepting exact (id, name) pairs even when disabled: true.

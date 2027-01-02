@@ -55,6 +55,7 @@ export const R1_PUBLISH_PACKAGES = Object.freeze([
 const NON_PLUGIN_PACKAGES = new Set(['@conductable/api-v1'])
 const CONFIG_ONLY_PLUGIN_PACKAGES = new Set(['@conductable/bundle'])
 const EXPECTED_DSH_ENGINE_RANGE = '>=0.4.1-alpha.1 <0.5.0'
+const EXPECTED_REPOSITORY_URL = 'https://github.com/windingwind/conductable.git'
 
 const FORBIDDEN_TARBALL_PATH_RULES = [
   { label: 'test file', re: /(?:^|\/)(?:__tests__\/|tests\/|[^/]+\.(?:test|spec)\.[cm]?[jt]sx?$)/i },
@@ -147,6 +148,20 @@ export function auditPackageMetadata(pkgDir, expectedDshRange = EXPECTED_DSH_ENG
     }
   }
 
+  const expectedDirectory = `packages/${basename(pkgDir)}`
+  const repo = pkg.repository
+  if (
+    !repo ||
+    typeof repo !== 'object' ||
+    repo.type !== 'git' ||
+    repo.url !== EXPECTED_REPOSITORY_URL ||
+    repo.directory !== expectedDirectory
+  ) {
+    structuralErrors.push(
+      `repository must be { type: "git", url: "${EXPECTED_REPOSITORY_URL}", directory: "${expectedDirectory}" }`,
+    )
+  }
+
   // Pre-R1 release-gate metadata checks per ADR-0014 Release-time owner steps (blocked until R1 go).
   if (pkg.private === true) {
     r1ReleaseGaps.push('private=true (must remain true until owner R1 go, then removed in release prep PR)')
@@ -156,9 +171,6 @@ export function auditPackageMetadata(pkgDir, expectedDshRange = EXPECTED_DSH_ENG
   }
   if (!pkg.license || pkg.license === 'UNLICENSED') {
     r1ReleaseGaps.push(`license=${String(pkg.license ?? 'missing')} (requires owner-confirmed R1 license)`)
-  }
-  if (!pkg.repository) {
-    r1ReleaseGaps.push('repository missing (required for npm OIDC --provenance verification)')
   }
   if (pkg.publishConfig?.access !== 'public' || pkg.publishConfig?.provenance !== true) {
     r1ReleaseGaps.push('publishConfig missing { access: "public", provenance: true }')

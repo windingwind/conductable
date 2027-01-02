@@ -4,6 +4,11 @@
   "private": true,
   "description": "Codex App Server provider (stdio / Unix socket transport).",
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/windingwind/conductable.git",
+    "directory": "packages/provider-codex"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
