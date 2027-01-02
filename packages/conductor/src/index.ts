@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   RECOVERY_GATE_SERVICE_KEY,
   type RecoveryGateObserverV1,
+  type RecoveryStageRecordV1,
   type RestartRecoveryStageV1,
 } from '@conductable/api-v1/session'
 import {
@@ -134,25 +135,35 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         if (handle) {
           const boundHandle = handle
           void (async () => {
-            let stageStarted = false
+            let stage5: RecoveryStageRecordV1
             try {
-              const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
-              if (disposed || abortController.signal.aborted) return
-              if (stage5.status !== 'ready') {
-                warn?.(
-                  `conductable-conductor failed closed: Stage 5 (outbox) completed with status '${stage5.status}'`,
-                )
+              stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
+            } catch (err) {
+              if (disposed || abortController.signal.aborted || isGateCancellationError(err)) {
                 return
               }
+              warn?.(
+                `conductable-conductor Stage 6 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+              )
+              return
+            }
+
+            if (disposed || abortController.signal.aborted) return
+            if (stage5.status !== 'ready') {
+              warn?.(
+                `conductable-conductor failed closed: Stage 5 (outbox) completed with status '${stage5.status}'`,
+              )
+              return
+            }
+
+            let stageStarted = false
+            try {
               boundHandle.start('automation')
               stageStarted = true
               runtime.start()
               if (disposed || abortController.signal.aborted) return
               boundHandle.complete('automation', 'ready')
             } catch (err) {
-              if (disposed || abortController.signal.aborted || isGateCancellationError(err)) {
-                return
-              }
               if (stageStarted) {
                 runtime.dispose()
                 try {
@@ -160,12 +171,14 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
                     error: err instanceof Error ? err.name : 'unknown',
                   })
                 } catch {
-                  // Isolate gate errors from detached startup promise.
+                  // Isolate gate errors (e.g. gate disposed concurrently) from detached startup promise.
                 }
               }
-              warn?.(
-                `conductable-conductor Stage 6 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
-              )
+              if (!disposed && !abortController.signal.aborted && (stageStarted || !isGateCancellationError(err))) {
+                warn?.(
+                  `conductable-conductor Stage 6 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                )
+              }
             }
           })()
         }
