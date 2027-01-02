@@ -1503,6 +1503,15 @@ process.exit(1)
           logFile: 'redacted.log',
           traceFile: 'trace.jsonl',
           traceCount: 1,
+          actual: {
+            dshSessionCreated: true,
+            codexSessionCreated: true,
+            claudeSessionCreated: true,
+            providerReloadedOrUninstalled: true,
+            otherOwnersUnaffected: true,
+            postLifecycleTurnsCompleted: 3,
+            liveProvidersCompleted: 3,
+          },
           versions: { node: '24.21.0' },
         }),
       )
@@ -1542,6 +1551,379 @@ process.exit(1)
       assert.equal(existsSync(join(outDir, 'W2-evidence.md')), true)
       assert.match(readFileSync(join(outDir, 'pr-body.md'), 'utf8'), /# Wave-2 Integration Candidate \(`ic\/w2-20270102` -> `main`\)/)
       assert.match(readFileSync(join(outDir, 'pr-body.md'), 'utf8'), /docs\/delivery\/W2-evidence\.md/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('Wave-2 schemas enforce 1:1 affirmative sub-criteria for E01, E02, E04, E05, E06, E07+E07-compat, DEC-01..03, EXT-01..02', async () => {
+    const { generateW2Evidence } = await import('./w2.mjs')
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-w2-schemas-'))
+    try {
+      mkdirSync(join(tmp, 'requirements'), { recursive: true })
+      mkdirSync(join(tmp, 'docs/assumptions'), { recursive: true })
+      writeFileSync(join(tmp, 'requirements/R01.yaml'), 'id: R01\ntitle: "Providers"\nacceptance_tests: [E01]\n')
+      writeFileSync(join(tmp, 'requirements/R03.yaml'), 'id: R03\ntitle: "Messaging"\nacceptance_tests: [E02]\n')
+      writeFileSync(join(tmp, 'requirements/R05.yaml'), 'id: R05\ntitle: "Decisions"\nacceptance_tests: [DEC-01, DEC-02, DEC-03, E04]\n')
+      writeFileSync(join(tmp, 'requirements/R07.yaml'), 'id: R07\ntitle: "Extensibility"\nacceptance_tests: [EXT-01, EXT-02, E06, E07]\n')
+      writeFileSync(join(tmp, 'requirements/R08.yaml'), 'id: R08\ntitle: "Recovery"\nacceptance_tests: [E05]\n')
+      writeFileSync(join(tmp, 'docs/assumptions.md'), '# Assumptions\n')
+
+      const sha = '905ac1a000000000000000000000000000000000'
+      const writeRun = (baseDir, testId, runId, extra, liveFiles = false) => {
+        const runDir = join(baseDir, testId, runId)
+        mkdirSync(runDir, { recursive: true })
+        if (liveFiles) {
+          writeFileSync(join(runDir, 'redacted.log'), 'live run log\n')
+          writeFileSync(join(runDir, 'trace.jsonl'), '{"event":"ok"}\n')
+        }
+        writeFileSync(
+          join(runDir, 'manifest.json'),
+          JSON.stringify({
+            requirement: 'R08',
+            test: testId,
+            status: 'PASS',
+            mode: liveFiles ? 'real' : 'deterministic',
+            command: liveFiles ? 'pnpm test:probes' : 'pnpm test:contract',
+            conductableCommit: sha,
+            gitDirty: false,
+            ...(liveFiles
+              ? {
+                  credentialsPresent: true,
+                  models: [
+                    { provider: 'dsh', modelId: 'DeepSeek-V4.1-Flash', kind: 'real' },
+                    { provider: 'codex', modelId: 'gpt-5.4-mini', kind: 'real' },
+                    { provider: 'claude', modelId: 'claude-sonnet-4-6', kind: 'real' },
+                  ],
+                  logFile: 'redacted.log',
+                  traceFile: 'trace.jsonl',
+                  traceCount: 3,
+                }
+              : {}),
+            versions: { node: '24.21.0' },
+            ...extra,
+          }),
+        )
+      }
+
+      // Positive control: every newly wired W2 schema passes when all sub-criteria are affirmatively attested
+      const evOk = join(tmp, 'artifacts/evidence-ok')
+      writeRun(
+        evOk,
+        'E01',
+        '2027-01-02T01-00-01Z',
+        {
+          actual: {
+            dshSessionCreated: true,
+            codexSessionCreated: true,
+            claudeSessionCreated: true,
+            providerReloadedOrUninstalled: true,
+            otherOwnersUnaffected: true,
+            postLifecycleTurnsCompleted: true,
+            liveProvidersCompleted: 3,
+          },
+        },
+        true,
+      )
+      writeRun(
+        evOk,
+        'E02',
+        '2027-01-02T01-00-02Z',
+        {
+          actual: {
+            allThreeHarnessesActive: true,
+            conductorRelayCount: 0,
+            ringMessagesExchanged: 3,
+            dshToCodexDelivered: true,
+            codexToClaudeDelivered: true,
+            claudeToDshDelivered: true,
+            distinctHarnessSenders: 3,
+          },
+        },
+        true,
+      )
+      writeRun(
+        evOk,
+        'E04',
+        '2027-01-02T01-00-03Z',
+        {
+          actual: {
+            nestedConductorEscalated: true,
+            twoHumansDomainRouted: true,
+            plainTextBlockedApproval: true,
+            crossDomainBlocked: true,
+            imposterBlocked: true,
+            revokedEndpointBlocked: true,
+          },
+        },
+        true,
+      )
+      writeRun(
+        evOk,
+        'E05',
+        '2027-01-02T01-00-04Z',
+        {
+          actual: {
+            observedOrder: [
+              'migration-backup',
+              'identity-grants',
+              'provider-register-fence',
+              'native-snapshot-reconcile',
+              'outbox',
+              'automation',
+            ],
+            recoveryOrderVerified: true,
+            recoveredDomains: { inbox: true, identity: true, tasks: true, decisions: true },
+            crashPoints: ['before-outbox-write', 'after-outbox-before-transport', 'after-transport-before-ack'],
+            duplicateSideEffects: 0,
+            noDuplicateSideEffects: true,
+            pendingNativeApprovals: {
+              dsh: { outcome: 'expired', staleReuseBlocked: true, sideEffectsAfterRestart: 0 },
+              codex: {
+                outcome: 'expired',
+                decisionStatusAfterRestart: 'expired',
+                staleReuseBlocked: true,
+                sideEffectsAfterRestart: 0,
+              },
+              claude: {
+                outcome: 'correlated_resume',
+                correlated: true,
+                fileWrittenBeforeResume: false,
+                fileWrittenAfterResume: true,
+              },
+            },
+          },
+        },
+        true,
+      )
+      writeRun(
+        evOk,
+        'E06',
+        '2027-01-02T01-00-05Z',
+        {
+          actual: {
+            subCriteria: {
+              personalDefaultZeroSetup: 'PASS',
+              teamTemplatePreviewApply: 'PASS',
+              templateReapplyIdempotent: 'PASS',
+              templateUserEditsPreserved: 'PASS',
+              templateConflictExplicit: 'PASS',
+              thirdPartyTarballLifecycle: 'PASS',
+            },
+          },
+        },
+        true,
+      )
+      writeRun(evOk, 'E07', '2027-01-02T01-00-06Z', { actual: { upgradedCleanly: true } }, true)
+      writeRun(evOk, 'E07-compat', '2027-01-02T01-00-07Z', {
+        command: 'pnpm test:compat',
+        actual: {
+          isRealFrozenRc: true,
+          frozenV1UnmodifiedLoaded: true,
+          v2FacadeCoexists: true,
+          sharedRegistryVerified: true,
+          sharedAuthorizationVerified: true,
+          sharedDataVerified: true,
+          v2ConsumerUnmodifiedLoaded: true,
+          incompatibleV1Refused: true,
+          incompatibleV2Refused: true,
+          noPartialRegistration: true,
+          subcriteria: {
+            'E07-compat.frozen-v1-unchanged': 'PASS',
+            'E07-compat.v2-facade-coexistence': 'PASS',
+            'E07-compat.incompatible-version-refusal': 'PASS',
+          },
+        },
+      })
+      writeRun(evOk, 'DEC-01', '2027-01-02T01-00-08Z', {
+        actual: {
+          nestedConductorLevels: 2,
+          serialEscalationPreservesDecisionId: true,
+          conductorDisabledManualApproval: true,
+        },
+      })
+      writeRun(evOk, 'DEC-02', '2027-01-02T01-00-09Z', {
+        actual: {
+          domainRoutedHumans: 2,
+          staleRevisionConflict: true,
+          rotatedBindingFenced: true,
+        },
+      })
+      // DEC-03 using Codex #179 nested manifest shape
+      writeRun(evOk, 'DEC-03', '2027-01-02T01-00-10Z', {
+        mode: 'real-l3',
+        command: 'pnpm test:probes tests/probes/codex/l3-codex-decisions.test.ts',
+        actual: {
+          nativeApprovalBound: {
+            decisionOpened: true,
+            nativeRequestIdBound: true,
+            actionDigestBoundAndFormatted: true,
+            actionDigestSensitiveToArgs: true,
+            generationBound: true,
+          },
+          staleConflict: {
+            staleRevisionConflict: true,
+            staleDigestConflict: true,
+            sideEffectsOnConflict: 0,
+          },
+          applyOnce: {
+            escalatedPreservingDecisionId: true,
+            replayIdempotent: true,
+            resolveRequestCalls: 1,
+            approvedDeliveries: 1,
+          },
+        },
+      })
+      writeRun(evOk, 'EXT-01', '2027-01-02T01-00-11Z', {
+        actual: {
+          externalProviderVerified: true,
+          externalPolicyVerified: true,
+          zeroCoreImports: true,
+        },
+      })
+      writeRun(evOk, 'EXT-02', '2027-01-02T01-00-12Z', {
+        actual: {
+          customClientVerified: true,
+          uiProjectionVerified: true,
+          unauthorizedRejected: true,
+        },
+      })
+
+      const okRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: evOk, candidateSha: sha })
+      for (const id of ['E01', 'E02', 'E04', 'E05', 'E06', 'E07', 'DEC-01', 'DEC-02', 'DEC-03', 'EXT-01', 'EXT-02']) {
+        assert.match(okRes.markdown, new RegExp(`\\| \`${id}\` \\| .* \\| \`W2: PASS\` \\|`), `${id} should be W2: PASS`)
+      }
+      assert.match(okRes.markdown, /\| `E07` \| .*E07-compat.* \| `W2: PASS` \| .*also cites E07-compat/)
+
+      // Negative controls: each missing/failing sub-criterion forces W2: NOT_VERIFIED with the exact missing reason
+      const evNeg = join(tmp, 'artifacts/evidence-neg')
+      writeRun(
+        evNeg,
+        'E01',
+        '2027-01-02T01-01-01Z',
+        {
+          actual: {
+            dshSessionCreated: true,
+            codexSessionCreated: true,
+            claudeSessionCreated: true,
+            providerReloadedOrUninstalled: true,
+            otherOwnersUnaffected: false,
+            postLifecycleTurnsCompleted: true,
+            liveProvidersCompleted: 3,
+          },
+        },
+        true,
+      )
+      writeRun(
+        evNeg,
+        'E02',
+        '2027-01-02T01-01-02Z',
+        {
+          actual: {
+            allThreeHarnessesActive: true,
+            conductorRelayCount: 1,
+            ringMessagesExchanged: 3,
+            dshToCodexDelivered: true,
+            codexToClaudeDelivered: true,
+            claudeToDshDelivered: true,
+            distinctHarnessSenders: 3,
+          },
+        },
+        true,
+      )
+      writeRun(
+        evNeg,
+        'E05',
+        '2027-01-02T01-01-03Z',
+        {
+          actual: {
+            observedOrder: [
+              'migration-backup',
+              'identity-grants',
+              'provider-register-fence',
+              'native-snapshot-reconcile',
+              'outbox',
+              'automation',
+            ],
+            recoveryOrderVerified: true,
+            recoveredDomains: { inbox: true, identity: true, tasks: true, decisions: true },
+            crashPoints: ['before-outbox-write'],
+            duplicateSideEffects: 0,
+            noDuplicateSideEffects: true,
+            pendingNativeApprovals: {
+              dsh: { outcome: 'expired', staleReuseBlocked: true, sideEffectsAfterRestart: 0 },
+              codex: {
+                outcome: 'expired',
+                decisionStatusAfterRestart: 'expired',
+                staleReuseBlocked: true,
+                sideEffectsAfterRestart: 0,
+              },
+              claude: { outcome: 'correlated_resume', correlated: false, fileWrittenBeforeResume: false, fileWrittenAfterResume: false },
+            },
+          },
+        },
+        true,
+      )
+      writeRun(
+        evNeg,
+        'E06',
+        '2027-01-02T01-01-04Z',
+        {
+          actual: {
+            subCriteria: {
+              personalDefaultZeroSetup: 'PASS',
+              teamTemplatePreviewApply: 'PASS',
+              templateReapplyIdempotent: 'PASS',
+              templateUserEditsPreserved: 'FAIL',
+              templateConflictExplicit: 'PASS',
+              thirdPartyTarballLifecycle: 'PASS',
+            },
+          },
+        },
+        true,
+      )
+      writeRun(evNeg, 'E07', '2027-01-02T01-01-05Z', { actual: { upgradedCleanly: true } }, true)
+      writeRun(evNeg, 'E07-compat', '2027-01-02T01-01-06Z', {
+        command: 'pnpm test:compat',
+        actual: {
+          isRealFrozenRc: false,
+          frozenV1UnmodifiedLoaded: true,
+          v2FacadeCoexists: true,
+          sharedRegistryVerified: true,
+          sharedAuthorizationVerified: true,
+          sharedDataVerified: true,
+          v2ConsumerUnmodifiedLoaded: true,
+          incompatibleV1Refused: true,
+          incompatibleV2Refused: true,
+          noPartialRegistration: true,
+        },
+      })
+      writeRun(evNeg, 'DEC-03', '2027-01-02T01-01-07Z', {
+        mode: 'real-l3',
+        actual: {
+          nativeApprovalBound: {
+            decisionOpened: true,
+            nativeRequestIdBound: true,
+            actionDigestBoundAndFormatted: true,
+            actionDigestSensitiveToArgs: true,
+            generationBound: true,
+          },
+          staleConflict: { staleDigestConflict: true, sideEffectsOnConflict: 1 },
+          applyOnce: { replayIdempotent: true, resolveRequestCalls: 1, approvedDeliveries: 1 },
+        },
+      })
+      writeRun(evNeg, 'EXT-02', '2027-01-02T01-01-08Z', {
+        actual: { customClientVerified: true, uiProjectionVerified: false, unauthorizedRejected: true },
+      })
+
+      const negRes = generateW2Evidence({ repoRoot: tmp, evidenceDir: evNeg, candidateSha: sha })
+      assert.match(negRes.markdown, /\| `E01` \| .* \| `W2: NOT_VERIFIED` \| .*missing: provider reload\/uninstall isolation/)
+      assert.match(negRes.markdown, /\| `E02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: zero conductor LLM relay/)
+      assert.match(negRes.markdown, /\| `E05` \| .* \| `W2: NOT_VERIFIED` \| .*missing: pending native approvals across DSH, Codex, and Claude safely reconciled/)
+      assert.match(negRes.markdown, /\| `E06` \| .* \| `W2: NOT_VERIFIED` \| .*missing: user configuration edits preserved/)
+      assert.match(negRes.markdown, /\| `E07` \| .* \| `W2: NOT_VERIFIED` \| companion test ID E07-compat incomplete .*frozen v1 artifact loaded unchanged/)
+      assert.match(negRes.markdown, /\| `DEC-03` \| .* \| `W2: NOT_VERIFIED` \| .*missing: stale actionDigest rejected with CONFLICT/)
+      assert.match(negRes.markdown, /\| `EXT-02` \| .* \| `W2: NOT_VERIFIED` \| .*missing: read-only UI projection over public @conductable\/api-v1/)
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
