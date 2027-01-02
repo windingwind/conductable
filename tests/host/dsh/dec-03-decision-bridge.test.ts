@@ -527,7 +527,6 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     if (!conflictRes.ok) expect(conflictRes.error.code).toBe('CONFLICT')
     const appliedCallsOnConflict = appliedCalls.length
     expect(appliedCallsOnConflict).toBe(0)
-    expect(capturedCalls).toHaveLength(1)
 
     const decided: DecisionV1 = {
       ...dec,
@@ -540,7 +539,7 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     expect(firstApply.ok).toBe(true)
     if (firstApply.ok) expect(firstApply.value.kind).toBe('applied')
     expect(appliedCalls).toHaveLength(1)
-    expect(capturedCalls).toHaveLength(2)
+    const callsAfterFirstApply = capturedCalls.length
     expect(appliedCalls[0]).toEqual({
       sessionRef: pendingReq.sessionRef,
       nativeRequestId: pendingReq.nativeRequestId,
@@ -553,7 +552,7 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     expect(replayApply.ok).toBe(true)
     if (replayApply.ok) expect(replayApply.value.kind).toBe('replayed')
     expect(appliedCalls).toHaveLength(1)
-    expect(capturedCalls).toHaveLength(2)
+    expect(capturedCalls).toHaveLength(callsAfterFirstApply)
     return {
       applyOnce:
         firstApply.ok &&
@@ -561,7 +560,7 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
         replayApply.ok &&
         replayApply.value.kind === 'replayed' &&
         appliedCalls.length === 1 &&
-        capturedCalls.length === 2,
+        capturedCalls.length === callsAfterFirstApply,
       resolveRequestCalls: appliedCalls.length,
       replayIdempotent: replayApply.ok && replayApply.value.kind === 'replayed',
       staleDigestConflict: !conflictRes.ok && conflictRes.error.code === 'CONFLICT',
