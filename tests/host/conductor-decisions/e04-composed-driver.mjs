@@ -28,10 +28,17 @@ import {
   deterministicCodexApplyRequestId,
 } from '../../../packages/provider-codex/lib/index.js'
 import {
+  createDshDecisionBridge,
+  deterministicDshApplyRequestId,
+} from '../../../packages/provider-dsh/lib/index.js'
+import {
+  assertApplyCallMatches,
   CODEX_PID,
   CODEX_SESSION,
   createFakeChannelTransport,
   DSH_PID,
+  DSH_WORKER_PID,
+  DSH_WORKER_SESSION,
   emit,
   EXP,
   FIN_EP,
@@ -58,20 +65,6 @@ export const inject = [
   'conductableCoordinationV1',
 ]
 
-function assertApplyCallMatches(call, expected) {
-  if (
-    !call ||
-    call.sessionId !== expected.sessionId ||
-    call.nativeRequestId !== expected.nativeRequestId ||
-    call.actionDigest !== expected.actionDigest ||
-    call.generation !== expected.generation ||
-    call.requestId !== expected.requestId ||
-    call.action !== expected.action
-  ) {
-    throw new Error(`resolveRequest mismatch: expected ${JSON.stringify(expected)}, got ${JSON.stringify(call)}`)
-  }
-}
-
 async function runE04(access, dshHome, tracePath) {
   const ctx = await setupE04OrgAndBindings(access)
   const { owner, leadRef, dirRef, bWorker, bLead, bDir, bSec, bFin, tokenMap, disposeIngress } = ctx
@@ -87,6 +80,14 @@ async function runE04(access, dshHome, tracePath) {
   })
   const tg = createFakeChannelTransport('telegram')
   const dc = createFakeChannelTransport('discord')
+  const disposeWakePolicy = msgRuntime.registry.register('wakeupPolicy', {
+    id: 'e04-no-cooldown',
+    maxHops: 8,
+    cooldownMs: 0,
+    maxWakesPerWindow: 20,
+    budgetWindowMs: 60_000,
+    queueWhenRunning: false,
+  })
   const disposeTg = msgRuntime.registry.register('endpoint', tg.transport)
   const disposeDc = msgRuntime.registry.register('endpoint', dc.transport)
   const ownerMsgView = msgRuntime.viewProvider.open({
@@ -149,9 +150,33 @@ async function runE04(access, dshHome, tracePath) {
     })()
   })
 
-  // Record every single resolveRequest call with its full payload for exact-once + payload verification.
+  // Record every single resolveRequest call for both Codex and DSH bridges.
   const codexListeners = new Set()
+  const dshListeners = new Set()
   const resolveCalls = []
+  const dshResolveCalls = []
+  const makeApplyResolver = (sink) => (decision) => {
+    const approverId = decision.decidedBy
+    const bound = approverId ? approverBoundByParticipant.get(approverId) : undefined
+    if (!bound) return fail(conductableError('FORBIDDEN', 'missing approver bound client'))
+    const chk = bound.check()
+    if (!chk.ok) return chk
+    return ok({
+      async resolveRequest(input) {
+        const chkNow = bound.check()
+        if (!chkNow.ok) return chkNow
+        sink.push({
+          sessionId: input.sessionRef.id,
+          nativeRequestId: input.nativeRequestId,
+          actionDigest: input.actionDigest,
+          generation: input.generation,
+          requestId: input.requestId,
+          action: input.decision.action,
+        })
+        return ok({ state: 'completed' })
+      },
+    })
+  }
   const codexBridge = createCodexDecisionBridge({
     providerInstanceId: CODEX_PID,
     scopeId: SCOPE,
@@ -164,28 +189,22 @@ async function runE04(access, dshHome, tracePath) {
     },
     defaultExpiresAt: () => EXP,
     resolveDomain: (pending) => pending.detail?.['domain'],
-    resolveApproverApplyPort: (decision) => {
-      const approverId = decision.decidedBy
-      const bound = approverId ? approverBoundByParticipant.get(approverId) : undefined
-      if (!bound) return fail(conductableError('FORBIDDEN', 'missing approver bound client'))
-      const chk = bound.check()
-      if (!chk.ok) return chk
-      return ok({
-        async resolveRequest(input) {
-          const chkNow = bound.check()
-          if (!chkNow.ok) return chkNow
-          resolveCalls.push({
-            sessionId: input.sessionRef.id,
-            nativeRequestId: input.nativeRequestId,
-            actionDigest: input.actionDigest,
-            generation: input.generation,
-            requestId: input.requestId,
-            action: input.decision.action,
-          })
-          return ok({ state: 'completed' })
-        },
-      })
+    resolveApproverApplyPort: makeApplyResolver(resolveCalls),
+    now: () => T0,
+  })
+  const dshBridge = createDshDecisionBridge({
+    providerInstanceId: DSH_WORKER_PID,
+    scopeId: SCOPE,
+    coordination: workerCoord,
+    session: {
+      subscribe: (listener) => {
+        dshListeners.add(listener)
+        return () => { dshListeners.delete(listener) }
+      },
     },
+    defaultExpiresAt: () => EXP,
+    resolveDomain: (pending) => pending.detail?.['domain'],
+    resolveApproverApplyPort: makeApplyResolver(dshResolveCalls),
     now: () => T0,
   })
 
@@ -447,9 +466,86 @@ async function runE04(access, dshHome, tracePath) {
       throw new Error(`expected finApply=applied|replayed, got ${JSON.stringify(finApply)}`)
     }
 
-    // Exact-once + full payload assertions across the complete call list (no extraneous calls permitted).
+    // 4. DSH native approval (#172): p_lead -> p_director -> p_human_sec (Telegram), exact-once via DSH bridge.
+    const dDsh = unwrapOk(
+      await dshBridge.requestDecisionForPending({
+        nativeRequestId: 'nr-dsh-sec',
+        sessionRef: DSH_WORKER_SESSION,
+        kind: 'approval',
+        actionDigest: 'sha256:dsh-sec',
+        generation: 1,
+        openedAt: T0,
+        expiresAt: EXP,
+        detail: { domain: 'security' },
+      }),
+      'dsh open security',
+    )
+    await conductor.whenIdle()
+    const wakeDshLead = parseAndAssertWake(
+      unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox dsh').items,
+      { to: 'p_lead', decisionId: dDsh.id, stage: 0, revision: 0, actionDigest: 'sha256:dsh-sec' },
+    )
+    const escDsh1 = unwrapOk(
+      await leadCoord.command('escalateDecision', {
+        requestId: 'e04-dsh-esc-1',
+        decisionId: wakeDshLead.decisionId,
+        revision: wakeDshLead.revision,
+        reason: 'escalate dsh security to director',
+      }),
+      'escalate dsh -> director',
+    ).decision
+    if (escDsh1.id !== dDsh.id) throw new Error('DecisionId changed on DSH stage 0 -> 1 escalation')
+    await conductor.whenIdle()
+
+    const wakeDshDir = parseAndAssertWake(
+      unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox dsh').items,
+      { to: 'p_director', decisionId: dDsh.id, stage: 1, revision: 1, actionDigest: 'sha256:dsh-sec' },
+    )
+    const escDsh2 = unwrapOk(
+      await dirCoord.command('escalateDecision', {
+        requestId: 'e04-dsh-esc-2',
+        decisionId: wakeDshDir.decisionId,
+        revision: wakeDshDir.revision,
+        reason: 'escalate dsh security to human',
+      }),
+      'escalate dsh -> human',
+    ).decision
+    if (escDsh2.id !== dDsh.id) throw new Error('DecisionId changed on DSH stage 1 -> 2 escalation')
+
+    const tgDshDelivery = await tg.waitForDelivery(
+      (addr, out) =>
+        addr.accountId === '200001' &&
+        out.members.some((m) => m.message.content[0]?.text?.includes(`decisionId=${dDsh.id}`)),
+    )
+    const tgDshTuple = parseDeliveredDecisionTuple(tgDshDelivery, {
+      accountId: '200001',
+      to: 'p_human_sec',
+      decisionId: dDsh.id,
+      stage: 2,
+      revision: 2,
+      actionDigest: 'sha256:dsh-sec',
+    })
+    const dshApproved = unwrapOk(
+      await secCoord.command('respondDecision', {
+        requestId: 'e04-dsh-sec-approve',
+        decisionId: tgDshTuple.decisionId,
+        revision: tgDshTuple.revision,
+        expectedActionDigest: tgDshTuple.actionDigest,
+        decision: { action: 'approve' },
+      }),
+      'approve dsh security',
+    ).decision
+    const dshApply = unwrapOk(await dshBridge.applyDecision(dshApproved), 'dsh apply security')
+    if (dshApply.kind !== 'applied' && dshApply.kind !== 'replayed') {
+      throw new Error(`expected dshApply=applied|replayed, got ${JSON.stringify(dshApply)}`)
+    }
+
+    // Exact-once + full payload assertions across both Codex (3 calls) and DSH (1 call) bridges.
     if (resolveCalls.length !== 3) {
-      throw new Error(`expected exactly 3 resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
+      throw new Error(`expected exactly 3 Codex resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
+    }
+    if (dshResolveCalls.length !== 1) {
+      throw new Error(`expected exactly 1 DSH resolveRequest call total, got ${JSON.stringify(dshResolveCalls)}`)
     }
     assertApplyCallMatches(resolveCalls[0], {
       sessionId: CODEX_SESSION.id,
@@ -475,13 +571,22 @@ async function runE04(access, dshHome, tracePath) {
       requestId: deterministicCodexApplyRequestId(dFin.id, finApproved.revision),
       action: 'approve',
     })
+    assertApplyCallMatches(dshResolveCalls[0], {
+      sessionId: DSH_WORKER_SESSION.id,
+      nativeRequestId: 'nr-dsh-sec',
+      actionDigest: 'sha256:dsh-sec',
+      generation: 1,
+      requestId: deterministicDshApplyRequestId(dDsh.id, dshApproved.revision),
+      action: 'approve',
+    })
 
     emit(tracePath, 'e04/pass', {
       dec01: { nestedConductorLevels: 2, lowLevelHandledByInnerConductor: true, serialEscalationPreservedDecisionId: true },
       dec02: { concurrentRevisionCasSingleWinner: true, staleActionDigestRefused: true, revokedApproverBlockedAndNeverRelayed: true },
       dec03: {
         codexBridgeAppliedExactlyOnce: true,
-        exactOnceCounts: { 'nr-codex-low': 1, 'nr-codex-sec': 1, 'nr-codex-fin': 1 },
+        dshBridgeAppliedExactlyOnce: true,
+        exactOnceCounts: { 'nr-codex-low': 1, 'nr-codex-sec': 1, 'nr-codex-fin': 1, 'nr-dsh-sec': 1 },
       },
       e04: {
         securityHumanAccountId: tgDelivery.address.accountId,
@@ -493,6 +598,7 @@ async function runE04(access, dshHome, tracePath) {
   } finally {
     conductor.dispose()
     codexBridge.dispose()
+    dshBridge.dispose()
     disposeHumanNotifier()
     coordRuntime.dispose()
     decService.dispose()
@@ -500,6 +606,7 @@ async function runE04(access, dshHome, tracePath) {
     taskDb.close()
     disposeTg()
     disposeDc()
+    disposeWakePolicy()
     msgDb.close()
     disposeIngress()
   }

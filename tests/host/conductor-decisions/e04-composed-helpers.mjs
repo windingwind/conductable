@@ -9,6 +9,8 @@ import { makeSessionRef } from '../../../packages/api-v1/lib/session/index.js'
 
 export const INGRESS_ID = 'e04-composed:ingress'
 export const DSH_PID = 'provider-dsh:local'
+export const DSH_WORKER_PID = 'dsh:e04'
+export const DSH_WORKER_SESSION = makeSessionRef(DSH_WORKER_PID, 'sess-dsh-e04')
 export const CODEX_PID = 'codex:e04'
 export const CODEX_SESSION = makeSessionRef(CODEX_PID, 'sess-codex-e04')
 export const SCOPE = 's_e04'
@@ -28,6 +30,21 @@ export function unwrapOk(res, label) {
     throw new Error(`${label} failed: ${res?.error?.code ?? 'UNKNOWN'} ${res?.error?.message ?? ''}`)
   }
   return res.value
+}
+
+/** Asserts that a recorded `resolveRequest` call matches every expected field. */
+export function assertApplyCallMatches(call, expected) {
+  if (
+    !call ||
+    call.sessionId !== expected.sessionId ||
+    call.nativeRequestId !== expected.nativeRequestId ||
+    call.actionDigest !== expected.actionDigest ||
+    call.generation !== expected.generation ||
+    call.requestId !== expected.requestId ||
+    call.action !== expected.action
+  ) {
+    throw new Error(`resolveRequest mismatch: expected ${JSON.stringify(expected)}, got ${JSON.stringify(call)}`)
+  }
 }
 
 function parseDecisionFields(text) {
