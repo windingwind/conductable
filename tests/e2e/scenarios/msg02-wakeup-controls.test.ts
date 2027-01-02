@@ -233,9 +233,11 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
         const del2Deferred = unwrapOk(await alice.messaging.query('delivery', { deliveryId: send2.deliveryId }))
         expect(del2Deferred.state).toBe('accepted')
         expect(del2Deferred.nextAttemptAt).toBeDefined()
-        expect(Date.parse(del2Deferred.nextAttemptAt!)).toBeGreaterThanOrEqual(wake1At + 5_000)
+        const scheduledNextAttemptAt = Date.parse(del2Deferred.nextAttemptAt!)
+        expect(scheduledNextAttemptAt).toBeGreaterThanOrEqual(wake1At + 5_000)
 
-        // Advance fake clock past cooldownMs -> deferred wake is now delivered with wake: true.
+        // Advance fake clock past cooldownMs -> deferred wake is now delivered with wake: true
+        // at or after both `wake1At + cooldownMs` and the scheduled `nextAttemptAt`.
         await vi.advanceTimersByTimeAsync(4_000)
         expect(transportCalls).toHaveLength(2)
         expect(transportCalls[1]).toMatchObject({
@@ -243,6 +245,16 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
           recipientId: bobId,
           wake: true,
         })
+        const wake2At = transportCalls[1]!.at
+        expect(wake2At).toBeGreaterThanOrEqual(wake1At + 5_000)
+        expect(wake2At).toBeGreaterThanOrEqual(scheduledNextAttemptAt)
+        const cooldownVerified =
+          del2Deferred.state === 'accepted' &&
+          scheduledNextAttemptAt >= wake1At + 5_000 &&
+          wake2At >= wake1At + 5_000 &&
+          wake2At >= scheduledNextAttemptAt &&
+          transportCalls[1]!.wake === true
+        expect(cooldownVerified).toBe(true)
         const del2Delivered = unwrapOk(await alice.messaging.query('delivery', { deliveryId: send2.deliveryId }))
         expect(del2Delivered.state).toBe('delivered')
 
@@ -358,9 +370,16 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
         await vi.advanceTimersByTimeAsync(200)
         const delHop0 = unwrapOk(await alice.messaging.query('delivery', { deliveryId: hop0.deliveryId }))
         expect(delHop0.state).toBe('delivered')
+        const hop0Call = transportCalls.find(c => c.deliveryId === hop0.deliveryId)
+        expect(hop0Call).toMatchObject({
+          deliveryId: hop0.deliveryId,
+          recipientId: bobId,
+          wake: true,
+          hopCount: 0,
+        })
 
-        // Hop 1: Bob replies while woken by hop0 (hopCount 1 < maxHops 2 -> allowed & delivered)
-        turnTriggers.set(bobId, { deliveryId: hop0.deliveryId, hopCount: 0 })
+        // Hop 1: Bob replies while woken by the observed hop0 delivery (feed observed deliveryId & hopCount).
+        turnTriggers.set(bobId, { deliveryId: hop0Call!.deliveryId, hopCount: hop0Call!.hopCount })
         const hop1 = unwrapOk(
           await bob.messaging.command('reply', {
             requestId: asRequestId('msg02-hop-1'),
@@ -373,10 +392,17 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
         await vi.advanceTimersByTimeAsync(200)
         const delHop1 = unwrapOk(await bob.messaging.query('delivery', { deliveryId: hop1.deliveryId }))
         expect(delHop1.state).toBe('delivered')
+        const hop1Call = transportCalls.find(c => c.deliveryId === hop1.deliveryId)
+        expect(hop1Call).toMatchObject({
+          deliveryId: hop1.deliveryId,
+          recipientId: aliceId,
+          wake: true,
+          hopCount: 1,
+        })
 
-        // Hop 2: Alice replies while woken by hop1 (hopCount 2 >= maxHops 2 -> dead-lettered, never dispatched)
+        // Hop 2: Alice replies while woken by the observed hop1 delivery (hopCount 2 >= maxHops 2 -> dead-lettered).
         const callsBeforeHop2 = transportCalls.length
-        turnTriggers.set(aliceId, { deliveryId: hop1.deliveryId, hopCount: 1 })
+        turnTriggers.set(aliceId, { deliveryId: hop1Call!.deliveryId, hopCount: hop1Call!.hopCount })
         const hop2 = unwrapOk(
           await alice.messaging.command('reply', {
             requestId: asRequestId('msg02-hop-2-exceeds'),
@@ -407,9 +433,18 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
         expect(hop2InboxEntry?.delivery.state).toBe('dead_letter')
         expect(hop2InboxEntry?.delivery.lastError).toEqual(delHop2.lastError)
 
-        logs.push('sub-criterion hopLimit: PASS (hopCount 2 >= maxHops 2 dead-lettered with structured FORBIDDEN hop-limit-exceeded error)')
+        const hopLimitVerified =
+          hop0Call?.hopCount === 0 &&
+          hop1Call?.hopCount === 1 &&
+          transportCalls.length === callsBeforeHop2 &&
+          delHop2.state === 'dead_letter' &&
+          delHop2.lastError?.code === 'FORBIDDEN'
+        expect(hopLimitVerified).toBe(true)
+
+        logs.push('sub-criterion hopLimit: PASS (observed hopCount 0 -> 1 -> 2 dead-lettered with structured FORBIDDEN hop-limit-exceeded error)')
         trace.push({
           step: 'hopLimit',
+          observedHops: [hop0Call!.hopCount, hop1Call!.hopCount],
           hop2DeliveryId: hop2.deliveryId,
           hop2State: delHop2.state,
           hop2Error: delHop2.lastError,
@@ -418,16 +453,24 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
         // ------------------------------------------------------------------
         // 4. Emit MSG-02 evidence manifest per sub-criterion
         // ------------------------------------------------------------------
+        const budgetVerified =
+          transportCalls[2]?.wake === false &&
+          del3.state === 'delivered' &&
+          del3.lastError?.code === 'UNAVAILABLE' &&
+          transportCalls[3]?.wake === true &&
+          del4.lastError === undefined
+        expect(budgetVerified).toBe(true)
+
         const subCriteria = {
-          wakeupCooldown: 'PASS',
-          hopLimit: 'PASS',
-          wakeupBudget: 'PASS',
+          wakeupCooldown: cooldownVerified ? 'PASS' : 'FAIL',
+          hopLimit: hopLimitVerified ? 'PASS' : 'FAIL',
+          wakeupBudget: budgetVerified ? 'PASS' : 'FAIL',
         } as const
 
         const evidence = await emitAndValidateScenarioEvidence({
           requirement: 'R03',
           testId: 'MSG-02',
-          status: 'PASS',
+          status: cooldownVerified && hopLimitVerified && budgetVerified ? 'PASS' : 'FAIL',
           mode: 'deterministic',
           command: MSG02_CMD,
           expected: {
@@ -440,9 +483,9 @@ describe('MSG-02 (deterministic fake clock): wakeup cooldown, budget exhaustion,
           },
           actual: {
             subCriteria,
-            cooldownVerified: true,
-            hopLimitVerified: true,
-            budgetVerified: true,
+            cooldownVerified,
+            hopLimitVerified,
+            budgetVerified,
             fakeClockNoSleeps: true,
             publicClientsOnly: true,
             budgetErrorCode: del3.lastError?.code,
