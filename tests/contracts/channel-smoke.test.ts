@@ -431,4 +431,66 @@ globalThis.fetch = async (input, init) => {
       rmSync(fsDir, { recursive: true, force: true })
     }
   })
+
+  it('dispatcher subprocess removes the published run directory when finalCheck still finds a persistent canary hit', () => {
+    const repoRoot = resolve(import.meta.dirname, '../..')
+    const dshHome = makeTempDir('conductable-smoke-persist-home-')
+    const workDir = makeTempDir('conductable-smoke-persist-cwd-')
+    const tgToken = `TG_PERSIST_${randomBytes(8).toString('hex')}`
+
+    writeProfileCreds(dshHome, {
+      telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
+    })
+
+    // Preload plants an extra tainted file inside the E04-channels run directory whenever writeFileSync touches manifest.json
+    const preloadPath = join(workDir, 'stub-persist-hit.mjs')
+    writeFileSync(
+      preloadPath,
+      `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+const origWrite = fs.writeFileSync;
+fs.writeFileSync = function (file, data, opts) {
+  const res = origWrite.call(this, file, data, opts);
+  if (typeof file === 'string' && file.endsWith('E04-channels' + path.sep + path.basename(path.dirname(file)) + path.sep + 'manifest.json')) {
+    origWrite.call(this, path.join(path.dirname(file), 'leaked-extra.txt'), ${JSON.stringify(tgToken)}, 'utf8');
+  }
+  return res;
+};
+syncBuiltinESMExports();
+let lastChallenge = '';
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  const body = typeof init?.body === 'string' ? init.body : '';
+  const m = body.match(/ack-[A-Za-z0-9]+/);
+  if (m) lastChallenge = m[0];
+  if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 });
+  return new Response(JSON.stringify({ ok: true, result: [{ update_id: 2, message: { message_id: 503, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 501 }, text: lastChallenge } }] }), { status: 200 });
+};
+`,
+      'utf8',
+    )
+
+    const beforeDirs = new Set(existsSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) : [])
+    const beforeFs = new Set(existsSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) : [])
+
+    const child = spawnSync(
+      process.execPath,
+      ['--import', pathToFileURL(preloadPath).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
+      { cwd: repoRoot, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHome }, encoding: 'utf8' },
+    )
+    expect(child.status).toBe(1)
+    expect(child.stderr).toContain('removed tainted evidence directory')
+    expect(child.stderr).not.toContain(tgToken)
+
+    // No new E04-channels run directory survives on disk
+    const afterDirs = existsSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-channels')) : []
+    expect(afterDirs.filter((d) => !beforeDirs.has(d))).toEqual([])
+
+    // Clean up the companion E04-feishu NOT_VERIFIED directory created by this test run
+    const afterFs = existsSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) ? readdirSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu')) : []
+    for (const d of afterFs.filter((x) => !beforeFs.has(x))) {
+      rmSync(resolve(repoRoot, 'artifacts/evidence/E04-feishu', d), { recursive: true, force: true })
+    }
+  })
 })

@@ -8,7 +8,7 @@
 //   export async function run(): Promise<SmokeResult>
 //   SmokeResult = { status, expected, actual, versions?, environment?, trace?, sideEffects?, notes? }
 // Exit codes: PASS 0, FAIL 1, unknown target 2, BLOCKED / NOT_VERIFIED / NOT_APPLICABLE 3.
-import { existsSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
@@ -54,8 +54,11 @@ if (typeof driver?.postWriteVerify === 'function') {
       sideEffects: null,
       notes: verified.reason ?? 'post-write verification failed',
     })
-    if (typeof driver.postWriteVerify === 'function') {
-      await driver.postWriteVerify(dir, { finalCheck: true })
+    const finalVerified = await driver.postWriteVerify(dir, { finalCheck: true })
+    if (finalVerified && finalVerified.ok === false) {
+      rmSync(dir, { recursive: true, force: true })
+      console.error(`[smoke:${target}] FAIL (exit=FAIL): final post-write verification failed; removed tainted evidence directory.`)
+      process.exit(EXIT_CODES.FAIL)
     }
     finalStatus = 'FAIL'
   }
