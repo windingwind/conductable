@@ -14,6 +14,9 @@ export const RECOVERY_PLUGIN_PATHS = {
   session: resolve(REPO_ROOT, 'packages/session/lib/index.js'),
   org: resolve(REPO_ROOT, 'packages/organization/lib/index.js'),
   msg: resolve(REPO_ROOT, 'packages/messaging/lib/index.js'),
+  coord: resolve(REPO_ROOT, 'packages/coordination/lib/index.js'),
+  conductor: resolve(REPO_ROOT, 'packages/conductor/lib/index.js'),
+  apiSession: resolve(REPO_ROOT, 'packages/api-v1/lib/session/index.js'),
   cp1MessagingWrapper: resolve(import.meta.dirname, 'rec-cp1-messaging-wrapper.mjs'),
   providerDsh: resolve(REPO_ROOT, 'packages/provider-dsh/lib/index.js'),
   driver: resolve(import.meta.dirname, 'rec-recovery-plugin.mjs'),
@@ -26,14 +29,18 @@ export interface RecoveryTraceEvent {
   readonly [key: string]: unknown
 }
 
-/** Writes a Cordis patch YAML mounting org, messaging, and the recovery driver plugin. */
+/** Writes a Cordis patch YAML mounting org, messaging, optional coordination/conductor, and the recovery driver plugin. */
 export function writeRecoveryPatchFile(
   homeDir: string,
-  options?: { readonly filename?: string; readonly messagingPluginPath?: string },
+  options?: {
+    readonly filename?: string
+    readonly messagingPluginPath?: string
+    readonly includeCoordinationConductor?: boolean
+  },
 ): string {
   const patchPath = join(homeDir, options?.filename ?? 'recovery-patch.yml')
   const msgPath = options?.messagingPluginPath ?? RECOVERY_PLUGIN_PATHS.msg
-  const content = [
+  const lines = [
     '- insert:',
     '    - id: conductable-session',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.session)}`,
@@ -41,11 +48,21 @@ export function writeRecoveryPatchFile(
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.org)}`,
     '    - id: conductable-messaging',
     `      name: ${JSON.stringify(msgPath)}`,
+  ]
+  if (options?.includeCoordinationConductor) {
+    lines.push(
+      '    - id: conductable-coordination',
+      `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.coord)}`,
+      '    - id: conductable-conductor',
+      `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.conductor)}`,
+    )
+  }
+  lines.push(
     '    - id: conductable-recovery-driver',
     `      name: ${JSON.stringify(RECOVERY_PLUGIN_PATHS.driver)}`,
     '',
-  ].join('\n')
-  writeFileSync(patchPath, content, 'utf8')
+  )
+  writeFileSync(patchPath, lines.join('\n'), 'utf8')
   return patchPath
 }
 

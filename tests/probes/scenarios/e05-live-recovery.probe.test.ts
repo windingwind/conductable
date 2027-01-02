@@ -2,10 +2,10 @@
  * Wave-2 live-tier E05 three-harness restart-recovery probe (`tests/probes/scenarios/`,
  * R08 / spec pp.32, 36; ADR-0008, ADR-0012).
  *
- * Deterministic unit tests verify `evaluateE05LiveOutcome` (including unchanged-generation,
- * unrelated-error-code, reconciled-ID, recipient-inbox, binding-epoch/grant, and missing-model
- * controls), `E05` release-gate eligibility, honest `REC-01` `NOT_VERIFIED` component reporting,
- * and fail-closed `NOT_VERIFIED` when credentials are absent.
+ * Deterministic unit tests verify `evaluateE05LiveOutcome` and `evaluateRec01Status` (including
+ * unchanged-generation, unrelated-error-code, blind-resend `boot2DeliverCalls=1`, reconciled-ID,
+ * recipient-inbox, binding-epoch/grant, conductor-start, and missing-model controls), `E05`
+ * release-gate eligibility, and fail-closed `NOT_VERIFIED` when credentials are absent.
  *
  * The live three-harness test runs real DSH (Boot 1 -> restart -> Boot 2 in an isolated disposable
  * `DSH_HOME`), real Codex App Server (same provider ID, restored thread, restart while native
@@ -18,6 +18,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   evaluateE05LiveOutcome,
+  evaluateRec01Status,
   EXPECTED_SPEC_P32_ORDER,
   runE05ClaudeDeferStage,
   runLiveE05Recovery,
@@ -64,9 +65,13 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
       msgDeliverEffects: 1,
       reconciledIds: ['del-1'],
       recipientInboxRecovered: true,
-      stage5BeforeCoordRelease: 'running',
-      automationBeforeStage6: 0,
-      automationCallbackCount: 1,
+      stage5BeforeStage4Release: 'pending',
+      stage6BeforeStage4Release: 'pending',
+      conductorSubscribeCalls: 1,
+      outboxStatusAtConductorSubscribe: 'ready',
+      conductorStartedAfterStage5: true,
+      productionCoordinationAutomationGated: true,
+      zeroTestRegisteredGateOwners: true,
       outboxBarrierVerified: true,
     },
     codex: {
@@ -122,7 +127,35 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
       decisions: true,
     })
     expect(passEval.e05Actual['duplicateSideEffects']).toBe(0)
-    expect(passEval.rec01ComponentActual['productionCoordinationAutomationGated']).toBe(false)
+    expect(passEval.rec01ComponentActual['productionCoordinationAutomationGated']).toBe(true)
+    expect(passEval.rec01ComponentActual['zeroTestRegisteredGateOwners']).toBe(true)
+    expect(evaluateRec01Status(passEval.rec01ComponentActual, base.dsh.modelId).status).toBe('PASS')
+
+    // Shared E05 + REC-01 negative controls: every single DSH recovery/gating mutation must fail BOTH verdicts.
+    const dshMutations: Array<{ label: string; patch: Partial<E05LiveObservation['dsh']> }> = [
+      { label: 'blind resend', patch: { boot2DeliverCalls: 1 } },
+      { label: 'unchanged generation', patch: { boot2Generation: base.dsh.boot1Generation } },
+      { label: 'unrelated stale code', patch: { staleApprovalErrorCode: 'UNAVAILABLE' } },
+      { label: 'missing conductor start', patch: { conductorStartedAfterStage5: false, conductorSubscribeCalls: 0 } },
+      { label: 'conductor subscribed during Stage 5', patch: { outboxStatusAtConductorSubscribe: 'running' } },
+      { label: 'production gating false', patch: { productionCoordinationAutomationGated: false } },
+      { label: 'reversed stage order', patch: { observedOrder: [...EXPECTED_SPEC_P32_ORDER].toReversed() } },
+      { label: 'recipient inbox missing', patch: { recipientInboxRecovered: false } },
+      { label: 'duplicate msg deliver effect', patch: { msgDeliverEffects: 2 } },
+      { label: 'grant unverified', patch: { grantVerified: false } },
+      { label: 'binding epoch unverified', patch: { bindingEpochVerified: false } },
+      { label: 'delivery not IN_DOUBT before reconcile', patch: { deliveryStateBeforeReconcile: 'accepted' } },
+    ]
+    for (const { label, patch } of dshMutations) {
+      const mutated = evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, ...patch } })
+      expect(mutated.status, `E05 must FAIL on ${label}`).toBe('FAIL')
+      expect(
+        evaluateRec01Status(mutated.rec01ComponentActual, base.dsh.modelId).status,
+        `REC-01 must FAIL on ${label}`,
+      ).toBe('FAIL')
+    }
+
+    expect(evaluateRec01Status(passEval.rec01ComponentActual, null).status).toBe('NOT_VERIFIED')
 
     // Verify emitted E05 manifest passes release-gate eligibility when mode='real' + real models.
     const evidenceRoot = makeTempDir('e05-eval-manifest')
@@ -317,7 +350,6 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     expect(res.e05Manifest.status).toBe('PASS')
     expect(res.e05Manifest.mode).toBe('real')
     expect(res.releaseGateEligible).toBe(true)
-    // Full R1 REC-01 stays honestly NOT_VERIFIED until production coordination/conductor gates wire in.
     expect(res.rec01Manifest?.status).toBe('NOT_VERIFIED')
     expect(res.rec01Manifest?.mode).toBe('real')
   }, 360_000)
