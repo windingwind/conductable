@@ -1202,7 +1202,7 @@ process.exit(1)
       })
       writeM('COMP-01', '2027-01-02T00-00-01Z-frozen', {
         expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true, unmodifiedConsumerMatches: true },
-        actual: { unmodifiedConsumerMatches: true },
+        actual: { unmodifiedConsumerMatches: true, frozenExamplesRunnableVerified: true },
       })
       writeM('REC-01', '2027-01-02T00-00-07Z', {
         requirement: 'R08',
@@ -1396,7 +1396,7 @@ process.exit(1)
         requirement: 'R07',
         mode: 'deterministic',
         expected: { isRealFrozenRc: true, usedRetainedFrozenArtifacts: true },
-        actual: { usedRetainedFrozenArtifacts: false, unmodifiedConsumerMatches: true },
+        actual: { usedRetainedFrozenArtifacts: false, unmodifiedConsumerMatches: true, frozenExamplesRunnableVerified: true },
       })
       // (f) REC-01 with exact order, generationFenced=false + providerOwnershipRestored=true MUST stay W2: NOT_VERIFIED
       writeW2Neg('REC-01', '2027-01-02T00-00-25Z', {
@@ -1562,7 +1562,7 @@ process.exit(1)
       writeFileSync(join(tmp, 'requirements/R01.yaml'), 'id: R01\ntitle: "Providers"\nacceptance_tests: [E01]\n')
       writeFileSync(join(tmp, 'requirements/R03.yaml'), 'id: R03\ntitle: "Messaging"\nacceptance_tests: [E02]\n')
       writeFileSync(join(tmp, 'requirements/R05.yaml'), 'id: R05\ntitle: "Decisions"\nacceptance_tests: [DEC-01, DEC-02, DEC-03, E04]\n')
-      writeFileSync(join(tmp, 'requirements/R07.yaml'), 'id: R07\ntitle: "Extensibility"\nacceptance_tests: [EXT-01, EXT-02, E06, E07]\n')
+      writeFileSync(join(tmp, 'requirements/R07.yaml'), 'id: R07\ntitle: "Extensibility"\nacceptance_tests: [EXT-01, EXT-02, COMP-02, E06, E07]\n')
       writeFileSync(join(tmp, 'requirements/R08.yaml'), 'id: R08\ntitle: "Recovery"\nacceptance_tests: [E05]\n')
       writeFileSync(join(tmp, 'docs/assumptions.md'), '# Assumptions\n')
 
@@ -2232,13 +2232,27 @@ process.exit(1)
           },
           reasonRe: /missing: exact digest approval applied/,
         },
+        {
+          name: 'COMP-02 rejects frozenExamplesRunnableVerified=false even when real frozen RC consumer passes',
+          row: 'COMP-02',
+          evidenceTestId: 'COMP-01',
+          actual: {
+            isRealFrozenRc: true,
+            usedRetainedFrozenArtifacts: true,
+            unmodifiedConsumerMatches: true,
+            frozenApiConsumerStatus: 'PASS',
+            frozenExamplesLoaded: true,
+            frozenExamplesRunnableVerified: false,
+          },
+          reasonRe: /missing: frozen example plugins runnable and verified/,
+        },
       ]
 
       for (const [idx, tc] of regressionCases.entries()) {
         const caseDir = join(tmp, `artifacts/evidence-reg-${idx}`)
         writeRun(
           caseDir,
-          tc.row,
+          tc.evidenceTestId ?? tc.row,
           '2027-01-02T01-02-01Z',
           { ...(tc.mode ? { mode: tc.mode } : {}), actual: tc.actual },
           Boolean(tc.live),

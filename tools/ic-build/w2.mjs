@@ -381,6 +381,10 @@ export const W2_ACCEPTANCE_TEST_META = {
               return isRealFrozen && usedRetained && consumerMatches
             },
           },
+          {
+            label: 'frozen example plugins runnable and verified (frozenExamplesRunnableVerified=true)',
+            check: (m) => asRecord(m.actual)?.frozenExamplesRunnableVerified === true,
+          },
         ],
         [primaryDetails, ...companionDetails],
       ),
