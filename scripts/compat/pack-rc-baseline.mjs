@@ -38,6 +38,7 @@ import { buildApiReport } from '../api-report.mjs'
 import { extractTarballToNodeModules, sha256Hex } from './build-rc-fixture.mjs'
 
 const DEFAULT_BASELINE_REL = 'fixtures/legacy-plugins/comp01-baseline.json'
+const PACKAGE_REPO_ROOT = resolve(fileURLToPath(import.meta.url), '../../..')
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
 
 /**
@@ -57,7 +58,10 @@ function runPnpm(args, opts) {
  * @typedef {{
  *   baselineId: string,
  *   isRealFrozenRc: boolean,
+ *   examplesRunnableInBaseline?: boolean,
  *   gitRef: string,
+ *   gitDirty?: boolean,
+ *   retainedArtifactsDir?: string | null,
  *   packageName: string,
  *   packageVersion: string,
  *   consumerPath: string,
@@ -65,6 +69,13 @@ function runPnpm(args, opts) {
  *   pinnedTarballSha256: string | null,
  *   pinnedConsumerSha256: string | null,
  *   expectedExports: string[],
+ *   examples?: Array<{
+ *     packageName: string,
+ *     packageVersion: string,
+ *     tarball: string,
+ *     bytes: number,
+ *     tarballSha256: string,
+ *   }>,
  *   notes?: string,
  * }} Comp01Baseline
  */
@@ -102,6 +113,11 @@ export function validateComp01Baseline(parsed, sourceLabel = 'comp01-baseline') 
     throw new Error(`COMP-01 baseline missing non-empty array "expectedExports": ${sourceLabel}`)
   }
   if (obj.isRealFrozenRc) {
+    if (obj.gitDirty === true) {
+      throw new Error(
+        `COMP-01 baseline with isRealFrozenRc=true requires clean provenance (gitDirty: false): ${sourceLabel}`,
+      )
+    }
     for (const pinField of ['pinnedTarballSha256', 'pinnedConsumerSha256']) {
       if (typeof obj[pinField] !== 'string' || !SHA256_HEX_RE.test(obj[pinField])) {
         throw new Error(
@@ -128,6 +144,22 @@ export function loadComp01Baseline(repoRoot, baselineRelPath = DEFAULT_BASELINE_
   const fullPath = resolve(repoRoot, baselineRelPath)
   const parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
   return validateComp01Baseline(parsed, fullPath)
+}
+
+/**
+ * Resolves the retained frozen RC artifact directory from `CONDUCTABLE_COMP01_FROZEN_DIR`
+ * or falls back to `baseline.retainedArtifactsDir` relative to `repoRoot` when configured.
+ * @param {string} repoRoot
+ * @param {Comp01Baseline} baseline
+ * @param {string | undefined} [envDir]
+ * @returns {string | undefined}
+ */
+export function resolveFrozenBaselineDir(repoRoot, baseline, envDir = process.env['CONDUCTABLE_COMP01_FROZEN_DIR']) {
+  if (envDir && envDir.trim().length > 0) return resolve(envDir.trim())
+  if (baseline.retainedArtifactsDir && baseline.retainedArtifactsDir.trim().length > 0) {
+    return resolve(repoRoot, baseline.retainedArtifactsDir.trim())
+  }
+  return undefined
 }
 
 /**
@@ -312,6 +344,7 @@ export function packBaselineFromGitRef(opts) {
     baselineId: opts.baselineId ?? `git-${resolvedCommit.slice(0, 7)}`,
     gitRef: opts.gitRef,
     resolvedCommit,
+    gitDirty: false,
     packageName,
     packageVersion: pkgJson.version,
     contractReportSha256,
@@ -411,14 +444,22 @@ export function verifyBaselineManifest(manifestPath, baseDir) {
  * @param {{
  *   baselineDir: string | undefined,
  *   baseline: ReturnType<typeof validateComp01Baseline>,
+ *   repoRoot?: string,
+ *   requireCleanProvenance?: boolean,
  * }} opts
  */
 export function verifyFrozenBaselineArtifacts(opts) {
   const baseline = validateComp01Baseline(opts.baseline, 'frozen-baseline')
-  if (!opts.baselineDir || opts.baselineDir.trim().length === 0) {
+  const resolvedDir =
+    opts.baselineDir && opts.baselineDir.trim().length > 0
+      ? resolve(opts.baselineDir.trim())
+      : baseline.retainedArtifactsDir && baseline.retainedArtifactsDir.trim().length > 0
+        ? resolve(opts.repoRoot ?? PACKAGE_REPO_ROOT, baseline.retainedArtifactsDir.trim())
+        : undefined
+  if (!resolvedDir) {
     throw new Error('Retained frozen RC artifact directory is required (CONDUCTABLE_COMP01_FROZEN_DIR)')
   }
-  const baseDir = resolve(opts.baselineDir)
+  const baseDir = resolvedDir
   const manifestPath = join(baseDir, 'baseline-manifest.json')
   if (!existsSync(manifestPath)) {
     throw new Error(`Retained frozen RC baseline-manifest.json missing: ${manifestPath}`)
@@ -430,6 +471,23 @@ export function verifyFrozenBaselineArtifacts(opts) {
   }
 
   const manifest = verifyBaselineManifest(manifestPath, baseDir)
+  if (baseline.isRealFrozenRc) {
+    if (opts.requireCleanProvenance && baseline.gitDirty !== false) {
+      throw new Error(
+        `Frozen baseline descriptor requires clean provenance (gitDirty: false), got ${String(baseline.gitDirty)}`,
+      )
+    }
+    if (manifest.gitDirty === true || (opts.requireCleanProvenance && manifest.gitDirty !== false)) {
+      throw new Error(
+        `Frozen baseline manifest requires clean provenance (gitDirty: false), got ${String(manifest.gitDirty)}`,
+      )
+    }
+    if (manifest.resolvedCommit !== baseline.gitRef) {
+      throw new Error(
+        `Frozen baseline resolvedCommit mismatch: expected ${baseline.gitRef}, got ${String(manifest.resolvedCommit)}`,
+      )
+    }
+  }
   if (manifest.packageName !== baseline.packageName) {
     throw new Error(
       `Frozen baseline package name mismatch: expected ${baseline.packageName}, got ${manifest.packageName}`,

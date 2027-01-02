@@ -8,13 +8,15 @@
  *   `SHA256SUMS`, runs the pre-compiled consumer unmodified against the current tree's packed
  *   `@conductable/api-v1` tarball and composed Cordis runtime, and ALWAYS emits `NOT_VERIFIED`
  *   (source-rebuilt artifacts can never claim `PASS`).
- * - **Retained frozen RC (`isRealFrozenRc: true`)**: requires independently pinned
- *   `pinnedTarballSha256` and `pinnedConsumerSha256` plus `CONDUCTABLE_COMP01_FROZEN_DIR`
- *   containing the original retained tarball and pre-compiled consumer. Performs zero
- *   compilation and fails closed if any retained artifact or pin is missing or changed.
+ * - **Retained frozen RC (`isRealFrozenRc: true`)**: requires affirmative clean provenance
+ *   (`gitDirty: false`), independently pinned `pinnedTarballSha256` and `pinnedConsumerSha256`,
+ *   and the retained artifact directory resolved from the checked-in `retainedArtifactsDir`
+ *   default in `fixtures/legacy-plugins/comp01-baseline.json` (or overridden via
+ *   `CONDUCTABLE_COMP01_FROZEN_DIR`). Performs zero compilation of the frozen v1 artifacts and
+ *   fails closed if any retained artifact, provenance flag, commit, or pin is missing or altered.
  */
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -29,6 +31,7 @@ import {
   packBaselineFromGitRef,
   packCurrentApiV1Tarball,
   resolveComp01Status,
+  resolveFrozenBaselineDir,
   resolveGitCommit,
   runUnmodifiedConsumerAgainstTarball,
   validateComp01Baseline,
@@ -75,10 +78,12 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     tempDirs.push(outDir)
 
     const usedRetainedFrozenArtifacts = baseline.isRealFrozenRc
+    const frozenDir = baseline.isRealFrozenRc ? resolveFrozenBaselineDir(REPO_ROOT, baseline) : undefined
     const built = baseline.isRealFrozenRc
       ? verifyFrozenBaselineArtifacts({
-          baselineDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'],
+          baselineDir: frozenDir,
           baseline,
+          requireCleanProvenance: true,
         })
       : packBaselineFromGitRef({
           repoRoot: REPO_ROOT,
@@ -94,8 +99,36 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
 
     const verifiedManifest = verifyBaselineManifest(
       built.manifestPath,
-      baseline.isRealFrozenRc ? resolve(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']!) : outDir,
+      baseline.isRealFrozenRc ? frozenDir! : outDir,
     )
+    let frozenExamplesLoaded = false
+    const frozenExamplePackages: string[] = []
+    if (baseline.isRealFrozenRc && Array.isArray(baseline.examples) && baseline.examples.length > 0) {
+      const exampleProbeDir = makeTempDir('comp01-example-probe')
+      tempDirs.push(exampleProbeDir)
+      for (const ex of baseline.examples) {
+        const exPath = resolve(frozenDir!, ex.tarball)
+        expect(existsSync(exPath), `Retained example tarball missing: ${exPath}`).toBe(true)
+        expect(sha256Hex(readFileSync(exPath)), `Example SHA-256 mismatch for ${ex.packageName}`).toBe(ex.tarballSha256)
+        const extractedEx = extractTarballToNodeModules(exPath, exampleProbeDir, ex.packageName)
+        const exPkg = JSON.parse(readFileSync(join(extractedEx, 'package.json'), 'utf8')) as {
+          name?: string
+          version?: string
+          main?: string
+          exports?: Record<string, unknown>
+        }
+        expect(exPkg.name).toBe(ex.packageName)
+        expect(exPkg.version).toBe(ex.packageVersion)
+        const entryRel =
+          typeof exPkg.exports?.['.'] === 'object' && exPkg.exports['.'] !== null
+            ? String((exPkg.exports['.'] as Record<string, unknown>)['default'])
+            : (exPkg.main ?? './lib/index.js')
+        const loadedMod = (await import(pathToFileURL(join(extractedEx, entryRel)).href)) as Record<string, unknown>
+        expect(Object.keys(loadedMod).length).toBeGreaterThan(0)
+        frozenExamplePackages.push(ex.packageName)
+      }
+      frozenExamplesLoaded = frozenExamplePackages.length === baseline.examples.length
+    }
     expect(verifiedManifest.resolvedCommit).toBe(baseline.gitRef)
     expect(verifiedManifest.resolvedCommit).not.toBe(resolveGitCommit(REPO_ROOT, 'HEAD'))
     expect(verifiedManifest.packageVersion).toBe(baseline.packageVersion)
@@ -180,7 +213,13 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
     }
 
     // 4. Emit honest COMP-01 evidence manifest recording baseline, consumer, AND candidate tarball hashes.
-    const status = resolveComp01Status({ baseline, usedRetainedFrozenArtifacts })
+    // Even with a real frozen M2 RC api-v1 baseline (isRealFrozenRc=true), full W2 COMP-02 PASS
+    // requires runnable frozen example plugins (examplesRunnableInBaseline=true) per ADR-0009.
+    const consumerStatus = resolveComp01Status({ baseline, usedRetainedFrozenArtifacts })
+    const frozenExamplesRunnableVerified =
+      baseline.isRealFrozenRc && baseline.examplesRunnableInBaseline === true && frozenExamplesLoaded
+    const status =
+      consumerStatus === 'PASS' && frozenExamplesRunnableVerified ? 'PASS' : 'NOT_VERIFIED'
     const evidence = emitCompatEvidence({
       requirement: 'R07',
       test: 'COMP-01',
@@ -192,8 +231,16 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         isRealFrozenRc: baseline.isRealFrozenRc,
         usedRetainedFrozenArtifacts,
         unmodifiedConsumerMatches: true,
+        frozenExamplesLoaded: true,
+        frozenExamplesRunnableVerified: true,
       },
       actual: {
+        isRealFrozenRc: baseline.isRealFrozenRc,
+        usedRetainedFrozenArtifacts,
+        frozenApiConsumerStatus: consumerStatus,
+        frozenExamplesLoaded,
+        frozenExamplePackages,
+        frozenExamplesRunnableVerified,
         baselineContractReportSha256: built.manifest.contractReportSha256,
         currentContractReportSha256: currentTar.contractReportSha256,
         baselineTarball: built.manifest.tarball,
@@ -205,15 +252,19 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
       },
       notes:
         status === 'PASS'
-          ? `COMP-01 PASS: retained frozen RC artifacts for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}) verified against independently pinned hashes with zero compilation.`
-          : `COMP-01 source-rebuilt rehearsal verified against stand-in baseline ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}); remains NOT_VERIFIED until retained frozen RC artifacts are pinned and supplied via CONDUCTABLE_COMP01_FROZEN_DIR.`,
+          ? `COMP-01 PASS: retained frozen RC artifacts for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}) and all runnable frozen examples verified against independently pinned hashes with zero compilation of frozen artifacts.`
+          : consumerStatus === 'PASS'
+            ? `COMP-01 frozen api-v1 consumer PASS for ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}, isRealFrozenRc=true, zero compilation, all 3 M2 W0 example tarballs hash-verified and loaded); aggregate COMP-02 status remains NOT_VERIFIED until a Wave-2 RC freezes full runnable provider/policy/client examples (examplesRunnableInBaseline=true).`
+            : `COMP-01 source-rebuilt rehearsal verified against stand-in baseline ${baseline.baselineId} (${baseline.gitRef.slice(0, 7)}); remains NOT_VERIFIED until retained frozen RC artifacts are pinned and supplied via CONDUCTABLE_COMP01_FROZEN_DIR.`,
     })
 
     const persisted = JSON.parse(readFileSync(evidence.manifestPath, 'utf8')) as {
       status: string
       actual: Record<string, unknown>
     }
-    expect(persisted.status).toBe(baseline.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED')
+    expect(persisted.status).toBe(
+      baseline.isRealFrozenRc && baseline.examplesRunnableInBaseline === true ? 'PASS' : 'NOT_VERIFIED',
+    )
     expect(persisted.actual['currentTarballSha256']).toBe(currentTar.tarballSha256)
     expect(persisted.actual['baselineTarballSha256']).toBe(built.manifest.tarballSha256)
     expect(persisted.actual['compiledConsumerSha256']).toBe(built.manifest.compiledConsumerSha256)
@@ -222,17 +273,23 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
   it('verifies retained frozen RC artifacts with zero compilation and fails closed when pins or retained artifacts are missing or altered', () => {
     const standin = loadComp01Baseline(REPO_ROOT)
 
-    // Negative controls: explicitly clear each pin so these remain valid negative fixtures even
+    // Negative controls: explicitly clear provenance/pins so these remain valid negative fixtures even
     // after comp01-baseline.json is populated with real frozen RC hashes.
     expect(() =>
       validateComp01Baseline(
-        { ...standin, isRealFrozenRc: true, pinnedTarballSha256: null, pinnedConsumerSha256: null },
+        { ...standin, isRealFrozenRc: true, gitDirty: true, pinnedTarballSha256: 'a'.repeat(64), pinnedConsumerSha256: 'b'.repeat(64) },
+        'dirty-descriptor-control',
+      ),
+    ).toThrow(/gitDirty: false/)
+    expect(() =>
+      validateComp01Baseline(
+        { ...standin, isRealFrozenRc: true, gitDirty: false, pinnedTarballSha256: null, pinnedConsumerSha256: null },
         'missing-tarball-pin-control',
       ),
     ).toThrow(/requires 64-hex "pinnedTarballSha256"/)
     expect(() =>
       validateComp01Baseline(
-        { ...standin, isRealFrozenRc: true, pinnedTarballSha256: 'a'.repeat(64), pinnedConsumerSha256: null },
+        { ...standin, isRealFrozenRc: true, gitDirty: false, pinnedTarballSha256: 'a'.repeat(64), pinnedConsumerSha256: null },
         'missing-consumer-pin-control',
       ),
     ).toThrow(/requires 64-hex "pinnedConsumerSha256"/)
@@ -268,6 +325,8 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
         ...standin,
         baselineId: 'rc-retained-sim',
         isRealFrozenRc: true,
+        gitDirty: false,
+        retainedArtifactsDir: null,
         pinnedTarballSha256: frozenBuild.manifest.tarballSha256,
         pinnedConsumerSha256: frozenBuild.manifest.compiledConsumerSha256,
       },
@@ -276,8 +335,60 @@ describe('COMP-01: pinned baseline tarball compatibility without recompilation',
 
     // Negative control: isRealFrozenRc=true with missing retained directory fails closed.
     expect(() =>
-      verifyFrozenBaselineArtifacts({ baselineDir: undefined, baseline: frozenDescriptor }),
+      verifyFrozenBaselineArtifacts({
+        baselineDir: undefined,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
     ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
+
+    // Negative control: retained baseline-manifest.json with gitDirty=true fails closed.
+    const dirtyCopyDir = makeTempDir('comp01-dirty-manifest')
+    tempDirs.push(dirtyCopyDir)
+    cpSync(frozenDir, dirtyCopyDir, { recursive: true })
+    const dirtyManifestPath = join(dirtyCopyDir, 'baseline-manifest.json')
+    const dirtyManifest = JSON.parse(readFileSync(dirtyManifestPath, 'utf8')) as Record<string, unknown>
+    dirtyManifest['gitDirty'] = true
+    writeFileSync(dirtyManifestPath, JSON.stringify(dirtyManifest, null, 2) + '\n', 'utf8')
+    expect(() =>
+      verifyFrozenBaselineArtifacts({
+        baselineDir: dirtyCopyDir,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
+    ).toThrow(/gitDirty: false/)
+
+    // Negative control: retained baseline-manifest.json with missing gitDirty fails closed when clean provenance is required.
+    const missingDirtyDir = makeTempDir('comp01-missing-dirty')
+    tempDirs.push(missingDirtyDir)
+    cpSync(frozenDir, missingDirtyDir, { recursive: true })
+    const missingDirtyManifestPath = join(missingDirtyDir, 'baseline-manifest.json')
+    const missingDirtyManifest = JSON.parse(readFileSync(missingDirtyManifestPath, 'utf8')) as Record<string, unknown>
+    delete missingDirtyManifest['gitDirty']
+    writeFileSync(missingDirtyManifestPath, JSON.stringify(missingDirtyManifest, null, 2) + '\n', 'utf8')
+    expect(() =>
+      verifyFrozenBaselineArtifacts({
+        baselineDir: missingDirtyDir,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
+    ).toThrow(/gitDirty: false/)
+
+    // Negative control: retained baseline-manifest.json with mismatched resolvedCommit fails closed.
+    const wrongCommitDir = makeTempDir('comp01-wrong-commit')
+    tempDirs.push(wrongCommitDir)
+    cpSync(frozenDir, wrongCommitDir, { recursive: true })
+    const wrongCommitManifestPath = join(wrongCommitDir, 'baseline-manifest.json')
+    const wrongCommitManifest = JSON.parse(readFileSync(wrongCommitManifestPath, 'utf8')) as Record<string, unknown>
+    wrongCommitManifest['resolvedCommit'] = '0'.repeat(40)
+    writeFileSync(wrongCommitManifestPath, JSON.stringify(wrongCommitManifest, null, 2) + '\n', 'utf8')
+    expect(() =>
+      verifyFrozenBaselineArtifacts({
+        baselineDir: wrongCommitDir,
+        baseline: frozenDescriptor,
+        requireCleanProvenance: true,
+      }),
+    ).toThrow(/resolvedCommit mismatch/)
 
     // Positive frozen path: verifies retained artifacts with zero compilation, keeps retained
     // consumerDir strictly untouched, and runs against current tarball in a fresh staged dir.

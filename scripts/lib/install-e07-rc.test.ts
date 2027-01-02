@@ -67,6 +67,7 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
         baselineId: 'rc1-frozen',
         gitRef: 'deadbeef',
         resolvedCommit: 'deadbeef',
+        gitDirty: false,
         packageName: '@conductable/api-v1',
         packageVersion: '1.0.0-rc.1',
         contractReportSha256: reportSha,
@@ -89,6 +90,7 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
       JSON.stringify({
         baselineId: 'rc1-frozen',
         isRealFrozenRc: true,
+        gitDirty: false,
         gitRef: 'deadbeef',
         packageName: '@conductable/api-v1',
         packageVersion: '1.0.0-rc.1',
@@ -113,6 +115,102 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
       consumerSha256: consumerSha,
       source: 'frozen-dir',
     })
+  })
+
+  it('resolves retainedArtifactsDir with CONDUCTABLE_COMP01_FROZEN_DIR unset and without the pinned git object, failing closed on missing dir or dirty provenance', () => {
+    const workDir = makeTempDir('e07-prepare-unset-override-')
+    const repoRoot = join(workDir, 'shallow-no-git-repo')
+    const retainedRel = 'fixtures/legacy-plugins/m2-rc-test'
+    const retainedAbs = join(repoRoot, retainedRel)
+    mkdirSync(join(retainedAbs, 'tarballs'), { recursive: true })
+    mkdirSync(join(retainedAbs, 'consumer', 'dist'), { recursive: true })
+
+    const tarballBytes = Buffer.from('retained-m2-rc-tarball-bytes')
+    const consumerBytes = Buffer.from('console.log("{}")\n')
+    const tarballSha = createHash('sha256').update(tarballBytes).digest('hex')
+    const consumerSha = createHash('sha256').update(consumerBytes).digest('hex')
+    const reportSha = 'b'.repeat(64)
+    const pinnedCommit = 'fa88f9448e93c3bdff168e284be0330be9e97a19'
+
+    writeFileSync(join(retainedAbs, 'tarballs', 'conductable-api-v1.tgz'), tarballBytes)
+    writeFileSync(join(retainedAbs, 'consumer', 'dist', 'consumer.js'), consumerBytes)
+    const manifestPath = join(retainedAbs, 'baseline-manifest.json')
+    const cleanManifest = {
+      schemaVersion: 1,
+      baselineId: 'm2-rc-test',
+      gitRef: pinnedCommit,
+      resolvedCommit: pinnedCommit,
+      gitDirty: false,
+      packageName: '@conductable/api-v1',
+      packageVersion: '0.0.0',
+      contractReportSha256: reportSha,
+      exports: ['.', './common', './session'],
+      tarball: 'tarballs/conductable-api-v1.tgz',
+      tarballSha256: tarballSha,
+      tarballBytes: tarballBytes.length,
+      compiledConsumer: 'consumer/dist/consumer.js',
+      compiledConsumerSha256: consumerSha,
+    }
+    writeFileSync(manifestPath, JSON.stringify(cleanManifest, null, 2))
+    writeFileSync(
+      join(retainedAbs, 'SHA256SUMS'),
+      `${tarballSha}  tarballs/conductable-api-v1.tgz\n${consumerSha}  consumer/dist/consumer.js\n`,
+    )
+
+    const baselinePath = join(repoRoot, 'fixtures', 'legacy-plugins', 'comp01-baseline.json')
+    const baseDescriptor = {
+      baselineId: 'm2-rc-test',
+      isRealFrozenRc: true,
+      gitRef: pinnedCommit,
+      gitDirty: false,
+      retainedArtifactsDir: retainedRel,
+      packageName: '@conductable/api-v1',
+      packageVersion: '0.0.0',
+      consumerPath: 'fixtures/legacy-plugins/rc-consumer',
+      contractReportSha256: reportSha,
+      pinnedTarballSha256: tarballSha,
+      pinnedConsumerSha256: consumerSha,
+      expectedExports: ['.', './common', './session'],
+    }
+    writeFileSync(baselinePath, JSON.stringify(baseDescriptor, null, 2))
+
+    // Positive: repoRoot is not even a git checkout and frozenDir is omitted; uses retainedArtifactsDir cleanly.
+    const res = prepareComp01FrozenConsumer({
+      repoRoot,
+      workDir,
+      baselinePath,
+    })
+    expect(res).toEqual({
+      baselineId: 'm2-rc-test',
+      isRealFrozenRc: true,
+      compiledConsumerPath: join(retainedAbs, 'consumer', 'dist', 'consumer.js'),
+      consumerSha256: consumerSha,
+      source: 'frozen-dir',
+    })
+
+    // Negative: isRealFrozenRc=true with neither frozenDir nor retainedArtifactsDir fails closed (never falls back to git archive).
+    const noDirBaselinePath = join(repoRoot, 'fixtures', 'legacy-plugins', 'comp01-no-dir.json')
+    writeFileSync(
+      noDirBaselinePath,
+      JSON.stringify({ ...baseDescriptor, retainedArtifactsDir: null }, null, 2),
+    )
+    expect(() =>
+      prepareComp01FrozenConsumer({
+        repoRoot,
+        workDir,
+        baselinePath: noDirBaselinePath,
+      }),
+    ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
+
+    // Negative: dirty retained manifest fails closed even with override unset.
+    writeFileSync(manifestPath, JSON.stringify({ ...cleanManifest, gitDirty: true }, null, 2))
+    expect(() =>
+      prepareComp01FrozenConsumer({
+        repoRoot,
+        workDir,
+        baselinePath,
+      }),
+    ).toThrow(/gitDirty: false/)
   })
 })
 

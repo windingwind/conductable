@@ -1,13 +1,16 @@
 {
-  "baselineId": "m2-standin-c3054d7",
-  "isRealFrozenRc": false,
-  "gitRef": "c3054d7f3c10592a0f021cb4dd908a0cd6dddaf6",
+  "baselineId": "m2-rc-fa88f94",
+  "isRealFrozenRc": true,
+  "examplesRunnableInBaseline": false,
+  "gitRef": "fa88f9448e93c3bdff168e284be0330be9e97a19",
+  "gitDirty": false,
+  "retainedArtifactsDir": "fixtures/legacy-plugins/m2-rc-fa88f94",
   "packageName": "@conductable/api-v1",
   "packageVersion": "0.0.0",
   "consumerPath": "fixtures/legacy-plugins/rc-consumer",
   "contractReportSha256": "966038ca2116f3bca617aa09103d74eef3382d2db7c83360f9e059ceadec2f61",
-  "pinnedTarballSha256": null,
-  "pinnedConsumerSha256": null,
+  "pinnedTarballSha256": "2e4873d94aa7e005de5a60ab083178d79eb7db19bbac511315e36194ea311942",
+  "pinnedConsumerSha256": "2b49d4d2cd0fc042c63140e70e3003eb070541d709cf7c9d16eff3a141b89b0c",
   "expectedExports": [
     ".",
     "./access",
@@ -18,5 +21,28 @@
     "./package.json",
     "./session"
   ],
-  "notes": "Stand-in rehearsal baseline pinned to integration/m2 ancestor c3054d7 (isRealFrozenRc=false, always emits NOT_VERIFIED). Once the real M2 RC is cut, retain the frozen tarball and pre-compiled consumer artifacts, pin pinnedTarballSha256 + pinnedConsumerSha256 + contractReportSha256 + packageVersion, flip isRealFrozenRc=true, and supply CONDUCTABLE_COMP01_FROZEN_DIR."
+  "examples": [
+    {
+      "packageName": "@conductable/example-provider",
+      "packageVersion": "0.0.0",
+      "tarball": "examples/conductable-example-provider-0.0.0.tgz",
+      "bytes": 1381,
+      "tarballSha256": "e4fa73b534e98ada255ed3c6a5ed6d8928fbd0f7624306cb4e3b826886c62ec6"
+    },
+    {
+      "packageName": "@conductable/example-policy",
+      "packageVersion": "0.0.0",
+      "tarball": "examples/conductable-example-policy-0.0.0.tgz",
+      "bytes": 1391,
+      "tarballSha256": "574e2d7e26b5b5afaf42e515cbf763f009ca0c3c8473c7692757eae7d8cb50ec"
+    },
+    {
+      "packageName": "@conductable/example-custom-client",
+      "packageVersion": "0.0.0",
+      "tarball": "examples/conductable-example-custom-client-0.0.0.tgz",
+      "bytes": 1100,
+      "tarballSha256": "2abdefa147a7f350630671cacbae8c126a25d03b37737086b7f32e1d19b44a14"
+    }
+  ],
+  "notes": "Frozen M2 RC baseline packed from clean main merge commit fa88f9448e93c3bdff168e284be0330be9e97a19 (tree = integration/m2 6b70fd4, gitDirty=false). Retained artifacts live under fixtures/legacy-plugins/m2-rc-fa88f94/ (override with CONDUCTABLE_COMP01_FROZEN_DIR) and are verified with zero compilation. At M2, examples/{provider,policy,custom-client} are W0 scaffolds (examplesRunnableInBaseline=false), so COMP-02 remains NOT_VERIFIED until a Wave-2 RC freezes runnable example tarballs."
 }
