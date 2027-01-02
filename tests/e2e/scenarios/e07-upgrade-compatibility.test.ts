@@ -20,7 +20,7 @@
  * manifest explicitly records `realDshPluginInstallUpgrade: 'NOT_VERIFIED'`.
  */
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AGENT_TOOLS_DSH_INGRESS_ID } from '../../../packages/agent-tools/src/index.js'
 import type { AccessServiceV1 } from '../../../packages/api-v1/src/access/index.js'
@@ -124,10 +124,7 @@ describe('E07 (fake tier): frozen v1 + test-v2 coexistence, version refusal, and
           expectedReportSha256: baseline.contractReportSha256,
           expectedExports: baseline.expectedExports,
         })
-    verifyBaselineManifest(
-      builtBaseline.manifestPath,
-      baseline.isRealFrozenRc ? resolve(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']!) : baselineDir,
-    )
+    verifyBaselineManifest(builtBaseline.manifestPath, dirname(builtBaseline.manifestPath))
 
     const baselineOut = runUnmodifiedConsumerAgainstTarball({
       consumerDir: builtBaseline.consumerDir,
