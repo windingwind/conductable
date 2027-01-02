@@ -23,8 +23,39 @@ export const E07_FROZEN_RC_PKG_NAME = '@conductable/e07-frozen-rc-consumer'
 /** Cordis plugin ID declared by `@conductable/e07-frozen-rc-consumer`. */
 export const E07_FROZEN_RC_PLUGIN_ID = 'conductable-e07-frozen-rc-consumer'
 
+const EXPECTED_CONTRACT_KEYS = [
+  'conductableAccessV1',
+  'conductableSessionV1',
+  'conductableOrganizationV1',
+  'conductableMessagingV1',
+  'conductableCoordinationV1',
+]
+
 function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex')
+}
+
+/**
+ * Validates the exact COMP-01 output contract produced by `fixtures/legacy-plugins/rc-consumer/src/consumer.ts`.
+ * Rejects missing, malformed, or contradictory fields instead of accepting any truthy JSON object.
+ * @param {unknown} output
+ * @returns {boolean}
+ */
+export function isValidComp01ConsumerOutput(output) {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return false
+  const obj = /** @type {Record<string, unknown>} */ (output)
+  if (obj.major !== 1) return false
+  if (obj.rangeOk !== true) return false
+  if (obj.rangeDenied !== false) return false
+  if (obj.acceptedOk !== true) return false
+  if (obj.unsupportedErrorValid !== true) return false
+  if (typeof obj.digest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(obj.digest)) return false
+  if (typeof obj.sessionId !== 'string' || obj.sessionId.trim().length === 0) return false
+  if (!Array.isArray(obj.keys) || obj.keys.length !== EXPECTED_CONTRACT_KEYS.length) return false
+  for (let i = 0; i < EXPECTED_CONTRACT_KEYS.length; i += 1) {
+    if (obj.keys[i] !== EXPECTED_CONTRACT_KEYS[i]) return false
+  }
+  return true
 }
 
 /**
@@ -32,17 +63,17 @@ function sha256Buffer(buf) {
  * Uses `frozenDir` (`CONDUCTABLE_COMP01_FROZEN_DIR`) with zero compilation when supplied;
  * otherwise builds the pinned stand-in rehearsal baseline from `comp01-baseline.json`
  * (`isRealFrozenRc: false`, keeping aggregate status `NOT_VERIFIED`).
- * @param {{ repoRoot: string, workDir: string, frozenDir?: string }} params
+ * @param {{ repoRoot: string, workDir: string, frozenDir?: string, baselinePath?: string }} params
  */
-export function prepareComp01FrozenConsumer({ repoRoot, workDir, frozenDir }) {
-  const baseline = loadComp01Baseline(repoRoot)
+export function prepareComp01FrozenConsumer({ repoRoot, workDir, frozenDir, baselinePath }) {
+  const baseline = loadComp01Baseline(repoRoot, baselinePath)
   if (frozenDir && frozenDir.trim().length > 0) {
     const trimmedDir = frozenDir.trim()
-    const verified = verifyFrozenBaselineArtifacts(trimmedDir, baseline)
+    const verified = verifyFrozenBaselineArtifacts({ baselineDir: trimmedDir, baseline })
     return {
       baselineId: baseline.baselineId,
       isRealFrozenRc: baseline.isRealFrozenRc,
-      compiledConsumerPath: verified.compiledEntry ?? join(trimmedDir, verified.manifest.compiledConsumer),
+      compiledConsumerPath: verified.compiledEntry,
       consumerSha256: verified.manifest.compiledConsumerSha256,
       source: 'frozen-dir',
     }
@@ -103,43 +134,69 @@ export function createFrozenRcPluginTarball({
     type: 'module',
     main: 'lib/index.js',
     engines: { dsh: '>=0.4.1-alpha.1 <0.5.0' },
-    peerDependencies: { '@deepseek-ai/cordis': '~4.3.1-alpha.1' },
-    dependencies: { '@conductable/api-v1': '>=0.0.0' },
+    peerDependencies: { '@deepseek-ai/cordis': '~4.3.1-alpha.1', '@conductable/api-v1': '>=0.0.0' },
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   }
 
   // Thin Cordis wrapper that executes the UNMODIFIED pre-compiled dist/consumer.js against the
-  // profile's installed @conductable/api-v1 without recompiling, reporting its SHA-256 + api-v1 version.
+  // profile's active @conductable/api-v1 (resolved through the installed @conductable/bundle ->
+  // @conductable/session graph so bundle upgrades upgrade the API under test), without recompiling.
   const entrySource = [
     'import { execFileSync } from "node:child_process";',
     'import { createHash } from "node:crypto";',
-    'import { readFileSync, writeFileSync } from "node:fs";',
+    'import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";',
     'import { createRequire } from "node:module";',
     'import { dirname, join } from "node:path";',
     'import { fileURLToPath } from "node:url";',
     `export const name = ${JSON.stringify(E07_FROZEN_RC_PLUGIN_ID)};`,
+    'const EXPECTED_KEYS = ["conductableAccessV1","conductableSessionV1","conductableOrganizationV1","conductableMessagingV1","conductableCoordinationV1"];',
+    'function isValidComp01(out) {',
+    '  if (!out || typeof out !== "object" || Array.isArray(out)) return false;',
+    '  if (out.major !== 1 || out.rangeOk !== true || out.rangeDenied !== false || out.acceptedOk !== true || out.unsupportedErrorValid !== true) return false;',
+    '  if (typeof out.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(out.digest)) return false;',
+    '  if (typeof out.sessionId !== "string" || out.sessionId.trim().length === 0) return false;',
+    '  if (!Array.isArray(out.keys) || out.keys.length !== EXPECTED_KEYS.length) return false;',
+    '  return EXPECTED_KEYS.every((k, i) => out.keys[i] === k);',
+    '}',
+    'function resolveProfileApiV1Dir(profileDir) {',
+    '  const bundlePkgPath = join(profileDir, "node_modules", "@conductable", "bundle", "package.json");',
+    '  const bundleReq = createRequire(bundlePkgPath);',
+    '  const sessionPkgPath = bundleReq.resolve("@conductable/session/package.json");',
+    '  const sessionReq = createRequire(sessionPkgPath);',
+    '  const apiPkgPath = sessionReq.resolve("@conductable/api-v1/package.json");',
+    '  const apiPkg = JSON.parse(readFileSync(apiPkgPath, "utf8"));',
+    '  return { apiDir: dirname(apiPkgPath), apiV1Version: typeof apiPkg.version === "string" ? apiPkg.version : null };',
+    '}',
     'export function apply() {',
     '  const outPath = process.env.CONDUCTABLE_E07_RC_PROBE_OUT;',
     '  const nonce = process.env.CONDUCTABLE_E07_RC_PROBE_NONCE ?? "";',
-    '  if (!outPath || !nonce) return;',
+    '  const profileDir = process.env.CONDUCTABLE_E07_RC_PROFILE_DIR ?? "";',
+    '  if (!outPath || !nonce || !profileDir) return;',
     '  const here = dirname(fileURLToPath(import.meta.url));',
     '  const pkgRoot = dirname(here);',
     '  const consumerPath = join(pkgRoot, "dist", "consumer.js");',
-    '  const consumerSha256 = createHash("sha256").update(readFileSync(consumerPath)).digest("hex");',
+    '  const consumerBytes = readFileSync(consumerPath);',
+    '  const consumerSha256 = createHash("sha256").update(consumerBytes).digest("hex");',
     '  let apiV1Version = null;',
-    '  try {',
-    '    const req = createRequire(import.meta.url);',
-    '    const apiPkg = req("@conductable/api-v1/package.json");',
-    '    if (typeof apiPkg?.version === "string") apiV1Version = apiPkg.version;',
-    '  } catch { /* reported as null */ }',
     '  let ok = false;',
     '  let consumerOutput = null;',
+    '  let stageDir = null;',
     '  try {',
-    '    const stdout = execFileSync(process.execPath, [consumerPath], { cwd: pkgRoot, encoding: "utf8", timeout: 15_000 });',
+    '    const resolved = resolveProfileApiV1Dir(profileDir);',
+    '    apiV1Version = resolved.apiV1Version;',
+    '    stageDir = mkdtempSync(join(dirname(outPath), "e07-rc-exec-"));',
+    '    mkdirSync(join(stageDir, "node_modules", "@conductable"), { recursive: true });',
+    '    writeFileSync(join(stageDir, "package.json"), JSON.stringify({ name: "e07-rc-exec", private: true, type: "module" }), "utf8");',
+    '    symlinkSync(resolved.apiDir, join(stageDir, "node_modules", "@conductable", "api-v1"));',
+    '    const stagedConsumer = join(stageDir, "consumer.js");',
+    '    writeFileSync(stagedConsumer, consumerBytes);',
+    '    const stdout = execFileSync(process.execPath, [stagedConsumer], { cwd: stageDir, encoding: "utf8", timeout: 15_000 });',
     '    consumerOutput = JSON.parse(stdout);',
-    '    ok = Boolean(consumerOutput && consumerOutput.ok !== false);',
+    '    ok = isValidComp01(consumerOutput);',
     '  } catch {',
     '    ok = false;',
+    '  } finally {',
+    '    if (stageDir) rmSync(stageDir, { recursive: true, force: true });',
     '  }',
     '  writeFileSync(outPath, `${JSON.stringify({ nonce, ok, consumerSha256, apiV1Version, consumerOutput })}\\n`, "utf8");',
     '}',
@@ -205,11 +262,21 @@ export function verifyByteForByteFiles(workDir, targets, expectedDigests, deps =
 
 /**
  * Reads and validates the fresh per-boot activation report written by `@conductable/e07-frozen-rc-consumer`
- * inside the running packaged Desktop host.
- * @param {{ reportPath: string, expectedNonce: string, expectedConsumerSha256: string, workDir: string }} params
+ * inside the running packaged Desktop host. Enforces nonce, exact `consumerSha256`, exact
+ * `expectedApiV1Version`, and full COMP-01 `consumerOutput` contract validation.
+ * @param {{
+ *   reportPath: string,
+ *   expectedNonce: string,
+ *   expectedConsumerSha256: string,
+ *   expectedApiV1Version: string,
+ *   workDir: string,
+ * }} params
  * @param {{ homeDir?: string }} [deps]
  */
-export function readFrozenRcActivationReport({ reportPath, expectedNonce, expectedConsumerSha256, workDir }, deps = {}) {
+export function readFrozenRcActivationReport(
+  { reportPath, expectedNonce, expectedConsumerSha256, expectedApiV1Version, workDir },
+  deps = {},
+) {
   assertPathContainedIn(reportPath, workDir, 'e07-rc-probe-report', deps)
   if (!existsSync(reportPath)) {
     return { ok: false, reason: 'missing-report', consumerSha256: null, apiV1Version: null }
@@ -223,8 +290,11 @@ export function readFrozenRcActivationReport({ reportPath, expectedNonce, expect
   if (consumerSha256 !== expectedConsumerSha256) {
     return { ok: false, reason: 'consumer-sha-mismatch', consumerSha256, apiV1Version }
   }
-  if (raw?.ok !== true) {
-    return { ok: false, reason: 'consumer-failed', consumerSha256, apiV1Version }
+  if (!apiV1Version || apiV1Version !== expectedApiV1Version) {
+    return { ok: false, reason: 'api-v1-version-mismatch', consumerSha256, apiV1Version }
+  }
+  if (raw?.ok !== true || !isValidComp01ConsumerOutput(raw?.consumerOutput)) {
+    return { ok: false, reason: 'invalid-consumer-output', consumerSha256, apiV1Version }
   }
   return { ok: true, reason: 'ok', consumerSha256, apiV1Version }
 }

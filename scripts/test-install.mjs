@@ -282,7 +282,7 @@ async function waitForFile(filePath, timeoutMs, child) {
   throw new Error('Timed out waiting for packaged Desktop to initialize desktop profile')
 }
 
-async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, profileDir, env, waitForProfileInit, waitForProbeFile }) {
+async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir, profileDir, env, waitForProfileInit, waitForProbeFile, waitForProbeFiles }) {
   const startedAt = Date.now()
   verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
   const logsDir = join(dshHome, 'logs')
@@ -323,6 +323,11 @@ async function bootDesktopAndVerify({ executable, workDir, dshHome, userDataDir,
     }
     if (waitForProbeFile) {
       await waitForFile(waitForProbeFile, 30_000, child)
+    }
+    if (Array.isArray(waitForProbeFiles)) {
+      for (const probeFile of waitForProbeFiles) {
+        await waitForFile(probeFile, 30_000, child)
+      }
     }
     const activityDeadline = Date.now() + 20_000
     let freshUserData = false
@@ -510,13 +515,19 @@ async function main() {
       dshHome,
       userDataDir,
       profileDir,
-      env: { ...env, CONDUCTABLE_E07_RC_PROBE_OUT: rcUpgradeProbePath, CONDUCTABLE_E07_RC_PROBE_NONCE: rcUpgradeNonce },
+      env: {
+        ...env,
+        CONDUCTABLE_E07_RC_PROBE_OUT: rcUpgradeProbePath,
+        CONDUCTABLE_E07_RC_PROBE_NONCE: rcUpgradeNonce,
+        CONDUCTABLE_E07_RC_PROFILE_DIR: profileDir,
+      },
       waitForProbeFile: rcUpgradeProbePath,
     })
     const rcUpgReport = readFrozenRcActivationReport({
       reportPath: rcUpgradeProbePath,
       expectedNonce: rcUpgradeNonce,
       expectedConsumerSha256: registry.frozenRcArtifact.consumerSha256,
+      expectedApiV1Version: UPGRADE_VERSION,
       workDir,
     })
     if (!rcUpgReport.ok) {
@@ -715,8 +726,9 @@ async function main() {
             CONDUCTABLE_CROSS_HOST_PROBE_NONCE: upgradeNonce,
             CONDUCTABLE_E07_RC_PROBE_OUT: rcCrossProbePath,
             CONDUCTABLE_E07_RC_PROBE_NONCE: rcCrossNonce,
+            CONDUCTABLE_E07_RC_PROFILE_DIR: profileDir,
           },
-          waitForProbeFile: upgradeProbePath,
+          waitForProbeFiles: [upgradeProbePath, rcCrossProbePath],
         })
         const upgradeActivation = readCrossHostActivationProbeReport({
           reportPath: upgradeProbePath,
@@ -730,6 +742,7 @@ async function main() {
           reportPath: rcCrossProbePath,
           expectedNonce: rcCrossNonce,
           expectedConsumerSha256: registry.frozenRcArtifact.consumerSha256,
+          expectedApiV1Version: BASE_VERSION,
           workDir,
         })
         if (!rcCrossReport.ok) {
