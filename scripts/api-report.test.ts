@@ -77,6 +77,12 @@ describe('buildApiReport', () => {
     expect(report).not.toContain('INTERNAL_RECOVERY_PROTOCOL_VERSION')
   })
 
+  it('ensures no public api-v1 declaration file imports from internal/', () => {
+    const apiPkgDir = join(import.meta.dirname, '../packages/api-v1')
+    const report = buildApiReport(apiPkgDir)
+    expect(report).not.toMatch(/from\s+['"][^'"]*\/internal(?:\/|['"])/)
+  })
+
   it('refuses an unbuilt package with a named error', () => {
     expect(() => buildApiReport(fakePackage({}))).toThrow(ApiReportError)
   })

@@ -77,5 +77,17 @@ describe('@conductable/api-v1/internal protocol single source', () => {
       expect(missingFn.error.code).toBe('UNAVAILABLE')
       expect(missingFn.error.message).toContain('registerOwner')
     }
+
+    const throwingVersionGetter = Object.defineProperty({}, 'protocolVersion', {
+      get() {
+        throw new TypeError('boom')
+      },
+    })
+    const getterFailure = resolveInternalRecoveryReporterRegistry(throwingVersionGetter, 'test-consumer')
+    expect(getterFailure.ok).toBe(false)
+    if (!getterFailure.ok) {
+      expect(getterFailure.error.code).toBe('UNAVAILABLE')
+      expect(getterFailure.error.message).toContain('TypeError')
+    }
   })
 })

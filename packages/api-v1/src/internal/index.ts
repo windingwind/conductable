@@ -4,10 +4,9 @@
  * Tier 3 host (DSH/Cordis) ambient service types.
  *
  * INTERNAL ONLY — NO SEMVER STABILITY PROMISE:
- * Third-party plugins and extensions MUST NOT import `@conductable/api-v1/internal`. This
- * subpath is excluded from the public `scripts/api-report.mjs` surface, carries no backwards-
- * compatibility guarantee outside co-versioned first-party `@conductable/*` releases, and is
- * forbidden in `examples/**` by the architecture gate.
+ * Third-party plugins and extensions (`examples/**`) MUST NOT import `@conductable/api-v1/internal`.
+ * This subpath is excluded from the public `scripts/api-report.mjs` surface and carries no
+ * backwards-compatibility guarantee outside co-versioned first-party `@conductable/*` releases.
  *
  * First-party `@conductable/*` plugins MUST import internal service keys, interfaces, and host
  * ambient types from here rather than redeclaring literals or interfaces locally.
@@ -76,7 +75,21 @@ export function resolveInternalRecoveryReporterRegistry(
     )
   }
   const candidate = raw as Partial<InternalRecoveryReporterRegistry>
-  if (typeof candidate.protocolVersion !== 'number') {
+  let protocolVersion: unknown
+  let registerOwner: unknown
+  try {
+    protocolVersion = candidate.protocolVersion
+    registerOwner = candidate.registerOwner
+  } catch (err) {
+    const errName = err instanceof Error && err.name ? err.name : 'unknown'
+    return fail(
+      conductableError(
+        'UNAVAILABLE',
+        `${consumerName}: internal recovery reporter registry threw while reading properties (${errName})`,
+      ),
+    )
+  }
+  if (typeof protocolVersion !== 'number') {
     return fail(
       conductableError(
         'UNAVAILABLE',
@@ -84,15 +97,15 @@ export function resolveInternalRecoveryReporterRegistry(
       ),
     )
   }
-  if (candidate.protocolVersion !== INTERNAL_RECOVERY_PROTOCOL_VERSION) {
+  if (protocolVersion !== INTERNAL_RECOVERY_PROTOCOL_VERSION) {
     return fail(
       conductableError(
         'UNAVAILABLE',
-        `${consumerName}: internal recovery reporter registry protocolVersion mismatch (got ${candidate.protocolVersion}, expected ${INTERNAL_RECOVERY_PROTOCOL_VERSION}; coordinated upgrade required)`,
+        `${consumerName}: internal recovery reporter registry protocolVersion mismatch (got ${protocolVersion}, expected ${INTERNAL_RECOVERY_PROTOCOL_VERSION}; coordinated upgrade required)`,
       ),
     )
   }
-  if (typeof candidate.registerOwner !== 'function') {
+  if (typeof registerOwner !== 'function') {
     return fail(
       conductableError(
         'UNAVAILABLE',
