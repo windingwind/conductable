@@ -85,6 +85,19 @@ export interface ListReportsQueryV1 extends PageQueryV1 {
   readonly taskId: TaskId
 }
 
+/**
+ * Paginated query input for listing independent reports across tasks by optional task, scope,
+ * and/or recipient filter (additive UI capability query; keeps `ListReportsQueryV1` non-breaking).
+ */
+export interface QueryReportsQueryV1 extends PageQueryV1 {
+  /** Optional task identifier filter. */
+  readonly taskId?: TaskId
+  /** Optional organization scope filter. */
+  readonly scopeId?: ScopeId
+  /** Optional report recipient participant filter. */
+  readonly recipientId?: ParticipantId
+}
+
 /** Query input for inspecting the active execution lease on a session, if any. */
 export interface GetSessionLeaseQueryV1 {
   /** Session reference to inspect. */

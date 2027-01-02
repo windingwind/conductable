@@ -38,6 +38,7 @@ const EXPECTED_PUBLIC_ENTRIES = [
   '.',
   './access',
   './common',
+  './conductor',
   './coordination',
   './messaging',
   './organization',

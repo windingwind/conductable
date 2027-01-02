@@ -3,7 +3,7 @@
  * `ORGANIZATION_SERVICE_KEY` (ADR-0007 §2). Views take no caller; results are `ResultV1`, lists page.
  */
 import type { IngressVerifierV1 } from '../access/authority.js'
-import type { Disposer, IsoTimestamp, PageQueryV1, PageV1, ResultV1 } from '../common/index.js'
+import type { Cursor, Disposer, IsoTimestamp, PageQueryV1, PageV1, ResultV1 } from '../common/index.js'
 import type { ChannelEndpointPlatform } from './endpoint-ref.js'
 import type {
   IssuePairingCodeInputV1,
@@ -85,6 +85,14 @@ export interface OrganizationCommandsV1 {
   revokePairingCode: { readonly input: RevokePairingCodeInputV1; readonly output: RevokePairingCodeReceiptV1 }
 }
 
+/** Optional subscription filter for `OrganizationClientV1.subscribe`; `after` replays committed events after that cursor before streaming live. */
+export interface OrganizationSubscriptionV1 {
+  /** Optional organization scope filter. */
+  readonly scopeId?: ScopeId
+  /** Optional resume cursor from a previous `OrganizationChangeEventV1.sequence` (encoded as a cursor string). */
+  readonly after?: Cursor
+}
+
 /** Organization operations exposed to a bound client. */
 export interface OrganizationClientV1 {
   /** Runs a read-only query; `FORBIDDEN` once the client is invalidated. */
@@ -97,8 +105,8 @@ export interface OrganizationClientV1 {
     name: K,
     input: OrganizationCommandsV1[K]['input'],
   ): Promise<ResultV1<OrganizationCommandsV1[K]['output']>>
-  /** Subscribes to readable organization events in `sequence` order; ends when the client is invalidated. */
-  subscribe(listener: (event: OrganizationChangeEventV1) => void): Disposer
+  /** Subscribes to readable organization events in `sequence` order (with optional `scopeId`/`after` filter); ends when invalidated. */
+  subscribe(listener: (event: OrganizationChangeEventV1) => void, filter?: OrganizationSubscriptionV1): Disposer
 }
 
 /** Input to an authority policy; `actorId` is the authenticated participant, supplied by organization. */

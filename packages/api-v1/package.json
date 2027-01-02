@@ -41,6 +41,10 @@
       "types": "./lib/coordination/index.d.ts",
       "default": "./lib/coordination/index.js"
     },
+    "./conductor": {
+      "types": "./lib/conductor/index.d.ts",
+      "default": "./lib/conductor/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

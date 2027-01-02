@@ -4,11 +4,12 @@
   "packageVersion": "0.0.0",
   "apiMajor": 1,
   "consumerDir": "fixtures/legacy-plugins/rc-consumer",
-  "reportSha256": "80f8eb81607405f45fa039e3f71f4afbe7a02b8872f699c0a8f874bc8fbfd7e8",
+  "reportSha256": "4005c1eb4983a95b3869675b06e41bb0a3c7a17e063a1700d130d46f421597be",
   "expectedExports": [
     ".",
     "./access",
     "./common",
+    "./conductor",
     "./coordination",
     "./messaging",
     "./organization",
