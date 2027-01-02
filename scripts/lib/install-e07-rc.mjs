@@ -13,6 +13,7 @@ import { basename, join } from 'node:path'
 import {
   loadComp01Baseline,
   packBaselineFromGitRef,
+  resolveFrozenBaselineDir,
   verifyFrozenBaselineArtifacts,
 } from '../compat/pack-rc-baseline.mjs'
 import { assertPathContainedIn, readIsolatedFile } from './install-gate.mjs'
@@ -82,16 +83,23 @@ export function isValidComp01ConsumerOutput(output, expected = EXPECTED_COMP01_C
 
 /**
  * Prepares L8's COMP-01 RC consumer artifact for E07 install/upgrade verification.
- * Uses `frozenDir` (`CONDUCTABLE_COMP01_FROZEN_DIR`) with zero compilation when supplied;
- * otherwise builds the pinned stand-in rehearsal baseline from `comp01-baseline.json`
- * (`isRealFrozenRc: false`, keeping aggregate status `NOT_VERIFIED`).
+ * For real frozen RC descriptors (`isRealFrozenRc: true`) or when a retained frozen directory is
+ * supplied (`frozenDir` / `CONDUCTABLE_COMP01_FROZEN_DIR` / `baseline.retainedArtifactsDir`),
+ * verifies the retained artifacts with zero compilation and requires clean provenance for real
+ * freezes; source rebuilding via `packBaselineFromGitRef` is reserved strictly for stand-in
+ * rehearsals (`isRealFrozenRc: false`).
  * @param {{ repoRoot: string, workDir: string, frozenDir?: string, baselinePath?: string }} params
  */
 export function prepareComp01FrozenConsumer({ repoRoot, workDir, frozenDir, baselinePath }) {
   const baseline = loadComp01Baseline(repoRoot, baselinePath)
-  if (frozenDir && frozenDir.trim().length > 0) {
-    const trimmedDir = frozenDir.trim()
-    const verified = verifyFrozenBaselineArtifacts({ baselineDir: trimmedDir, baseline })
+  const resolvedFrozenDir = resolveFrozenBaselineDir(repoRoot, baseline, frozenDir ?? '')
+  if (baseline.isRealFrozenRc || resolvedFrozenDir) {
+    const verified = verifyFrozenBaselineArtifacts({
+      baselineDir: resolvedFrozenDir,
+      baseline,
+      repoRoot,
+      requireCleanProvenance: baseline.isRealFrozenRc,
+    })
     return {
       baselineId: baseline.baselineId,
       isRealFrozenRc: baseline.isRealFrozenRc,
