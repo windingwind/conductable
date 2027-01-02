@@ -200,7 +200,7 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     expect(process.env['CLAUDE_CONFIG_DIR']).toBe(prevClaudeDir)
   })
 
-  it('generated DSH driver uses provider.create() + content and propagates rejected /resolve', async () => {
+  it('generated DSH driver selects deepseek-account model, uses tools/pre-execute ask gate, and fails closed before any live turn when no DSH model is available', async () => {
     mkdirSync(TMP_ROOT, { recursive: true })
     const dir = mkdtempSync(join(TMP_ROOT, 'e04-dsh-plugin-test-'))
     scratchDirs.push(dir)
@@ -214,24 +214,29 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     const prevReady = process.env['E04_DSH_READY_FILE']
     const prevTok = process.env['E04_DSH_TOKEN']
     const prevUrl = process.env['E04_DSH_CALLBACK_URL']
+    const prevAttempts = process.env['E04_DSH_MODEL_POLL_ATTEMPTS']
+    const prevInterval = process.env['E04_DSH_MODEL_POLL_INTERVAL_MS']
     process.env['E04_DSH_READY_FILE'] = readyFile
     process.env['E04_DSH_TOKEN'] = 'test-tok'
     process.env['E04_DSH_CALLBACK_URL'] = 'http://127.0.0.1:1/noop'
+    process.env['E04_DSH_MODEL_POLL_ATTEMPTS'] = '2'
+    process.env['E04_DSH_MODEL_POLL_INTERVAL_MS'] = '1'
 
     let disposer: (() => void) | undefined
     const followups: string[] = []
+    const createCalls: Array<Record<string, unknown>> = []
     let registeredTool: {
       name: string
       output?: { schema?: unknown; render?: unknown }
       execute(args: Record<string, unknown>, exec: Record<string, unknown>): Promise<Record<string, unknown>>
     } | null = null
-    let approvalHandler: ((req: Record<string, unknown>, next: () => unknown) => Promise<string> | undefined) | null = null
+    let preExecuteHandler: ((exec: { name?: string }, next: () => unknown) => unknown) | undefined
     try {
       const liveAgent = {
         id: 'dsh-native-1',
         sessionId: 'dsh-native-1',
         agentId: 'default',
-        model: 'deepseek-reasoner',
+        model: 'deepseek-flash',
         status: 'idle',
         session: { id: 'dsh-native-1', events: [] },
         followup: async (text: string) => {
@@ -256,24 +261,27 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
               throw new TypeError(`Tool "${def.name}" requires output.schema and output.render`)
             }
             registeredTool = def
+            return () => undefined
           },
         },
         agents: {
-          create: async () => ({ agent: liveAgent, dispose: () => undefined }),
+          create: async (opts: Record<string, unknown>) => {
+            createCalls.push(opts)
+            return { agent: liveAgent, dispose: () => undefined }
+          },
           resume: async () => ({ agent: liveAgent, dispose: () => undefined }),
           get: (id: string) => (id === 'dsh-native-1' ? liveAgent : undefined),
           list: () => [liveAgent],
           on: () => () => undefined,
         },
-        llm: { listModels: async () => [] },
+        llm: {
+          listModels: async (provider: string) =>
+            provider === 'deepseek-account'
+              ? [{ id: 'deepseek-reasoner' }, { id: 'deepseek-flash' }]
+              : [],
+        },
         approval: {
-          request: async (req: Record<string, unknown>) => {
-            if (approvalHandler) {
-              const res = approvalHandler(req, () => 'deny')
-              if (res !== undefined) return await res
-            }
-            return 'deny'
-          },
+          request: async () => 'deny',
         },
         sessionPersistence: {
           list: async () => [],
@@ -288,8 +296,8 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         parallel: async () => [],
         on: (ev: string, fn: (...args: unknown[]) => unknown) => {
           if (ev === 'dispose') disposer = fn as () => void
-          if (ev === 'approval/request') {
-            approvalHandler = fn as (req: Record<string, unknown>, next: () => unknown) => Promise<string> | undefined
+          if (ev === 'tools/pre-execute') {
+            preExecuteHandler = fn as (exec: { name?: string }, next: () => unknown) => unknown
           }
           return () => undefined
         },
@@ -308,8 +316,22 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       }
       expect(ready.ok, `DSH driver boot error: ${ready.error ?? ''}`).toBe(true)
       expect(ready.sessionRef?.nativeId).toBe('dsh-native-1')
-      expect(ready.observedModelId).toBe('deepseek-reasoner')
+      expect(ready.observedModelId).toBe('deepseek-flash')
       expect(registeredTool).not.toBeNull()
+      // Verify defaultLlmProvider and defaultLlmModel were forwarded to DSH agents.create.
+      expect(createCalls.length).toBe(1)
+      expect((createCalls[0]?.['agentOptions'] as Record<string, unknown> | undefined)?.['provider']).toBe(
+        'deepseek-account',
+      )
+      expect((createCalls[0]?.['agentOptions'] as Record<string, unknown> | undefined)?.['model']).toBe(
+        'deepseek-flash',
+      )
+      // Verify tools/pre-execute asks for e04_real_approval_tool and delegates other tools.
+      expect(preExecuteHandler).toBeDefined()
+      expect(preExecuteHandler!({ name: 'e04_real_approval_tool' }, () => ({ kind: 'allow' }))).toMatchObject({
+        kind: 'ask',
+      })
+      expect(preExecuteHandler!({ name: 'other_tool' }, () => ({ kind: 'allow' }))).toEqual({ kind: 'allow' })
 
       // /send with `content` succeeds; /resolve with unknown nativeRequestId returns HTTP 409 (rejected).
       const sendRes = await fetch(`http://127.0.0.1:${ready.port}/send`, {
@@ -331,26 +353,59 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       })
       expect(resolveRes.status).toBe(409)
 
-      // Gated tool invocation: zero effects while approval is pending, increments only after pinned 'allowed-once'.
-      let resolveManualApproval!: (v: string) => void
-      approvalHandler = () => new Promise<string>((r) => { resolveManualApproval = r })
-      const toolPromise = registeredTool!.execute({ marker: 'm1' }, { agent: liveAgent, callId: 'call-1' })
-      await new Promise((r) => setTimeout(r, 20))
+      // Tool execution counter increments only when execute() runs after approval.
       const snapBefore = (await (
         await fetch(`http://127.0.0.1:${ready.port}/snapshot`, {
           headers: { authorization: 'Bearer test-tok' },
         })
       ).json()) as { executed: number; observedModelId: string | null }
       expect(snapBefore.executed).toBe(0)
-      expect(snapBefore.observedModelId).toBe('deepseek-reasoner')
-      resolveManualApproval('allowed-once')
-      expect(await toolPromise).toEqual({ outcome: 'allowed-once', marker: 'm1' })
+      expect(snapBefore.observedModelId).toBe('deepseek-flash')
+      expect(await registeredTool!.execute({ marker: 'm1' }, {})).toEqual({
+        outcome: 'executed',
+        marker: 'm1',
+      })
       const snapAfter = (await (
         await fetch(`http://127.0.0.1:${ready.port}/snapshot`, {
           headers: { authorization: 'Bearer test-tok' },
         })
       ).json()) as { executed: number }
       expect(snapAfter.executed).toBe(1)
+
+      // Offline preflight fail-closed control: when no DSH model is available for deepseek-account,
+      // the driver MUST fail before calling agents.create() or running any live turn.
+      disposer?.()
+      disposer = undefined
+      const noModelReadyFile = join(dir, 'ready-no-model.json')
+      process.env['E04_DSH_READY_FILE'] = noModelReadyFile
+      let noModelCreateCalls = 0
+      const noModelCtx = {
+        ...fakeCtx,
+        agents: {
+          ...fakeCtx.agents,
+          create: async () => {
+            noModelCreateCalls += 1
+            return { agent: liveAgent, dispose: () => undefined }
+          },
+        },
+        llm: { listModels: async () => [] },
+        on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+          if (ev === 'dispose') disposer = fn as () => void
+          return () => undefined
+        },
+      }
+      mod.apply(noModelCtx)
+      const noModelDeadline = Date.now() + 5_000
+      while (!existsSync(noModelReadyFile) && Date.now() < noModelDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const noModelReady = JSON.parse(readFileSync(noModelReadyFile, 'utf8')) as {
+        ok: boolean
+        error?: string
+      }
+      expect(noModelReady.ok).toBe(false)
+      expect(noModelReady.error).toMatch(/No real DSH model available/i)
+      expect(noModelCreateCalls).toBe(0)
     } finally {
       disposer?.()
       if (prevReady === undefined) delete process.env['E04_DSH_READY_FILE']
@@ -359,6 +414,10 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       else process.env['E04_DSH_TOKEN'] = prevTok
       if (prevUrl === undefined) delete process.env['E04_DSH_CALLBACK_URL']
       else process.env['E04_DSH_CALLBACK_URL'] = prevUrl
+      if (prevAttempts === undefined) delete process.env['E04_DSH_MODEL_POLL_ATTEMPTS']
+      else process.env['E04_DSH_MODEL_POLL_ATTEMPTS'] = prevAttempts
+      if (prevInterval === undefined) delete process.env['E04_DSH_MODEL_POLL_INTERVAL_MS']
+      else process.env['E04_DSH_MODEL_POLL_INTERVAL_MS'] = prevInterval
     }
   })
 
