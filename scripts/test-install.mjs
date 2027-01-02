@@ -679,7 +679,7 @@ async function main() {
     }
     trace.push({ step: 'rollback', bundleVersion: rbBundleVer, storeVerifiedAfterRollback: storeRbReport.ok, ...bootRb, userDataRestored: rbData.ok, userPatchRestored: rbPatchRestored, userFilesByteForByteRestored: rbByteCheck.ok, durationMs: Date.now() - tRollback })
 
-    // 4. Uninstall and reinstall independent example plugin, re-verifying plugin IDs & user data after reinstall
+    // 4. Uninstall and reinstall independent example plugin, re-verifying plugin IDs, marker data, and real SQLite stores after both remove and reinstall (ADR-0014 §1)
     currentStage = 'uninstall-reinstall'
     const tUninstall = Date.now()
     verifyEffectiveIsolation({ workDir, dshHome, userDataDir, profileDir, env })
@@ -691,12 +691,88 @@ async function main() {
     const afterRemoveData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     if (!afterRemoveData.ok) throw new InstallGateError(currentStage, 'USER_DATA_DISTURBED', 'after-remove')
 
+    const storeRemoveOverlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    let storeAfterRemoveReport
+    try {
+      const storeRemoveProbePath = join(workDir, 'install-store-after-remove-probe.json')
+      const storeRemoveNonce = `store-rm-${stamp}-${Date.now()}`
+      await bootDesktopAndVerify({
+        executable: desktopApp.executable,
+        workDir,
+        dshHome,
+        userDataDir,
+        profileDir,
+        env: {
+          ...env,
+          CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeRemoveProbePath,
+          CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeRemoveNonce,
+          CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'verify',
+          CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED: expectedStorePayload,
+        },
+        waitForProbeFile: storeRemoveProbePath,
+      })
+      storeAfterRemoveReport = readInstallStoreProbeReport({
+        reportPath: storeRemoveProbePath,
+        expectedNonce: storeRemoveNonce,
+        expectedMode: 'verify',
+        workDir,
+      })
+    } finally {
+      rmSync(storeRemoveOverlay.homePatchPath, { force: true })
+      rmSync(storeRemoveOverlay.probeModulePath, { force: true })
+    }
+    if (!storeAfterRemoveReport.ok) {
+      throw new InstallGateError(currentStage, 'STORE_AFTER_REMOVE_VERIFY_FAILED', `reason=${storeAfterRemoveReport.reason}`)
+    }
+
     await runDsh(desktopApp.dshCli, env, ['plugin', '--profile', PROFILE, 'add', `@conductable/example-provider@${BASE_VERSION}`])
     const readdedCheck = verifyInstalledPluginIds(profileDir, [...BUNDLE_PLUGIN_IDS, EXAMPLE_PLUGIN_ID])
     if (!readdedCheck.ok) throw new InstallGateError(currentStage, 'REINSTALL_FAILED', readdedCheck.missing.join(','))
     const afterReinstallData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     if (!afterReinstallData.ok) throw new InstallGateError(currentStage, 'USER_DATA_DISTURBED', 'after-reinstall')
-    trace.push({ step: 'uninstall-reinstall', exampleReinstalled: true, userDataIntactAfterRemove: afterRemoveData.ok, userDataIntactAfterReinstall: afterReinstallData.ok, durationMs: Date.now() - tUninstall })
+
+    const storeReinstallOverlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    let storeAfterReinstallReport
+    try {
+      const storeReinstallProbePath = join(workDir, 'install-store-after-reinstall-probe.json')
+      const storeReinstallNonce = `store-readd-${stamp}-${Date.now()}`
+      await bootDesktopAndVerify({
+        executable: desktopApp.executable,
+        workDir,
+        dshHome,
+        userDataDir,
+        profileDir,
+        env: {
+          ...env,
+          CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeReinstallProbePath,
+          CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeReinstallNonce,
+          CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'verify',
+          CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED: expectedStorePayload,
+        },
+        waitForProbeFile: storeReinstallProbePath,
+      })
+      storeAfterReinstallReport = readInstallStoreProbeReport({
+        reportPath: storeReinstallProbePath,
+        expectedNonce: storeReinstallNonce,
+        expectedMode: 'verify',
+        workDir,
+      })
+    } finally {
+      rmSync(storeReinstallOverlay.homePatchPath, { force: true })
+      rmSync(storeReinstallOverlay.probeModulePath, { force: true })
+    }
+    if (!storeAfterReinstallReport.ok) {
+      throw new InstallGateError(currentStage, 'STORE_AFTER_REINSTALL_VERIFY_FAILED', `reason=${storeAfterReinstallReport.reason}`)
+    }
+    trace.push({
+      step: 'uninstall-reinstall',
+      exampleReinstalled: true,
+      userDataIntactAfterRemove: afterRemoveData.ok && storeAfterRemoveReport.ok,
+      userDataIntactAfterReinstall: afterReinstallData.ok && storeAfterReinstallReport.ok,
+      storeVerifiedAfterRemove: storeAfterRemoveReport.ok,
+      storeVerifiedAfterReinstall: storeAfterReinstallReport.ok,
+      durationMs: Date.now() - tUninstall,
+    })
 
     // 5. ADR-0014 §2 two-axis negative version negotiation on the real Desktop profile:
     //    (a) Host axis: preflight engines.dsh check + real `dsh plugin add` probe (separating add cause from cleanup)

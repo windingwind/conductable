@@ -499,12 +499,14 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '      const inbox = unwrap(await owner.messaging.query("inbox", { scopeId: "s_install_proj" }), "query-inbox");',
     '      const matchedMsg = inbox.items.find((item) => item.message?.id === expected.messageId && item.message?.from === "p_install_lead");',
     '      const messageFound = Boolean(matchedMsg);',
-    '      const messageTextMatched = Boolean(matchedMsg && Array.isArray(matchedMsg.message?.content) && matchedMsg.message.content.some((c) => c?.kind === "text" && c?.text === "install-01 durable across upgrade"));',
+    '      const messageEpochMatched = Boolean(matchedMsg && matchedMsg.message?.fromBindingEpoch === expected.bindingEpoch);',
+    '      const msgContent = matchedMsg?.message?.content;',
+    '      const messageTextMatched = Boolean(Array.isArray(msgContent) && msgContent.length === 1 && msgContent[0]?.kind === "text" && msgContent[0]?.text === "install-01 durable across upgrade" && Object.keys(msgContent[0]).length === 2);',
     '      const matchedSession = unwrap(await owner.session.query("get", { sessionId: expected.sessionId }), "query-session-get");',
     '      const sessionFound = Boolean(matchedSession && matchedSession.ref?.id === expected.sessionId);',
     '      const sessionOwnershipManaged = Boolean(matchedSession && matchedSession.ownership === "managed");',
-    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageTextMatched && sessionFound && sessionOwnershipManaged;',
-    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageTextMatched, sessionFound, sessionOwnershipManaged })}\\n`, "utf8");',
+    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageEpochMatched && messageTextMatched && sessionFound && sessionOwnershipManaged;',
+    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageEpochMatched, messageTextMatched, sessionFound, sessionOwnershipManaged })}\\n`, "utf8");',
     '    } catch (err) {',
     '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: false, error: err instanceof Error ? err.message : String(err) })}\\n`, "utf8");',
     '    }',
@@ -549,6 +551,7 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     raw?.grantFound === true &&
     raw?.bindingEpochMatched === true &&
     raw?.messageFound === true &&
+    raw?.messageEpochMatched === true &&
     raw?.messageTextMatched === true &&
     raw?.sessionFound === true &&
     raw?.sessionOwnershipManaged === true
@@ -560,6 +563,7 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     grantFound: raw?.grantFound === true,
     bindingEpochMatched: raw?.bindingEpochMatched === true,
     messageFound: raw?.messageFound === true,
+    messageEpochMatched: raw?.messageEpochMatched === true,
     messageTextMatched: raw?.messageTextMatched === true,
     sessionFound: raw?.sessionFound === true,
     sessionOwnershipManaged: raw?.sessionOwnershipManaged === true,
