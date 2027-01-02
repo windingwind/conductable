@@ -1,7 +1,9 @@
 name: ci
-# Triggers: pull_request and push only. Never pull_request_target: fork PRs must run with the
-# read-only token and without secrets (the repo is public; outside-contributor workflows need approval).
+# Triggers: pull_request and push, plus workflow_call from retarget-to-main.yml (a PR retargeted to
+# main without a new commit). Never pull_request_target: fork PRs must run with the read-only token and
+# without secrets (the repo is public; outside-contributor workflows need approval).
 on:
+  workflow_call:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
@@ -119,25 +121,31 @@ jobs:
             api-base.txt
             api-head.txt
             api.diff
-      # Host scheduling (PRs only): host runs per PR only for the real-host harness, provider-dsh,
-      # plugin wiring (each package's cordis.patch.yml / package.json) and shared build/suite inputs.
-      # Package *source* changes are host-tested on the batched merge-train tip (train/**) before merge
-      # and on the integration push after it, by design. A scheduling optimisation, not the host gate.
+      # Host scheduling: always on integration, merge-train and main pushes and on PRs into main. Other
+      # PRs run host only for the real-host harness, provider-dsh, plugin wiring (each package's
+      # cordis.patch.yml / package.json) and shared build/suite inputs; their package *source* changes
+      # are host-tested on the batched merge-train tip (train/**) before merge and on the integration
+      # push after it. A scheduling optimisation, never applied to anything that reaches main.
       - id: scope
         if: ${{ !cancelled() }}
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HOST_PATHS: '^(tests/host/|tests/integration/support/|tests/probes/support/|packages/provider-dsh/|packages/[^/]+/(cordis\.patch\.yml|package\.json)$|scripts/with-host-lock\.mjs|scripts/run-suite\.mjs|scripts/lib/(host-lock|suite-runner)\.mjs|vitest\.config\.ts|tests/(suites|pending-gates)\.json|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|tsconfig[^/]*\.json|\.node-version|\.github/workflows/)'
         run: |
           case "$EVENT:$REF" in
-            push:refs/heads/integration/*|push:refs/heads/train/*) run=true ;;
+            push:refs/heads/main|push:refs/heads/integration/*|push:refs/heads/train/*) run=true ;;
             pull_request:*)
-              # --no-renames: a move out of a watched path must still report the watched (deleted) path.
-              changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
-              printf '%s\n' "$changed"
-              if grep -Eq "$HOST_PATHS" <<<"$changed"; then run=true; else run=false; fi ;;
+              if [ "$BASE_REF" = main ]; then
+                run=true
+              else
+                # --no-renames: a move out of a watched path must still report the watched (deleted) path.
+                changed="$(git diff --no-renames --name-only "$BASE_SHA" HEAD)"
+                printf '%s\n' "$changed"
+                if grep -Eq "$HOST_PATHS" <<<"$changed"; then run=true; else run=false; fi
+              fi ;;
             *) run=false ;;
           esac
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -148,7 +156,8 @@ jobs:
   # credentials. DSH is downloaded on every run from the owner-provided mirror, pinned by version,
   # SHA-256 and Developer ID team (A-17); the DMG is never cached, uploaded as an artifact or
   # committed. A missing pin or an unavailable source skips: "host: SKIPPED (reason)" with a warning,
-  # exit 0, suite not run. A skip is NOT a pass: release must treat it as NOT_VERIFIED (A-16). Any
+  # exit 0, suite not run. A skip is NOT a pass: release must treat it as NOT_VERIFIED (A-16). On a
+  # push to main or a PR into main a skip is not allowed: it fails the job instead (A-16). Any
   # local, checksum, bundle or signature failure fails the job. No fallback to any self-hosted runner. Runs after verify, when verify's scope step says so
   # (always on integration and merge-train pushes). It inherits the workflow concurrency group.
   host:
@@ -162,6 +171,8 @@ jobs:
     outputs:
       ran: ${{ steps.dsh.outputs.ready }}
     env:
+      # Anything that reaches main must really run the host suite: no skip (A-16).
+      HOST_SKIP_FORBIDDEN: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' }}
       DSH_VERSION: 0.4.1-alpha.1
       # Owner-provided source (decision D305): a third-party GitHub mirror of the vendor DMG, because the
       # vendor host (download.deepseek.com) was unreachable. Trust comes from the pinned SHA-256 plus the
@@ -183,6 +194,7 @@ jobs:
           }
           skip() {
             trap - ERR
+            if [ "$HOST_SKIP_FORBIDDEN" = true ]; then fail "$1; a skip is not allowed for main (A-16)"; fi
             echo "::warning title=host skipped::$1"
             echo "host: SKIPPED ($1)" >> "$GITHUB_STEP_SUMMARY"
             echo "ready=false" >> "$GITHUB_OUTPUT"
@@ -252,9 +264,8 @@ jobs:
       - if: steps.dsh.outputs.ready == 'true'
         run: pnpm test:host
 
-  # Detection only, not prevention: branch protection is unavailable for this private repo on the
-  # current GitHub plan. scripts/ci/check-main-via-pr.mjs fails when a push to main contains any
-  # commit that is not the squash-merge commit of a merged PR into main, or when main was forced,
+  # Detection only, not prevention: branch protection is not enabled on main.
+  # scripts/ci/check-main-via-pr.mjs fails when a push to main contains any commit that is not the squash-merge commit of a merged PR into main, or when main was forced,
   # reset or recreated. A failure must be repaired by a revert PR.
   main-via-pr:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

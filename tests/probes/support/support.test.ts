@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { readBundledClaudeSdkVersion } from '../ring/ring-preflight.js'
 import {
   EvidenceValidationError,
   HarnessIsolationError,
@@ -192,6 +193,40 @@ describe('tests/probes/support evidence writer', () => {
     })
     expect(res.manifest.mode).toBe('scripted')
     expect(res.manifest.status).toBe('PASS')
+    expect(typeof res.manifest.gitDirty).toBe('boolean')
+  })
+
+  it('records explicit gitDirty attestation and reads SDK-bundled Claude Code version', () => {
+    const root = makeTempDir('conductable-ev-dirty-')
+    const clean = writeProbeEvidence({
+      requirement: 'R03',
+      testId: 'MSG-03',
+      status: 'PASS',
+      mode: 'deterministic',
+      command: 'pnpm test:probes',
+      versions: { node: process.version },
+      rootDir: root,
+      gitCommit: 'abc1234',
+      gitDirty: false,
+    })
+    expect(clean.manifest.gitDirty).toBe(false)
+
+    const dirty = writeProbeEvidence({
+      requirement: 'R03',
+      testId: 'MSG-03',
+      status: 'PASS',
+      mode: 'deterministic',
+      command: 'pnpm test:probes',
+      versions: { node: process.version },
+      rootDir: root,
+      gitCommit: 'abc1234',
+      gitDirty: true,
+    })
+    expect(dirty.manifest.gitDirty).toBe(true)
+
+    const bundledVersion = readBundledClaudeSdkVersion()
+    expect(bundledVersion).toMatch(/^\d+\.\d+\.\d+ \(Claude Code; SDK \d+\.\d+\.\d+\)$/)
+    expect(bundledVersion).toContain('2.1.358')
   })
 
   it('rejects PASS when credentialsPresent is false and writes NOT_VERIFIED via helper', () => {

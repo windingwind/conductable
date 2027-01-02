@@ -1001,23 +1001,21 @@ process.exit(1)
       assert.deepEqual(collectAcceptedCandidateShas(mockAdapter, 'head2'), ['head2', 'head1'])
 
       // Major 4 helper check: scripts/lib/evidence.mjs isGitDirty on clean vs dirty temp git repo
-      const evHelperMod = await import('../../scripts/lib/evidence.mjs')
-      if (typeof evHelperMod.isGitDirty === 'function') {
-        const gitTmp = mkdtempSync(join(tmpdir(), 'ic-build-dirty-check-'))
-        try {
-          runGit(['init', '-b', 'main'], gitTmp)
-          writeFileSync(join(gitTmp, '.gitignore'), 'artifacts/\n')
-          writeFileSync(join(gitTmp, 'tracked.txt'), 'clean\n')
-          runGit(['add', '.'], gitTmp)
-          runGit(['commit', '-m', 'init'], gitTmp)
-          mkdirSync(join(gitTmp, 'artifacts/evidence'), { recursive: true })
-          writeFileSync(join(gitTmp, 'artifacts/evidence/ignored.json'), '{}')
-          assert.equal(evHelperMod.isGitDirty(gitTmp), false, 'gitignored artifacts must not mark tree dirty')
-          writeFileSync(join(gitTmp, 'tracked.txt'), 'dirty\n')
-          assert.equal(evHelperMod.isGitDirty(gitTmp), true, 'modified tracked file must mark tree dirty')
-        } finally {
-          rmSync(gitTmp, { recursive: true, force: true })
-        }
+      const { isGitDirty } = await import('../../scripts/lib/evidence.mjs')
+      const gitTmp = mkdtempSync(join(tmpdir(), 'ic-build-dirty-check-'))
+      try {
+        runGit(['init', '-b', 'main'], gitTmp)
+        writeFileSync(join(gitTmp, '.gitignore'), 'artifacts/\n')
+        writeFileSync(join(gitTmp, 'tracked.txt'), 'clean\n')
+        runGit(['add', '.'], gitTmp)
+        runGit(['commit', '-m', 'init'], gitTmp)
+        mkdirSync(join(gitTmp, 'artifacts/evidence'), { recursive: true })
+        writeFileSync(join(gitTmp, 'artifacts/evidence/ignored.json'), '{}')
+        assert.equal(isGitDirty(gitTmp), false, 'gitignored artifacts must not mark tree dirty')
+        writeFileSync(join(gitTmp, 'tracked.txt'), 'dirty\n')
+        assert.equal(isGitDirty(gitTmp), true, 'modified tracked file must mark tree dirty')
+      } finally {
+        rmSync(gitTmp, { recursive: true, force: true })
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true })
@@ -1053,7 +1051,6 @@ process.exit(1)
       rmSync(tmp, { recursive: true, force: true })
     }
   })
-
   it('Wave-2 mode renders all 18 W2 rows (incl. E04-feishu), enforces new W2 evidence IDs/subcriteria, uses ic/w2-<date>, and keeps M2 byte-identical', async () => {
     const { generateW2Evidence, runW2IcBuild } = await import('./w2.mjs')
     const tmp = mkdtempSync(join(tmpdir(), 'ic-build-w2-'))
