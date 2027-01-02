@@ -8,8 +8,8 @@
 //   export async function run(): Promise<SmokeResult>
 //   SmokeResult = { status, expected, actual, versions?, environment?, trace?, sideEffects?, notes? }
 // Exit codes: PASS 0, FAIL 1, unknown target 2, BLOCKED / NOT_VERIFIED / NOT_APPLICABLE 3.
-import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { STATUSES, writeEvidence } from './lib/evidence.mjs'
@@ -21,8 +21,9 @@ const TARGETS = {
   channels: { requirement: 'R06', test: 'E04-channels' },
 }
 const EXIT_CODES = { PASS: 0, FAIL: 1, BLOCKED: 3, NOT_VERIFIED: 3, NOT_APPLICABLE: 3 }
+const SEVERITY = { PASS: 0, NOT_APPLICABLE: 0, NOT_VERIFIED: 1, BLOCKED: 1, FAIL: 2 }
 /** Result fields a driver may set; target identity and mode always come from the dispatcher. */
-const RESULT_FIELDS = ['status', 'expected', 'actual', 'versions', 'environment', 'trace', 'sideEffects', 'notes']
+const RESULT_FIELDS = ['status', 'runId', 'expected', 'actual', 'versions', 'environment', 'trace', 'sideEffects', 'notes']
 
 class SmokeDriverError extends Error {
   name = 'SmokeDriverError'
@@ -34,25 +35,61 @@ if (!declared) {
   console.error(`unknown smoke target: ${target} (expected one of ${Object.keys(TARGETS).join(', ')})`)
   process.exit(2)
 }
-const outcome = await runTarget(target, declared)
-const { dir } = writeEvidence({ ...outcome, ...declared, mode: 'real' })
-console.error(`[smoke:${target}] ${outcome.status}. Evidence: ${dir}`)
-process.exit(EXIT_CODES[outcome.status])
+const { outcome, exitStatus, driver } = await runTarget(target, declared)
+const runId = outcome.runId ?? new Date().toISOString().replace(/[:.]/g, '-')
+const { dir } = writeEvidence({ ...outcome, ...declared, runId, mode: 'real' })
+let finalStatus =
+  exitStatus && SEVERITY[exitStatus] > SEVERITY[outcome.status] ? exitStatus : outcome.status
+if (typeof driver?.postWriteVerify === 'function') {
+  const verified = await driver.postWriteVerify(dir)
+  if (verified && verified.ok === false) {
+    // Wipe tainted run directory, write a minimal secret-free FAIL manifest with a fixed safe command
+    // (never reading process.argv), sweep any non-manifest files, then run finalCheck before exiting 1.
+    rmSync(dir, { recursive: true, force: true })
+    writeEvidence({
+      ...declared,
+      runId,
+      command: `pnpm test:smoke:${target}`,
+      mode: 'real',
+      status: 'FAIL',
+      expected: null,
+      actual: { canaryScanClean: false, redactedOnCanaryHit: true },
+      trace: [],
+      sideEffects: null,
+      notes: 'secret leak detected',
+    })
+    for (const entry of readdirSync(dir)) {
+      if (entry !== 'manifest.json') rmSync(join(dir, entry), { recursive: true, force: true })
+    }
+    const finalVerified = await driver.postWriteVerify(dir, { finalCheck: true })
+    if (finalVerified && finalVerified.ok === false) {
+      rmSync(dir, { recursive: true, force: true })
+      console.error(`[smoke:${target}] FAIL (exit=FAIL): secret leak detected; final verification failed and removed tainted directory.`)
+      process.exit(EXIT_CODES.FAIL)
+    }
+    console.error(`[smoke:${target}] FAIL (exit=FAIL): secret leak detected; scrubbed run directory and kept minimal FAIL manifest. Evidence: ${dir}`)
+    process.exit(EXIT_CODES.FAIL)
+  }
+}
+console.error(`[smoke:${target}] ${finalStatus === 'FAIL' ? 'FAIL' : outcome.status} (exit=${finalStatus}). Evidence: ${dir}`)
+process.exit(EXIT_CODES[finalStatus])
 
 /** Runs the target's driver; a missing driver is NOT_VERIFIED and a throwing driver is FAIL. */
 async function runTarget(name, ids) {
   const driverPath = resolve('tests/smoke', `${name}.mjs`)
   if (!existsSync(driverPath)) {
-    return { status: 'NOT_VERIFIED', notes: `no driver at tests/smoke/${name}.mjs` }
+    return { outcome: { status: 'NOT_VERIFIED', notes: `no driver at tests/smoke/${name}.mjs` } }
   }
   try {
     const driver = await import(pathToFileURL(driverPath).href)
     checkDriverIds(driver, ids, name)
-    return checkResult(await driver.run(), name)
+    const raw = await driver.run()
+    const exitStatus = STATUSES.includes(raw?.exitStatus) ? raw.exitStatus : undefined
+    return { outcome: checkResult(raw, name), exitStatus, driver }
   } catch (error) {
     // Only the error class and message are recorded: drivers must keep secrets out of messages.
     const actual = error instanceof Error ? `${error.name}: ${error.message}` : 'non-Error value thrown'
-    return { status: 'FAIL', actual, notes: 'driver threw' }
+    return { outcome: { status: 'FAIL', actual, notes: 'driver threw' } }
   }
 }
 
