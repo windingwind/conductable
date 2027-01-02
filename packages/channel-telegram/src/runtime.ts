@@ -5,7 +5,7 @@
  * (per-member `MemberReceiptV1[]` settlement + SQLite-backed `reconcile`), inbound webhook/polling
  * verification, deduplication, untrusted text containment, and structured decision callbacks.
  */
-import { timingSafeEqual } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type {
   AccessServiceV1,
   BoundClientV1,
@@ -118,12 +118,24 @@ export interface TelegramChannelRuntimeOptions {
   readonly assertionTtlMs?: number
 }
 
+/** Input for registering a compact <=64-byte opaque Telegram `callback_data` reference. */
+export interface TelegramCallbackReferenceInput {
+  readonly expectedSenderUserId: string
+  readonly decisionId: string
+  readonly revision: number
+  readonly actionDigest: string
+  readonly action: 'approve' | 'deny' | 'answer'
+  readonly answer?: string
+  readonly reason?: string
+}
+
 /** Running `@conductable/channel-telegram` runtime handle. */
 export interface TelegramChannelRuntime {
   readonly ingressId: IngressId
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
   setAccess(access: AccessServiceV1 | undefined): void
+  registerDecisionCallback(input: TelegramCallbackReferenceInput): string
   handleInboundUpdate(update: TelegramInboundUpdate, meta?: TelegramInboundMeta): Promise<TelegramInboundOutcome>
   getLastUpdateId(): number | undefined
   dispose(): void
@@ -226,6 +238,7 @@ export function createTelegramChannelRuntime(
   ]
   const scrub = (text: string) => redactTelegramSecrets(text, secretsToRedact)
   const inFlight = new Map<string, Promise<void>>()
+  const callbackRefs = new Map<string, TelegramCallbackReferenceInput>()
   let activeAccess: AccessServiceV1 | undefined = options.access
   const decisionCallback = options.onDecisionCallback ?? defaultTelegramDecisionCallback
 
@@ -455,7 +468,39 @@ export function createTelegramChannelRuntime(
 
       if (isCallback) {
         const rawData = update.callbackQuery?.data ?? ''
-        const parsed = parseDecisionCallbackData(requestId, rawData)
+        let parsed: TelegramDecisionCallbackInput | undefined
+        if (rawData.startsWith('cb:')) {
+          const ref = callbackRefs.get(rawData)
+          if (!ref) {
+            store.clearInboundPending(now, cursor)
+            return {
+              kind: 'rejected',
+              code: 'INVALID',
+              externalNotice: 'Invalid action payload.',
+              message: 'unknown or expired Telegram callback_data reference',
+            }
+          }
+          if (String(from.id) !== ref.expectedSenderUserId) {
+            store.clearInboundPending(now, cursor)
+            return {
+              kind: 'rejected',
+              code: 'FORBIDDEN',
+              externalNotice: GENERIC_AUTH_REFUSAL,
+              message: 'Telegram callback sender does not match registered decision recipient',
+            }
+          }
+          parsed = {
+            requestId,
+            decisionId: ref.decisionId,
+            revision: ref.revision,
+            actionDigest: ref.actionDigest,
+            action: ref.action,
+            ...(ref.answer !== undefined ? { answer: ref.answer } : {}),
+            ...(ref.reason !== undefined ? { reason: ref.reason } : {}),
+          }
+        } else {
+          parsed = parseDecisionCallbackData(requestId, rawData)
+        }
         if (!parsed) {
           store.clearInboundPending(now, cursor)
           return {
@@ -494,6 +539,7 @@ export function createTelegramChannelRuntime(
             message: scrub(cbRes.error.message),
           }
         }
+        if (rawData.startsWith('cb:')) callbackRefs.delete(rawData)
         store.recordInboundSuccess(eventId, requestId, now, cursor)
         return { kind: 'dispatched', requestId }
       }
@@ -552,12 +598,23 @@ export function createTelegramChannelRuntime(
     setAccess(next: AccessServiceV1 | undefined): void {
       activeAccess = next
     },
+    registerDecisionCallback(input: TelegramCallbackReferenceInput): string {
+      if (callbackRefs.size >= 10_000) {
+        const oldest = callbackRefs.keys().next().value
+        if (oldest !== undefined) callbackRefs.delete(oldest)
+      }
+      // Compact 19-byte opaque token (well within Telegram's 64-byte callback_data limit).
+      const token = `cb:${randomBytes(8).toString('hex')}`
+      callbackRefs.set(token, input)
+      return token
+    },
     handleInboundUpdate,
     getLastUpdateId(): number | undefined {
       const val = store.getCursor('last_update_id')
       return val === undefined ? undefined : Number(val)
     },
     dispose(): void {
+      callbackRefs.clear()
       assertions.dispose()
       store.close()
     },

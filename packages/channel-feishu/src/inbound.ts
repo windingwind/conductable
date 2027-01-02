@@ -290,7 +290,30 @@ export function createFeishuWebSocketInboundSource(
                     chunkCache.delete(mid)
                     payload = concatBytes(slots as Uint8Array[])
                   }
-                  if (sock.readyState === 1) {
+                  seq += 1
+                  const evObj = JSON.parse(new TextDecoder().decode(payload)) as unknown
+                  const parsed = parseWsEventPayload(options.appId, evObj, seq)
+                  let shouldAck = true
+                  if (parsed) {
+                    try {
+                      const outcome = await handlers.onEvent(parsed)
+                      if (
+                        outcome.kind === 'rejected' &&
+                        (outcome.code === 'UNAVAILABLE' || outcome.code === 'IN_DOUBT')
+                      ) {
+                        // Do NOT ACK transient failures so Feishu redelivers after service reload.
+                        shouldAck = false
+                      }
+                    } catch (err) {
+                      shouldAck = false
+                      const msg = redactFeishuSecrets(
+                        err instanceof Error ? err.message : 'feishu event handler error',
+                        secrets,
+                      )
+                      options.onError?.(msg)
+                    }
+                  }
+                  if (shouldAck && sock.readyState === 1) {
                     sock.send(
                       encodeFeishuPbbp2Frame({
                         seqId: frame.seqId,
@@ -302,10 +325,6 @@ export function createFeishuWebSocketInboundSource(
                       }),
                     )
                   }
-                  seq += 1
-                  const evObj = JSON.parse(new TextDecoder().decode(payload)) as unknown
-                  const parsed = parseWsEventPayload(options.appId, evObj, seq)
-                  if (parsed) await handlers.onEvent(parsed)
                 } catch {
                   /* ignore malformed ws frame */
                 }

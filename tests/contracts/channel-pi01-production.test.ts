@@ -27,16 +27,20 @@ import type { ParticipantId, ScopeId } from '../../packages/api-v1/src/organizat
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   apply as applyTelegram,
+  createTelegramPollingInboundSource,
+  type TelegramChannelRuntime,
   type TelegramPluginStatus,
 } from '../../packages/channel-telegram/src/index.js'
 import {
   apply as applyDiscord,
   createDiscordChannelRuntime,
+  createDiscordPollingInboundSource,
   FakeDiscordApiClient,
   type DiscordPluginStatus,
 } from '../../packages/channel-discord/src/index.js'
 import {
   apply as applyFeishu,
+  createFeishuWebSocketInboundSource,
   encodeFeishuPbbp2Frame,
   type FeishuPluginStatus,
 } from '../../packages/channel-feishu/src/index.js'
@@ -134,11 +138,14 @@ describe('D326 PI-01 channel production integration (zero injected callbacks, ct
       ctx.plugin({ name: 'messaging-prod', apply: (c) => { c.provide(MESSAGING_SERVICE_KEY, svc.messaging) } }),
     ]
 
-    // 1. Telegram native getUpdates poll (message + callback_query -> default respondDecision)
+    // 1. Telegram native getUpdates poll (message + <=64-byte opaque callback_query with real 64-hex SHA-256 digest)
     let tgPollCount = 0
+    let tgCallbackToken = ''
+    const realDigest = 'a'.repeat(64)
     const tgFetch = (async (input: string | URL) => {
       const url = String(input)
       if (url.includes('/getUpdates')) {
+        if (!tgCallbackToken) return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 })
         tgPollCount += 1
         if (tgPollCount === 1) {
           return new Response(
@@ -151,7 +158,7 @@ describe('D326 PI-01 channel production integration (zero injected callbacks, ct
                   callback_query: {
                     id: 'cb_tg_1',
                     from: { id: 10001, is_bot: false },
-                    data: JSON.stringify({ decisionId: 'dec_tg_1', revision: 0, actionDigest: 'dig_tg_1', action: 'approve' }),
+                    data: tgCallbackToken,
                   },
                 },
               ],
@@ -271,6 +278,16 @@ describe('D326 PI-01 channel production integration (zero injected callbacks, ct
               defaultTargetParticipantId: 'p_agent' as ParticipantId,
               defaultScopeId: 'scope_1' as ScopeId,
               fetchImpl: tgFetch,
+              onRuntimeReady: (rt: TelegramChannelRuntime) => {
+                tgCallbackToken = rt.registerDecisionCallback({
+                  expectedSenderUserId: '10001',
+                  decisionId: 'dec_tg_1',
+                  revision: 0,
+                  actionDigest: realDigest,
+                  action: 'approve',
+                })
+                expect(Buffer.byteLength(tgCallbackToken, 'utf8')).toBeLessThanOrEqual(64)
+              },
             }),
         }),
         ctx.plugin({
@@ -438,6 +455,192 @@ describe('D326 PI-01 channel production integration (zero injected callbacks, ct
       await waitFor(() => svc2.ingresses.has('channel-telegram') && svc1.transports.has('telegram'))
     } finally {
       for (const f of forks) f.dispose()
+    }
+  })
+
+  it('enforces contiguous Telegram offset & ignored updates, Discord post-terminal cursor & DM retry, and Feishu post-handler ACK', async () => {
+    // 1. Telegram: stops at UNAVAILABLE update 10 (does NOT advance past 10 when 11 is in same batch)
+    // and advances past intentionally ignored update 20 (edited_message)
+    const tgOffsets: number[] = []
+    let tgBatch = 0
+    const tgSrc = createTelegramPollingInboundSource({
+      botToken: 'tg_cur_tok',
+      pollTimeoutSeconds: 0,
+      retryDelayMs: 5,
+      fetchImpl: (async (_u: string | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { offset?: number }
+        tgOffsets.push(body.offset ?? 0)
+        tgBatch += 1
+        if (tgBatch === 1) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [
+                { update_id: 10, message: { message_id: 1, from: { id: 10001 }, chat: { id: 10001, type: 'private' }, text: 'a' } },
+                { update_id: 11, message: { message_id: 2, from: { id: 10001 }, chat: { id: 10001, type: 'private' }, text: 'b' } },
+              ],
+            }),
+            { status: 200 },
+          )
+        }
+        if (tgBatch === 2) {
+          return new Response(JSON.stringify({ ok: true, result: [{ update_id: 20, edited_message: { message_id: 3 } }] }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    const seenTg: number[] = []
+    const stopTg = tgSrc.start(async (u) => {
+      seenTg.push(u.updateId)
+      if (u.updateId === 10) return { kind: 'rejected', code: 'UNAVAILABLE', externalNotice: 'x', message: 'transient' }
+      return { kind: 'dispatched', requestId: `r_${u.updateId}` }
+    })
+    try {
+      await waitFor(() => tgOffsets.length >= 3)
+      expect(seenTg).toEqual([10])
+      expect(tgOffsets.slice(0, 3)).toEqual([0, 0, 21])
+    } finally {
+      stopTg()
+    }
+
+    // 2. Discord: does not advance cursor past UNAVAILABLE msg 100, and retries failed DM recipient after 503
+    let dmAttempts = 0
+    let dmPolled = false
+    const chAfterParams: Array<string | null> = []
+    let failMsg100 = true
+    const dcSrc = createDiscordPollingInboundSource({
+      botToken: 'dc_cur_tok',
+      pollChannelIds: ['990000000000000099'],
+      dmRecipientIds: ['220000000000000022'],
+      pollIntervalMs: 5,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.endsWith('/users/@me/channels')) {
+          dmAttempts += 1
+          if (dmAttempts === 1) return new Response('unavailable', { status: 503 })
+          return new Response(JSON.stringify({ id: '770000000000000022', type: 1 }), { status: 200 })
+        }
+        if (url.includes('/channels/770000000000000022/messages')) {
+          dmPolled = true
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (url.includes('/channels/990000000000000099/messages')) {
+          chAfterParams.push(new URL(url).searchParams.get('after'))
+          return new Response(
+            JSON.stringify([
+              { id: '101', channel_id: '990000000000000099', author: { id: '980000000000000002', bot: false }, content: 'second' },
+              { id: '100', channel_id: '990000000000000099', author: { id: '980000000000000002', bot: false }, content: 'first' },
+            ]),
+            { status: 200 },
+          )
+        }
+        return new Response('unexpected', { status: 500 })
+      }) as unknown as typeof fetch,
+    })
+    const stopDc = dcSrc.start(async (ev) => {
+      if (ev.kind === 'message' && ev.messageId === '100' && failMsg100) {
+        failMsg100 = false
+        return { kind: 'rejected', code: 'UNAVAILABLE', externalNotice: 'x', message: 'transient' }
+      }
+      return { kind: 'dispatched', requestId: `r_${ev.kind}` }
+    })
+    try {
+      await waitFor(() => dmPolled && chAfterParams.length >= 3)
+      expect(chAfterParams.slice(0, 3)).toEqual([null, null, '101'])
+      expect(dmAttempts).toBeGreaterThanOrEqual(2)
+      expect(dmPolled).toBe(true)
+    } finally {
+      stopDc()
+    }
+
+    // 3. Feishu: NEVER sends {code:200} ACK before onEvent settles, and skips ACK on UNAVAILABLE/throw
+    const ackCount: number[] = []
+    let releaseHandler!: () => void
+    const heldGate = new Promise<void>((r) => {
+      releaseHandler = r
+    })
+    const fsEventFrame = (id: string, seqId: bigint) =>
+      encodeFeishuPbbp2Frame({
+        seqId,
+        logId: seqId,
+        service: 42,
+        method: 1,
+        headers: [{ key: 'type', value: 'event' }],
+        payload: new TextEncoder().encode(
+          JSON.stringify({
+            header: { event_id: id, event_type: 'im.message.receive_v1', app_id: 'cli_ack' },
+            event: {
+              sender: { sender_type: 'user', sender_id: { open_id: 'ou_ackhuman_001' } },
+              message: { chat_id: 'oc_p2p_1', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: 'hi' }) },
+            },
+          }),
+        ),
+      })
+    let wsInstance: { emitFrame: (f: Uint8Array) => void } | undefined
+    class ControlledWs extends EventTarget {
+      readyState = 0
+      binaryType = 'arraybuffer'
+      constructor() {
+        super()
+        wsInstance = {
+          emitFrame: (f) => {
+            this.dispatchEvent(new MessageEvent('message', { data: f }))
+          },
+        }
+        setTimeout(() => {
+          this.readyState = 1
+          this.dispatchEvent(new Event('open'))
+        }, 1)
+      }
+      send() {
+        ackCount.push(1)
+      }
+      close() {
+        this.readyState = 3
+      }
+    }
+    const fsSrc = createFeishuWebSocketInboundSource({
+      appId: 'cli_ack',
+      appSecret: 'fs_ack_sec',
+      retryDelayMs: 50,
+      wsImpl: ControlledWs as unknown as typeof WebSocket,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({ code: 0, data: { URL: 'wss://feishu.invalid/ws?service_id=42', ClientConfig: { PingInterval: 120 } } }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    })
+    const stopFs = fsSrc.start({
+      mode: 'websocket',
+      async onEvent(ev) {
+        if (ev.eventId === 'ev_held') {
+          await heldGate
+          return { kind: 'dispatched', requestId: 'r_held' }
+        }
+        if (ev.eventId === 'ev_unavail') {
+          return { kind: 'rejected', code: 'UNAVAILABLE', externalNotice: 'x', message: 'transient' }
+        }
+        throw new Error('boom')
+      },
+      async onHttpWebhook() {
+        return { kind: 'dispatched', requestId: 'unused' }
+      },
+    })
+    try {
+      await waitFor(() => wsInstance !== undefined)
+      await new Promise((r) => setTimeout(r, 10))
+      wsInstance!.emitFrame(fsEventFrame('ev_held', 1n))
+      await new Promise((r) => setTimeout(r, 15))
+      expect(ackCount.length).toBe(0)
+      releaseHandler()
+      await waitFor(() => ackCount.length === 1)
+
+      wsInstance!.emitFrame(fsEventFrame('ev_unavail', 2n))
+      wsInstance!.emitFrame(fsEventFrame('ev_throw', 3n))
+      await new Promise((r) => setTimeout(r, 20))
+      expect(ackCount.length).toBe(1)
+    } finally {
+      if (typeof stopFs === 'function') stopFs()
     }
   })
 })

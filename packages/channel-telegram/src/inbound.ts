@@ -126,19 +126,46 @@ export function createTelegramPollingInboundSource(
             }
             const json = (await res.json()) as { ok?: boolean; result?: unknown[] }
             const updates = Array.isArray(json.result) ? json.result : []
+            let hadTransientFailure = false
             for (const raw of updates) {
               if (stopped) break
+              const rawId =
+                raw && typeof raw === 'object' && !Array.isArray(raw)
+                  ? (raw as Record<string, unknown>)['update_id']
+                  : undefined
               const parsed = parseTelegramUpdate(raw)
-              if (!parsed) continue
-              const outcome = await onUpdate(parsed)
-              if (
-                outcome.kind !== 'rejected' ||
-                (outcome.code !== 'UNAVAILABLE' && outcome.code !== 'IN_DOUBT')
-              ) {
-                offset = Math.max(offset, parsed.updateId + 1)
+              if (!parsed) {
+                // Advance past intentionally ignored valid updates (e.g. edited_message, my_chat_member)
+                // so the polling offset never stalls on unsupported update kinds.
+                if (typeof rawId === 'number' && Number.isSafeInteger(rawId)) {
+                  offset = Math.max(offset, rawId + 1)
+                }
+                continue
               }
+              let outcome: TelegramInboundOutcome
+              try {
+                outcome = await onUpdate(parsed)
+              } catch (err) {
+                const msg = redactTelegramSecrets(
+                  err instanceof Error ? err.message : 'telegram update handler error',
+                  secrets,
+                )
+                options.onError?.(msg)
+                hadTransientFailure = true
+                break
+              }
+              if (
+                outcome.kind === 'rejected' &&
+                (outcome.code === 'UNAVAILABLE' || outcome.code === 'IN_DOUBT')
+              ) {
+                // Stop the batch at the first transient failure so later updates cannot advance
+                // the Telegram confirmation offset past this unresolved update.
+                hadTransientFailure = true
+                break
+              }
+              offset = Math.max(offset, parsed.updateId + 1)
             }
-            if (updates.length === 0 && !stopped && pollTimeoutSeconds === 0) {
+            if (!stopped && (hadTransientFailure || (updates.length === 0 && pollTimeoutSeconds === 0))) {
               await sleep(retryDelayMs)
             }
           } catch (err) {

@@ -59,41 +59,51 @@ export function createDiscordPollingInboundSource(
           timer = setTimeout(resolve, ms)
         })
 
-      const resolveChannels = async (): Promise<Array<{ channelId: string; isDm: boolean }>> => {
-        const targets: Array<{ channelId: string; isDm: boolean }> = (options.pollChannelIds ?? []).map(
-          (channelId) => ({ channelId, isDm: false }),
-        )
+      const resolvedDmChannels = new Map<string, string>()
+
+      const resolvePendingDmChannels = async (): Promise<void> => {
         for (const recipientId of options.dmRecipientIds ?? []) {
-          if (stopped) break
-          controller = new AbortController()
-          const res = await fetchFn(`${baseUrl}/users/@me/channels`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ recipient_id: recipientId }),
-            signal: controller.signal,
-          })
-          if (!res.ok) {
-            options.onError?.(`discord create DM HTTP ${res.status}`)
-            continue
-          }
-          const json = (await res.json()) as { id?: unknown; type?: unknown; guild_id?: unknown }
-          if (typeof json.id === 'string' && json.id.length > 0 && json.type === 1 && !json.guild_id) {
-            targets.push({ channelId: json.id, isDm: true })
+          if (stopped || resolvedDmChannels.has(recipientId)) continue
+          try {
+            controller = new AbortController()
+            const res = await fetchFn(`${baseUrl}/users/@me/channels`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ recipient_id: recipientId }),
+              signal: controller.signal,
+            })
+            if (!res.ok) {
+              options.onError?.(`discord create DM HTTP ${res.status}`)
+              continue
+            }
+            const json = (await res.json()) as { id?: unknown; type?: unknown; guild_id?: unknown }
+            if (typeof json.id === 'string' && json.id.length > 0 && json.type === 1 && !json.guild_id) {
+              resolvedDmChannels.set(recipientId, json.id)
+            } else {
+              options.onError?.('discord create DM returned non-DM channel')
+            }
+          } catch (err) {
+            if (stopped) return
+            const msg = redactDiscordSecrets(
+              err instanceof Error ? err.message : 'discord create DM error',
+              secrets,
+            )
+            options.onError?.(msg)
           }
         }
-        return targets
       }
 
       const loop = async () => {
-        let targets: Array<{ channelId: string; isDm: boolean }> = []
         while (!stopped) {
           try {
+            await resolvePendingDmChannels()
+            const targets: Array<{ channelId: string; isDm: boolean }> = [
+              ...(options.pollChannelIds ?? []).map((channelId) => ({ channelId, isDm: false })),
+              ...[...resolvedDmChannels.values()].map((channelId) => ({ channelId, isDm: true })),
+            ]
             if (targets.length === 0) {
-              targets = await resolveChannels()
-              if (targets.length === 0) {
-                await sleep(pollIntervalMs)
-                continue
-              }
+              if (!stopped) await sleep(pollIntervalMs)
+              continue
             }
             for (const target of targets) {
               if (stopped) break
@@ -111,26 +121,49 @@ export function createDiscordPollingInboundSource(
               }
               const list = (await res.json()) as DiscordRestMessage[]
               if (!Array.isArray(list) || list.length === 0) continue
-              // Discord returns newest-first; process oldest-first.
+              // Discord returns newest-first; process oldest-first and advance cursor only after terminal handling.
               const ordered = list.toReversed()
               for (const m of ordered) {
                 if (stopped) break
                 const id = typeof m.id === 'string' ? m.id : ''
                 if (!id) continue
-                lastSeenByChannel.set(target.channelId, id)
-                if (!m.author || typeof m.author.id !== 'string' || m.author.bot === true) continue
-                if (target.isDm && typeof m.guild_id === 'string' && m.guild_id.length > 0) continue
+                if (!m.author || typeof m.author.id !== 'string' || m.author.bot === true) {
+                  lastSeenByChannel.set(target.channelId, id)
+                  continue
+                }
+                if (target.isDm && typeof m.guild_id === 'string' && m.guild_id.length > 0) {
+                  lastSeenByChannel.set(target.channelId, id)
+                  continue
+                }
                 const content = typeof m.content === 'string' ? m.content : ''
                 seq += 1
-                await onEvent({
-                  kind: 'message',
-                  sequence: seq,
-                  messageId: id,
-                  channelId: typeof m.channel_id === 'string' ? m.channel_id : target.channelId,
-                  ...(!target.isDm && typeof m.guild_id === 'string' ? { guildId: m.guild_id } : {}),
-                  author: { id: m.author.id, bot: false },
-                  content,
-                })
+                let outcome: DiscordInboundOutcome
+                try {
+                  outcome = await onEvent({
+                    kind: 'message',
+                    sequence: seq,
+                    messageId: id,
+                    channelId: typeof m.channel_id === 'string' ? m.channel_id : target.channelId,
+                    ...(!target.isDm && typeof m.guild_id === 'string' ? { guildId: m.guild_id } : {}),
+                    author: { id: m.author.id, bot: false },
+                    content,
+                  })
+                } catch (err) {
+                  const msg = redactDiscordSecrets(
+                    err instanceof Error ? err.message : 'discord event handler error',
+                    secrets,
+                  )
+                  options.onError?.(msg)
+                  break
+                }
+                if (
+                  outcome.kind === 'rejected' &&
+                  (outcome.code === 'UNAVAILABLE' || outcome.code === 'IN_DOUBT')
+                ) {
+                  // Stop this channel's batch on transient rejection so later messages cannot advance past it.
+                  break
+                }
+                lastSeenByChannel.set(target.channelId, id)
               }
             }
           } catch (err) {

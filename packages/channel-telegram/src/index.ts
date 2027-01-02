@@ -40,6 +40,7 @@ import {
 import { redactTelegramSecrets } from './redact.js'
 import {
   createTelegramChannelRuntime,
+  type TelegramCallbackReferenceInput,
   type TelegramChannelRuntime,
   type TelegramChannelRuntimeOptions,
   type TelegramChat,
@@ -86,6 +87,8 @@ export interface TelegramPluginConfig {
     input: TelegramDecisionCallbackInput,
   ) => Promise<ResultV1<unknown>>
   readonly onStatus?: (status: TelegramPluginStatus) => void
+  /** Optional runtime callback hook (test seam for inspecting runtime or registering opaque callback refs). */
+  readonly onRuntimeReady?: (runtime: TelegramChannelRuntime) => void
 }
 
 /** Loud availability status emitted by `@conductable/channel-telegram` (D326 PI-01). */
@@ -110,6 +113,7 @@ export {
   type ParsedTelegramEndpointRef,
   type TelegramApiClient,
   type TelegramAssertionStoreOptions,
+  type TelegramCallbackReferenceInput,
   type TelegramChannelRuntime,
   type TelegramChannelRuntimeOptions,
   type TelegramChat,
@@ -230,9 +234,11 @@ export function apply(ctx: Context, config?: TelegramPluginConfig): void {
     }
   }
 
+  config?.onRuntimeReady?.(runtime)
+
   const inboundSource: TelegramInboundSource | undefined =
     config?.inboundSource ??
-    (config?.botToken
+    (config?.botToken && !config.webhookSecret
       ? createTelegramPollingInboundSource({
           botToken: config.botToken,
           ...(runtime.getLastUpdateId() !== undefined ? { initialOffset: runtime.getLastUpdateId()! + 1 } : {}),
@@ -242,6 +248,9 @@ export function apply(ctx: Context, config?: TelegramPluginConfig): void {
           onError: (m) => logWarn(`UNAVAILABLE: ${m}`),
         })
       : undefined)
+  if (config?.botToken && config.webhookSecret && !config.inboundSource) {
+    logWarn('UNAVAILABLE: webhookSecret is configured without a webhook inboundSource; polling loop not started')
+  }
 
   let stopInbound: Disposer | undefined
   if (inboundSource) {
