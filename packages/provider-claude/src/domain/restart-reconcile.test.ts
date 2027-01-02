@@ -37,6 +37,17 @@ function makePending(
   }
 }
 
+function waitForRequestOpened(provider: ClaudeRuntimeProvider, nativeRequestId: string): Promise<void> {
+  return new Promise((resolve) => {
+    const unsub = provider.subscribe((ev) => {
+      if (ev.kind === 'request.opened' && ev.request.nativeRequestId === nativeRequestId) {
+        unsub()
+        resolve()
+      }
+    })
+  })
+}
+
 describe('Claude restart reconcile (R08, spec p.32)', () => {
   it('closes a live canUseTool callback + matching priorPendingRequest exactly once after snapshots', async () => {
     let capturedParams: ClaudeTurnParams | null = null
@@ -76,6 +87,7 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
     if (!capturedParams) throw new Error('expected startTurn params')
 
     const ac = new AbortController()
+    const openedReady = waitForRequestOpened(provider, 'live-native-req-1')
     const permPromise = (capturedParams as ClaudeTurnParams).onPermissionRequest({
       requestId: 'live-native-req-1',
       toolUseId: 'toolu-live-1',
@@ -83,6 +95,7 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
       input: { file_path: '/tmp/ws/a.txt', content: 'x' },
       signal: ac.signal,
     })
+    await openedReady
     const livePending = (await provider.snapshot(ref)).pendingRequests[0]
     if (!livePending) throw new Error('expected live pending request')
 
@@ -282,6 +295,7 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
     await new Promise((r) => setTimeout(r, 10))
     if (!capturedParams) throw new Error('expected startTurn params')
 
+    const openedReady = waitForRequestOpened(provider, 'live-only-req-1')
     const permPromise = (capturedParams as ClaudeTurnParams).onPermissionRequest({
       requestId: 'live-only-req-1',
       toolUseId: 'toolu-live-only',
@@ -289,6 +303,7 @@ describe('Claude restart reconcile (R08, spec p.32)', () => {
       input: { file_path: '/tmp/ws/f.txt', content: 'hi' },
       signal: new AbortController().signal,
     })
+    await openedReady
 
     const timeline: string[] = []
     provider.subscribe((ev) => {

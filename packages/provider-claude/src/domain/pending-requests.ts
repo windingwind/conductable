@@ -48,12 +48,14 @@ export class PendingRequestGate {
   private readonly live = new Map<string, LiveEntry>()
 
   /** Opens a live pending request and returns both the DTO and the awaited permission promise. */
-  openLive(
+  async openLive(
     sessionRef: SessionRef,
     prompt: ClaudePermissionPrompt,
     generation: number,
-  ): { readonly request: PendingRequest; readonly promise: Promise<ClaudePermissionOutcome> } {
-    const actionDigest = computeActionDigest(prompt.toolName, prompt.input)
+    isStillActive?: () => boolean,
+  ): Promise<{ readonly request: PendingRequest; readonly promise: Promise<ClaudePermissionOutcome> } | null> {
+    const actionDigest = await computeActionDigest(prompt.toolName, prompt.input)
+    if (isStillActive && !isStillActive()) return null
     const request: PendingRequest = {
       nativeRequestId: prompt.requestId,
       sessionRef,

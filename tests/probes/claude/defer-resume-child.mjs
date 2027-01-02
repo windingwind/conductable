@@ -19,13 +19,13 @@ import { computeActionDigest } from '../../../packages/provider-claude/lib/domai
  * Checks non-empty `input.session_id === expected.sessionId` BEFORE allowing, so a missing or
  * mismatched session is always denied even when `(toolUseID, tool_name, digest)` match.
  */
-export function decideResumePreToolUse(input, toolUseID, expected) {
+export async function decideResumePreToolUse(input, toolUseID, expected) {
   const sessionMatches =
     typeof expected.sessionId === 'string' &&
     expected.sessionId.length > 0 &&
     typeof input?.session_id === 'string' &&
     input.session_id === expected.sessionId
-  const digest = computeActionDigest(input?.tool_name ?? '', input?.tool_input ?? {})
+  const digest = await computeActionDigest(input?.tool_name ?? '', input?.tool_input ?? {})
   const matches =
     sessionMatches &&
     typeof expected.deferredToolUseId === 'string' &&
@@ -119,7 +119,7 @@ async function runDeferPhase(sdk, payload, cleanEnv) {
         deferredToolName = msg.deferred_tool_use.name ?? null
         deferredActionDigest =
           deferredToolName && msg.deferred_tool_use.input
-            ? computeActionDigest(deferredToolName, msg.deferred_tool_use.input)
+            ? await computeActionDigest(deferredToolName, msg.deferred_tool_use.input)
             : null
       }
     }
@@ -162,7 +162,7 @@ async function runResumePhase(sdk, payload, cleanEnv) {
           {
             hooks: [
               async (input, toolUseID) => {
-                const verdict = decideResumePreToolUse(input, toolUseID, payload)
+                const verdict = await decideResumePreToolUse(input, toolUseID, payload)
                 if (verdict.allowed) {
                   resumedToolUseId = toolUseID ?? null
                   resumedToolName = input.tool_name ?? null

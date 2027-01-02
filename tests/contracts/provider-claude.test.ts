@@ -20,21 +20,34 @@ function makeContractTransport(): {
   triggerPermission(ref: SessionRef): Promise<void>
 } {
   let latestParams: ClaudeTurnParams | null = null
+  let releasePendingTurn: (() => void) | null = null
   const transport: ClaudeRuntimeTransport = {
     startTurn(params: ClaudeTurnParams): ClaudeTurnHandle {
       latestParams = params
       const sid = params.sessionId ?? params.resumeNativeId ?? 'contract-sdk-sess'
+      const holdForPermission = params.prompt === 'trigger permission'
       const events: AsyncIterable<ClaudeStreamEvent> = {
         async *[Symbol.asyncIterator]() {
           yield { kind: 'init', nativeSessionId: sid }
+          if (holdForPermission) {
+            await new Promise<void>((resolve) => {
+              releasePendingTurn = resolve
+            })
+          }
           yield { kind: 'assistant_text', text: `ack:${params.prompt}` }
           yield { kind: 'result', isError: false, stopReason: 'end_turn', terminalReason: 'completed' }
         },
       }
       return {
         events,
-        interrupt: async () => undefined,
-        close: () => undefined,
+        interrupt: async () => {
+          releasePendingTurn?.()
+          releasePendingTurn = null
+        },
+        close: () => {
+          releasePendingTurn?.()
+          releasePendingTurn = null
+        },
       }
     },
     listHistory: async () => [],
@@ -47,13 +60,18 @@ function makeContractTransport(): {
     async triggerPermission() {
       if (!latestParams) return
       const ac = new AbortController()
-      void latestParams.onPermissionRequest({
-        requestId: 'contract-native-req-1',
-        toolUseId: 'toolu-contract-1',
-        toolName: 'Write',
-        input: { file_path: '/tmp/contract-ws/file.txt', content: 'ok' },
-        signal: ac.signal,
-      })
+      void latestParams
+        .onPermissionRequest({
+          requestId: 'contract-native-req-1',
+          toolUseId: 'toolu-contract-1',
+          toolName: 'Write',
+          input: { file_path: '/tmp/contract-ws/file.txt', content: 'ok' },
+          signal: ac.signal,
+        })
+        .finally(() => {
+          releasePendingTurn?.()
+          releasePendingTurn = null
+        })
     },
   }
 }
@@ -78,10 +96,16 @@ runProviderContractSuite(
           requestId: asRequestId('seed-turn-for-req'),
           content: 'trigger permission',
         })
+        const opened = new Promise<PendingRequest>((resolve) => {
+          const unsub = provider.subscribe((ev) => {
+            if (ev.kind === 'request.opened' && ev.request.sessionRef.id === ref.id) {
+              unsub()
+              resolve(ev.request)
+            }
+          })
+        })
         await fake.triggerPermission(ref)
-        const pending = (await provider.snapshot(ref)).pendingRequests[0]
-        if (!pending) throw new Error('Expected pending request to be opened')
-        return pending
+        return opened
       },
       waitForIdle: async (ref: SessionRef) => {
         for (let i = 0; i < 40; i += 1) {

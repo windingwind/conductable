@@ -72,7 +72,7 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
     const turn = turns[0]!
 
     const toolInput = { file_path: 'out.txt', content: 'hello' }
-    const expectedDigest = computeActionDigest('Write', toolInput)
+    const expectedDigest = await computeActionDigest('Write', toolInput)
     const outcomePromise = turn.askPermission({
       toolName: 'Write',
       toolUseId: 'toolu_write_1',
@@ -181,7 +181,7 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
       decidedAt: BASE_TIME,
       applyState: 'pending',
       revision: asRevision(2),
-      actionDigest: computeActionDigest('Write', { file_path: 'a.txt', content: 'TAMPERED' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'a.txt', content: 'TAMPERED' }),
     })
     expect(staleDigestResult.ok).toBe(false)
     if (!staleDigestResult.ok) expect(staleDigestResult.error.code).toBe('CONFLICT')
@@ -308,7 +308,7 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
       kind: 'approval',
       status: 'pending',
       summary: 'Foreign approval',
-      actionDigest: computeActionDigest('Write', { file_path: 'f.txt' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'f.txt' }),
       createdAt: BASE_TIME,
       generation: 1,
     }
@@ -323,7 +323,7 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
       kind: 'approval',
       status: 'pending',
       summary: 'Own approval',
-      actionDigest: computeActionDigest('Write', { file_path: 'own.txt' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'own.txt' }),
       createdAt: BASE_TIME,
       generation: 1,
     }
@@ -355,7 +355,7 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
       kind: 'approval',
       status: 'pending',
       summary: 'Approve Write',
-      actionDigest: computeActionDigest('Write', { file_path: 'adapt.txt' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'adapt.txt' }),
       createdAt: BASE_TIME,
       generation: 1,
     }
@@ -386,9 +386,9 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
           sessionRef,
           replayed: false,
           operation: 'resolveRequest',
-          payloadDigest: computeActionDigest('Write', {
+          payloadDigest: (await computeActionDigest('Write', {
             file_path: 'adapt.txt',
-          }) as SessionCommandReceiptV1['payloadDigest'],
+          })) as unknown as SessionCommandReceiptV1['payloadDigest'],
           createdAt: BASE_TIME,
           updatedAt: BASE_TIME,
         })
@@ -400,12 +400,51 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
       requestId: asRequestId('apply_v1_dec_42_r3'),
       sessionRef,
       nativeRequestId: 'toolu_adapt_1',
-      actionDigest: computeActionDigest('Write', { file_path: 'adapt.txt' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'adapt.txt' }),
       generation: 1,
       decision: { action: 'approve' },
     })
     expect(res.ok).toBe(true)
     if (res.ok) expect(res.value.state).toBe('completed')
     expect(resolvedCalls).toEqual([{ nativeRequestId: 'toolu_adapt_1', decision: { action: 'approve' } }])
+  })
+
+  it('fails closed with deny without opening a Decision when tool input contains NaN', async () => {
+    const { transport, turns } = makeFakeClaudeTransport()
+    const provider = new ClaudeRuntimeProvider(transport, {
+      providerInstanceId: asProviderInstanceId('claude:test'),
+    })
+    const providerPort = makeTestProviderPort(provider)
+    const coord = makeFakeCoordination()
+
+    const bridge = createClaudeDecisionBridge({
+      providerInstanceId: provider.describe().id,
+      coordination: coord.port,
+      session: providerPort,
+      resolveApproverApplyPort: () => ok(providerPort),
+      scopeId: SCOPE_ID,
+      defaultExpiresAt: () => FUTURE_EXPIRY,
+      now: () => BASE_TIME,
+    })
+
+    await provider.create({
+      requestId: asRequestId('create-nan'),
+      workspace: { rootPath: '/tmp/claude-bridge-nan' },
+      initialPrompt: 'Bad numeric input',
+    })
+    const turn = turns[0]!
+    const outcome = await turn.askPermission({
+      toolName: 'Write',
+      toolUseId: 'toolu_nan_1',
+      input: { count: Number.NaN },
+    })
+    await flushMicrotasks()
+
+    expect(outcome.kind).toBe('deny')
+    expect(coord.requestInputs).toHaveLength(0)
+
+    turn.finish()
+    bridge.dispose()
+    provider.dispose()
   })
 })
