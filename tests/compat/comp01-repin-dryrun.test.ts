@@ -11,7 +11,7 @@
  *    BEFORE promoting `examplesRunnableInBaseline: true`, keeping any prior descriptor intact.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -19,6 +19,7 @@ import { sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
 import {
   packCurrentApiV1Tarball,
   resolveComp01Status,
+  resolveFrozenBaselineDir,
   resolveGitCommit,
   runUnmodifiedConsumerAgainstTarball,
   verifyFrozenBaselineArtifacts,
@@ -216,7 +217,53 @@ describe('COMP-01 single-step baseline re-pin dry-run and fail-closed controls',
       }),
     ).rejects.toThrow(/inside or aliasing the retained bundle directory/)
     expect(existsSync(collidingDir)).toBe(false)
-  })
+
+    // Non-dry-run refuses a dangling symlink descriptor pointing into the not-yet-created bundle.
+    const danglingTargetDir = join(workDir, 'staged-rc')
+    const danglingDescriptor = join(workDir, 'dangling-descriptor.json')
+    symlinkSync('staged-rc/baseline-manifest.json', danglingDescriptor)
+    await expect(
+      repinRcBaseline({
+        repoRoot: REPO_ROOT,
+        gitRef: 'HEAD',
+        outDir: danglingTargetDir,
+        baselinePath: danglingDescriptor,
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/symlink descriptor path|dangling symlink/)
+    expect(readlinkSync(danglingDescriptor)).toBe('staged-rc/baseline-manifest.json')
+    expect(existsSync(danglingTargetDir)).toBe(false)
+
+    // Non-dry-run through an external symlink alias pointing INTO the repo still records a
+    // canonical repo-relative retainedArtifactsDir that resolves with CONDUCTABLE_COMP01_FROZEN_DIR unset.
+    const aliasHostDir = mkdtempSync(join(tmpdir(), 'comp01-repin-alias-'))
+    tempDirs.push(aliasHostDir)
+    const repoScratchTarget = join(workDir, 'alias-target')
+    mkdirSync(repoScratchTarget, { recursive: true })
+    const externalAlias = join(aliasHostDir, 'into-repo')
+    symlinkSync(repoScratchTarget, externalAlias, 'dir')
+    const aliasBundleOut = join(externalAlias, 'bundle')
+    const aliasDescriptorPath = join(workDir, 'alias-descriptor.json')
+
+    const aliased = await repinRcBaseline({
+      repoRoot: REPO_ROOT,
+      gitRef: 'HEAD',
+      outDir: aliasBundleOut,
+      baselinePath: aliasDescriptorPath,
+      dryRun: false,
+    })
+    expect(aliased.descriptor.retainedArtifactsDir).toBeTruthy()
+    expect(aliased.descriptor.retainedArtifactsDir?.startsWith('artifacts/tmp/')).toBe(true)
+    const resolvedNoOverride = resolveFrozenBaselineDir(REPO_ROOT, aliased.descriptor, undefined)
+    expect(resolvedNoOverride).toBeDefined()
+    const reopened = verifyFrozenBaselineArtifacts({
+      baselineDir: resolvedNoOverride,
+      baseline: aliased.descriptor,
+      repoRoot: REPO_ROOT,
+      requireCleanProvenance: true,
+    })
+    expect(reopened.examples).toHaveLength(3)
+  }, 60_000)
 
   it('rejects non-runnable M2 W0 scaffold examples before promoting or overwriting an existing descriptor', async () => {
     const workDir = makeTempDir('comp01-repin-m2-reject')

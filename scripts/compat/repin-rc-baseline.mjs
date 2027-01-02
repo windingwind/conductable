@@ -17,22 +17,16 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   copyFileSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
-  realpathSync,
-  renameSync,
-  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { extractTarballToNodeModules, sha256Hex } from './build-rc-fixture.mjs'
 import {
@@ -42,6 +36,12 @@ import {
   verifyBaselineManifest,
   verifyFrozenBaselineArtifacts,
 } from './pack-rc-baseline.mjs'
+import {
+  assertSafeUnoccupiedOutDir,
+  publishStagedDirectory,
+  resolveCanonicalPath,
+  toRepoRelativeOrNull,
+} from './repin-paths.mjs'
 import { verifyStagedExamplesRunnable } from './verify-staged-examples.mjs'
 
 export { verifyStagedExamplesRunnable }
@@ -99,124 +99,6 @@ function linkHostNodeModule(repoRoot, stageDir, pkgName) {
   mkdirSync(dirname(dest), { recursive: true })
   if (!existsSync(dest)) {
     symlinkSync(src, dest, 'dir')
-  }
-}
-
-/**
- * Returns true when `candidate` is strictly inside `parentDir`.
- * @param {string} parentDir
- * @param {string} candidate
- */
-function isStrictlyInside(parentDir, candidate) {
-  const rel = relative(resolve(parentDir), resolve(candidate))
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
-/**
- * Resolves `targetPath` canonically by calling `realpathSync` on the nearest existing ancestor
- * and re-attaching the remaining relative tail. Prevents symlinked parents from bypassing root checks.
- * @param {string} targetPath
- */
-function resolveCanonicalPath(targetPath) {
-  let cursor = resolve(targetPath)
-  const tail = []
-  while (!existsSync(cursor)) {
-    const parent = dirname(cursor)
-    if (parent === cursor) break
-    tail.unshift(relative(parent, cursor))
-    cursor = parent
-  }
-  const canonicalBase = existsSync(cursor) ? realpathSync(cursor) : cursor
-  return tail.length > 0 ? join(canonicalBase, ...tail) : canonicalBase
-}
-
-/**
- * Validates that `outDir` and `descriptorPath` are canonically safe, non-colliding, and
- * unoccupied BEFORE any build or file mutation occurs.
- * - Resolves symlinked ancestors via `resolveCanonicalPath`.
- * - Refuses `repoRoot`, `fixtures/legacy-plugins`, or any non-empty existing path.
- * - Applies the repository rule FIRST: any destination inside the checkout in `--dry-run` mode
- *   must reside under `artifacts/tmp/` (even if the checkout itself lives under `os.tmpdir()`).
- * - In `--dry-run` mode outside the checkout, allows only `os.tmpdir()` descendants.
- * - In non-dry-run mode, requires canonical `outDir` inside canonical `repoRoot` (preventing
- *   symlinked-parent escapes) and rejects any `descriptorPath` inside or aliasing `outDir`.
- * @param {{ repoRoot: string, outDir: string, descriptorPath: string, dryRun: boolean }} opts
- */
-function assertSafeUnoccupiedOutDir(opts) {
-  const canonRepoRoot = resolveCanonicalPath(opts.repoRoot)
-  const canonOutDir = resolveCanonicalPath(opts.outDir)
-  const canonDescriptorPath = resolveCanonicalPath(opts.descriptorPath)
-  const canonFixturesRoot = join(canonRepoRoot, 'fixtures/legacy-plugins')
-  const canonScratchTmp = join(canonRepoRoot, 'artifacts/tmp')
-  const canonOsTmp = resolveCanonicalPath(tmpdir())
-
-  if (
-    canonOutDir === canonRepoRoot ||
-    canonOutDir === canonFixturesRoot ||
-    isStrictlyInside(canonOutDir, canonRepoRoot)
-  ) {
-    throw new Error(`Refusing unsafe output directory: ${opts.outDir}`)
-  }
-
-  const lexicallyInRepo = isStrictlyInside(opts.repoRoot, opts.outDir)
-  const canonicallyInRepo = isStrictlyInside(canonRepoRoot, canonOutDir)
-
-  if (opts.dryRun) {
-    if (canonicallyInRepo || lexicallyInRepo) {
-      if (!isStrictlyInside(canonScratchTmp, canonOutDir)) {
-        throw new Error(
-          `Dry-run output directory inside repository must reside under artifacts/tmp/, got: ${opts.outDir}`,
-        )
-      }
-    } else if (!isStrictlyInside(canonOsTmp, canonOutDir)) {
-      throw new Error(
-        `Dry-run output directory must reside under artifacts/tmp/ or OS temp dir, got: ${opts.outDir}`,
-      )
-    }
-  } else {
-    if (!canonicallyInRepo) {
-      throw new Error(
-        `Non-dry-run output directory must reside canonically inside the repository so retainedArtifactsDir is portable, got: ${opts.outDir}`,
-      )
-    }
-    if (canonDescriptorPath === canonOutDir || isStrictlyInside(canonOutDir, canonDescriptorPath)) {
-      throw new Error(
-        `Refusing descriptor path inside or aliasing the retained bundle directory: ${opts.descriptorPath}`,
-      )
-    }
-  }
-
-  if (existsSync(opts.outDir)) {
-    const st = statSync(opts.outDir)
-    if (!st.isDirectory()) {
-      throw new Error(`Refusing to overwrite existing non-directory path: ${opts.outDir}`)
-    }
-    if (readdirSync(opts.outDir).length > 0) {
-      throw new Error(`Refusing to overwrite non-empty destination directory: ${opts.outDir}`)
-    }
-  }
-}
-
-/**
- * Publishes `stageOutDir` into unoccupied `outDir` via same-filesystem rename (falling back to
- * recursive copy only when crossing filesystem boundaries with `EXDEV`).
- * @param {string} stageOutDir
- * @param {string} outDir
- */
-function publishStagedDirectory(stageOutDir, outDir) {
-  mkdirSync(dirname(outDir), { recursive: true })
-  if (existsSync(outDir)) {
-    rmdirSync(outDir)
-  }
-  try {
-    renameSync(stageOutDir, outDir)
-  } catch (err) {
-    if (err && typeof err === 'object' && /** @type {{ code?: string }} */ (err).code === 'EXDEV') {
-      mkdirSync(outDir, { recursive: true })
-      cpSync(stageOutDir, outDir, { recursive: true })
-      return
-    }
-    throw err
   }
 }
 
@@ -301,18 +183,6 @@ function packExamplesFromCommit(opts) {
 }
 
 /**
- * Computes a POSIX repo-relative path when `targetPath` is inside `repoRoot`, or `null` otherwise.
- * @param {string} repoRoot
- * @param {string} targetPath
- * @returns {string | null}
- */
-function toRepoRelativeOrNull(repoRoot, targetPath) {
-  const rel = relative(resolve(repoRoot), resolve(targetPath))
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null
-  return rel.replace(/\\/g, '/')
-}
-
-/**
  * Packs a clean zero-compilation COMP-01 frozen-RC baseline (including runnable examples) from
  * `gitRef` in an isolated staging directory, verifies hashes AND example runnability before
  * publishing, and only then writes the verified bundle + descriptor.
@@ -373,8 +243,13 @@ export async function repinRcBaseline(opts) {
     rmSync(join(stageOutDir, 'consumer', 'tsconfig.json'), { force: true })
     rmSync(join(stageOutDir, 'consumer', 'node_modules'), { recursive: true, force: true })
 
-    // 4. Construct and validate the pinned COMP-01 baseline descriptor.
-    const retainedRel = dryRun ? null : toRepoRelativeOrNull(repoRoot, outDir)
+    // 4. Construct and validate the pinned COMP-01 baseline descriptor using canonical repo-relative paths.
+    const retainedRel = dryRun
+      ? null
+      : toRepoRelativeOrNull(resolveCanonicalPath(repoRoot), resolveCanonicalPath(outDir))
+    if (!dryRun && !retainedRel) {
+      throw new Error(`Cannot compute portable repo-relative retainedArtifactsDir for ${outDir}`)
+    }
     const descriptor = validateComp01Baseline(
       {
         baselineId,
