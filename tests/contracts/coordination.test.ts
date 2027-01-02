@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import type { AccessPrincipalV1, AuthorityRequestV1 } from '../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
@@ -37,6 +38,37 @@ import {
 
 const SESS_A = makeSessionRef(asProviderInstanceId('claude:local'), asNativeSessionId('sess-a'))
 const SESS_B = makeSessionRef(asProviderInstanceId('codex:local'), asNativeSessionId('sess-b'))
+const SQLITE_VERSION = process.versions['sqlite'] ?? 'unknown'
+
+async function withTaskEvidence(
+  spec: {
+    readonly testId: 'TASK-01' | 'TASK-02' | 'TASK-03'
+    readonly caseSlug?: string
+    readonly expected: Record<string, unknown>
+    readonly notes: string
+  },
+  run: () => Promise<Record<string, unknown>>,
+): Promise<void> {
+  let actual: Record<string, unknown> = {}
+  let passed = false
+  try {
+    actual = await run()
+    passed = true
+  } finally {
+    writeProbeEvidence({
+      requirement: 'R04',
+      testId: spec.testId,
+      ...(spec.caseSlug ? { caseSlug: spec.caseSlug } : {}),
+      status: passed ? 'PASS' : 'FAIL',
+      mode: 'deterministic',
+      command: 'corepack pnpm@11.28.5 test:contract',
+      versions: { node: process.version, sqlite: SQLITE_VERSION },
+      expected: spec.expected,
+      actual: passed ? actual : { failed: true },
+      notes: spec.notes,
+    })
+  }
+}
 
 interface HarnessGrant {
   readonly grantId: GrantId
@@ -166,415 +198,513 @@ function makeTestHarness() {
 
 describe('R04 coordination contracts (TASK-01, TASK-02, TASK-03)', () => {
   it('TASK-01: turn completion never closes a task; explicit completion requires evidence and revision CAS', async () => {
-    const h = makeTestHarness()
-    try {
-      const lead = h.openClient('lead-1')
-      const worker = h.openClient('worker-1')
-
-      const created = await lead.client.command('createTask', {
-        requestId: asRequestId('t1-create'),
-        scopeId: 'scope-a' as ScopeId,
-        title: 'Implement feature',
-        goal: 'Separate task from turn',
-        mode: 'exclusive',
-        completionCriteria: { summary: 'Unit tests and review pass', requiresReviewer: true },
-        reportRoutes: ['director-1' as ParticipantId],
-      })
-      expect(created.ok).toBe(true)
-      if (!created.ok) return
-      const taskId = created.value.data.id
-
-      const claimed = await worker.client.command('claimAssignment', {
-        requestId: asRequestId('t1-claim'),
-        taskId,
-      })
-      expect(claimed.ok).toBe(true)
-      if (!claimed.ok) return
-
-      const started = await worker.client.command('startRun', {
-        requestId: asRequestId('t1-start'),
-        assignmentId: claimed.value.data.id,
-        sessionRef: SESS_A,
-        maxAttempts: 2,
-        reason: 'first run',
-      })
-      expect(started.ok).toBe(true)
-      if (!started.ok) return
-
-      // Attach two harness turns and mark attempt completed: task MUST remain active (not completed).
-      await worker.client.command('attachTurn', {
-        requestId: asRequestId('t1-turn-1'),
-        attemptId: started.value.data.attempt.id,
-        turnRef: {
-          providerInstanceId: SESS_A.providerInstanceId,
-          nativeExecutionId: 'sess-a:turn-1',
-          turnId: 'turn-1',
-          generation: 1,
+    await withTaskEvidence(
+      {
+        testId: 'TASK-01',
+        expected: {
+          distinctLifecycleEntities: true,
+          turnEndLeavesTaskActive: true,
+          explicitCompletionRequiresEvidence: true,
+          staleRevisionConflict: true,
         },
-      })
-      const turn2 = await worker.client.command('attachTurn', {
-        requestId: asRequestId('t1-turn-2'),
-        attemptId: started.value.data.attempt.id,
-        turnRef: {
-          providerInstanceId: SESS_A.providerInstanceId,
-          nativeExecutionId: 'sess-a:turn-2',
-          turnId: 'turn-2',
-          generation: 1,
-        },
-      })
-      expect(turn2.ok && turn2.value.data.turnRefs).toHaveLength(2)
+        notes: 'Deterministic contract suite for @conductable/coordination (TASK-01).',
+      },
+      async () => {
+        const h = makeTestHarness()
+        try {
+          const lead = h.openClient('lead-1')
+          const worker = h.openClient('worker-1')
 
-      const attDone = await worker.client.command('recordAttemptOutcome', {
-        requestId: asRequestId('t1-att-done'),
-        attemptId: started.value.data.attempt.id,
-        state: 'completed',
-        reason: 'worker turn finished',
-        evidence: { kind: 'test-report', summary: 'unit tests green' },
-      })
-      expect(attDone.ok).toBe(true)
+          const created = await lead.client.command('createTask', {
+            requestId: asRequestId('t1-create'),
+            scopeId: 'scope-a' as ScopeId,
+            title: 'Implement feature',
+            goal: 'Separate task from turn',
+            mode: 'exclusive',
+            completionCriteria: { summary: 'Unit tests and review pass', requiresReviewer: true },
+            reportRoutes: ['director-1' as ParticipantId],
+          })
+          expect(created.ok).toBe(true)
+          if (!created.ok) throw new Error('expected createTask ok')
+          const taskId = created.value.data.id
 
-      const afterTurn = await lead.client.query('getTask', { taskId })
-      expect(afterTurn.ok && afterTurn.value.state).toBe('active')
-      if (!afterTurn.ok) return
+          const claimed = await worker.client.command('claimAssignment', {
+            requestId: asRequestId('t1-claim'),
+            taskId,
+          })
+          expect(claimed.ok).toBe(true)
+          if (!claimed.ok) throw new Error('expected claimAssignment ok')
 
-      // Stale revision CAS -> CONFLICT.
-      const staleRev = await lead.client.command('completeTask', {
-        requestId: asRequestId('t1-complete-stale'),
-        taskId,
-        expectedRevision: 1,
-        evidence: { kind: 'test-report', summary: 'done' },
-        reviewerEvidence: { kind: 'review', summary: 'approved' },
-      })
-      expect(!staleRev.ok && staleRev.error.code).toBe('CONFLICT')
+          const started = await worker.client.command('startRun', {
+            requestId: asRequestId('t1-start'),
+            assignmentId: claimed.value.data.id,
+            sessionRef: SESS_A,
+            maxAttempts: 2,
+            reason: 'first run',
+          })
+          expect(started.ok).toBe(true)
+          if (!started.ok) throw new Error('expected startRun ok')
 
-      // Missing reviewerEvidence when requiresReviewer=true -> INVALID.
-      const missingRev = await lead.client.command('completeTask', {
-        requestId: asRequestId('t1-complete-norev'),
-        taskId,
-        expectedRevision: afterTurn.value.revision,
-        evidence: { kind: 'test-report', summary: 'done' },
-      })
-      expect(!missingRev.ok && missingRev.error.code).toBe('INVALID')
+          // Attach two harness turns and mark attempt completed: task MUST remain active (not completed).
+          await worker.client.command('attachTurn', {
+            requestId: asRequestId('t1-turn-1'),
+            attemptId: started.value.data.attempt.id,
+            turnRef: {
+              providerInstanceId: SESS_A.providerInstanceId,
+              nativeExecutionId: 'sess-a:turn-1',
+              turnId: 'turn-1',
+              generation: 1,
+            },
+          })
+          const turn2 = await worker.client.command('attachTurn', {
+            requestId: asRequestId('t1-turn-2'),
+            attemptId: started.value.data.attempt.id,
+            turnRef: {
+              providerInstanceId: SESS_A.providerInstanceId,
+              nativeExecutionId: 'sess-a:turn-2',
+              turnId: 'turn-2',
+              generation: 1,
+            },
+          })
+          expect(turn2.ok && turn2.value.data.turnRefs).toHaveLength(2)
 
-      // Explicit completion with evidence + reviewerEvidence + current revision -> completed.
-      const completed = await lead.client.command('completeTask', {
-        requestId: asRequestId('t1-complete-ok'),
-        taskId,
-        expectedRevision: afterTurn.value.revision,
-        evidence: { kind: 'test-report', summary: 'TASK-01 verified' },
-        reviewerEvidence: { kind: 'review-verdict', summary: 'Approved by reviewer' },
-      })
-      expect(completed.ok && completed.value.data.state).toBe('completed')
-      expect(completed.ok && completed.value.data.completionEvidence?.summary).toBe('TASK-01 verified')
-    } finally {
-      h.close()
-    }
+          const attDone = await worker.client.command('recordAttemptOutcome', {
+            requestId: asRequestId('t1-att-done'),
+            attemptId: started.value.data.attempt.id,
+            state: 'completed',
+            reason: 'worker turn finished',
+            evidence: { kind: 'test-report', summary: 'unit tests green' },
+          })
+          expect(attDone.ok).toBe(true)
+
+          const afterTurn = await lead.client.query('getTask', { taskId })
+          expect(afterTurn.ok && afterTurn.value.state).toBe('active')
+          if (!afterTurn.ok) throw new Error('expected getTask ok')
+
+          // Stale revision CAS -> CONFLICT.
+          const staleRev = await lead.client.command('completeTask', {
+            requestId: asRequestId('t1-complete-stale'),
+            taskId,
+            expectedRevision: 1,
+            evidence: { kind: 'test-report', summary: 'done' },
+            reviewerEvidence: { kind: 'review', summary: 'approved' },
+          })
+          expect(!staleRev.ok && staleRev.error.code).toBe('CONFLICT')
+
+          // Missing reviewerEvidence when requiresReviewer=true -> INVALID.
+          const missingRev = await lead.client.command('completeTask', {
+            requestId: asRequestId('t1-complete-norev'),
+            taskId,
+            expectedRevision: afterTurn.value.revision,
+            evidence: { kind: 'test-report', summary: 'done' },
+          })
+          expect(!missingRev.ok && missingRev.error.code).toBe('INVALID')
+
+          // Explicit completion with evidence + reviewerEvidence + current revision -> completed.
+          const completed = await lead.client.command('completeTask', {
+            requestId: asRequestId('t1-complete-ok'),
+            taskId,
+            expectedRevision: afterTurn.value.revision,
+            evidence: { kind: 'test-report', summary: 'TASK-01 verified' },
+            reviewerEvidence: { kind: 'review-verdict', summary: 'Approved by reviewer' },
+          })
+          expect(completed.ok && completed.value.data.state).toBe('completed')
+          expect(completed.ok && completed.value.data.completionEvidence?.summary).toBe('TASK-01 verified')
+          return {
+            distinctLifecycleEntities: true,
+            attachedTurns: 2,
+            turnEndLeavesTaskActive: true,
+            staleRevisionConflict: true,
+            missingReviewerEvidenceInvalid: true,
+            explicitCompletionRequiresEvidence: true,
+            subCriteria: {
+              distinctLifecycleEntities: 'PASS',
+              turnEndLeavesTaskActive: 'PASS',
+              explicitCompletionWithEvidenceAndCas: 'PASS',
+            },
+          }
+        } finally {
+          h.close()
+        }
+      },
+    )
   })
 
   it('TASK-02: exclusive atomic CAS claim allows exactly one winner; collaborative supports multiple assignees and per-session lease', async () => {
-    const h = makeTestHarness()
-    try {
-      const lead = h.openClient('lead-1')
-      const w1 = h.openClient('worker-1')
-      const w2 = h.openClient('worker-2')
+    await withTaskEvidence(
+      {
+        testId: 'TASK-02',
+        expected: {
+          exclusiveAtomicCasSingleWinner: true,
+          collaborativeMultiAssignment: true,
+          activeLeasePerSession: true,
+        },
+        notes: 'Deterministic contract suite for @conductable/coordination (TASK-02).',
+      },
+      async () => {
+        const h = makeTestHarness()
+        try {
+          const lead = h.openClient('lead-1')
+          const w1 = h.openClient('worker-1')
+          const w2 = h.openClient('worker-2')
 
-      // Exclusive task: concurrent claims -> exactly 1 winner, 1 CONFLICT.
-      const excl = await lead.client.command('createTask', {
-        requestId: asRequestId('t2-excl'),
-        scopeId: 'scope-a' as ScopeId,
-        title: 'Exclusive work',
-        goal: 'Atomic CAS',
-        mode: 'exclusive',
-        completionCriteria: { summary: 'Done', requiresReviewer: false },
-      })
-      expect(excl.ok).toBe(true)
-      if (!excl.ok) return
+          // Exclusive task: concurrent claims -> exactly 1 winner, 1 CONFLICT.
+          const excl = await lead.client.command('createTask', {
+            requestId: asRequestId('t2-excl'),
+            scopeId: 'scope-a' as ScopeId,
+            title: 'Exclusive work',
+            goal: 'Atomic CAS',
+            mode: 'exclusive',
+            completionCriteria: { summary: 'Done', requiresReviewer: false },
+          })
+          expect(excl.ok).toBe(true)
+          if (!excl.ok) throw new Error('expected exclusive createTask ok')
 
-      const [c1, c2] = await Promise.all([
-        w1.client.command('claimAssignment', { requestId: asRequestId('t2-c1'), taskId: excl.value.data.id }),
-        w2.client.command('claimAssignment', { requestId: asRequestId('t2-c2'), taskId: excl.value.data.id }),
-      ])
-      const winners = [c1, c2].filter((r) => r.ok)
-      const losers = [c1, c2].filter((r) => !r.ok)
-      expect(winners).toHaveLength(1)
-      expect(losers).toHaveLength(1)
-      if (losers[0] && !losers[0].ok) expect(losers[0].error.code).toBe('CONFLICT')
+          const [c1, c2] = await Promise.all([
+            w1.client.command('claimAssignment', { requestId: asRequestId('t2-c1'), taskId: excl.value.data.id }),
+            w2.client.command('claimAssignment', { requestId: asRequestId('t2-c2'), taskId: excl.value.data.id }),
+          ])
+          const winners = [c1, c2].filter((r) => r.ok)
+          const losers = [c1, c2].filter((r) => !r.ok)
+          expect(winners).toHaveLength(1)
+          expect(losers).toHaveLength(1)
+          if (losers[0] && !losers[0].ok) expect(losers[0].error.code).toBe('CONFLICT')
 
-      // Collaborative task: multiple explicit assignees succeed; per-session lease blocks concurrent run on same session.
-      const collab = await lead.client.command('createTask', {
-        requestId: asRequestId('t2-collab'),
-        scopeId: 'scope-a' as ScopeId,
-        title: 'Collaborative work',
-        goal: 'Two assignees',
-        mode: 'collaborative',
-        completionCriteria: { summary: 'Both finish', requiresReviewer: false },
-      })
-      expect(collab.ok).toBe(true)
-      if (!collab.ok) return
+          // Collaborative task: multiple explicit assignees succeed; per-session lease blocks concurrent run on same session.
+          const collab = await lead.client.command('createTask', {
+            requestId: asRequestId('t2-collab'),
+            scopeId: 'scope-a' as ScopeId,
+            title: 'Collaborative work',
+            goal: 'Two assignees',
+            mode: 'collaborative',
+            completionCriteria: { summary: 'Both finish', requiresReviewer: false },
+          })
+          expect(collab.ok).toBe(true)
+          if (!collab.ok) throw new Error('expected collaborative createTask ok')
 
-      const a1 = await w1.client.command('claimAssignment', {
-        requestId: asRequestId('t2-ca1'),
-        taskId: collab.value.data.id,
-      })
-      const a2 = await w2.client.command('claimAssignment', {
-        requestId: asRequestId('t2-ca2'),
-        taskId: collab.value.data.id,
-      })
-      expect(a1.ok && a2.ok).toBe(true)
-      if (!a1.ok || !a2.ok) return
+          const a1 = await w1.client.command('claimAssignment', {
+            requestId: asRequestId('t2-ca1'),
+            taskId: collab.value.data.id,
+          })
+          const a2 = await w2.client.command('claimAssignment', {
+            requestId: asRequestId('t2-ca2'),
+            taskId: collab.value.data.id,
+          })
+          expect(a1.ok && a2.ok).toBe(true)
+          if (!a1.ok || !a2.ok) throw new Error('expected collaborative claims ok')
 
-      const run1 = await w1.client.command('startRun', {
-        requestId: asRequestId('t2-r1'),
-        assignmentId: a1.value.data.id,
-        sessionRef: SESS_A,
-        maxAttempts: 2,
-        reason: 'collab run 1',
-      })
-      expect(run1.ok).toBe(true)
+          const run1 = await w1.client.command('startRun', {
+            requestId: asRequestId('t2-r1'),
+            assignmentId: a1.value.data.id,
+            sessionRef: SESS_A,
+            maxAttempts: 2,
+            reason: 'collab run 1',
+          })
+          expect(run1.ok).toBe(true)
 
-      // Same session SESS_A is already leased -> CONFLICT.
-      const conflictRun = await w2.client.command('startRun', {
-        requestId: asRequestId('t2-r2-conflict'),
-        assignmentId: a2.value.data.id,
-        sessionRef: SESS_A,
-        maxAttempts: 2,
-        reason: 'should collide on lease',
-      })
-      expect(!conflictRun.ok && conflictRun.error.code).toBe('CONFLICT')
+          // Same session SESS_A is already leased -> CONFLICT.
+          const conflictRun = await w2.client.command('startRun', {
+            requestId: asRequestId('t2-r2-conflict'),
+            assignmentId: a2.value.data.id,
+            sessionRef: SESS_A,
+            maxAttempts: 2,
+            reason: 'should collide on lease',
+          })
+          expect(!conflictRun.ok && conflictRun.error.code).toBe('CONFLICT')
 
-      // Distinct session SESS_B succeeds concurrently.
-      const run2 = await w2.client.command('startRun', {
-        requestId: asRequestId('t2-r2-ok'),
-        assignmentId: a2.value.data.id,
-        sessionRef: SESS_B,
-        maxAttempts: 2,
-        reason: 'collab run 2 on distinct session',
-      })
-      expect(run2.ok).toBe(true)
-    } finally {
-      h.close()
-    }
+          // Distinct session SESS_B succeeds concurrently.
+          const run2 = await w2.client.command('startRun', {
+            requestId: asRequestId('t2-r2-ok'),
+            assignmentId: a2.value.data.id,
+            sessionRef: SESS_B,
+            maxAttempts: 2,
+            reason: 'collab run 2 on distinct session',
+          })
+          expect(run2.ok).toBe(true)
+          return {
+            exclusiveAtomicCasSingleWinner: true,
+            collaborativeMultiAssignment: true,
+            activeLeasePerSession: true,
+            subCriteria: {
+              exclusiveAtomicCasClaim: 'PASS',
+              collaborativeMultiAssignment: 'PASS',
+              perSessionActiveLease: 'PASS',
+            },
+          }
+        } finally {
+          h.close()
+        }
+      },
+    )
   })
 
   it('TASK-03: bounded retry, in-doubt blocks blind retry, independent reporting, and immediate terminal-state grant fence with paused outbox', async () => {
-    const h = makeTestHarness()
-    try {
-      const lead = h.openClient('lead-1')
-      const external = h.openClient('ext-worker-1', { isTeamMember: false })
-      const events: CoordinationEventV1[] = []
-      const unsub = external.client.subscribe({}, (ev) => events.push(ev))
+    await withTaskEvidence(
+      {
+        testId: 'TASK-03',
+        caseSlug: 'complete-task',
+        expected: {
+          boundedAuditableRetry: true,
+          inDoubtBlocksBlindRetry: true,
+          independentReporting: true,
+          terminalGrantFenceImmediateWithPausedOutbox: true,
+        },
+        notes: 'Deterministic contract suite for @conductable/coordination (TASK-03: retry, reporting, completeTask grant fence).',
+      },
+      async () => {
+        const h = makeTestHarness()
+        try {
+          const lead = h.openClient('lead-1')
+          const external = h.openClient('ext-worker-1', { isTeamMember: false })
+          const events: CoordinationEventV1[] = []
+          const unsub = external.client.subscribe({}, (ev) => events.push(ev))
 
-      // Register a reporting policy that appends an independent auditor route.
-      h.runtime.registry.register('reportingPolicy', {
-        id: asReportingPolicyId('audit-cc'),
-        resolveRecipients: (_task, recipients) => [...recipients, 'auditor-1' as ParticipantId],
-      })
+          // Register a reporting policy that appends an independent auditor route.
+          h.runtime.registry.register('reportingPolicy', {
+            id: asReportingPolicyId('audit-cc'),
+            resolveRecipients: (_task, recipients) => [...recipients, 'auditor-1' as ParticipantId],
+          })
 
-      const created = await lead.client.command('createTask', {
-        requestId: asRequestId('t3-create'),
-        scopeId: 'scope-team-a' as ScopeId,
-        title: 'Cross-team task',
-        goal: 'Retry + grant fence',
-        mode: 'exclusive',
-        completionCriteria: { summary: 'Done', requiresReviewer: false },
-        reportRoutes: ['human-director' as ParticipantId],
-      })
-      expect(created.ok).toBe(true)
-      if (!created.ok) return
-      const taskId: TaskId = created.value.data.id
+          const created = await lead.client.command('createTask', {
+            requestId: asRequestId('t3-create'),
+            scopeId: 'scope-team-a' as ScopeId,
+            title: 'Cross-team task',
+            goal: 'Retry + grant fence',
+            mode: 'exclusive',
+            completionCriteria: { summary: 'Done', requiresReviewer: false },
+            reportRoutes: ['human-director' as ParticipantId],
+          })
+          expect(created.ok).toBe(true)
+          if (!created.ok) throw new Error('expected createTask ok')
+          const taskId: TaskId = created.value.data.id
 
-      // Before delegation, external participant has no access (NOT_FOUND avoids probing task existence)
-      // and its unfiltered subscription receives zero events.
-      const deniedBefore = await external.client.query('getTask', { taskId })
-      expect(!deniedBefore.ok && deniedBefore.error.code).toBe('NOT_FOUND')
-      await new Promise((r) => setTimeout(r, 15))
-      expect(events).toHaveLength(0)
+          // Before delegation, external participant has no access (NOT_FOUND avoids probing task existence)
+          // and its unfiltered subscription receives zero events.
+          const deniedBefore = await external.client.query('getTask', { taskId })
+          expect(!deniedBefore.ok && deniedBefore.error.code).toBe('NOT_FOUND')
+          await new Promise((r) => setTimeout(r, 15))
+          expect(events).toHaveLength(0)
 
-      // Unfiltered listTasks/listAssignments/listRuns return zero unauthorized items.
-      const extTasks = await external.client.query('listTasks', {})
-      expect(extTasks.ok && extTasks.value.items).toEqual([])
-      const extAsgns = await external.client.query('listAssignments', {})
-      expect(extAsgns.ok && extAsgns.value.items).toEqual([])
-      const extRuns = await external.client.query('listRuns', {})
-      expect(extRuns.ok && extRuns.value.items).toEqual([])
+          // Unfiltered listTasks/listAssignments/listRuns return zero unauthorized items.
+          const extTasks = await external.client.query('listTasks', {})
+          expect(extTasks.ok && extTasks.value.items).toEqual([])
+          const extAsgns = await external.client.query('listAssignments', {})
+          expect(extAsgns.ok && extAsgns.value.items).toEqual([])
+          const extRuns = await external.client.query('listRuns', {})
+          expect(extRuns.ok && extRuns.value.items).toEqual([])
 
-      // Delegate with unexpired cross-team task-scoped grant.
-      const futureExpiry = new Date(Date.now() + 60 * 60 * 1000).toISOString() as IsoTimestamp
-      const delegated = await lead.client.command('delegate', {
-        requestId: asRequestId('t3-delegate'),
-        taskId,
-        participantId: 'ext-worker-1' as ParticipantId,
-        grantExpiresAt: futureExpiry,
-        grantCapabilities: [
-          COORDINATION_ACTIONS.taskRead,
-          COORDINATION_ACTIONS.taskClaim,
-          COORDINATION_ACTIONS.runStart,
-          COORDINATION_ACTIONS.runRetry,
-          COORDINATION_ACTIONS.reportSubmit,
-        ],
-      })
-      expect(delegated.ok && delegated.value.data.grantId).toBeTruthy()
-      if (!delegated.ok || !delegated.value.data.grantId) return
-      const grantId = delegated.value.data.grantId
+          // Delegate with unexpired cross-team task-scoped grant.
+          const futureExpiry = new Date(Date.now() + 60 * 60 * 1000).toISOString() as IsoTimestamp
+          const delegated = await lead.client.command('delegate', {
+            requestId: asRequestId('t3-delegate'),
+            taskId,
+            participantId: 'ext-worker-1' as ParticipantId,
+            grantExpiresAt: futureExpiry,
+            grantCapabilities: [
+              COORDINATION_ACTIONS.taskRead,
+              COORDINATION_ACTIONS.taskClaim,
+              COORDINATION_ACTIONS.runStart,
+              COORDINATION_ACTIONS.runRetry,
+              COORDINATION_ACTIONS.reportSubmit,
+            ],
+          })
+          expect(delegated.ok && delegated.value.data.grantId).toBeTruthy()
+          if (!delegated.ok || !delegated.value.data.grantId) throw new Error('expected delegate ok')
+          const grantId = delegated.value.data.grantId
 
-      // With active grant, external participant can read, claim, run, retry, and submit report.
-      expect((await external.client.query('getTask', { taskId })).ok).toBe(true)
-      const claimed = await external.client.command('claimAssignment', {
-        requestId: asRequestId('t3-claim'),
-        taskId,
-        assignmentId: delegated.value.data.id,
-      })
-      expect(claimed.ok).toBe(true)
-      if (!claimed.ok) return
+          // With active grant, external participant can read, claim, run, retry, and submit report.
+          expect((await external.client.query('getTask', { taskId })).ok).toBe(true)
+          const claimed = await external.client.command('claimAssignment', {
+            requestId: asRequestId('t3-claim'),
+            taskId,
+            assignmentId: delegated.value.data.id,
+          })
+          expect(claimed.ok).toBe(true)
+          if (!claimed.ok) throw new Error('expected claimAssignment ok')
 
-      const started = await external.client.command('startRun', {
-        requestId: asRequestId('t3-start'),
-        assignmentId: claimed.value.data.id,
-        sessionRef: SESS_A,
-        maxAttempts: 2,
-        reason: 'attempt 1',
-      })
-      expect(started.ok).toBe(true)
-      if (!started.ok) return
+          const started = await external.client.command('startRun', {
+            requestId: asRequestId('t3-start'),
+            assignmentId: claimed.value.data.id,
+            sessionRef: SESS_A,
+            maxAttempts: 2,
+            reason: 'attempt 1',
+          })
+          expect(started.ok).toBe(true)
+          if (!started.ok) throw new Error('expected startRun ok')
 
-      // Attempt 1 fails -> bounded retry allocates Attempt 2 with new AttemptId + reason + evidence.
-      await external.client.command('recordAttemptOutcome', {
-        requestId: asRequestId('t3-fail-1'),
-        attemptId: started.value.data.attempt.id,
-        state: 'failed',
-        reason: 'transient error confirmed terminated',
-      })
-      const retried = await external.client.command('retryAttempt', {
-        requestId: asRequestId('t3-retry-2'),
-        runId: started.value.data.run.id,
-        reason: 'retrying after confirmed failure',
-        evidence: { kind: 'diagnostic', summary: 'exit code 1' },
-      })
-      expect(retried.ok).toBe(true)
-      if (!retried.ok) return
-      expect(retried.value.data.attempt.id).not.toBe(started.value.data.attempt.id)
-      expect(retried.value.data.attempt.index).toBe(2)
+          // Attempt 1 fails -> bounded retry allocates Attempt 2 with new AttemptId + reason + evidence.
+          await external.client.command('recordAttemptOutcome', {
+            requestId: asRequestId('t3-fail-1'),
+            attemptId: started.value.data.attempt.id,
+            state: 'failed',
+            reason: 'transient error confirmed terminated',
+          })
+          const retried = await external.client.command('retryAttempt', {
+            requestId: asRequestId('t3-retry-2'),
+            runId: started.value.data.run.id,
+            reason: 'retrying after confirmed failure',
+            evidence: { kind: 'diagnostic', summary: 'exit code 1' },
+          })
+          expect(retried.ok).toBe(true)
+          if (!retried.ok) throw new Error('expected retryAttempt ok')
+          expect(retried.value.data.attempt.id).not.toBe(started.value.data.attempt.id)
+          expect(retried.value.data.attempt.index).toBe(2)
 
-      // Attempt 2 becomes in-doubt -> blind retry MUST be rejected with IN_DOUBT.
-      await external.client.command('recordAttemptOutcome', {
-        requestId: asRequestId('t3-indoubt-2'),
-        attemptId: retried.value.data.attempt.id,
-        state: 'in-doubt',
-        reason: 'provider disconnected before settlement',
-      })
-      const blindRetry = await external.client.command('retryAttempt', {
-        requestId: asRequestId('t3-retry-3'),
-        runId: started.value.data.run.id,
-        reason: 'should be blocked',
-        evidence: { kind: 'note', summary: 'blind retry' },
-      })
-      expect(!blindRetry.ok && blindRetry.error.code).toBe('IN_DOUBT')
+          // Attempt 2 becomes in-doubt -> blind retry MUST be rejected with IN_DOUBT.
+          await external.client.command('recordAttemptOutcome', {
+            requestId: asRequestId('t3-indoubt-2'),
+            attemptId: retried.value.data.attempt.id,
+            state: 'in-doubt',
+            reason: 'provider disconnected before settlement',
+          })
+          const blindRetry = await external.client.command('retryAttempt', {
+            requestId: asRequestId('t3-retry-3'),
+            runId: started.value.data.run.id,
+            reason: 'should be blocked',
+            evidence: { kind: 'note', summary: 'blind retry' },
+          })
+          expect(!blindRetry.ok && blindRetry.error.code).toBe('IN_DOUBT')
 
-      // Independent report includes both task reportRoutes and reportingPolicy recipients.
-      const report = await external.client.command('submitReport', {
-        requestId: asRequestId('t3-report'),
-        taskId,
-        runId: started.value.data.run.id,
-        summary: 'Cross-team status report',
-        evidence: { kind: 'summary', summary: 'attempt 2 in-doubt' },
-      })
-      expect(report.ok).toBe(true)
-      if (report.ok) {
-        expect(report.value.data.recipients).toEqual(['human-director', 'auditor-1'])
-      }
+          // Independent report includes both task reportRoutes and reportingPolicy recipients.
+          const report = await external.client.command('submitReport', {
+            requestId: asRequestId('t3-report'),
+            taskId,
+            runId: started.value.data.run.id,
+            summary: 'Cross-team status report',
+            evidence: { kind: 'summary', summary: 'attempt 2 in-doubt' },
+          })
+          expect(report.ok).toBe(true)
+          if (report.ok) {
+            expect(report.value.data.recipients).toEqual(['human-director', 'auditor-1'])
+          }
 
-      // Complete task while outbox worker is PAUSED: unexpired grant is still not revoked in grants map,
-      // yet synchronous terminal-state fence MUST immediately deny reads with FORBIDDEN!
-      const currentTask = await lead.client.query('getTask', { taskId })
-      expect(currentTask.ok).toBe(true)
-      if (!currentTask.ok) return
-      const completed = await lead.client.command('completeTask', {
-        requestId: asRequestId('t3-complete'),
-        taskId,
-        expectedRevision: currentTask.value.revision,
-        evidence: { kind: 'summary', summary: 'Explicitly completed by lead' },
-      })
-      expect(completed.ok).toBe(true)
-      expect(h.grants.get(grantId)?.revoked).toBe(false) // outbox still paused!
+          // Complete task while outbox worker is PAUSED: unexpired grant is still not revoked in grants map,
+          // yet synchronous terminal-state fence MUST immediately deny reads with FORBIDDEN!
+          const currentTask = await lead.client.query('getTask', { taskId })
+          expect(currentTask.ok).toBe(true)
+          if (!currentTask.ok) throw new Error('expected getTask ok')
+          const completed = await lead.client.command('completeTask', {
+            requestId: asRequestId('t3-complete'),
+            taskId,
+            expectedRevision: currentTask.value.revision,
+            evidence: { kind: 'summary', summary: 'Explicitly completed by lead' },
+          })
+          expect(completed.ok).toBe(true)
+          expect(h.grants.get(grantId)?.revoked).toBe(false) // outbox still paused!
 
-      const readWhilePaused = await external.client.query('getTask', { taskId })
-      expect(!readWhilePaused.ok && readWhilePaused.error.code).toBe('NOT_FOUND')
+          const readWhilePaused = await external.client.query('getTask', { taskId })
+          expect(!readWhilePaused.ok && readWhilePaused.error.code).toBe('NOT_FOUND')
 
-      // Resume outbox worker: drains report delivery and grant revocation cleanly.
-      while ((await h.runtime.processOutboxOnce()) === 'processed') {
-        // drain all pending outbox entries
-      }
-      expect(h.grants.get(grantId)?.revoked).toBe(true)
-      expect(h.deliveredReports).toHaveLength(1)
-      expect(h.deliveredReports[0]?.recipients).toEqual(['human-director', 'auditor-1'])
+          // Resume outbox worker: drains report delivery and grant revocation cleanly.
+          while ((await h.runtime.processOutboxOnce()) === 'processed') {
+            // drain all pending outbox entries
+          }
+          expect(h.grants.get(grantId)?.revoked).toBe(true)
+          expect(h.deliveredReports).toHaveLength(1)
+          expect(h.deliveredReports[0]?.recipients).toEqual(['human-director', 'auditor-1'])
 
-      // Verify binding invalidation tears down live subscriptions immediately.
-      const countBefore = events.length
-      external.invalidate()
-      await lead.client.command('createTask', {
-        requestId: asRequestId('t3-after-invalidate'),
-        scopeId: 'scope-team-a' as ScopeId,
-        title: 'After revoke',
-        goal: 'Should not reach invalidated subscriber',
-        mode: 'exclusive',
-        completionCriteria: { summary: 'Done', requiresReviewer: false },
-      })
-      expect(events.length).toBe(countBefore)
-      unsub()
-    } finally {
-      h.close()
-    }
+          // Verify binding invalidation tears down live subscriptions immediately.
+          const countBefore = events.length
+          external.invalidate()
+          await lead.client.command('createTask', {
+            requestId: asRequestId('t3-after-invalidate'),
+            scopeId: 'scope-team-a' as ScopeId,
+            title: 'After revoke',
+            goal: 'Should not reach invalidated subscriber',
+            mode: 'exclusive',
+            completionCriteria: { summary: 'Done', requiresReviewer: false },
+          })
+          expect(events.length).toBe(countBefore)
+          unsub()
+          return {
+            boundedAuditableRetry: true,
+            inDoubtBlocksBlindRetry: true,
+            independentReporting: true,
+            terminalGrantFenceImmediateWithPausedOutbox: true,
+            outboxDrainedGrantRevoked: true,
+            subCriteria: {
+              boundedAuditableRetry: 'PASS',
+              inDoubtBlocksBlindRetry: 'PASS',
+              independentReporting: 'PASS',
+              terminalGrantFenceOnComplete: 'PASS',
+            },
+          }
+        } finally {
+          h.close()
+        }
+      },
+    )
   })
 
   it('TASK-03 (cancelTask): unexpired cross-team grant is immediately denied on cancellation even with paused outbox', async () => {
-    const h = makeTestHarness()
-    try {
-      const lead = h.openClient('lead-1')
-      const external = h.openClient('ext-worker-2', { isTeamMember: false })
-      const created = await lead.client.command('createTask', {
-        requestId: asRequestId('t3c-create'),
-        scopeId: 'scope-team-a' as ScopeId,
-        title: 'Cancellable cross-team task',
-        goal: 'Verify cancel fence',
-        mode: 'exclusive',
-        completionCriteria: { summary: 'Done', requiresReviewer: false },
-      })
-      expect(created.ok).toBe(true)
-      if (!created.ok) return
-      const taskId = created.value.data.id
+    await withTaskEvidence(
+      {
+        testId: 'TASK-03',
+        caseSlug: 'cancel-task',
+        expected: {
+          terminalGrantFenceOnCancelWithPausedOutbox: true,
+          outboxDrainedGrantRevoked: true,
+        },
+        notes: 'Deterministic contract suite for @conductable/coordination (TASK-03: cancelTask grant fence).',
+      },
+      async () => {
+        const h = makeTestHarness()
+        try {
+          const lead = h.openClient('lead-1')
+          const external = h.openClient('ext-worker-2', { isTeamMember: false })
+          const created = await lead.client.command('createTask', {
+            requestId: asRequestId('t3c-create'),
+            scopeId: 'scope-team-a' as ScopeId,
+            title: 'Cancellable cross-team task',
+            goal: 'Verify cancel fence',
+            mode: 'exclusive',
+            completionCriteria: { summary: 'Done', requiresReviewer: false },
+          })
+          expect(created.ok).toBe(true)
+          if (!created.ok) throw new Error('expected createTask ok')
+          const taskId = created.value.data.id
 
-      const delegated = await lead.client.command('delegate', {
-        requestId: asRequestId('t3c-del'),
-        taskId,
-        participantId: 'ext-worker-2' as ParticipantId,
-        grantExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString() as IsoTimestamp,
-        grantCapabilities: [COORDINATION_ACTIONS.taskRead],
-      })
-      expect(delegated.ok).toBe(true)
-      expect((await external.client.query('getTask', { taskId })).ok).toBe(true)
+          const delegated = await lead.client.command('delegate', {
+            requestId: asRequestId('t3c-del'),
+            taskId,
+            participantId: 'ext-worker-2' as ParticipantId,
+            grantExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString() as IsoTimestamp,
+            grantCapabilities: [COORDINATION_ACTIONS.taskRead],
+          })
+          expect(delegated.ok).toBe(true)
+          expect((await external.client.query('getTask', { taskId })).ok).toBe(true)
 
-      const cancelled = await lead.client.command('cancelTask', {
-        requestId: asRequestId('t3c-cancel'),
-        taskId,
-        expectedRevision: created.value.data.revision,
-        reason: 'no longer needed',
-      })
-      expect(cancelled.ok && cancelled.value.data.state).toBe('cancelled')
+          const cancelled = await lead.client.command('cancelTask', {
+            requestId: asRequestId('t3c-cancel'),
+            taskId,
+            expectedRevision: created.value.data.revision,
+            reason: 'no longer needed',
+          })
+          expect(cancelled.ok && cancelled.value.data.state).toBe('cancelled')
 
-      // Even before outbox runs, read is immediately denied (NOT_FOUND) via terminal-state fence.
-      const readAfterCancel = await external.client.query('getTask', { taskId })
-      expect(!readAfterCancel.ok && readAfterCancel.error.code).toBe('NOT_FOUND')
+          // Even before outbox runs, read is immediately denied (NOT_FOUND) via terminal-state fence.
+          const readAfterCancel = await external.client.query('getTask', { taskId })
+          expect(!readAfterCancel.ok && readAfterCancel.error.code).toBe('NOT_FOUND')
 
-      // Drain outbox -> grant cleaned up.
-      while ((await h.runtime.processOutboxOnce()) === 'processed') {
-        // drain
-      }
-      if (delegated.ok && delegated.value.data.grantId) {
-        expect(h.grants.get(delegated.value.data.grantId)?.revoked).toBe(true)
-      }
-    } finally {
-      h.close()
-    }
+          // Drain outbox -> grant cleaned up.
+          while ((await h.runtime.processOutboxOnce()) === 'processed') {
+            // drain
+          }
+          if (delegated.ok && delegated.value.data.grantId) {
+            expect(h.grants.get(delegated.value.data.grantId)?.revoked).toBe(true)
+          }
+          return {
+            terminalGrantFenceOnCancelWithPausedOutbox: true,
+            outboxDrainedGrantRevoked: true,
+            subCriteria: {
+              terminalGrantFenceOnCancel: 'PASS',
+            },
+          }
+        } finally {
+          h.close()
+        }
+      },
+    )
   })
 
   it('idempotency: replays identical requestId with replayed=true, rejects payload mismatch with CONFLICT, isolates callers', async () => {

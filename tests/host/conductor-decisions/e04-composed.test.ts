@@ -7,11 +7,11 @@
  * bridges, registers fake Telegram/Discord `EndpointTransportV1` transports, verifies all E04 +
  * `DEC-01..03` sub-criteria without fixed sleeps, and emits validated evidence.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createIsolatedDshHost, getDshVersion, type IsolatedDshHost } from '../../integration/support/index.js'
-import { writeProbeEvidence } from '../../probes/support/evidence.js'
+import { writeProbeEvidence } from '../../probes/support/index.js'
 import { waitForHostRestartEvent, writeHostRestartPatch } from '../support/index.js'
 
 const ROOT = resolve(import.meta.dirname, '../../..')
@@ -64,10 +64,6 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
         timeoutMs: 45_000,
         extraEnv: { E04_COMPOSED_TRACE_FILE: tracePath },
       })
-
-      const tmpBase = join(ROOT, 'artifacts', 'tmp')
-      mkdirSync(tmpBase, { recursive: true })
-      const evidenceRoot = mkdtempSync(join(tmpBase, 'e04-composed-evidence-'))
 
       try {
         const events = await waitForHostRestartEvent(tracePath, 'e04/pass', 30_000)
@@ -148,7 +144,6 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
           trace: events as Record<string, unknown>[],
           notes:
             'Composed real-DSH-host E04 + DEC-01..03 passed with real mounted access/org services, separate messaging/coordination/conductor runtimes, real Codex, DSH, and Claude decision bridges, fake Telegram/Discord transports, and scripted session/apply ports; overall E04 remains NOT_VERIFIED pending live test bots and overall DEC-03 stays NOT_VERIFIED in W2 evidence until all three providers share computeActionDigest.',
-          rootDir: evidenceRoot,
           caseSlug: 'e04-composed-host',
         })
         expect(existsSync(written.manifestPath)).toBe(true)
@@ -157,15 +152,20 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
 
         const evidenceIndexPath = resolve(ROOT, 'tools/evidence-index/index.mjs')
         const evidenceIndex = (await import(evidenceIndexPath)) as {
-          generateEvidenceIndex(opts: { readonly evidenceDir: string; readonly checkOnly?: boolean }): {
-            readonly entries: ReadonlyArray<Record<string, string>>
-          }
+          parseAndValidateManifest(
+            rawJson: string,
+            meta: { readonly testId: string; readonly runId: string; readonly relPath: string },
+          ): { readonly violations: readonly string[] }
         }
-        const indexed = evidenceIndex.generateEvidenceIndex({ evidenceDir: evidenceRoot, checkOnly: false })
-        expect(indexed.entries).toHaveLength(1)
+        const runId = basename(dirname(written.manifestPath))
+        const checked = evidenceIndex.parseAndValidateManifest(readFileSync(written.manifestPath, 'utf8'), {
+          testId: 'E04',
+          runId,
+          relPath: `artifacts/evidence/E04/${runId}/manifest.json`,
+        })
+        expect(checked.violations).toEqual([])
       } finally {
         await boot.shutdown({ timeoutMs: 10_000 })
-        rmSync(evidenceRoot, { recursive: true, force: true })
       }
     },
     90_000,
