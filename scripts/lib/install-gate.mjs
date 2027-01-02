@@ -594,9 +594,10 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '      });',
     '      const staleReplayRefused = Boolean(replayRes && replayRes.ok === false && (replayRes.error?.code === "EXPIRED" || replayRes.error?.code === "NOT_FOUND"));',
     '      const matchedTask = unwrap(await owner.coordination.query("getTask", { taskId: expected.taskId }), "query-task");',
-    '      const taskFound = Boolean(matchedTask && matchedTask.id === expected.taskId && matchedTask.title === "INSTALL-01 Seeded Task" && matchedTask.goal === "Survive upgrade and rollback" && matchedTask.scopeId === "s_install_proj");',
+    '      const taskFound = Boolean(matchedTask && matchedTask.id === expected.taskId && matchedTask.title === "INSTALL-01 Seeded Task" && matchedTask.goal === "Survive upgrade and rollback" && matchedTask.scopeId === "s_install_proj" && matchedTask.mode === "exclusive" && matchedTask.completionCriteria?.summary === "Done" && matchedTask.completionCriteria?.requiresReviewer === false);',
     '      const matchedDecision = unwrap(await owner.coordination.query("getDecision", { decisionId: expected.decisionId }), "query-decision");',
-    '      const decisionFound = Boolean(matchedDecision && matchedDecision.id === expected.decisionId && matchedDecision.scopeId === "s_install_proj" && matchedDecision.nativeRequestId === vol.nativeRequestId && matchedDecision.actionDigest === vol.actionDigest && matchedDecision.sessionGeneration === vol.generation && matchedDecision.target?.id === expected.sessionId);',
+    '      const decRoute = matchedDecision?.route;',
+    '      const decisionFound = Boolean(matchedDecision && matchedDecision.id === expected.decisionId && matchedDecision.scopeId === "s_install_proj" && matchedDecision.nativeRequestId === vol.nativeRequestId && matchedDecision.actionDigest === vol.actionDigest && matchedDecision.sessionGeneration === vol.generation && matchedDecision.target?.id === expected.sessionId && matchedDecision.expiresAt === "2099-01-01T00:00:00.000Z" && Array.isArray(decRoute) && decRoute.length === 1 && decRoute[0]?.stageIndex === 0 && decRoute[0]?.approverId === "owner" && decRoute[0]?.kind === "human");',
     '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageEpochMatched && messageTextMatched && sessionFound && sessionOwnershipManaged && volatileNotResurrected && staleReplayRefused && taskFound && decisionFound;',
     '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageEpochMatched, messageTextMatched, sessionFound, sessionOwnershipManaged, volatileNotResurrected, staleReplayRefused, taskFound, decisionFound })}\\n`, "utf8");',
     '    } catch (err) {',
@@ -734,13 +735,30 @@ export function prepareMessagingV3ForMigration({ messagingDbPath, workDir }, dep
 
 /**
  * Verifies that real `@conductable/messaging` migrated `messaging.sqlite` from v3 to v4 during
- * upgrade boot, created a valid pre-migration `messaging.sqlite.v3-*.bak` backup (integrity_check
- * ok, `user_version = 3`, containing the seeded message), and preserved all v4 schema columns.
- * @param {{ messagingDbPath: string, existingBackups: readonly string[], expectedMessageId: string, workDir?: string }} params
+ * upgrade boot (checking all v4 schema objects: `deliveries.wake_requested`,
+ * `deliveries.wake_batch_id`, `wakeup_events.batch_id`, and unique partial `idx_wakeup_batch_id`),
+ * and created a valid pre-migration `messaging.sqlite.v3-*.bak` backup (`integrity_check === 'ok'`,
+ * `user_version === 3`, all expected v3 tables present, and seeded message row matching sender,
+ * `from_binding_epoch`, and exact single-part content).
+ * @param {{
+ *   messagingDbPath: string,
+ *   existingBackups: readonly string[],
+ *   expectedMessageId: string,
+ *   expectedBindingEpoch?: number,
+ *   expectedText?: string,
+ *   workDir?: string,
+ * }} params
  * @param {{ homeDir?: string }} [deps]
  */
 export function verifyMessagingMigrationAndBackup(
-  { messagingDbPath, existingBackups, expectedMessageId, workDir },
+  {
+    messagingDbPath,
+    existingBackups,
+    expectedMessageId,
+    expectedBindingEpoch = 1,
+    expectedText = 'install-01 durable across upgrade',
+    workDir,
+  },
   deps = {},
 ) {
   if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
@@ -748,18 +766,30 @@ export function verifyMessagingMigrationAndBackup(
     return { ok: false, reason: 'missing-live-db', liveSchemaVersion: null, backupFile: null }
   }
   let liveSchemaVersion = null
-  let hasV4Cols = false
+  let hasV4Schema = false
   const liveDb = new DatabaseSync(messagingDbPath, { readOnly: true })
   try {
     const ver = liveDb.prepare('PRAGMA user_version').get()
     liveSchemaVersion = typeof ver?.user_version === 'number' ? ver.user_version : null
-    const cols = liveDb.prepare('PRAGMA table_info(deliveries)').all()
-    const colNames = new Set(cols.map((c) => c.name))
-    hasV4Cols = colNames.has('wake_requested') && colNames.has('wake_batch_id')
+    const delCols = new Set(liveDb.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name))
+    const wakeCols = new Set(liveDb.prepare('PRAGMA table_info(wakeup_events)').all().map((c) => c.name))
+    const idxRow = liveDb
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_wakeup_batch_id'")
+      .get()
+    const idxSql = typeof idxRow?.sql === 'string' ? idxRow.sql : ''
+    const hasUniquePartialIdx =
+      /CREATE\s+UNIQUE\s+INDEX/i.test(idxSql) &&
+      /ON\s+wakeup_events\s*\(\s*batch_id\s*\)/i.test(idxSql) &&
+      /WHERE\s+batch_id\s+IS\s+NOT\s+NULL/i.test(idxSql)
+    hasV4Schema =
+      delCols.has('wake_requested') &&
+      delCols.has('wake_batch_id') &&
+      wakeCols.has('batch_id') &&
+      hasUniquePartialIdx
   } finally {
     liveDb.close()
   }
-  if (liveSchemaVersion !== 4 || !hasV4Cols) {
+  if (liveSchemaVersion !== 4 || !hasV4Schema) {
     return { ok: false, reason: 'not-migrated-to-v4', liveSchemaVersion, backupFile: null }
   }
   const dbDir = dirname(messagingDbPath)
@@ -778,6 +808,7 @@ export function verifyMessagingMigrationAndBackup(
   if (workDir) assertPathContainedIn(backupPath, workDir, 'messaging-pre-migration-backup', deps)
   let backupIntegrityOk = false
   let backupSchemaVersion = null
+  let backupHasV3Tables = false
   let backupContainsSeededMessage = false
   const bakDb = new DatabaseSync(backupPath, { readOnly: true })
   try {
@@ -785,12 +816,39 @@ export function verifyMessagingMigrationAndBackup(
     backupIntegrityOk = integrity?.integrity_check === 'ok'
     const bakVer = bakDb.prepare('PRAGMA user_version').get()
     backupSchemaVersion = typeof bakVer?.user_version === 'number' ? bakVer.user_version : null
-    const row = bakDb.prepare('SELECT id FROM messages WHERE id = ?').get(expectedMessageId)
-    backupContainsSeededMessage = row?.id === expectedMessageId
+    const tables = new Set(
+      bakDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((t) => t.name),
+    )
+    backupHasV3Tables =
+      tables.has('messages') &&
+      tables.has('deliveries') &&
+      tables.has('wakeup_events') &&
+      tables.has('inbox_events')
+    if (backupHasV3Tables) {
+      const row = bakDb
+        .prepare('SELECT id, from_id, from_binding_epoch, content_json FROM messages WHERE id = ?')
+        .get(expectedMessageId)
+      if (row && row.id === expectedMessageId && row.from_id === 'p_install_lead' && row.from_binding_epoch === expectedBindingEpoch) {
+        try {
+          const parsed = JSON.parse(String(row.content_json ?? 'null'))
+          backupContainsSeededMessage =
+            Array.isArray(parsed) &&
+            parsed.length === 1 &&
+            parsed[0]?.kind === 'text' &&
+            parsed[0]?.text === expectedText &&
+            Object.keys(parsed[0]).length === 2
+        } catch {
+          backupContainsSeededMessage = false
+        }
+      }
+    }
   } finally {
     bakDb.close()
   }
-  const ok = backupIntegrityOk && backupSchemaVersion === 3 && backupContainsSeededMessage
+  const ok = backupIntegrityOk && backupSchemaVersion === 3 && backupHasV3Tables && backupContainsSeededMessage
   return {
     ok,
     reason: ok ? 'ok' : 'invalid-backup',
@@ -798,6 +856,7 @@ export function verifyMessagingMigrationAndBackup(
     backupFile,
     backupSchemaVersion,
     backupIntegrityOk,
+    backupHasV3Tables,
     backupContainsSeededMessage,
     allBackups: [...existingBackups, backupFile],
   }

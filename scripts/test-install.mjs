@@ -624,10 +624,53 @@ async function main() {
       messagingDbPath,
       existingBackups: v3Prep.existingBackups,
       expectedMessageId: storeSeedReport.messageId,
+      expectedBindingEpoch: storeSeedReport.bindingEpoch,
       workDir,
     })
     if (!migrationCheck.ok) {
       throw new InstallGateError(currentStage, 'MESSAGING_MIGRATION_FAILED', `reason=${migrationCheck.reason}`)
+    }
+    // Second boot of the upgraded profile BEFORE rollback so idempotent reopen runs on the actual migrated DB (ADR-0014 §3)
+    const storeUpgReopenProbePath = join(workDir, 'install-store-upgrade-reopen-probe.json')
+    const storeUpgReopenNonce = `store-upg-reopen-${stamp}-${Date.now()}`
+    const storeUpgReopenOverlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    let storeUpgReopenReport
+    try {
+      await bootDesktopAndVerify({
+        executable: desktopApp.executable,
+        workDir,
+        dshHome,
+        userDataDir,
+        profileDir,
+        env: {
+          ...env,
+          CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeUpgReopenProbePath,
+          CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeUpgReopenNonce,
+          CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'verify',
+          CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED: expectedStorePayload,
+        },
+        waitForProbeFile: storeUpgReopenProbePath,
+      })
+      storeUpgReopenReport = readInstallStoreProbeReport({
+        reportPath: storeUpgReopenProbePath,
+        expectedNonce: storeUpgReopenNonce,
+        expectedMode: 'verify',
+        workDir,
+      })
+    } finally {
+      rmSync(storeUpgReopenOverlay.homePatchPath, { force: true })
+      rmSync(storeUpgReopenOverlay.probeModulePath, { force: true })
+    }
+    if (!storeUpgReopenReport.ok) {
+      throw new InstallGateError(currentStage, 'STORE_UPGRADE_REOPEN_VERIFY_FAILED', `reason=${storeUpgReopenReport.reason}`)
+    }
+    const migrationReopenCheck = verifyMessagingMigrationIdempotentReopen({
+      messagingDbPath,
+      knownBackups: migrationCheck.allBackups,
+      workDir,
+    })
+    if (!migrationReopenCheck.ok) {
+      throw new InstallGateError(currentStage, 'MESSAGING_MIGRATION_REOPEN_FAILED', `reason=${migrationReopenCheck.reason}`)
     }
     const upgData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     const upgPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
@@ -643,10 +686,12 @@ async function main() {
       frozenRcActivatedAfterUpgrade: rcUpgReport.ok,
       frozenRcApiV1Version: rcUpgReport.apiV1Version,
       storeVerifiedAfterUpgrade: storeUpgReport.ok,
+      storeVerifiedAfterUpgradeReopen: storeUpgReopenReport.ok,
       volatileStaleReplayRefusedAfterUpgrade: storeUpgReport.volatileNotResurrected && storeUpgReport.staleReplayRefused,
       coordinationTaskAndDecisionSurvivedUpgrade: storeUpgReport.taskFound && storeUpgReport.decisionFound,
       messagingMigratedV3ToV4: migrationCheck.ok,
       messagingMigrationBackupFile: migrationCheck.backupFile,
+      messagingMigrationIdempotentReopen: migrationReopenCheck.ok,
       ...bootUpg,
       userDataSurvived: upgData.ok,
       userPatchPreserved: upgPatchPreserved,
@@ -791,14 +836,6 @@ async function main() {
     if (!storeAfterReinstallReport.ok) {
       throw new InstallGateError(currentStage, 'STORE_AFTER_REINSTALL_VERIFY_FAILED', `reason=${storeAfterReinstallReport.reason}`)
     }
-    const migrationReopenCheck = verifyMessagingMigrationIdempotentReopen({
-      messagingDbPath,
-      knownBackups: migrationCheck.allBackups,
-      workDir,
-    })
-    if (!migrationReopenCheck.ok) {
-      throw new InstallGateError(currentStage, 'MESSAGING_MIGRATION_REOPEN_FAILED', `reason=${migrationReopenCheck.reason}`)
-    }
     trace.push({
       step: 'uninstall-reinstall',
       exampleReinstalled: true,
@@ -806,7 +843,6 @@ async function main() {
       userDataIntactAfterReinstall: afterReinstallData.ok && storeAfterReinstallReport.ok,
       storeVerifiedAfterRemove: storeAfterRemoveReport.ok,
       storeVerifiedAfterReinstall: storeAfterReinstallReport.ok,
-      messagingMigrationIdempotentReopen: migrationReopenCheck.ok,
       durationMs: Date.now() - tUninstall,
     })
 

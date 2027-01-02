@@ -3,7 +3,7 @@
  * verification, Desktop launch spec, and profile snapshot/rollback survival helpers.
  * All host binary invocations are injected so these tests run deterministically without launching Electron.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -770,7 +770,12 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
         content?: readonly Record<string, unknown>[]
         replayOk?: boolean
         taskTitle?: string
+        taskMode?: string
+        taskSummary?: string
+        taskRequiresReviewer?: boolean
         decisionDigest?: string
+        decisionExpiresAt?: string
+        decisionRoute?: readonly Record<string, unknown>[]
       } = {},
     ) => {
       const reportPath = join(workDir, `report-${name}.json`)
@@ -837,6 +842,11 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
                   scopeId: 's_install_proj',
                   title: opts.taskTitle ?? 'INSTALL-01 Seeded Task',
                   goal: 'Survive upgrade and rollback',
+                  mode: opts.taskMode ?? 'exclusive',
+                  completionCriteria: {
+                    summary: opts.taskSummary ?? 'Done',
+                    requiresReviewer: opts.taskRequiresReviewer ?? false,
+                  },
                 },
               }
             }
@@ -850,6 +860,8 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
                   actionDigest: opts.decisionDigest ?? 'sha256:abc',
                   sessionGeneration: 1,
                   target: { id: 'sess-1' },
+                  expiresAt: opts.decisionExpiresAt ?? '2099-01-01T00:00:00.000Z',
+                  route: opts.decisionRoute ?? [{ stageIndex: 0, approverId: 'owner', kind: 'human' }],
                 },
               }
             }
@@ -919,25 +931,43 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
     expect(badTask.ok).toBe(false)
     expect(badTask.taskFound).toBe(false)
 
+    const badTaskMode = await runOverlay('bad-task-mode', { taskMode: 'collaborative' })
+    expect(badTaskMode.ok).toBe(false)
+    expect(badTaskMode.taskFound).toBe(false)
+
+    const badTaskCriteria = await runOverlay('bad-task-criteria', { taskSummary: 'Changed', taskRequiresReviewer: true })
+    expect(badTaskCriteria.ok).toBe(false)
+    expect(badTaskCriteria.taskFound).toBe(false)
+
     const badDecision = await runOverlay('bad-decision', { decisionDigest: 'sha256:tampered' })
     expect(badDecision.ok).toBe(false)
     expect(badDecision.decisionFound).toBe(false)
+
+    const badDecisionRoute = await runOverlay('bad-decision-route', { decisionRoute: [] })
+    expect(badDecisionRoute.ok).toBe(false)
+    expect(badDecisionRoute.decisionFound).toBe(false)
+
+    const badDecisionExpiry = await runOverlay('bad-decision-expiry', { decisionExpiresAt: '2028-01-01T00:00:00.000Z' })
+    expect(badDecisionExpiry.ok).toBe(false)
+    expect(badDecisionExpiry.decisionFound).toBe(false)
   })
 
-  it('prepares v3 messaging DB, verifies v3->v4 migration + backup integrity, and rejects missing or duplicate backups', () => {
+  it('prepares v3 messaging DB, verifies complete v3->v4 schema + v3 backup payload/tables, and rejects incomplete migration, corrupted backup, or duplicate backup on reopen', () => {
     const workDir = makeTempDir('install-msg-mig-')
     const dbDir = join(workDir, 'conductable-messaging')
     mkdirSync(dbDir, { recursive: true })
     const dbPath = join(dbDir, 'messaging.sqlite')
 
-    // Create a minimal v4-shaped messaging DB with a seeded message
+    // Create a realistic v4-shaped messaging DB with all v3/v4 tables and seeded message row
     const db = new DatabaseSync(dbPath)
     db.exec(`
-      CREATE TABLE messages (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, from_id TEXT NOT NULL, from_binding_epoch INTEGER NOT NULL, content_json TEXT NOT NULL);
       CREATE TABLE deliveries (id TEXT PRIMARY KEY, wake_requested INTEGER NOT NULL DEFAULT 0, wake_batch_id TEXT);
       CREATE TABLE wakeup_events (id TEXT PRIMARY KEY, batch_id TEXT);
+      CREATE TABLE inbox_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, delivery_id TEXT NOT NULL);
       CREATE UNIQUE INDEX idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL;
-      INSERT INTO messages (id, body) VALUES ('m-seed-1', 'hello');
+      INSERT INTO messages (id, from_id, from_binding_epoch, content_json)
+        VALUES ('m-seed-1', 'p_install_lead', 1, '[{"kind":"text","text":"install-01 durable across upgrade"}]');
       PRAGMA user_version = 4;
     `)
     db.close()
@@ -945,30 +975,64 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
     const prep = prepareMessagingV3ForMigration({ messagingDbPath: dbPath, workDir })
     expect(prep.fromVersion).toBe(3)
 
-    // Negative control: before migration, verifyMessagingMigrationAndBackup rejects unmigrated v3 DB
+    // Negative control 1: unmigrated v3 DB rejected
     expect(
       verifyMessagingMigrationAndBackup({
         messagingDbPath: dbPath,
         existingBackups: prep.existingBackups,
         expectedMessageId: 'm-seed-1',
+        expectedBindingEpoch: 1,
         workDir,
       }),
     ).toMatchObject({ ok: false, reason: 'not-migrated-to-v4' })
 
-    // Simulate pre-migration v3 backup creation and v3 -> v4 upgrade
+    // Create a faithful copy of the prepared v3 DB as the pre-migration backup
     const bakName = 'messaging.sqlite.v3-test.bak'
     const bakPath = join(dbDir, bakName)
-    const bakDb = new DatabaseSync(bakPath)
-    bakDb.exec("CREATE TABLE messages (id TEXT PRIMARY KEY, body TEXT NOT NULL); INSERT INTO messages VALUES ('m-seed-1', 'hello'); PRAGMA user_version = 3;")
-    bakDb.close()
-    const migDb = new DatabaseSync(dbPath)
-    migDb.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0; ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT; PRAGMA user_version = 4;')
-    migDb.close()
+    cpSync(dbPath, bakPath)
 
+    // Negative control 2: incomplete v4 migration (deliveries columns only, missing wakeup_events.batch_id + idx_wakeup_batch_id) rejected
+    const partialDb = new DatabaseSync(dbPath)
+    partialDb.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0; ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT; PRAGMA user_version = 4;')
+    partialDb.close()
+    expect(
+      verifyMessagingMigrationAndBackup({
+        messagingDbPath: dbPath,
+        existingBackups: prep.existingBackups,
+        expectedMessageId: 'm-seed-1',
+        expectedBindingEpoch: 1,
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'not-migrated-to-v4' })
+
+    // Complete v4 migration (add wakeup_events.batch_id + unique partial idx_wakeup_batch_id)
+    const fullMigDb = new DatabaseSync(dbPath)
+    fullMigDb.exec('ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT; CREATE UNIQUE INDEX idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL;')
+    fullMigDb.close()
+
+    // Negative control 3: corrupted message content in backup (same ID) rejected
+    const corruptBakDb = new DatabaseSync(bakPath)
+    corruptBakDb.exec("UPDATE messages SET content_json = '[{\"kind\":\"text\",\"text\":\"corrupted\"}]' WHERE id = 'm-seed-1';")
+    corruptBakDb.close()
+    expect(
+      verifyMessagingMigrationAndBackup({
+        messagingDbPath: dbPath,
+        existingBackups: prep.existingBackups,
+        expectedMessageId: 'm-seed-1',
+        expectedBindingEpoch: 1,
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'invalid-backup', backupContainsSeededMessage: false })
+
+    // Restore faithful v3 backup payload and verify positive PASS
+    const fixBakDb = new DatabaseSync(bakPath)
+    fixBakDb.exec("UPDATE messages SET content_json = '[{\"kind\":\"text\",\"text\":\"install-01 durable across upgrade\"}]' WHERE id = 'm-seed-1';")
+    fixBakDb.close()
     const verified = verifyMessagingMigrationAndBackup({
       messagingDbPath: dbPath,
       existingBackups: prep.existingBackups,
       expectedMessageId: 'm-seed-1',
+      expectedBindingEpoch: 1,
       workDir,
     })
     expect(verified).toMatchObject({
@@ -977,10 +1041,11 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       backupFile: bakName,
       backupSchemaVersion: 3,
       backupIntegrityOk: true,
+      backupHasV3Tables: true,
       backupContainsSeededMessage: true,
     })
 
-    // Idempotent reopen: passes with no new backups, fails if a duplicate v3 backup appears
+    // Idempotent reopen on migrated v4 DB: passes with no new backups, fails if a duplicate v3 backup appears
     expect(
       verifyMessagingMigrationIdempotentReopen({
         messagingDbPath: dbPath,
