@@ -320,15 +320,17 @@ async function configureTelegram(deps) {
     for (const [id, name] of senders) deps.stdout.write(`  - ${name} (id: ${id})\n`)
   }
 
-  const defaultGroup = groups.size === 1 ? [...groups.keys()][0] : ''
   const defaultSender = senders.size === 1 ? [...senders.keys()][0] : ''
-  const groupChatId = await deps.promptVisible('Telegram groupChatId', defaultGroup)
-  if (!TELEGRAM_CHAT_ID_RE.test(groupChatId)) throw new Error('Telegram groupChatId must be numeric')
   const expectedHumanUserId = await deps.promptVisible('Telegram expectedHumanUserId', defaultSender)
   if (!parseChannelEndpointRef(`telegram:${botId}:${expectedHumanUserId}`)) {
     throw new Error('Telegram botId/expectedHumanUserId is not a canonical endpoint ref')
   }
-  return { botToken, botId, groupChatId, expectedHumanUserId }
+  const groupChatId = await deps.promptVisible('Telegram groupChatId (optional, leave empty for DM-only)')
+  if (isNonBlank(groupChatId)) {
+    if (!TELEGRAM_CHAT_ID_RE.test(groupChatId)) throw new Error('Telegram groupChatId must be numeric')
+    return { botToken, botId, groupChatId, expectedHumanUserId }
+  }
+  return { botToken, botId, expectedHumanUserId }
 }
 
 async function configureDiscord(deps) {
@@ -348,13 +350,16 @@ async function configureDiscord(deps) {
 
   const appId = await deps.promptVisible('Discord appId', meId)
   if (appId !== meId) throw new Error('Discord appId does not match GET /users/@me id')
-  const channelId = await deps.promptVisible('Discord channelId (Developer Mode -> Copy ID)')
-  if (!DISCORD_SNOWFLAKE_RE.test(channelId)) throw new Error('Discord channelId must be a valid snowflake')
   const expectedHumanUserId = await deps.promptVisible('Discord expectedHumanUserId (Developer Mode -> Copy ID)')
   if (!parseChannelEndpointRef(`discord:${appId}:${expectedHumanUserId}`)) {
     throw new Error('Discord appId/expectedHumanUserId is not a canonical endpoint ref')
   }
-  return { botToken, appId, channelId, expectedHumanUserId }
+  const channelId = await deps.promptVisible('Discord channelId (optional, leave empty for DM-only)')
+  if (isNonBlank(channelId)) {
+    if (!DISCORD_SNOWFLAKE_RE.test(channelId)) throw new Error('Discord channelId must be a valid snowflake')
+    return { botToken, appId, channelId, expectedHumanUserId }
+  }
+  return { botToken, appId, expectedHumanUserId }
 }
 
 async function configureFeishu(deps) {
@@ -378,22 +383,30 @@ async function configureFeishu(deps) {
     throw new Error(`Feishu tenant_access_token rejected (HTTP ${tok.status})`)
   }
 
-  const groupChatId = await deps.promptVisible('Feishu groupChatId (oc_...)')
-  if (!FEISHU_CHAT_ID_RE.test(groupChatId)) throw new Error('Feishu groupChatId must start with oc_')
   const expectedHumanOpenId = await deps.promptVisible('Feishu expectedHumanOpenId (ou_...)')
   if (!parseChannelEndpointRef(`feishu:${appId}:${expectedHumanOpenId}`)) {
     throw new Error('Feishu appId/expectedHumanOpenId is not a canonical endpoint ref')
   }
-  return { domain: domainRaw, appId, appSecret, groupChatId, expectedHumanOpenId }
+  const groupChatId = await deps.promptVisible('Feishu groupChatId (oc_..., optional, leave empty for DM-only)')
+  if (isNonBlank(groupChatId)) {
+    if (!FEISHU_CHAT_ID_RE.test(groupChatId)) throw new Error('Feishu groupChatId must start with oc_')
+    return { domain: domainRaw, appId, appSecret, groupChatId, expectedHumanOpenId }
+  }
+  return { domain: domainRaw, appId, appSecret, expectedHumanOpenId }
 }
 
-/** Check which channel sections are complete without printing any values. */
+/** Check which channel sections are complete (and their dm/group mode) without printing any values. */
 export function checkChannelCredentials(options = {}) {
   try {
     assertSafeProfilePath(options.dshHome, options.profile ?? 'web')
   } catch (err) {
     const reason = err instanceof Error ? err.message : 'unsafe credential path'
-    return { ok: false, reason, sections: { telegram: false, discord: false, feishu: false } }
+    return {
+      ok: false,
+      reason,
+      sections: { telegram: false, discord: false, feishu: false },
+      modes: { telegram: null, discord: null, feishu: null },
+    }
   }
   const loaded = loadProfileChannelCredentials({ dshHome: options.dshHome, profileName: options.profile })
   const status = {
@@ -401,7 +414,8 @@ export function checkChannelCredentials(options = {}) {
     discord: Boolean(loaded.ok && loaded.discord),
     feishu: Boolean(loaded.ok && loaded.feishu),
   }
-  return { ok: loaded.ok, reason: loaded.ok ? null : loaded.reason, sections: status }
+  const modes = loaded.ok && loaded.modes ? loaded.modes : { telegram: null, discord: null, feishu: null }
+  return { ok: loaded.ok, reason: loaded.ok ? null : loaded.reason, sections: status, modes }
 }
 
 /** Execute the channel credentials CLI with injectable streams/prompts/fetch for deterministic testing. */
@@ -432,7 +446,8 @@ export async function runChannelCredentialsCli(argv = process.argv.slice(2), dep
     }
     for (const ch of ['telegram', 'discord', 'feishu']) {
       if (!parsed.channel || parsed.channel === ch) {
-        stdout.write(`${ch}: ${res.sections[ch] ? 'complete' : 'incomplete'}\n`)
+        const modeLabel = res.sections[ch] && res.modes[ch] ? ` (${res.modes[ch]})` : ''
+        stdout.write(`${ch}: ${res.sections[ch] ? `complete${modeLabel}` : 'incomplete'}\n`)
       }
     }
     if (parsed.channel) return res.sections[parsed.channel] ? 0 : 1
@@ -447,14 +462,8 @@ export async function runChannelCredentialsCli(argv = process.argv.slice(2), dep
   const promptSecret = deps.promptSecret ?? ((label) => readSecretFromTty(label, stdin, stdout))
   const promptVisible = deps.promptVisible ?? ((label, def = '') => readVisibleLine(label, def, stdin, stdout))
   const runnerDeps = {
-    fetchImpl,
-    stdout,
-    stderr,
-    promptSecret,
-    promptVisible,
-    telegramBaseUrl: deps.telegramBaseUrl,
-    discordBaseUrl: deps.discordBaseUrl,
-    feishuBaseUrl: deps.feishuBaseUrl,
+    fetchImpl, stdout, stderr, promptSecret, promptVisible,
+    telegramBaseUrl: deps.telegramBaseUrl, discordBaseUrl: deps.discordBaseUrl, feishuBaseUrl: deps.feishuBaseUrl,
   }
 
   try {
@@ -465,8 +474,12 @@ export async function runChannelCredentialsCli(argv = process.argv.slice(2), dep
     else sectionData = await configureFeishu(runnerDeps)
 
     const fields = saveChannelSection(credPath, parsed.channel, sectionData, { dshHome: parsed.dshHome, profile: parsed.profile })
+    const mode =
+      parsed.channel === 'discord'
+        ? (isNonBlank(sectionData.channelId) ? 'group' : 'dm')
+        : (isNonBlank(sectionData.groupChatId) ? 'group' : 'dm')
     const redactedList = fields.map((f) => `${f}=[REDACTED]`).join(', ')
-    stdout.write(`saved ${parsed.channel}: fields ${redactedList}\n`)
+    stdout.write(`saved ${parsed.channel} (${mode}): fields ${redactedList}\n`)
     return 0
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'failed'
@@ -478,12 +491,7 @@ export async function runChannelCredentialsCli(argv = process.argv.slice(2), dep
 const isDirectEntry = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isDirectEntry) {
   runChannelCredentialsCli().then(
-    (code) => {
-      process.exitCode = code
-    },
-    () => {
-      process.stderr.write('Error: unexpected failure\n')
-      process.exitCode = 1
-    },
+    (code) => { process.exitCode = code },
+    () => { process.stderr.write('Error: unexpected failure\n'); process.exitCode = 1 },
   )
 }

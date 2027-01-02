@@ -121,7 +121,7 @@ describe('tests/smoke/channel-credentials.mjs owner-run credential CLI', () => {
     expect(tgOut.read()).toContain('QA Group (id: -100999888)')
     expect(tgOut.read()).toContain('Alice QA (id: 10001)')
     expect(tgOut.read()).not.toContain('Bot (id: 777001)')
-    expect(tgOut.read()).toContain('saved telegram: fields botToken=[REDACTED], botId=[REDACTED], groupChatId=[REDACTED], expectedHumanUserId=[REDACTED]')
+    expect(tgOut.read()).toContain('saved telegram (group): fields botToken=[REDACTED], botId=[REDACTED], groupChatId=[REDACTED], expectedHumanUserId=[REDACTED]')
     assertNoSecretLeaks(tgOut.read() + tgErr.read(), allSecrets)
 
     // 2. Discord: validates GET /users/@me and checks appId matches, merging without clobbering telegram
@@ -148,7 +148,7 @@ describe('tests/smoke/channel-credentials.mjs owner-run credential CLI', () => {
     })
     expect(dcCode).toBe(0)
     expect(dcErr.read()).toBe('')
-    expect(dcOut.read()).toContain('saved discord: fields botToken=[REDACTED], appId=[REDACTED], channelId=[REDACTED], expectedHumanUserId=[REDACTED]')
+    expect(dcOut.read()).toContain('saved discord (group): fields botToken=[REDACTED], appId=[REDACTED], channelId=[REDACTED], expectedHumanUserId=[REDACTED]')
     assertNoSecretLeaks(dcOut.read() + dcErr.read(), allSecrets)
 
     // 3. Feishu: validates via tenant_access_token, merging without clobbering telegram/discord
@@ -176,7 +176,7 @@ describe('tests/smoke/channel-credentials.mjs owner-run credential CLI', () => {
     })
     expect(fsCode).toBe(0)
     expect(fsErr.read()).toBe('')
-    expect(fsOut.read()).toContain('saved feishu: fields domain=[REDACTED], appId=[REDACTED], appSecret=[REDACTED], groupChatId=[REDACTED], expectedHumanOpenId=[REDACTED]')
+    expect(fsOut.read()).toContain('saved feishu (group): fields domain=[REDACTED], appId=[REDACTED], appSecret=[REDACTED], groupChatId=[REDACTED], expectedHumanOpenId=[REDACTED]')
     assertNoSecretLeaks(fsOut.read() + fsErr.read(), allSecrets)
 
     // Verify modes (0700 dir, 0600 file), zero leftover temp files, and untouched sibling DSH credential file
@@ -222,13 +222,95 @@ describe('tests/smoke/channel-credentials.mjs owner-run credential CLI', () => {
       stderr: checkErr.stream,
     })
     expect(checkCode).toBe(0)
-    expect(checkOut.read()).toContain('telegram: complete')
-    expect(checkOut.read()).toContain('discord: complete')
-    expect(checkOut.read()).toContain('feishu: complete')
+    expect(checkOut.read()).toContain('telegram: complete (group)')
+    expect(checkOut.read()).toContain('discord: complete (group)')
+    expect(checkOut.read()).toContain('feishu: complete (group)')
     for (const forbidden of ['777001', '-100999888', '10001', '120000000000000001', 'cli_smokeA', 'oc_smoke_group_01', 'ou_smokehuman_001']) {
       expect(checkOut.read()).not.toContain(forbidden)
     }
     assertNoSecretLeaks(checkOut.read() + checkErr.read(), allSecrets)
+  })
+
+  it('supports DM-only sections (no groupChatId/channelId), round-trips through loadProfileChannelCredentials, and reports dm mode in --check without leaking values', async () => {
+    const dshHome = makeTempDir('conductable-cred-dm-')
+    const tgToken = `123456:TG_DM_${randomBytes(8).toString('hex')}`
+    const dcToken = `DC_DM_${randomBytes(10).toString('hex')}`
+    const fsSecret = `FS_DM_${randomBytes(10).toString('hex')}`
+    const fsTenant = `t-dm_${randomBytes(10).toString('hex')}`
+    const allSecrets = [
+      { label: 'tgToken', value: tgToken },
+      { label: 'dcToken', value: dcToken },
+      { label: 'fsSecret', value: fsSecret },
+      { label: 'fsTenant', value: fsTenant },
+    ]
+
+    const tgOut = makeBufferStream()
+    const tgCode = await runChannelCredentialsCli(['telegram', '--dsh-home', dshHome], {
+      stdin: { isTTY: true },
+      stdout: tgOut.stream,
+      stderr: makeBufferStream().stream,
+      promptSecret: async () => tgToken,
+      promptVisible: async (label: string, def?: string) => (label.includes('groupChatId') ? '' : def || '10001'),
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.endsWith('/getMe')) return new Response(JSON.stringify({ ok: true, result: { id: 777001 } }), { status: 200 })
+        return new Response(JSON.stringify({ ok: true, result: [{ update_id: 1, message: { chat: { id: 10001, type: 'private' }, from: { id: 10001, is_bot: false, first_name: 'Alice' } } }] }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    expect(tgCode).toBe(0)
+    expect(tgOut.read()).toContain('saved telegram (dm):')
+
+    const dcOut = makeBufferStream()
+    const dcCode = await runChannelCredentialsCli(['discord', '--dsh-home', dshHome], {
+      stdin: { isTTY: true },
+      stdout: dcOut.stream,
+      stderr: makeBufferStream().stream,
+      promptSecret: async () => dcToken,
+      promptVisible: async (label: string, def?: string) => {
+        if (label.includes('appId')) return def || '120000000000000001'
+        if (label.includes('channelId')) return ''
+        return '980000000000000002'
+      },
+      fetchImpl: (async () => new Response(JSON.stringify({ id: '120000000000000001', bot: true }), { status: 200 })) as unknown as typeof fetch,
+    })
+    expect(dcCode).toBe(0)
+    expect(dcOut.read()).toContain('saved discord (dm):')
+
+    const fsOut = makeBufferStream()
+    const fsCode = await runChannelCredentialsCli(['feishu', '--dsh-home', dshHome], {
+      stdin: { isTTY: true },
+      stdout: fsOut.stream,
+      stderr: makeBufferStream().stream,
+      promptSecret: async () => fsSecret,
+      promptVisible: async (label: string, def?: string) => {
+        if (label.includes('domain')) return def || 'feishu'
+        if (label.includes('appId')) return 'cli_smokeA'
+        if (label.includes('groupChatId')) return ''
+        return 'ou_smokehuman_001'
+      },
+      fetchImpl: (async () => new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })) as unknown as typeof fetch,
+    })
+    expect(fsCode).toBe(0)
+    expect(fsOut.read()).toContain('saved feishu (dm):')
+
+    const loaded = loadProfileChannelCredentials({ dshHome, profileName: 'web' })
+    expect(loaded.ok).toBe(true)
+    expect(loaded.modes).toEqual({ telegram: 'dm', discord: 'dm', feishu: 'dm' })
+    expect(loaded.telegram).toEqual({ botToken: tgToken, botId: '777001', expectedHumanUserId: '10001' })
+    expect(loaded.discord).toEqual({ botToken: dcToken, appId: '120000000000000001', expectedHumanUserId: '980000000000000002' })
+    expect(loaded.feishu).toEqual({ domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, expectedHumanOpenId: 'ou_smokehuman_001' })
+
+    const checkOut = makeBufferStream()
+    const checkCode = await runChannelCredentialsCli(['--check', '--dsh-home', dshHome], {
+      stdin: { isTTY: false },
+      stdout: checkOut.stream,
+      stderr: makeBufferStream().stream,
+    })
+    expect(checkCode).toBe(0)
+    expect(checkOut.read()).toContain('telegram: complete (dm)')
+    expect(checkOut.read()).toContain('discord: complete (dm)')
+    expect(checkOut.read()).toContain('feishu: complete (dm)')
+    assertNoSecretLeaks(tgOut.read() + dcOut.read() + fsOut.read() + checkOut.read(), allSecrets)
   })
 
   it('refuses non-TTY stdin (both unit and piped subprocess), unknown secret flags, and symlink targets without network calls', async () => {
