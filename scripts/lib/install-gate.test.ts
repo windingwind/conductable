@@ -20,6 +20,7 @@ import {
   formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  prepareMessagingV3ForMigration,
   readCrossHostActivationProbeReport,
   readInstallStoreProbeReport,
   readIsolatedFile,
@@ -30,6 +31,8 @@ import {
   snapshotProfileState,
   verifyEffectiveIsolation,
   verifyInstalledPluginIds,
+  verifyMessagingMigrationAndBackup,
+  verifyMessagingMigrationIdempotentReopen,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
   writeCrossHostActivationProbeOverlay,
@@ -657,22 +660,41 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       reason: 'missing-report',
     })
 
-    // Seed report: stale nonce rejected, valid seed accepted
-    writeFileSync(reportPath, JSON.stringify({ nonce: 'old', mode: 'seed', ok: true, bindingEpoch: 1, messageId: 'm1', sessionId: 's1' }))
+    // Seed report: stale nonce & missing volatile/task/decision rejected, complete seed accepted
+    const fullSeed = {
+      nonce: 'n1',
+      mode: 'seed',
+      ok: true,
+      bindingEpoch: 1,
+      messageId: 'm1',
+      sessionId: 's1',
+      taskId: 't1',
+      decisionId: 'd1',
+      volatileApproval: { nativeRequestId: 'nr1', actionDigest: 'sha256:abc', generation: 1 },
+    }
+    writeFileSync(reportPath, JSON.stringify({ ...fullSeed, nonce: 'old' }))
     expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toMatchObject({
       ok: false,
       reason: 'stale-nonce',
     })
-    writeFileSync(reportPath, JSON.stringify({ nonce: 'n1', mode: 'seed', ok: true, bindingEpoch: 1, messageId: 'm1', sessionId: 's1' }))
+    writeFileSync(reportPath, JSON.stringify({ ...fullSeed, volatileApproval: null }))
+    expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toMatchObject({
+      ok: false,
+      reason: 'seed-incomplete',
+    })
+    writeFileSync(reportPath, JSON.stringify(fullSeed))
     expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'seed', workDir })).toEqual({
       ok: true,
       reason: 'ok',
       bindingEpoch: 1,
       messageId: 'm1',
       sessionId: 's1',
+      taskId: 't1',
+      decisionId: 'd1',
+      volatileApproval: { nativeRequestId: 'nr1', actionDigest: 'sha256:abc', generation: 1 },
     })
 
-    // Verify report: mode mismatch & single-field failures rejected (lost grant, changed text, demoted ownership); all-true accepted
+    // Verify report: mode mismatch & single-field failures rejected (lost grant, changed text, demoted ownership, resurrected volatile, accepted stale replay, missing task/decision); all-true accepted
     expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n1', expectedMode: 'verify', workDir })).toMatchObject({
       ok: false,
       reason: 'mode-mismatch',
@@ -690,8 +712,22 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       messageTextMatched: true,
       sessionFound: true,
       sessionOwnershipManaged: true,
+      volatileNotResurrected: true,
+      staleReplayRefused: true,
+      taskFound: true,
+      decisionFound: true,
     }
-    for (const field of ['scopeFound', 'grantFound', 'messageEpochMatched', 'messageTextMatched', 'sessionOwnershipManaged'] as const) {
+    for (const field of [
+      'scopeFound',
+      'grantFound',
+      'messageEpochMatched',
+      'messageTextMatched',
+      'sessionOwnershipManaged',
+      'volatileNotResurrected',
+      'staleReplayRefused',
+      'taskFound',
+      'decisionFound',
+    ] as const) {
       writeFileSync(reportPath, JSON.stringify({ ...validVerify, [field]: false }))
       expect(readInstallStoreProbeReport({ reportPath, expectedNonce: 'n2', expectedMode: 'verify', workDir }), field).toMatchObject({
         ok: false,
@@ -711,10 +747,14 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       messageTextMatched: true,
       sessionFound: true,
       sessionOwnershipManaged: true,
+      volatileNotResurrected: true,
+      staleReplayRefused: true,
+      taskFound: true,
+      decisionFound: true,
     })
   })
 
-  it('generated store-probe apply() rejects mutated message.fromBindingEpoch and appended message content parts', async () => {
+  it('generated store-probe apply() rejects mutated message.fromBindingEpoch, appended content, accepted stale replay, and missing/mutated task or decision', async () => {
     const workDir = makeTempDir('install-store-overlay-exec-')
     const dshHome = join(workDir, 'dsh-home')
     mkdirSync(dshHome, { recursive: true })
@@ -725,7 +765,13 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
 
     const runOverlay = async (
       name: string,
-      opts: { fromBindingEpoch: number; content: readonly Record<string, unknown>[] },
+      opts: {
+        fromBindingEpoch?: number
+        content?: readonly Record<string, unknown>[]
+        replayOk?: boolean
+        taskTitle?: string
+        decisionDigest?: string
+      } = {},
     ) => {
       const reportPath = join(workDir, `report-${name}.json`)
       const nonce = `nonce-${name}`
@@ -758,8 +804,8 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
                   message: {
                     id: 'msg-1',
                     from: 'p_install_lead',
-                    fromBindingEpoch: opts.fromBindingEpoch,
-                    content: opts.content,
+                    fromBindingEpoch: opts.fromBindingEpoch ?? 1,
+                    content: opts.content ?? [{ kind: 'text', text: 'install-01 durable across upgrade' }],
                   },
                 },
               ],
@@ -770,6 +816,43 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
           query: async (q: string) => {
             if (q === 'capabilities') return { ok: true, value: {} }
             if (q === 'get') return { ok: true, value: { ref: { id: 'sess-1' }, ownership: 'managed', pendingRequests: [] } }
+            return { ok: false, error: { code: 'INVALID' } }
+          },
+          command: async (cmd: string) => {
+            if (cmd === 'resolveRequest') {
+              return opts.replayOk
+                ? { ok: true, value: { state: 'completed' } }
+                : { ok: false, error: { code: 'EXPIRED', message: 'stale' } }
+            }
+            return { ok: false, error: { code: 'INVALID' } }
+          },
+        },
+        coordination: {
+          query: async (q: string) => {
+            if (q === 'getTask') {
+              return {
+                ok: true,
+                value: {
+                  id: 'task-1',
+                  scopeId: 's_install_proj',
+                  title: opts.taskTitle ?? 'INSTALL-01 Seeded Task',
+                  goal: 'Survive upgrade and rollback',
+                },
+              }
+            }
+            if (q === 'getDecision') {
+              return {
+                ok: true,
+                value: {
+                  id: 'dec-1',
+                  scopeId: 's_install_proj',
+                  nativeRequestId: 'nr-1',
+                  actionDigest: opts.decisionDigest ?? 'sha256:abc',
+                  sessionGeneration: 1,
+                  target: { id: 'sess-1' },
+                },
+              }
+            }
             return { ok: false, error: { code: 'INVALID' } }
           },
         },
@@ -795,6 +878,9 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
           bindingEpoch: 1,
           messageId: 'msg-1',
           sessionId: 'sess-1',
+          taskId: 'task-1',
+          decisionId: 'dec-1',
+          volatileApproval: { nativeRequestId: 'nr-1', actionDigest: 'sha256:abc', generation: 1 },
         })
         await mod.apply(fakeCtx)
       } finally {
@@ -810,21 +896,13 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       return readInstallStoreProbeReport({ reportPath, expectedNonce: nonce, expectedMode: 'verify', workDir })
     }
 
-    const okRes = await runOverlay('exact', {
-      fromBindingEpoch: 1,
-      content: [{ kind: 'text', text: 'install-01 durable across upgrade' }],
-    })
-    expect(okRes.ok).toBe(true)
+    expect((await runOverlay('exact')).ok).toBe(true)
 
-    const badEpoch = await runOverlay('bad-epoch', {
-      fromBindingEpoch: 2,
-      content: [{ kind: 'text', text: 'install-01 durable across upgrade' }],
-    })
+    const badEpoch = await runOverlay('bad-epoch', { fromBindingEpoch: 2 })
     expect(badEpoch.ok).toBe(false)
     expect(badEpoch.messageEpochMatched).toBe(false)
 
     const appendedContent = await runOverlay('appended-content', {
-      fromBindingEpoch: 1,
       content: [
         { kind: 'text', text: 'install-01 durable across upgrade' },
         { kind: 'text', text: 'extra-tampered-part' },
@@ -832,6 +910,93 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
     })
     expect(appendedContent.ok).toBe(false)
     expect(appendedContent.messageTextMatched).toBe(false)
+
+    const acceptedReplay = await runOverlay('accepted-replay', { replayOk: true })
+    expect(acceptedReplay.ok).toBe(false)
+    expect(acceptedReplay.staleReplayRefused).toBe(false)
+
+    const badTask = await runOverlay('bad-task', { taskTitle: 'Corrupted Task' })
+    expect(badTask.ok).toBe(false)
+    expect(badTask.taskFound).toBe(false)
+
+    const badDecision = await runOverlay('bad-decision', { decisionDigest: 'sha256:tampered' })
+    expect(badDecision.ok).toBe(false)
+    expect(badDecision.decisionFound).toBe(false)
+  })
+
+  it('prepares v3 messaging DB, verifies v3->v4 migration + backup integrity, and rejects missing or duplicate backups', () => {
+    const workDir = makeTempDir('install-msg-mig-')
+    const dbDir = join(workDir, 'conductable-messaging')
+    mkdirSync(dbDir, { recursive: true })
+    const dbPath = join(dbDir, 'messaging.sqlite')
+
+    // Create a minimal v4-shaped messaging DB with a seeded message
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE messages (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE deliveries (id TEXT PRIMARY KEY, wake_requested INTEGER NOT NULL DEFAULT 0, wake_batch_id TEXT);
+      CREATE TABLE wakeup_events (id TEXT PRIMARY KEY, batch_id TEXT);
+      CREATE UNIQUE INDEX idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL;
+      INSERT INTO messages (id, body) VALUES ('m-seed-1', 'hello');
+      PRAGMA user_version = 4;
+    `)
+    db.close()
+
+    const prep = prepareMessagingV3ForMigration({ messagingDbPath: dbPath, workDir })
+    expect(prep.fromVersion).toBe(3)
+
+    // Negative control: before migration, verifyMessagingMigrationAndBackup rejects unmigrated v3 DB
+    expect(
+      verifyMessagingMigrationAndBackup({
+        messagingDbPath: dbPath,
+        existingBackups: prep.existingBackups,
+        expectedMessageId: 'm-seed-1',
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'not-migrated-to-v4' })
+
+    // Simulate pre-migration v3 backup creation and v3 -> v4 upgrade
+    const bakName = 'messaging.sqlite.v3-test.bak'
+    const bakPath = join(dbDir, bakName)
+    const bakDb = new DatabaseSync(bakPath)
+    bakDb.exec("CREATE TABLE messages (id TEXT PRIMARY KEY, body TEXT NOT NULL); INSERT INTO messages VALUES ('m-seed-1', 'hello'); PRAGMA user_version = 3;")
+    bakDb.close()
+    const migDb = new DatabaseSync(dbPath)
+    migDb.exec('ALTER TABLE deliveries ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0; ALTER TABLE deliveries ADD COLUMN wake_batch_id TEXT; PRAGMA user_version = 4;')
+    migDb.close()
+
+    const verified = verifyMessagingMigrationAndBackup({
+      messagingDbPath: dbPath,
+      existingBackups: prep.existingBackups,
+      expectedMessageId: 'm-seed-1',
+      workDir,
+    })
+    expect(verified).toMatchObject({
+      ok: true,
+      liveSchemaVersion: 4,
+      backupFile: bakName,
+      backupSchemaVersion: 3,
+      backupIntegrityOk: true,
+      backupContainsSeededMessage: true,
+    })
+
+    // Idempotent reopen: passes with no new backups, fails if a duplicate v3 backup appears
+    expect(
+      verifyMessagingMigrationIdempotentReopen({
+        messagingDbPath: dbPath,
+        knownBackups: verified.allBackups!,
+        workDir,
+      }),
+    ).toMatchObject({ ok: true, liveSchemaVersion: 4, extraBackups: [] })
+
+    writeFileSync(join(dbDir, 'messaging.sqlite.v3-dup.bak'), 'dup')
+    expect(
+      verifyMessagingMigrationIdempotentReopen({
+        messagingDbPath: dbPath,
+        knownBackups: verified.allBackups!,
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'duplicate-backup-created' })
   })
 
   it('checkpoints committed WAL-only SQLite rows before snapshot so restore never silently drops WAL data', () => {

@@ -393,8 +393,11 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
   const homePatchPath = join(dshHome, 'cordis.patch.yml')
   const probeSource = [
     'import { writeFileSync } from "node:fs";',
+    'import { createRequire } from "node:module";',
+    'import { join } from "node:path";',
+    'import { pathToFileURL } from "node:url";',
     'export const name = "conductable-install-store-probe";',
-    'export const inject = ["conductableAccessV1", "conductableSessionV1", "conductableOrganizationV1", "conductableMessagingV1", "agents", "sessions", "sessionPersistence"];',
+    'export const inject = ["conductableAccessV1", "conductableSessionV1", "conductableOrganizationV1", "conductableMessagingV1", "conductableCoordinationV1", "agents", "sessions", "sessionPersistence"];',
     'const INGRESS_ID = "install-01-store-probe:ingress";',
     'function unwrap(res, label) {',
     '  if (!res || res.ok !== true) throw new Error(`${label}:${res?.error?.code ?? "ERR"}`);',
@@ -465,8 +468,82 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '          providerInstanceId: "dsh:local",',
     '          title: "INSTALL-01 Seeded Session",',
     '        }), "session-create");',
-    '        const sessionId = created?.created?.sessionRef?.id ?? null;',
-    '        writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: Boolean(binding.epoch && messageId && sessionId), bindingEpoch: binding.epoch, messageId, sessionId })}\\n`, "utf8");',
+    '        const sessionRef = created?.created?.sessionRef ?? null;',
+    '        const sessionId = sessionRef?.id ?? null;',
+    '        const nativeId = sessionRef?.nativeId ?? null;',
+    '        if (!sessionRef || !sessionId || !nativeId) throw new Error("session-create-missing-ref");',
+    '        const liveAgent = ctx.agents.get(nativeId);',
+    '        if (!liveAgent) throw new Error("live-agent-missing");',
+    '        void Promise.resolve(ctx.waterfall("approval/request", {',
+    '          agent: liveAgent,',
+    '          toolName: "install_01_volatile_tool",',
+    '          callId: "install-01-vol-call-1",',
+    '          arguments: { cmd: "echo install-01-volatile" },',
+    '          reason: "INSTALL-01 pre-upgrade volatile approval",',
+    '        }, () => "rejected")).catch(() => {});',
+    '        let volatileApproval = null;',
+    '        const volDeadline = Date.now() + 5_000;',
+    '        while (Date.now() < volDeadline) {',
+    '          const snap = unwrap(await owner.session.query("get", { sessionId }), "query-volatile-snap");',
+    '          const pending = Array.isArray(snap.pendingRequests) ? snap.pendingRequests.find((r) => r.status === "pending" && r.kind === "approval") : null;',
+    '          if (pending) {',
+    '            volatileApproval = { nativeRequestId: pending.nativeRequestId, actionDigest: pending.actionDigest, generation: pending.generation };',
+    '            break;',
+    '          }',
+    '          await new Promise((r) => setTimeout(r, 50));',
+    '        }',
+    '        if (!volatileApproval) throw new Error("volatile-approval-not-observed");',
+    '        const createdTask = unwrap(await owner.coordination.command("createTask", {',
+    '          requestId: "install-01-task-1",',
+    '          scopeId: "s_install_proj",',
+    '          title: "INSTALL-01 Seeded Task",',
+    '          goal: "Survive upgrade and rollback",',
+    '          mode: "exclusive",',
+    '          completionCriteria: { summary: "Done", requiresReviewer: false },',
+    '        }), "task-create");',
+    '        const taskId = createdTask?.data?.id ?? null;',
+    '        if (!taskId) throw new Error("task-create-missing-id");',
+    '        const profileDirEnv = process.env.CONDUCTABLE_INSTALL_STORE_PROFILE_DIR ?? "";',
+    '        const decisionDbPath = process.env.CONDUCTABLE_INSTALL_STORE_DECISION_DB ?? "";',
+    '        if (!profileDirEnv || !decisionDbPath) throw new Error("missing-decision-seed-paths");',
+    '        const bundleReq = createRequire(join(profileDirEnv, "node_modules", "@conductable", "bundle", "package.json"));',
+    '        const coordEntry = bundleReq.resolve("@conductable/coordination");',
+    '        const coordMod = await import(pathToFileURL(coordEntry).href);',
+    '        const decRepo = new coordMod.SqliteDecisionRepository({ dbPath: decisionDbPath });',
+    '        const decService = coordMod.createDecisionService({',
+    '          repository: decRepo,',
+    '          verifyNativeRequest: async () => ({ ok: true, value: undefined }),',
+    '        });',
+    '        let decisionId = null;',
+    '        try {',
+    '          decService.registerPolicy({',
+    '            id: "install-01-policy",',
+    '            evaluate: () => ({ route: [{ stageIndex: 0, approverId: "owner", kind: "human" }], reason: "install-01 seed" }),',
+    '          });',
+    '          const decView = decService.openView({',
+    '            namespace: "install-01-seed",',
+    '            principalId: "owner",',
+    '            subject: { kind: "localOwner" },',
+    '            check: () => ({ ok: true, value: undefined }),',
+    '            authorize: async () => ({ ok: true, value: undefined }),',
+    '            onInvalidated: () => () => {},',
+    '          });',
+    '          const decRes = unwrap(await decView.command("requestDecision", {',
+    '            requestId: "install-01-dec-1",',
+    '            scopeId: "s_install_proj",',
+    '            target: sessionRef,',
+    '            nativeRequestId: volatileApproval.nativeRequestId,',
+    '            actionDigest: volatileApproval.actionDigest,',
+    '            sessionGeneration: volatileApproval.generation,',
+    '            expiresAt: "2099-01-01T00:00:00.000Z",',
+    '          }), "decision-create");',
+    '          decisionId = decRes?.decision?.id ?? null;',
+    '        } finally {',
+    '          decService.dispose();',
+    '          decRepo.close();',
+    '        }',
+    '        if (!decisionId) throw new Error("decision-create-missing-id");',
+    '        writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: Boolean(binding.epoch && messageId && sessionId && volatileApproval && taskId && decisionId), bindingEpoch: binding.epoch, messageId, sessionId, volatileApproval, taskId, decisionId })}\\n`, "utf8");',
     '        return;',
     '      }',
     '      const expected = JSON.parse(process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED ?? "{}");',
@@ -505,8 +582,23 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '      const matchedSession = unwrap(await owner.session.query("get", { sessionId: expected.sessionId }), "query-session-get");',
     '      const sessionFound = Boolean(matchedSession && matchedSession.ref?.id === expected.sessionId);',
     '      const sessionOwnershipManaged = Boolean(matchedSession && matchedSession.ownership === "managed");',
-    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageEpochMatched && messageTextMatched && sessionFound && sessionOwnershipManaged;',
-    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageEpochMatched, messageTextMatched, sessionFound, sessionOwnershipManaged })}\\n`, "utf8");',
+    '      const volatileNotResurrected = Boolean(Array.isArray(matchedSession?.pendingRequests) && matchedSession.pendingRequests.length === 0);',
+    '      const vol = expected.volatileApproval ?? {};',
+    '      const replayRes = await owner.session.command("resolveRequest", {',
+    '        requestId: `install-01-stale-replay-${nonce}`,',
+    '        sessionId: expected.sessionId,',
+    '        nativeRequestId: vol.nativeRequestId,',
+    '        actionDigest: vol.actionDigest,',
+    '        generation: vol.generation,',
+    '        decision: { action: "approve", reason: "stale pre-upgrade replay attempt" },',
+    '      });',
+    '      const staleReplayRefused = Boolean(replayRes && replayRes.ok === false && (replayRes.error?.code === "EXPIRED" || replayRes.error?.code === "NOT_FOUND"));',
+    '      const matchedTask = unwrap(await owner.coordination.query("getTask", { taskId: expected.taskId }), "query-task");',
+    '      const taskFound = Boolean(matchedTask && matchedTask.id === expected.taskId && matchedTask.title === "INSTALL-01 Seeded Task" && matchedTask.goal === "Survive upgrade and rollback" && matchedTask.scopeId === "s_install_proj");',
+    '      const matchedDecision = unwrap(await owner.coordination.query("getDecision", { decisionId: expected.decisionId }), "query-decision");',
+    '      const decisionFound = Boolean(matchedDecision && matchedDecision.id === expected.decisionId && matchedDecision.scopeId === "s_install_proj" && matchedDecision.nativeRequestId === vol.nativeRequestId && matchedDecision.actionDigest === vol.actionDigest && matchedDecision.sessionGeneration === vol.generation && matchedDecision.target?.id === expected.sessionId);',
+    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageEpochMatched && messageTextMatched && sessionFound && sessionOwnershipManaged && volatileNotResurrected && staleReplayRefused && taskFound && decisionFound;',
+    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageEpochMatched, messageTextMatched, sessionFound, sessionOwnershipManaged, volatileNotResurrected, staleReplayRefused, taskFound, decisionFound })}\\n`, "utf8");',
     '    } catch (err) {',
     '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: false, error: err instanceof Error ? err.message : String(err) })}\\n`, "utf8");',
     '    }',
@@ -539,10 +631,31 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     const bindingEpoch = typeof raw?.bindingEpoch === 'number' ? raw.bindingEpoch : null
     const messageId = typeof raw?.messageId === 'string' && raw.messageId.length > 0 ? raw.messageId : null
     const sessionId = typeof raw?.sessionId === 'string' && raw.sessionId.length > 0 ? raw.sessionId : null
-    if (raw?.ok !== true || bindingEpoch === null || !messageId || !sessionId) {
-      return { ok: false, reason: raw?.error ?? 'seed-incomplete', bindingEpoch, messageId, sessionId }
+    const taskId = typeof raw?.taskId === 'string' && raw.taskId.length > 0 ? raw.taskId : null
+    const decisionId = typeof raw?.decisionId === 'string' && raw.decisionId.length > 0 ? raw.decisionId : null
+    const vol = raw?.volatileApproval
+    const volatileApproval =
+      vol &&
+      typeof vol.nativeRequestId === 'string' &&
+      vol.nativeRequestId.length > 0 &&
+      typeof vol.actionDigest === 'string' &&
+      vol.actionDigest.length > 0 &&
+      typeof vol.generation === 'number'
+        ? { nativeRequestId: vol.nativeRequestId, actionDigest: vol.actionDigest, generation: vol.generation }
+        : null
+    if (raw?.ok !== true || bindingEpoch === null || !messageId || !sessionId || !taskId || !decisionId || !volatileApproval) {
+      return {
+        ok: false,
+        reason: raw?.error ?? 'seed-incomplete',
+        bindingEpoch,
+        messageId,
+        sessionId,
+        taskId,
+        decisionId,
+        volatileApproval,
+      }
     }
-    return { ok: true, reason: 'ok', bindingEpoch, messageId, sessionId }
+    return { ok: true, reason: 'ok', bindingEpoch, messageId, sessionId, taskId, decisionId, volatileApproval }
   }
   const ok =
     raw?.ok === true &&
@@ -554,7 +667,11 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     raw?.messageEpochMatched === true &&
     raw?.messageTextMatched === true &&
     raw?.sessionFound === true &&
-    raw?.sessionOwnershipManaged === true
+    raw?.sessionOwnershipManaged === true &&
+    raw?.volatileNotResurrected === true &&
+    raw?.staleReplayRefused === true &&
+    raw?.taskFound === true &&
+    raw?.decisionFound === true
   return {
     ok,
     reason: ok ? 'ok' : (raw?.error ?? 'verify-mismatch'),
@@ -567,6 +684,155 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     messageTextMatched: raw?.messageTextMatched === true,
     sessionFound: raw?.sessionFound === true,
     sessionOwnershipManaged: raw?.sessionOwnershipManaged === true,
+    volatileNotResurrected: raw?.volatileNotResurrected === true,
+    staleReplayRefused: raw?.staleReplayRefused === true,
+    taskFound: raw?.taskFound === true,
+    decisionFound: raw?.decisionFound === true,
+  }
+}
+
+/**
+ * Prepares a quiescent, WAL-checkpointed `messaging.sqlite` at schema `v3` (reverting only the v4
+ * column/index additions while preserving all seeded rows) so the next host boot exercises real
+ * `@conductable/messaging` `v3 -> v4` migration and `createVerifiedMessagingBackup` (ADR-0014 §3).
+ * @param {{ messagingDbPath: string, workDir?: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function prepareMessagingV3ForMigration({ messagingDbPath, workDir }, deps = {}) {
+  if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
+  if (!existsSync(messagingDbPath)) {
+    throw new Error('Cannot prepare v3 messaging migration: messaging.sqlite missing')
+  }
+  checkpointSqliteBeforeCopy(messagingDbPath)
+  const dbDir = dirname(messagingDbPath)
+  const existingBackups = readdirSync(dbDir)
+    .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak'))
+    .toSorted()
+  const db = new DatabaseSync(messagingDbPath)
+  try {
+    const ver = db.prepare('PRAGMA user_version').get()
+    if (!ver || ver.user_version !== 4) {
+      throw new Error(`Expected messaging.sqlite at schema v4 before v3 preparation, got ${ver?.user_version}`)
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec('DROP INDEX IF EXISTS idx_wakeup_batch_id')
+      db.exec('ALTER TABLE deliveries DROP COLUMN wake_requested')
+      db.exec('ALTER TABLE deliveries DROP COLUMN wake_batch_id')
+      db.exec('ALTER TABLE wakeup_events DROP COLUMN batch_id')
+      db.exec('PRAGMA user_version = 3')
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+  } finally {
+    db.close()
+  }
+  return { fromVersion: 3, existingBackups }
+}
+
+/**
+ * Verifies that real `@conductable/messaging` migrated `messaging.sqlite` from v3 to v4 during
+ * upgrade boot, created a valid pre-migration `messaging.sqlite.v3-*.bak` backup (integrity_check
+ * ok, `user_version = 3`, containing the seeded message), and preserved all v4 schema columns.
+ * @param {{ messagingDbPath: string, existingBackups: readonly string[], expectedMessageId: string, workDir?: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function verifyMessagingMigrationAndBackup(
+  { messagingDbPath, existingBackups, expectedMessageId, workDir },
+  deps = {},
+) {
+  if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
+  if (!existsSync(messagingDbPath)) {
+    return { ok: false, reason: 'missing-live-db', liveSchemaVersion: null, backupFile: null }
+  }
+  let liveSchemaVersion = null
+  let hasV4Cols = false
+  const liveDb = new DatabaseSync(messagingDbPath, { readOnly: true })
+  try {
+    const ver = liveDb.prepare('PRAGMA user_version').get()
+    liveSchemaVersion = typeof ver?.user_version === 'number' ? ver.user_version : null
+    const cols = liveDb.prepare('PRAGMA table_info(deliveries)').all()
+    const colNames = new Set(cols.map((c) => c.name))
+    hasV4Cols = colNames.has('wake_requested') && colNames.has('wake_batch_id')
+  } finally {
+    liveDb.close()
+  }
+  if (liveSchemaVersion !== 4 || !hasV4Cols) {
+    return { ok: false, reason: 'not-migrated-to-v4', liveSchemaVersion, backupFile: null }
+  }
+  const dbDir = dirname(messagingDbPath)
+  const known = new Set(existingBackups)
+  const newBackups = readdirSync(dbDir)
+    .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak') && !known.has(f))
+    .toSorted()
+  if (newBackups.length !== 1) {
+    return { ok: false, reason: `expected-1-backup-got-${newBackups.length}`, liveSchemaVersion, backupFile: null }
+  }
+  const backupFile = newBackups[0]
+  if (!backupFile) {
+    return { ok: false, reason: 'missing-backup-file', liveSchemaVersion, backupFile: null }
+  }
+  const backupPath = join(dbDir, backupFile)
+  if (workDir) assertPathContainedIn(backupPath, workDir, 'messaging-pre-migration-backup', deps)
+  let backupIntegrityOk = false
+  let backupSchemaVersion = null
+  let backupContainsSeededMessage = false
+  const bakDb = new DatabaseSync(backupPath, { readOnly: true })
+  try {
+    const integrity = bakDb.prepare('PRAGMA integrity_check').get()
+    backupIntegrityOk = integrity?.integrity_check === 'ok'
+    const bakVer = bakDb.prepare('PRAGMA user_version').get()
+    backupSchemaVersion = typeof bakVer?.user_version === 'number' ? bakVer.user_version : null
+    const row = bakDb.prepare('SELECT id FROM messages WHERE id = ?').get(expectedMessageId)
+    backupContainsSeededMessage = row?.id === expectedMessageId
+  } finally {
+    bakDb.close()
+  }
+  const ok = backupIntegrityOk && backupSchemaVersion === 3 && backupContainsSeededMessage
+  return {
+    ok,
+    reason: ok ? 'ok' : 'invalid-backup',
+    liveSchemaVersion,
+    backupFile,
+    backupSchemaVersion,
+    backupIntegrityOk,
+    backupContainsSeededMessage,
+    allBackups: [...existingBackups, backupFile],
+  }
+}
+
+/**
+ * Verifies idempotent reopen of `messaging.sqlite` at schema v4: `user_version` remains 4 and no
+ * duplicate `.v3-*.bak` backup was written on subsequent host boots (ADR-0014 §3).
+ * @param {{ messagingDbPath: string, knownBackups: readonly string[], workDir?: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function verifyMessagingMigrationIdempotentReopen({ messagingDbPath, knownBackups, workDir }, deps = {}) {
+  if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
+  if (!existsSync(messagingDbPath)) {
+    return { ok: false, reason: 'missing-live-db', liveSchemaVersion: null, extraBackups: [] }
+  }
+  let liveSchemaVersion = null
+  const liveDb = new DatabaseSync(messagingDbPath, { readOnly: true })
+  try {
+    const ver = liveDb.prepare('PRAGMA user_version').get()
+    liveSchemaVersion = typeof ver?.user_version === 'number' ? ver.user_version : null
+  } finally {
+    liveDb.close()
+  }
+  const dbDir = dirname(messagingDbPath)
+  const known = new Set(knownBackups)
+  const extraBackups = readdirSync(dbDir)
+    .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak') && !known.has(f))
+    .toSorted()
+  const ok = liveSchemaVersion === 4 && extraBackups.length === 0
+  return {
+    ok,
+    reason: ok ? 'ok' : liveSchemaVersion !== 4 ? 'schema-version-drift' : 'duplicate-backup-created',
+    liveSchemaVersion,
+    extraBackups,
   }
 }
 
