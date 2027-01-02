@@ -459,7 +459,7 @@ export function apply(ctx) {
         throw new Error('DSH provider.create failed: ' + JSON.stringify(createReceipt))
       }
       sessionRef = createReceipt.data.sessionRef
-      const observedModelId = readLiveModel(sessionRef.nativeId) ?? selectedModelId
+      const observedModelId = readLiveModel(sessionRef.nativeId)
 
       server = createServer(async (req, res) => {
         if (req.headers.authorization !== 'Bearer ' + token) {
@@ -519,9 +519,15 @@ export function apply(ctx) {
           }
           if (req.url === '/snapshot' && req.method === 'GET') {
             const snap = await provider.snapshot(sessionRef)
-            const liveModel = readLiveModel(sessionRef.nativeId) ?? selectedModelId
+            const liveModel = readLiveModel(sessionRef.nativeId)
             res.writeHead(200, { 'content-type': 'application/json' }).end(
-              JSON.stringify({ ok: true, snapshot: snap, observedModelId: liveModel, executed }),
+              JSON.stringify({
+                ok: true,
+                snapshot: snap,
+                observedModelId: liveModel,
+                requestedModelId: selectedModelId,
+                executed,
+              }),
             )
             return
           }
@@ -537,7 +543,13 @@ export function apply(ctx) {
       const addr = server.address()
       writeFileSync(
         readyFile,
-        JSON.stringify({ ok: true, port: addr.port, sessionRef, observedModelId }),
+        JSON.stringify({
+          ok: true,
+          port: addr.port,
+          sessionRef,
+          observedModelId,
+          requestedModelId: selectedModelId,
+        }),
         'utf8',
       )
     } catch (err) {

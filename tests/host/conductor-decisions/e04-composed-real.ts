@@ -858,6 +858,14 @@ export async function runRealComposedE04(
       expectedAccountId: SEC_ACCOUNT_ID,
       channel: tg,
     })
+    const dshPendingSnap = (await (
+      await fetch(`http://127.0.0.1:${dshPort}/snapshot`, {
+        headers: { authorization: `Bearer ${dshToken}` },
+      })
+    ).json()) as { executed?: number }
+    if ((dshPendingSnap.executed ?? 0) !== 0) {
+      throw new Error(`DSH approval tool executed before approval (executed=${dshPendingSnap.executed})`)
+    }
     const dshApproved = unwrapOk(
       await secCoord2.command('respondDecision', {
         requestId: asRequestId('e04-real-dsh-approve'),

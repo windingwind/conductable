@@ -223,6 +223,11 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     process.env['E04_DSH_MODEL_POLL_INTERVAL_MS'] = '1'
 
     let disposer: (() => void) | undefined
+    const disposeCurrent = () => {
+      const fn = disposer
+      disposer = undefined
+      fn?.()
+    }
     const followups: string[] = []
     const createCalls: Array<Record<string, unknown>> = []
     let registeredTool: {
@@ -372,10 +377,54 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       ).json()) as { executed: number }
       expect(snapAfter.executed).toBe(1)
 
+      // Missing-model observation control: when the live agent does not expose a model on
+      // model/options/session, BOTH ready.observedModelId and /snapshot observedModelId MUST be
+      // null (never substituted with selectedModelId).
+      disposeCurrent()
+      const missingObsReadyFile = join(dir, 'ready-missing-obs.json')
+      process.env['E04_DSH_READY_FILE'] = missingObsReadyFile
+      const agentWithoutModel = {
+        ...liveAgent,
+        model: undefined,
+      }
+      const missingObsCtx = {
+        ...fakeCtx,
+        agents: {
+          ...fakeCtx.agents,
+          create: async () => ({ agent: agentWithoutModel, dispose: () => undefined }),
+          get: (id: string) => (id === 'dsh-native-1' ? agentWithoutModel : undefined),
+          list: () => [agentWithoutModel],
+        },
+        on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+          if (ev === 'dispose') disposer = fn as () => void
+          return () => undefined
+        },
+      }
+      mod.apply(missingObsCtx)
+      const missingObsDeadline = Date.now() + 5_000
+      while (!existsSync(missingObsReadyFile) && Date.now() < missingObsDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const missingObsReady = JSON.parse(readFileSync(missingObsReadyFile, 'utf8')) as {
+        ok: boolean
+        port: number
+        observedModelId: string | null
+        requestedModelId?: string | null
+      }
+      expect(missingObsReady.ok).toBe(true)
+      expect(missingObsReady.observedModelId).toBeNull()
+      expect(missingObsReady.requestedModelId).toBe('deepseek-flash')
+      const missingObsSnap = (await (
+        await fetch(`http://127.0.0.1:${missingObsReady.port}/snapshot`, {
+          headers: { authorization: 'Bearer test-tok' },
+        })
+      ).json()) as { observedModelId: string | null; requestedModelId?: string | null }
+      expect(missingObsSnap.observedModelId).toBeNull()
+      expect(missingObsSnap.requestedModelId).toBe('deepseek-flash')
+
       // Offline preflight fail-closed control: when no DSH model is available for deepseek-account,
       // the driver MUST fail before calling agents.create() or running any live turn.
-      disposer?.()
-      disposer = undefined
+      disposeCurrent()
       const noModelReadyFile = join(dir, 'ready-no-model.json')
       process.env['E04_DSH_READY_FILE'] = noModelReadyFile
       let noModelCreateCalls = 0
@@ -407,7 +456,7 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       expect(noModelReady.error).toMatch(/No real DSH model available/i)
       expect(noModelCreateCalls).toBe(0)
     } finally {
-      disposer?.()
+      disposeCurrent()
       if (prevReady === undefined) delete process.env['E04_DSH_READY_FILE']
       else process.env['E04_DSH_READY_FILE'] = prevReady
       if (prevTok === undefined) delete process.env['E04_DSH_TOKEN']
