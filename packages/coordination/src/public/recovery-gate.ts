@@ -20,6 +20,7 @@ import {
 } from '@conductable/api-v1/session'
 import type { RestartReconcileOptions } from '../domain/repository.js'
 import type { CoordinationRuntime } from './service.js'
+import { classifySafeErrorLabel } from './safe-error-label.js'
 
 const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
 const COORDINATION_OWNER_ID = 'conductable-coordination' as const
@@ -64,9 +65,13 @@ export interface CoordinationStage1Registration {
 }
 
 function isGateCancellationError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false
-  const e = err as { code?: unknown; name?: unknown }
-  return e.code === 'UNAVAILABLE' || e.name === 'AbortError'
+  try {
+    if (!err || typeof err !== 'object') return false
+    const e = err as { code?: unknown; name?: unknown }
+    return e.code === 'UNAVAILABLE' || e.name === 'AbortError'
+  } catch {
+    return false
+  }
 }
 
 function safeCompleteOutbox(
@@ -82,7 +87,11 @@ function safeCompleteOutbox(
 }
 
 function warnLog(ctx: Context, message: string): void {
-  ;(ctx as unknown as ContextLoggerLike).logger?.warn?.(message)
+  try {
+    ;(ctx as unknown as ContextLoggerLike).logger?.warn?.(message)
+  } catch {
+    // Isolate throwing logger implementations.
+  }
 }
 
 /**
@@ -150,7 +159,7 @@ export function registerCoordinationStage1Owner(
       if (!earlyHandle || !registeredStage1) return
       try {
         earlyHandle.complete('migration-backup', 'failed', {
-          error: err instanceof Error ? err.name : 'unknown',
+          error: classifySafeErrorLabel(err),
         })
       } catch {
         // Ignore gate errors while propagating the storage failure.
@@ -199,8 +208,12 @@ export function startCoordinationStage5Gate(
   const drainDueWork = async (): Promise<void> => {
     for (let step = 0; step < MAX_DRAIN_PASS_STEPS; step += 1) {
       if (stopped) return
-      const outcome = await runtime.processOutboxOnce()
-      if (outcome === 'idle') return
+      try {
+        const outcome = await runtime.processOutboxOnce()
+        if (outcome === 'idle') return
+      } catch (err) {
+        warnLog(ctx, `conductable-coordination outbox error: ${classifySafeErrorLabel(err)}`)
+      }
     }
   }
 
@@ -210,7 +223,7 @@ export function startCoordinationStage5Gate(
       let idle = false
       for (let step = 0; step < MAX_DRAIN_PASS_STEPS; step += 1) {
         if (stopped) return
-        const outcome = await runtime.processOutboxOnce()
+        const outcome = await runtime.processOutboxOnce({ ignoreBackoff: true })
         if (outcome === 'idle') {
           idle = true
           break
@@ -232,7 +245,7 @@ export function startCoordinationStage5Gate(
       try {
         await drainDueWork()
       } catch (err) {
-        warnLog(ctx, `conductable-coordination outbox error: ${err instanceof Error ? err.name : 'unknown'}`)
+        warnLog(ctx, `conductable-coordination outbox error: ${classifySafeErrorLabel(err)}`)
       } finally {
         if (draining === run) draining = undefined
       }
@@ -267,7 +280,7 @@ export function startCoordinationStage5Gate(
         if (!stopped) {
           warnLog(
             ctx,
-            `conductable-coordination hot-reload reconcile aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+            `conductable-coordination hot-reload reconcile aborted: ${classifySafeErrorLabel(err)}`,
           )
         }
       } finally {
@@ -305,7 +318,7 @@ export function startCoordinationStage5Gate(
           } else {
             warnLog(
               ctx,
-              `conductable-coordination failed closed: could not register Stage 5 owner (${err instanceof Error ? err.name : 'unknown'})`,
+              `conductable-coordination failed closed: could not register Stage 5 owner (${classifySafeErrorLabel(err)})`,
             )
           }
         }
@@ -330,7 +343,7 @@ export function startCoordinationStage5Gate(
               if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
                 warnLog(
                   ctx,
-                  `conductable-coordination Stage 4 wait aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                  `conductable-coordination Stage 4 wait aborted: ${classifySafeErrorLabel(err)}`,
                 )
               }
               return
@@ -343,7 +356,7 @@ export function startCoordinationStage5Gate(
               if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
                 warnLog(
                   ctx,
-                  `conductable-coordination Stage 5 start aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                  `conductable-coordination Stage 5 start aborted: ${classifySafeErrorLabel(err)}`,
                 )
               }
               return
@@ -358,11 +371,11 @@ export function startCoordinationStage5Gate(
             } catch (err) {
               if (!stopped && !abortController.signal.aborted) {
                 safeCompleteOutbox(boundReporter, 'failed', {
-                  error: err instanceof Error ? err.name : 'unknown',
+                  error: classifySafeErrorLabel(err),
                 })
                 warnLog(
                   ctx,
-                  `conductable-coordination Stage 5 initial pass failed: ${err instanceof Error ? err.name : 'unknown'}`,
+                  `conductable-coordination Stage 5 initial pass failed: ${classifySafeErrorLabel(err)}`,
                 )
               }
               return
@@ -378,7 +391,7 @@ export function startCoordinationStage5Gate(
               if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
                 warnLog(
                   ctx,
-                  `conductable-coordination Stage 5 readiness wait aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                  `conductable-coordination Stage 5 readiness wait aborted: ${classifySafeErrorLabel(err)}`,
                 )
               }
             }

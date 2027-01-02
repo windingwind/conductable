@@ -41,6 +41,7 @@ import {
 import type { NativeRequestVerifier } from '../domain/decision-service.js'
 import type { CoordinationOutboxRow } from '../domain/repository.js'
 import type { DeliverTaskReportFn, IssueTaskGrantFn, RevokeTaskGrantFn } from './service.js'
+import { classifySafeErrorLabel } from './safe-error-label.js'
 
 /** Native sibling service dependency names tracked by `@conductable/coordination` health status. */
 export type CoordinationDependencyName = 'access' | 'session' | 'organization' | 'messaging'
@@ -135,12 +136,14 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
   let terminalFencePolicy: AuthorityPolicyV1 | undefined
   let disposeFencePolicy: (() => void) | undefined
   let ownerClientPromise: Promise<BoundClientV1 | undefined> | undefined
+  let ownerClientGen = 0
   let ownerSessionUnsub: Disposer | undefined
+  let sessionSubGen = 0
   let lastOutboxError: string | undefined
   let disposed = false
 
   const warn = (message: string): void => {
-    host.logger?.warn?.(message)
+    try { host.logger?.warn?.(message) } catch { /* isolate logger failure */ }
   }
 
   const warnMissingDep = (dep: CoordinationDependencyName, operation: string): void => {
@@ -150,8 +153,13 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
     }
   }
 
-  const resetOwnerClient = (): void => {
+  const resetOwnerClientCache = (): void => {
+    ownerClientGen += 1
     ownerClientPromise = undefined
+  }
+
+  const resetOwnerSessionSubscription = (): void => {
+    sessionSubGen += 1
     if (ownerSessionUnsub) {
       try { ownerSessionUnsub() } catch { /* ignore */ }
       ownerSessionUnsub = undefined
@@ -159,35 +167,39 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
   }
 
   const getOwnerClient = async (): Promise<BoundClientV1 | undefined> => {
-    if (disposed || !accessService || typeof accessService.getOwnerSecret !== 'function') return undefined
-    if (!ownerClientPromise) {
-      const boundAccess = accessService
-      ownerClientPromise = boundAccess
-        .authenticate({ kind: 'localOwner', secret: boundAccess.getOwnerSecret!() })
-        .then((res) => (res.ok ? res.value : undefined))
-        .catch(() => undefined)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (disposed || !accessService || typeof accessService.getOwnerSecret !== 'function') return undefined
+      const gen = ownerClientGen
+      if (!ownerClientPromise) {
+        const boundAccess = accessService
+        ownerClientPromise = boundAccess
+          .authenticate({ kind: 'localOwner', secret: boundAccess.getOwnerSecret!() })
+          .then((res) => (res.ok ? res.value : undefined))
+          .catch(() => undefined)
+      }
+      const pending = ownerClientPromise
+      const client = await pending
+      if (disposed) return undefined
+      if (gen !== ownerClientGen) continue
+      if (!client) {
+        if (ownerClientPromise === pending) ownerClientPromise = undefined
+        return undefined
+      }
+      return client
     }
-    const client = await ownerClientPromise
-    if (!client) {
-      ownerClientPromise = undefined
-      return undefined
-    }
-    return client
+    return undefined
   }
 
   const ensureOwnerSessionSubscription = (): void => {
     if (disposed || ownerSessionUnsub || sessionEventListeners.size === 0 || !sessionService || !accessService) {
       return
     }
+    const subGen = sessionSubGen
     void getOwnerClient().then((owner) => {
-      if (disposed || ownerSessionUnsub || sessionEventListeners.size === 0 || !owner?.session) return
+      if (disposed || subGen !== sessionSubGen || ownerSessionUnsub || sessionEventListeners.size === 0 || !owner?.session) return
       ownerSessionUnsub = owner.session.subscribe({ kinds: ['request.closed'] }, (event) => {
         for (const listener of Array.from(sessionEventListeners)) {
-          try {
-            listener(event)
-          } catch {
-            // Isolate throwing listener.
-          }
+          try { listener(event) } catch { /* isolate throwing listener */ }
         }
       })
     })
@@ -229,58 +241,23 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
 
   watchService<AccessServiceWithSecret>(
     ACCESS_SERVICE_KEY,
-    (svc) => {
-      accessService = svc
-      warnedMissingDeps.delete('access')
-      resetOwnerClient()
-      ensureOwnerSessionSubscription()
-    },
-    () => {
-      accessService = undefined
-      resetOwnerClient()
-    },
+    (svc) => { accessService = svc; warnedMissingDeps.delete('access'); resetOwnerClientCache(); resetOwnerSessionSubscription(); ensureOwnerSessionSubscription() },
+    () => { accessService = undefined; resetOwnerClientCache(); resetOwnerSessionSubscription() },
   )
-
   watchService<SessionServiceWithView>(
     SESSION_SERVICE_KEY,
-    (svc) => {
-      sessionService = svc
-      warnedMissingDeps.delete('session')
-      resetOwnerClient()
-      ensureOwnerSessionSubscription()
-    },
-    () => {
-      sessionService = undefined
-      resetOwnerClient()
-    },
+    (svc) => { sessionService = svc; warnedMissingDeps.delete('session'); resetOwnerClientCache(); resetOwnerSessionSubscription(); ensureOwnerSessionSubscription() },
+    () => { sessionService = undefined; resetOwnerClientCache(); resetOwnerSessionSubscription() },
   )
-
   watchService<OrganizationRegistryV1>(
     ORGANIZATION_SERVICE_KEY,
-    (svc) => {
-      organizationService = svc
-      warnedMissingDeps.delete('organization')
-      resetOwnerClient()
-      wireFencePolicy()
-    },
-    () => {
-      organizationService = undefined
-      resetOwnerClient()
-      wireFencePolicy()
-    },
+    (svc) => { organizationService = svc; warnedMissingDeps.delete('organization'); resetOwnerClientCache(); wireFencePolicy() },
+    () => { organizationService = undefined; resetOwnerClientCache(); wireFencePolicy() },
   )
-
   watchService<MessagingRegistryV1>(
     MESSAGING_SERVICE_KEY,
-    (svc) => {
-      messagingService = svc
-      warnedMissingDeps.delete('messaging')
-      resetOwnerClient()
-    },
-    () => {
-      messagingService = undefined
-      resetOwnerClient()
-    },
+    (svc) => { messagingService = svc; warnedMissingDeps.delete('messaging'); resetOwnerClientCache() },
+    () => { messagingService = undefined; resetOwnerClientCache() },
   )
 
   const verifyNativeRequest: NativeRequestVerifier = async (input): Promise<ResultV1<void>> => {
@@ -312,12 +289,7 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
       return fail(conductableError('CONFLICT', `Native request '${input.nativeRequestId}' is not live (${match.status})`))
     }
     if (match.actionDigest !== input.actionDigest || match.generation !== input.sessionGeneration) {
-      return fail(
-        conductableError(
-          'CONFLICT',
-          `Native request '${input.nativeRequestId}' digest or generation mismatch`,
-        ),
-      )
+      return fail(conductableError('CONFLICT', `Native request '${input.nativeRequestId}' digest or generation mismatch`))
     }
     return ok(undefined)
   }
@@ -385,14 +357,21 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
     if (prefix) {
       const targetRes = taskResourceRef(input.taskId)
       let cursor: string | undefined
+      let completedEnumeration = false
       for (let page = 0; page < 50; page += 1) {
         const grantsRes = await owner.organization.query('grants', cursor ? { cursor: cursor as never, limit: 200 } : { limit: 200 })
-        if (!grantsRes.ok) break
+        if (!grantsRes.ok) throw grantsRes.error
         for (const g of grantsRes.value.items) {
           if (g.resourceRef === targetRes && g.id.startsWith(`${prefix}_`)) idsToRevoke.add(g.id)
         }
-        if (!grantsRes.value.nextCursor) break
+        if (!grantsRes.value.nextCursor) {
+          completedEnumeration = true
+          break
+        }
         cursor = grantsRes.value.nextCursor
+      }
+      if (!completedEnumeration) {
+        throw conductableError('UNAVAILABLE', 'Task grant enumeration exceeded pagination limit before completion')
       }
     }
     const res = await owner.organization.command('commit', {
@@ -449,16 +428,14 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
     revokeTaskGrant,
     deliverTaskReport,
     onOutboxFailure(row, err, attempts) {
-      const label = err instanceof Error ? err.name : 'unknown'
-      lastOutboxError = `${row.kind}:${label}`
       if (row.kind === 'report.deliver') stuckReportIds.add(row.id)
-      warn(
-        `conductable-coordination degraded: outbox row ${row.id} (${row.kind}) failed (attempts=${attempts}): ${label}`,
-      )
+      const label = classifySafeErrorLabel(err)
+      lastOutboxError = `${row.kind}:${label}`
+      warn(`conductable-coordination degraded: outbox row ${row.id} (${row.kind}) failed (attempts=${attempts}): ${label}`)
     },
     onOutboxStuck(row) {
-      lastOutboxError = `${row.kind}:UNAVAILABLE`
       if (row.kind === 'report.deliver') stuckReportIds.add(row.id)
+      lastOutboxError = `${row.kind}:UNAVAILABLE`
       warn(`conductable-coordination degraded: outbox row ${row.id} (${row.kind}) has no available handler`)
     },
     onOutboxRecovered(pendingReportDeliverCount) {
@@ -478,7 +455,8 @@ export function createCoordinationNativeWiring(ctx: Context): CoordinationNative
         try { disposeFencePolicy() } catch { /* best-effort */ }
         disposeFencePolicy = undefined
       }
-      resetOwnerClient()
+      resetOwnerClientCache()
+      resetOwnerSessionSubscription()
       sessionEventListeners.clear()
       for (const dispose of disposers.splice(0)) {
         try { dispose() } catch { /* best-effort */ }
