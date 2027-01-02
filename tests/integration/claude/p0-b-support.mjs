@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { canonicalActionDigest } from './p0-b-policy.mjs'
 
@@ -48,8 +48,16 @@ function hasNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0
 }
 
+function isRegularFile(filePath) {
+  try {
+    return lstatSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
 function hasValidCredentialsJson(filePath) {
-  if (!existsSync(filePath)) return false
+  if (!isRegularFile(filePath)) return false
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
@@ -66,14 +74,14 @@ function hasValidCredentialsJson(filePath) {
   return false
 }
 
-/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir or `{}`). */
+/** Returns true only when `configDir` contains actual regular-file Claude auth configuration (never symlinks or `{}`). */
 export function hasClaudeConfigAuth(configDir) {
   if (!hasNonEmptyString(configDir) || !existsSync(configDir)) return false
   for (const credFile of ['.credentials.json', 'credentials.json']) {
     if (hasValidCredentialsJson(join(configDir, credFile))) return true
   }
   const settingsPath = join(configDir, 'settings.json')
-  if (!existsSync(settingsPath)) return false
+  if (!isRegularFile(settingsPath)) return false
   try {
     const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'))
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
@@ -114,8 +122,15 @@ function canonicalPath(targetPath) {
   }
 }
 
+function isPathEqualOrInside(parentDir, targetPath) {
+  const rel = relative(canonicalPath(parentDir), canonicalPath(targetPath))
+  if (rel === '') return true
+  if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\')) return false
+  return !isAbsolute(rel)
+}
+
 /**
- * Throws if `configDir` resolves to `CONDUCTABLE_TEST_CLAUDE_HOME` itself (or a path inside it).
+ * Throws if `configDir` resolves to `CONDUCTABLE_TEST_CLAUDE_HOME` itself (or any path inside it).
  * Live Claude probes must never point `CLAUDE_CONFIG_DIR` directly at the designated test home.
  */
 export function assertNotDesignatedClaudeTestHome(configDir, baseEnv = process.env) {
@@ -123,10 +138,7 @@ export function assertNotDesignatedClaudeTestHome(configDir, baseEnv = process.e
     ? baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME.trim()
     : ''
   if (!designated) return
-  const target = canonicalPath(configDir)
-  const testHome = canonicalPath(designated)
-  const rel = relative(testHome, target)
-  if (rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'))) {
+  if (isPathEqualOrInside(designated, configDir)) {
     throw new Error(
       'Refusing to run Claude with CLAUDE_CONFIG_DIR pointing at CONDUCTABLE_TEST_CLAUDE_HOME; clone auth files into a disposable 0700 directory under artifacts/tmp instead.',
     )
@@ -134,37 +146,49 @@ export function assertNotDesignatedClaudeTestHome(configDir, baseEnv = process.e
 }
 
 /**
- * Copies only auth/settings files from `sourceConfigDir` into a fresh mode-0700 disposable
- * directory under `artifacts/tmp` (`parentDir`). Never copies session/project state and never
+ * Copies only regular auth/settings files from `sourceConfigDir` into a fresh mode-0700 disposable
+ * directory under `artifacts/tmp` (`parentDir`). Rejects equal/nested destinations BEFORE creating
+ * any directory, cleans up on any setup error, verifies the clone is authenticated, and never
  * writes back to `sourceConfigDir`. Call `dispose()` in `finally` to delete the disposable dir.
  */
 export function cloneClaudeAuthToDisposableConfigDir(
   sourceConfigDir,
   parentDir = join(TMP_ROOT, 'disposable-config'),
+  baseEnv = process.env,
 ) {
   const src = resolve(sourceConfigDir)
   if (!hasClaudeConfigAuth(src)) {
-    throw new Error('Source Claude config dir does not contain valid Claude auth configuration.')
+    throw new Error('Source Claude config dir does not contain valid regular-file Claude auth configuration.')
   }
+  if (isPathEqualOrInside(src, parentDir)) {
+    throw new Error(
+      'Refusing to create disposable Claude config dir inside source CONDUCTABLE_TEST_CLAUDE_HOME.',
+    )
+  }
+  assertNotDesignatedClaudeTestHome(parentDir, baseEnv)
+
   mkdirSync(parentDir, { recursive: true })
   const dir = mkdtempSync(join(parentDir, 'claude-run-'))
-  chmodSync(dir, 0o700)
+  try {
+    chmodSync(dir, 0o700)
+    if (isPathEqualOrInside(src, dir)) {
+      throw new Error('Disposable Claude config dir must not equal or nest inside source config dir.')
+    }
+    assertNotDesignatedClaudeTestHome(dir, baseEnv)
 
-  const canonicalSrc = canonicalPath(src)
-  const canonicalDir = canonicalPath(dir)
-  if (canonicalDir === canonicalSrc) {
+    for (const filename of CLAUDE_AUTH_FILES) {
+      const srcFile = join(src, filename)
+      if (!isRegularFile(srcFile)) continue
+      const destFile = join(dir, filename)
+      copyFileSync(srcFile, destFile)
+      chmodSync(destFile, 0o600)
+    }
+    if (!hasClaudeConfigAuth(dir)) {
+      throw new Error('Cloned disposable Claude config dir did not contain valid regular-file auth configuration.')
+    }
+  } catch (err) {
     rmSync(dir, { recursive: true, force: true })
-    throw new Error('Disposable Claude config dir must not equal source config dir.')
-  }
-
-  for (const filename of CLAUDE_AUTH_FILES) {
-    const srcFile = join(src, filename)
-    if (!existsSync(srcFile)) continue
-    const stat = lstatSync(srcFile)
-    if (!stat.isFile()) continue
-    const destFile = join(dir, filename)
-    copyFileSync(srcFile, destFile)
-    chmodSync(destFile, 0o600)
+    throw err
   }
 
   let disposed = false
@@ -267,8 +291,7 @@ export function prepareDisposableProbeEnv(baseEnv = process.env) {
   if (!auth.hasCredentials || !auth.configDir) {
     throw new Error(auth.reason ?? 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir.')
   }
-  const cloned = cloneClaudeAuthToDisposableConfigDir(auth.configDir)
-  assertNotDesignatedClaudeTestHome(cloned.configDir, baseEnv)
+  const cloned = cloneClaudeAuthToDisposableConfigDir(auth.configDir, undefined, baseEnv)
   const env = stripAmbientAnthropicEnv({ ...baseEnv })
   env.CLAUDE_CONFIG_DIR = cloned.configDir
   return { env, configDir: cloned.configDir, dispose: cloned.dispose }
