@@ -13,7 +13,7 @@ import {
   type IngressVerifierV1,
   type VerifiedEndpointV1,
 } from '@conductable/api-v1/access'
-import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
+import type { Cursor, Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { COORDINATION_SERVICE_KEY } from '@conductable/api-v1/coordination'
 import {
   isChannelEndpointRef,
@@ -90,29 +90,45 @@ interface GrantRow {
   readonly principalId: ParticipantId
   readonly capability: string
   readonly scopeId: ScopeId
+  readonly resourceRef?: string
   readonly effect: 'allow' | 'deny'
   readonly expiresAt?: string
   readonly revokedAt?: string
 }
 
-const CONDUCTOR_GRANT_CAPABILITIES: ReadonlySet<string> = new Set([
+const CONDUCTOR_ACTION_CAPABILITIES: ReadonlySet<string> = new Set([
   'coordination.decision.respond',
   'coordination.decision.escalate',
-  'coordination.decision.*',
-  'coordination.*',
   '*',
 ])
 
-function hasActiveConductorGrant(grants: readonly GrantRow[], scopeId: ScopeId): boolean {
+const CONDUCTOR_READ_CAPABILITIES: ReadonlySet<string> = new Set([
+  'coordination.decision.read',
+  '*',
+])
+
+function hasActiveScopeWideGrant(
+  grants: readonly GrantRow[],
+  scopeId: ScopeId,
+  allowedCapabilities: ReadonlySet<string>,
+): boolean {
   let hasAllow = false
   for (const g of grants) {
     if (g.scopeId !== scopeId) continue
     if (g.revokedAt) continue
-    if (!CONDUCTOR_GRANT_CAPABILITIES.has(g.capability)) continue
+    if (g.resourceRef !== undefined && g.resourceRef.length > 0) continue
+    if (!allowedCapabilities.has(g.capability)) continue
     if (g.effect === 'deny') return false
     if (g.effect === 'allow') hasAllow = true
   }
   return hasAllow
+}
+
+function hasActiveConductorGrant(grants: readonly GrantRow[], scopeId: ScopeId): boolean {
+  return (
+    hasActiveScopeWideGrant(grants, scopeId, CONDUCTOR_READ_CAPABILITIES) &&
+    hasActiveScopeWideGrant(grants, scopeId, CONDUCTOR_ACTION_CAPABILITIES)
+  )
 }
 
 interface ParticipantRow {
@@ -139,6 +155,19 @@ function isGateCancellationError(err: unknown): boolean {
   }
 }
 
+const WORKSPACE_REF_KEYS: ReadonlySet<string> = new Set(['rootPath', 'label', 'vcsRoot', 'branch'])
+
+function isValidWorkspaceRef(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  for (const key of Object.keys(rec)) {
+    if (!WORKSPACE_REF_KEYS.has(key)) return false
+    const v = rec[key]
+    if (v !== undefined && typeof v !== 'string') return false
+  }
+  return typeof rec['rootPath'] === 'string' && rec['rootPath'].trim().length > 0
+}
+
 function validateSerializableBindingEntry(entry: unknown): ConductorSerializableBindingConfig | undefined {
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined
   const rec = entry as Record<string, unknown>
@@ -149,12 +178,22 @@ function validateSerializableBindingEntry(entry: unknown): ConductorSerializable
   }
   if (typeof rec['participantId'] !== 'string' || rec['participantId'].trim().length === 0) return undefined
   if (typeof rec['providerInstanceId'] !== 'string' || rec['providerInstanceId'].trim().length === 0) return undefined
-  if (rec['scopeId'] !== undefined && (typeof rec['scopeId'] !== 'string' || rec['scopeId'].trim().length === 0)) {
-    return undefined
-  }
+  if (typeof rec['scopeId'] !== 'string' || rec['scopeId'].trim().length === 0) return undefined
   if (rec['endpointRef'] !== undefined && (typeof rec['endpointRef'] !== 'string' || rec['endpointRef'].trim().length === 0)) {
     return undefined
   }
+  if (rec['sessionId'] !== undefined && (typeof rec['sessionId'] !== 'string' || rec['sessionId'].trim().length === 0)) {
+    return undefined
+  }
+  if (rec['adopt'] !== undefined && typeof rec['adopt'] !== 'boolean') return undefined
+  if (
+    rec['toolAttachmentRef'] !== undefined &&
+    (typeof rec['toolAttachmentRef'] !== 'string' || rec['toolAttachmentRef'].trim().length === 0)
+  ) {
+    return undefined
+  }
+  if (rec['title'] !== undefined && typeof rec['title'] !== 'string') return undefined
+  if (rec['workspace'] !== undefined && !isValidWorkspaceRef(rec['workspace'])) return undefined
   return rec as unknown as ConductorSerializableBindingConfig
 }
 
@@ -195,8 +234,8 @@ export interface ConductorSerializableBindingConfig {
   readonly workspace?: WorkspaceRef
   /** Optional human-readable session title. */
   readonly title?: string
-  /** Optional scope filter restricting which Decision events this conductor subscribes to. */
-  readonly scopeId?: ScopeId
+  /** Required organization scope authorizing this conductor binding and filtering Decision events. */
+  readonly scopeId: ScopeId
 }
 
 /** Observable lifecycle state of `@conductable/conductor`. */
@@ -472,18 +511,22 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         )
         return { bindings: [], anyForbidden: false }
       }
-      const participantsPage = (await ownerAuth.value.organization.query('participants', {})) as ResultV1<{
-        readonly items: readonly ParticipantRow[]
-      }>
-      if (!participantsPage.ok) {
-        warn?.(
-          `conductable-conductor failed closed (UNAVAILABLE): organization participant lookup failed (${participantsPage.error.code})`,
-        )
-        return { bindings: [], anyForbidden: false }
+      const participantsById = new Map<ParticipantId, ParticipantRow>()
+      let participantCursor: Cursor | undefined
+      for (;;) {
+        const participantsPage = (await ownerAuth.value.organization.query('participants', {
+          ...(participantCursor !== undefined ? { cursor: participantCursor } : {}),
+        })) as ResultV1<{ readonly items: readonly ParticipantRow[]; readonly nextCursor?: Cursor }>
+        if (!participantsPage.ok) {
+          warn?.(
+            `conductable-conductor failed closed (UNAVAILABLE): organization participant lookup failed (${participantsPage.error.code})`,
+          )
+          return { bindings: [], anyForbidden: false }
+        }
+        for (const p of participantsPage.value.items) participantsById.set(p.id, p)
+        if (!participantsPage.value.nextCursor) break
+        participantCursor = participantsPage.value.nextCursor
       }
-      const participantsById = new Map<ParticipantId, ParticipantRow>(
-        participantsPage.value.items.map(p => [p.id, p]),
-      )
 
       if (!ensureIngressVerifier(access)) {
         return { bindings: [], anyForbidden: false }
@@ -522,6 +565,30 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
             if (authRes.error.code === 'FORBIDDEN') anyForbidden = true
             warn?.(
               `conductable-conductor failed closed (${authRes.error.code}): failed to authenticate binding for '${cfg.participantId}'`,
+            )
+            continue
+          }
+          // Verify effective authorization through the minted principal's organization authority engine
+          // (exact action / literal '*' matching, resourceRef checks, denies, and registered policies).
+          const readAuth = await authRes.value.organization.query('explainAuthority', {
+            action: 'coordination.decision.read',
+            scopeId: cfg.scopeId,
+          })
+          const respondAuth = await authRes.value.organization.query('explainAuthority', {
+            action: 'coordination.decision.respond',
+            scopeId: cfg.scopeId,
+          })
+          const escalateAuth = await authRes.value.organization.query('explainAuthority', {
+            action: 'coordination.decision.escalate',
+            scopeId: cfg.scopeId,
+          })
+          const hasEffectiveRead = readAuth.ok && readAuth.value.allowed
+          const hasEffectiveAction =
+            (respondAuth.ok && respondAuth.value.allowed) || (escalateAuth.ok && escalateAuth.value.allowed)
+          if (!hasEffectiveRead || !hasEffectiveAction) {
+            anyForbidden = true
+            warn?.(
+              `conductable-conductor FORBIDDEN: minted principal '${cfg.participantId}' lacks effective decision read+action authority in scope '${cfg.scopeId}'`,
             )
             continue
           }
