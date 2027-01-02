@@ -26,5 +26,8 @@
     - id: conductable-channel-discord
       name: '@conductable/channel-discord'
       disabled: true
+    - id: conductable-channel-feishu
+      name: '@conductable/channel-feishu'
+      disabled: true
     - id: conductable-ui
       name: '@conductable/ui'

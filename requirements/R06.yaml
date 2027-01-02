@@ -1,6 +1,6 @@
 # Acceptance contract. Changes require recorded owner approval (spec p.35).
 # Reconciled against spec v0.4 on 2026-12-31 (requirements review; internal record).
-# Owner decision D301 (2026-12-31; internal record) confirms this file.
+# Owner decision D301 (2026-12-31; internal record) confirms this file; owner decision D315 (2027-01-01) adds Feishu/Lark channel scope.
 # status vocabulary: PASS | FAIL | BLOCKED | NOT_VERIFIED | NOT_APPLICABLE (NOT_APPLICABLE only for documented optional capabilities / non-goals).
 # Lane-local evidence manifests are individual development runs, not release evidence for the current candidate.
 id: R06
@@ -8,7 +8,7 @@ title: "Human endpoints and modes"
 source: spec v0.4 pp.13, 18, 29, 31, 36-37
 approval: owner-confirmed 2026-12-31
 must:
-  - DSH UI, Telegram and Discord as independent plugins
+  - DSH UI, Telegram, Discord and Feishu/Lark as independent plugins (Feishu/Lark owner-decided D315 2027-01-01)
   - Two real human identities; one human may bind multiple endpoints; dedupe and revocation
   - Custom endpoint/client example over the versioned API / authorized remote surface
   - Personal mode (implicit owner scope) and organization mode
@@ -19,7 +19,8 @@ non_goals:
   - More platforms, mobile, complex SCM UI
   - "Not allowed: group / chat IDs or bot tokens as human identity (pp.18, 29)"
 # AUTH-02 (group impersonation, p.36) and the channel smoke gate (p.37 test:smoke:channels) attached per D301.
-acceptance_tests: [AUTH-02, E04, E04-channels, E06]
+# E04-feishu and AUTH-02 Feishu criterion (chat_id oc_* never identity; app-scoped ou_* open_id only; unbound/non-admin in Feishu group refused) added per owner-decided D315 2027-01-01.
+acceptance_tests: [AUTH-02, E04, E04-channels, E04-feishu, E06]
 status: NOT_VERIFIED
 status_evidence:
   - "exists: default personal organization created on first start (repo ORG-03 contract test, #11); AUTH-01/02 combined security case (#11) does not cover channel ingress"

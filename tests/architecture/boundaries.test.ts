@@ -21,15 +21,15 @@ import {
 
 const ROOT = resolve(import.meta.dirname, '../..')
 
-/** The 14 independently installable R1 packages (AGENTS.md). Merging/splitting needs owner approval. */
+/** The 15 independently installable R1 packages (AGENTS.md + owner decision D315 2027-01-01). Merging/splitting needs owner approval. */
 const REQUIRED_PACKAGES = [
   'api-v1', 'session', 'provider-dsh', 'provider-codex', 'provider-claude', 'organization',
   'messaging', 'coordination', 'agent-tools', 'conductor', 'channel-telegram', 'channel-discord',
-  'ui', 'bundle',
+  'channel-feishu', 'ui', 'bundle',
 ] as const
 const REQUIRED_EXAMPLES = ['provider', 'policy', 'custom-client'] as const
 const API = '@conductable/api-v1'
-const CHANNELS = ['channel-telegram', 'channel-discord']
+const CHANNELS = ['channel-telegram', 'channel-discord', 'channel-feishu']
 
 interface Pkg {
   dir: string
@@ -58,7 +58,7 @@ function walk(dir: string): string[] {
 const SOURCE = /\.(c|m)?(t|j)sx?$/
 
 describe('workspace shape', () => {
-  it('contains exactly the 14 required independent packages', () => {
+  it('contains exactly the 15 required independent packages', () => {
     const dirs = readdirSync(join(ROOT, 'packages')).filter(d => statSync(join(ROOT, 'packages', d)).isDirectory()).toSorted()
     expect(dirs).toEqual([...REQUIRED_PACKAGES].toSorted())
   })

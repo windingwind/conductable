@@ -42,6 +42,7 @@
     "@conductable/conductor": "workspace:^",
     "@conductable/channel-telegram": "workspace:^",
     "@conductable/channel-discord": "workspace:^",
+    "@conductable/channel-feishu": "workspace:^",
     "@conductable/ui": "workspace:^"
   }
 }
