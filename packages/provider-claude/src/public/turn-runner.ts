@@ -208,7 +208,27 @@ function startTransportTurn(
       if (!host.isCurrentTurn(record, turnGen, execution)) {
         return { kind: 'deny', message: 'Turn is no longer active in current provider generation.' }
       }
-      const opened = host.gate.openLive(record.ref, permPrompt, turnGen)
+      let opened: Awaited<ReturnType<typeof host.gate.openLive>>
+      try {
+        opened = await host.gate.openLive(record.ref, permPrompt, turnGen, () =>
+          host.isCurrentTurn(record, turnGen, execution),
+        )
+      } catch (err) {
+        host.logger.warn('claude-provider rejected non-canonicalizable tool permission input', {
+          nativeId: record.ref.nativeId,
+          toolName: permPrompt.toolName,
+          error: err instanceof Error ? err.message : String(err),
+        })
+        return { kind: 'deny', message: 'Tool permission input could not be canonicalized for approval binding.' }
+      }
+      if (!opened) {
+        return {
+          kind: 'deny',
+          message: permPrompt.signal.aborted
+            ? 'Request aborted before resolution.'
+            : 'Turn is no longer active in current provider generation.',
+        }
+      }
       host.emit({ kind: 'request.opened', request: opened.request, sessionRef: record.ref })
       host.emitObserved(record, 'native-event')
       return opened.promise

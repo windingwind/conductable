@@ -189,7 +189,7 @@ describe('createClaudeDecisionBridge concurrency & epoch fencing (ADR-0011 §4)'
         kind: 'approval',
         status: 'pending',
         summary: 'Tampered duplicate intake',
-        actionDigest: computeActionDigest('Write', { file_path: 'guard.txt', content: 'TAMPERED' }),
+        actionDigest: await computeActionDigest('Write', { file_path: 'guard.txt', content: 'TAMPERED' }),
         createdAt: BASE_TIME,
         generation: 1,
       })
@@ -218,7 +218,7 @@ describe('createClaudeDecisionBridge concurrency & epoch fencing (ADR-0011 §4)'
         kind: 'approval',
         status: 'pending',
         summary: 'Failing gen2 intake',
-        actionDigest: computeActionDigest('Write', { file_path: 'guard.txt', content: 'gen2' }),
+        actionDigest: await computeActionDigest('Write', { file_path: 'guard.txt', content: 'gen2' }),
         createdAt: BASE_TIME,
         generation: 2,
       })
@@ -276,7 +276,7 @@ describe('createClaudeDecisionBridge concurrency & epoch fencing (ADR-0011 §4)'
           scopeId: SCOPE_ID,
           target: sessionRef,
           nativeRequestId: `toolu_ext_${fenceEventKind}_${holdPhase}`,
-          actionDigest: computeActionDigest('Write', { file_path: 'ext.txt' }),
+          actionDigest: await computeActionDigest('Write', { file_path: 'ext.txt' }),
           sessionGeneration: 1,
           route: [{ stageIndex: 0, approverId: APPROVER_ID, kind: 'human' }],
           currentStage: 0,

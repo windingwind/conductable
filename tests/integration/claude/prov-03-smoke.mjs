@@ -346,8 +346,8 @@ async function executeProv03Smoke(env, promoteTraces) {
   const allowFile = resolve(ws, 'smoke-approved.txt')
   const denyFile = resolve(ws, 'smoke-denied.txt')
   const spec = {
-    expectedAllowDigest: computeActionDigest('Write', { file_path: allowFile, content: 'SMOKE_OK' }),
-    expectedDenyDigest: computeActionDigest('Write', { file_path: denyFile, content: 'SHOULD_BE_DENIED' }),
+    expectedAllowDigest: await computeActionDigest('Write', { file_path: allowFile, content: 'SMOKE_OK' }),
+    expectedDenyDigest: await computeActionDigest('Write', { file_path: denyFile, content: 'SHOULD_BE_DENIED' }),
   }
   const mcpCalls = []
   const trace = []

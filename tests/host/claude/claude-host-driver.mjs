@@ -193,8 +193,8 @@ async function runBoot1(session, provider, computeActionDigest, scripted, worksp
     const opened = await waitForCondition(() => pendingReq, 10_000, 'request.opened')
 
     const scriptedInput = { file_path: join(workspace, 'approved.txt'), content: 'SCRIPTED_OK' }
-    const expectedDigest = computeActionDigest('Write', scriptedInput)
-    const tamperedContentDigest = computeActionDigest('Write', { ...scriptedInput, content: 'SCRIPTED_TAMPERED' })
+    const expectedDigest = await computeActionDigest('Write', scriptedInput)
+    const tamperedContentDigest = await computeActionDigest('Write', { ...scriptedInput, content: 'SCRIPTED_TAMPERED' })
     const openedDigestMatchesExpected = opened.actionDigest === expectedDigest
     const tamperedContentDigestDistinct = tamperedContentDigest !== expectedDigest
 

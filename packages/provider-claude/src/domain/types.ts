@@ -2,8 +2,11 @@
  * Core domain types, configuration defaults, transport SPI, and action-digest helper for
  * @conductable/provider-claude. Keeps internal transport abstractions decoupled from Cordis.
  */
-import { createHash } from 'node:crypto'
-import { canonicalJson, type JsonValue } from '@conductable/api-v1/common'
+import {
+  computeActionDigest as computeSharedActionDigest,
+  type ActionDigest,
+  type JsonValue,
+} from '@conductable/api-v1/common'
 import type {
   HistoryEntryV1,
   ProviderInstanceId,
@@ -242,32 +245,15 @@ export interface ClaudeRuntimeTransport {
   clearPendingSession?(nativeId: string): Promise<void>
 }
 
-function toCanonicalJsonValue(value: unknown): JsonValue {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
-  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value)
-  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : toCanonicalJsonValue(item)))
-  if (typeof value === 'object') {
-    const out: Record<string, JsonValue> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        Object.defineProperty(out, k, {
-          value: toCanonicalJsonValue(v),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        })
-      }
-    }
-    return out
-  }
-  return String(value)
-}
-
 /**
- * Computes a deterministic `sha256:<hex>` action digest using RFC 8785 canonical JSON
- * (`@conductable/api-v1/common`'s `canonicalJson`), binding `(toolName, input)` without leaking payloads.
+ * Computes a deterministic `ActionDigest` (`sha256:<64 lowercase hex>`) via `@conductable/api-v1/common`'s
+ * RFC 8785 `computeActionDigest`, binding `(toolName, input)` without leaking payloads.
+ * Rejects with `RangeError` for non-finite numbers (`NaN`, `Infinity`, `-Infinity`) or other
+ * non-canonicalizable values.
  */
-export function computeActionDigest(toolName: string, input: Readonly<Record<string, unknown>>): string {
-  const canonical = canonicalJson(toCanonicalJsonValue({ toolName, input }))
-  return `sha256:${createHash('sha256').update(canonical).digest('hex')}`
+export function computeActionDigest(
+  toolName: string,
+  input: Readonly<Record<string, unknown>>,
+): Promise<ActionDigest> {
+  return computeSharedActionDigest({ toolName, input: input as JsonValue })
 }

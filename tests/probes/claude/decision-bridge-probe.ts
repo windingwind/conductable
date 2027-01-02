@@ -100,11 +100,11 @@ export async function runLiveDecisionBridgeProbe(opts: {
 }): Promise<LiveDecisionBridgeResult> {
   const restoreEnv = applyIsolatedClaudeProcessEnv(opts.configDir)
   const targetPath = join(opts.workspace, 'decision-bridge.txt')
-  const expectedDigest = computeActionDigest('Write', {
+  const expectedDigest = await computeActionDigest('Write', {
     file_path: targetPath,
     content: opts.expectedContent,
   })
-  const tamperedDigest = computeActionDigest('Write', {
+  const tamperedDigest = await computeActionDigest('Write', {
     file_path: targetPath,
     content: 'TAMPERED_DECISION_CONTENT',
   })
