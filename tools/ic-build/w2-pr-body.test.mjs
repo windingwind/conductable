@@ -30,7 +30,23 @@ function makeBaseW2Input(overrides = {}) {
     pendingGates: [],
     evidenceCounts: { PASS: 10, NOT_VERIFIED: 6 },
     committedEvidenceStatus: 'up-to-date',
-    gateChanges: [{ sha: '091c867000000000000000000000000000000000', prNumber: '218', subject: 'tools(merge-pr): add docs/install/' }],
+    gateChanges: [
+      {
+        sha: '091c867000000000000000000000000000000000',
+        prNumber: '218',
+        subject: 'tools(merge-pr): add docs/install/ to L4 and L8 ownership maps (#218)',
+      },
+      {
+        sha: 'f1866c7000000000000000000000000000000000',
+        prNumber: '77',
+        subject: 'feat(merge-pr): batched train/<batch-id> merge train with bisection and PR-level host:SKIPPED (#77)',
+      },
+      {
+        sha: 'b783eef000000000000000000000000000000000',
+        prNumber: '173',
+        subject: 'tools(ic-build): add Wave-2 evidence and IC assembly mode (ic/w2-<date>) (#173)',
+      },
+    ],
     notVerifiedRows: [
       {
         testId: 'PROV-03',

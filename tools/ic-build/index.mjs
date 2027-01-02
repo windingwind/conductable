@@ -1309,6 +1309,7 @@ export function generateM2Evidence({
 
 const OWNER_INPUT_BLOCKER_RE = /\b(owner input|D321|re-login|bot credentials|test app credentials|frozen RC candidate tarball|Wave-2 RC)\b/i
 const PLACEHOLDER_CELL_RE = /\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b|<[^>/\s][^>]*>/i
+const AUDIT_SUMMARY_PLACEHOLDER_RE = /^\s*(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\s*$/i
 const ALLOWED_GATE_PENDING_RE = /^(?:no|YES)$/
 const ALLOWED_GATE_STATUS_RE = /^`(?:PASS|PENDING|ACTIVE|NOT_VERIFIED)`(?:\s+\([^)]+\))?$/
 const ALLOWED_ARTIFACT_CELL_RE = /^(?:—|(?:`artifacts\/evidence\/[^`\s]+\/manifest\.json`(?:,\s*)?)+)$/
@@ -1563,9 +1564,6 @@ export function validateW2IcPrBody(markdown, opts = {}) {
     violations.push(`missing required section: ## ${gateChangesHeading}`)
   } else {
     const gcText = gateChangeLines.join('\n')
-    if (PLACEHOLDER_CELL_RE.test(gcText)) {
-      violations.push(`${gateChangesHeading} contains placeholder text`)
-    }
     if (!/between `origin\/main` and `origin\/integration\/w2`/.test(gcText)) {
       violations.push(`${gateChangesHeading} must reference origin/integration/w2`)
     }
@@ -1585,7 +1583,10 @@ export function validateW2IcPrBody(markdown, opts = {}) {
         if (!ALLOWED_AUDIT_COMMIT_RE.test((row[1] ?? '').trim())) {
           violations.push(`${gateChangesHeading} invalid Commit cell: ${row[1] ?? ''}`)
         }
-        if (!(row[2] ?? '').trim() || PLACEHOLDER_CELL_RE.test(row[2] ?? '')) {
+        // Verbatim commit subjects may legitimately contain angle-bracket tokens like `train/<batch-id>`
+        // (e.g., #77) or `ic/w2-<date>`; reject only empty or placeholder-only summaries.
+        const summaryCell = (row[2] ?? '').trim()
+        if (!summaryCell || AUDIT_SUMMARY_PLACEHOLDER_RE.test(summaryCell)) {
           violations.push(`${gateChangesHeading} invalid or placeholder Summary cell: ${row[2] ?? ''}`)
         }
       }
