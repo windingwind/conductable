@@ -1308,7 +1308,13 @@ export function generateM2Evidence({
 }
 
 const OWNER_INPUT_BLOCKER_RE = /\b(owner input|D321|re-login|bot credentials|test app credentials|frozen RC candidate tarball|Wave-2 RC)\b/i
-const PLACEHOLDER_CELL_RE = /^\s*(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b|\b(?:TODO|TBD|FIXME)\b/i
+const PLACEHOLDER_CELL_RE = /\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b|<[^>/\s][^>]*>/i
+const ALLOWED_GATE_PENDING_RE = /^(?:no|YES)$/
+const ALLOWED_GATE_STATUS_RE = /^`(?:PASS|PENDING|ACTIVE|NOT_VERIFIED)`(?:\s+\([^)]+\))?$/
+const ALLOWED_ARTIFACT_CELL_RE = /^(?:—|(?:`artifacts\/evidence\/[^`\s]+\/manifest\.json`(?:,\s*)?)+)$/
+const ALLOWED_SUP_STATUS_RE = /^`Supplementary:\s*(?:PASS|NOT_VERIFIED)`$/
+const ALLOWED_AUDIT_PR_RE = /^(?:—|#\d+)$/
+const ALLOWED_AUDIT_COMMIT_RE = /^`[0-9a-f]{7,40}`$/
 
 /** @param {string} reason */
 export function classifyNotVerifiedBlocker(reason) {
@@ -1393,8 +1399,8 @@ export function validateW2IcPrBody(markdown, opts = {}) {
     violations.push('missing required section: ## Gates table')
   } else {
     const { header, rows } = parseSectionTable(gateLines)
-    if (!header || rows.length === 0) {
-      violations.push('Gates table missing markdown table rows')
+    if (!header || header.length !== 4 || rows.length === 0) {
+      violations.push('Gates table missing 4-column markdown table rows')
     } else {
       const gateCells = rows.map((r) => (r[0] ?? '').trim())
       for (const requiredGate of ['`verify`', '`api-diff`', '`host` (GitHub macOS', '`install` (GitHub macOS']) {
@@ -1408,8 +1414,18 @@ export function validateW2IcPrBody(markdown, opts = {}) {
         }
       }
       for (const row of rows) {
+        if (row.length !== 4) {
+          violations.push(`Gates table row must have 4 columns (got ${row.length}): ${row.join(' | ')}`)
+          continue
+        }
         if (row.some((c) => !c || PLACEHOLDER_CELL_RE.test(c))) {
           violations.push(`Gates table contains empty or placeholder cell: ${row.join(' | ')}`)
+        }
+        if (!ALLOWED_GATE_PENDING_RE.test((row[2] ?? '').trim())) {
+          violations.push(`Gates table invalid Pending cell "${row[2] ?? ''}" in row: ${row[0] ?? ''}`)
+        }
+        if (!ALLOWED_GATE_STATUS_RE.test((row[3] ?? '').trim())) {
+          violations.push(`Gates table invalid Integration CI Status cell "${row[3] ?? ''}" in row: ${row[0] ?? ''}`)
         }
       }
     }
@@ -1419,12 +1435,21 @@ export function validateW2IcPrBody(markdown, opts = {}) {
   const evidenceLines = sections.get('Evidence')
   let reportedPass = null
   let reportedNotVerified = null
+  let committedIsStaleOrMissing = false
   if (!evidenceLines) {
     violations.push('missing required section: ## Evidence')
   } else {
     const evText = evidenceLines.join('\n')
-    if (!/Acceptance matrix:/.test(evText)) violations.push('Evidence section missing Acceptance matrix line')
-    if (!/Evidence index:/.test(evText)) violations.push('Evidence section missing Evidence index line')
+    if (PLACEHOLDER_CELL_RE.test(evText)) {
+      violations.push('Evidence section contains placeholder text')
+    }
+    if (!/Acceptance matrix:.*docs\/delivery\/W2-evidence\.md/.test(evText)) {
+      violations.push('Evidence section missing valid Acceptance matrix path (docs/delivery/W2-evidence.md)')
+    }
+    if (!/Evidence index:.*docs\/delivery\/evidence-index\.md/.test(evText)) {
+      violations.push('Evidence section missing valid Evidence index path (docs/delivery/evidence-index.md)')
+    }
+    committedIsStaleOrMissing = /\*\*(?:STALE|NOT YET COMMITTED)\*\*/.test(evText)
     const countMatch = /`W2: PASS=(\d+)`,\s*`W2: NOT_VERIFIED=(\d+)`/.exec(evText)
     if (!countMatch) {
       violations.push('Evidence section missing W2: PASS / W2: NOT_VERIFIED counts')
@@ -1441,21 +1466,29 @@ export function validateW2IcPrBody(markdown, opts = {}) {
     violations.push(`missing required section: ### ${nvHeading}`)
   } else {
     const { header, rows } = parseSectionTable(nvLines)
-    if (!header || rows.length === 0) {
-      violations.push(`${nvHeading} missing markdown table rows`)
+    if (!header || header.length !== 4 || rows.length === 0) {
+      violations.push(`${nvHeading} missing 4-column markdown table rows`)
     } else {
       const hasAllPassClaim = rows.some((r) => /All Wave-2 acceptance criteria are `W2: PASS`/.test(r[3] ?? ''))
+      const hasRefreshRequiredRow = rows.some(
+        (r) =>
+          (r[0] ?? '').trim() === '_none_' &&
+          /Fresh dry-run has 0 blockers; refresh committed/.test(r[3] ?? ''),
+      )
       const realBlockerRows = rows.filter((r) => (r[0] ?? '').trim() !== '_none_')
       if (reportedNotVerified !== null && reportedNotVerified > 0) {
         if (hasAllPassClaim) {
           violations.push(`contradictory all-pass claim while W2: NOT_VERIFIED=${reportedNotVerified}`)
         }
-        if (realBlockerRows.length === 0) {
+        if (realBlockerRows.length === 0 && !(committedIsStaleOrMissing && hasRefreshRequiredRow)) {
           violations.push(`W2: NOT_VERIFIED=${reportedNotVerified} but no blocker rows rendered`)
         }
       }
-      if (hasAllPassClaim && (reportedPass === null || reportedPass <= 0 || realBlockerRows.length > 0)) {
-        violations.push('all-pass claim requires affirmative W2: PASS>0 and zero blocker rows')
+      if (
+        hasAllPassClaim &&
+        (committedIsStaleOrMissing || reportedPass === null || reportedPass <= 0 || realBlockerRows.length > 0)
+      ) {
+        violations.push('all-pass claim requires up-to-date evidence with affirmative W2: PASS>0 and zero blocker rows')
       }
       const renderedTestIds = new Set(realBlockerRows.map((r) => (r[0] ?? '').replace(/^`|`$/g, '').trim()))
       for (const expectedId of opts.expectedNotVerifiedTestIds ?? []) {
@@ -1463,10 +1496,18 @@ export function validateW2IcPrBody(markdown, opts = {}) {
           violations.push(`${nvHeading} missing expected blocker row: ${expectedId}`)
         }
       }
-      for (const row of realBlockerRows) {
-        const [idCell, , blockerCell, reasonCell] = row
-        if (!idCell || !blockerCell || !reasonCell) {
+      for (const row of rows) {
+        if (row.length !== 4) {
+          violations.push(`${nvHeading} row must have 4 columns (got ${row.length}): ${row.join(' | ')}`)
+          continue
+        }
+        if ((row[0] ?? '').trim() === '_none_') continue
+        const [idCell, artifactCell, blockerCell, reasonCell] = row
+        if (!idCell || !artifactCell || !blockerCell || !reasonCell) {
           violations.push(`${nvHeading} contains empty required cell: ${row.join(' | ')}`)
+        }
+        if (!ALLOWED_ARTIFACT_CELL_RE.test((artifactCell ?? '').trim())) {
+          violations.push(`${nvHeading} invalid artifact cell for ${idCell ?? 'unknown'}: ${artifactCell ?? ''}`)
         }
         if (!/^`(owner input|code \/ evidence run)`$/.test((blockerCell ?? '').trim())) {
           violations.push(`${nvHeading} invalid blocker classification: ${blockerCell ?? ''}`)
@@ -1489,16 +1530,27 @@ export function validateW2IcPrBody(markdown, opts = {}) {
       violations.push(`${supHeading} contains placeholder text`)
     }
     const { header, rows } = parseSectionTable(supLines)
-    if (!header || rows.length === 0) {
-      violations.push(`${supHeading} missing markdown table rows`)
+    if (!header || header.length !== 4 || rows.length === 0) {
+      violations.push(`${supHeading} missing 4-column markdown table rows`)
     } else {
       const realSupRows = rows.filter((r) => (r[0] ?? '').trim() !== '_none_')
       if (opts.requireSupplementaryRows && realSupRows.length === 0) {
         violations.push(`${supHeading} expected non-empty supplementary row(s)`)
       }
-      for (const row of realSupRows) {
-        if (row.length < 4 || row.some((c) => !c || PLACEHOLDER_CELL_RE.test(c))) {
+      for (const row of rows) {
+        if (row.length !== 4) {
+          violations.push(`${supHeading} row must have 4 columns (got ${row.length}): ${row.join(' | ')}`)
+          continue
+        }
+        if ((row[0] ?? '').trim() === '_none_') continue
+        if (row.some((c) => !c || PLACEHOLDER_CELL_RE.test(c))) {
           violations.push(`${supHeading} contains empty or placeholder cell: ${row.join(' | ')}`)
+        }
+        if (!ALLOWED_ARTIFACT_CELL_RE.test((row[1] ?? '').trim()) || (row[1] ?? '').trim() === '—') {
+          violations.push(`${supHeading} invalid artifact cell: ${row[1] ?? ''}`)
+        }
+        if (!ALLOWED_SUP_STATUS_RE.test((row[2] ?? '').trim())) {
+          violations.push(`${supHeading} invalid status cell: ${row[2] ?? ''}`)
         }
       }
     }
@@ -1511,12 +1563,32 @@ export function validateW2IcPrBody(markdown, opts = {}) {
     violations.push(`missing required section: ## ${gateChangesHeading}`)
   } else {
     const gcText = gateChangeLines.join('\n')
+    if (PLACEHOLDER_CELL_RE.test(gcText)) {
+      violations.push(`${gateChangesHeading} contains placeholder text`)
+    }
     if (!/between `origin\/main` and `origin\/integration\/w2`/.test(gcText)) {
       violations.push(`${gateChangesHeading} must reference origin/integration/w2`)
     }
     const { header, rows } = parseSectionTable(gateChangeLines)
-    if (!header || rows.length === 0) {
-      violations.push(`${gateChangesHeading} missing markdown table rows`)
+    if (!header || header.length !== 3 || rows.length === 0) {
+      violations.push(`${gateChangesHeading} missing 3-column markdown table rows`)
+    } else {
+      for (const row of rows) {
+        if (row.length !== 3) {
+          violations.push(`${gateChangesHeading} row must have 3 columns (got ${row.length}): ${row.join(' | ')}`)
+          continue
+        }
+        if ((row[0] ?? '').trim() === '_none_') continue
+        if (!ALLOWED_AUDIT_PR_RE.test((row[0] ?? '').trim())) {
+          violations.push(`${gateChangesHeading} invalid PR cell: ${row[0] ?? ''}`)
+        }
+        if (!ALLOWED_AUDIT_COMMIT_RE.test((row[1] ?? '').trim())) {
+          violations.push(`${gateChangesHeading} invalid Commit cell: ${row[1] ?? ''}`)
+        }
+        if (!(row[2] ?? '').trim() || PLACEHOLDER_CELL_RE.test(row[2] ?? '')) {
+          violations.push(`${gateChangesHeading} invalid or placeholder Summary cell: ${row[2] ?? ''}`)
+        }
+      }
     }
   }
 
@@ -1652,22 +1724,53 @@ export function renderIcPrBody(data) {
     const nvRows = data.notVerifiedRows
     const reportedPass = Number(data.evidenceCounts?.PASS ?? 0)
     const reportedNotVerified = Number(data.evidenceCounts?.NOT_VERIFIED ?? 0)
+    const freshPass =
+      data.freshEvidenceCounts && typeof data.freshEvidenceCounts.PASS === 'number'
+        ? data.freshEvidenceCounts.PASS
+        : null
+    const freshNotVerified =
+      data.freshEvidenceCounts && typeof data.freshEvidenceCounts.NOT_VERIFIED === 'number'
+        ? data.freshEvidenceCounts.NOT_VERIFIED
+        : null
+    const isDryRunRefreshState = evidenceStatus === 'stale' || evidenceStatus === 'missing'
 
-    if (reportedNotVerified > 0 && nvRows.length === 0) {
-      throw new Error(
-        `Refusing W2 IC PR body: W2: NOT_VERIFIED=${reportedNotVerified} but notVerifiedRows is empty (missing blocker data cannot produce an all-pass claim)`,
-      )
+    if (evidenceStatus === 'up-to-date') {
+      if (reportedNotVerified > 0 && nvRows.length === 0) {
+        throw new Error(
+          `Refusing W2 IC PR body: W2: NOT_VERIFIED=${reportedNotVerified} but notVerifiedRows is empty (missing blocker data cannot produce an all-pass claim)`,
+        )
+      }
+      if (reportedNotVerified === 0 && nvRows.length > 0) {
+        throw new Error(
+          `Refusing W2 IC PR body: W2: NOT_VERIFIED=0 on up-to-date evidence contradicts ${nvRows.length} non-empty notVerifiedRows`,
+        )
+      }
+      if (reportedNotVerified === 0 && nvRows.length === 0 && reportedPass <= 0) {
+        throw new Error(
+          `Refusing W2 IC PR body: cannot claim all Wave-2 criteria PASS without affirmative W2: PASS>0 (PASS=${reportedPass})`,
+        )
+      }
+    } else {
+      // Stale or missing committed matrix (dry-run refresh): allow clearing the final blocker
+      // when the fresh run has 0 NOT_VERIFIED rows, but still fail closed if fresh counts contradict
+      // or if neither committed nor fresh counts show affirmative PASS when claiming 0 blockers.
+      if (freshNotVerified !== null && freshNotVerified > 0 && nvRows.length === 0) {
+        throw new Error(
+          `Refusing W2 IC PR body: fresh dry-run reports W2: NOT_VERIFIED=${freshNotVerified} but notVerifiedRows is empty`,
+        )
+      }
+      if (nvRows.length === 0 && freshPass !== null && freshPass <= 0) {
+        throw new Error(
+          `Refusing W2 IC PR body: fresh dry-run has 0 blockers but W2: PASS=${freshPass}`,
+        )
+      }
+      if (nvRows.length === 0 && freshNotVerified === null && reportedNotVerified === 0 && reportedPass <= 0) {
+        throw new Error(
+          `Refusing W2 IC PR body: cannot render empty blockers without affirmative PASS>0 (PASS=${reportedPass}, status=${evidenceStatus})`,
+        )
+      }
     }
-    if (reportedNotVerified === 0 && nvRows.length > 0 && evidenceStatus === 'up-to-date') {
-      throw new Error(
-        `Refusing W2 IC PR body: W2: NOT_VERIFIED=0 on up-to-date evidence contradicts ${nvRows.length} non-empty notVerifiedRows`,
-      )
-    }
-    if (reportedNotVerified === 0 && nvRows.length === 0 && (reportedPass <= 0 || evidenceStatus !== 'up-to-date')) {
-      throw new Error(
-        `Refusing W2 IC PR body: cannot claim all Wave-2 criteria PASS without affirmative W2: PASS>0 and up-to-date committed evidence (PASS=${reportedPass}, status=${evidenceStatus})`,
-      )
-    }
+
     for (const row of nvRows) {
       if (
         !row ||
@@ -1685,7 +1788,14 @@ export function renderIcPrBody(data) {
 
     lines.push('### `NOT_VERIFIED` rows and blockers')
     lines.push('')
-    if (evidenceStatus === 'stale' && nvRows.length > 0) {
+    if (isDryRunRefreshState && nvRows.length === 0) {
+      const freshSummary =
+        freshPass !== null ? ` (\`W2: PASS=${freshPass}\`, \`W2: NOT_VERIFIED=0\`)` : ''
+      lines.push(
+        `> Note: committed \`${evidenceDocRel}\` is ${evidenceStatus} (committed counts: \`W2: PASS=${reportedPass}\`, \`W2: NOT_VERIFIED=${reportedNotVerified}\`); fresh dry-run matrix has 0 \`NOT_VERIFIED\` blockers${freshSummary}. Refresh and commit \`${evidenceDocRel}\` before live IC assembly.`,
+      )
+      lines.push('')
+    } else if (evidenceStatus === 'stale' && nvRows.length > 0) {
       lines.push(
         `> Note: committed \`${evidenceDocRel}\` is stale (reported \`W2: NOT_VERIFIED=${reportedNotVerified}\`); the table below lists the ${nvRows.length} unique \`NOT_VERIFIED\` test ID(s) from the fresh dry-run matrix (not all pass).`,
       )
@@ -1694,7 +1804,13 @@ export function renderIcPrBody(data) {
     lines.push('| Test ID | Latest Artifact | Blocker | Reason |')
     lines.push('| --- | --- | --- | --- |')
     if (nvRows.length === 0) {
-      lines.push('| _none_ | — | — | All Wave-2 acceptance criteria are `W2: PASS` |')
+      if (isDryRunRefreshState) {
+        lines.push(
+          `| _none_ | — | — | Fresh dry-run has 0 blockers; refresh committed \`${evidenceDocRel}\` before live IC assembly (committed matrix is ${evidenceStatus}, not yet verified all-pass) |`,
+        )
+      } else {
+        lines.push('| _none_ | — | — | All Wave-2 acceptance criteria are `W2: PASS` |')
+      }
     } else {
       for (const row of nvRows) {
         const blocker = classifyNotVerifiedBlocker(row.reason)
@@ -1760,6 +1876,7 @@ export function renderIcPrBody(data) {
     const completenessViolations = validateW2IcPrBody(markdown, {
       expectedNotVerifiedTestIds: (data.notVerifiedRows ?? []).map((r) => r.testId),
       expectedSuites: Object.keys(data.suites),
+      requireSupplementaryRows: Array.isArray(data.supplementaryRows) && data.supplementaryRows.length > 0,
     })
     if (completenessViolations.length > 0) {
       throw new Error(
@@ -2163,6 +2280,7 @@ export function runIcBuild(options = {}) {
     suites,
     pendingGates,
     evidenceCounts: linkedCounts,
+    freshEvidenceCounts: generatedEvidence.counts,
     committedEvidenceStatus,
     gateChanges,
     notVerifiedRows: generatedEvidence.notVerifiedRows ?? [],

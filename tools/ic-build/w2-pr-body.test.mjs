@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
   classifyNotVerifiedBlocker,
@@ -6,6 +9,7 @@ import {
   renderIcPrBody,
   validateW2IcPrBody,
 } from './index.mjs'
+import { runW2IcBuild } from './w2.mjs'
 
 function makeBaseW2Input(overrides = {}) {
   return {
@@ -188,8 +192,56 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
     const tbdViolations = validateW2IcPrBody(tbdSup, expectedOpts)
     assert.ok(
       tbdViolations.some((v) => /Supplementary checks \(uncounted\) contains placeholder text/.test(v)) &&
-        tbdViolations.some((v) => /Supplementary checks \(uncounted\) missing markdown table rows/.test(v)),
+        tbdViolations.some((v) => /Supplementary checks \(uncounted\) missing 4-column markdown table rows/.test(v)),
       'must reject TBD placeholder replacing supplementary table',
+    )
+
+    // 6. Truncate host gate row to 1 column ("| `host` (GitHub macOS, real DSH) |")
+    const shortHostRow = valid.replace(/^\| `host` \(GitHub macOS.*$/m, '| `host` (GitHub macOS, real DSH) |')
+    assert.ok(
+      validateW2IcPrBody(shortHostRow, expectedOpts).some((v) => /Gates table row must have 4 columns/.test(v)),
+      'must reject truncated 1-column host gate row',
+    )
+
+    // 7. Replace D300b audit row with "| TODO | TBD | FIXME |"
+    const placeholderAuditRow = valid.replace(/^\| #218 \|.*$/m, '| TODO | TBD | FIXME |')
+    const auditViolations = validateW2IcPrBody(placeholderAuditRow, expectedOpts)
+    assert.ok(
+      auditViolations.some((v) => /invalid PR cell/.test(v)) &&
+        auditViolations.some((v) => /invalid Commit cell/.test(v)) &&
+        auditViolations.some((v) => /placeholder Summary cell/.test(v)),
+      'must reject placeholder D300b audit row',
+    )
+
+    // 8. Replace Acceptance matrix line with "- Acceptance matrix: TODO"
+    const todoMatrix = valid.replace(/^- Acceptance matrix:.*$/m, '- Acceptance matrix: TODO')
+    assert.ok(
+      validateW2IcPrBody(todoMatrix, expectedOpts).some((v) => /missing valid Acceptance matrix path/.test(v)),
+      'must reject placeholder Acceptance matrix line',
+    )
+
+    // 9. Replace COMP-02 artifact with TODO (and angle-bracket placeholder <path>)
+    for (const badArtifact of ['TODO', '<artifact-path>']) {
+      const badComp02Art = valid.replace(
+        '`artifacts/evidence/COMP-02/2027-01-02T07-00-00Z/manifest.json`',
+        badArtifact,
+      )
+      assert.ok(
+        validateW2IcPrBody(badComp02Art, expectedOpts).some((v) => /invalid artifact cell for `COMP-02`/.test(v)),
+        `must reject bad COMP-02 artifact "${badArtifact}"`,
+      )
+    }
+
+    // 10. Replace populated supplementary row with empty-state row while requireSupplementaryRows=true
+    const emptyReplacedSup = valid.replace(
+      /^\| Public `@conductable\/api-v1`.*$/m,
+      '| _none_ | — | — | No supplementary manifests present in this run |',
+    )
+    assert.ok(
+      validateW2IcPrBody(emptyReplacedSup, { ...expectedOpts, requireSupplementaryRows: true }).some((v) =>
+        /expected non-empty supplementary row/.test(v),
+      ),
+      'must reject empty supplementary table when source supplementary rows exist',
     )
   })
 
@@ -259,5 +311,141 @@ describe('tools/ic-build Wave-2 PR body completeness & fail-closed validation (d
     )
     assert.deepEqual(validateW2IcPrBody(allPassBody), [])
     assert.match(allPassBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+
+    // 8. Clearing final blocker on stale committed matrix (dry-run refresh) -> succeeds, emits refresh-required row, NEVER claims committed all-pass
+    const staleClearedBody = renderIcPrBody(
+      makeBaseW2Input({
+        evidenceCounts: { PASS: 10, NOT_VERIFIED: 6 },
+        freshEvidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
+        committedEvidenceStatus: 'stale',
+        notVerifiedRows: [],
+      }),
+    )
+    assert.deepEqual(validateW2IcPrBody(staleClearedBody, { requireSupplementaryRows: true }), [])
+    assert.match(staleClearedBody, /Fresh dry-run has 0 blockers; refresh committed/)
+    assert.match(staleClearedBody, /W2: PASS=16/)
+    assert.doesNotMatch(staleClearedBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+
+    // 9. Missing committed matrix with fresh all-pass dry-run -> succeeds, emits refresh-required row, NEVER claims committed all-pass
+    const missingClearedBody = renderIcPrBody(
+      makeBaseW2Input({
+        evidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
+        freshEvidenceCounts: { PASS: 16, NOT_VERIFIED: 0 },
+        committedEvidenceStatus: 'missing',
+        notVerifiedRows: [],
+      }),
+    )
+    assert.deepEqual(validateW2IcPrBody(missingClearedBody, { requireSupplementaryRows: true }), [])
+    assert.match(missingClearedBody, /Fresh dry-run has 0 blockers; refresh committed/)
+    assert.doesNotMatch(missingClearedBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+
+    // 10. Stale dry-run where fresh counts still have NOT_VERIFIED=1 but notVerifiedRows=[] -> STILL throws
+    assert.throws(
+      () =>
+        renderIcPrBody(
+          makeBaseW2Input({
+            evidenceCounts: { PASS: 10, NOT_VERIFIED: 6 },
+            freshEvidenceCounts: { PASS: 15, NOT_VERIFIED: 1 },
+            committedEvidenceStatus: 'stale',
+            notVerifiedRows: [],
+          }),
+        ),
+      /fresh dry-run reports W2: NOT_VERIFIED=1 but notVerifiedRows is empty/,
+    )
+
+    // 11. Exact repro without freshEvidenceCounts: stale committed matrix (6 blockers) + notVerifiedRows=[] succeeds cleanly
+    const reproStale = renderIcPrBody(makeBaseW2Input({ committedEvidenceStatus: 'stale', notVerifiedRows: [] }))
+    assert.deepEqual(validateW2IcPrBody(reproStale, { requireSupplementaryRows: true }), [])
+    assert.doesNotMatch(reproStale, /All Wave-2 acceptance criteria are `W2: PASS`/)
+
+    // 12. End-to-end dry-run artifact output via runW2IcBuild (pure in-memory adapter, zero git ops):
+    //     committed W2-evidence.md is stale (1 NOT_VERIFIED), fresh evidence clears the final blocker (PASS=1, NOT_VERIFIED=0) ->
+    //     dryRun=true writes W2-evidence.md and pr-body.md cleanly, while dryRun=false still refuses stale committed evidence.
+    const tmp = mkdtempSync(join(tmpdir(), 'ic-build-w2-clear-final-'))
+    try {
+      const sha = '6da1f5e000000000000000000000000000000000'
+      const evDir = join(tmp, 'artifacts/evidence')
+      const outDir = join(tmp, 'artifacts/tmp/ic-w2')
+      mkdirSync(join(evDir, 'COMP-01/2027-01-02T09-00-00Z'), { recursive: true })
+      writeFileSync(
+        join(evDir, 'COMP-01/2027-01-02T09-00-00Z/manifest.json'),
+        JSON.stringify({
+          requirement: 'R07',
+          test: 'COMP-01',
+          status: 'PASS',
+          mode: 'deterministic',
+          command: 'corepack pnpm test:compat',
+          conductableCommit: sha,
+          gitDirty: false,
+          versions: { node: '24.21.0' },
+          actual: {
+            passedCases: 15,
+            dshCliChecked: true,
+            detectedDshCliVersion: '0.4.1-alpha.1',
+            detectedCordisVersion: '4.3.1-alpha.1',
+          },
+        }),
+      )
+      const staleCommittedMd = [
+        '# Wave-2 Integration Candidate — Acceptance Evidence',
+        '| Acceptance Criterion | Test ID | Command | Latest Artifact | Status | Notes / Reason |',
+        '| --- | --- | --- | --- | --- | --- |',
+        '| Host support matrix alignment | `COMP-01` | `pnpm test:compat` | — | `W2: NOT_VERIFIED` | pending |',
+      ].join('\n')
+      const stubAdapter = {
+        fetchBranches() {},
+        revParse(ref) {
+          if (ref === 'refs/remotes/origin/main') return 'fa88f9448e93c3bdff168e284be0330be9e97a19'
+          return sha
+        },
+        verifyIntegrationPushCi: () => ({ ok: true, runId: 53272567770 }),
+        diffStat: () => ' 1 file changed',
+        listRemovedFromBase: () => [],
+        listGateChangeCommits: () => [],
+        listDirAtRef: (_sha, dir) => (dir === 'requirements' ? ['requirements/R07.yaml'] : []),
+        readFileAtRef: (_sha, rel) => {
+          if (rel === 'requirements/R07.yaml') {
+            return 'id: R07\ntitle: "Compatibility"\nacceptance_tests: [COMP-01]\n'
+          }
+          if (rel === 'tests/suites.json') return JSON.stringify({ compat: ['tests/compat/**/*.test.ts'] })
+          if (rel === 'tests/pending-gates.json') return '[]'
+          if (rel === 'docs/delivery/W2-evidence.md') return staleCommittedMd
+          return null
+        },
+        getParents: () => [],
+        listChangedFiles: () => [],
+      }
+
+      const dryRes = runW2IcBuild({
+        repoRoot: tmp,
+        evidenceDir: evDir,
+        outDir,
+        dateStamp: '20270102',
+        dryRun: true,
+        adapter: /** @type {any} */ (stubAdapter),
+      })
+      assert.equal(dryRes.ok, true)
+      assert.equal(existsSync(join(outDir, 'W2-evidence.md')), true)
+      assert.equal(existsSync(join(outDir, 'pr-body.md')), true)
+      const writtenEv = readFileSync(join(outDir, 'W2-evidence.md'), 'utf8')
+      const writtenBody = readFileSync(join(outDir, 'pr-body.md'), 'utf8')
+      assert.match(writtenEv, /\| `COMP-01` \| .* \| `W2: PASS` \|/)
+      assert.match(writtenBody, /Fresh dry-run has 0 blockers; refresh committed/)
+      assert.doesNotMatch(writtenBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+
+      // Live mode (dryRun: false) MUST still refuse stale committed W2-evidence.md
+      const liveRes = runW2IcBuild({
+        repoRoot: tmp,
+        evidenceDir: evDir,
+        outDir,
+        dateStamp: '20270102',
+        dryRun: false,
+        adapter: /** @type {any} */ (stubAdapter),
+      })
+      assert.equal(liveRes.ok, false)
+      assert.match(liveRes.message, /refusing live IC assembly: docs\/delivery\/W2-evidence\.md is stale/)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
