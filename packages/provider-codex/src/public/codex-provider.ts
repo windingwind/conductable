@@ -130,6 +130,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private connectivity: SessionConnectivity = 'disconnected'
   private readonly sessions = new Map<string, TrackedSessionState>()
   private readonly pendingRequests = new Map<string, TrackedServerRequest>()
+  private readonly inFlightServerRequests = new Map<string, Promise<void>>()
+  private readonly resolvedBeforeOpen = new Set<string>()
   private readonly unconfirmedApprovals = new Map<string, UnconfirmedApprovalResolution>()
   private readonly pendingReconcileApprovals = new Map<string, UnconfirmedApprovalResolution>()
   // Bounded transient correlation cache for create retries (not a business ledger; cleared on dispose).
@@ -248,6 +250,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   async discover(query?: DiscoverQueryV1): Promise<PageV1<SessionObservation>> {
     await this.ensureConnected()
     await refreshAllNativeThreads(this.client, this.providerInstanceId, this.sessions)
+    await this.flushInFlightServerRequests()
     return paginateDiscoveredSessions(this.sessions.values(), query, (s) =>
       this.observe(s, 'snapshot', 'authoritative'),
     )
@@ -258,6 +261,7 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     if (!isCanonicalRef(this.providerInstanceId, ref)) {
       throw conductableError('NOT_FOUND', `Session ref does not belong to ${this.providerInstanceId}`)
     }
+    await this.flushInFlightServerRequests()
     const tracked = this.sessions.get(ref.nativeId)
     if (tracked) return this.observe(tracked, 'snapshot', 'authoritative')
 
@@ -385,6 +389,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     this.client = null
     this.initializingClient = null
     this.recentCreateCorrelation.clear()
+    this.inFlightServerRequests.clear()
+    this.resolvedBeforeOpen.clear()
     this.listeners.clear()
     if (active) await active.dispose()
     if (initializing && initializing !== active) await initializing.dispose()
@@ -442,6 +448,9 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     if (!client) {
       return this.rejected(cmd.requestId, conductableError('UNAVAILABLE', 'Codex App Server disconnected'))
     }
+    if (cmd.kind === 'resolveRequest') {
+      await this.flushInFlightServerRequests()
+    }
 
     return executeCodexCommand(
       {
@@ -490,6 +499,10 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
           requestId: unconfirmed.requestId,
           outcome: 'completed',
         })
+        return
+      }
+      if (this.inFlightServerRequests.has(nativeRequestId)) {
+        this.resolvedBeforeOpen.add(nativeRequestId)
         return
       }
       const tracked = this.pendingRequests.get(nativeRequestId)
@@ -560,17 +573,39 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
   }
 
+  private async flushInFlightServerRequests(): Promise<void> {
+    if (this.inFlightServerRequests.size === 0) return
+    await Promise.allSettled(Array.from(this.inFlightServerRequests.values()))
+  }
+
   private handleServerRequest(ev: ServerRequestEnvelope): void {
     if (ev.generation !== this.generation) return
-    const tracked = mapServerRequestToPending(
+    const epoch = this.disposeEpoch
+    const nativeRequestId = encodeWireRequestId(ev.request.id)
+    const task = mapServerRequestToPending(
       this.providerInstanceId,
       ev.generation,
       ev.request,
       this.now(),
       this.incarnationId,
+    ).then(
+      (tracked) => {
+        if (this.inFlightServerRequests.get(nativeRequestId) === task) {
+          this.inFlightServerRequests.delete(nativeRequestId)
+        }
+        if (this.resolvedBeforeOpen.delete(nativeRequestId)) return
+        if (epoch !== this.disposeEpoch || ev.generation !== this.generation || !this.initialized) return
+        this.pendingRequests.set(tracked.pending.nativeRequestId, tracked)
+        this.emit({ kind: 'request.opened', sessionRef: tracked.pending.sessionRef, request: tracked.pending })
+      },
+      () => {
+        if (this.inFlightServerRequests.get(nativeRequestId) === task) {
+          this.inFlightServerRequests.delete(nativeRequestId)
+        }
+        this.resolvedBeforeOpen.delete(nativeRequestId)
+      },
     )
-    this.pendingRequests.set(tracked.pending.nativeRequestId, tracked)
-    this.emit({ kind: 'request.opened', sessionRef: tracked.pending.sessionRef, request: tracked.pending })
+    this.inFlightServerRequests.set(nativeRequestId, task)
   }
 
   private handleClientClose(closedGen: number, reason: string): void {
@@ -579,6 +614,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     this.connectivity = 'disconnected'
     const expired = Array.from(this.pendingRequests.values())
     this.pendingRequests.clear()
+    this.inFlightServerRequests.clear()
+    this.resolvedBeforeOpen.clear()
     for (const [reqId, res] of this.unconfirmedApprovals.entries()) {
       this.pendingReconcileApprovals.set(reqId, res)
     }

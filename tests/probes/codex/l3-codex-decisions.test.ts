@@ -396,7 +396,7 @@ describe('L3(codex): live ADR-0011 Decisions (DEC-01..03) and volatile-approval 
       const [req1Ev, opened1] = await Promise.all([req1OpenedPromise, dec1OpenedPromise])
       const pending1: PendingRequest = req1Ev.request
 
-      const bindingCheck = verifyNativeApprovalPayloadAndDigest(
+      const bindingCheck = await verifyNativeApprovalPayloadAndDigest(
         rawTraces,
         pending1.nativeRequestId,
         'w2-decision-peer',

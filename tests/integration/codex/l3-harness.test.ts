@@ -174,7 +174,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
     }
   })
 
-  it('verifies native MCP approval payload carries to/body and digest changes when mutating either argument', () => {
+  it('verifies native MCP approval payload carries to/body and digest changes when mutating either argument', async () => {
     const validTraces = [
       {
         ts: '2027-01-01T00:00:00.000Z',
@@ -196,7 +196,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
       },
     ]
 
-    const ok = verifyNativeApprovalPayloadAndDigest(validTraces, '0', 'l3-approval-target', 'L3-BOUND-APPROVAL')
+    const ok = await verifyNativeApprovalPayloadAndDigest(validTraces, '0', 'l3-approval-target', 'L3-BOUND-APPROVAL')
     expect(ok.ok).toBe(true)
     if (ok.ok) {
       expect(ok.mapperDigestSensitiveToTo).toBe(true)
@@ -215,7 +215,7 @@ describe('L3(codex) harness preflight, approval binding check, and evidence reda
         },
       },
     ]
-    const missing = verifyNativeApprovalPayloadAndDigest(missingArgsTraces, '1', 'l3-approval-target', 'L3-BOUND-APPROVAL')
+    const missing = await verifyNativeApprovalPayloadAndDigest(missingArgsTraces, '1', 'l3-approval-target', 'L3-BOUND-APPROVAL')
     expect(missing.ok).toBe(false)
   })
 

@@ -233,12 +233,12 @@ export type NativeApprovalBindingCheck =
  * `mapServerRequestToPending` under one fixed incarnation to prove the provider mapper retains
  * and hashes both arguments.
  */
-export function verifyNativeApprovalPayloadAndDigest(
+export async function verifyNativeApprovalPayloadAndDigest(
   rawTraces: readonly TraceFrame[],
   nativeRequestId: string,
   expectedTo: string,
   expectedBodyFragment: string,
-): NativeApprovalBindingCheck {
+): Promise<NativeApprovalBindingCheck> {
   const match = rawTraces.find((entry) => {
     if (entry.dir !== 'in' || !entry.frame || typeof entry.frame !== 'object') return false
     const frame = entry.frame as Record<string, unknown>
@@ -282,9 +282,9 @@ export function verifyNativeApprovalPayloadAndDigest(
     },
   } as unknown as ServerRequest
 
-  const baseDigest = mapServerRequestToPending(providerId, 1, baseReq, ts, fixedIncarnation).pending.actionDigest
-  const mutatedToDigest = mapServerRequestToPending(providerId, 1, mutatedToReq, ts, fixedIncarnation).pending.actionDigest
-  const mutatedBodyDigest = mapServerRequestToPending(providerId, 1, mutatedBodyReq, ts, fixedIncarnation).pending.actionDigest
+  const baseDigest = (await mapServerRequestToPending(providerId, 1, baseReq, ts, fixedIncarnation)).pending.actionDigest
+  const mutatedToDigest = (await mapServerRequestToPending(providerId, 1, mutatedToReq, ts, fixedIncarnation)).pending.actionDigest
+  const mutatedBodyDigest = (await mapServerRequestToPending(providerId, 1, mutatedBodyReq, ts, fixedIncarnation)).pending.actionDigest
 
   return {
     ok: true,

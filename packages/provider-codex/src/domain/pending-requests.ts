@@ -5,10 +5,10 @@
  * Uses lossless JSON encoding for wire RequestIds so numeric `42` and string `"42"`
  * never alias, and binds digests to the connection incarnation so reloads cannot replay.
  */
-import { createHash } from 'node:crypto'
 import {
-  canonicalJson,
+  computeActionDigest as computeSharedActionDigest,
   conductableError,
+  type ActionDigest,
   type ConductableErrorV1,
   type IsoTimestamp,
   type JsonValue,
@@ -50,32 +50,18 @@ export function encodeWireRequestId(id: RequestId): string {
   return JSON.stringify(id)
 }
 
-function toJsonValue(value: unknown): JsonValue {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : toJsonValue(item)))
-  if (typeof value === 'object') {
-    const out: { [key: string]: JsonValue } = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        Object.defineProperty(out, k, {
-          value: toJsonValue(v),
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        })
-      }
-    }
-    return out
-  }
-  return null
-}
-
-/** Computes a deterministic SHA-256 action digest binding method, payload, and optional incarnation via api-v1 canonicalJson. */
-export function computeActionDigest(method: string, params: unknown, incarnationId?: string): string {
+/**
+ * Computes a deterministic RFC 8785 SHA-256 `ActionDigest` binding method, payload, and optional
+ * incarnation via the shared `@conductable/api-v1/common` `computeActionDigest` helper.
+ * Rejects non-finite numbers (`NaN`, `Infinity`, `-Infinity`) and other non-JSON values with `RangeError`.
+ */
+export async function computeActionDigest(
+  method: string,
+  params: unknown,
+  incarnationId?: string,
+): Promise<ActionDigest> {
   const payload = incarnationId ? { incarnationId, method, params } : { method, params }
-  const hash = createHash('sha256').update(canonicalJson(toJsonValue(payload))).digest('hex')
-  return `sha256:${hash}`
+  return computeSharedActionDigest(payload as JsonValue)
 }
 
 function extractThreadId(request: ServerRequest): string {
@@ -122,17 +108,17 @@ function classifyRequest(request: ServerRequest): {
 }
 
 /** Maps a Codex `ServerRequest` into a tracked, generation- and incarnation-bound `PendingRequest`. */
-export function mapServerRequestToPending(
+export async function mapServerRequestToPending(
   providerInstanceId: ProviderInstanceId,
   generation: number,
   request: ServerRequest,
   nowIso: IsoTimestamp,
   incarnationId?: string,
-): TrackedServerRequest {
+): Promise<TrackedServerRequest> {
   const threadId = extractThreadId(request)
   const sessionRef = makeSessionRef(providerInstanceId, asNativeSessionId(threadId))
   const { kind, summary, detail } = classifyRequest(request)
-  const actionDigest = computeActionDigest(request.method, request.params, incarnationId)
+  const actionDigest = await computeActionDigest(request.method, request.params, incarnationId)
   const questionIds =
     request.method === 'item/tool/requestUserInput'
       ? request.params.questions.map((q) => q.id)
