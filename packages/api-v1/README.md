@@ -19,10 +19,10 @@ Public contract package for third-party Conductable extensions (providers, polic
 
 ## `apiRange` Negotiation
 
-Every in-process provider registration (`ProviderRegistrationV1.apiRange`) and policy plugin declares the semver range of the host API it requires (e.g. `'^1.0.0'`, `'1.0.0'`, `'>=1.0.0 <2.0.0'`), evaluated with `satisfiesApiRange(hostApiVersion, apiRange)`.
+Every third-party plugin declares the semver range of the host API it requires (e.g. `'^1.0.0'`, `'1.0.0'`, `'>=1.0.0 <2.0.0'`), evaluated with `satisfiesApiRange(hostApiVersion, apiRange)`:
 
-- **Fail-closed on mismatch:** both too-old ranges (e.g. `^0.9.0`, `<1.0.0`) and too-new ranges (e.g. `^2.0.0`, `>=2.0.0`, `^1.1.0`) are rejected with a structured `ConductableErrorV1` (`code: 'UNSUPPORTED'`) whose `message` names the rejected range.
-- **Atomic refusal:** a rejected registration never subscribes, never increments registration epochs, never mutates active registries, and never disturbs already-registered plugins.
+- **Provider registrations (`ProviderRegistrationV1.apiRange`):** enforced directly by `SessionRegistryV1.register('provider', spec)`. Both too-old ranges (e.g. `^0.9.0`, `<1.0.0`) and too-new ranges (e.g. `^2.0.0`, `>=2.0.0`, `^1.1.0`) fail closed with a structured `ConductableErrorV1` (`code: 'UNSUPPORTED'`) whose `message` names the rejected range. Refusal is atomic: a rejected provider never subscribes, never increments registration epochs, never mutates active registries, and never disturbs already-registered plugins.
+- **Policy plugins (`OrganizationRegistryV1.register('policy', AuthorityPolicyV1)`):** `AuthorityPolicyV1` has no `apiRange` field and `OrganizationRegistryV1.register` takes no range argument. Policy plugins own the check and must validate `satisfiesApiRange(servedVersion, apiRange)` — throwing `conductableError('UNSUPPORTED', ...)` naming the range — **before** calling `organization.register('policy', policy)` (see Example 3 and `examples/policy/src/index.ts`).
 
 ## Public Surfaces
 
@@ -33,11 +33,11 @@ Every in-process provider registration (`ProviderRegistrationV1.apiRange`) and p
 | `@conductable/api-v1/session` | `conductableSessionV1`, `conductableRecoveryGateV1` | `SessionRegistryV1.register('provider', ProviderRegistrationV1)` (`apiRange`-checked) and `register('toolAttachmentResolver', ...)`. `RuntimeProviderV1` SPI; `SessionClientV1` queries (`list`, `get`, `history`, `capabilities`, `commandStatus`) and ledged commands (`create`, `resume`, `send`, `steer`, `interrupt`, `detach`, `resolveRequest`). |
 | `@conductable/api-v1/organization` | `conductableOrganizationV1` | `OrganizationRegistryV1.register('policy', AuthorityPolicyV1)` (strictly monotonic: may return `{ effect: 'deny', reason }` or `undefined`, never widen grants). `OrganizationClientV1` queries/commands for participants, scopes, relations, bindings, grants, audit, `explainAuthority`, `resolveReportRecipients`, **organization templates** (`listTemplates`, `previewTemplate`, `applyTemplate` with revision CAS and conflict preservation for `personal-default` / `team-two-level-conductor`), and **canonical channel `EndpointRef`s** (below). |
 | `@conductable/api-v1/messaging` | `conductableMessagingV1` | `MessagingRegistryV1` (endpoint transports and wakeup hooks) and `MessagingClientV1` for authenticated direct messaging with durable inbox/outbox, `accepted`/`delivered`/`processed`/`IN_DOUBT` states, wakeup batching, and hop-limit enforcement (no LLM relay). |
-| `@conductable/api-v1/coordination` | `conductableCoordinationV1` | `CoordinationRegistryV1` and `CoordinationClientV1`: distinct `Task`, `Assignment` (exclusive CAS / collaborative), `ExecutionLease`, `Run`, `Attempt`, and `TaskReport` lifecycle, plus **decisions & escalation** (`DecisionRecordV1`, serial nested escalation preserving original `DecisionId`, native-request + action-digest + generation binding, and revision CAS). |
+| `@conductable/api-v1/coordination` | `conductableCoordinationV1` | `CoordinationRegistryV1` and `CoordinationClientV1`: distinct `Task`, `Assignment` (exclusive CAS / collaborative), `ExecutionLease`, `Run`, `Attempt`, and `TaskReport` lifecycle, plus **decisions & escalation** (`DecisionV1`, serial nested escalation preserving original `DecisionId`, native-request + action-digest + generation binding, and revision CAS). |
 
 ### Canonical Channel `EndpointRef` Format (`@conductable/api-v1/organization`)
 
-Human channel endpoints validated by `parseChannelEndpointRef` / `isValidChannelEndpointRef` / `isChannelEndpointRef` must follow `<platform>:<botOrAppId>:<verifiedPlatformUserId>`:
+Use `parseChannelEndpointRef` or `isValidChannelEndpointRef` to validate human channel endpoints against the canonical `<platform>:<botOrAppId>:<verifiedPlatformUserId>` syntax (`isChannelEndpointRef` is a case-insensitive prefix detector only — it returns `true` for any `telegram:`/`discord:`/`feishu:` prefix even when the rest of the ref is malformed):
 
 - **Telegram:** `telegram:<botId>:<positiveDecimalUserId>` (e.g. `telegram:bot1:123456789`) — rejects negative group IDs and `@handles`.
 - **Discord:** `discord:<appId>:<positiveDecimalSnowflake>` (e.g. `discord:app1:123456789012345678`) — rejects mentions (`<#...>`) and non-numeric IDs.
@@ -106,10 +106,10 @@ export function registerCustomProvider(
 }
 ```
 
-### 3. Restrictive Policy, Templates & Channel `EndpointRef`s (`@conductable/api-v1/organization`)
+### 3. Restrictive Policy (`apiRange` Guard), Templates & Channel `EndpointRef`s (`@conductable/api-v1/organization`)
 
 ```ts
-import type { Disposer } from '@conductable/api-v1/common'
+import { conductableError, satisfiesApiRange, type Disposer } from '@conductable/api-v1/common'
 import {
   TEAM_TWO_LEVEL_CONDUCTOR_TEMPLATE_ID,
   isValidChannelEndpointRef,
@@ -123,9 +123,17 @@ import {
 } from '@conductable/api-v1/organization'
 
 export function registerScopeDenyPolicy(
-  organization: OrganizationRegistryV1,
+  organization: OrganizationRegistryV1 & { readonly apiVersion?: string },
   deniedScope: ScopeId,
+  apiRange = '^1.0.0',
 ): Disposer {
+  const servedVersion = organization.apiVersion ?? '1.0.0'
+  if (!satisfiesApiRange(servedVersion, apiRange)) {
+    throw conductableError(
+      'UNSUPPORTED',
+      `policy requires apiRange '${apiRange}', host serves ${servedVersion}`,
+    )
+  }
   const policy: AuthorityPolicyV1 = {
     id: 'policy:restrict-scope' as PolicyId,
     name: 'Restrict Scope Policy',
@@ -156,7 +164,7 @@ export function validateFeishuEndpoint(raw: string): string | undefined {
 ```ts
 import type { AccessServiceV1, BoundClientV1 } from '@conductable/api-v1/access'
 import { asRequestId } from '@conductable/api-v1/common'
-import type { DecisionId, TaskId } from '@conductable/api-v1/coordination'
+import type { DecisionId, DecisionV1, TaskId } from '@conductable/api-v1/coordination'
 import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 
 export async function inspectBoundWork(
@@ -166,7 +174,7 @@ export async function inspectBoundWork(
   scopeId: ScopeId,
   taskId: TaskId,
   decisionId: DecisionId,
-): Promise<BoundClientV1 | undefined> {
+): Promise<{ client: BoundClientV1; decision: DecisionV1 | undefined } | undefined> {
   const auth = await access.authenticate({ kind: 'localOwner', secret: ownerSecret })
   if (!auth.ok) return undefined
   const client = auth.value
@@ -181,10 +189,12 @@ export async function inspectBoundWork(
       delivery: 'wake',
     })
   }
+  let decision: DecisionV1 | undefined
   if (client.coordination) {
     await client.coordination.query('getTask', { taskId })
-    await client.coordination.query('getDecision', { decisionId })
+    const res = await client.coordination.query('getDecision', { decisionId })
+    if (res.ok) decision = res.value
   }
-  return client
+  return { client, decision }
 }
 ```

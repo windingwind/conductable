@@ -17,18 +17,18 @@ Do **not** execute this procedure until the M2 Integration Candidate squash PR h
 
 ### Prerequisites
 
-1. Clean checkout with `origin/main` fetched and `git status --porcelain` empty.
-2. Record the exact `main` merge commit SHA:
+1. Run from a **prepared Wave-2 tooling checkout** (e.g. `integration/w2` or later) with `git status --porcelain` empty, dependencies installed (`corepack pnpm install --frozen-lockfile`), and current workspace packages built (`corepack pnpm build`). The M2 IC tree on `main` contains only `build-rc-fixture.mjs` in `scripts/compat/`, and `pack-rc-baseline.mjs` relies on the current checkout's `scripts/compat/pack-rc-baseline.mjs` and `node_modules/.bin/tsc`.
+2. Record the exact **M2 IC merge commit SHA on `main`** (pin that exact merge SHA even if `main` has advanced since):
    ```bash
    git fetch origin
-   MAIN_SHA="$(git rev-parse origin/main)"
+   MAIN_SHA="<exact-40-hex-m2-ic-merge-sha-on-main>"
    SHORT_SHA="${MAIN_SHA:0:7}"
    OUT_DIR="artifacts/rc-baselines/m2-rc-${SHORT_SHA}"
    ```
 
 ### Step 1 — Pack `@conductable/api-v1` and Pre-Compile `rc-consumer` from `MAIN_SHA`
 
-Run the baseline packer against the `main` merge commit:
+Run the baseline packer against the pinned `MAIN_SHA`:
 
 ```bash
 node scripts/compat/pack-rc-baseline.mjs \
@@ -37,7 +37,7 @@ node scripts/compat/pack-rc-baseline.mjs \
 ```
 
 This exports `packages/api-v1` and `fixtures/legacy-plugins/rc-consumer` via `git archive "$MAIN_SHA"`, builds and packs `@conductable/api-v1` into a content-addressed `.tgz`, compiles `rc-consumer` once against that tarball, and writes:
-- `conductable-api-v1-<sha12>.tgz`
+- `tarballs/conductable-api-v1-<sha12>.tgz`
 - `consumer/dist/consumer.js`
 - `baseline-manifest.json` (`resolvedCommit`, `packageVersion`, `contractReportSha256`, `tarball`, `tarballSha256`, `compiledConsumer`, `compiledConsumerSha256`)
 - `SHA256SUMS`
@@ -66,7 +66,7 @@ Retain the entire `"$OUT_DIR"` directory as the immutable frozen RC artifact bun
 
 ### Step 3 — Pin SHA-256s in `fixtures/legacy-plugins/`
 
-1. Update `fixtures/legacy-plugins/comp01-baseline.json` using values from `"$OUT_DIR/baseline-manifest.json"`:
+1. Pin the historical frozen-RC baseline metadata in `fixtures/legacy-plugins/comp01-baseline.json` using values from `"$OUT_DIR/baseline-manifest.json"`:
    - `baselineId`: `"m2-rc-${SHORT_SHA}"`
    - `isRealFrozenRc`: `true`
    - `gitRef`: full 40-hex `MAIN_SHA`
@@ -75,7 +75,7 @@ Retain the entire `"$OUT_DIR"` directory as the immutable frozen RC artifact bun
    - `pinnedTarballSha256`: `tarballSha256` from `baseline-manifest.json` / `SHA256SUMS`
    - `pinnedConsumerSha256`: `compiledConsumerSha256` from `baseline-manifest.json` / `SHA256SUMS`
    - `expectedExports`: sorted export keys at `MAIN_SHA`
-2. If `packageVersion` or `expectedExports` changed at freeze, update `fixtures/legacy-plugins/api-v1-rc-fixture.json` (`packageVersion`, `reportSha256`, `expectedExports`) to match.
+2. Keep `fixtures/legacy-plugins/api-v1-rc-fixture.json` aligned with the **current** development surface checked by `scripts/compat/build-rc-fixture.mjs` — do not overwrite it with historical `MAIN_SHA` metadata if the current branch has additive contract changes.
 3. Record the example tarball SHA-256s from `"$OUT_DIR/examples/SHA256SUMS"` in a companion JSON file (e.g. `fixtures/legacy-plugins/rc-examples-baseline.json`) using neutral field names (`tarballSha256`, `reportSha256` — avoid `api*`-prefixed keys next to 64-hex hashes, which trigger secret-scan false positives).
 
 ### Step 4 — Verify Zero-Compilation Frozen Compatibility Before Committing
@@ -93,7 +93,6 @@ Confirm both `COMP-01` and `E07-compat` pass with zero compilation of the baseli
 
 - **Must contain:**
   - Updated `fixtures/legacy-plugins/comp01-baseline.json` with `isRealFrozenRc: true`, full `MAIN_SHA`, `packageVersion`, `contractReportSha256`, `pinnedTarballSha256`, `pinnedConsumerSha256`, and `expectedExports`.
-  - Updated `fixtures/legacy-plugins/api-v1-rc-fixture.json` (if version or exports changed at freeze).
   - Tracked SHA-256 metadata for the three packed example tarballs (`examples/provider`, `examples/policy`, `examples/custom-client`) from `MAIN_SHA`.
   - Commit message recording the exact `MAIN_SHA`, package versions, and the location/release tag where the retained `CONDUCTABLE_COMP01_FROZEN_DIR` artifact bundle is archived.
 - **Must not contain:**
