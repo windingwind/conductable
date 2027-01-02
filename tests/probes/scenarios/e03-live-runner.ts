@@ -84,6 +84,7 @@ import {
   SqliteSessionRepository,
   createAccessService,
   createSessionRegistry,
+  type SessionRegistryHandle,
 } from '../../../packages/session/src/index.js'
 import {
   applyIsolatedClaudeProcessEnv,
@@ -262,6 +263,9 @@ function wrapClaudeTransportForModelObservation(
       }
     },
     listHistory: inner.listHistory.bind(inner),
+    ...(inner.discoverPersisted ? { discoverPersisted: inner.discoverPersisted.bind(inner) } : {}),
+    ...(inner.persistPendingSession ? { persistPendingSession: inner.persistPendingSession.bind(inner) } : {}),
+    ...(inner.clearPendingSession ? { clearPendingSession: inner.clearPendingSession.bind(inner) } : {}),
   }
 }
 
@@ -550,6 +554,80 @@ function createDshE03RegistryAdapter(
       return () => { listeners.delete(listener) }
     },
   }
+}
+
+/**
+ * Reconciles all three E03 providers on the shared session registry, creates the DSH, Codex, and
+ * Claude sessions with their explicit isolated workspaces, and fails closed BEFORE any live turn
+ * if any provider fails to return a non-empty `sessionId`.
+ */
+export async function createAndValidateE03Sessions(params: {
+  readonly sessionReg: Pick<SessionRegistryHandle, 'reconcileProvider'>
+  readonly owner: Awaited<ReturnType<AccessServiceV1['authenticate']>> extends infer R
+    ? R extends { readonly ok: true; readonly value: infer V }
+      ? V
+      : never
+    : never
+  readonly dshId: ReturnType<typeof asProviderInstanceId>
+  readonly codexId: ReturnType<typeof asProviderInstanceId>
+  readonly claudeId: ReturnType<typeof asProviderInstanceId>
+  readonly codexWorkspace: string
+  readonly claudeWorkspace: string
+  readonly requestPrefix?: string
+}): Promise<{
+  readonly dshSessionId: SessionId
+  readonly codexSessionId: SessionId
+  readonly claudeSessionId: SessionId
+}> {
+  const { sessionReg, owner, dshId, codexId, claudeId, codexWorkspace, claudeWorkspace, requestPrefix = 'e03' } = params
+  await sessionReg.reconcileProvider(dshId)
+  await sessionReg.reconcileProvider(codexId)
+  await sessionReg.reconcileProvider(claudeId)
+
+  const dshCreated = unwrapOk(
+    await owner.session.command('create', {
+      requestId: asRequestId(`${requestPrefix}-dsh-create`),
+      providerInstanceId: dshId,
+      title: 'E03 Root DSH',
+    }),
+    'e03 dsh create',
+  )
+  const codexCreated = unwrapOk(
+    await owner.session.command('create', {
+      requestId: asRequestId(`${requestPrefix}-codex-create`),
+      providerInstanceId: codexId,
+      workspace: { rootPath: codexWorkspace },
+      title: 'E03 Lead Codex',
+    }),
+    'e03 codex create',
+  )
+  const claudeCreated = unwrapOk(
+    await owner.session.command('create', {
+      requestId: asRequestId(`${requestPrefix}-claude-create`),
+      providerInstanceId: claudeId,
+      workspace: { rootPath: claudeWorkspace },
+      title: 'E03 Sublead Claude',
+    }),
+    'e03 claude create',
+  )
+
+  const dshSessionId = typeof dshCreated.sessionId === 'string' && dshCreated.sessionId.trim().length > 0
+    ? dshCreated.sessionId
+    : null
+  const codexSessionId = typeof codexCreated.sessionId === 'string' && codexCreated.sessionId.trim().length > 0
+    ? codexCreated.sessionId
+    : null
+  const claudeSessionId = typeof claudeCreated.sessionId === 'string' && claudeCreated.sessionId.trim().length > 0
+    ? claudeCreated.sessionId
+    : null
+
+  if (!dshSessionId || !codexSessionId || !claudeSessionId) {
+    throw new Error(
+      `E03 session create preflight failed before live turns: missing sessionId (dsh=${String(dshCreated.sessionId)} codex=${String(codexCreated.sessionId)} claude=${String(claudeCreated.sessionId)})`,
+    )
+  }
+
+  return { dshSessionId, codexSessionId, claudeSessionId }
 }
 
 /**
@@ -1191,7 +1269,6 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
         capabilities: dshAdapter.describe().supportedCapabilities,
         implementation: dshAdapter,
       })
-      await sessionReg.reconcileProvider(dshId)
       models.push({ provider: 'dsh', modelId: dshSession.modelId, kind: 'real' })
 
       let codexModelId: string | null = null
@@ -1233,41 +1310,26 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
         implementation: claudeSession.provider,
       })
 
-      const dshCreated = unwrapOk(
-        await owner.session.command('create', {
-          requestId: asRequestId('e03-dsh-create'),
-          providerInstanceId: dshId,
-          title: 'E03 Root DSH',
-        }),
-        'e03 dsh create',
-      )
-      const codexCreated = unwrapOk(
-        await owner.session.command('create', {
-          requestId: asRequestId('e03-codex-create'),
-          providerInstanceId: codexId,
-          title: 'E03 Lead Codex',
-        }),
-        'e03 codex create',
-      )
-      const claudeCreated = unwrapOk(
-        await owner.session.command('create', {
-          requestId: asRequestId('e03-claude-create'),
-          providerInstanceId: claudeId,
-          title: 'E03 Sublead Claude',
-        }),
-        'e03 claude create',
-      )
+      const { dshSessionId, codexSessionId, claudeSessionId } = await createAndValidateE03Sessions({
+        sessionReg,
+        owner,
+        dshId,
+        codexId,
+        claudeId,
+        codexWorkspace,
+        claudeWorkspace,
+      })
 
       await recordAttempt(attempts, 'dsh-root-turn', 'dsh', 'e03-dsh-turn', () =>
         sendAndAwaitCompleted(
-          dshCreated.sessionId!,
+          dshSessionId,
           'e03-dsh-turn',
           `Acknowledge E03 hierarchy root turn with token: ${nonce}`,
         ),
       )
       await recordAttempt(attempts, 'codex-lead-turn', 'codex', 'e03-codex-turn', () =>
         sendAndAwaitCompleted(
-          codexCreated.sessionId!,
+          codexSessionId,
           'e03-codex-turn',
           `Acknowledge E03 hierarchy lead turn with token: ${nonce}`,
           'turn-completed',
@@ -1280,7 +1342,7 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
 
       await recordAttempt(attempts, 'claude-sublead-turn', 'claude', 'e03-claude-turn', () =>
         sendAndAwaitCompleted(
-          claudeCreated.sessionId!,
+          claudeSessionId,
           'e03-claude-turn',
           `Acknowledge E03 hierarchy sublead turn with token: ${nonce}`,
         ),
@@ -1291,15 +1353,15 @@ export async function runLiveE03(options: LiveE03RunOptions = {}): Promise<LiveE
       }
       models.push({ provider: 'claude', modelId: observedClaudeModel, kind: 'real' })
 
-      const dshView = unwrapOk(await owner.session.query('get', { sessionId: dshCreated.sessionId! }), 'get dsh session')
-      const codexView = unwrapOk(await owner.session.query('get', { sessionId: codexCreated.sessionId! }), 'get codex session')
-      const claudeView = unwrapOk(await owner.session.query('get', { sessionId: claudeCreated.sessionId! }), 'get claude session')
+      const dshView = unwrapOk(await owner.session.query('get', { sessionId: dshSessionId }), 'get dsh session')
+      const codexView = unwrapOk(await owner.session.query('get', { sessionId: codexSessionId }), 'get codex session')
+      const claudeView = unwrapOk(await owner.session.query('get', { sessionId: claudeSessionId }), 'get claude session')
 
       trace.push({
         step: 'live-providers-completed',
-        dshSessionId: dshCreated.sessionId,
-        codexSessionId: codexCreated.sessionId,
-        claudeSessionId: claudeCreated.sessionId,
+        dshSessionId,
+        codexSessionId,
+        claudeSessionId,
         models,
       })
 
