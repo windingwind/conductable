@@ -1,7 +1,8 @@
 /**
  * `@conductable/conductor` — optional, disable-able DSH (Cordis) plugin for event-driven
  * nested conductor automation using ordinary native DSH sessions (R05, ADR-0011, ADR-0012).
- * Depends only on `@conductable/api-v1` (ADR-0003) and holds zero durable business truth.
+ * Depends only on `@conductable/api-v1` (ADR-0003) and persists only conductor config under
+ * the profile-scoped SQLite store (ADR-0005).
  */
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
@@ -15,29 +16,36 @@ import {
 } from '@conductable/api-v1/access'
 import type { Disposer, ResultV1 } from '@conductable/api-v1/common'
 import { COORDINATION_SERVICE_KEY } from '@conductable/api-v1/coordination'
-import {
-  isChannelEndpointRef,
-  parseChannelEndpointRef,
-  type EndpointRef,
-  type ParticipantId,
-  type ParticipantKind,
-  type ScopeId,
-} from '@conductable/api-v1/organization'
+import type { ParticipantId } from '@conductable/api-v1/organization'
 import {
   RECOVERY_GATE_SERVICE_KEY,
-  type ProviderInstanceId,
   type RecoveryGateObserverV1,
   type RecoveryStageRecordV1,
   type RestartRecoveryStageV1,
-  type SessionId,
-  type ToolAttachmentRef,
-  type WorkspaceRef,
 } from '@conductable/api-v1/session'
+import {
+  hasActiveConductorGrant,
+  isForbiddenChannelEndpoint,
+  validateSerializableBindingEntry,
+  type ConductorActiveBindingRow,
+  type ConductorGrantRow,
+  type ConductorParticipantRow,
+  type ConductorSerializableBindingConfig,
+} from './domain/binding-policy.js'
 import {
   createConductorRuntime,
   type ConductorBindingConfig,
   type ConductorRuntimeHandle,
 } from './domain/conductor-runtime.js'
+import {
+  mergeConductorBindings,
+  resolveOrgConductorBindings,
+} from './domain/org-binding-resolver.js'
+import {
+  openConductorConfigStore,
+  resolveConductorDbPath,
+  type ConductorConfigStore,
+} from './infra/config-store.js'
 
 const RECOVERY_GATE_REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry' as const
 const CONDUCTOR_INGRESS_ID = 'conductable-conductor' as IngressId
@@ -45,17 +53,8 @@ const CONDUCTOR_INGRESS_ID = 'conductable-conductor' as IngressId
 /** Read-only Cordis service key exposing `@conductable/conductor` activation status. */
 export const CONDUCTOR_STATUS_SERVICE_KEY = 'conductableConductorStatusV1' as const
 
-const SERIALIZABLE_BINDING_KEYS: ReadonlySet<string> = new Set([
-  'participantId',
-  'providerInstanceId',
-  'endpointRef',
-  'sessionId',
-  'adopt',
-  'toolAttachmentRef',
-  'workspace',
-  'title',
-  'scopeId',
-])
+/** Cordis service key exposing `@conductable/conductor` dynamic lifecycle & config controls (PI-06). */
+export const CONDUCTOR_CONTROL_SERVICE_KEY = 'conductableConductorControlV1' as const
 
 interface InternalRecoveryStageHandle {
   start(stage: RestartRecoveryStageV1, detail?: Readonly<Record<string, unknown>>): void
@@ -77,49 +76,6 @@ interface AccessWithOwnerSecret extends AccessServiceV1 {
   getOwnerSecret?(): string
 }
 
-interface ActiveBindingRow {
-  readonly id: string
-  readonly participantId: ParticipantId
-  readonly endpointRef: EndpointRef
-  readonly primary: boolean
-  readonly epoch: number
-}
-
-interface GrantRow {
-  readonly id: string
-  readonly principalId: ParticipantId
-  readonly capability: string
-  readonly scopeId: ScopeId
-  readonly effect: 'allow' | 'deny'
-  readonly expiresAt?: string
-  readonly revokedAt?: string
-}
-
-const CONDUCTOR_GRANT_CAPABILITIES: ReadonlySet<string> = new Set([
-  'coordination.decision.respond',
-  'coordination.decision.escalate',
-  'coordination.decision.*',
-  'coordination.*',
-  '*',
-])
-
-function hasActiveConductorGrant(grants: readonly GrantRow[], scopeId: ScopeId): boolean {
-  let hasAllow = false
-  for (const g of grants) {
-    if (g.scopeId !== scopeId) continue
-    if (g.revokedAt) continue
-    if (!CONDUCTOR_GRANT_CAPABILITIES.has(g.capability)) continue
-    if (g.effect === 'deny') return false
-    if (g.effect === 'allow') hasAllow = true
-  }
-  return hasAllow
-}
-
-interface ParticipantRow {
-  readonly id: ParticipantId
-  readonly kind: ParticipantKind
-}
-
 interface CordisLikeContext {
   get?: (key: string) => unknown
   provide?: (key: string, value?: unknown, immediate?: boolean) => void
@@ -139,25 +95,6 @@ function isGateCancellationError(err: unknown): boolean {
   }
 }
 
-function validateSerializableBindingEntry(entry: unknown): ConductorSerializableBindingConfig | undefined {
-  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined
-  const rec = entry as Record<string, unknown>
-  for (const key of Object.keys(rec)) {
-    if (!SERIALIZABLE_BINDING_KEYS.has(key)) return undefined
-    const val = rec[key]
-    if (typeof val === 'function' || typeof val === 'symbol') return undefined
-  }
-  if (typeof rec['participantId'] !== 'string' || rec['participantId'].trim().length === 0) return undefined
-  if (typeof rec['providerInstanceId'] !== 'string' || rec['providerInstanceId'].trim().length === 0) return undefined
-  if (rec['scopeId'] !== undefined && (typeof rec['scopeId'] !== 'string' || rec['scopeId'].trim().length === 0)) {
-    return undefined
-  }
-  if (rec['endpointRef'] !== undefined && (typeof rec['endpointRef'] !== 'string' || rec['endpointRef'].trim().length === 0)) {
-    return undefined
-  }
-  return rec as unknown as ConductorSerializableBindingConfig
-}
-
 /** Cordis plugin name for `@conductable/conductor`. */
 export const name = 'conductable-conductor'
 
@@ -172,32 +109,6 @@ export const REQUIRED_PRODUCTION_SERVICES = Object.freeze([
   COORDINATION_SERVICE_KEY,
   RECOVERY_GATE_SERVICE_KEY,
 ] as const)
-
-/**
- * Strictly JSON-serializable conductor level binding configuration (production YAML/Cordis config).
- * The plugin mints each agent participant's `BoundClientV1` through `conductableAccessV1`
- * (`AccessServiceV1.authenticate`) using the participant's sole active primary endpoint binding.
- */
-export interface ConductorSerializableBindingConfig {
-  /** Stable organization agent participant representing this conductor level (never `'human'`). */
-  readonly participantId: ParticipantId
-  /** Target provider instance (typically `'provider-dsh:local'`). */
-  readonly providerInstanceId: ProviderInstanceId
-  /** Optional expected active primary endpoint ref for this conductor participant (never a channel ref). */
-  readonly endpointRef?: EndpointRef
-  /** Optional existing session ID to resume/adopt instead of creating a new DSH session. */
-  readonly sessionId?: SessionId
-  /** When `true` with `sessionId`, passes `adopt: true` on `session.command('resume', ...)`. */
-  readonly adopt?: boolean
-  /** Optional ADR-0006 tool attachment ref granting scoped decision/session tools. */
-  readonly toolAttachmentRef?: ToolAttachmentRef
-  /** Optional workspace reference for newly created conductor sessions. */
-  readonly workspace?: WorkspaceRef
-  /** Optional human-readable session title. */
-  readonly title?: string
-  /** Optional scope filter restricting which Decision events this conductor subscribes to. */
-  readonly scopeId?: ScopeId
-}
 
 /** Observable lifecycle state of `@conductable/conductor`. */
 export type ConductorPluginState =
@@ -216,7 +127,7 @@ export interface ConductorPluginStatus {
   readonly reason?: string
   /** Missing Cordis service keys when `state === 'unavailable'`. */
   readonly missingDependencies?: readonly string[]
-  /** Total configured bindings (`bindings.length + testBindings.length`). */
+  /** Total configured or resolved bindings. */
   readonly bindingCount: number
   /** Number of bindings currently holding live Decision subscriptions. */
   readonly activeBindingCount: number
@@ -228,6 +139,36 @@ export interface ConductorStatusHandle {
   getStatus(): ConductorPluginStatus
 }
 
+/** Secret-free persisted + effective conductor configuration snapshot (aligned with `ConductorClientV1`). */
+export interface ConductorConfigSnapshotV1 {
+  /** Whether conductor automation is enabled. */
+  readonly enabled: boolean
+  /** Current persisted serializable bindings (manual overrides and adjustments). */
+  readonly bindings: readonly ConductorSerializableBindingConfig[]
+  /** Organization participants explicitly removed/excluded from automatic derivation. */
+  readonly excludedParticipantIds: readonly ParticipantId[]
+  /** Most recently resolved effective bindings (org-derived merged with static/persisted overrides). */
+  readonly effectiveBindings: readonly ConductorSerializableBindingConfig[]
+}
+
+/**
+ * Dynamic lifecycle & config control handle provided under `CONDUCTOR_CONTROL_SERVICE_KEY` (PI-06).
+ * Matches the `ConductorClientV1` surface (`getConfig`, `setEnabled`, `upsertBinding`,
+ * `removeBinding`, `subscribe`) so `@conductable/access` / UI plugins can expose it directly.
+ */
+export interface ConductorControlHandle {
+  /** Returns the current configuration snapshot. */
+  getConfig(): ConductorConfigSnapshotV1
+  /** Enables or disables conductor automation persistently and reconciles live subscriptions. */
+  setEnabled(enabled: boolean): Promise<ResultV1<ConductorConfigSnapshotV1>>
+  /** Creates or updates a strictly serializable conductor binding, persists it, and reconciles. */
+  upsertBinding(binding: ConductorSerializableBindingConfig): Promise<ResultV1<ConductorConfigSnapshotV1>>
+  /** Removes a conductor binding (and excludes org-derived auto-recreation), persists, and reconciles. */
+  removeBinding(participantId: ParticipantId): Promise<ResultV1<ConductorConfigSnapshotV1>>
+  /** Subscribes to configuration changes; returns a disposer. */
+  subscribe(listener: (config: ConductorConfigSnapshotV1) => void): Disposer
+}
+
 /** Optional plugin configuration for `@conductable/conductor`. */
 export interface ConductorPluginConfig {
   /**
@@ -237,11 +178,24 @@ export interface ConductorPluginConfig {
   readonly bindings?: readonly ConductorSerializableBindingConfig[]
   /**
    * Test-only seam supplying pre-bound `ConductorBindingConfig` entries directly in isolated unit
-   * tests without `conductableAccessV1`. Production configs MUST use serializable `bindings`.
+   * tests without `conductableAccessV1`. Production configs MUST use serializable `bindings` or
+   * automatic organization resolution.
    */
   readonly testBindings?: readonly ConductorBindingConfig[]
   /** When `false`, conductor stays inactive and manual approvals continue unaffected (spec p.28). */
   readonly enabled?: boolean
+  /**
+   * Optional explicit SQLite database path (or `':memory:'`) for persisted conductor config.
+   * When omitted, resolves `<profileRoot>/conductable-conductor/conductor.sqlite` from host
+   * `profileContext` + `dshPath`, falling back to `':memory:'` in isolated unit tests.
+   */
+  readonly dbPath?: string
+  /**
+   * Whether to derive conductor bindings automatically from `@conductable/organization`
+   * (e.g. `team-two-level-conductor` template). Defaults to `true` when neither `bindings` nor
+   * `testBindings` is explicitly provided; `false` when caller supplies explicit `bindings`/`testBindings`.
+   */
+  readonly autoResolveFromOrg?: boolean
   /**
    * Standalone test seam (ADR-0012 §2): used ONLY when `conductableRecoveryGateV1` is absent in
    * isolated unit tests without `@conductable/session`. When `conductableRecoveryGateV1` is
@@ -253,16 +207,26 @@ export interface ConductorPluginConfig {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     conductableConductorStatusV1: ConductorStatusHandle
+    conductableConductorControlV1: ConductorControlHandle
+  }
+}
+
+function provideService(ctx: CordisLikeContext, key: string, value: unknown): void {
+  if (typeof ctx.set === 'function') {
+    ctx.provide?.(key)
+    ctx.set(key, value)
+  } else {
+    ctx.provide?.(key, value)
   }
 }
 
 /**
  * Activates `@conductable/conductor` inside a Cordis host as a Stage 6 (`automation`) recovery
  * owner (spec p.32, ADR-0012): resolves `conductableAccessV1`, `conductableCoordinationV1`, and
- * `conductableRecoveryGateV1` via reactive `ctx.inject`, mints agent-only participant-bound
- * `BoundClientV1` handles for serializable `bindings`, reports `UNAVAILABLE` loudly when required
- * dependencies or bindings are absent or invalidated, and cleans up & re-wires cleanly on dispose
- * or service reload.
+ * `conductableRecoveryGateV1` via reactive `ctx.inject`, derives or loads serializable conductor
+ * bindings (persisted in profile-scoped SQLite), mints agent-only participant-bound
+ * `BoundClientV1` handles, scans pending decisions on startup with revision/stage fencing,
+ * reports `UNAVAILABLE`/`FORBIDDEN` loudly, and cleans up & re-wires cleanly on dispose or reload.
  */
 export function apply(ctx: Context, config?: ConductorPluginConfig): void {
   const rootCtx = ctx as unknown as CordisLikeContext
@@ -277,17 +241,56 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         }
       : undefined
 
-  const serializableBindings = config?.bindings ?? []
+  const staticBindings = config?.bindings ?? []
   const testBindings = config?.testBindings ?? []
-  const totalBindingCount = serializableBindings.length + testBindings.length
+  const explicitAutoResolve = config?.autoResolveFromOrg === true
+  const autoResolveFromOrg =
+    config?.autoResolveFromOrg ?? (config?.bindings === undefined && config?.testBindings === undefined)
+
+  const dbPathResolution = resolveConductorDbPath(rootCtx, config?.dbPath)
+  let store: ConductorConfigStore | undefined
+  let rootDisposed = false
+  let lastEffectiveBindings: readonly ConductorSerializableBindingConfig[] = [...staticBindings]
+  const configListeners = new Set<(cfg: ConductorConfigSnapshotV1) => void>()
+  let activeReconciler: (() => Promise<void>) | undefined
+
+  const getInitialEnabled = (): boolean => {
+    if (config?.enabled === false) return false
+    return store ? store.getConfig().enabled : true
+  }
 
   let status: ConductorPluginStatus = {
     state: config?.enabled === false ? 'disabled' : 'waiting-recovery-gate',
-    bindingCount: totalBindingCount,
+    bindingCount: staticBindings.length + testBindings.length,
     activeBindingCount: 0,
   }
   const setStatus = (next: ConductorPluginStatus): void => {
     status = next
+  }
+
+  const readConfigSnapshot = (): ConductorConfigSnapshotV1 => {
+    const persisted = store?.getConfig() ?? {
+      enabled: config?.enabled !== false,
+      bindings: [],
+      excludedParticipantIds: [],
+    }
+    return {
+      enabled: config?.enabled === false ? false : persisted.enabled,
+      bindings: [...persisted.bindings],
+      excludedParticipantIds: [...persisted.excludedParticipantIds],
+      effectiveBindings: [...lastEffectiveBindings],
+    }
+  }
+
+  const notifyConfigListeners = (): void => {
+    const snap = readConfigSnapshot()
+    for (const listener of Array.from(configListeners)) {
+      try {
+        listener(snap)
+      } catch {
+        // Isolate subscriber errors from control mutations.
+      }
+    }
   }
 
   const statusHandle: ConductorStatusHandle = {
@@ -296,17 +299,134 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       ...(status.missingDependencies ? { missingDependencies: [...status.missingDependencies] } : {}),
     }),
   }
-  if (typeof rootCtx.set === 'function') {
-    rootCtx.provide?.(CONDUCTOR_STATUS_SERVICE_KEY)
-    rootCtx.set(CONDUCTOR_STATUS_SERVICE_KEY, statusHandle)
-  } else {
-    rootCtx.provide?.(CONDUCTOR_STATUS_SERVICE_KEY, statusHandle)
+
+  const controlHandle: ConductorControlHandle = {
+    getConfig: readConfigSnapshot,
+    async setEnabled(enabled: boolean): Promise<ResultV1<ConductorConfigSnapshotV1>> {
+      if (rootDisposed || !store) {
+        return { ok: false, error: { code: 'UNAVAILABLE', message: 'conductor config store is unavailable' } }
+      }
+      store.setEnabled(enabled)
+      if (activeReconciler) {
+        await activeReconciler()
+      } else if (!enabled) {
+        setStatus({
+          state: 'disabled',
+          bindingCount: lastEffectiveBindings.length + testBindings.length,
+          activeBindingCount: 0,
+        })
+      }
+      notifyConfigListeners()
+      return { ok: true, value: readConfigSnapshot() }
+    },
+    async upsertBinding(
+      binding: ConductorSerializableBindingConfig,
+    ): Promise<ResultV1<ConductorConfigSnapshotV1>> {
+      if (rootDisposed || !store) {
+        return { ok: false, error: { code: 'UNAVAILABLE', message: 'conductor config store is unavailable' } }
+      }
+      const valid = validateSerializableBindingEntry(binding)
+      if (!valid) {
+        return {
+          ok: false,
+          error: { code: 'INVALID', message: 'conductor binding must be strictly serializable with allowlisted keys' },
+        }
+      }
+      if (!valid.scopeId) {
+        return {
+          ok: false,
+          error: { code: 'INVALID', message: 'conductor binding must declare an explicit scopeId' },
+        }
+      }
+      store.upsertBinding(valid)
+      if (activeReconciler) {
+        await activeReconciler()
+      }
+      notifyConfigListeners()
+      return { ok: true, value: readConfigSnapshot() }
+    },
+    async removeBinding(participantId: ParticipantId): Promise<ResultV1<ConductorConfigSnapshotV1>> {
+      if (rootDisposed || !store) {
+        return { ok: false, error: { code: 'UNAVAILABLE', message: 'conductor config store is unavailable' } }
+      }
+      if (typeof participantId !== 'string' || participantId.trim().length === 0) {
+        return { ok: false, error: { code: 'INVALID', message: 'participantId must be a non-empty string' } }
+      }
+      store.removeBinding(participantId)
+      if (activeReconciler) {
+        await activeReconciler()
+      }
+      notifyConfigListeners()
+      return { ok: true, value: readConfigSnapshot() }
+    },
+    subscribe(listener: (cfg: ConductorConfigSnapshotV1) => void): Disposer {
+      configListeners.add(listener)
+      return () => {
+        configListeners.delete(listener)
+      }
+    },
   }
 
-  if (config?.enabled === false) {
-    ctx.effect(() => () => {})
+  provideService(rootCtx, CONDUCTOR_STATUS_SERVICE_KEY, statusHandle)
+  provideService(rootCtx, CONDUCTOR_CONTROL_SERVICE_KEY, controlHandle)
+
+  if (!dbPathResolution.ok) {
+    warn?.(`conductable-conductor failed closed (UNAVAILABLE): ${dbPathResolution.reason}`)
+    setStatus({
+      state: 'unavailable',
+      reason: 'invalid_db_path',
+      bindingCount: staticBindings.length + testBindings.length,
+      activeBindingCount: 0,
+    })
+    ctx.effect(() => () => {
+      rootDisposed = true
+      configListeners.clear()
+    })
     return
   }
+
+  try {
+    store = openConductorConfigStore(dbPathResolution.dbPath ?? ':memory:', {
+      defaultEnabled: config?.enabled ?? true,
+    })
+  } catch {
+    warn?.('conductable-conductor failed closed (UNAVAILABLE): failed to open persisted config store')
+    setStatus({
+      state: 'unavailable',
+      reason: 'config_store_open_failed',
+      bindingCount: staticBindings.length + testBindings.length,
+      activeBindingCount: 0,
+    })
+    ctx.effect(() => () => {
+      rootDisposed = true
+      configListeners.clear()
+    })
+    return
+  }
+
+  ctx.effect(() => () => {
+    rootDisposed = true
+    activeReconciler = undefined
+    configListeners.clear()
+    try {
+      store?.close()
+    } catch {
+      // Isolate SQLite close errors on plugin disposal.
+    }
+    store = undefined
+  })
+
+  if (!getInitialEnabled() && config?.enabled === false) {
+    setStatus({
+      state: 'disabled',
+      bindingCount: staticBindings.length + testBindings.length,
+      activeBindingCount: 0,
+    })
+    return
+  }
+
+  const persistedCount = store.getConfig().bindings.length
+  const needsProductionServices = staticBindings.length > 0 || persistedCount > 0 || explicitAutoResolve
 
   const wireLifecycle = (activeCtx: Context): void => {
     const c = activeCtx as unknown as CordisLikeContext
@@ -322,6 +442,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
     let disposeVerifier: Disposer | undefined
     let runtime: ConductorRuntimeHandle | undefined
     let disposed = false
+    let reconcileChain: Promise<void> = Promise.resolve()
 
     const releaseVerifier = (): void => {
       pendingTokens.clear()
@@ -333,20 +454,27 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       disposeVerifier = undefined
     }
 
-    activeCtx.effect(() => () => {
-      disposed = true
-      abortController.abort()
-      releaseVerifier()
+    const disposeCurrentRuntime = (): void => {
       try {
         runtime?.dispose()
       } catch {
-        // Isolate runtime cleanup errors on plugin disposal or service reload.
+        // Isolate runtime cleanup errors on plugin disposal, reload, or reconcile.
       }
       runtime = undefined
+    }
+
+    activeCtx.effect(() => () => {
+      disposed = true
+      if (activeReconciler === scheduleReconcile) {
+        activeReconciler = undefined
+      }
+      abortController.abort()
+      releaseVerifier()
+      disposeCurrentRuntime()
       setStatus({
         state: 'unavailable',
         reason: 'dependency_reloading',
-        bindingCount: totalBindingCount,
+        bindingCount: lastEffectiveBindings.length + testBindings.length,
         activeBindingCount: 0,
       })
     })
@@ -375,7 +503,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
 
     const resolveActiveAgentPrimary = async (
       ownerClient: BoundClientV1,
-      participantsById: ReadonlyMap<ParticipantId, ParticipantRow>,
+      participantsById: ReadonlyMap<ParticipantId, ConductorParticipantRow>,
       binding: ConductorSerializableBindingConfig,
     ): Promise<{ readonly ok: true; readonly verified: VerifiedEndpointV1 } | { readonly ok: false; readonly forbidden: boolean }> => {
       const participant = participantsById.get(binding.participantId)
@@ -395,7 +523,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         principalId: binding.participantId,
         scopeId: binding.scopeId,
         includeExpired: false,
-      })) as ResultV1<{ readonly items: readonly GrantRow[] }>
+      })) as ResultV1<{ readonly items: readonly ConductorGrantRow[] }>
       if (!grantsPage.ok) {
         warn?.(
           `conductable-conductor failed closed (UNAVAILABLE): organization grant lookup failed for '${binding.participantId}' (${grantsPage.error.code})`,
@@ -411,14 +539,13 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       const page = (await ownerClient.organization.query('bindings', {
         participantId: binding.participantId,
         status: 'active',
-      })) as ResultV1<{ readonly items: readonly ActiveBindingRow[] }>
+      })) as ResultV1<{ readonly items: readonly ConductorActiveBindingRow[] }>
       if (!page.ok) {
         warn?.(
           `conductable-conductor failed closed (UNAVAILABLE): organization binding lookup failed for '${binding.participantId}' (${page.error.code})`,
         )
         return { ok: false, forbidden: false }
       }
-      // Enforce the sole active primary invariant first, then require any explicit endpointRef to match it.
       const primaries = page.value.items.filter(b => b.primary)
       if (primaries.length !== 1) {
         warn?.(
@@ -433,7 +560,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         )
         return { ok: false, forbidden: true }
       }
-      if (isChannelEndpointRef(chosen.endpointRef) || parseChannelEndpointRef(chosen.endpointRef)) {
+      if (isForbiddenChannelEndpoint(chosen.endpointRef)) {
         warn?.(
           `conductable-conductor FORBIDDEN: refusing channel endpointRef for conductor participant '${binding.participantId}'`,
         )
@@ -448,51 +575,117 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       return { ok: true, verified: { endpointRef: chosen.endpointRef, epoch: chosen.epoch } }
     }
 
-    const mintSerializableBindings = async (): Promise<{
-      readonly bindings: readonly ConductorBindingConfig[]
+    const resolveAndMintBindings = async (): Promise<{
+      readonly effectiveSerializable: readonly ConductorSerializableBindingConfig[]
+      readonly minted: readonly ConductorBindingConfig[]
       readonly anyForbidden: boolean
+      readonly unavailableReason?: string
     }> => {
-      if (serializableBindings.length === 0) return { bindings: [], anyForbidden: false }
+      const persisted = store?.getConfig() ?? {
+        enabled: true,
+        bindings: [],
+        excludedParticipantIds: [],
+      }
+      const hasManualBindings = staticBindings.length > 0 || persisted.bindings.length > 0
+      const shouldResolveOrg = autoResolveFromOrg && testBindings.length === 0 && (explicitAutoResolve || (Boolean(access) && Boolean(coordination)))
+      const mayNeedAccess = hasManualBindings || shouldResolveOrg
+      if (!mayNeedAccess) {
+        return { effectiveSerializable: [], minted: [], anyForbidden: false }
+      }
       if (!access) {
         warn?.(
           'conductable-conductor failed closed (UNAVAILABLE): conductableAccessV1 is absent; cannot authenticate serializable bindings',
         )
-        return { bindings: [], anyForbidden: false }
+        return {
+          effectiveSerializable: [],
+          minted: [],
+          anyForbidden: false,
+          unavailableReason: 'missing_access_service',
+        }
       }
       if (typeof access.getOwnerSecret !== 'function') {
         warn?.(
           'conductable-conductor failed closed (UNAVAILABLE): conductableAccessV1 cannot resolve active participant bindings',
         )
-        return { bindings: [], anyForbidden: false }
+        return {
+          effectiveSerializable: [],
+          minted: [],
+          anyForbidden: false,
+          unavailableReason: 'binding_authentication_failed',
+        }
       }
       const ownerAuth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
       if (!ownerAuth.ok) {
         warn?.(
           `conductable-conductor failed closed (UNAVAILABLE): localOwner lookup failed while resolving conductor bindings (${ownerAuth.error.code})`,
         )
-        return { bindings: [], anyForbidden: false }
+        return {
+          effectiveSerializable: [],
+          minted: [],
+          anyForbidden: false,
+          unavailableReason: 'binding_authentication_failed',
+        }
       }
+
+      let orgDerived: readonly ConductorSerializableBindingConfig[] = []
+      if (shouldResolveOrg) {
+        const resolvedOrg = await resolveOrgConductorBindings(ownerAuth.value, warn ? { warn } : undefined)
+        if (!resolvedOrg.ok) {
+          return {
+            effectiveSerializable: [],
+            minted: [],
+            anyForbidden: false,
+            unavailableReason: 'org_resolution_failed',
+          }
+        }
+        orgDerived = resolvedOrg.bindings
+      }
+
+      const effectiveSerializable = mergeConductorBindings({
+        orgDerived,
+        staticBindings,
+        persistedBindings: persisted.bindings,
+        excludedParticipantIds: persisted.excludedParticipantIds,
+      })
+      lastEffectiveBindings = effectiveSerializable
+      if (effectiveSerializable.length === 0) {
+        return { effectiveSerializable: [], minted: [], anyForbidden: false }
+      }
+
       const participantsPage = (await ownerAuth.value.organization.query('participants', {})) as ResultV1<{
-        readonly items: readonly ParticipantRow[]
+        readonly items: readonly ConductorParticipantRow[]
       }>
       if (!participantsPage.ok) {
         warn?.(
           `conductable-conductor failed closed (UNAVAILABLE): organization participant lookup failed (${participantsPage.error.code})`,
         )
-        return { bindings: [], anyForbidden: false }
+        return {
+          effectiveSerializable,
+          minted: [],
+          anyForbidden: false,
+          unavailableReason: 'binding_authentication_failed',
+        }
       }
-      const participantsById = new Map<ParticipantId, ParticipantRow>(
+      const participantsById = new Map<ParticipantId, ConductorParticipantRow>(
         participantsPage.value.items.map(p => [p.id, p]),
       )
 
       if (!ensureIngressVerifier(access)) {
-        return { bindings: [], anyForbidden: false }
+        return {
+          effectiveSerializable,
+          minted: [],
+          anyForbidden: false,
+          unavailableReason: 'binding_authentication_failed',
+        }
       }
+
       const minted: ConductorBindingConfig[] = []
       let anyForbidden = false
       try {
-        for (const rawCfg of serializableBindings) {
-          if (disposed || abortController.signal.aborted) return { bindings: [], anyForbidden }
+        for (const rawCfg of effectiveSerializable) {
+          if (disposed || abortController.signal.aborted) {
+            return { effectiveSerializable, minted: [], anyForbidden }
+          }
           const cfg = validateSerializableBindingEntry(rawCfg)
           if (!cfg) {
             anyForbidden = true
@@ -540,12 +733,78 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       } finally {
         releaseVerifier()
       }
-      return { bindings: minted, anyForbidden }
+      return { effectiveSerializable, minted, anyForbidden }
     }
 
-    const startResolvedRuntime = async (): Promise<'active' | 'empty' | 'unavailable'> => {
+    const startResolvedRuntime = async (): Promise<'active' | 'empty' | 'disabled' | 'unavailable'> => {
       if (disposed || abortController.signal.aborted) return 'unavailable'
-      if (totalBindingCount === 0) {
+
+      const persisted = store?.getConfig()
+      if (persisted && !persisted.enabled) {
+        disposeCurrentRuntime()
+        setStatus({
+          state: 'disabled',
+          bindingCount: lastEffectiveBindings.length + testBindings.length,
+          activeBindingCount: 0,
+        })
+        return 'disabled'
+      }
+
+      const persistedBindingsCount = persisted?.bindings.length ?? 0
+      const requiresProdServicesNow =
+        staticBindings.length > 0 || persistedBindingsCount > 0 || explicitAutoResolve
+
+      if (requiresProdServicesNow && !access) {
+        disposeCurrentRuntime()
+        warn?.(
+          'conductable-conductor failed closed (UNAVAILABLE): conductableAccessV1 is absent; cannot authenticate serializable bindings',
+        )
+        setStatus({
+          state: 'unavailable',
+          reason: 'missing_access_service',
+          missingDependencies: [ACCESS_SERVICE_KEY],
+          bindingCount: staticBindings.length + persistedBindingsCount + testBindings.length,
+          activeBindingCount: 0,
+        })
+        return 'unavailable'
+      }
+      if (requiresProdServicesNow && !coordination) {
+        disposeCurrentRuntime()
+        warn?.(
+          'conductable-conductor failed closed (UNAVAILABLE): conductableCoordinationV1 is absent; cannot subscribe to decisions',
+        )
+        setStatus({
+          state: 'unavailable',
+          reason: 'missing_coordination_service',
+          missingDependencies: [COORDINATION_SERVICE_KEY],
+          bindingCount: staticBindings.length + persistedBindingsCount + testBindings.length,
+          activeBindingCount: 0,
+        })
+        return 'unavailable'
+      }
+
+      setStatus({
+        state: 'starting',
+        bindingCount: lastEffectiveBindings.length + testBindings.length,
+        activeBindingCount: 0,
+      })
+
+      const resolved = await resolveAndMintBindings()
+      if (disposed || abortController.signal.aborted) return 'unavailable'
+
+      const totalCount = resolved.effectiveSerializable.length + testBindings.length
+      if (resolved.unavailableReason) {
+        disposeCurrentRuntime()
+        setStatus({
+          state: 'unavailable',
+          reason: resolved.unavailableReason,
+          bindingCount: totalCount,
+          activeBindingCount: 0,
+        })
+        return 'unavailable'
+      }
+      if (totalCount === 0) {
+        disposeCurrentRuntime()
         warn?.('conductable-conductor: configured with zero bindings; automation is inactive')
         setStatus({
           state: 'unavailable',
@@ -555,52 +814,20 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         })
         return 'empty'
       }
-      if (serializableBindings.length > 0 && !access) {
-        warn?.(
-          'conductable-conductor failed closed (UNAVAILABLE): conductableAccessV1 is absent; cannot authenticate serializable bindings',
-        )
-        setStatus({
-          state: 'unavailable',
-          reason: 'missing_access_service',
-          missingDependencies: [ACCESS_SERVICE_KEY],
-          bindingCount: totalBindingCount,
-          activeBindingCount: 0,
-        })
-        return 'unavailable'
-      }
-      if (serializableBindings.length > 0 && !coordination) {
-        warn?.(
-          'conductable-conductor failed closed (UNAVAILABLE): conductableCoordinationV1 is absent; cannot subscribe to decisions',
-        )
-        setStatus({
-          state: 'unavailable',
-          reason: 'missing_coordination_service',
-          missingDependencies: [COORDINATION_SERVICE_KEY],
-          bindingCount: totalBindingCount,
-          activeBindingCount: 0,
-        })
-        return 'unavailable'
-      }
 
-      setStatus({
-        state: 'starting',
-        bindingCount: totalBindingCount,
-        activeBindingCount: 0,
-      })
-
-      const mintedResult = await mintSerializableBindings()
-      if (disposed || abortController.signal.aborted) return 'unavailable'
-      const allBindings: readonly ConductorBindingConfig[] = [...mintedResult.bindings, ...testBindings]
+      const allBindings: readonly ConductorBindingConfig[] = [...resolved.minted, ...testBindings]
       if (allBindings.length === 0) {
+        disposeCurrentRuntime()
         setStatus({
-          state: mintedResult.anyForbidden ? 'failed' : 'unavailable',
-          reason: mintedResult.anyForbidden ? 'FORBIDDEN' : 'binding_authentication_failed',
-          bindingCount: totalBindingCount,
+          state: resolved.anyForbidden ? 'failed' : 'unavailable',
+          reason: resolved.anyForbidden ? 'FORBIDDEN' : 'binding_authentication_failed',
+          bindingCount: totalCount,
           activeBindingCount: 0,
         })
         return 'unavailable'
       }
 
+      disposeCurrentRuntime()
       const nextRuntime = createConductorRuntime({
         bindings: allBindings,
         enabled: true,
@@ -611,14 +838,14 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
             setStatus({
               state: 'unavailable',
               reason: 'bindings_invalidated',
-              bindingCount: totalBindingCount,
+              bindingCount: totalCount,
               activeBindingCount: 0,
             })
             warn?.('conductable-conductor UNAVAILABLE: all active conductor bindings were invalidated')
           } else {
             setStatus({
               state: 'active',
-              bindingCount: totalBindingCount,
+              bindingCount: totalCount,
               activeBindingCount: activeCount,
             })
           }
@@ -637,7 +864,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         setStatus({
           state: 'unavailable',
           reason: 'no_active_subscriptions',
-          bindingCount: totalBindingCount,
+          bindingCount: totalCount,
           activeBindingCount: 0,
         })
         warn?.('conductable-conductor failed closed (UNAVAILABLE): zero live decision subscriptions established')
@@ -645,25 +872,31 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       }
       setStatus({
         state: 'active',
-        bindingCount: totalBindingCount,
+        bindingCount: totalCount,
         activeBindingCount: activeCount,
       })
       return 'active'
     }
 
+    const scheduleReconcile = (): Promise<void> => {
+      const next = reconcileChain.then(async () => {
+        if (disposed || abortController.signal.aborted) return
+        await startResolvedRuntime()
+        if (runtime) await runtime.whenIdle()
+      })
+      reconcileChain = next.catch(() => {})
+      return next
+    }
+
     const startHotReload = (): void => {
+      activeReconciler = scheduleReconcile
       void startResolvedRuntime().catch(() => {
-        try {
-          runtime?.dispose()
-        } catch {
-          // Isolate rollback cleanup errors.
-        }
-        runtime = undefined
+        disposeCurrentRuntime()
         if (!disposed && !abortController.signal.aborted) {
           setStatus({
             state: 'failed',
             reason: 'startup_failed',
-            bindingCount: totalBindingCount,
+            bindingCount: lastEffectiveBindings.length + testBindings.length,
             activeBindingCount: 0,
           })
           warn?.('conductable-conductor Stage 6 hot-reload startup aborted')
@@ -671,7 +904,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       })
     }
 
-    if (serializableBindings.length > 0 && (!access || !coordination)) {
+    if (needsProductionServices && (!access || !coordination)) {
       const missing: string[] = []
       if (!access) missing.push(ACCESS_SERVICE_KEY)
       if (!coordination) missing.push(COORDINATION_SERVICE_KEY)
@@ -683,7 +916,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         state: 'unavailable',
         reason,
         missingDependencies: missing,
-        bindingCount: totalBindingCount,
+        bindingCount: staticBindings.length + persistedCount + testBindings.length,
         activeBindingCount: 0,
       })
       return
@@ -701,7 +934,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
           setStatus({
             state: 'unavailable',
             reason: 'outbox_not_ready',
-            bindingCount: totalBindingCount,
+            bindingCount: staticBindings.length + persistedCount + testBindings.length,
             activeBindingCount: 0,
           })
           warn?.(
@@ -712,7 +945,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         setStatus({
           state: 'failed',
           reason: 'recovery_stage_failed',
-          bindingCount: totalBindingCount,
+          bindingCount: staticBindings.length + persistedCount + testBindings.length,
           activeBindingCount: 0,
         })
         warn?.(
@@ -723,7 +956,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
           state: 'unavailable',
           reason: 'missing_recovery_gate_reporter',
           missingDependencies: [RECOVERY_GATE_REPORTER_REGISTRY_KEY],
-          bindingCount: totalBindingCount,
+          bindingCount: staticBindings.length + persistedCount + testBindings.length,
           activeBindingCount: 0,
         })
         warn?.(
@@ -732,7 +965,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       } else {
         setStatus({
           state: 'waiting-recovery-gate',
-          bindingCount: totalBindingCount,
+          bindingCount: staticBindings.length + persistedCount + testBindings.length,
           activeBindingCount: 0,
         })
         let handle: InternalRecoveryStageHandle | undefined
@@ -748,7 +981,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
             setStatus({
               state: 'unavailable',
               reason: 'stage_registration_failed',
-              bindingCount: totalBindingCount,
+              bindingCount: staticBindings.length + persistedCount + testBindings.length,
               activeBindingCount: 0,
             })
             warn?.('conductable-conductor failed closed: could not register Stage 6 owner')
@@ -768,7 +1001,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
               setStatus({
                 state: 'failed',
                 reason: 'outbox_wait_failed',
-                bindingCount: totalBindingCount,
+                bindingCount: staticBindings.length + persistedCount + testBindings.length,
                 activeBindingCount: 0,
               })
               warn?.('conductable-conductor Stage 6 startup gate aborted')
@@ -780,7 +1013,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
               setStatus({
                 state: 'failed',
                 reason: 'outbox_not_ready',
-                bindingCount: totalBindingCount,
+                bindingCount: staticBindings.length + persistedCount + testBindings.length,
                 activeBindingCount: 0,
               })
               warn?.(
@@ -793,6 +1026,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
             try {
               boundHandle.start('automation')
               stageStarted = true
+              activeReconciler = scheduleReconcile
               const outcome = await startResolvedRuntime()
               if (disposed || abortController.signal.aborted) return
               if (outcome === 'unavailable') {
@@ -802,12 +1036,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
               boundHandle.complete('automation', 'ready')
             } catch (err) {
               if (stageStarted) {
-                try {
-                  runtime?.dispose()
-                } catch {
-                  // Isolate rollback cleanup errors so Stage 6 failure is always reported.
-                }
-                runtime = undefined
+                disposeCurrentRuntime()
                 try {
                   boundHandle.complete('automation', 'failed', {
                     error: 'startup_failed',
@@ -820,7 +1049,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
                 setStatus({
                   state: 'failed',
                   reason: 'startup_failed',
-                  bindingCount: totalBindingCount,
+                  bindingCount: staticBindings.length + persistedCount + testBindings.length,
                   activeBindingCount: 0,
                 })
                 warn?.('conductable-conductor Stage 6 startup gate aborted')
@@ -833,14 +1062,17 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
       void config
         .awaitOutboxReady()
         .then(async () => {
-          if (!disposed) await startResolvedRuntime()
+          if (!disposed) {
+            activeReconciler = scheduleReconcile
+            await startResolvedRuntime()
+          }
         })
         .catch(() => {
           if (!disposed) {
             setStatus({
               state: 'failed',
               reason: 'outbox_wait_failed',
-              bindingCount: totalBindingCount,
+              bindingCount: staticBindings.length + persistedCount + testBindings.length,
               activeBindingCount: 0,
             })
             warn?.('conductable-conductor: Stage 5 outbox readiness wait failed; automation stays inactive')
@@ -851,7 +1083,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         state: 'unavailable',
         reason: 'missing_recovery_gate',
         missingDependencies: [RECOVERY_GATE_SERVICE_KEY],
-        bindingCount: totalBindingCount,
+        bindingCount: staticBindings.length + persistedCount + testBindings.length,
         activeBindingCount: 0,
       })
       warn?.('conductable-conductor failed closed (UNAVAILABLE): conductableRecoveryGateV1 is absent')
@@ -863,7 +1095,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
   // wiring and re-wires cleanly.
   if (typeof rootCtx.inject === 'function' && !config?.awaitOutboxReady) {
     const requiredDeps: string[] =
-      serializableBindings.length > 0
+      needsProductionServices || (autoResolveFromOrg && testBindings.length === 0)
         ? [ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY]
         : [RECOVERY_GATE_SERVICE_KEY]
     const missing = requiredDeps.filter(key => rootCtx.get?.(key) === undefined)
@@ -877,7 +1109,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         state: 'unavailable',
         reason,
         missingDependencies: missing,
-        bindingCount: totalBindingCount,
+        bindingCount: staticBindings.length + persistedCount + testBindings.length,
         activeBindingCount: 0,
       })
       warn?.(
@@ -894,9 +1126,27 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
 }
 
 export {
+  CONDUCTOR_GRANT_CAPABILITIES,
+  deriveProviderInstanceIdFromEndpointRef,
+  hasActiveConductorGrant,
+  validateSerializableBindingEntry,
+  type ConductorSerializableBindingConfig,
+} from './domain/binding-policy.js'
+export {
   createConductorRuntime,
   formatConductorWakePrompt,
   type ConductorBindingConfig,
   type ConductorRuntimeHandle,
   type ConductorRuntimeOptions,
 } from './domain/conductor-runtime.js'
+export {
+  mergeConductorBindings,
+  resolveOrgConductorBindings,
+  type OrgConductorResolutionResult,
+} from './domain/org-binding-resolver.js'
+export {
+  openConductorConfigStore,
+  resolveConductorDbPath,
+  type ConductorConfigStore,
+  type PersistedConductorConfig,
+} from './infra/config-store.js'
