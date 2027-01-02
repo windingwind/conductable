@@ -22,6 +22,7 @@ import {
   formatFailureDiagnostic,
   hasFreshActivity,
   parseDevToolsReadyLine,
+  prepareMessagingV3ForMigration,
   readCrossHostActivationProbeReport,
   readInstallStoreProbeReport,
   readIsolatedFile,
@@ -31,6 +32,8 @@ import {
   snapshotProfileState,
   verifyEffectiveIsolation,
   verifyInstalledPluginIds,
+  verifyMessagingMigrationAndBackup,
+  verifyMessagingMigrationIdempotentReopen,
   verifyPackagedDesktopApp,
   verifyUserProfileData,
   writeCrossHostActivationProbeOverlay,
@@ -502,6 +505,8 @@ async function main() {
           CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeSeedProbePath,
           CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeSeedNonce,
           CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'seed',
+          CONDUCTABLE_INSTALL_STORE_PROFILE_DIR: profileDir,
+          CONDUCTABLE_INSTALL_STORE_DECISION_DB: join(profileDataDir, 'conductable-coordination', 'coordination-decisions.sqlite'),
         },
         waitForProbeFile: storeSeedProbePath,
       })
@@ -522,6 +527,9 @@ async function main() {
       bindingEpoch: storeSeedReport.bindingEpoch,
       messageId: storeSeedReport.messageId,
       sessionId: storeSeedReport.sessionId,
+      taskId: storeSeedReport.taskId,
+      decisionId: storeSeedReport.decisionId,
+      volatileApproval: storeSeedReport.volatileApproval,
     })
     seedUserProfileData({ profileDir, workDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     writeUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
@@ -532,6 +540,8 @@ async function main() {
     const baseUserDigests = verifyByteForByteFiles(workDir, userByteTargets)
     if (!baseUserDigests.ok) throw new InstallGateError(currentStage, 'USER_FILE_DIGEST_FAILED', baseUserDigests.mismatches.join(','))
     const snap = snapshotProfileState({ profileDir, dataDir: profileDataDir, snapshotDir, workDir })
+    const messagingDbPath = join(profileDataDir, 'conductable-messaging', 'messaging.sqlite')
+    const v3Prep = prepareMessagingV3ForMigration({ messagingDbPath, workDir })
     trace.push({
       step: 'install-and-seed',
       bundleVersion: baseBundleVer,
@@ -539,6 +549,10 @@ async function main() {
       frozenRcVersion: baseRcVer,
       ...bootBase,
       storeSeeded: storeSeedReport.ok,
+      volatileApprovalSeeded: Boolean(storeSeedReport.volatileApproval),
+      taskSeeded: Boolean(storeSeedReport.taskId),
+      decisionSeeded: Boolean(storeSeedReport.decisionId),
+      messagingPreparedFromSchemaVersion: v3Prep.fromVersion,
       snapshottedFiles: snap.files.length,
       snapshottedDataFiles: snap.dataFiles.length,
       durationMs: Date.now() - tInstall,
@@ -606,6 +620,60 @@ async function main() {
     if (!storeUpgReport.ok) {
       throw new InstallGateError(currentStage, 'STORE_UPGRADE_VERIFY_FAILED', `reason=${storeUpgReport.reason}`)
     }
+    const migrationCheck = verifyMessagingMigrationAndBackup({
+      messagingDbPath,
+      existingBackups: v3Prep.existingBackups,
+      expectedMessageId: storeSeedReport.messageId,
+      expectedBindingEpoch: storeSeedReport.bindingEpoch,
+      workDir,
+    })
+    if (!migrationCheck.ok) {
+      throw new InstallGateError(currentStage, 'MESSAGING_MIGRATION_FAILED', `reason=${migrationCheck.reason}`)
+    }
+    // Second boot of the upgraded profile BEFORE rollback so idempotent reopen runs on the actual migrated DB (ADR-0014 §3)
+    const storeUpgReopenProbePath = join(workDir, 'install-store-upgrade-reopen-probe.json')
+    const storeUpgReopenNonce = `store-upg-reopen-${stamp}-${Date.now()}`
+    const storeUpgReopenOverlay = writeInstallStoreProbeOverlay({ workDir, dshHome })
+    let storeUpgReopenReport
+    try {
+      await bootDesktopAndVerify({
+        executable: desktopApp.executable,
+        workDir,
+        dshHome,
+        userDataDir,
+        profileDir,
+        env: {
+          ...env,
+          CONDUCTABLE_INSTALL_STORE_PROBE_OUT: storeUpgReopenProbePath,
+          CONDUCTABLE_INSTALL_STORE_PROBE_NONCE: storeUpgReopenNonce,
+          CONDUCTABLE_INSTALL_STORE_PROBE_MODE: 'verify',
+          CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED: expectedStorePayload,
+        },
+        waitForProbeFile: storeUpgReopenProbePath,
+      })
+      storeUpgReopenReport = readInstallStoreProbeReport({
+        reportPath: storeUpgReopenProbePath,
+        expectedNonce: storeUpgReopenNonce,
+        expectedMode: 'verify',
+        workDir,
+      })
+    } finally {
+      rmSync(storeUpgReopenOverlay.homePatchPath, { force: true })
+      rmSync(storeUpgReopenOverlay.probeModulePath, { force: true })
+    }
+    if (!storeUpgReopenReport.ok) {
+      throw new InstallGateError(currentStage, 'STORE_UPGRADE_REOPEN_VERIFY_FAILED', `reason=${storeUpgReopenReport.reason}`)
+    }
+    const migrationReopenCheck = verifyMessagingMigrationIdempotentReopen({
+      messagingDbPath,
+      knownBackups: migrationCheck.allBackups,
+      expectedBackupFile: migrationCheck.backupFile,
+      expectedBackupSha256: migrationCheck.backupSha256,
+      workDir,
+    })
+    if (!migrationReopenCheck.ok) {
+      throw new InstallGateError(currentStage, 'MESSAGING_MIGRATION_REOPEN_FAILED', `reason=${migrationReopenCheck.reason}`)
+    }
     const upgData = verifyUserProfileData({ profileDir, markerKey: SEED_KEY, markerValue: SEED_BASE_VALUE })
     const upgPatchPreserved = hasUserPatchMarker(profileDir, workDir, USER_PATCH_MARKER)
     const upgByteCheck = verifyByteForByteFiles(workDir, userByteTargets, baseUserDigests.digests)
@@ -620,6 +688,12 @@ async function main() {
       frozenRcActivatedAfterUpgrade: rcUpgReport.ok,
       frozenRcApiV1Version: rcUpgReport.apiV1Version,
       storeVerifiedAfterUpgrade: storeUpgReport.ok,
+      storeVerifiedAfterUpgradeReopen: storeUpgReopenReport.ok,
+      volatileStaleReplayRefusedAfterUpgrade: storeUpgReport.volatileNotResurrected && storeUpgReport.staleReplayRefused,
+      coordinationTaskAndDecisionSurvivedUpgrade: storeUpgReport.taskFound && storeUpgReport.decisionFound,
+      messagingMigratedV3ToV4: migrationCheck.ok,
+      messagingMigrationBackupFile: migrationCheck.backupFile,
+      messagingMigrationIdempotentReopen: migrationReopenCheck.ok,
       ...bootUpg,
       userDataSurvived: upgData.ok,
       userPatchPreserved: upgPatchPreserved,
@@ -1092,8 +1166,19 @@ async function main() {
       })
     }
 
+    const volatileReplayVerified =
+      storeUpgReport.volatileNotResurrected &&
+      storeUpgReport.staleReplayRefused &&
+      storeRbReport.volatileNotResurrected &&
+      storeRbReport.staleReplayRefused
+    const coordinationPersisted =
+      storeUpgReport.taskFound &&
+      storeUpgReport.decisionFound &&
+      storeRbReport.taskFound &&
+      storeRbReport.decisionFound
+    const migrationAndBackupVerified = migrationCheck.ok && migrationReopenCheck.ok
+
     // Aggregate INSTALL-01 promotes to PASS (exit 0) iff every required ADR-0014 / D316 / E07 check passed.
-    // Unexercised ADR-0014 §3 items remain listed explicitly so status stays honestly NOT_VERIFIED (exit 3) until verified.
     const remainingChecks = [
       ...(!hostInstallProbe.refusedByHost
         ? [`host-enforced engines.dsh refusal during dsh plugin add (reason=${hostInstallProbe.reason}; only local preflight comparator refused it, ADR-0014 §2)`]
@@ -1110,9 +1195,15 @@ async function main() {
       ...(!storeUpgReport.ok || !storeRbReport.ok
         ? ['real session/organization/messaging store seeding across upgrade and rollback (ADR-0014 §3)']
         : []),
-      'volatile native approval/question seeded before upgrade and refused on stale replay afterward (ADR-0014 §3)',
-      'coordination task and decision record persistence across upgrade and rollback (ADR-0014 §3)',
-      'older-schema SQLite migration, pre-migration backup verification, and idempotent reopen (ADR-0014 §3)',
+      ...(!volatileReplayVerified
+        ? ['volatile native approval/question seeded before upgrade and refused on stale replay afterward (ADR-0014 §3)']
+        : []),
+      ...(!coordinationPersisted
+        ? ['coordination task and decision record persistence across upgrade and rollback (ADR-0014 §3)']
+        : []),
+      ...(!migrationAndBackupVerified
+        ? ['older-schema SQLite migration, pre-migration backup verification, and idempotent reopen (ADR-0014 §3)']
+        : []),
     ]
     const finalStatus = remainingChecks.length === 0 ? 'PASS' : 'NOT_VERIFIED'
     const e07InstallUpgrade = {
@@ -1130,6 +1221,10 @@ async function main() {
       userFilesByteForByteRestoredOnRollback: rbByteCheck.ok,
       storeVerifiedAfterUpgrade: storeUpgReport.ok,
       storeVerifiedAfterRollback: storeRbReport.ok,
+      volatileStaleReplayRefused: volatileReplayVerified,
+      coordinationTaskAndDecisionPersisted: coordinationPersisted,
+      messagingSchemaMigratedV3ToV4: migrationCheck.ok,
+      messagingMigrationIdempotentReopen: migrationReopenCheck.ok,
       crossHostUpgradeVerified: crossHostVerified,
       crossHostRollbackVerified: crossHostRollbackVerified,
       channelFeishuPacked,

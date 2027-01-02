@@ -393,8 +393,11 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
   const homePatchPath = join(dshHome, 'cordis.patch.yml')
   const probeSource = [
     'import { writeFileSync } from "node:fs";',
+    'import { createRequire } from "node:module";',
+    'import { join } from "node:path";',
+    'import { pathToFileURL } from "node:url";',
     'export const name = "conductable-install-store-probe";',
-    'export const inject = ["conductableAccessV1", "conductableSessionV1", "conductableOrganizationV1", "conductableMessagingV1", "agents", "sessions", "sessionPersistence"];',
+    'export const inject = ["conductableAccessV1", "conductableSessionV1", "conductableOrganizationV1", "conductableMessagingV1", "conductableCoordinationV1", "agents", "sessions", "sessionPersistence"];',
     'const INGRESS_ID = "install-01-store-probe:ingress";',
     'function unwrap(res, label) {',
     '  if (!res || res.ok !== true) throw new Error(`${label}:${res?.error?.code ?? "ERR"}`);',
@@ -465,8 +468,82 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '          providerInstanceId: "dsh:local",',
     '          title: "INSTALL-01 Seeded Session",',
     '        }), "session-create");',
-    '        const sessionId = created?.created?.sessionRef?.id ?? null;',
-    '        writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: Boolean(binding.epoch && messageId && sessionId), bindingEpoch: binding.epoch, messageId, sessionId })}\\n`, "utf8");',
+    '        const sessionRef = created?.created?.sessionRef ?? null;',
+    '        const sessionId = sessionRef?.id ?? null;',
+    '        const nativeId = sessionRef?.nativeId ?? null;',
+    '        if (!sessionRef || !sessionId || !nativeId) throw new Error("session-create-missing-ref");',
+    '        const liveAgent = ctx.agents.get(nativeId);',
+    '        if (!liveAgent) throw new Error("live-agent-missing");',
+    '        void Promise.resolve(ctx.waterfall("approval/request", {',
+    '          agent: liveAgent,',
+    '          toolName: "install_01_volatile_tool",',
+    '          callId: "install-01-vol-call-1",',
+    '          arguments: { cmd: "echo install-01-volatile" },',
+    '          reason: "INSTALL-01 pre-upgrade volatile approval",',
+    '        }, () => "rejected")).catch(() => {});',
+    '        let volatileApproval = null;',
+    '        const volDeadline = Date.now() + 5_000;',
+    '        while (Date.now() < volDeadline) {',
+    '          const snap = unwrap(await owner.session.query("get", { sessionId }), "query-volatile-snap");',
+    '          const pending = Array.isArray(snap.pendingRequests) ? snap.pendingRequests.find((r) => r.status === "pending" && r.kind === "approval") : null;',
+    '          if (pending) {',
+    '            volatileApproval = { nativeRequestId: pending.nativeRequestId, actionDigest: pending.actionDigest, generation: pending.generation };',
+    '            break;',
+    '          }',
+    '          await new Promise((r) => setTimeout(r, 50));',
+    '        }',
+    '        if (!volatileApproval) throw new Error("volatile-approval-not-observed");',
+    '        const createdTask = unwrap(await owner.coordination.command("createTask", {',
+    '          requestId: "install-01-task-1",',
+    '          scopeId: "s_install_proj",',
+    '          title: "INSTALL-01 Seeded Task",',
+    '          goal: "Survive upgrade and rollback",',
+    '          mode: "exclusive",',
+    '          completionCriteria: { summary: "Done", requiresReviewer: false },',
+    '        }), "task-create");',
+    '        const taskId = createdTask?.data?.id ?? null;',
+    '        if (!taskId) throw new Error("task-create-missing-id");',
+    '        const profileDirEnv = process.env.CONDUCTABLE_INSTALL_STORE_PROFILE_DIR ?? "";',
+    '        const decisionDbPath = process.env.CONDUCTABLE_INSTALL_STORE_DECISION_DB ?? "";',
+    '        if (!profileDirEnv || !decisionDbPath) throw new Error("missing-decision-seed-paths");',
+    '        const bundleReq = createRequire(join(profileDirEnv, "node_modules", "@conductable", "bundle", "package.json"));',
+    '        const coordEntry = bundleReq.resolve("@conductable/coordination");',
+    '        const coordMod = await import(pathToFileURL(coordEntry).href);',
+    '        const decRepo = new coordMod.SqliteDecisionRepository({ dbPath: decisionDbPath });',
+    '        const decService = coordMod.createDecisionService({',
+    '          repository: decRepo,',
+    '          verifyNativeRequest: async () => ({ ok: true, value: undefined }),',
+    '        });',
+    '        let decisionId = null;',
+    '        try {',
+    '          decService.registerPolicy({',
+    '            id: "install-01-policy",',
+    '            evaluate: () => ({ route: [{ stageIndex: 0, approverId: "owner", kind: "human" }], reason: "install-01 seed" }),',
+    '          });',
+    '          const decView = decService.openView({',
+    '            namespace: "install-01-seed",',
+    '            principalId: "owner",',
+    '            subject: { kind: "localOwner" },',
+    '            check: () => ({ ok: true, value: undefined }),',
+    '            authorize: async () => ({ ok: true, value: undefined }),',
+    '            onInvalidated: () => () => {},',
+    '          });',
+    '          const decRes = unwrap(await decView.command("requestDecision", {',
+    '            requestId: "install-01-dec-1",',
+    '            scopeId: "s_install_proj",',
+    '            target: sessionRef,',
+    '            nativeRequestId: volatileApproval.nativeRequestId,',
+    '            actionDigest: volatileApproval.actionDigest,',
+    '            sessionGeneration: volatileApproval.generation,',
+    '            expiresAt: "2099-01-01T00:00:00.000Z",',
+    '          }), "decision-create");',
+    '          decisionId = decRes?.decision?.id ?? null;',
+    '        } finally {',
+    '          decService.dispose();',
+    '          decRepo.close();',
+    '        }',
+    '        if (!decisionId) throw new Error("decision-create-missing-id");',
+    '        writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: Boolean(binding.epoch && messageId && sessionId && volatileApproval && taskId && decisionId), bindingEpoch: binding.epoch, messageId, sessionId, volatileApproval, taskId, decisionId })}\\n`, "utf8");',
     '        return;',
     '      }',
     '      const expected = JSON.parse(process.env.CONDUCTABLE_INSTALL_STORE_PROBE_EXPECTED ?? "{}");',
@@ -505,8 +582,24 @@ export function writeInstallStoreProbeOverlay({ workDir, dshHome }, deps = {}) {
     '      const matchedSession = unwrap(await owner.session.query("get", { sessionId: expected.sessionId }), "query-session-get");',
     '      const sessionFound = Boolean(matchedSession && matchedSession.ref?.id === expected.sessionId);',
     '      const sessionOwnershipManaged = Boolean(matchedSession && matchedSession.ownership === "managed");',
-    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageEpochMatched && messageTextMatched && sessionFound && sessionOwnershipManaged;',
-    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageEpochMatched, messageTextMatched, sessionFound, sessionOwnershipManaged })}\\n`, "utf8");',
+    '      const volatileNotResurrected = Boolean(Array.isArray(matchedSession?.pendingRequests) && matchedSession.pendingRequests.length === 0);',
+    '      const vol = expected.volatileApproval ?? {};',
+    '      const replayRes = await owner.session.command("resolveRequest", {',
+    '        requestId: `install-01-stale-replay-${nonce}`,',
+    '        sessionId: expected.sessionId,',
+    '        nativeRequestId: vol.nativeRequestId,',
+    '        actionDigest: vol.actionDigest,',
+    '        generation: vol.generation,',
+    '        decision: { action: "approve", reason: "stale pre-upgrade replay attempt" },',
+    '      });',
+    '      const staleReplayRefused = Boolean(replayRes && replayRes.ok === false && (replayRes.error?.code === "EXPIRED" || replayRes.error?.code === "NOT_FOUND"));',
+    '      const matchedTask = unwrap(await owner.coordination.query("getTask", { taskId: expected.taskId }), "query-task");',
+    '      const taskFound = Boolean(matchedTask && matchedTask.id === expected.taskId && matchedTask.title === "INSTALL-01 Seeded Task" && matchedTask.goal === "Survive upgrade and rollback" && matchedTask.scopeId === "s_install_proj" && matchedTask.mode === "exclusive" && matchedTask.completionCriteria?.summary === "Done" && matchedTask.completionCriteria?.requiresReviewer === false);',
+    '      const matchedDecision = unwrap(await owner.coordination.query("getDecision", { decisionId: expected.decisionId }), "query-decision");',
+    '      const decRoute = matchedDecision?.route;',
+    '      const decisionFound = Boolean(matchedDecision && matchedDecision.id === expected.decisionId && matchedDecision.scopeId === "s_install_proj" && matchedDecision.nativeRequestId === vol.nativeRequestId && matchedDecision.actionDigest === vol.actionDigest && matchedDecision.sessionGeneration === vol.generation && matchedDecision.target?.id === expected.sessionId && matchedDecision.expiresAt === "2099-01-01T00:00:00.000Z" && Array.isArray(decRoute) && decRoute.length === 1 && decRoute[0]?.stageIndex === 0 && decRoute[0]?.approverId === "owner" && decRoute[0]?.kind === "human");',
+    '      const ok = participantFound && scopeFound && grantFound && bindingEpochMatched && messageFound && messageEpochMatched && messageTextMatched && sessionFound && sessionOwnershipManaged && volatileNotResurrected && staleReplayRefused && taskFound && decisionFound;',
+    '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok, participantFound, scopeFound, grantFound, bindingEpochMatched, messageFound, messageEpochMatched, messageTextMatched, sessionFound, sessionOwnershipManaged, volatileNotResurrected, staleReplayRefused, taskFound, decisionFound })}\\n`, "utf8");',
     '    } catch (err) {',
     '      writeFileSync(outPath, `${JSON.stringify({ nonce, mode, ok: false, error: err instanceof Error ? err.message : String(err) })}\\n`, "utf8");',
     '    }',
@@ -539,10 +632,31 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     const bindingEpoch = typeof raw?.bindingEpoch === 'number' ? raw.bindingEpoch : null
     const messageId = typeof raw?.messageId === 'string' && raw.messageId.length > 0 ? raw.messageId : null
     const sessionId = typeof raw?.sessionId === 'string' && raw.sessionId.length > 0 ? raw.sessionId : null
-    if (raw?.ok !== true || bindingEpoch === null || !messageId || !sessionId) {
-      return { ok: false, reason: raw?.error ?? 'seed-incomplete', bindingEpoch, messageId, sessionId }
+    const taskId = typeof raw?.taskId === 'string' && raw.taskId.length > 0 ? raw.taskId : null
+    const decisionId = typeof raw?.decisionId === 'string' && raw.decisionId.length > 0 ? raw.decisionId : null
+    const vol = raw?.volatileApproval
+    const volatileApproval =
+      vol &&
+      typeof vol.nativeRequestId === 'string' &&
+      vol.nativeRequestId.length > 0 &&
+      typeof vol.actionDigest === 'string' &&
+      vol.actionDigest.length > 0 &&
+      typeof vol.generation === 'number'
+        ? { nativeRequestId: vol.nativeRequestId, actionDigest: vol.actionDigest, generation: vol.generation }
+        : null
+    if (raw?.ok !== true || bindingEpoch === null || !messageId || !sessionId || !taskId || !decisionId || !volatileApproval) {
+      return {
+        ok: false,
+        reason: raw?.error ?? 'seed-incomplete',
+        bindingEpoch,
+        messageId,
+        sessionId,
+        taskId,
+        decisionId,
+        volatileApproval,
+      }
     }
-    return { ok: true, reason: 'ok', bindingEpoch, messageId, sessionId }
+    return { ok: true, reason: 'ok', bindingEpoch, messageId, sessionId, taskId, decisionId, volatileApproval }
   }
   const ok =
     raw?.ok === true &&
@@ -554,7 +668,11 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     raw?.messageEpochMatched === true &&
     raw?.messageTextMatched === true &&
     raw?.sessionFound === true &&
-    raw?.sessionOwnershipManaged === true
+    raw?.sessionOwnershipManaged === true &&
+    raw?.volatileNotResurrected === true &&
+    raw?.staleReplayRefused === true &&
+    raw?.taskFound === true &&
+    raw?.decisionFound === true
   return {
     ok,
     reason: ok ? 'ok' : (raw?.error ?? 'verify-mismatch'),
@@ -567,6 +685,238 @@ export function readInstallStoreProbeReport({ reportPath, expectedNonce, expecte
     messageTextMatched: raw?.messageTextMatched === true,
     sessionFound: raw?.sessionFound === true,
     sessionOwnershipManaged: raw?.sessionOwnershipManaged === true,
+    volatileNotResurrected: raw?.volatileNotResurrected === true,
+    staleReplayRefused: raw?.staleReplayRefused === true,
+    taskFound: raw?.taskFound === true,
+    decisionFound: raw?.decisionFound === true,
+  }
+}
+
+/**
+ * Prepares a quiescent, WAL-checkpointed `messaging.sqlite` at schema `v3` (reverting only the v4
+ * column/index additions while preserving all seeded rows) so the next host boot exercises real
+ * `@conductable/messaging` `v3 -> v4` migration and `createVerifiedMessagingBackup` (ADR-0014 §3).
+ * @param {{ messagingDbPath: string, workDir?: string }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function prepareMessagingV3ForMigration({ messagingDbPath, workDir }, deps = {}) {
+  if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
+  if (!existsSync(messagingDbPath)) {
+    throw new Error('Cannot prepare v3 messaging migration: messaging.sqlite missing')
+  }
+  checkpointSqliteBeforeCopy(messagingDbPath)
+  const dbDir = dirname(messagingDbPath)
+  const existingBackups = readdirSync(dbDir)
+    .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak'))
+    .toSorted()
+  const db = new DatabaseSync(messagingDbPath)
+  try {
+    const ver = db.prepare('PRAGMA user_version').get()
+    if (!ver || ver.user_version !== 4) {
+      throw new Error(`Expected messaging.sqlite at schema v4 before v3 preparation, got ${ver?.user_version}`)
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec('DROP INDEX IF EXISTS idx_wakeup_batch_id')
+      db.exec('ALTER TABLE deliveries DROP COLUMN wake_requested')
+      db.exec('ALTER TABLE deliveries DROP COLUMN wake_batch_id')
+      db.exec('ALTER TABLE wakeup_events DROP COLUMN batch_id')
+      db.exec('PRAGMA user_version = 3')
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+  } finally {
+    db.close()
+  }
+  return { fromVersion: 3, existingBackups }
+}
+
+/**
+ * Verifies that real `@conductable/messaging` migrated `messaging.sqlite` from v3 to v4 during
+ * upgrade boot (checking all v4 schema objects: `deliveries.wake_requested`,
+ * `deliveries.wake_batch_id`, `wakeup_events.batch_id`, and unique partial `idx_wakeup_batch_id`),
+ * and created a valid pre-migration `messaging.sqlite.v3-*.bak` backup (`integrity_check === 'ok'`,
+ * `user_version === 3`, all expected v3 tables present, and seeded message row matching sender,
+ * `from_binding_epoch`, and exact single-part content).
+ * @param {{
+ *   messagingDbPath: string,
+ *   existingBackups: readonly string[],
+ *   expectedMessageId: string,
+ *   expectedBindingEpoch?: number,
+ *   expectedText?: string,
+ *   workDir?: string,
+ * }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function verifyMessagingMigrationAndBackup(
+  {
+    messagingDbPath,
+    existingBackups,
+    expectedMessageId,
+    expectedBindingEpoch = 1,
+    expectedText = 'install-01 durable across upgrade',
+    workDir,
+  },
+  deps = {},
+) {
+  if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
+  if (!existsSync(messagingDbPath)) {
+    return { ok: false, reason: 'missing-live-db', liveSchemaVersion: null, backupFile: null }
+  }
+  let liveSchemaVersion = null
+  let hasV4Schema = false
+  const liveDb = new DatabaseSync(messagingDbPath, { readOnly: true })
+  try {
+    const ver = liveDb.prepare('PRAGMA user_version').get()
+    liveSchemaVersion = typeof ver?.user_version === 'number' ? ver.user_version : null
+    const delCols = new Set(liveDb.prepare('PRAGMA table_info(deliveries)').all().map((c) => c.name))
+    const wakeCols = new Set(liveDb.prepare('PRAGMA table_info(wakeup_events)').all().map((c) => c.name))
+    const idxRow = liveDb
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_wakeup_batch_id'")
+      .get()
+    const idxSql = typeof idxRow?.sql === 'string' ? idxRow.sql : ''
+    const hasUniquePartialIdx =
+      /CREATE\s+UNIQUE\s+INDEX/i.test(idxSql) &&
+      /ON\s+wakeup_events\s*\(\s*batch_id\s*\)/i.test(idxSql) &&
+      /WHERE\s+batch_id\s+IS\s+NOT\s+NULL/i.test(idxSql)
+    hasV4Schema =
+      delCols.has('wake_requested') &&
+      delCols.has('wake_batch_id') &&
+      wakeCols.has('batch_id') &&
+      hasUniquePartialIdx
+  } finally {
+    liveDb.close()
+  }
+  if (liveSchemaVersion !== 4 || !hasV4Schema) {
+    return { ok: false, reason: 'not-migrated-to-v4', liveSchemaVersion, backupFile: null }
+  }
+  const dbDir = dirname(messagingDbPath)
+  const known = new Set(existingBackups)
+  const newBackups = readdirSync(dbDir)
+    .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak') && !known.has(f))
+    .toSorted()
+  if (newBackups.length !== 1) {
+    return { ok: false, reason: `expected-1-backup-got-${newBackups.length}`, liveSchemaVersion, backupFile: null }
+  }
+  const backupFile = newBackups[0]
+  if (!backupFile) {
+    return { ok: false, reason: 'missing-backup-file', liveSchemaVersion, backupFile: null }
+  }
+  const backupPath = join(dbDir, backupFile)
+  if (workDir) assertPathContainedIn(backupPath, workDir, 'messaging-pre-migration-backup', deps)
+  let backupIntegrityOk = false
+  let backupSchemaVersion = null
+  let backupHasV3Tables = false
+  let backupContainsSeededMessage = false
+  const bakDb = new DatabaseSync(backupPath, { readOnly: true })
+  try {
+    const integrity = bakDb.prepare('PRAGMA integrity_check').get()
+    backupIntegrityOk = integrity?.integrity_check === 'ok'
+    const bakVer = bakDb.prepare('PRAGMA user_version').get()
+    backupSchemaVersion = typeof bakVer?.user_version === 'number' ? bakVer.user_version : null
+    const tables = new Set(
+      bakDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((t) => t.name),
+    )
+    const EXPECTED_V3_TABLES = [
+      'messages',
+      'deliveries',
+      'delivery_endpoints_sent',
+      'outbox',
+      'idempotency_keys',
+      'wakeup_events',
+      'inbox_events',
+    ]
+    backupHasV3Tables = EXPECTED_V3_TABLES.every((t) => tables.has(t))
+    if (backupHasV3Tables) {
+      const row = bakDb
+        .prepare('SELECT id, from_id, from_binding_epoch, content_json FROM messages WHERE id = ?')
+        .get(expectedMessageId)
+      if (row && row.id === expectedMessageId && row.from_id === 'p_install_lead' && row.from_binding_epoch === expectedBindingEpoch) {
+        try {
+          const parsed = JSON.parse(String(row.content_json ?? 'null'))
+          backupContainsSeededMessage =
+            Array.isArray(parsed) &&
+            parsed.length === 1 &&
+            parsed[0]?.kind === 'text' &&
+            parsed[0]?.text === expectedText &&
+            Object.keys(parsed[0]).length === 2
+        } catch {
+          backupContainsSeededMessage = false
+        }
+      }
+    }
+  } finally {
+    bakDb.close()
+  }
+  const ok = backupIntegrityOk && backupSchemaVersion === 3 && backupHasV3Tables && backupContainsSeededMessage
+  const backupSha256 = sha256File(backupPath)
+  return {
+    ok,
+    reason: ok ? 'ok' : 'invalid-backup',
+    liveSchemaVersion,
+    backupFile,
+    backupSha256,
+    backupSchemaVersion,
+    backupIntegrityOk,
+    backupHasV3Tables,
+    backupContainsSeededMessage,
+    allBackups: [...existingBackups, backupFile],
+  }
+}
+
+/**
+ * Verifies idempotent reopen of `messaging.sqlite` at schema v4: `user_version` remains 4, the
+ * verified pre-migration backup remains present with identical SHA-256, and no duplicate
+ * `.v3-*.bak` backup was written on subsequent host boots (ADR-0014 §3).
+ * @param {{
+ *   messagingDbPath: string,
+ *   knownBackups: readonly string[],
+ *   expectedBackupFile: string,
+ *   expectedBackupSha256: string,
+ *   workDir?: string,
+ * }} params
+ * @param {{ homeDir?: string }} [deps]
+ */
+export function verifyMessagingMigrationIdempotentReopen(
+  { messagingDbPath, knownBackups, expectedBackupFile, expectedBackupSha256, workDir },
+  deps = {},
+) {
+  if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
+  if (!existsSync(messagingDbPath)) {
+    return { ok: false, reason: 'missing-live-db', liveSchemaVersion: null, extraBackups: [] }
+  }
+  let liveSchemaVersion = null
+  const liveDb = new DatabaseSync(messagingDbPath, { readOnly: true })
+  try {
+    const ver = liveDb.prepare('PRAGMA user_version').get()
+    liveSchemaVersion = typeof ver?.user_version === 'number' ? ver.user_version : null
+  } finally {
+    liveDb.close()
+  }
+  const dbDir = dirname(messagingDbPath)
+  const expectedBackupPath = join(dbDir, expectedBackupFile)
+  if (workDir) assertPathContainedIn(expectedBackupPath, workDir, 'messaging-pre-migration-backup', deps)
+  if (!existsSync(expectedBackupPath)) {
+    return { ok: false, reason: 'backup-missing', liveSchemaVersion, extraBackups: [] }
+  }
+  if (sha256File(expectedBackupPath) !== expectedBackupSha256) {
+    return { ok: false, reason: 'backup-altered', liveSchemaVersion, extraBackups: [] }
+  }
+  const known = new Set(knownBackups)
+  const extraBackups = readdirSync(dbDir)
+    .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak') && !known.has(f))
+    .toSorted()
+  const ok = liveSchemaVersion === 4 && extraBackups.length === 0
+  return {
+    ok,
+    reason: ok ? 'ok' : liveSchemaVersion !== 4 ? 'schema-version-drift' : 'duplicate-backup-created',
+    liveSchemaVersion,
+    extraBackups,
   }
 }
 
