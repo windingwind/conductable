@@ -443,7 +443,7 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
 
       const migrated = openOrganizationDb(filePath)
       try {
-        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
+        expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(4)
         const backups = readdirSync(dir).filter(f => f.startsWith('legacy-org.sqlite.v1-') && f.endsWith('.bak'))
         expect(backups.length).toBe(1)
 

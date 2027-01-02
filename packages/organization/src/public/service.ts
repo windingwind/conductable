@@ -6,14 +6,17 @@
  * All public client operations return `ResultV1`, list queries page with opaque cursors,
  * timestamps are ISO-8601, and invalidations end dependent subscriptions immediately.
  */
-import type {
-  AccessPrincipalV1,
-  AccessSubjectV1,
-  AuthorityAdapterV1,
-  AuthorityRequestV1,
-  BoundViewProviderV1,
-  ResolvedBindingV1,
-  VerifiedEndpointV1,
+import {
+  validateAccessCredential,
+  type AccessPrincipalV1,
+  type AccessSubjectV1,
+  type AuthorityAdapterV1,
+  type AuthorityRequestV1,
+  type BoundViewProviderV1,
+  type IngressId,
+  type IngressVerifierV1,
+  type ResolvedBindingV1,
+  type VerifiedEndpointV1,
 } from '@conductable/api-v1/access'
 import {
   asCursor,
@@ -28,8 +31,12 @@ import {
   type ResultV1,
 } from '@conductable/api-v1/common'
 import {
+  CHANNEL_ENDPOINT_PLATFORMS,
+  MAX_PAIRING_CODE_TTL_MS,
   isChannelEndpointRef,
   isValidChannelEndpointRef,
+  isValidPairingCodeTtlMs,
+  parseChannelEndpointRef,
   type ApplyTemplateInputV1,
   type AuditPageQueryV1,
   type AuthorityDecisionV1,
@@ -38,9 +45,11 @@ import {
   type BindEndpointInputV1,
   type BindingId,
   type BindingPageQueryV1,
+  type ChannelEndpointPlatform,
   type CommitInputV1,
   type GrantId,
   type GrantPageQueryV1,
+  type IssuePairingCodeInputV1,
   type OrganizationChangeEventV1,
   type OrganizationClientV1,
   type OrganizationCommandsV1,
@@ -50,9 +59,12 @@ import {
   type OrganizationTemplateV1,
   type ParticipantId,
   type ParticipantPageQueryV1,
+  type RedeemPairingCodeInputV1,
+  type RedeemPairingCodeReceiptV1,
   type RelationPageQueryV1,
   type ResolveReportRecipientsQueryV1,
   type RevokeInputV1,
+  type RevokePairingCodeInputV1,
   type ScopeId,
   type TemplatePreviewInputV1,
 } from '@conductable/api-v1/organization'
@@ -88,6 +100,8 @@ interface RuntimeState {
   readonly repository: OrganizationRepository
   readonly now: () => number
   readonly policies: Map<string, AuthorityPolicyV1>
+  readonly pairingIngressesByChannel: Map<ChannelEndpointPlatform, IngressVerifierV1>
+  readonly pairingIngressesById: Map<IngressId, { readonly channel: ChannelEndpointPlatform; readonly verifier: IngressVerifierV1 }>
   readonly changeListeners: Set<(event: OrganizationChangeEventV1) => void>
   readonly invalidationListeners: Set<(bindingId: BindingId) => void>
 }
@@ -591,6 +605,36 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
         }
         return ok(receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
       }
+      case 'issuePairingCode': {
+        const req = input as IssuePairingCodeInputV1
+        if (!(CHANNEL_ENDPOINT_PLATFORMS as readonly string[]).includes(req.channel)) {
+          return fail(conductableError('INVALID', `unsupported pairing channel: ${String(req.channel)}`))
+        }
+        const ttlMs = req.ttlMs ?? MAX_PAIRING_CODE_TTL_MS
+        if (!isValidPairingCodeTtlMs(ttlMs)) {
+          return fail(conductableError('INVALID', `pairing code ttlMs must be an integer in 1..${MAX_PAIRING_CODE_TTL_MS}`))
+        }
+        const auth = await principal.authorize({
+          action: 'organization.bindEndpoint',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          resourceRef: req.participantId,
+          targetParticipantId: req.participantId,
+        })
+        if (!auth.ok) return auth
+        const res = state.repository.issuePairingCode(principal.namespace, actorIdOf(principal.subject), req)
+        return ok(res.receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
+      }
+      case 'revokePairingCode': {
+        const req = input as RevokePairingCodeInputV1
+        const auth = await principal.authorize({
+          action: 'organization.revoke',
+          scopeId: DEFAULT_PERSONAL_SCOPE_ID,
+          resourceRef: req.pairingCodeId,
+        })
+        if (!auth.ok) return auth
+        const res = state.repository.revokePairingCode(principal.namespace, actorIdOf(principal.subject), req)
+        return ok(res.receipt) as ResultV1<OrganizationCommandsV1[K]['output']>
+      }
       default:
         return fail(conductableError('INVALID', `unknown organization command: ${String(name)}`))
     }
@@ -599,12 +643,18 @@ async function runCommand<K extends keyof OrganizationCommandsV1>(
   }
 }
 
+function genericPairingRefusal(): ResultV1<RedeemPairingCodeReceiptV1> {
+  return fail(conductableError('FORBIDDEN', 'invalid or unavailable pairing code'))
+}
+
 /** Create the `@conductable/organization` registry, `AuthorityAdapterV1`, and bound view provider. */
 export function createOrganizationRuntime(options: OrganizationRuntimeOptions): OrganizationRuntime {
   const state: RuntimeState = {
     repository: options.repository,
     now: options.clock ?? (() => Date.now()),
     policies: new Map(),
+    pairingIngressesByChannel: new Map(),
+    pairingIngressesById: new Map(),
     changeListeners: new Set(),
     invalidationListeners: new Set(),
   }
@@ -696,6 +746,82 @@ export function createOrganizationRuntime(options: OrganizationRuntimeOptions): 
           disposed = true
           state.policies.delete(policy.id)
         }
+      }
+    },
+    registerPairingIngress(channel: ChannelEndpointPlatform, verifier: IngressVerifierV1): Disposer {
+      if (!(CHANNEL_ENDPOINT_PLATFORMS as readonly string[]).includes(channel)) {
+        throw conductableError('INVALID', `unsupported pairing channel: ${String(channel)}`)
+      }
+      if (!verifier || typeof verifier.id !== 'string' || verifier.id.length === 0) {
+        throw conductableError('INVALID', 'pairing ingress verifier id must be a non-empty string')
+      }
+      if (!Array.isArray(verifier.accepts) || !verifier.accepts.includes('channelIdentity')) {
+        throw conductableError('INVALID', 'pairing ingress verifier must accept channelIdentity credentials')
+      }
+      if (state.pairingIngressesByChannel.has(channel)) {
+        throw conductableError('CONFLICT', `pairing ingress already registered for channel: ${channel}`)
+      }
+      if (state.pairingIngressesById.has(verifier.id)) {
+        throw conductableError('CONFLICT', `pairing ingress already registered: ${verifier.id}`)
+      }
+      state.pairingIngressesByChannel.set(channel, verifier)
+      state.pairingIngressesById.set(verifier.id, { channel, verifier })
+      let disposed = false
+      return () => {
+        if (!disposed) {
+          disposed = true
+          state.pairingIngressesByChannel.delete(channel)
+          state.pairingIngressesById.delete(verifier.id)
+        }
+      }
+    },
+    async redeemPairingCode(input: RedeemPairingCodeInputV1): Promise<ResultV1<RedeemPairingCodeReceiptV1>> {
+      try {
+        if (!input || typeof input !== 'object' || typeof input.code !== 'string') {
+          return genericPairingRefusal()
+        }
+        const validated = validateAccessCredential(input.credential)
+        if (!validated.ok || validated.value.kind !== 'channelIdentity') {
+          return genericPairingRefusal()
+        }
+        const credential = validated.value
+        const slot = state.pairingIngressesById.get(credential.ingressId)
+        if (!slot) return genericPairingRefusal()
+
+        let verified: VerifiedEndpointV1 | undefined
+        try {
+          verified = await slot.verifier.verify(credential)
+        } catch {
+          return genericPairingRefusal()
+        }
+        if (!verified) return genericPairingRefusal()
+
+        const parsed = parseChannelEndpointRef(verified.endpointRef)
+        if (!parsed || parsed.platform !== slot.channel) return genericPairingRefusal()
+
+        const res = state.repository.redeemPairingCode({
+          code: input.code,
+          endpointRef: verified.endpointRef,
+          channel: parsed.platform,
+        })
+        if (!res.ok) return genericPairingRefusal()
+
+        if (res.createdNewBinding) {
+          emitChange(state, {
+            kind: 'endpointBound',
+            sequence: res.sequence,
+            occurredAt: res.occurredAt,
+            binding: res.binding,
+          })
+        }
+        return ok({
+          bindingId: res.binding.id,
+          participantId: res.binding.participantId,
+          endpointRef: res.binding.endpointRef,
+          epoch: res.binding.epoch,
+        })
+      } catch {
+        return genericPairingRefusal()
       }
     },
   }
