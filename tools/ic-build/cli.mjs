@@ -186,7 +186,8 @@ try {
       process.stdout.write(`- ${file}\n`)
     }
   }
-  process.stdout.write(`\nArtifacts written under: ${opts.outDir ?? resolve(process.cwd(), 'artifacts/tmp/ic')}\n`)
+  const defaultOutDir = resolve(process.cwd(), opts.wave === 'w2' ? 'artifacts/tmp/ic-w2' : 'artifacts/tmp/ic')
+  process.stdout.write(`\nArtifacts written under: ${opts.outDir ?? defaultOutDir}\n`)
   process.exit(0)
 } catch (err) {
   process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
