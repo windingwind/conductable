@@ -171,7 +171,10 @@ function createFakeGate(): FakeGateController {
   }
 }
 
-function createFakeCtx(services: ReadonlyMap<string, unknown>) {
+function createFakeCtx(
+  services: ReadonlyMap<string, unknown>,
+  options?: { readonly throwOnWarn?: boolean },
+) {
   const cleanups: Array<() => void> = []
   const warnings: string[] = []
   const ctx = {
@@ -182,6 +185,7 @@ function createFakeCtx(services: ReadonlyMap<string, unknown>) {
     logger: {
       warn: (msg: string) => {
         warnings.push(msg)
+        if (options?.throwOnWarn) throw new Error('logger warn boom')
       },
     },
   } as unknown as Context
@@ -383,73 +387,101 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     }
   })
 
-  it('isolates throwing subscription cleanups during rollback so remaining subscriptions unwind and Stage 6 completes failed', async () => {
-    const gate = createFakeGate()
-    const first = makeSubscribingClient({
-      throwOnInvalidatedDispose: new Error('cleanup boom'),
+  it('isolates throwing subscription cleanups (including hostile name getters and throwing warn) during rollback so remaining subscriptions unwind and Stage 6 completes failed', async () => {
+    const hostileDisposeError = Object.defineProperty(new Error('cleanup boom'), 'name', {
+      get() {
+        throw new Error('name getter')
+      },
     })
-    const second = makeSubscribingClient()
-    const third = makeSubscribingClient({
-      throwOnSubscribe: new Error('subscribe boom'),
-    })
-    const { ctx, warnings, dispose } = createFakeCtx(
-      new Map<string, unknown>([
-        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
-        [REPORTER_REGISTRY_KEY, gate.registry],
-      ]),
-    )
+    const cases = [
+      { error: new Error('cleanup boom'), throwOnWarn: false },
+      { error: hostileDisposeError, throwOnWarn: false },
+      { error: hostileDisposeError, throwOnWarn: true },
+    ]
 
-    apply(ctx, {
-      bindings: [
-        { participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID },
-        { participantId: 'p_conductor_mid' as ParticipantId, client: second.client, providerInstanceId: DSH_PID },
-        { participantId: 'p_conductor_dir' as ParticipantId, client: third.client, providerInstanceId: DSH_PID },
-      ],
-    })
-    gate.releaseOutbox('ready')
-    await flushMicrotasks()
+    for (const c of cases) {
+      const gate = createFakeGate()
+      const first = makeSubscribingClient({
+        throwOnInvalidatedDispose: c.error,
+      })
+      const second = makeSubscribingClient()
+      const third = makeSubscribingClient({
+        throwOnSubscribe: new Error('subscribe boom'),
+      })
+      const { ctx, warnings, dispose } = createFakeCtx(
+        new Map<string, unknown>([
+          [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+          [REPORTER_REGISTRY_KEY, gate.registry],
+        ]),
+        { throwOnWarn: c.throwOnWarn },
+      )
 
-    expect(first.listeners.size).toBe(0)
-    expect(second.listeners.size).toBe(0)
-    expect(third.listeners.size).toBe(0)
-    expect(gate.events).toEqual([
-      `register:${name}:automation`,
-      'start:automation',
-      'complete:automation:failed',
-    ])
-    expect(warnings.some(w => w.includes('Stage 6 startup gate aborted'))).toBe(true)
+      apply(ctx, {
+        bindings: [
+          { participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID },
+          { participantId: 'p_conductor_mid' as ParticipantId, client: second.client, providerInstanceId: DSH_PID },
+          { participantId: 'p_conductor_dir' as ParticipantId, client: third.client, providerInstanceId: DSH_PID },
+        ],
+      })
+      gate.releaseOutbox('ready')
+      await flushMicrotasks()
 
-    dispose()
+      expect(first.listeners.size).toBe(0)
+      expect(second.listeners.size).toBe(0)
+      expect(third.listeners.size).toBe(0)
+      expect(gate.events).toEqual([
+        `register:${name}:automation`,
+        'start:automation',
+        'complete:automation:failed',
+      ])
+      expect(warnings.some(w => w.includes('Stage 6 startup gate aborted'))).toBe(true)
+
+      dispose()
+    }
   })
 
-  it('unwinds an in-progress binding subscription when onInvalidated throws during registration', async () => {
-    const gate = createFakeGate()
-    const first = makeSubscribingClient({
-      throwOnInvalidated: new Error('onInvalidated boom'),
+  it('unwinds an in-progress binding subscription when onInvalidated throws during registration (including hostile name getters and throwing warn)', async () => {
+    const hostileRegError = Object.defineProperty(new Error('registration'), 'name', {
+      get() {
+        throw new Error('name getter')
+      },
     })
-    const { ctx, warnings, dispose } = createFakeCtx(
-      new Map<string, unknown>([
-        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
-        [REPORTER_REGISTRY_KEY, gate.registry],
-      ]),
-    )
+    const cases = [
+      { error: new Error('onInvalidated boom'), throwOnWarn: false },
+      { error: hostileRegError, throwOnWarn: false },
+      { error: hostileRegError, throwOnWarn: true },
+    ]
 
-    apply(ctx, {
-      bindings: [{ participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID }],
-    })
-    gate.releaseOutbox('ready')
-    await flushMicrotasks()
+    for (const c of cases) {
+      const gate = createFakeGate()
+      const first = makeSubscribingClient({
+        throwOnInvalidated: c.error,
+      })
+      const { ctx, warnings, dispose } = createFakeCtx(
+        new Map<string, unknown>([
+          [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+          [REPORTER_REGISTRY_KEY, gate.registry],
+        ]),
+        { throwOnWarn: c.throwOnWarn },
+      )
 
-    expect(first.listeners.size).toBe(0)
-    expect(gate.events).toEqual([
-      `register:${name}:automation`,
-      'start:automation',
-      'complete:automation:failed',
-    ])
-    expect(warnings.some(w => w.includes('Stage 6 startup gate aborted'))).toBe(true)
+      apply(ctx, {
+        bindings: [{ participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID }],
+      })
+      gate.releaseOutbox('ready')
+      await flushMicrotasks()
 
-    dispose()
-    expect(first.listeners.size).toBe(0)
+      expect(first.listeners.size).toBe(0)
+      expect(gate.events).toEqual([
+        `register:${name}:automation`,
+        'start:automation',
+        'complete:automation:failed',
+      ])
+      expect(warnings.some(w => w.includes('Stage 6 startup gate aborted'))).toBe(true)
+
+      dispose()
+      expect(first.listeners.size).toBe(0)
+    }
   })
 
   it('cancels cleanly on dispose before Stage 5 completes and on external gate disposal', async () => {

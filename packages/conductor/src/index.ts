@@ -36,8 +36,12 @@ interface InternalRecoveryReporterRegistry {
 
 function isGateCancellationError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false
-  const e = err as { code?: unknown; name?: unknown }
-  return e.code === 'UNAVAILABLE' || e.name === 'AbortError'
+  try {
+    const e = err as { code?: unknown; name?: unknown }
+    return e.code === 'UNAVAILABLE' || e.name === 'AbortError'
+  } catch {
+    return false
+  }
 }
 
 /** Cordis plugin name for `@conductable/conductor`. */
@@ -71,7 +75,16 @@ export interface ConductorPluginConfig {
  */
 export function apply(ctx: Context, config?: ConductorPluginConfig): void {
   const logger = (ctx as { logger?: { warn?: (msg: string) => void } }).logger
-  const warn = typeof logger?.warn === 'function' ? (msg: string) => logger.warn?.(msg) : undefined
+  const warn =
+    typeof logger?.warn === 'function'
+      ? (msg: string) => {
+          try {
+            logger.warn?.(msg)
+          } catch {
+            // Isolate logger failures from recovery-gate control flow.
+          }
+        }
+      : undefined
   const ctxWithGet = ctx as unknown as { get?: (key: string) => unknown }
   const gate = ctxWithGet.get?.(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
   const internalRegistry = ctxWithGet.get?.(RECOVERY_GATE_REPORTER_REGISTRY_KEY) as
@@ -119,16 +132,14 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
         let handle: InternalRecoveryStageHandle | undefined
         try {
           handle = internalRegistry.registerOwner(name, ['automation'])
-        } catch (err) {
+        } catch {
           const currentSnap = gate.snapshot()
           const currentOutbox = currentSnap.stages.find(s => s.stage === 'outbox')?.status
           const currentAutomation = currentSnap.stages.find(s => s.stage === 'automation')?.status
           if (currentAutomation === 'ready' && currentOutbox === 'ready') {
             runtime.start()
           } else {
-            warn?.(
-              `conductable-conductor failed closed: could not register Stage 6 owner (${err instanceof Error ? err.name : 'unknown'})`,
-            )
+            warn?.('conductable-conductor failed closed: could not register Stage 6 owner')
           }
         }
 
@@ -142,9 +153,7 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
               if (disposed || abortController.signal.aborted || isGateCancellationError(err)) {
                 return
               }
-              warn?.(
-                `conductable-conductor Stage 6 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
-              )
+              warn?.('conductable-conductor Stage 6 startup gate aborted')
               return
             }
 
@@ -172,16 +181,14 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
                 }
                 try {
                   boundHandle.complete('automation', 'failed', {
-                    error: err instanceof Error ? err.name : 'unknown',
+                    error: 'startup_failed',
                   })
                 } catch {
                   // Isolate gate errors (e.g. gate disposed concurrently) from detached startup promise.
                 }
               }
               if (!disposed && !abortController.signal.aborted && (stageStarted || !isGateCancellationError(err))) {
-                warn?.(
-                  `conductable-conductor Stage 6 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
-                )
+                warn?.('conductable-conductor Stage 6 startup gate aborted')
               }
             }
           })()

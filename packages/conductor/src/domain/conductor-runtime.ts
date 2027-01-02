@@ -195,10 +195,12 @@ class ConductorRuntime {
     for (const dispose of current) {
       try {
         dispose()
-      } catch (err) {
-        this.warn(
-          `conductable-conductor: subscription cleanup failed (${err instanceof Error ? err.name : 'unknown'})`,
-        )
+      } catch {
+        try {
+          this.warn('conductable-conductor: subscription cleanup failed')
+        } catch {
+          // Isolate logger failures so remaining subscriptions always unwind.
+        }
       }
     }
   }
