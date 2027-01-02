@@ -38,6 +38,12 @@ const DEC03_MODES = ['deterministic', 'real', 'real-l3']
 const STRICT_REAL_ONLY_MODES = ['real']
 const SCRIPTED_MODEL_RE = /(?:^|[^a-z0-9])(probe-1|scripted|fake|mock|stub|synthetic)(?:$|[^a-z0-9])/i
 const REQUIRED_LIVE_PROVIDERS = ['dsh', 'codex', 'claude']
+const PERMITTED_VOLATILE_APPROVAL_OUTCOMES = new Set([
+  'expired',
+  'expired_fail_safe',
+  'reconciled',
+  'reconciled_expired',
+])
 
 /** @param {unknown} value @param {number} min */
 function isSafeIntAtLeast(value, min) {
@@ -681,16 +687,28 @@ export const W2_ACCEPTANCE_TEST_META = {
             check: (m) => {
               const a = asRecord(m.actual)
               if (!a || a.decisionBound === false) return false
+              if (
+                a.nativeRequestIdBound === false ||
+                a.sessionGenerationBound === false ||
+                a.actionDigestBound === false
+              ) {
+                return false
+              }
               const nb = asRecord(a.nativeApprovalBound)
+              if (nb) {
+                return (
+                  nb.decisionOpened === true &&
+                  nb.nativeRequestIdBound === true &&
+                  nb.actionDigestBoundAndFormatted === true &&
+                  nb.generationBound === true &&
+                  nb.actionDigestSensitiveToArgs !== false
+                )
+              }
               return (
-                a.decisionBound === true ||
                 (a.nativeRequestIdBound === true &&
                   a.sessionGenerationBound === true &&
                   a.actionDigestBound === true) ||
-                (nb?.decisionOpened === true &&
-                  nb?.nativeRequestIdBound === true &&
-                  nb?.actionDigestBoundAndFormatted === true &&
-                  nb?.generationBound === true)
+                a.decisionBound === true
               )
             },
           },
@@ -714,8 +732,12 @@ export const W2_ACCEPTANCE_TEST_META = {
             label: 'exact digest approval applied',
             check: (m) => {
               const a = asRecord(m.actual)
-              const ao = asRecord(a?.applyOnce)
-              if (a?.exactApprovalApplied === false) return false
+              if (!a || a.exactApprovalApplied === false) return false
+              if (a.bridgeAppliedCount !== undefined && !isSafeIntAtLeast(a.bridgeAppliedCount, 1)) {
+                return false
+              }
+              if (a.fileContentMatches === false) return false
+              const ao = asRecord(a.applyOnce)
               if (ao) {
                 return (
                   ao.approvedDeliveries === 1 &&
@@ -724,8 +746,8 @@ export const W2_ACCEPTANCE_TEST_META = {
                 )
               }
               return (
-                (isSafeIntAtLeast(a?.bridgeAppliedCount, 1) && a?.fileContentMatches === true) ||
-                a?.exactApprovalApplied === true
+                (isSafeIntAtLeast(a.bridgeAppliedCount, 1) && a.fileContentMatches === true) ||
+                a.exactApprovalApplied === true
               )
             },
           },
@@ -1073,12 +1095,12 @@ export const W2_ACCEPTANCE_TEST_META = {
               const claude = asRecord(pna?.claude)
               const dshOk =
                 typeof dsh?.outcome === 'string' &&
-                dsh.outcome.trim().length > 0 &&
+                PERMITTED_VOLATILE_APPROVAL_OUTCOMES.has(dsh.outcome) &&
                 dsh?.staleReuseBlocked === true &&
                 dsh?.sideEffectsAfterRestart === 0
               const codexOk =
                 typeof codex?.outcome === 'string' &&
-                codex.outcome.trim().length > 0 &&
+                PERMITTED_VOLATILE_APPROVAL_OUTCOMES.has(codex.outcome) &&
                 codex?.decisionStatusAfterRestart === 'expired' &&
                 codex?.staleReuseBlocked === true &&
                 codex?.sideEffectsAfterRestart === 0
