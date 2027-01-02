@@ -26,12 +26,15 @@
  *   5. `fail-closed`: (a) real Stage 1 failure via `PRAGMA user_version = 999` messaging DB
  *      keeps Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` + `messaging` +
  *      `coordination` + `conductor` without `organization`) keeps Stages 2–6 `pending` with
- *      0 drains and 0 conductor subscriptions; (c) simulated Stage 2 reporter failure after
- *      Stage 1 succeeds (with a real due wake queued and routable transport registered) keeps
- *      Stage 1 `ready`, Stage 2 `failed`, Stages 3–6 `pending`, the wake `accepted` with 0
- *      deliveries, and 0 conductor subscriptions.
+ *      0 drains and 0 conductor subscriptions; (c) real production `@conductable/organization`
+ *      Stage 2 authority-load failure after Stage 1 succeeds (all 5 production plugins mounted,
+ *      zero `registerOwner` calls, real due wake queued with routable transport) keeps Stage 1
+ *      `ready`, Stage 2 `failed`, Stages 3–6 `pending`, wake `accepted` with 0 deliveries, and
+ *      0 conductor subscriptions; (d) real corrupt `coordination.sqlite` Stage 1 failure (all
+ *      5 production plugins mounted in real Cordis ordering) keeps Stage 1 `failed`, Stages
+ *      2–6 `pending`, 0 deliveries, and 0 conductor subscriptions.
  */
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -83,6 +86,45 @@ function makeStubProvider(providerId, handlers) {
       subscribe: () => () => {},
     },
   }
+}
+
+const PAST_DUE_EPOCH_MS = 946_684_800_000
+
+function readPersistedOutboxSnapshot(dbPath, deliveryId) {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const dRow = db
+      .prepare('SELECT state, attempts, next_attempt_at, claimed_until, last_error_code FROM deliveries WHERE id = ?')
+      .get(deliveryId)
+    const oRow = db
+      .prepare('SELECT status, next_attempt_at, claimed_until FROM outbox WHERE delivery_id = ?')
+      .get(deliveryId)
+    return {
+      state: typeof dRow?.state === 'string' ? dRow.state : null,
+      attempts: typeof dRow?.attempts === 'number' ? dRow.attempts : null,
+      deliveryNextAttemptAt: typeof dRow?.next_attempt_at === 'number' ? dRow.next_attempt_at : null,
+      deliveryClaimedUntil: dRow?.claimed_until ?? null,
+      lastErrorCode: dRow?.last_error_code ?? null,
+      outboxStatus: typeof oRow?.status === 'string' ? oRow.status : null,
+      outboxNextAttemptAt: typeof oRow?.next_attempt_at === 'number' ? oRow.next_attempt_at : null,
+      outboxClaimedUntil: oRow?.claimed_until ?? null,
+    }
+  } finally {
+    db.close()
+  }
+}
+
+function isCleanDueOutboxSnapshot(snap) {
+  return (
+    snap.state === 'accepted' &&
+    snap.attempts === 0 &&
+    snap.deliveryNextAttemptAt === PAST_DUE_EPOCH_MS &&
+    snap.deliveryClaimedUntil === null &&
+    snap.lastErrorCode === null &&
+    snap.outboxStatus === 'pending' &&
+    snap.outboxNextAttemptAt === PAST_DUE_EPOCH_MS &&
+    snap.outboxClaimedUntil === null
+  )
 }
 
 function makeConductorBinding(participantId, providerInstanceId, onSubscribe) {
@@ -880,42 +922,117 @@ async function runFailClosedCases(ctx, mods) {
     await fork2.dispose()
   }
 
-  // Case C: Simulated Stage 2 reporter failure after Stage 1 succeeds, with a real due wake
-  // queued and a routable transport registered. (Production `@conductable/organization` currently
-  // loads SQLite/default org during Stage 1 and has no fallible Stage 2 authority-load hook, so
-  // this tests the downstream fail-closed contract via a simulated Stage 2 reporter failure.)
-  // Asserts Stage 1 `ready`, Stage 2 `failed`, Stages 3–6 `pending`, the queued wake remains
-  // `accepted` with 0 deliveries, and 0 conductor subscriptions.
+  // Seed a persistent `messaging.sqlite` with a real pre-existing due wake (`delivery: 'wake'`,
+  // `to: 'owner'`, `scopeId: 'personal'`) and a cleanly migrated `organization.sqlite` BEFORE
+  // mounting the failing boots (Cases C & D) and the healthy positive control (Case E).
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'rec-fail-closed-fixtures-'))
+  const seedOrgDbPath = join(fixtureDir, 'seed-organization.sqlite')
+  const seedMsgDbPath = join(fixtureDir, 'seed-messaging.sqlite')
+  let preSeededDeliveryId = null
+  {
+    let seedCaptured = null
+    const seedFork = ctx.plugin({
+      name: 'rec-gates-seed-due-wake-scope',
+      apply(scopeCtx) {
+        scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+        scopeCtx.plugin(orgMod, { dbPath: seedOrgDbPath })
+        scopeCtx.plugin(msgMod, { dbPath: seedMsgDbPath, pollIntervalMs: 60_000 })
+        scopeCtx.plugin(coordMod, {
+          dbPath: ':memory:',
+          decisionDbPath: ':memory:',
+          pollIntervalMs: 60_000,
+          autoDispatchDecisionApply: false,
+        })
+        scopeCtx.plugin(conductorMod, { enabled: true })
+        scopeCtx.plugin({
+          name: 'rec-gates-seed-due-wake-capture',
+          inject: ['conductableAccessV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+          apply(inner) {
+            seedCaptured = {
+              access: inner.get('conductableAccessV1'),
+              observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+            }
+          },
+        })
+      },
+    })
+    try {
+      await waitForCondition(() => seedCaptured !== null)
+      await seedCaptured.observer.waitFor('automation')
+      const seedOwner = await seedCaptured.access.authenticate({
+        kind: 'localOwner',
+        secret: seedCaptured.access.getOwnerSecret(),
+      })
+      if (!seedOwner.ok) throw new Error(`Seed owner auth failed: ${seedOwner.error.code}`)
+      const seedSend = await seedOwner.value.messaging.command('send', {
+        requestId: 'rec-fail-closed-preseeded-wake-1',
+        to: 'owner',
+        scopeId: 'personal',
+        kind: 'direct',
+        delivery: 'wake',
+        content: [{ kind: 'text', text: 'pre-seeded due wake for fail-closed controls' }],
+      })
+      if (!seedSend.ok) throw new Error(`Seed send failed: ${seedSend.error.code}`)
+      preSeededDeliveryId = seedSend.value.deliveryId
+    } finally {
+      await seedFork.dispose()
+    }
+  }
+
+  // Normalize the seeded wake offline so it is guaranteed immediately due (`PAST_DUE_EPOCH_MS`),
+  // with `attempts = 0`, `status = 'pending'`, and `last_error_code = NULL` before copying into
+  // Cases C, D, and E (preventing any seed-boot deferral backoff from masking a failure-time drain).
+  {
+    const seedDb = new DatabaseSync(seedMsgDbPath)
+    try {
+      seedDb
+        .prepare(
+          "UPDATE deliveries SET state = 'accepted', attempts = 0, next_attempt_at = ?, claimed_until = NULL, last_error_code = NULL WHERE id = ?",
+        )
+        .run(PAST_DUE_EPOCH_MS, preSeededDeliveryId)
+      seedDb
+        .prepare(
+          "UPDATE outbox SET status = 'pending', next_attempt_at = ?, claimed_until = NULL WHERE delivery_id = ?",
+        )
+        .run(PAST_DUE_EPOCH_MS, preSeededDeliveryId)
+    } finally {
+      seedDb.close()
+    }
+  }
+  const preSeededOutboxDueImmediately = isCleanDueOutboxSnapshot(
+    readPersistedOutboxSnapshot(seedMsgDbPath, preSeededDeliveryId),
+  )
+
+  // Case C: Real production `@conductable/organization` Stage 2 (`identity-grants`) authority-load
+  // failure AFTER Stage 1 (`migration-backup`) succeeds, with NO conflicting authority left
+  // installed, all five production plugins mounted, and the pre-seeded due wake already in
+  // `messaging.sqlite` with a routable transport registered before recovery.
+  // Dropping `scopes` on an already-migrated `organization.sqlite` lets Stage 1
+  // `openOrganizationDb()` succeed (`user_version` current) and makes Stage 2
+  // `ensureDefaultPersonalOrg()` fail cleanly inside production `@conductable/organization`.
+  const caseCOrgDbPath = join(fixtureDir, 'case-c-organization.sqlite')
+  const caseCMsgDbPath = join(fixtureDir, 'case-c-messaging.sqlite')
+  copyFileSync(seedOrgDbPath, caseCOrgDbPath)
+  copyFileSync(seedMsgDbPath, caseCMsgDbPath)
+  {
+    const cOrgDb = new DatabaseSync(caseCOrgDbPath)
+    try {
+      cOrgDb.exec('PRAGMA foreign_keys = OFF;')
+      cOrgDb.exec('DROP TABLE scopes;')
+    } finally {
+      cOrgDb.close()
+    }
+  }
+
   let captured3 = null
   let deliveredAfterStage2Fail = 0
   let conductorSubscribesAfterStage2Fail = 0
-  let triggerStage2Fail = null
-  const stage2FailGate = new Promise((resolve) => {
-    triggerStage2Fail = resolve
-  })
   const fork3 = ctx.plugin({
     name: 'rec-gates-stage2-failed-scope',
     apply(scopeCtx) {
       scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
-      scopeCtx.plugin({
-        name: 'rec-gates-stage2-fault-injector',
-        inject: [apiSession.RECOVERY_GATE_SERVICE_KEY],
-        apply(faultCtx) {
-          const gate = faultCtx.get(apiSession.RECOVERY_GATE_SERVICE_KEY)
-          const reg = faultCtx.get('__conductableRecoveryGateReporterRegistry')
-          const stage2Handle = reg.registerOwner('rec-stage2-simulated-failure', ['identity-grants'])
-          void gate
-            .waitFor('migration-backup')
-            .then(async (s1) => {
-              if (s1.status !== 'ready') return
-              await stage2FailGate
-              stage2Handle.start('identity-grants')
-              stage2Handle.complete('identity-grants', 'failed', { error: 'SimulatedAuthorityLoadError' })
-            })
-            .catch(() => {})
-        },
-      })
-      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin(orgMod, { dbPath: caseCOrgDbPath })
+      scopeCtx.plugin(msgMod, { dbPath: caseCMsgDbPath, pollIntervalMs: 10 })
       scopeCtx.plugin(coordMod, {
         dbPath: ':memory:',
         decisionDbPath: ':memory:',
@@ -933,9 +1050,18 @@ async function runFailClosedCases(ctx, mods) {
         name: 'rec-gates-stage2-failed-capture',
         inject: ['conductableAccessV1', 'conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
         apply(inner) {
+          inner.get('conductableMessagingV1').register('endpoint', {
+            id: 'local',
+            async deliver(_addr, outbound) {
+              deliveredAfterStage2Fail += outbound.members.length
+              return outbound.members.map((m) => ({
+                deliveryId: m.deliveryId,
+                receipt: { kind: 'delivered', externalReceiptId: `failed-s2-${m.deliveryId}` },
+              }))
+            },
+          })
           captured3 = {
             access: inner.get('conductableAccessV1'),
-            msgRegistry: inner.get('conductableMessagingV1'),
             observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
           }
         },
@@ -946,50 +1072,160 @@ async function runFailClosedCases(ctx, mods) {
   let stage2FailedStatus = null
   let stage2FailedDownstreamPending = false
   let stage2FailedWakeState = null
+  let stage2EndpointAuthCode = null
   try {
     await waitForCondition(() => captured3 !== null)
-    const { access, msgRegistry, observer } = captured3
-    msgRegistry.register('endpoint', {
-      id: 'rec-stage2-failed-transport',
-      async deliver(_addr, outbound) {
-        deliveredAfterStage2Fail += outbound.members.length
-        return outbound.members.map((m) => ({
-          deliveryId: m.deliveryId,
-          receipt: { kind: 'delivered', externalReceiptId: `failed-s2-${m.deliveryId}` },
-        }))
+    const { access, observer } = captured3
+    const disposeIngress3 = access.register('ingress', {
+      id: 'rec-stage2-fail-ingress',
+      accepts: ['endpointBinding'],
+      async verify(cred) {
+        if (cred.kind === 'endpointBinding' && cred.token === 'tok-local-owner') {
+          return { endpointRef: 'local:owner', epoch: 1 }
+        }
+        return undefined
       },
     })
-    const ownerAuth3 = await access.authenticate({
-      kind: 'localOwner',
-      secret: access.getOwnerSecret(),
-    })
-    if (!ownerAuth3.ok) throw new Error(`Case C owner auth failed: ${ownerAuth3.error.code}`)
-    const sendRes3 = await ownerAuth3.value.messaging.command('send', {
-      requestId: 'rec-stage2-failed-wake-1',
-      to: 'owner',
-      scopeId: 'personal',
-      kind: 'direct',
-      delivery: 'wake',
-      content: [{ kind: 'text', text: 'must stay accepted when Stage 2 fails' }],
-    })
-    if (!sendRes3.ok) throw new Error(`Case C send failed: ${sendRes3.error.code}`)
-
-    // Trigger simulated Stage 2 reporter failure now that a real due wake is queued.
-    triggerStage2Fail()
-    await observer.waitFor('identity-grants')
-    await sleep(60)
-    const snap3 = observer.snapshot()
-    stage1ReadyBeforeStage2Fail = snap3.stages[0]?.status === 'ready'
-    stage2FailedStatus = snap3.stages[1]?.status ?? null
-    stage2FailedDownstreamPending = snap3.stages.slice(2).every((s) => s.status === 'pending')
-    const deliv3 = await ownerAuth3.value.messaging.query('delivery', {
-      deliveryId: sendRes3.value.deliveryId,
-    })
-    stage2FailedWakeState = deliv3.ok ? deliv3.value.state : null
+    try {
+      await observer.waitFor('identity-grants')
+      await sleep(60)
+      const epAuth = await access.authenticate({
+        kind: 'endpointBinding',
+        ingressId: 'rec-stage2-fail-ingress',
+        token: 'tok-local-owner',
+      })
+      stage2EndpointAuthCode = epAuth.ok ? 'OK' : epAuth.error.code
+      const snap3 = observer.snapshot()
+      stage1ReadyBeforeStage2Fail = snap3.stages[0]?.status === 'ready'
+      stage2FailedStatus = snap3.stages[1]?.status ?? null
+      stage2FailedDownstreamPending = snap3.stages.slice(2).every((s) => s.status === 'pending')
+    } finally {
+      disposeIngress3()
+    }
   } finally {
-    triggerStage2Fail?.()
     await fork3.dispose()
   }
+  const caseCOutboxAfter = readPersistedOutboxSnapshot(caseCMsgDbPath, preSeededDeliveryId)
+  stage2FailedWakeState = caseCOutboxAfter.state
+  const stage2FailedOutboxUnchanged = isCleanDueOutboxSnapshot(caseCOutboxAfter)
+
+  // Case D: Real corrupt `coordination.sqlite` Stage 1 (`migration-backup`) fail-closed check
+  // with all five production plugins mounted in real Cordis ordering AND the pre-seeded due wake
+  // already in `messaging.sqlite` with a routable transport registered before recovery.
+  const corruptCoordDbPath = join(fixtureDir, 'corrupt-coordination.sqlite')
+  const caseDMsgDbPath = join(fixtureDir, 'case-d-messaging.sqlite')
+  writeFileSync(corruptCoordDbPath, 'corrupt-non-sqlite-bytes-for-rec01-stage1-fail-closed\n', 'utf8')
+  copyFileSync(seedMsgDbPath, caseDMsgDbPath)
+  let captured4 = null
+  let corruptCoordDelivered = 0
+  let corruptCoordConductorSubscribes = 0
+  const fork4 = ctx.plugin({
+    name: 'rec-gates-corrupt-coord-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: caseDMsgDbPath, pollIntervalMs: 10 })
+      scopeCtx.plugin(coordMod, {
+        dbPath: corruptCoordDbPath,
+        decisionDbPath: ':memory:',
+        autoDispatchDecisionApply: false,
+      })
+      scopeCtx.plugin(conductorMod, {
+        enabled: true,
+        bindings: [
+          makeConductorBinding('owner', 'dsh:corrupt-coord', () => {
+            corruptCoordConductorSubscribes += 1
+          }),
+        ],
+      })
+      scopeCtx.plugin({
+        name: 'rec-gates-corrupt-coord-capture',
+        inject: ['conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          inner.get('conductableMessagingV1').register('endpoint', {
+            id: 'local',
+            async deliver(_addr, outbound) {
+              corruptCoordDelivered += outbound.members.length
+              return outbound.members.map((m) => ({
+                deliveryId: m.deliveryId,
+                receipt: { kind: 'delivered', externalReceiptId: `corrupt-coord-${m.deliveryId}` },
+              }))
+            },
+          })
+          captured4 = {
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
+  let corruptCoordStage1Status = null
+  let corruptCoordDownstreamPending = false
+  let corruptCoordWakeState = null
+  try {
+    await waitForCondition(() => captured4 !== null)
+    const { observer } = captured4
+    await observer.waitFor('migration-backup')
+    await sleep(60)
+    const snap4 = observer.snapshot()
+    corruptCoordStage1Status = snap4.stages[0]?.status ?? null
+    corruptCoordDownstreamPending = snap4.stages.slice(1).every((s) => s.status === 'pending')
+  } finally {
+    await fork4.dispose()
+  }
+  const caseDOutboxAfter = readPersistedOutboxSnapshot(caseDMsgDbPath, preSeededDeliveryId)
+  corruptCoordWakeState = caseDOutboxAfter.state
+  const corruptCoordOutboxUnchanged = isCleanDueOutboxSnapshot(caseDOutboxAfter)
+
+  // Case E (positive control): mount the EXACT SAME pre-seeded `messaging.sqlite` fixture on a
+  // healthy 5-plugin boot with the same `local` transport and verify the pre-seeded wake drains once.
+  const healthyMsgDbPath = join(fixtureDir, 'healthy-messaging.sqlite')
+  copyFileSync(seedMsgDbPath, healthyMsgDbPath)
+  let captured5 = null
+  let healthyPreSeededDelivered = 0
+  const fork5 = ctx.plugin({
+    name: 'rec-gates-healthy-preseeded-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(orgMod, { dbPath: seedOrgDbPath })
+      scopeCtx.plugin(msgMod, { dbPath: healthyMsgDbPath, pollIntervalMs: 10 })
+      scopeCtx.plugin(coordMod, {
+        dbPath: ':memory:',
+        decisionDbPath: ':memory:',
+        autoDispatchDecisionApply: false,
+      })
+      scopeCtx.plugin(conductorMod, { enabled: true })
+      scopeCtx.plugin({
+        name: 'rec-gates-healthy-preseeded-capture',
+        inject: ['conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          inner.get('conductableMessagingV1').register('endpoint', {
+            id: 'local',
+            async deliver(_addr, outbound) {
+              healthyPreSeededDelivered += outbound.members.length
+              return outbound.members.map((m) => ({
+                deliveryId: m.deliveryId,
+                receipt: { kind: 'delivered', externalReceiptId: `healthy-preseeded-${m.deliveryId}` },
+              }))
+            },
+          })
+          captured5 = {
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
+  let healthyPreSeededWakeState = null
+  try {
+    await waitForCondition(() => captured5 !== null)
+    await captured5.observer.waitFor('automation')
+    await waitForCondition(() => healthyPreSeededDelivered === 1)
+  } finally {
+    await fork5.dispose()
+  }
+  healthyPreSeededWakeState = readPersistedOutboxSnapshot(healthyMsgDbPath, preSeededDeliveryId).state
+  rmSync(fixtureDir, { recursive: true, force: true })
 
   return {
     badSchemaThrew,
@@ -1001,13 +1237,24 @@ async function runFailClosedCases(ctx, mods) {
     stage2DownstreamPending,
     deliveredWithoutStage2,
     automationWithoutStage2,
-    stage2SimulatedReporterFailure: true,
+    stage2SimulatedReporterFailure: false,
+    preSeededOutboxDueImmediately,
     stage1ReadyBeforeStage2Fail,
     stage2FailedStatus,
     stage2FailedDownstreamPending,
+    stage2EndpointAuthCode,
     stage2FailedWakeState,
+    stage2FailedOutboxUnchanged,
     deliveredAfterStage2Fail,
     conductorSubscribesAfterStage2Fail,
+    corruptCoordStage1Status,
+    corruptCoordDownstreamPending,
+    corruptCoordWakeState,
+    corruptCoordOutboxUnchanged,
+    corruptCoordDelivered,
+    corruptCoordConductorSubscribes,
+    healthyPreSeededDelivered,
+    healthyPreSeededWakeState,
   }
 }
 
