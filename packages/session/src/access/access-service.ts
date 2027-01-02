@@ -87,6 +87,7 @@ class AccessRuntime {
   private readonly secretStore: OwnerSecretStore
   private authority: AuthorityAdapterV1 | null = null
   private disposeAuthoritySub: Disposer | null = null
+  private readonly authorityListeners = new Set<(adapter: AuthorityAdapterV1 | undefined) => void>()
   private readonly ingresses = new Map<IngressId, IngressVerifierV1>()
   private readonly views = new Map<BoundViewProviderV1['kind'], BoundViewProviderV1>()
   private readonly activePrincipals = new Set<TrackedPrincipal>()
@@ -252,6 +253,44 @@ class AccessRuntime {
     return ok(this.openClient(principal))
   }
 
+  getAuthority(): AuthorityAdapterV1 | undefined {
+    return this.disposed ? undefined : (this.authority ?? undefined)
+  }
+
+  onAuthorityChanged(listener: (adapter: AuthorityAdapterV1 | undefined) => void): Disposer {
+    if (this.disposed) {
+      try {
+        listener(undefined)
+      } catch {
+        // Isolate subscriber errors.
+      }
+      return () => {}
+    }
+    this.authorityListeners.add(listener)
+    try {
+      listener(this.authority ?? undefined)
+    } catch {
+      // Isolate subscriber errors.
+    }
+    let removed = false
+    return () => {
+      if (removed) return
+      removed = true
+      this.authorityListeners.delete(listener)
+    }
+  }
+
+  private notifyAuthorityChanged(): void {
+    const current = this.disposed ? undefined : (this.authority ?? undefined)
+    for (const listener of Array.from(this.authorityListeners)) {
+      try {
+        listener(current)
+      } catch {
+        // Isolate subscriber errors so authority registration/unload always completes.
+      }
+    }
+  }
+
   registerAuthority(adapter: AuthorityAdapterV1): Disposer {
     if (this.authority !== null) {
       throw conductableError('CONFLICT', 'An authority adapter is already registered')
@@ -262,6 +301,7 @@ class AccessRuntime {
       if (!set) return
       for (const tracked of Array.from(set)) tracked.invalidate()
     })
+    this.notifyAuthorityChanged()
     let disposed = false
     return () => {
       if (disposed) return
@@ -273,6 +313,7 @@ class AccessRuntime {
         for (const tracked of Array.from(this.activePrincipals)) {
           if (tracked.principal.subject.kind === 'participant') tracked.invalidate()
         }
+        this.notifyAuthorityChanged()
       }
     }
   }
@@ -317,10 +358,13 @@ class AccessRuntime {
   }
 
   dispose(): void {
+    const hadAuthority = this.authority !== null
     this.disposed = true
     this.disposeAuthoritySub?.()
     this.disposeAuthoritySub = null
     this.authority = null
+    if (hadAuthority) this.notifyAuthorityChanged()
+    this.authorityListeners.clear()
     for (const tracked of Array.from(this.activePrincipals)) tracked.invalidate()
     this.ingresses.clear()
     this.views.clear()
@@ -347,6 +391,8 @@ export function createAccessService(options?: AccessServiceOptions): AccessServi
     apiVersion: ACCESS_API_VERSION,
     authenticate: credential => runtime.authenticate(credential),
     register,
+    getAuthority: () => runtime.getAuthority(),
+    onAuthorityChanged: listener => runtime.onAuthorityChanged(listener),
     getOwnerSecret: () => runtime.getOwnerSecret(),
     authorizeSubject: (subject, request) => runtime.authorizeSubject(subject, request),
     dispose: () => runtime.dispose(),

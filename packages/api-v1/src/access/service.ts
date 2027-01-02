@@ -75,4 +75,11 @@ export interface AccessServiceV1 {
   register(kind: 'ingress', verifier: IngressVerifierV1): Disposer
   /** Registers one domain view provider per slot. */
   register(kind: 'view', provider: BoundViewProviderV1): Disposer
+  /** Returns the currently registered authority adapter, or `undefined` when none is registered. */
+  getAuthority?(): AuthorityAdapterV1 | undefined
+  /**
+   * Subscribes to authority registration/unregistration changes (including organization reload).
+   * Invokes `listener` immediately with the current adapter (or `undefined`) and on each subsequent change.
+   */
+  onAuthorityChanged?(listener: (adapter: AuthorityAdapterV1 | undefined) => void): Disposer
 }

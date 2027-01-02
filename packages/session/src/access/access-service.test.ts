@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { AuthorityAdapterV1, IngressId } from '@conductable/api-v1/access'
-import { ok } from '@conductable/api-v1/common'
+import { conductableError, fail, ok } from '@conductable/api-v1/common'
 import { asDecisionId, type CoordinationClientV1 } from '@conductable/api-v1/coordination'
 import type { BindingId, EndpointRef, ParticipantId } from '@conductable/api-v1/organization'
 import { createAccessService } from './access-service.js'
@@ -214,4 +214,45 @@ describe('AccessServiceV1', () => {
       access.dispose()
     }
   })
+
+  it('exposes getAuthority() and notifies onAuthorityChanged() across register, unregister, reload, and dispose', () => {
+    const access = createAccessService()
+    const seen: Array<AuthorityAdapterV1 | undefined> = []
+    try {
+      expect(access.getAuthority?.()).toBeUndefined()
+      const disposeSub = access.onAuthorityChanged?.(adapter => seen.push(adapter))
+      expect(seen).toEqual([undefined])
+
+      const a1 = createMinimalAuthorityStub()
+      const d1 = access.register('authority', a1)
+      expect(access.getAuthority?.()).toBe(a1)
+      expect(seen).toEqual([undefined, a1])
+
+      d1()
+      expect(access.getAuthority?.()).toBeUndefined()
+      expect(seen).toEqual([undefined, a1, undefined])
+
+      const a2 = createMinimalAuthorityStub()
+      access.register('authority', a2)
+      expect(access.getAuthority?.()).toBe(a2)
+      expect(seen).toEqual([undefined, a1, undefined, a2])
+
+      access.dispose()
+      expect(access.getAuthority?.()).toBeUndefined()
+      expect(seen).toEqual([undefined, a1, undefined, a2, undefined])
+      disposeSub?.()
+    } finally {
+      access.dispose()
+    }
+  })
 })
+
+function createMinimalAuthorityStub(): AuthorityAdapterV1 {
+  return {
+    resolveBinding: async () => fail(conductableError('NOT_FOUND', 'none')),
+    isBindingActive: () => false,
+    ownerParticipant: () => undefined,
+    authorize: async () => ok(undefined),
+    onBindingInvalidated: () => () => {},
+  }
+}
