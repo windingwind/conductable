@@ -29,6 +29,7 @@ export interface FeishuOutboundCorrelationRow {
   readonly retryable: boolean
   readonly errorCode: string | null
   readonly reason: string | null
+  readonly nextRetryAt: number | null
   readonly updatedAt: number
 }
 
@@ -83,6 +84,7 @@ export class FeishuChannelStore {
         retryable INTEGER NOT NULL DEFAULT 0,
         error_code TEXT,
         reason TEXT,
+        next_retry_at INTEGER,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (delivery_id, endpoint_ref)
       ) STRICT;
@@ -113,14 +115,15 @@ export class FeishuChannelStore {
   recordCorrelation(row: FeishuOutboundCorrelationRow): void {
     this.db
       .prepare(
-        `INSERT INTO outbound_correlations (delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO outbound_correlations (delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, next_retry_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(delivery_id, endpoint_ref) DO UPDATE SET
            external_message_id = excluded.external_message_id,
            status = excluded.status,
            retryable = excluded.retryable,
            error_code = excluded.error_code,
            reason = excluded.reason,
+           next_retry_at = excluded.next_retry_at,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -131,6 +134,7 @@ export class FeishuChannelStore {
         row.retryable ? 1 : 0,
         row.errorCode,
         row.reason,
+        row.nextRetryAt,
         row.updatedAt,
       )
   }
@@ -139,7 +143,7 @@ export class FeishuChannelStore {
   getCorrelation(deliveryId: string, endpointRef: string): FeishuOutboundCorrelationRow | undefined {
     const raw = this.db
       .prepare(
-        `SELECT delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, updated_at
+        `SELECT delivery_id, endpoint_ref, external_message_id, status, retryable, error_code, reason, next_retry_at, updated_at
          FROM outbound_correlations WHERE delivery_id = ? AND endpoint_ref = ?`,
       )
       .get(deliveryId, endpointRef) as Record<string, unknown> | undefined
@@ -152,6 +156,7 @@ export class FeishuChannelStore {
       retryable: Number(raw['retryable']) === 1,
       errorCode: raw['error_code'] === null ? null : String(raw['error_code']),
       reason: raw['reason'] === null ? null : String(raw['reason']),
+      nextRetryAt: raw['next_retry_at'] === null ? null : Number(raw['next_retry_at']),
       updatedAt: Number(raw['updated_at']),
     }
   }

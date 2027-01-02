@@ -2,11 +2,10 @@
  * Core runtime for `@conductable/channel-feishu` (ADR-0013 Amendment A, owner decision D315).
  *
  * Wires `IngressVerifierV1` (single-use `channelIdentity` assertions scoped to
- * `feishu:<appId>:<openId>`), `EndpointTransportV1` (`id: 'feishu'`, per-member
- * `MemberReceiptV1[]` settlement, `appId` verification before I/O and reconcile, SQLite-backed
- * `(delivery_id, endpoint_ref)` correlation store), WebSocket (default) and mandatory-encrypted
- * HTTP webhook intake, deduplication, unresolved-cursor watermark safety, untrusted text
- * containment, structured interactive card decision callbacks, and 4-secret redaction.
+ * `feishu:<appId>:<openId>`), `EndpointTransportV1` (`id: 'feishu'`), WebSocket (default) and
+ * mandatory-encrypted HTTP webhook intake, deduplication, unresolved-cursor watermark safety
+ * (preserving both `UNAVAILABLE` and `IN_DOUBT` outcomes), untrusted text containment, structured
+ * interactive card decision callbacks, and 4-secret redaction.
  */
 import type {
   AccessServiceV1,
@@ -18,35 +17,19 @@ import {
   asRequestId,
   conductableError,
   type ConductableErrorCode,
+  type Disposer,
   type ResultV1,
 } from '@conductable/api-v1/common'
-import type {
-  DeliveryId,
-  DeliveryReceiptV1,
-  EndpointAddressV1,
-  EndpointTransportV1,
-  MemberReceiptV1,
-  MessageRecordV1,
-  OutboundDeliveryV1,
-} from '@conductable/api-v1/messaging'
-import type { EndpointRef, ParticipantId, ScopeId } from '@conductable/api-v1/organization'
+import type { EndpointTransportV1 } from '@conductable/api-v1/messaging'
+import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import { FeishuAssertionStore } from './assertions.js'
-import type { FeishuApiClient, FeishuSendMessageRequest } from './client.js'
-import {
-  FeishuNonceCache,
-  constantTimeStringEqual,
-  decryptFeishuPayload,
-  verifyFeishuWebhookSignature,
-} from './crypto.js'
-import {
-  FEISHU_CHAT_ID_RE,
-  FEISHU_MESSAGE_ID_RE,
-  FEISHU_OPEN_ID_RE,
-  buildFeishuEndpointRef,
-  parseFeishuAccountId,
-} from './endpoint-ref.js'
+import type { FeishuApiClient } from './client.js'
+import { FeishuNonceCache } from './crypto.js'
+import { FEISHU_OPEN_ID_RE, buildFeishuEndpointRef } from './endpoint-ref.js'
 import { containsFeishuSecret, redactFeishuSecrets } from './redact.js'
 import { FeishuChannelStore } from './store.js'
+import { createFeishuTransport } from './transport.js'
+import { verifyAndParseFeishuWebhook } from './webhook.js'
 
 /** Feishu / Lark event intake mode (WebSocket long-connection is the default per ADR-0013 §A.2). */
 export type FeishuIntakeMode = 'websocket' | 'http'
@@ -119,6 +102,64 @@ export type FeishuInboundOutcome =
       readonly message: string
     }
 
+/** Inbound dispatch callbacks supplied by `apply()` to a `FeishuInboundSource`. */
+export interface FeishuInboundHandlers {
+  readonly mode: FeishuIntakeMode
+  onEvent(event: FeishuInboundEvent): Promise<FeishuInboundOutcome>
+  onHttpWebhook(input: FeishuHttpWebhookInput): Promise<FeishuInboundOutcome>
+}
+
+/**
+ * Pluggable inbound event source wired through `apply(ctx, config)` (e.g. a live WebSocket
+ * long-connection client, an HTTP webhook listener, or `FakeFeishuInboundSource` in tests).
+ */
+export interface FeishuInboundSource {
+  start(handlers: FeishuInboundHandlers): Disposer | void
+}
+
+/** Deterministic in-memory inbound source for exercising the `apply()` plugin boundary in tests. */
+export class FakeFeishuInboundSource implements FeishuInboundSource {
+  private handlers: FeishuInboundHandlers | undefined
+  private stopped = false
+
+  start(handlers: FeishuInboundHandlers): Disposer {
+    this.handlers = handlers
+    this.stopped = false
+    return () => {
+      this.stopped = true
+      this.handlers = undefined
+    }
+  }
+
+  isActive(): boolean {
+    return this.handlers !== undefined && !this.stopped
+  }
+
+  async emitEvent(event: FeishuInboundEvent): Promise<FeishuInboundOutcome> {
+    if (!this.handlers) {
+      return {
+        kind: 'rejected',
+        code: 'UNAVAILABLE',
+        externalNotice: GENERIC_AUTH_REFUSAL,
+        message: 'FakeFeishuInboundSource is not started',
+      }
+    }
+    return this.handlers.onEvent(event)
+  }
+
+  async emitHttpWebhook(input: FeishuHttpWebhookInput): Promise<FeishuInboundOutcome> {
+    if (!this.handlers) {
+      return {
+        kind: 'rejected',
+        code: 'UNAVAILABLE',
+        externalNotice: GENERIC_AUTH_REFUSAL,
+        message: 'FakeFeishuInboundSource is not started',
+      }
+    }
+    return this.handlers.onHttpWebhook(input)
+  }
+}
+
 /** Options for creating a `FeishuChannelRuntime`. */
 export interface FeishuChannelRuntimeOptions {
   readonly appId: string
@@ -164,16 +205,17 @@ const GENERIC_AUTH_REFUSAL = 'Access denied.'
 const DEFAULT_MAX_TIMESTAMP_SKEW_SECONDS = 300
 const CURSOR_KEY = 'last_sequence'
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+function isRetryableOutcome(code: ConductableErrorCode): boolean {
+  return code === 'UNAVAILABLE' || code === 'IN_DOUBT'
 }
 
 function extractTextFromFeishuContent(content: string, messageType?: string): string {
   if (messageType === 'text' || content.trimStart().startsWith('{')) {
     try {
       const parsed: unknown = JSON.parse(content)
-      if (isRecord(parsed) && typeof parsed['text'] === 'string') {
-        return parsed['text']
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const text = (parsed as Record<string, unknown>)['text']
+        if (typeof text === 'string') return text
       }
     } catch {
       // Fall through to raw string as untrusted text.
@@ -182,167 +224,14 @@ function extractTextFromFeishuContent(content: string, messageType?: string): st
   return content
 }
 
-function parseCardActionValue(raw: unknown): FeishuCardActionValue | undefined {
-  if (!isRecord(raw)) return undefined
-  const decisionId = raw['decisionId']
-  const revision = raw['revision']
-  const actionDigest = raw['actionDigest']
-  const action = raw['action']
-  if (typeof decisionId !== 'string' || decisionId.trim().length === 0) return undefined
-  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return undefined
-  if (typeof actionDigest !== 'string' || actionDigest.trim().length === 0) return undefined
-  if (action !== 'approve' && action !== 'deny' && action !== 'answer') return undefined
-  const answer = typeof raw['answer'] === 'string' ? raw['answer'] : undefined
-  const reason = typeof raw['reason'] === 'string' ? raw['reason'] : undefined
-  return {
-    decisionId,
-    revision,
-    actionDigest,
-    action,
-    ...(answer !== undefined ? { answer } : {}),
-    ...(reason !== undefined ? { reason } : {}),
-  }
-}
-
-function parseDecryptedFeishuWebhookPayload(
-  decryptedJson: string,
-  expectedVerificationToken: string,
-  sequence?: number,
-): { readonly ok: true; readonly event: FeishuInboundEvent } | { readonly ok: false; readonly reason: string } {
-  let payload: unknown
-  try {
-    payload = JSON.parse(decryptedJson)
-  } catch {
-    return { ok: false, reason: 'decrypted Feishu webhook body is not valid JSON' }
-  }
-  if (!isRecord(payload)) {
-    return { ok: false, reason: 'decrypted Feishu webhook body must be an object' }
-  }
-
-  const header = isRecord(payload['header']) ? payload['header'] : undefined
-  const token =
-    typeof header?.['token'] === 'string'
-      ? header['token']
-      : typeof payload['token'] === 'string'
-        ? payload['token']
-        : ''
-  if (!constantTimeStringEqual(token, expectedVerificationToken)) {
-    return { ok: false, reason: 'Feishu webhook Verification Token mismatch' }
-  }
-
-  const eventType = typeof header?.['event_type'] === 'string' ? header['event_type'] : ''
-  const eventId = typeof header?.['event_id'] === 'string' ? header['event_id'] : ''
-  const eventObj = isRecord(payload['event']) ? payload['event'] : undefined
-  if (!eventId || !eventObj) {
-    return { ok: false, reason: 'Feishu webhook payload missing header.event_id or event object' }
-  }
-
-  if (eventType === 'im.message.receive_v1') {
-    const senderObj = isRecord(eventObj['sender']) ? eventObj['sender'] : undefined
-    const senderIdObj = isRecord(senderObj?.['sender_id']) ? senderObj['sender_id'] : undefined
-    const openId = typeof senderIdObj?.['open_id'] === 'string' ? senderIdObj['open_id'] : undefined
-    const senderType = typeof senderObj?.['sender_type'] === 'string' ? senderObj['sender_type'] : undefined
-    const msgObj = isRecord(eventObj['message']) ? eventObj['message'] : undefined
-    const chatId = typeof msgObj?.['chat_id'] === 'string' ? msgObj['chat_id'] : undefined
-    const chatType = typeof msgObj?.['chat_type'] === 'string' ? msgObj['chat_type'] : undefined
-    const messageType = typeof msgObj?.['message_type'] === 'string' ? msgObj['message_type'] : undefined
-    const content = typeof msgObj?.['content'] === 'string' ? msgObj['content'] : ''
-    return {
-      ok: true,
-      event: {
-        kind: 'im.message.receive_v1',
-        eventId,
-        ...(sequence !== undefined ? { sequence } : {}),
-        ...(chatId !== undefined ? { chatId } : {}),
-        ...(chatType !== undefined ? { chatType } : {}),
-        ...(messageType !== undefined ? { messageType } : {}),
-        sender: {
-          ...(openId !== undefined ? { openId } : {}),
-          ...(senderType !== undefined ? { senderType } : {}),
-        },
-        content,
-      },
-    }
-  }
-
-  if (eventType === 'card.action.trigger') {
-    const operatorObj = isRecord(eventObj['operator']) ? eventObj['operator'] : undefined
-    const operatorOpenId = typeof operatorObj?.['open_id'] === 'string' ? operatorObj['open_id'] : undefined
-    const contextObj = isRecord(eventObj['context']) ? eventObj['context'] : undefined
-    const chatId = typeof contextObj?.['open_chat_id'] === 'string' ? contextObj['open_chat_id'] : undefined
-    const actionObj = isRecord(eventObj['action']) ? eventObj['action'] : undefined
-    const actionValue = parseCardActionValue(actionObj?.['value'])
-    if (!actionValue) {
-      return { ok: false, reason: 'Feishu card.action.trigger missing valid structured action.value' }
-    }
-    return {
-      ok: true,
-      event: {
-        kind: 'card.action.trigger',
-        eventId,
-        ...(sequence !== undefined ? { sequence } : {}),
-        ...(chatId !== undefined ? { chatId } : {}),
-        ...(operatorOpenId !== undefined ? { operatorOpenId } : {}),
-        actionValue,
-      },
-    }
-  }
-
-  return { ok: false, reason: `unsupported Feishu event_type: ${eventType || '(missing)'}` }
-}
-
-function renderMessageText(message: MessageRecordV1): string {
-  const parts: string[] = []
-  for (const part of message.content) {
-    if (part.kind === 'text') parts.push(part.text)
-    else if (part.kind === 'json') parts.push(JSON.stringify(part.value))
-  }
-  return parts.join('\n')
-}
-
-function formatOutboundMessage(
-  message: MessageRecordV1,
-): { readonly msgType: 'text' | 'post' | 'interactive'; readonly content: string } {
-  for (const part of message.content) {
-    if (part.kind === 'json' && isRecord(part.value)) {
-      const requestedType = part.value['feishuMsgType']
-      if (requestedType === 'interactive' && isRecord(part.value['card'])) {
-        return {
-          msgType: 'interactive',
-          content: JSON.stringify(part.value['card']),
-        }
-      }
-      if (requestedType === 'post') {
-        const title = typeof part.value['title'] === 'string' ? part.value['title'] : ''
-        const text = typeof part.value['text'] === 'string' ? part.value['text'] : renderMessageText(message)
-        return {
-          msgType: 'post',
-          content: JSON.stringify({
-            zh_cn: {
-              title,
-              content: [[{ tag: 'text', text }]],
-            },
-          }),
-        }
-      }
-    }
-  }
-  return {
-    msgType: 'text',
-    content: JSON.stringify({ text: renderMessageText(message) }),
-  }
-}
-
 /** Create a `@conductable/channel-feishu` runtime with ingress verifier, transport, and SQLite store. */
 export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions): FeishuChannelRuntime {
   const mode: FeishuIntakeMode = options.mode ?? 'websocket'
-  if (mode === 'http') {
-    if (!options.encryptKey || !options.verificationToken) {
-      throw conductableError(
-        'INVALID',
-        'Feishu HTTP webhook mode requires both encryptKey and verificationToken (ADR-0013 §A.2)',
-      )
-    }
+  if (mode === 'http' && (!options.encryptKey || !options.verificationToken)) {
+    throw conductableError(
+      'INVALID',
+      'Feishu HTTP webhook mode requires both encryptKey and verificationToken (ADR-0013 §A.2)',
+    )
   }
 
   const clock = options.clock ?? (() => Date.now())
@@ -383,7 +272,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
       }
     }
 
-    // 1. Validate author identity & drop bots before auth or dedupe.
     let verifiedOpenId: string | undefined
     if (event.kind === 'im.message.receive_v1') {
       const senderType = event.sender?.senderType
@@ -409,7 +297,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
       }
     }
 
-    // 2. Validate card callback payload before dedupe / cursor persistence.
     if (event.kind === 'card.action.trigger') {
       const val = event.actionValue
       const secrets = activeSecrets()
@@ -423,7 +310,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
       }
     }
 
-    // 3. Dedupe check (persisted + in-flight).
     if (store.hasInboundEvent(event.eventId) || inFlight.has(event.eventId)) {
       return { kind: 'duplicate', eventId: event.eventId }
     }
@@ -451,7 +337,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
       })
 
       if (!authRes.ok) {
-        if (authRes.error.code !== 'UNAVAILABLE') {
+        if (!isRetryableOutcome(authRes.error.code)) {
           store.clearInboundPending(clock(), cursor)
         }
         return {
@@ -487,7 +373,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
           delivery: 'wake',
         })
         if (!sendRes.ok) {
-          if (sendRes.error.code !== 'UNAVAILABLE') {
+          if (!isRetryableOutcome(sendRes.error.code)) {
             store.clearInboundPending(clock(), cursor)
           }
           return {
@@ -501,7 +387,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
         return { kind: 'dispatched', requestId }
       }
 
-      // card.action.trigger
       const requestId = asRequestId(`ch:fs:card:${event.eventId}`)
       if (!options.onDecisionCallback) {
         store.clearInboundPending(clock(), cursor)
@@ -524,7 +409,7 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
       }
       const cbRes = await options.onDecisionCallback(client, cbInput)
       if (!cbRes.ok) {
-        if (cbRes.error.code !== 'UNAVAILABLE') {
+        if (!isRetryableOutcome(cbRes.error.code)) {
           store.clearInboundPending(clock(), cursor)
         }
         return {
@@ -549,177 +434,14 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     }
   }
 
-  const transport: EndpointTransportV1 = {
-    id: 'feishu',
-
-    async deliver(address: EndpointAddressV1, outbound: OutboundDeliveryV1): Promise<readonly MemberReceiptV1[]> {
-      const parsed = parseFeishuAccountId(address.accountId)
-      if (!parsed || parsed.appId !== options.appId) {
-        // Zero network I/O on appId mismatch or bare openId (ADR-0013 §A.5).
-        return outbound.members.map((member) => ({
-          deliveryId: member.deliveryId,
-          receipt: {
-            kind: 'failed',
-            retryable: false,
-            errorCode: 'FS_APP_MISMATCH',
-          },
-        }))
-      }
-
-      const endpointRef: EndpointRef = buildFeishuEndpointRef(parsed.appId, parsed.openId)
-      const useChat =
-        typeof address.conversationId === 'string' && FEISHU_CHAT_ID_RE.test(address.conversationId)
-      const receiveIdType: 'chat_id' | 'open_id' = useChat ? 'chat_id' : 'open_id'
-      const receiveId = useChat ? (address.conversationId as string) : parsed.openId
-
-      const results: MemberReceiptV1[] = []
-
-      for (const member of outbound.members) {
-        const existing = store.getCorrelation(member.deliveryId, endpointRef)
-        if (existing?.status === 'delivered') {
-          results.push({
-            deliveryId: member.deliveryId,
-            receipt: {
-              kind: 'delivered',
-              ...(existing.externalMessageId ? { externalReceiptId: existing.externalMessageId } : {}),
-            },
-          })
-          continue
-        }
-
-        const formatted = formatOutboundMessage(member.message)
-        const req: FeishuSendMessageRequest = {
-          receiveIdType,
-          receiveId,
-          msgType: formatted.msgType,
-          content: formatted.content,
-          uuid: String(member.deliveryId).slice(0, 50),
-        }
-
-        const now = clock()
-        let receipt: DeliveryReceiptV1
-        try {
-          const res = await options.apiClient.sendMessage(req)
-          if (res.kind === 'ok') {
-            if (!FEISHU_MESSAGE_ID_RE.test(res.messageId) || containsFeishuSecret(res.messageId, activeSecrets())) {
-              const safeReason = 'Feishu API returned invalid or unsafe message_id'
-              store.recordCorrelation({
-                deliveryId: member.deliveryId,
-                endpointRef,
-                externalMessageId: null,
-                status: 'in_doubt',
-                retryable: false,
-                errorCode: null,
-                reason: safeReason,
-                updatedAt: now,
-              })
-              receipt = { kind: 'in_doubt', reason: safeReason }
-            } else {
-              store.recordCorrelation({
-                deliveryId: member.deliveryId,
-                endpointRef,
-                externalMessageId: res.messageId,
-                status: 'delivered',
-                retryable: false,
-                errorCode: null,
-                reason: null,
-                updatedAt: now,
-              })
-              receipt = { kind: 'delivered', externalReceiptId: res.messageId }
-            }
-          } else if (res.kind === 'rate_limited') {
-            const safeReason = scrub(res.message)
-            store.recordCorrelation({
-              deliveryId: member.deliveryId,
-              endpointRef,
-              externalMessageId: null,
-              status: 'failed',
-              retryable: true,
-              errorCode: 'FS_RATE_LIMIT',
-              reason: safeReason,
-              updatedAt: now,
-            })
-            receipt = { kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' }
-          } else if (res.kind === 'timeout' || res.kind === 'server_error') {
-            const safeReason = scrub(res.message)
-            store.recordCorrelation({
-              deliveryId: member.deliveryId,
-              endpointRef,
-              externalMessageId: null,
-              status: 'in_doubt',
-              retryable: false,
-              errorCode: null,
-              reason: safeReason,
-              updatedAt: now,
-            })
-            receipt = { kind: 'in_doubt', reason: safeReason }
-          } else {
-            const errorCode =
-              res.feishuCode !== undefined ? `FS_${res.feishuCode}` : `FS_HTTP_${res.status}`
-            const safeReason = scrub(res.message)
-            store.recordCorrelation({
-              deliveryId: member.deliveryId,
-              endpointRef,
-              externalMessageId: null,
-              status: 'failed',
-              retryable: false,
-              errorCode,
-              reason: safeReason,
-              updatedAt: now,
-            })
-            receipt = { kind: 'failed', retryable: false, errorCode }
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          const safeReason = scrub(msg)
-          store.recordCorrelation({
-            deliveryId: member.deliveryId,
-            endpointRef,
-            externalMessageId: null,
-            status: 'in_doubt',
-            retryable: false,
-            errorCode: null,
-            reason: safeReason,
-            updatedAt: now,
-          })
-          receipt = { kind: 'in_doubt', reason: safeReason }
-        }
-
-        results.push({ deliveryId: member.deliveryId, receipt })
-      }
-
-      return results
-    },
-
-    async reconcile(deliveryId: DeliveryId, address: EndpointAddressV1): Promise<DeliveryReceiptV1> {
-      const parsed = parseFeishuAccountId(address.accountId)
-      if (!parsed || parsed.appId !== options.appId) {
-        return { kind: 'in_doubt', reason: 'feishu appId mismatch' }
-      }
-      const endpointRef = buildFeishuEndpointRef(parsed.appId, parsed.openId)
-      const row = store.getCorrelation(deliveryId, endpointRef)
-      if (!row) {
-        return { kind: 'in_doubt', reason: 'no persisted feishu correlation record' }
-      }
-      if (row.status === 'delivered') {
-        return {
-          kind: 'delivered',
-          ...(row.externalMessageId ? { externalReceiptId: row.externalMessageId } : {}),
-        }
-      }
-      if (row.status === 'failed') {
-        return {
-          kind: 'failed',
-          retryable: row.retryable,
-          errorCode: row.errorCode ?? 'FS_FAILED',
-        }
-      }
-      return {
-        kind: 'in_doubt',
-        reason: row.reason ?? 'delivery outcome in doubt',
-      }
-    },
-  }
+  const transport = createFeishuTransport({
+    appId: options.appId,
+    apiClient: options.apiClient,
+    store,
+    clock,
+    activeSecrets,
+    scrub,
+  })
 
   return {
     ingressId,
@@ -740,96 +462,23 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
     },
 
     async handleHttpWebhook(input: FeishuHttpWebhookInput): Promise<FeishuInboundOutcome> {
-      if (!options.encryptKey || !options.verificationToken) {
-        return {
-          kind: 'rejected',
-          code: 'FORBIDDEN',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message: 'Feishu HTTP webhook requires configured encryptKey and verificationToken',
-        }
-      }
-
-      // 1. Mandatory encrypted envelope check before signature/decrypt.
-      let envelope: unknown
-      try {
-        envelope = JSON.parse(input.rawBody)
-      } catch {
-        return {
-          kind: 'rejected',
-          code: 'FORBIDDEN',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message: 'Feishu HTTP webhook body is not valid JSON',
-        }
-      }
-      if (!isRecord(envelope) || typeof envelope['encrypt'] !== 'string' || envelope['encrypt'].length === 0) {
-        return {
-          kind: 'rejected',
-          code: 'FORBIDDEN',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message: 'Feishu HTTP webhook requires encrypted { encrypt } body (ADR-0013 §A.2)',
-        }
-      }
-
-      // 2. Signature + timestamp freshness verification.
-      const sigResult = verifyFeishuWebhookSignature({
-        timestamp: input.timestamp,
-        nonce: input.nonce,
-        encryptKey: options.encryptKey,
-        rawBody: input.rawBody,
-        signatureHex: input.signatureHex,
-        nowMs: clock(),
+      const parsed = verifyAndParseFeishuWebhook(input, {
+        appId: options.appId,
+        ...(options.encryptKey !== undefined ? { encryptKey: options.encryptKey } : {}),
+        ...(options.verificationToken !== undefined ? { verificationToken: options.verificationToken } : {}),
         maxSkewSeconds,
+        nonceCache,
+        clock,
       })
-      if (!sigResult.ok) {
+      if (!parsed.ok) {
         return {
           kind: 'rejected',
-          code: 'FORBIDDEN',
+          code: parsed.code,
           externalNotice: GENERIC_AUTH_REFUSAL,
-          message: sigResult.reason,
+          message: parsed.message,
         }
       }
-
-      // 3. Full-window fail-closed nonce replay check.
-      const nonceRes = nonceCache.consume(input.nonce, sigResult.timestampSec, clock())
-      if (!nonceRes.ok) {
-        return {
-          kind: 'rejected',
-          code: 'FORBIDDEN',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message:
-            nonceRes.reason === 'replay'
-              ? 'Feishu webhook nonce replay detected'
-              : 'Feishu webhook nonce cache full (fail closed)',
-        }
-      }
-
-      // 4. Decrypt AES-256-CBC payload.
-      const decrypted = decryptFeishuPayload(envelope['encrypt'], options.encryptKey)
-      if (!decrypted) {
-        return {
-          kind: 'rejected',
-          code: 'FORBIDDEN',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message: 'Feishu webhook payload decryption failed',
-        }
-      }
-
-      // 5. Verify Verification Token and extract event exclusively from decrypted body.
-      const parsedEvent = parseDecryptedFeishuWebhookPayload(
-        decrypted,
-        options.verificationToken,
-        input.sequence,
-      )
-      if (!parsedEvent.ok) {
-        return {
-          kind: 'rejected',
-          code: 'FORBIDDEN',
-          externalNotice: GENERIC_AUTH_REFUSAL,
-          message: parsedEvent.reason,
-        }
-      }
-
-      return handleVerifiedEvent(parsedEvent.event)
+      return handleVerifiedEvent(parsed.event)
     },
 
     getLastSequence(): number | undefined {
