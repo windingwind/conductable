@@ -110,6 +110,11 @@ function isCanonicalRef(providerInstanceId: ProviderInstanceId, ref: SessionRef)
   )
 }
 
+interface InFlightServerRequest {
+  readonly promise: Promise<void>
+  cancelled: boolean
+}
+
 /** `RuntimeProviderV1` implementation backed by a managed Codex App Server process. */
 export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private readonly providerInstanceId: ProviderInstanceId
@@ -130,8 +135,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
   private connectivity: SessionConnectivity = 'disconnected'
   private readonly sessions = new Map<string, TrackedSessionState>()
   private readonly pendingRequests = new Map<string, TrackedServerRequest>()
-  private readonly inFlightServerRequests = new Map<string, Promise<void>>()
-  private readonly resolvedBeforeOpen = new Set<string>()
+  private readonly inFlightServerRequests = new Map<string, InFlightServerRequest>()
+  private readonly deferredStartupRequests = new Map<string, TrackedServerRequest>()
   private readonly unconfirmedApprovals = new Map<string, UnconfirmedApprovalResolution>()
   private readonly pendingReconcileApprovals = new Map<string, UnconfirmedApprovalResolution>()
   // Bounded transient correlation cache for create retries (not a business ledger; cleared on dispose).
@@ -188,6 +193,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     this.incarnationId = randomUUID()
     this.sequence = 0
     this.initialized = false
+    this.cancelAllInFlightServerRequests()
+    this.deferredStartupRequests.clear()
 
     const client = new CodexAppServerClient({
       transport: this.createTransport(),
@@ -203,6 +210,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         capabilities: { experimentalApi: false, requestAttestation: false },
       })
     } catch (err) {
+      this.cancelAllInFlightServerRequests()
+      this.deferredStartupRequests.clear()
       await client.dispose()
       throw mapCodexErrorToV1(err, 'initialize')
     } finally {
@@ -210,6 +219,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
 
     if (this.disposeEpoch !== startDisposeEpoch || client.isClosed) {
+      this.cancelAllInFlightServerRequests()
+      this.deferredStartupRequests.clear()
       await client.dispose()
       throw conductableError('UNAVAILABLE', 'Codex provider was disposed during initialization')
     }
@@ -229,21 +240,36 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         kind: 'provider.resyncRequired',
         reason: isReconnect ? 'app_server_reconnected' : 'provider_restarted_reconcile',
       })
-      await reconcileAfterRestart(
-        client,
-        this.providerInstanceId,
-        this.sessions,
-        this.pendingReconcileApprovals,
-        (s, src, conf) => this.observe(s, src, conf),
-        (partial) => this.emit(partial),
-      )
+      try {
+        await reconcileAfterRestart(
+          client,
+          this.providerInstanceId,
+          this.sessions,
+          this.pendingReconcileApprovals,
+          (s, src, conf) => this.observe(s, src, conf),
+          (partial) => this.emit(partial),
+        )
+      } catch (err) {
+        this.cancelAllInFlightServerRequests()
+        this.deferredStartupRequests.clear()
+        throw err
+      }
     }
 
     if (this.disposeEpoch !== startDisposeEpoch || client.isClosed) {
+      this.cancelAllInFlightServerRequests()
+      this.deferredStartupRequests.clear()
       await client.dispose()
       throw conductableError('UNAVAILABLE', 'Codex provider closed during restart reconciliation')
     }
     this.initialized = true
+    const deferred = Array.from(this.deferredStartupRequests.values())
+    this.deferredStartupRequests.clear()
+    for (const tracked of deferred) {
+      if (this.disposeEpoch !== startDisposeEpoch || client.isClosed) break
+      this.pendingRequests.set(tracked.pending.nativeRequestId, tracked)
+      this.emit({ kind: 'request.opened', sessionRef: tracked.pending.sessionRef, request: tracked.pending })
+    }
   }
 
   /** Lists discoverable sessions across all native pages without waking cold threads. */
@@ -389,8 +415,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     this.client = null
     this.initializingClient = null
     this.recentCreateCorrelation.clear()
-    this.inFlightServerRequests.clear()
-    this.resolvedBeforeOpen.clear()
+    this.cancelAllInFlightServerRequests()
+    this.deferredStartupRequests.clear()
     this.listeners.clear()
     if (active) await active.dispose()
     if (initializing && initializing !== active) await initializing.dispose()
@@ -501,8 +527,13 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
         })
         return
       }
-      if (this.inFlightServerRequests.has(nativeRequestId)) {
-        this.resolvedBeforeOpen.add(nativeRequestId)
+      const inFlight = this.inFlightServerRequests.get(nativeRequestId)
+      if (inFlight) {
+        inFlight.cancelled = true
+        this.inFlightServerRequests.delete(nativeRequestId)
+        return
+      }
+      if (this.deferredStartupRequests.delete(nativeRequestId)) {
         return
       }
       const tracked = this.pendingRequests.get(nativeRequestId)
@@ -573,15 +604,27 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     }
   }
 
+  private cancelAllInFlightServerRequests(): void {
+    for (const entry of this.inFlightServerRequests.values()) entry.cancelled = true
+    this.inFlightServerRequests.clear()
+  }
+
   private async flushInFlightServerRequests(): Promise<void> {
     if (this.inFlightServerRequests.size === 0) return
-    await Promise.allSettled(Array.from(this.inFlightServerRequests.values()))
+    await Promise.allSettled(Array.from(this.inFlightServerRequests.values(), (entry) => entry.promise))
   }
 
   private handleServerRequest(ev: ServerRequestEnvelope): void {
     if (ev.generation !== this.generation) return
     const epoch = this.disposeEpoch
     const nativeRequestId = encodeWireRequestId(ev.request.id)
+    const previous = this.inFlightServerRequests.get(nativeRequestId)
+    if (previous) previous.cancelled = true
+
+    const entry: InFlightServerRequest = {
+      promise: Promise.resolve(),
+      cancelled: false,
+    }
     const task = mapServerRequestToPending(
       this.providerInstanceId,
       ev.generation,
@@ -590,22 +633,43 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
       this.incarnationId,
     ).then(
       (tracked) => {
-        if (this.inFlightServerRequests.get(nativeRequestId) === task) {
-          this.inFlightServerRequests.delete(nativeRequestId)
+        if (entry.cancelled || this.inFlightServerRequests.get(nativeRequestId) !== entry) return
+        this.inFlightServerRequests.delete(nativeRequestId)
+        if (epoch !== this.disposeEpoch || ev.generation !== this.generation) return
+        const activeClient = this.client ?? this.initializingClient
+        if (!activeClient || activeClient.isClosed) return
+        if (!this.initialized) {
+          this.deferredStartupRequests.set(tracked.pending.nativeRequestId, tracked)
+          return
         }
-        if (this.resolvedBeforeOpen.delete(nativeRequestId)) return
-        if (epoch !== this.disposeEpoch || ev.generation !== this.generation || !this.initialized) return
         this.pendingRequests.set(tracked.pending.nativeRequestId, tracked)
         this.emit({ kind: 'request.opened', sessionRef: tracked.pending.sessionRef, request: tracked.pending })
       },
-      () => {
-        if (this.inFlightServerRequests.get(nativeRequestId) === task) {
-          this.inFlightServerRequests.delete(nativeRequestId)
+      (err) => {
+        if (entry.cancelled || this.inFlightServerRequests.get(nativeRequestId) !== entry) return
+        this.inFlightServerRequests.delete(nativeRequestId)
+        if (epoch !== this.disposeEpoch || ev.generation !== this.generation) return
+        const activeClient = this.client ?? this.initializingClient
+        const errName = err instanceof Error ? err.name : 'Error'
+        console.error(
+          `[provider-codex] rejected native request intake (digest failure): provider=${this.providerInstanceId} gen=${ev.generation} nativeRequestId=${nativeRequestId} method=${ev.request.method} error=${errName}`,
+        )
+        if (activeClient && !activeClient.isClosed) {
+          try {
+            activeClient.failServerRequest(
+              ev.request.id,
+              ev.generation,
+              -32602,
+              'Invalid approval request payload: action digest computation failed',
+            )
+          } catch {
+            // Client closed or request already settled while digest failed.
+          }
         }
-        this.resolvedBeforeOpen.delete(nativeRequestId)
       },
     )
-    this.inFlightServerRequests.set(nativeRequestId, task)
+    const trackedEntry: InFlightServerRequest = Object.assign(entry, { promise: task })
+    this.inFlightServerRequests.set(nativeRequestId, trackedEntry)
   }
 
   private handleClientClose(closedGen: number, reason: string): void {
@@ -614,8 +678,8 @@ export class CodexRuntimeProvider implements RuntimeProviderV1 {
     this.connectivity = 'disconnected'
     const expired = Array.from(this.pendingRequests.values())
     this.pendingRequests.clear()
-    this.inFlightServerRequests.clear()
-    this.resolvedBeforeOpen.clear()
+    this.cancelAllInFlightServerRequests()
+    this.deferredStartupRequests.clear()
     for (const [reqId, res] of this.unconfirmedApprovals.entries()) {
       this.pendingReconcileApprovals.set(reqId, res)
     }
