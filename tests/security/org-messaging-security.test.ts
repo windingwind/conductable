@@ -93,8 +93,8 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         notes: 'Deterministic security suite for @conductable/organization (AUTH-01).',
         secondaryNotVerified: {
           testId: 'AUTH-02',
-          expected: 'scoped authorization enforced across real human channel ingresses (Telegram/Discord) and host-bound endpoints',
-          notes: 'Real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
+          expected: 'scoped authorization enforced across real human channel ingresses (Telegram/Discord/Feishu) and host-bound endpoints',
+          notes: 'Live Telegram/Discord/Feishu channel ingress stays NOT_VERIFIED pending owner-provisioned test bots/app and profile credentials.json (D315/D316) for the live channel smoke.',
         },
       },
       async () => {
@@ -496,7 +496,7 @@ describe('AUTH-01..03 & B1/B2/M8 security scenarios (organization + messaging)',
         secondaryNotVerified: {
           testId: 'AUTH-02',
           expected: 'channel check',
-          notes: 'Real channel ingress (Telegram/Discord) stays NOT_VERIFIED pending wave-2 channel adapters.',
+          notes: 'Live Telegram/Discord/Feishu channel ingress stays NOT_VERIFIED pending owner-provisioned test bots/app and profile credentials.json (D315/D316) for the live channel smoke.',
         },
       }
       await withSecurityEvidence(spec, async () => ({ ok: true }))
