@@ -108,6 +108,12 @@ export interface CoordinationRuntimeOptions {
   /** Optional predicate gating immediate Decision apply dispatch during Boot 2 recovery (ADR-0012). */
   readonly isDecisionDispatchAllowed?: () => boolean
   readonly autoDispatchDecisionApply?: boolean
+  /** Optional hook invoked when an outbox delivery throws (tracks stuck rows and marks degraded). */
+  readonly onOutboxFailure?: (row: CoordinationOutboxRow, err: unknown, attempts: number) => void
+  /** Optional hook invoked when pending outbox rows have no available handler. */
+  readonly onOutboxStuck?: (row: CoordinationOutboxRow) => void
+  /** Optional hook invoked after a `report.deliver` row completes, with remaining pending report count. */
+  readonly onOutboxRecovered?: (pendingReportDeliverCount: number) => void
 }
 
 /** Running coordination service bundle returned by `createCoordinationRuntime`. */
@@ -455,10 +461,24 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
       claimedOutboxIds.add(next.id)
       try {
         await drainOutboxRow(next, repository, options)
+        if (next.kind === 'report.deliver') {
+          const remainingReports = repository
+            .listPendingOutbox()
+            .filter((r) => r.kind === 'report.deliver').length
+          options.onOutboxRecovered?.(remainingReports)
+        }
         return 'processed'
+      } catch (err) {
+        const attempts = repository.recordOutboxFailure(next.id)
+        options.onOutboxFailure?.(next, err, attempts)
+        throw err
       } finally {
         claimedOutboxIds.delete(next.id)
       }
+    }
+    const unhandled = pending.find((row) => !claimedOutboxIds.has(row.id) && !hasOutboxHandler(row.kind, options))
+    if (unhandled) {
+      options.onOutboxStuck?.(unhandled)
     }
     if (options.decisionService) {
       for (const decisionId of Array.from(pendingDecisionDispatch)) {

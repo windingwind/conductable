@@ -222,7 +222,7 @@ async function setupOrgAndBindings(access) {
 async function runSeedAndHold(access, decisionDbPath, taskDbPath, tracePath) {
   const { owner, leadBound, dirBound, leadRef, dirRef, disposeIngress } = await setupOrgAndBindings(access)
 
-  // Verify the Cordis-mounted BoundClientV1.coordination fails closed without verifyNativeRequest.
+  // Verify the Cordis-mounted BoundClientV1.coordination wires native verifyNativeRequest and rejects non-existent targets.
   if (!owner.coordination) throw new Error('BoundClientV1.coordination missing on owner client')
   const unverified = await owner.coordination.command('requestDecision', {
     requestId: 'req-cordis-unverified',
@@ -233,8 +233,8 @@ async function runSeedAndHold(access, decisionDbPath, taskDbPath, tracePath) {
     sessionGeneration: 1,
     expiresAt: EXP,
   })
-  if (unverified.ok || unverified.error.code !== 'UNAVAILABLE') {
-    throw new Error(`expected UNAVAILABLE for unverified Cordis requestDecision, got ${JSON.stringify(unverified)}`)
+  if (unverified.ok || unverified.error.code !== 'NOT_FOUND') {
+    throw new Error(`expected NOT_FOUND for unverified Cordis requestDecision, got ${JSON.stringify(unverified)}`)
   }
 
   const taskDb = openCoordinationDb(taskDbPath)
