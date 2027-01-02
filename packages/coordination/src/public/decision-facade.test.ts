@@ -121,6 +121,7 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
     let shouldThrow = true
     apply(fakeCtx, {
       dbPath: ':memory:',
+      allowStandaloneWithoutGate: true,
       clock: () => T0,
       verifyNativeRequest: async () => {
         if (shouldThrow) throw new Error('test-verifier-failure')
@@ -242,6 +243,7 @@ describe('Coordination facade & Cordis apply() Decision wiring (ADR-0011)', () =
 
     apply(fakeCtx, {
       dbPath: ':memory:',
+      allowStandaloneWithoutGate: true,
       clock: () => T0,
       verifyNativeRequest: async () => ok(undefined),
       resolveSessionClient: () => fakeSession,

@@ -40,6 +40,11 @@ export interface RestartReconcileOptions {
   readonly activeProviderGenerations?: Readonly<Record<string, number>>
   /** Current wall-clock time in ms (defaults to `Date.now()`). */
   readonly nowMs?: number
+  /**
+   * Whether leases whose provider is absent from `activeProviderGenerations` are treated as stale
+   * (defaults to `true` for Boot 2 full-host restart; set `false` for same-host plugin reload).
+   */
+  readonly fenceUnknownProviderGenerations?: boolean
 }
 
 /** Fences stale execution leases and marks active runs/attempts whose outcome is unknown as `in-doubt`. */
@@ -56,11 +61,12 @@ export function runReconcileAfterRestart(
     const inDoubtRunIds: RunId[] = []
     const inDoubtAttemptIds: AttemptId[] = []
 
+    const fenceUnknown = options?.fenceUnknownProviderGenerations !== false
     for (const row of leases) {
       const lease = toLeaseRecord(row)
       const currentGen = gens[lease.sessionRef.providerInstanceId]
       const expired = Date.parse(lease.expiresAt) <= nowMs
-      const staleGen = currentGen === undefined || lease.providerGeneration < currentGen
+      const staleGen = currentGen !== undefined ? lease.providerGeneration < currentGen : fenceUnknown
       if (!expired && !staleGen) continue
 
       fencedLeaseIds.push(lease.leaseId)

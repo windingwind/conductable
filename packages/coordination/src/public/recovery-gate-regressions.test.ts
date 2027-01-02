@@ -44,8 +44,16 @@ import { apply as applyCoordination, type CoordinationPluginConfig } from '../in
 
 const REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry'
 const SESSION_1 = makeSessionRef(asProviderInstanceId('claude:local'), asNativeSessionId('sess-reg-1'))
+const SESSION_2 = makeSessionRef(asProviderInstanceId('codex:local'), asNativeSessionId('sess-reg-2'))
 const T0 = '2027-01-01T12:00:00.000Z' as IsoTimestamp
 const EXP = '2027-01-01T13:00:00.000Z' as IsoTimestamp
+
+const makeLedger = (reqId: string): LedgerContext => ({
+  namespace: 'ns:owner' as IdentityNamespace,
+  requestId: asRequestId(reqId),
+  commandName: 'test',
+  payloadDigest: `digest:${reqId}`,
+})
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -55,30 +63,28 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 1500): Promise<vo
   }
 }
 
-function createFakeGate() {
+function createFakeGate(initial?: Partial<Record<RestartRecoveryStageV1, RecoveryStageStatusV1>>) {
   const resolvers = new Map<RestartRecoveryStageV1, (rec: RecoveryStageRecordV1) => void>()
   const settled = new Map<RestartRecoveryStageV1, RecoveryStageRecordV1>()
   const promises = new Map<RestartRecoveryStageV1, Promise<RecoveryStageRecordV1>>()
   const events: string[] = []
   const rec = (stage: RestartRecoveryStageV1, status: RecoveryStageStatusV1): RecoveryStageRecordV1 => ({
-    stage,
-    status,
+    stage, status,
     startSeq: status === 'pending' ? null : 1,
     completeSeq: status === 'pending' || status === 'running' ? null : 2,
     startedAt: status === 'pending' ? null : T0,
     completedAt: status === 'pending' || status === 'running' ? null : T0,
   })
+  if (initial) {
+    for (const [s, st] of Object.entries(initial) as Array<[RestartRecoveryStageV1, RecoveryStageStatusV1]>) {
+      if (st && st !== 'pending') settled.set(s, rec(s, st))
+    }
+  }
   const ensure = (stage: RestartRecoveryStageV1) => {
     if (!promises.has(stage)) {
-      promises.set(
-        stage,
-        new Promise<RecoveryStageRecordV1>((resolve) => {
-          resolvers.set(stage, (r) => {
-            settled.set(stage, r)
-            resolve(r)
-          })
-        }),
-      )
+      promises.set(stage, new Promise<RecoveryStageRecordV1>((resolve) => {
+        resolvers.set(stage, (r) => { settled.set(stage, r); resolve(r) })
+      }))
     }
     return promises.get(stage)!
   }
@@ -175,27 +181,13 @@ function seedPendingReport(dbPath: string): void {
   const db = openCoordinationDb(dbPath)
   try {
     const repo = new CoordinationRepository(db)
-    const ledger = (reqId: string): LedgerContext => ({
-      namespace: 'ns:owner' as IdentityNamespace,
-      requestId: asRequestId(reqId),
-      commandName: 'test',
-      payloadDigest: `digest:${reqId}`,
+    const created = repo.createTask(makeLedger('r-c'), 'lead-1' as ParticipantId, {
+      requestId: asRequestId('r-c'), scopeId: 'scope-a' as ScopeId, title: 'Regression Task',
+      goal: 'Test outbox error handling', mode: 'exclusive', completionCriteria: { summary: 'Done', requiresReviewer: false },
     })
-    const created = repo.createTask(ledger('r-c'), 'lead-1' as ParticipantId, {
-      requestId: asRequestId('r-c'),
-      scopeId: 'scope-a' as ScopeId,
-      title: 'Regression Task',
-      goal: 'Test outbox error handling',
-      mode: 'exclusive',
-      completionCriteria: { summary: 'Done', requiresReviewer: false },
-    })
-    repo.submitReport(
-      ledger('r-rep'),
-      'lead-1' as ParticipantId,
-      { requestId: asRequestId('r-rep'), taskId: created.data.id, summary: 'pending' },
-      ['lead-1' as ParticipantId],
-      'queued',
-    )
+    repo.submitReport(makeLedger('r-rep'), 'lead-1' as ParticipantId, {
+      requestId: asRequestId('r-rep'), taskId: created.data.id, summary: 'pending',
+    }, ['lead-1' as ParticipantId], 'queued')
   } finally {
     db.close()
   }
@@ -362,4 +354,145 @@ describe('@conductable/coordination recovery gate regressions (REC-01)', () => {
       }
     })
   }
+
+  it('hot-reload keeps live unexpired leases running and reclaims expired leases', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coord-gate-reload-leases-'))
+    const dbPath = join(dir, 'coordination.sqlite')
+    const db = openCoordinationDb(dbPath)
+    let liveTaskId = ''
+    let expiredTaskId = ''
+    let liveLeaseId = ''
+    try {
+      const repo = new CoordinationRepository(db)
+      const tLive = repo.createTask(makeLedger('tl'), 'lead-1' as ParticipantId, {
+        requestId: asRequestId('tl'), scopeId: 'scope-a' as ScopeId, title: 'Live Task',
+        goal: 'Stay running on reload', mode: 'exclusive', completionCriteria: { summary: 'Done', requiresReviewer: false },
+      }).data
+      const aLive = repo.claimAssignment(makeLedger('al'), 'worker-1' as ParticipantId, { requestId: asRequestId('al'), taskId: tLive.id }).data
+      const rLive = repo.startRun(makeLedger('rl'), 'worker-1' as ParticipantId, {
+        requestId: asRequestId('rl'), assignmentId: aLive.id, sessionRef: SESSION_1, maxAttempts: 2, reason: 'live',
+      }, 1).data
+      liveTaskId = tLive.id
+      liveLeaseId = rLive.lease.leaseId
+
+      const tExp = repo.createTask(makeLedger('te'), 'lead-1' as ParticipantId, {
+        requestId: asRequestId('te'), scopeId: 'scope-a' as ScopeId, title: 'Expired Task',
+        goal: 'Reclaim expired lease on reload', mode: 'exclusive', completionCriteria: { summary: 'Done', requiresReviewer: false },
+      }).data
+      const aExp = repo.claimAssignment(makeLedger('ae'), 'worker-2' as ParticipantId, { requestId: asRequestId('ae'), taskId: tExp.id }).data
+      const rExp = repo.startRun(makeLedger('re'), 'worker-2' as ParticipantId, {
+        requestId: asRequestId('re'), assignmentId: aExp.id, sessionRef: SESSION_2, maxAttempts: 2, reason: 'expired',
+      }, 1).data
+      expiredTaskId = tExp.id
+      db.prepare('UPDATE execution_leases SET expires_at = ? WHERE lease_id = ?').run('2020-01-01T00:00:00.000Z', rExp.lease.leaseId)
+    } finally {
+      db.close()
+    }
+
+    const gate = createFakeGate({ 'migration-backup': 'ready', outbox: 'ready' })
+    const fake = createFakeContext([[RECOVERY_GATE_SERVICE_KEY, gate.observer], [REPORTER_REGISTRY_KEY, gate.registry]])
+    try {
+      applyCoordination(fake.ctx, { dbPath, pollIntervalMs: 10 })
+      const view = fake.openView('lead-1' as ParticipantId)
+      await waitUntil(() => true)
+      await new Promise((r) => setTimeout(r, 35))
+      const liveLease = await view.query('getSessionLease', { sessionRef: SESSION_1 })
+      const liveRuns = await view.query('listRuns', { taskId: liveTaskId as never })
+      const expLease = await view.query('getSessionLease', { sessionRef: SESSION_2 })
+      const expRuns = await view.query('listRuns', { taskId: expiredTaskId as never })
+      expect(liveLease.ok && liveLease.value?.leaseId).toBe(liveLeaseId)
+      expect(liveRuns.ok && liveRuns.value.items[0]?.state).toBe('running')
+      expect(expLease.ok && expLease.value).toBeNull()
+      expect(expRuns.ok && expRuns.value.items[0]?.state).toBe('in-doubt')
+    } finally {
+      await fake.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  for (const code of ['UNAVAILABLE', 'CONFLICT'] as const) {
+    it(`catches startOutbox() ${code} without unhandled rejection, draining, or arming`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), `coord-gate-start-${code}-`))
+      const dbPath = join(dir, 'coordination.sqlite')
+      seedPendingReport(dbPath)
+      const gate = createFakeGate()
+      const delivered: string[] = []
+      const completions: string[] = []
+      const unhandled: unknown[] = []
+      const onUnhandled = (err: unknown) => unhandled.push(err)
+      process.on('unhandledRejection', onUnhandled)
+      const fake = createFakeContext([[RECOVERY_GATE_SERVICE_KEY, gate.observer], [REPORTER_REGISTRY_KEY, gate.registry]])
+      try {
+        applyCoordination(fake.ctx, {
+          dbPath,
+          pollIntervalMs: 10,
+          deliverTaskReport: async (i) => void delivered.push(i.reportId),
+          recoveryReporter: {
+            startOutbox: () => { throw Object.assign(new Error(`start ${code}`), { code }) },
+            completeOutbox: (o) => void completions.push(o),
+          },
+        })
+        gate.releaseStage('native-snapshot-reconcile', 'ready')
+        await new Promise((r) => setTimeout(r, 40))
+        expect(unhandled).toEqual([])
+        expect(delivered).toEqual([])
+        expect(completions).toEqual([])
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+        await fake.dispose()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('denies Decision auto-dispatch when gate is absent without standalone opt-in, and allows it with allowStandaloneWithoutGate', async () => {
+    for (const mode of ['missing-gate-default', 'missing-gate-explicit-true', 'standalone-opt-in'] as const) {
+      const applied: string[] = []
+      const fakeSession = {
+        command: async (name: string, input: { requestId: RequestId; nativeRequestId?: string }) => {
+          if (name === 'resolveRequest' && input.nativeRequestId) {
+            applied.push(input.nativeRequestId)
+            const digest = await commandPayloadDigest('resolveRequest', input as never)
+            return ok({
+              requestId: input.requestId, operation: 'resolveRequest', payloadDigest: digest,
+              state: 'completed', sessionId: SESSION_1.id, createdAt: T0, updatedAt: T0, replayed: false,
+            })
+          }
+          return ok({ requestId: input.requestId })
+        },
+      } as unknown as SessionClientV1
+      const fake = createFakeContext([])
+      try {
+        applyCoordination(fake.ctx, {
+          dbPath: ':memory:',
+          pollIntervalMs: 60_000,
+          ...(mode === 'missing-gate-explicit-true' ? { autoDispatchDecisionApply: true } : {}),
+          ...(mode === 'standalone-opt-in' ? { allowStandaloneWithoutGate: true } : {}),
+          resolveSessionClient: () => fakeSession,
+          verifyNativeRequest: async () => ok(undefined),
+          clock: () => T0,
+        })
+        fake.getRegistry().register('escalationPolicy', {
+          id: asEscalationPolicyId(`pol-${mode}`),
+          evaluate: () => ({
+            route: [{ stageIndex: 0, approverId: 'lead-1' as ParticipantId, kind: 'human', domain: 'security' }],
+            reason: 'lead approves',
+          }),
+        })
+        const d = await fake.openView('worker-1' as ParticipantId).command('requestDecision', {
+          requestId: asRequestId(`open-${mode}`), scopeId: 'scope-a' as ScopeId, domain: 'security',
+          target: SESSION_1, nativeRequestId: `nreq-${mode}`, actionDigest: 'sha256:m', sessionGeneration: 1, expiresAt: EXP,
+        })
+        expect(d.ok).toBe(true)
+        const r = await fake.openView('lead-1' as ParticipantId).command('respondDecision', {
+          requestId: asRequestId(`resp-${mode}`), decisionId: d.ok ? d.value.decision.id : ('' as never),
+          revision: 0 as Revision, expectedActionDigest: 'sha256:m', decision: { action: 'approve' },
+        })
+        expect(r.ok).toBe(true)
+        expect(applied).toEqual(mode === 'standalone-opt-in' ? [`nreq-${mode}`] : [])
+      } finally {
+        await fake.dispose()
+      }
+    }
+  })
 })

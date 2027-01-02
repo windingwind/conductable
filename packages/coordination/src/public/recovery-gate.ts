@@ -252,7 +252,12 @@ export function startCoordinationStage5Gate(
       let shouldArm = false
       try {
         if (stopped) return
-        runtime.reconcileAfterRestart(options.restartReconcileOptions)
+        // Same-host plugin reload: reclaim only expired leases or leases from dead generations,
+        // never live unexpired leases held by currently running work.
+        runtime.reconcileAfterRestart({
+          ...options.restartReconcileOptions,
+          fenceUnknownProviderGenerations: false,
+        })
         await drainStartupBacklog()
         if (stopped) return
         shouldArm = true
@@ -330,7 +335,18 @@ export function startCoordinationStage5Gate(
             }
             if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
 
-            boundReporter.startOutbox()
+            try {
+              boundReporter.startOutbox()
+            } catch (err) {
+              if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
+                warnLog(
+                  ctx,
+                  `conductable-coordination Stage 5 start aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                )
+              }
+              return
+            }
+
             try {
               runtime.reconcileAfterRestart(options.restartReconcileOptions)
               await drainStartupBacklog()

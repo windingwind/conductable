@@ -122,7 +122,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   let decisionService: ReturnType<typeof createDecisionService> | undefined
   let runtime: CoordinationRuntime | undefined
   let stage5Started = false
-  let decisionDispatchAllowed = !stage1.gate
+  let decisionDispatchAllowed = false
   try {
     decisionService = createDecisionService({
       repository: activeDecisionRepo,
@@ -201,6 +201,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   } catch (err) {
     if (!stage5Started && stage1.earlyStage5Reporter) {
       try {
+        stage1.earlyStage5Reporter.startOutbox()
         stage1.earlyStage5Reporter.completeOutbox('failed', {
           error: err instanceof Error ? err.name : 'unknown',
         })
