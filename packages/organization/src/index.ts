@@ -151,6 +151,11 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   try {
     const repository = new OrganizationRepository(db)
     const runtime = createOrganizationRuntime({ repository })
+    // Provide OrganizationRegistryV1 synchronously during Stage 1 so Cordis peers that declare
+    // conductableOrganizationV1 in `inject` (such as @conductable/coordination) activate inside
+    // Stage 1 and can join the `migration-backup` barrier (ADR-0012 §1/§4). Authority and bound
+    // org views remain unregistered until Stage 2 (`identity-grants`), keeping ingress fail-closed.
+    ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
     const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
     const disposers: Array<() => void> = []
     const abortController = new AbortController()
@@ -161,17 +166,12 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
       if (disposed) return
       if (!access) {
         if (requireAccess) throw new Error('conductableAccessV1 unavailable during Stage 2 identity-grants')
-        ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
         return
       }
       const registered: Array<() => void> = []
       try {
         registered.push(access.register('authority', runtime.authority))
         registered.push(access.register('view', runtime.viewProvider))
-        // Provide OrganizationRegistryV1 only after authority + view are registered so Cordis
-        // dependents injecting conductableOrganizationV1 cannot sign in before Stage 2 is ready,
-        // and roll back both registrations if publication itself fails.
-        ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
       } catch (err) {
         for (let i = registered.length - 1; i >= 0; i -= 1) {
           try {
@@ -185,8 +185,21 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
       disposers.push(...registered)
     }
 
+    let stage1Completed = false
+    const completeStage1Ready = (): void => {
+      if (stage1Completed || !orgGateHandle || !registeredStage1) return
+      stage1Completed = true
+      try {
+        orgGateHandle.complete('migration-backup', 'ready')
+      } catch {
+        // Ignore gate completion errors on dispose/shutdown.
+      }
+    }
     if (orgGateHandle && registeredStage1) {
-      orgGateHandle.complete('migration-backup', 'ready')
+      // Complete Stage 1 on a microtask after ctx.provide(ORGANIZATION_SERVICE_KEY, ...) so Cordis
+      // peers waiting on conductableOrganizationV1 (e.g. @conductable/coordination) activate while
+      // Stage 1 is still open and can register as `migration-backup` owners (matching session).
+      queueMicrotask(completeStage1Ready)
     }
     if (gate && orgGateHandle && registeredStage2) {
       const boundHandle = orgGateHandle
@@ -219,6 +232,7 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
     ctx.effect(() => () => {
       disposed = true
       abortController.abort()
+      completeStage1Ready()
       for (const dispose of disposers) dispose()
       db.close()
     })
