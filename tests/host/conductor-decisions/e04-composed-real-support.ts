@@ -396,10 +396,40 @@ export function apply(ctx) {
     return next()
   }, { prepend: true })
 
+  const pickNonEmpty = (value) =>
+    typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+
   const readLiveModel = (nativeId) => {
     const live = ctx.agents.get(nativeId)
-    const candidate = live?.model ?? live?.options?.model ?? live?.session?.model ?? null
-    return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : null
+    if (!live) return null
+    const rawEvents =
+      typeof live?.session?.snapshotEvents === 'function'
+        ? live.session.snapshotEvents()
+        : Array.isArray(live?.session?.events)
+          ? live.session.events
+          : []
+    for (let i = rawEvents.length - 1; i >= 0; i--) {
+      const ev = rawEvents[i]
+      if (!ev || typeof ev !== 'object') continue
+      if (ev.type === 'assistant/message') {
+        const m = pickNonEmpty(ev.data?.message?.source?.model)
+        if (m) return m
+      } else if (ev.type === 'request/header') {
+        const m = pickNonEmpty(ev.data?.header?.model)
+        if (m) return m
+      }
+    }
+    const fromAgentModel =
+      typeof live?.model?.current === 'function'
+        ? pickNonEmpty(live.model.current()?.model)
+        : null
+    if (fromAgentModel) return fromAgentModel
+    return (
+      pickNonEmpty(live?.model) ??
+      pickNonEmpty(live?.options?.model) ??
+      pickNonEmpty(live?.session?.model) ??
+      null
+    )
   }
 
   let provider = null

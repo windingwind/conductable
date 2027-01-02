@@ -422,6 +422,63 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       expect(missingObsSnap.observedModelId).toBeNull()
       expect(missingObsSnap.requestedModelId).toBe('deepseek-flash')
 
+      // Real DSH AgentModel.current() + durable session event observation control:
+      // reads live.model.current().model at ready time, and prefers assistant/message source.model
+      // from live.session.snapshotEvents() after a turn executes (never substituting selectedModelId).
+      disposeCurrent()
+      const agentModelReadyFile = join(dir, 'ready-agent-model.json')
+      process.env['E04_DSH_READY_FILE'] = agentModelReadyFile
+      const sessionEvents: Array<Record<string, unknown>> = []
+      const agentWithModelObject = {
+        ...liveAgent,
+        model: {
+          current: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
+        },
+        session: {
+          id: 'dsh-native-1',
+          snapshotEvents: () => [...sessionEvents],
+        },
+      }
+      const agentModelCtx = {
+        ...fakeCtx,
+        agents: {
+          ...fakeCtx.agents,
+          create: async () => ({ agent: agentWithModelObject, dispose: () => undefined }),
+          get: (id: string) => (id === 'dsh-native-1' ? agentWithModelObject : undefined),
+          list: () => [agentWithModelObject],
+        },
+        on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+          if (ev === 'dispose') disposer = fn as () => void
+          return () => undefined
+        },
+      }
+      mod.apply(agentModelCtx)
+      const agentModelDeadline = Date.now() + 5_000
+      while (!existsSync(agentModelReadyFile) && Date.now() < agentModelDeadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const agentModelReady = JSON.parse(readFileSync(agentModelReadyFile, 'utf8')) as {
+        ok: boolean
+        port: number
+        observedModelId: string | null
+      }
+      expect(agentModelReady.ok).toBe(true)
+      expect(agentModelReady.observedModelId).toBe('deepseek-flash')
+
+      sessionEvents.push(
+        { type: 'request/header', data: { header: { provider: 'deepseek-account', model: 'deepseek-header-v1' } } },
+        {
+          type: 'assistant/message',
+          data: { message: { source: { provider: 'deepseek-account', model: 'deepseek-observed-turn' } } },
+        },
+      )
+      const agentModelSnap = (await (
+        await fetch(`http://127.0.0.1:${agentModelReady.port}/snapshot`, {
+          headers: { authorization: 'Bearer test-tok' },
+        })
+      ).json()) as { observedModelId: string | null }
+      expect(agentModelSnap.observedModelId).toBe('deepseek-observed-turn')
+
       // Offline preflight fail-closed control: when no DSH model is available for deepseek-account,
       // the driver MUST fail before calling agents.create() or running any live turn.
       disposeCurrent()
