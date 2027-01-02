@@ -17,12 +17,12 @@ function sha256Canonical(value: JsonValue): string {
 }
 
 describe('Cross-provider actionDigest alignment (ADR-0011 §8.1 / RFC 8785)', () => {
-  it('both Claude and Codex produce valid sha256:<64-hex> PayloadDigest strings', () => {
+  it('both Claude and Codex produce valid sha256:<64-hex> PayloadDigest strings', async () => {
     const claudeDigest = computeClaudeActionDigest('Write', {
       file_path: 'src/app.ts',
       content: 'export const ok = true\n',
     })
-    const codexDigest = computeCodexActionDigest('item/fileChange/requestApproval', {
+    const codexDigest = await computeCodexActionDigest('item/fileChange/requestApproval', {
       threadId: 'thread-1',
       changes: [{ path: 'src/app.ts', kind: 'update' }],
     })
@@ -69,7 +69,7 @@ describe('Cross-provider actionDigest alignment (ADR-0011 §8.1 / RFC 8785)', ()
     expect(computeClaudeActionDigest('Write', parsed)).toBe(expected)
   })
 
-  it('both Claude and Codex are invariant to nested key order and sensitive to argument changes', () => {
+  it('both Claude and Codex are invariant to nested key order and sensitive to argument changes', async () => {
     const claudeA = computeClaudeActionDigest('Edit', {
       old_string: 'foo',
       new_string: 'bar',
@@ -89,17 +89,17 @@ describe('Cross-provider actionDigest alignment (ADR-0011 §8.1 / RFC 8785)', ()
     expect(claudeA).toBe(claudeB)
     expect(claudeA).not.toBe(claudeMutated)
 
-    const codexA = computeCodexActionDigest('item/commandExecution/requestApproval', {
+    const codexA = await computeCodexActionDigest('item/commandExecution/requestApproval', {
       command: 'pnpm test',
       cwd: '/repo',
       meta: { line: 10, col: 2 },
     })
-    const codexB = computeCodexActionDigest('item/commandExecution/requestApproval', {
+    const codexB = await computeCodexActionDigest('item/commandExecution/requestApproval', {
       meta: { col: 2, line: 10 },
       cwd: '/repo',
       command: 'pnpm test',
     })
-    const codexMutated = computeCodexActionDigest('item/commandExecution/requestApproval', {
+    const codexMutated = await computeCodexActionDigest('item/commandExecution/requestApproval', {
       command: 'pnpm lint',
       cwd: '/repo',
       meta: { line: 10, col: 2 },
@@ -109,14 +109,14 @@ describe('Cross-provider actionDigest alignment (ADR-0011 §8.1 / RFC 8785)', ()
     expect(codexA).not.toBe(codexMutated)
   })
 
-  it('aligns Claude and Codex digests with RFC 8785 canonicalJson SHA-256 on lowercase ASCII payloads', () => {
+  it('aligns Claude and Codex digests with RFC 8785 canonicalJson SHA-256 on lowercase ASCII payloads', async () => {
     const params = {
       alpha: 'one',
       beta: { delta: 4, gamma: 3 },
       list: [{ second: 2, first: 1 }],
     }
     const claudeDigest = computeClaudeActionDigest('tool_exec', params)
-    const codexDigest = computeCodexActionDigest('tool_exec', params)
+    const codexDigest = await computeCodexActionDigest('tool_exec', params)
 
     expect(claudeDigest).toBe(sha256Canonical({ toolName: 'tool_exec', input: params }))
     expect(codexDigest).toBe(sha256Canonical({ method: 'tool_exec', params }))

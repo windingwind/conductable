@@ -1058,6 +1058,14 @@ describe('CodexRuntimeProvider regression suite', () => {
   })
 
   it('queues current-generation approvals during held reconnect reconciliation and drops those resolved before release', async () => {
+    const origDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle)
+    const digestDone: Array<Promise<unknown>> = []
+    const digestSpy = vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementation((alg, data) => {
+      const p = origDigest(alg, data)
+      digestDone.push(p)
+      return p
+    })
+
     const fake = createFakeServer({ holdThreadRead: true })
     const provider = new CodexRuntimeProvider({
       providerInstanceId: asProviderInstanceId('codex:held-reconcile'),
@@ -1068,51 +1076,66 @@ describe('CodexRuntimeProvider regression suite', () => {
       if (ev.kind === 'request.opened') openedIds.push(ev.request.nativeRequestId)
     })
 
-    await provider.connect()
-    const ref = (await provider.create({ requestId: asRequestId('hr-c1') })).data?.sessionRef
-    if (!ref) throw new Error('expected ref')
+    try {
+      await provider.connect()
+      const ref = (await provider.create({ requestId: asRequestId('hr-c1') })).data?.sessionRef
+      if (!ref) throw new Error('expected ref')
 
-    fake.crash()
-    await new Promise((r) => setImmediate(r))
-
-    // Start reconnect; thread/read is held inside reconcileAfterRestart while initialized===false.
-    const reconnectPromise = provider.connect()
-    for (let i = 0; i < 50 && !fake.receivedFrames.some((f) => f['method'] === 'thread/read'); i += 1) {
+      fake.crash()
       await new Promise((r) => setImmediate(r))
+
+      // Start reconnect; thread/read is held inside reconcileAfterRestart while initialized===false.
+      const reconnectPromise = provider.connect()
+      for (let i = 0; i < 50 && !fake.receivedFrames.some((f) => f['method'] === 'thread/read'); i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+
+      // Emit approval 11 (remains open) and approval 13 (resolved after digest completes, before reconciliation finishes).
+      fake.emit({
+        id: 11,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i11', reason: 'during-reconcile-open' },
+      })
+      fake.emit({
+        id: 13,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i13', reason: 'during-reconcile-resolved' },
+      })
+      for (let i = 0; i < 50 && digestDone.length < 2; i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+      expect(digestDone).toHaveLength(2)
+      await Promise.all(digestDone)
+      await new Promise((r) => setImmediate(r))
+
+      // Both 11 and 13 have finished hashing and been queued in deferredStartupRequests; resolve 13 before release.
+      fake.emit({ method: 'serverRequest/resolved', params: { threadId: ref.nativeId, requestId: 13 } })
+      await new Promise((r) => setImmediate(r))
+
+      // Neither should have emitted before reconciliation finishes.
+      expect(openedIds).toHaveLength(0)
+
+      fake.releaseHeldThreadReads()
+      await reconnectPromise
+
+      fake.emit({
+        id: 12,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i12', reason: 'after-reconcile' },
+      })
+      for (let i = 0; i < 50 && digestDone.length < 3; i += 1) {
+        await new Promise((r) => setImmediate(r))
+      }
+      await Promise.all(digestDone)
+      await new Promise((r) => setImmediate(r))
+
+      const snap = await provider.snapshot(ref)
+      expect(openedIds).toEqual(['11', '12'])
+      expect(snap.pendingRequests.map((r) => r.nativeRequestId).toSorted()).toEqual(['11', '12'])
+      await provider.dispose()
+    } finally {
+      digestSpy.mockRestore()
     }
-
-    // Emit approval 11 (remains open) and approval 13 (resolved before reconciliation completes).
-    fake.emit({
-      id: 11,
-      method: 'item/commandExecution/requestApproval',
-      params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i11', reason: 'during-reconcile-open' },
-    })
-    fake.emit({
-      id: 13,
-      method: 'item/commandExecution/requestApproval',
-      params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i13', reason: 'during-reconcile-resolved' },
-    })
-    await new Promise((r) => setTimeout(r, 15))
-    fake.emit({ method: 'serverRequest/resolved', params: { threadId: ref.nativeId, requestId: 13 } })
-    await new Promise((r) => setImmediate(r))
-
-    // Neither should have emitted before reconciliation finishes.
-    expect(openedIds).toHaveLength(0)
-
-    fake.releaseHeldThreadReads()
-    await reconnectPromise
-
-    fake.emit({
-      id: 12,
-      method: 'item/commandExecution/requestApproval',
-      params: { threadId: ref.nativeId, turnId: 'u1', itemId: 'i12', reason: 'after-reconcile' },
-    })
-    await new Promise((r) => setTimeout(r, 15))
-
-    const snap = await provider.snapshot(ref)
-    expect(openedIds).toEqual(['11', '12'])
-    expect(snap.pendingRequests.map((r) => r.nativeRequestId).toSorted()).toEqual(['11', '12'])
-    await provider.dispose()
   })
 
   it('fails loudly via JSON-RPC error and payload-free diagnostic log when action digest computation fails', async () => {
