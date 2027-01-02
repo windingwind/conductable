@@ -1,16 +1,17 @@
 /**
- * Wave-2 live-tier E05 + REC-01 three-harness restart-recovery probe (`tests/probes/scenarios/`,
+ * Wave-2 live-tier E05 three-harness restart-recovery probe (`tests/probes/scenarios/`,
  * R08 / spec pp.32, 36; ADR-0008, ADR-0012).
  *
- * Deterministic unit tests verify `evaluateE05LiveOutcome`, `E05` release-gate eligibility,
- * `REC-01` sub-criterion manifest fields (`tools/ic-build/w2.mjs`), and fail-closed `NOT_VERIFIED`
- * when credentials are absent.
+ * Deterministic unit tests verify `evaluateE05LiveOutcome` (including unchanged-generation,
+ * unrelated-error-code, reconciled-ID, recipient-inbox, binding-epoch/grant, and missing-model
+ * controls), `E05` release-gate eligibility, honest `REC-01` `NOT_VERIFIED` component reporting,
+ * and fail-closed `NOT_VERIFIED` when credentials are absent.
  *
  * The live three-harness test runs real DSH (Boot 1 -> restart -> Boot 2 in an isolated disposable
- * `DSH_HOME`), real Codex App Server (restart while native approval is pending), and real Claude
- * Code (two-process `PreToolUse` `defer`/resume from #157) using strictly `CONDUCTABLE_TEST_DSH_HOME`,
- * `CONDUCTABLE_TEST_CODEX_HOME`, and `CONDUCTABLE_TEST_CLAUDE_HOME` (never `~/.dsh`, `~/.codex`,
- * or `~/.claude`), serially under the host lock (`pnpm test:probes`).
+ * `DSH_HOME`), real Codex App Server (same provider ID, restored thread, restart while native
+ * approval is pending), and real Claude Code (two-process `PreToolUse` `defer`/resume from #157)
+ * using strictly `CONDUCTABLE_TEST_DSH_HOME`, `CONDUCTABLE_TEST_CODEX_HOME`, and
+ * `CONDUCTABLE_TEST_CLAUDE_HOME`, serially under the host lock (`pnpm test:probes`).
  */
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -38,22 +39,30 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
       observedOrder: [...EXPECTED_SPEC_P32_ORDER],
       strictOrder: true,
       identityRecovered: true,
+      bindingEpochBefore: 1,
+      bindingEpochAfter: 1,
+      bindingEpochVerified: true,
+      grantVerified: true,
       taskRecovered: true,
       decisionRecovered: true,
       recoveredStateBeforeReg: 'in-doubt',
       restoredOwnership: 'managed',
       pendingRequestsAfterRestart: 0,
+      boot1Generation: 1,
+      boot2Generation: 2,
       replayedSendState: 'in-doubt',
       replayedSendFlag: true,
       dshSendEffects: 1,
       dshGatedSideEffects: 0,
       staleApprovalRejected: true,
-      staleApprovalErrorCode: 'CONFLICT',
+      staleApprovalErrorCode: 'EXPIRED',
+      expectedDeliveryId: 'del-1',
       deliveryStateBeforeReconcile: 'IN_DOUBT',
       deliveryStateAfterReconcile: 'delivered',
       boot2DeliverCalls: 0,
       msgDeliverEffects: 1,
       reconciledIds: ['del-1'],
+      recipientInboxRecovered: true,
       stage5BeforeCoordRelease: 'running',
       automationBeforeStage6: 0,
       automationCallbackCount: 1,
@@ -62,8 +71,12 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
     codex: {
       modelId: 'gpt-6.3-astra',
       outcome: 'expired_fail_safe',
+      sessionRestoredAfterRestart: true,
+      closedStatus: 'expired',
       decisionStatusAfterRestart: 'expired',
       decisionApplyStateAfterRestart: 'not-applied',
+      staleRespondErrorCode: 'CONFLICT',
+      staleResolveErrorCode: 'EXPIRED',
       staleReuseBlocked: true,
       sideEffectsAfterRestart: 0,
     },
@@ -85,7 +98,7 @@ function makePassingObservation(overrides: Partial<E05LiveObservation> = {}): E0
   }
 }
 
-describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp.32, 36)', () => {
+describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)', () => {
   const tempDirs: string[] = []
 
   afterEach(() => {
@@ -95,15 +108,12 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
     }
   })
 
-  it('evaluates E05 + REC-01 sub-criteria deterministically and fails closed on duplicates, order violations, or unsafe approvals', async () => {
-    const passEval = evaluateE05LiveOutcome(makePassingObservation())
+  it('evaluates E05 sub-criteria deterministically and fails closed on every negative control', async () => {
+    const base = makePassingObservation()
+    const passEval = evaluateE05LiveOutcome(base)
     expect(passEval.status).toBe('PASS')
     expect(passEval.failures).toEqual([])
-    expect(passEval.rec01Actual['observedOrder']).toEqual([...EXPECTED_SPEC_P32_ORDER])
-    expect(passEval.rec01Actual['generationFenced']).toBe(true)
-    expect(passEval.rec01Actual['staleApprovalStatus']).toBe('rejected')
-    expect(passEval.rec01Actual['gatedSideEffects']).toBe(0)
-    expect(passEval.rec01Actual['outboxBarrierVerified']).toBe(true)
+    expect(passEval.missingModels).toEqual([])
     expect(passEval.e05Actual['recoveredDomains']).toEqual({
       inbox: true,
       identity: true,
@@ -111,9 +121,9 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
       decisions: true,
     })
     expect(passEval.e05Actual['duplicateSideEffects']).toBe(0)
-    expect(passEval.e05Actual['noDuplicateSideEffects']).toBe(true)
+    expect(passEval.rec01ComponentActual['productionCoordinationAutomationGated']).toBe(false)
 
-    // Verify the emitted E05 manifest passes release-gate eligibility when mode='real' + real models.
+    // Verify emitted E05 manifest passes release-gate eligibility when mode='real' + real models.
     const evidenceRoot = makeTempDir('e05-eval-manifest')
     tempDirs.push(evidenceRoot)
     const { written, manifest } = await emitScenarioProbeEvidence({
@@ -126,7 +136,7 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
         { provider: 'codex', modelId: 'gpt-6.3-astra', kind: 'real' },
         { provider: 'claude', modelId: 'claude-haiku-4-5-20251001', kind: 'real' },
       ],
-      versions: { node: process.version, dsh: '0.4.1-alpha.1', codex: 'codex-cli 0.180.0', claude: '2.1.358' },
+      versions: { node: process.version, dsh: '0.4.1-alpha.1', codex: 'codex-cli 0.180.0', claude: '2.1.346' },
       command: 'corepack pnpm@11.28.5 run test:probes tests/probes/scenarios/e05-live-recovery.probe.test.ts',
       expected: { duplicateSideEffects: 0 },
       actual: passEval.e05Actual,
@@ -139,34 +149,47 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
     })
     expect(evaluateReleaseGateEligibility(manifest, { manifestDir: written.dir }).eligible).toBe(true)
 
-    // Duplicate delivery side effect -> FAIL
-    const dupFail = evaluateE05LiveOutcome(
-      makePassingObservation({
-        dsh: { ...makePassingObservation().dsh, boot2DeliverCalls: 1 },
-      }),
-    )
-    expect(dupFail.status).toBe('FAIL')
-    expect(dupFail.e05Actual['duplicateSideEffects']).toBe(1)
+    // Negative controls: unchanged generation & unrelated stale error code -> FAIL
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, boot2Generation: 1 } }).status).toBe('FAIL')
+    expect(
+      evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, staleApprovalErrorCode: 'UNAVAILABLE' } }).status,
+    ).toBe('FAIL')
 
-    // Wrong recovery stage order -> FAIL
-    const orderFail = evaluateE05LiveOutcome(
-      makePassingObservation({
-        dsh: { ...makePassingObservation().dsh, strictOrder: false },
-      }),
-    )
-    expect(orderFail.status).toBe('FAIL')
+    // Negative controls: empty or duplicate reconciledIds, missing recipient inbox -> FAIL
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, reconciledIds: [] } }).status).toBe('FAIL')
+    expect(
+      evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, reconciledIds: ['del-1', 'del-1'] } }).status,
+    ).toBe('FAIL')
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, recipientInboxRecovered: false } }).status).toBe('FAIL')
 
-    // Codex unsafe side effect after restart -> FAIL
-    const codexFail = evaluateE05LiveOutcome(
-      makePassingObservation({
-        codex: { ...makePassingObservation().codex, sideEffectsAfterRestart: 1, outcome: 'failed' },
-      }),
-    )
-    expect(codexFail.status).toBe('FAIL')
+    // Negative controls: missing binding epoch or grant verification -> FAIL
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, bindingEpochVerified: false } }).status).toBe('FAIL')
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, grantVerified: false } }).status).toBe('FAIL')
 
-    // Claude premature execution before resume -> FAIL
-    const claudeFail = evaluateE05LiveOutcome(
-      makePassingObservation({
+    // Negative controls: duplicate delivery, wrong order -> FAIL
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, boot2DeliverCalls: 1 } }).status).toBe('FAIL')
+    expect(evaluateE05LiveOutcome({ ...base, dsh: { ...base.dsh, strictOrder: false } }).status).toBe('FAIL')
+
+    // Negative controls: Codex unrestored session, unrelated error code ('NOT_FOUND'), or side effect -> FAIL
+    expect(
+      evaluateE05LiveOutcome({ ...base, codex: { ...base.codex, sessionRestoredAfterRestart: false } }).status,
+    ).toBe('FAIL')
+    expect(
+      evaluateE05LiveOutcome({ ...base, codex: { ...base.codex, staleResolveErrorCode: 'NOT_FOUND' } }).status,
+    ).toBe('FAIL')
+    expect(
+      evaluateE05LiveOutcome({ ...base, codex: { ...base.codex, sideEffectsAfterRestart: 1, outcome: 'failed' } }).status,
+    ).toBe('FAIL')
+
+    // Negative control: missing reported Codex model -> NOT_VERIFIED (never synthesized fallback)
+    const missingModel = evaluateE05LiveOutcome({ ...base, codex: { ...base.codex, modelId: null } })
+    expect(missingModel.status).toBe('NOT_VERIFIED')
+    expect(missingModel.missingModels).toEqual(['codex'])
+
+    // Negative control: Claude premature execution before resume -> FAIL
+    expect(
+      evaluateE05LiveOutcome({
+        ...base,
         claude: {
           modelId: 'claude-haiku-4-5-20251001',
           evaluation: {
@@ -181,9 +204,8 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
             fileWrittenAfterResume: false,
           },
         },
-      }),
-    )
-    expect(claudeFail.status).toBe('FAIL')
+      }).status,
+    ).toBe('FAIL')
   })
 
   it('records NOT_VERIFIED with credentialsPresent=false and zero live launches under an empty environment', async () => {
@@ -197,7 +219,7 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
     expect(res.releaseGateEligible).toBe(false)
   }, 30_000)
 
-  it('runs live three-harness E05 + REC-01 restart recovery when isolated test homes are configured (otherwise NOT_VERIFIED)', async () => {
+  it('runs live three-harness E05 restart recovery when isolated test homes are configured (otherwise NOT_VERIFIED)', async () => {
     const res = await runLiveE05Recovery()
     if (!res.credentialsPresent) {
       expect(res.status).toBe('NOT_VERIFIED')
@@ -209,7 +231,8 @@ describe('Wave-2 E05 + REC-01 live three-harness restart recovery (R08 / spec pp
     expect(res.e05Manifest.status).toBe('PASS')
     expect(res.e05Manifest.mode).toBe('real')
     expect(res.releaseGateEligible).toBe(true)
-    expect(res.rec01Manifest?.status).toBe('PASS')
+    // Full R1 REC-01 stays honestly NOT_VERIFIED until production coordination/conductor gates wire in.
+    expect(res.rec01Manifest?.status).toBe('NOT_VERIFIED')
     expect(res.rec01Manifest?.mode).toBe('real')
   }, 360_000)
 })

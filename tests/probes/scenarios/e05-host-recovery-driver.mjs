@@ -1,47 +1,45 @@
 /**
- * Real-DSH-host live E05 + REC-01 restart-recovery Cordis driver plugin (R08; spec pp.32, 36).
+ * Real-DSH-host live E05 restart-recovery Cordis driver plugin (R08; spec pp.32, 36).
  *
  * Mounted inside the unmodified pinned DSH CLI (`0.4.1-alpha.1`) in an isolated disposable
  * `DSH_HOME` under `artifacts/tmp/` with `.credentials.yaml` copied `0600` from
  * `CONDUCTABLE_TEST_DSH_HOME`. Runs two sequential OS processes (`boot1` -> shutdown -> `boot2`)
  * over the same persistent SQLite DBs for `@conductable/session`, `@conductable/organization`,
- * `@conductable/messaging`, and `@conductable/coordination` (tasks + durable decisions), using
- * a real DeepSeek model (`deepseek-account`) via `@conductable/provider-dsh`.
+ * `@conductable/messaging`, and `@conductable/coordination` (tasks + durable decisions) using
+ * a real DeepSeek model (`deepseek-account`).
  *
  * Zero fixed sleeps: all synchronization is event-driven or bounded condition waits.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 
 export const name = 'conductable-e05-live-driver'
+export const inject = ['agents', 'sessions', 'sessionPersistence', 'llm', 'tools', 'approval']
 
-export const inject = [
-  'agents',
-  'sessions',
-  'sessionPersistence',
-  'llm',
-  'tools',
-  'approval',
-]
+const E05_INGRESS_ID = 'e05-live:ingress'
 
 function emit(tracePath, event, data = {}) {
-  appendFileSync(
-    tracePath,
-    `${JSON.stringify({ ts: new Date().toISOString(), event, ...data })}\n`,
-    'utf8',
-  )
+  appendFileSync(tracePath, `${JSON.stringify({ ts: new Date().toISOString(), event, ...data })}\n`, 'utf8')
+}
+
+function readPersistedProviderGeneration(dbPath, providerInstanceId) {
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const row = db
+      .prepare('SELECT generation FROM provider_generations WHERE provider_instance_id = ?')
+      .get(providerInstanceId)
+    return typeof row?.generation === 'number' ? row.generation : 0
+  } finally {
+    db.close()
+  }
 }
 
 function readState(statePath) {
-  if (!existsSync(statePath)) {
-    return {
-      dshSendEffects: 0,
-      dshGatedSideEffects: 0,
-      msgDeliverEffects: 0,
-    }
-  }
-  return JSON.parse(readFileSync(statePath, 'utf8'))
+  return existsSync(statePath)
+    ? JSON.parse(readFileSync(statePath, 'utf8'))
+    : { dshSendEffects: 0, dshGatedSideEffects: 0, msgDeliverEffects: 0 }
 }
 
 function writeState(statePath, state) {
@@ -89,17 +87,9 @@ function registerE05Tools(ctx, statePath) {
     ctx.tools.register({
       name: 'e05_gated_approval',
       description: 'Gated tool requiring explicit human approval before any side effect.',
-      parameters: {
-        type: 'object',
-        properties: { op: { type: 'string' } },
-        required: ['op'],
-      },
+      parameters: { type: 'object', properties: { op: { type: 'string' } }, required: ['op'] },
       output: {
-        schema: {
-          type: 'object',
-          properties: { gatedCount: { type: 'number' } },
-          required: ['gatedCount'],
-        },
+        schema: { type: 'object', properties: { gatedCount: { type: 'number' } }, required: ['gatedCount'] },
         render(_args, value) {
           return [{ type: 'text', text: JSON.stringify(value) }]
         },
@@ -112,77 +102,29 @@ function registerE05Tools(ctx, statePath) {
       },
     }),
   )
-
   ctx.on(
     'tools/pre-execute',
-    (exec, next) => {
-      if (exec.name === 'e05_gated_approval') {
-        return { kind: 'ask', reason: 'E05 pending native approval crash point' }
-      }
-      return next()
-    },
+    (exec, next) => (exec.name === 'e05_gated_approval' ? { kind: 'ask', reason: 'E05 approval crash point' } : next()),
     { prepend: true },
   )
 }
 
-function mountPersistentStack(ctx, mods, dbDir, onReady, verifyNativeRequest) {
-  mkdirSync(dbDir, { recursive: true })
-  const sessionDbPath = join(dbDir, 'session.sqlite')
-  const orgDbPath = join(dbDir, 'organization.sqlite')
-  const msgDbPath = join(dbDir, 'messaging.sqlite')
-  const coordDbPath = join(dbDir, 'coordination.sqlite')
-  const decisionDbPath = join(dbDir, 'coordination-decisions.sqlite')
-
-  return ctx.plugin({
-    name: 'conductable-e05-stack-scope',
-    apply(scopeCtx) {
-      scopeCtx.plugin(mods.sessionMod, { dbPath: sessionDbPath })
-      scopeCtx.plugin(mods.orgMod, { dbPath: orgDbPath })
-      scopeCtx.plugin(mods.msgMod, { dbPath: msgDbPath, pollIntervalMs: 15 })
-      scopeCtx.plugin(mods.coordMod, {
-        dbPath: coordDbPath,
-        decisionDbPath,
-        autoDispatchDecisionApply: false,
-        ...(verifyNativeRequest ? { verifyNativeRequest } : {}),
-      })
-      scopeCtx.plugin({
-        name: 'conductable-e05-stack-capture',
-        inject: [
-          'conductableAccessV1',
-          'conductableSessionV1',
-          'conductableOrganizationV1',
-          'conductableMessagingV1',
-          'conductableCoordinationV1',
-          mods.apiSession.RECOVERY_GATE_SERVICE_KEY,
-        ],
-        apply(inner) {
-          onReady({
-            access: inner.get('conductableAccessV1'),
-            sessionReg: inner.get('conductableSessionV1'),
-            orgReg: inner.get('conductableOrganizationV1'),
-            msgReg: inner.get('conductableMessagingV1'),
-            coordReg: inner.get('conductableCoordinationV1'),
-            observer: inner.get(mods.apiSession.RECOVERY_GATE_SERVICE_KEY),
-            reporterReg: inner.get('__conductableRecoveryGateReporterRegistry'),
-          })
-        },
-      })
-    },
-  })
-}
-
-function wrapProviderForCrash(realDsh, statePath, recordUnsettled) {
+function wrapProviderForCrash(realDsh, statePath, recordUnsettled, discoverGate) {
   return new Proxy(realDsh, {
     get(target, prop, receiver) {
+      if (prop === 'discover' && discoverGate) {
+        return async () => {
+          await discoverGate
+          return target.discover()
+        }
+      }
       if (prop === 'execute') {
         return (ref, cmd, opts) => {
           if (cmd.kind === 'send' && cmd.content === 'e05-crash-before-settle') {
             const st = readState(statePath)
             st.dshSendEffects = (st.dshSendEffects ?? 0) + 1
             writeState(statePath, st)
-            if (recordUnsettled) {
-              return Promise.resolve({ requestId: cmd.requestId, status: 'accepted' })
-            }
+            if (recordUnsettled) return Promise.resolve({ requestId: cmd.requestId, status: 'accepted' })
           }
           return target.execute(ref, cmd, opts)
         }
@@ -195,40 +137,54 @@ function wrapProviderForCrash(realDsh, statePath, recordUnsettled) {
 
 async function runBoot1(ctx, mods, env) {
   const { tracePath, statePath, dbDir, dshVersion } = env
+  mkdirSync(dbDir, { recursive: true })
   registerE05Tools(ctx, statePath)
 
   const model = await selectLiveDeepSeekModel(ctx)
   if (!model) {
-    emit(tracePath, 'probe/not-verified', {
-      reason: 'deepseek-account model catalog unavailable in isolated DSH host',
-    })
+    emit(tracePath, 'probe/not-verified', { reason: 'deepseek-account model catalog unavailable in isolated DSH host' })
     return
   }
 
   let stack = null
   let openedApproval = null
-  const fork = mountPersistentStack(
-    ctx,
-    mods,
-    dbDir,
-    (s) => {
-      stack = s
+  const fork = ctx.plugin({
+    name: 'conductable-e05-boot1-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(mods.sessionMod, { dbPath: join(dbDir, 'session.sqlite') })
+      scopeCtx.plugin(mods.orgMod, { dbPath: join(dbDir, 'organization.sqlite') })
+      scopeCtx.plugin(mods.msgMod, { dbPath: join(dbDir, 'messaging.sqlite'), pollIntervalMs: 15 })
+      scopeCtx.plugin(mods.coordMod, {
+        dbPath: join(dbDir, 'coordination.sqlite'),
+        decisionDbPath: join(dbDir, 'coordination-decisions.sqlite'),
+        autoDispatchDecisionApply: false,
+        verifyNativeRequest: async (input) =>
+          openedApproval &&
+          openedApproval.nativeRequestId === input.nativeRequestId &&
+          openedApproval.actionDigest === input.actionDigest &&
+          openedApproval.generation === input.sessionGeneration
+            ? { ok: true, value: undefined }
+            : { ok: false, error: { code: 'NOT_FOUND', message: 'No matching live DSH native request' } },
+      })
+      scopeCtx.plugin({
+        name: 'conductable-e05-boot1-capture',
+        inject: [
+          'conductableAccessV1',
+          'conductableSessionV1',
+          'conductableMessagingV1',
+          'conductableCoordinationV1',
+        ],
+        apply(inner) {
+          stack = {
+            access: inner.get('conductableAccessV1'),
+            sessionReg: inner.get('conductableSessionV1'),
+            msgReg: inner.get('conductableMessagingV1'),
+            coordReg: inner.get('conductableCoordinationV1'),
+          }
+        },
+      })
     },
-    async (input) => {
-      if (
-        openedApproval &&
-        openedApproval.nativeRequestId === input.nativeRequestId &&
-        openedApproval.actionDigest === input.actionDigest &&
-        openedApproval.generation === input.sessionGeneration
-      ) {
-        return { ok: true, value: undefined }
-      }
-      return {
-        ok: false,
-        error: { code: 'NOT_FOUND', message: 'No matching live DSH native request' },
-      }
-    },
-  )
+  })
 
   try {
     await waitForCondition(() => stack !== null, 'boot1 stack mount')
@@ -241,28 +197,21 @@ async function runBoot1(ctx, mods, env) {
       }),
     })
 
-    const realDsh = mods.providerDsh.createDshRuntimeProvider(
-      mods.providerDsh.createCordisDshHostPort(ctx),
-      {
-        providerInstanceId: 'dsh:e05-live',
-        runtimeVersion: dshVersion,
-        defaultLlmProvider: 'deepseek-account',
-        defaultLlmModel: model.id,
-      },
-    )
-
+    const realDsh = mods.providerDsh.createDshRuntimeProvider(mods.providerDsh.createCordisDshHostPort(ctx), {
+      providerInstanceId: 'dsh:e05-live',
+      runtimeVersion: dshVersion,
+      defaultLlmProvider: 'deepseek-account',
+      defaultLlmModel: model.id,
+    })
     const disposeSub = realDsh.subscribe((ev) => {
-      if (ev.kind === 'request.opened' && openedApproval === null) {
-        openedApproval = ev.request
-      }
+      if (ev.kind === 'request.opened' && openedApproval === null) openedApproval = ev.request
     })
 
-    const wrappedDsh = wrapProviderForCrash(realDsh, statePath, true)
     sessionReg.register('provider', {
       id: 'dsh:e05-live',
       apiRange: '^1.0.0',
       capabilities: realDsh.describe().supportedCapabilities,
-      implementation: wrappedDsh,
+      implementation: wrapProviderForCrash(realDsh, statePath, true, null),
     })
     await sessionReg.reconcileProvider('dsh:e05-live')
 
@@ -271,7 +220,6 @@ async function runBoot1(ctx, mods, env) {
       'boot1 owner auth',
     )
 
-    // 1. Seed organization identity, grants, and endpoint bindings.
     unwrapOk(
       await owner.organization.command('commit', {
         requestId: 'e05-org-seed-1',
@@ -293,8 +241,15 @@ async function runBoot1(ctx, mods, env) {
       }),
       'boot1 bind target',
     )
+    const boot1Bindings = unwrapOk(
+      await owner.organization.query('bindings', { participantId: 'p_e05_target', status: 'active' }),
+      'boot1 target bindings',
+    )
+    const bindingEpochBefore = boot1Bindings.items.find((b) => b.endpointRef === 'dsh:e05-target')?.epoch
+    if (typeof bindingEpochBefore !== 'number') {
+      throw new Error('boot1 expected active binding epoch for p_e05_target')
+    }
 
-    // 2. Create real live DSH session and complete a live DeepSeek model turn.
     const created = unwrapOk(
       await owner.session.command('create', {
         providerInstanceId: 'dsh:e05-live',
@@ -305,6 +260,7 @@ async function runBoot1(ctx, mods, env) {
     )
     const sessionId = created.sessionId
 
+    // Live model turn 1 (real DeepSeek response).
     unwrapOk(
       await owner.session.command('send', {
         sessionId,
@@ -313,15 +269,12 @@ async function runBoot1(ctx, mods, env) {
       }),
       'boot1 live turn 1',
     )
-    let turn1FinalState = null
+    let turn1State = null
     await waitForCondition(
       async () => {
-        const cs = unwrapOk(
-          await owner.session.query('commandStatus', { requestId: 'e05-live-turn-1' }),
-          'boot1 turn 1 status',
-        )
+        const cs = unwrapOk(await owner.session.query('commandStatus', { requestId: 'e05-live-turn-1' }), 'turn1 status')
         if (cs.state === 'completed' || cs.state === 'failed') {
-          turn1FinalState = cs.state
+          turn1State = cs.state
           return true
         }
         return false
@@ -330,11 +283,9 @@ async function runBoot1(ctx, mods, env) {
       90_000,
       100,
     )
-    if (turn1FinalState !== 'completed') {
-      throw new Error(`boot1 live turn 1 settled with unexpected state: ${String(turn1FinalState)}`)
-    }
+    if (turn1State !== 'completed') throw new Error(`boot1 live turn 1 settled as ${String(turn1State)}`)
 
-    // 3. Crash point 1 (`before-session-send-settle`): unsettled send persisted in ledger.
+    // Crash point 1 (fixture unsettled send before settle).
     unwrapOk(
       await owner.session.command('send', {
         sessionId,
@@ -344,7 +295,7 @@ async function runBoot1(ctx, mods, env) {
       'boot1 unsettled send',
     )
 
-    // 4. Crash point 2 (`after-outbox-transport-accept`): durable wake enters IN_DOUBT.
+    // Crash point 2 (fixture transport drop after external accept -> IN_DOUBT).
     let deliverHit = false
     msgReg.register('wakeupPolicy', {
       id: 'e05-immediate',
@@ -378,18 +329,14 @@ async function runBoot1(ctx, mods, env) {
     )
     await waitForCondition(() => deliverHit, 'boot1 transport deliver hit', 15_000)
     await waitForCondition(
-      async () => {
-        const d = unwrapOk(
-          await owner.messaging.query('delivery', { deliveryId: sentMsg.deliveryId }),
-          'boot1 delivery check',
-        )
-        return d.state === 'IN_DOUBT'
-      },
+      async () =>
+        unwrapOk(await owner.messaging.query('delivery', { deliveryId: sentMsg.deliveryId }), 'boot1 delivery').state ===
+        'IN_DOUBT',
       'boot1 delivery IN_DOUBT',
       15_000,
     )
 
-    // 5. Durable Task persisted in `@conductable/coordination` SQLite.
+    // Durable Task persisted in `@conductable/coordination` SQLite.
     const createdTask = unwrapOk(
       await owner.coordination.command('createTask', {
         requestId: 'e05-task-create-1',
@@ -397,18 +344,13 @@ async function runBoot1(ctx, mods, env) {
         title: 'E05 Durable Task',
         goal: 'Verify task durability across real DSH host restart',
         mode: 'exclusive',
-        completionCriteria: {
-          summary: 'Task survives Boot 1 -> Boot 2 restart intact',
-          requiresReviewer: false,
-        },
+        completionCriteria: { summary: 'Task survives Boot 1 -> Boot 2 restart intact', requiresReviewer: false },
       }),
       'boot1 createTask',
     )
-
     const taskId = createdTask.data.id
 
-    // 6. Crash point 3 (`pending-native-approval-dsh`): trigger real DSH native approval via live model,
-    //    bind durable DecisionV1 in SQLite, and terminate Boot 1 while pending.
+    // Crash point 3 (live model triggers DSH native approval -> durable DecisionV1 in SQLite).
     unwrapOk(
       await owner.session.command('send', {
         sessionId,
@@ -420,7 +362,6 @@ async function runBoot1(ctx, mods, env) {
     )
     await waitForCondition(() => openedApproval !== null, 'boot1 DSH request.opened', 90_000, 100)
 
-    const expiresAt = new Date(Date.now() + 300_000).toISOString()
     const createdDecision = unwrapOk(
       await owner.coordination.command('requestDecision', {
         requestId: 'e05-decision-create-1',
@@ -430,24 +371,30 @@ async function runBoot1(ctx, mods, env) {
         sessionGeneration: openedApproval.generation,
         scopeId: 'personal',
         domain: 'recovery',
-        expiresAt,
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
         taskId,
       }),
       'boot1 requestDecision',
     )
 
+    const boot1Generation = readPersistedProviderGeneration(join(dbDir, 'session.sqlite'), 'dsh:e05-live')
     const st = readState(statePath)
-    st.modelId = model.id
-    st.sessionId = sessionId
-    st.sessionRef = openedApproval.sessionRef
-    st.deliveryId = sentMsg.deliveryId
-    st.taskId = taskId
-    st.decisionId = createdDecision.decision.id
-    st.pendingApproval = {
-      nativeRequestId: openedApproval.nativeRequestId,
-      actionDigest: openedApproval.actionDigest,
-      generation: openedApproval.generation,
-    }
+    Object.assign(st, {
+      modelId: model.id,
+      sessionId,
+      sessionRef: openedApproval.sessionRef,
+      deliveryId: sentMsg.deliveryId,
+      messageId: sentMsg.messageId,
+      bindingEpochBefore,
+      boot1Generation,
+      taskId,
+      decisionId: createdDecision.decision.id,
+      pendingApproval: {
+        nativeRequestId: openedApproval.nativeRequestId,
+        actionDigest: openedApproval.actionDigest,
+        generation: openedApproval.generation,
+      },
+    })
     writeState(statePath, st)
     disposeSub()
 
@@ -457,8 +404,8 @@ async function runBoot1(ctx, mods, env) {
       deliveryId: sentMsg.deliveryId,
       taskId,
       decisionId: createdDecision.decision.id,
-      nativeRequestId: openedApproval.nativeRequestId,
       generation: openedApproval.generation,
+      bindingEpochBefore,
       dshGatedSideEffects: st.dshGatedSideEffects,
     })
   } finally {
@@ -471,12 +418,42 @@ async function runBoot2(ctx, mods, env) {
   registerE05Tools(ctx, statePath)
   const persisted = readState(statePath)
 
+  // Step 0: Read unsettled commandStatus BEFORE provider registration in a dedicated pre-reg check.
+  let preRegStack = null
+  const preRegFork = ctx.plugin({
+    name: 'conductable-e05-boot2-prereg',
+    apply(scopeCtx) {
+      scopeCtx.plugin(mods.sessionMod, { dbPath: join(dbDir, 'session.sqlite') })
+      scopeCtx.plugin({
+        name: 'conductable-e05-boot2-prereg-capture',
+        inject: ['conductableAccessV1'],
+        apply(inner) {
+          preRegStack = { access: inner.get('conductableAccessV1') }
+        },
+      })
+    },
+  })
+  let recoveredStateBeforeReg = 'unknown'
+  try {
+    await waitForCondition(() => preRegStack !== null, 'boot2 pre-reg mount')
+    const preOwner = unwrapOk(
+      await preRegStack.access.authenticate({ kind: 'localOwner', secret: preRegStack.access.getOwnerSecret() }),
+      'boot2 pre-reg auth',
+    )
+    recoveredStateBeforeReg = unwrapOk(
+      await preOwner.session.query('commandStatus', { requestId: 'e05-unsettled-send' }),
+      'boot2 commandStatus before provider registration',
+    ).state
+  } finally {
+    await preRegFork.dispose()
+  }
+
+  // Step 1: Full Boot 2 recovery stack with provider-dsh & messaging transport registered on boot.
   let stack = null
   let coordOwner = null
   let autoOwner = null
   let automationCallbackCount = 0
   let automationError = null
-  let automationPromise = null
   let boot2DeliverCalls = 0
   const reconciledIds = []
   let releaseDiscover = null
@@ -484,28 +461,13 @@ async function runBoot2(ctx, mods, env) {
     releaseDiscover = resolve
   })
 
-  const realDsh = mods.providerDsh.createDshRuntimeProvider(
-    mods.providerDsh.createCordisDshHostPort(ctx),
-    {
-      providerInstanceId: 'dsh:e05-live',
-      runtimeVersion: dshVersion,
-      defaultLlmProvider: 'deepseek-account',
-      defaultLlmModel: persisted.modelId,
-    },
-  )
-  const wrappedDshBase = wrapProviderForCrash(realDsh, statePath, false)
-  const wrappedDsh = new Proxy(wrappedDshBase, {
-    get(target, prop, receiver) {
-      if (prop === 'discover') {
-        return async () => {
-          await discoverGate
-          return target.discover()
-        }
-      }
-      const val = Reflect.get(target, prop, receiver)
-      return typeof val === 'function' ? val.bind(target) : val
-    },
+  const realDsh = mods.providerDsh.createDshRuntimeProvider(mods.providerDsh.createCordisDshHostPort(ctx), {
+    providerInstanceId: 'dsh:e05-live',
+    runtimeVersion: dshVersion,
+    defaultLlmProvider: 'deepseek-account',
+    defaultLlmModel: persisted.modelId,
   })
+  const wrappedDsh = wrapProviderForCrash(realDsh, statePath, false, discoverGate)
 
   const fork = ctx.plugin({
     name: 'conductable-e05-boot2-scope',
@@ -515,11 +477,10 @@ async function runBoot2(ctx, mods, env) {
         name: 'conductable-e05-boot2-owners',
         inject: ['conductableSessionV1', mods.apiSession.RECOVERY_GATE_SERVICE_KEY],
         apply(wireCtx) {
-          const sessionReg = wireCtx.get('conductableSessionV1')
           const reg = wireCtx.get('__conductableRecoveryGateReporterRegistry')
           coordOwner = reg.registerOwner('e05-boot2-coordination', ['outbox'])
           autoOwner = reg.registerOwner('e05-boot2-automation', ['automation'])
-          sessionReg.register('provider', {
+          wireCtx.get('conductableSessionV1').register('provider', {
             id: 'dsh:e05-live',
             apiRange: '^1.0.0',
             capabilities: realDsh.describe().supportedCapabilities,
@@ -538,10 +499,7 @@ async function runBoot2(ctx, mods, env) {
         name: 'conductable-e05-boot2-capture',
         inject: [
           'conductableAccessV1',
-          'conductableSessionV1',
-          'conductableOrganizationV1',
           'conductableMessagingV1',
-          'conductableCoordinationV1',
           mods.apiSession.RECOVERY_GATE_SERVICE_KEY,
         ],
         apply(inner) {
@@ -562,8 +520,6 @@ async function runBoot2(ctx, mods, env) {
           })
           stack = {
             access: inner.get('conductableAccessV1'),
-            sessionReg: inner.get('conductableSessionV1'),
-            msgReg,
             observer: inner.get(mods.apiSession.RECOVERY_GATE_SERVICE_KEY),
           }
         },
@@ -575,7 +531,7 @@ async function runBoot2(ctx, mods, env) {
     await waitForCondition(() => stack !== null, 'boot2 stack mount')
     const { access, observer } = stack
 
-    automationPromise = observer
+    const automationPromise = observer
       .waitFor('outbox')
       .then((stage5) => {
         if (stage5.status !== 'ready') return
@@ -592,35 +548,55 @@ async function runBoot2(ctx, mods, env) {
       'boot2 owner auth',
     )
 
-    // While Stage 4 (`discover()`) is still held:
-    // - Stage 2 (`identity-grants`) has completed -> verify org participants persisted.
-    // - Unsettled Boot 1 send is already recovered to `in-doubt`.
-    // - Boot 1 `IN_DOUBT` messaging delivery has NOT been resent (`boot2DeliverCalls === 0`).
+    // Stage 2: verify persisted participants, binding epoch, and re-authenticated recipient grant.
     await observer.waitFor('identity-grants')
     const participants = unwrapOk(await owner.organization.query('participants', {}), 'boot2 participants')
     const identityRecovered =
       participants.items.some((p) => p.id === 'p_e05_sender') &&
       participants.items.some((p) => p.id === 'p_e05_target')
 
-    const recoveredBeforeReg = unwrapOk(
-      await owner.session.query('commandStatus', { requestId: 'e05-unsettled-send' }),
-      'boot2 commandStatus before reconcile',
+    const activeBindings = unwrapOk(
+      await owner.organization.query('bindings', { participantId: 'p_e05_target', status: 'active' }),
+      'boot2 target bindings',
     )
+    const targetBinding = activeBindings.items.find((b) => b.endpointRef === 'dsh:e05-target') ?? null
+    const bindingEpochAfter = targetBinding?.epoch ?? null
+    const bindingEpochVerified = bindingEpochAfter === persisted.bindingEpochBefore
+
+    // Register test ingress to authenticate p_e05_target at its saved Boot 1 binding epoch.
+    const disposeIngress = access.register('ingress', {
+      id: E05_INGRESS_ID,
+      accepts: ['endpointBinding'],
+      async verify(cred) {
+        if (cred.kind === 'endpointBinding' && cred.token === 'tok-e05-target') {
+          return { endpointRef: 'dsh:e05-target', epoch: persisted.bindingEpochBefore }
+        }
+        return undefined
+      },
+    })
+    const targetAuth = await access.authenticate({
+      kind: 'endpointBinding',
+      ingressId: E05_INGRESS_ID,
+      token: 'tok-e05-target',
+    })
+    let grantVerified = false
+    if (targetAuth.ok) {
+      const inboxCheck = await targetAuth.value.messaging.query('inbox', { scopeId: 'personal' })
+      grantVerified = inboxCheck.ok
+    }
+
     const deliveryBeforeReconcile = unwrapOk(
       await owner.messaging.query('delivery', { deliveryId: persisted.deliveryId }),
       'boot2 delivery before reconcile',
     )
 
-    // Release Stage 4 (`discover()`) -> Stage 4 reconciles provider-dsh, then Stage 5 reconciles IN_DOUBT!
+    // Release Stage 4 (`discover()`) -> Stage 4 reconciles provider-dsh, then Stage 5 reconciles IN_DOUBT.
     releaseDiscover()
     await observer.waitFor('native-snapshot-reconcile')
 
-    const restoredSession = unwrapOk(
-      await owner.session.query('get', { sessionId: persisted.sessionId }),
-      'boot2 get session',
-    )
+    const restoredSession = unwrapOk(await owner.session.query('get', { sessionId: persisted.sessionId }), 'boot2 get session')
+    const boot2Generation = readPersistedProviderGeneration(join(dbDir, 'session.sqlite'), 'dsh:e05-live')
 
-    // Replay unsettled send: MUST return `in-doubt` with `replayed: true` and ZERO duplicate effects.
     const replayedSend = unwrapOk(
       await owner.session.command('send', {
         sessionId: persisted.sessionId,
@@ -630,7 +606,6 @@ async function runBoot2(ctx, mods, env) {
       'boot2 replay unsettled send',
     )
 
-    // Stale Boot 1 DSH native approval MUST be rejected (generation fenced, 0 gated side effects).
     const staleResolve = await owner.session.command('resolveRequest', {
       sessionId: persisted.sessionId,
       requestId: 'e05-stale-dsh-approval-replay',
@@ -639,76 +614,80 @@ async function runBoot2(ctx, mods, env) {
       generation: persisted.pendingApproval.generation,
       decision: { action: 'approve', reason: 'stale boot1 replay must be rejected' },
     })
-    const staleApprovalRejected = !staleResolve.ok
-    const staleApprovalErrorCode = staleResolve.ok ? null : staleResolve.error.code
 
-    // Recover persisted Task and Decision from `@conductable/coordination` SQLite.
-    const recoveredTask = unwrapOk(
-      await owner.coordination.query('getTask', { taskId: persisted.taskId }),
-      'boot2 getTask',
-    )
+    const recoveredTask = unwrapOk(await owner.coordination.query('getTask', { taskId: persisted.taskId }), 'boot2 getTask')
     const recoveredDecision = unwrapOk(
       await owner.coordination.query('getDecision', { decisionId: persisted.decisionId }),
       'boot2 getDecision',
     )
 
-    // Stage 5 (`outbox`): wait for the Boot 1 IN_DOUBT delivery to be reconciled once to `delivered`.
     await waitForCondition(
-      async () => {
-        const d = unwrapOk(
-          await owner.messaging.query('delivery', { deliveryId: persisted.deliveryId }),
-          'boot2 delivery reconciled check',
-        )
-        return d.state === 'delivered'
-      },
+      async () =>
+        unwrapOk(await owner.messaging.query('delivery', { deliveryId: persisted.deliveryId }), 'boot2 delivery').state ===
+        'delivered',
       'boot2 IN_DOUBT delivery reconciled',
       15_000,
     )
 
-    // While coordination Stage 5 owner is still held, automation MUST remain at 0.
+    // Verify restored recipient inbox contains the exact seeded message/delivery after reconcile.
+    let recipientInboxRecovered = false
+    if (targetAuth.ok) {
+      const targetInbox = await targetAuth.value.messaging.query('inbox', {})
+      if (targetInbox.ok) {
+        recipientInboxRecovered = targetInbox.value.items.some(
+          (entry) => entry.delivery.id === persisted.deliveryId && entry.message.id === persisted.messageId,
+        )
+      }
+    }
+    disposeIngress()
+
     const stage5BeforeCoordRelease = observer.snapshot().stages[4]?.status
     const automationBeforeStage6 = automationCallbackCount
 
-    // Release Stage 5 coordination owner -> Stage 6 automation fires exactly once.
     coordOwner.start('outbox')
     coordOwner.complete('outbox', 'ready')
     await automationPromise
     if (automationError) throw automationError
 
     const snapshot = observer.snapshot()
-    const observedOrder = snapshot.stages.map((s) => s.stage)
-    const strictOrder = mods.apiSession.hasStrictStageOrdering(snapshot)
     const finalState = readState(statePath)
 
     emit(tracePath, 'e05/boot2-summary', {
       modelId: persisted.modelId,
-      observedOrder,
-      strictOrder,
+      observedOrder: snapshot.stages.map((s) => s.stage),
+      strictOrder: mods.apiSession.hasStrictStageOrdering(snapshot),
       identityRecovered,
-      recoveredTaskId: recoveredTask.id,
+      bindingEpochBefore: persisted.bindingEpochBefore,
+      bindingEpochAfter,
+      bindingEpochVerified,
+      grantVerified,
       taskRecovered: recoveredTask.id === persisted.taskId && recoveredTask.title === 'E05 Durable Task',
-      recoveredDecisionId: recoveredDecision.id,
       decisionRecovered:
         recoveredDecision.id === persisted.decisionId &&
         recoveredDecision.nativeRequestId === persisted.pendingApproval.nativeRequestId,
-      recoveredStateBeforeReg: recoveredBeforeReg.state,
+      recoveredStateBeforeReg,
       restoredOwnership: restoredSession.ownership,
       pendingRequestsAfterRestart: restoredSession.pendingRequests.length,
+      boot1Generation: persisted.boot1Generation,
+      boot2Generation,
       replayedSendState: replayedSend.state,
       replayedSendFlag: replayedSend.replayed,
       dshSendEffects: finalState.dshSendEffects,
       dshGatedSideEffects: finalState.dshGatedSideEffects,
-      staleApprovalRejected,
-      staleApprovalErrorCode,
+      staleApprovalRejected: !staleResolve.ok,
+      staleApprovalErrorCode: staleResolve.ok ? null : staleResolve.error.code,
+      expectedDeliveryId: persisted.deliveryId,
       deliveryStateBeforeReconcile: deliveryBeforeReconcile.state,
       deliveryStateAfterReconcile: 'delivered',
       boot2DeliverCalls,
       msgDeliverEffects: finalState.msgDeliverEffects,
       reconciledIds,
+      recipientInboxRecovered,
       stage5BeforeCoordRelease,
       automationBeforeStage6,
       automationCallbackCount,
-      outboxBarrierVerified: stage5BeforeCoordRelease === 'running' && automationBeforeStage6 === 0 && automationCallbackCount === 1,
+      outboxBarrierVerified:
+        stage5BeforeCoordRelease === 'running' && automationBeforeStage6 === 0 && automationCallbackCount === 1,
     })
     emit(tracePath, 'probe/done', { ok: true })
   } finally {
@@ -730,18 +709,7 @@ export function apply(ctx) {
   const coordPath = process.env['CONDUCTABLE_COORD_MODULE']
   const providerDshPath = process.env['CONDUCTABLE_PROVIDER_DSH_MODULE']
 
-  if (
-    !phase ||
-    !tracePath ||
-    !statePath ||
-    !dbDir ||
-    !apiSessionPath ||
-    !sessionPath ||
-    !orgPath ||
-    !msgPath ||
-    !coordPath ||
-    !providerDshPath
-  ) {
+  if (!phase || !tracePath || !statePath || !dbDir || !apiSessionPath || !sessionPath || !orgPath || !msgPath || !coordPath || !providerDshPath) {
     return
   }
 
@@ -756,13 +724,9 @@ export function apply(ctx) {
         providerDsh: await import(pathToFileURL(providerDshPath).href),
       }
       const env = { tracePath, statePath, dbDir, dshVersion }
-      if (phase === 'boot1') {
-        await runBoot1(ctx, mods, env)
-      } else if (phase === 'boot2') {
-        await runBoot2(ctx, mods, env)
-      } else {
-        throw new Error(`Unknown CONDUCTABLE_E05_PHASE: ${phase}`)
-      }
+      if (phase === 'boot1') await runBoot1(ctx, mods, env)
+      else if (phase === 'boot2') await runBoot2(ctx, mods, env)
+      else throw new Error(`Unknown CONDUCTABLE_E05_PHASE: ${phase}`)
     } catch (err) {
       emit(tracePath, 'probe/error', {
         message: err instanceof Error ? err.message : JSON.stringify(err),
