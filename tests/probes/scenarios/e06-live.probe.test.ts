@@ -140,6 +140,52 @@ describe('Wave-2 live-tier E06 scenario probe (DSH-only, mode=real)', () => {
       if (prevKeep === undefined) delete process.env['KEEP_DSH_TMP']
       else process.env['KEEP_DSH_TMP'] = prevKeep
     }
+
+    // 5. Two-path CLI binding control: when runLiveE06({ env }) supplies DSH_CLI=A while
+    //    ambient process.env.DSH_CLI=B, the host MUST boot A (never B).
+    const stubACalled = join(scratch, 'stub-a-boot.marker')
+    const stubBCalled = join(scratch, 'stub-b-called.marker')
+    const stubA = join(scratch, 'stub-dsh-a.sh')
+    const stubB = join(scratch, 'stub-dsh-b.sh')
+    writeFileSync(
+      stubA,
+      [
+        '#!/bin/sh',
+        'if [ "$1" = "--version" ]; then echo "0.4.1-alpha.1"; exit 0; fi',
+        `echo "$@" >> ${JSON.stringify(stubACalled)}`,
+        'exit 1',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    writeFileSync(
+      stubB,
+      [
+        '#!/bin/sh',
+        `echo "$@" >> ${JSON.stringify(stubBCalled)}`,
+        'echo "9.9.9"',
+        'exit 1',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    chmodSync(stubA, 0o755)
+    chmodSync(stubB, 0o755)
+    const prevAmbientCli = process.env['DSH_CLI']
+    process.env['DSH_CLI'] = stubB
+    try {
+      await expect(
+        runLiveE06({
+          env: { CONDUCTABLE_TEST_DSH_HOME: fakeSource, DSH_CLI: stubA },
+          evidenceRoot,
+        }),
+      ).rejects.toThrow()
+      expect(existsSync(stubACalled)).toBe(true)
+      expect(existsSync(stubBCalled)).toBe(false)
+    } finally {
+      if (prevAmbientCli === undefined) delete process.env['DSH_CLI']
+      else process.env['DSH_CLI'] = prevAmbientCli
+    }
   })
 
   it('E06 (mode=real, DSH-only): verifies personal zero-setup, team template lifecycle, config retention across restart, live DSH turn, and packed third-party tarballs', async (ctx) => {

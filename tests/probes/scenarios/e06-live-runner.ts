@@ -180,7 +180,11 @@ export async function runLiveE06(options: LiveE06RunOptions = {}): Promise<LiveE
 
   let host: IsolatedDshHost | null = null
   try {
-    host = await createIsolatedDshHost({ prefix: 'e06-live-dsh', profile: 'web' })
+    host = await createIsolatedDshHost({
+      prefix: 'e06-live-dsh',
+      profile: 'web',
+      cliPath: preflight.cliPath,
+    })
     copyDshCredentialsReadOnly(preflight.dshHome, host.homeDir, sourceEnv)
 
     // Pack @conductable/api-v1 + all three third-party examples into real tarballs and extract
