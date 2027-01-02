@@ -209,10 +209,19 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
     hosts.push(gatesHost)
     const { summary: startupGates, events: gatesEvents } = await runStartupGatesSuite(gatesHost)
 
-    // ADR-0012 §4 items 4 & 6: real production Stage 2 failure (stage2SimulatedReporterFailure === false)
-    // and real corrupt-coordination-DB Stage 1 failure now pass, allowing aggregate REC-01 PASS.
-    expect(resolveRec01AggregateStatus({ stage2SimulatedReporterFailure: true })).toBe('NOT_VERIFIED')
-    expect(resolveRec01AggregateStatus({ stage2SimulatedReporterFailure: false })).toBe('PASS')
+    // ADR-0012 §§3–4: resolveRec01AggregateStatus requires affirmative evidence (missing/simulated
+    // evidence returns NOT_VERIFIED; complete real Stage 1/2 failure + healthy positive control yields PASS).
+    expect(resolveRec01AggregateStatus({})).toBe('NOT_VERIFIED')
+    expect(resolveRec01AggregateStatus({ ...startupGates.failClosed, stage2SimulatedReporterFailure: true })).toBe(
+      'NOT_VERIFIED',
+    )
+    expect(resolveRec01AggregateStatus({ ...startupGates.failClosed, stage2EndpointAuthCode: 'OK' })).toBe(
+      'NOT_VERIFIED',
+    )
+    expect(resolveRec01AggregateStatus({ ...startupGates.failClosed, corruptCoordDelivered: 1 })).toBe('NOT_VERIFIED')
+    expect(resolveRec01AggregateStatus({ ...startupGates.failClosed, healthyPreSeededDelivered: 0 })).toBe(
+      'NOT_VERIFIED',
+    )
     const rec01Status = resolveRec01AggregateStatus(startupGates.failClosed)
     expect(rec01Status).toBe('PASS')
 

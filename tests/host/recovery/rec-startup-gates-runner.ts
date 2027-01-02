@@ -23,10 +23,28 @@ export interface StartupGatesSummary {
 export function resolveRec01AggregateStatus(
   failClosed: Readonly<Record<string, unknown>>,
 ): 'PASS' | 'NOT_VERIFIED' {
-  // ADR-0012 §4 items 4 & 6 require an independent production Stage 2 authority-load failure
-  // after Stage 1 succeeds. While Case C relies on a simulated Stage 2 reporter failure,
-  // aggregate REC-01 stays honestly NOT_VERIFIED.
-  return failClosed['stage2SimulatedReporterFailure'] === true ? 'NOT_VERIFIED' : 'PASS'
+  // ADR-0012 §§3–4 require affirmative evidence that:
+  // - production Stage 2 authority-load failure (not simulated) fails Stage 2 closed with
+  //   endpoint auth returning UNAVAILABLE and a pre-seeded due wake undelivered (`accepted`),
+  // - real corrupt coordination DB fails Stage 1 closed with the pre-seeded due wake undelivered,
+  // - the same pre-seeded due wake drains once on a healthy boot.
+  const ok =
+    failClosed['stage2SimulatedReporterFailure'] === false &&
+    failClosed['stage1ReadyBeforeStage2Fail'] === true &&
+    failClosed['stage2FailedStatus'] === 'failed' &&
+    failClosed['stage2FailedDownstreamPending'] === true &&
+    failClosed['stage2EndpointAuthCode'] === 'UNAVAILABLE' &&
+    failClosed['stage2FailedWakeState'] === 'accepted' &&
+    failClosed['deliveredAfterStage2Fail'] === 0 &&
+    failClosed['conductorSubscribesAfterStage2Fail'] === 0 &&
+    failClosed['corruptCoordStage1Status'] === 'failed' &&
+    failClosed['corruptCoordDownstreamPending'] === true &&
+    failClosed['corruptCoordWakeState'] === 'accepted' &&
+    failClosed['corruptCoordDelivered'] === 0 &&
+    failClosed['corruptCoordConductorSubscribes'] === 0 &&
+    failClosed['healthyPreSeededDelivered'] === 1 &&
+    failClosed['healthyPreSeededWakeState'] === 'delivered'
+  return ok ? 'PASS' : 'NOT_VERIFIED'
 }
 
 export async function runStartupGatesSuite(host: IsolatedDshHost): Promise<{
@@ -134,13 +152,17 @@ export async function runStartupGatesSuite(host: IsolatedDshHost): Promise<{
   expect(summary.failClosed['stage1ReadyBeforeStage2Fail']).toBe(true)
   expect(summary.failClosed['stage2FailedStatus']).toBe('failed')
   expect(summary.failClosed['stage2FailedDownstreamPending']).toBe(true)
+  expect(summary.failClosed['stage2EndpointAuthCode']).toBe('UNAVAILABLE')
   expect(summary.failClosed['stage2FailedWakeState']).toBe('accepted')
   expect(summary.failClosed['deliveredAfterStage2Fail']).toBe(0)
   expect(summary.failClosed['conductorSubscribesAfterStage2Fail']).toBe(0)
   expect(summary.failClosed['corruptCoordStage1Status']).toBe('failed')
   expect(summary.failClosed['corruptCoordDownstreamPending']).toBe(true)
+  expect(summary.failClosed['corruptCoordWakeState']).toBe('accepted')
   expect(summary.failClosed['corruptCoordDelivered']).toBe(0)
   expect(summary.failClosed['corruptCoordConductorSubscribes']).toBe(0)
+  expect(summary.failClosed['healthyPreSeededDelivered']).toBe(1)
+  expect(summary.failClosed['healthyPreSeededWakeState']).toBe('delivered')
 
   return { summary, events }
 }
