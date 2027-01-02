@@ -50,6 +50,8 @@ import {
   assertStrictBridgeApplied,
   createFakeChannelTransport,
   driveNestedConductorEscalation,
+  extractClaudeObservedModel,
+  extractCodexModelFromTraces,
   parseHumanChannelDelivery,
   resolveWithCorrelatedSettlement,
 } from './e04-composed-real-escalation.js'
@@ -105,6 +107,25 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     const pre = preflightE04RealHomes({ ANTHROPIC_API_KEY: 'ambient-override-forbidden' })
     expect(pre.ok).toBe(false)
     if (!pre.ok) expect(pre.reasons.some((r) => r.includes('ANTHROPIC_API_KEY'))).toBe(true)
+
+    // Empty Codex home with valid DSH + Claude homes must fail BEFORE invoking any CLI (versions.dsh === null).
+    const emptyCodexParent = mkdtempSync(join(TMP_ROOT, 'e04-empty-codex-'))
+    scratchDirs.push(emptyCodexParent)
+    const dshDir = join(emptyCodexParent, 'dsh')
+    const codexDir = join(emptyCodexParent, 'codex-empty')
+    const claudeDir = join(emptyCodexParent, 'claude')
+    mkdirSync(dshDir, { recursive: true })
+    mkdirSync(codexDir, { recursive: true })
+    mkdirSync(claudeDir, { recursive: true })
+    writeFileSync(join(dshDir, '.credentials.yaml'), 'deepseek:\n  token: synthetic\n', 'utf8')
+    writeFileSync(join(claudeDir, 'settings.json'), '{"apiKeyHelper":"echo synthetic"}\n', 'utf8')
+    const preEmptyCodex = preflightE04RealHomes({
+      CONDUCTABLE_TEST_DSH_HOME: dshDir,
+      CONDUCTABLE_TEST_CODEX_HOME: codexDir,
+      CONDUCTABLE_TEST_CLAUDE_HOME: claudeDir,
+    })
+    expect(preEmptyCodex.ok).toBe(false)
+    expect(preEmptyCodex.versions['dsh']).toBeNull()
   })
 
   it('clones Codex auth into 0700/0600 disposable dir, rejects equal-or-inside and symlinks, and cleans up on throw', async () => {
@@ -198,6 +219,12 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
 
     let disposer: (() => void) | undefined
     const followups: string[] = []
+    let registeredTool: {
+      name: string
+      output?: { schema?: unknown; render?: unknown }
+      execute(args: Record<string, unknown>, exec: Record<string, unknown>): Promise<Record<string, unknown>>
+    } | null = null
+    let approvalHandler: ((req: Record<string, unknown>, next: () => unknown) => Promise<string> | undefined) | null = null
     try {
       const liveAgent = {
         id: 'dsh-native-1',
@@ -217,7 +244,19 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         dispose: () => undefined,
       }
       const fakeCtx = {
-        tools: { register: () => undefined },
+        tools: {
+          register: (def: {
+            name: string
+            output?: { schema?: unknown; render?: unknown }
+            execute(args: Record<string, unknown>, exec: Record<string, unknown>): Promise<Record<string, unknown>>
+          }) => {
+            // Mirror pinned DSH 0.4.1-alpha.1 assertToolDefinition: output.schema and output.render are mandatory.
+            if (!def.output || typeof def.output.schema !== 'object' || typeof def.output.render !== 'function') {
+              throw new TypeError(`Tool "${def.name}" requires output.schema and output.render`)
+            }
+            registeredTool = def
+          },
+        },
         agents: {
           create: async () => ({ agent: liveAgent, dispose: () => undefined }),
           resume: async () => ({ agent: liveAgent, dispose: () => undefined }),
@@ -227,8 +266,13 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         },
         llm: { listModels: async () => [] },
         approval: {
-          onRequest: () => () => undefined,
-          addMiddleware: () => () => undefined,
+          request: async (req: Record<string, unknown>) => {
+            if (approvalHandler) {
+              const res = approvalHandler(req, () => 'deny')
+              if (res !== undefined) return await res
+            }
+            return 'deny'
+          },
         },
         sessionPersistence: {
           list: async () => [],
@@ -241,8 +285,11 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
           on: () => () => undefined,
         },
         parallel: async () => [],
-        on: (ev: string, fn: () => void) => {
-          if (ev === 'dispose') disposer = fn
+        on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+          if (ev === 'dispose') disposer = fn as () => void
+          if (ev === 'approval/request') {
+            approvalHandler = fn as (req: Record<string, unknown>, next: () => unknown) => Promise<string> | undefined
+          }
           return () => undefined
         },
       }
@@ -255,10 +302,13 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         ok: boolean
         port: number
         sessionRef?: { nativeId: string }
+        observedModelId?: string | null
         error?: string
       }
       expect(ready.ok, `DSH driver boot error: ${ready.error ?? ''}`).toBe(true)
       expect(ready.sessionRef?.nativeId).toBe('dsh-native-1')
+      expect(ready.observedModelId).toBe('deepseek-reasoner')
+      expect(registeredTool).not.toBeNull()
 
       // /send with `content` succeeds; /resolve with unknown nativeRequestId returns HTTP 409 (rejected).
       const sendRes = await fetch(`http://127.0.0.1:${ready.port}/send`, {
@@ -279,6 +329,27 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         }),
       })
       expect(resolveRes.status).toBe(409)
+
+      // Gated tool invocation: zero effects while approval is pending, increments only after allow.
+      let resolveManualApproval!: (v: string) => void
+      approvalHandler = () => new Promise<string>((r) => { resolveManualApproval = r })
+      const toolPromise = registeredTool!.execute({ marker: 'm1' }, { agent: liveAgent, callId: 'call-1' })
+      await new Promise((r) => setTimeout(r, 20))
+      const snapBefore = (await (
+        await fetch(`http://127.0.0.1:${ready.port}/snapshot`, {
+          headers: { authorization: 'Bearer test-tok' },
+        })
+      ).json()) as { executed: number; observedModelId: string | null }
+      expect(snapBefore.executed).toBe(0)
+      expect(snapBefore.observedModelId).toBe('deepseek-reasoner')
+      resolveManualApproval('allow')
+      expect(await toolPromise).toEqual({ outcome: 'allow', marker: 'm1' })
+      const snapAfter = (await (
+        await fetch(`http://127.0.0.1:${ready.port}/snapshot`, {
+          headers: { authorization: 'Bearer test-tok' },
+        })
+      ).json()) as { executed: number }
+      expect(snapAfter.executed).toBe(1)
     } finally {
       disposer?.()
       if (prevReady === undefined) delete process.env['E04_DSH_READY_FILE']
@@ -469,6 +540,19 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
         },
       ),
     ).toThrow(/Unexpected human channel address/)
+
+    // 4. Positive & missing-model extraction controls (Codex traces + Claude history/events).
+    expect(
+      extractCodexModelFromTraces([
+        { dir: 'out', frame: { result: { model: 'ignored-outbound' } } },
+        { dir: 'in', frame: { result: { model: 'gpt-5.4' } } },
+      ]),
+    ).toBe('gpt-5.4')
+    expect(extractCodexModelFromTraces([{ dir: 'in', frame: { result: {} } }])).toBeNull()
+    expect(
+      extractClaudeObservedModel([{ metadata: { model: 'claude-haiku-4-5-20251001' } }], []),
+    ).toBe('claude-haiku-4-5-20251001')
+    expect(extractClaudeObservedModel([], [])).toBeNull()
   })
 
   it('writes artifacts/evidence/E04 cleanly (NOT_VERIFIED when D309 test homes are absent)', async () => {

@@ -376,3 +376,42 @@ export async function verifyPlainTextApprovalBlocked(params: {
   if (!afterPlain.ok) throw new Error(`getDecision after plain-text failed: ${afterPlain.error.code}`)
   return afterPlain.value.status === 'pending' && afterPlain.value.revision === 2 && params.getAppliedCount() === 0
 }
+
+/** Extracts the observed Codex model ID from incoming JSON-RPC `result.model` trace frames. */
+export function extractCodexModelFromTraces(
+  rawTraces: readonly { readonly dir?: string; readonly frame?: unknown }[],
+): string | null {
+  let observed: string | null = null
+  for (const entry of rawTraces) {
+    if (entry.dir !== 'in' || !entry.frame || typeof entry.frame !== 'object') continue
+    const result = (entry.frame as Record<string, unknown>)['result']
+    if (result && typeof result === 'object') {
+      const model = (result as Record<string, unknown>)['model']
+      if (typeof model === 'string' && model.trim().length > 0) {
+        observed = model.trim()
+      }
+    }
+  }
+  return observed
+}
+
+/** Extracts an observed Claude model ID from session history entries or runtime events (never fabricates). */
+export function extractClaudeObservedModel(
+  historyEntries: readonly { readonly metadata?: Readonly<Record<string, unknown>> }[],
+  events: readonly RuntimeEventV1[],
+): string | null {
+  for (let i = historyEntries.length - 1; i >= 0; i -= 1) {
+    const meta = historyEntries[i]?.metadata
+    const m = meta?.['model']
+    if (typeof m === 'string' && m.trim().length > 0) return m.trim()
+  }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i] as unknown as Record<string, unknown> | undefined
+    const detail = ev?.['detail']
+    if (detail && typeof detail === 'object') {
+      const m = (detail as Record<string, unknown>)['model']
+      if (typeof m === 'string' && m.trim().length > 0) return m.trim()
+    }
+  }
+  return null
+}

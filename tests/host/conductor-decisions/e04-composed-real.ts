@@ -106,6 +106,8 @@ import {
   assertStrictBridgeApplied,
   createFakeChannelTransport,
   driveNestedConductorEscalation,
+  extractClaudeObservedModel,
+  extractCodexModelFromTraces,
   resolveWithCorrelatedSettlement,
   verifyPlainTextApprovalBlocked,
 } from './e04-composed-real-escalation.js'
@@ -728,8 +730,7 @@ export async function runRealComposedE04(
       'approve codex',
     ).decision
     assertStrictBridgeApplied(await codexBridge.applyDecision(codexApproved), 'apply codex')
-    const codexSnap = await codexCreated.provider.snapshot(codexSessRef)
-    const codexObservedModel = extractObservedModelId((codexSnap as { model?: unknown }).model)
+    const codexObservedModel = extractCodexModelFromTraces(codexCreated.rawTraces)
     if (codexObservedModel) models.push({ provider: 'codex', modelId: codexObservedModel, kind: 'real' })
     pushTrace('e04-real/codex-passed', { decisionId: codexDecId, codexAppliedCount, codexObservedModel })
     codexBridge.dispose()
@@ -880,6 +881,10 @@ export async function runRealComposedE04(
       permissionMode: 'default',
     })
     let claudeAppliedCount = 0
+    const claudeEvents: RuntimeEventV1[] = []
+    const unsubClaudeEvents = claudeProvider.subscribe((ev) => {
+      claudeEvents.push(ev)
+    })
     const claudeSessionPort: ClaudeDecisionSessionPort = {
       subscribe: (listener) => claudeProvider!.subscribe(listener),
       resolveRequest: async (input) => {
@@ -937,8 +942,9 @@ export async function runRealComposedE04(
     await waitForClaudeIdle(claudeProvider, claudeSessRef)
     const claudeFileMatches =
       existsSync(targetFile) && readFileSync(targetFile, 'utf8').trim() === expectedClaudeContent
-    const claudeSnap = await claudeProvider.snapshot(claudeSessRef)
-    const claudeObservedModel = extractObservedModelId((claudeSnap as { model?: unknown }).model)
+    const claudeHistory = await claudeProvider.history(claudeSessRef, { limit: 50 })
+    const claudeObservedModel = extractClaudeObservedModel(claudeHistory.items, claudeEvents)
+    unsubClaudeEvents()
     if (claudeObservedModel) models.push({ provider: 'claude', modelId: claudeObservedModel, kind: 'real' })
     pushTrace('e04-real/claude-passed', {
       decisionId: claudeDecId,

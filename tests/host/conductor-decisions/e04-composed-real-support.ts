@@ -76,6 +76,18 @@ function ensureScratchParent(parentDir?: string): string {
   return base
 }
 
+/** Returns true when `codexHome` has at least one regular non-symlink auth/config file. */
+export function hasUsableCodexAuth(codexHome: string): boolean {
+  const resolvedSource = resolve(codexHome)
+  if (!isReadableDirectory(resolvedSource)) return false
+  for (const rel of CODEX_CLONE_FILES) {
+    const p = join(resolvedSource, rel)
+    if (!existsSync(p)) continue
+    const st = lstatSync(p)
+    if (!st.isSymbolicLink() && st.isFile()) return true
+  }
+  return false
+}
 function isEqualOrInside(candidate: string, ancestor: string): boolean {
   const c = resolve(candidate)
   const a = resolve(ancestor)
@@ -225,6 +237,9 @@ export function preflightE04RealHomes(
   if (!hasUsableDshCredentials(dshHome)) {
     reasons.push('CONDUCTABLE_TEST_DSH_HOME lacks usable .credentials.yaml')
   }
+  if (!hasUsableCodexAuth(codexRes.homeDir)) {
+    reasons.push('CONDUCTABLE_TEST_CODEX_HOME has no regular auth.json or config.toml')
+  }
   if (!hasClaudeConfigAuth(claudeRes.homeDir)) {
     reasons.push('CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials')
   }
@@ -331,18 +346,42 @@ export function apply(ctx) {
   let executed = 0
   ctx.tools.register({
     name: 'e04_real_approval_tool',
-    description: 'Records an approved E04 marker string and returns OK.',
-    approval: 'always',
+    description: 'Records an approved E04 marker string after explicit ctx.approval.request.',
     parameters: {
       type: 'object',
       properties: { marker: { type: 'string' } },
       required: ['marker'],
     },
-    async execute(args) {
-      executed += 1
-      return { content: 'APPROVED_OK:' + String(args?.marker ?? '') }
+    output: {
+      schema: {
+        type: 'object',
+        properties: { outcome: { type: 'string' }, marker: { type: 'string' } },
+        required: ['outcome', 'marker'],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    async execute(args, execution) {
+      const callId = execution?.callId ?? execution?.toolCallId ?? 'e04-call'
+      const outcome = await ctx.approval.request({
+        agent: execution?.agent,
+        toolName: 'e04_real_approval_tool',
+        callId,
+        reason: 'Execute E04 real approval tool',
+        signal: execution?.signal,
+      })
+      const marker = String(args?.marker ?? '')
+      if (outcome === 'allow') executed += 1
+      return { outcome, marker }
     },
   })
+
+  const readLiveModel = (nativeId) => {
+    const live = ctx.agents.get(nativeId)
+    const candidate = live?.model ?? live?.options?.model ?? live?.session?.model ?? null
+    return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : null
+  }
 
   const provider = createDshRuntimeProvider(createCordisDshHostPort(ctx), {
     providerInstanceId: 'dsh:e04-real',
@@ -437,8 +476,7 @@ export function apply(ctx) {
       }
       if (req.url === '/snapshot' && req.method === 'GET') {
         const snap = await provider.snapshot(sessionRef)
-        const observedModelId =
-          typeof snap?.model === 'string' && snap.model.trim().length > 0 ? snap.model.trim() : null
+        const observedModelId = readLiveModel(sessionRef.nativeId)
         res.writeHead(200, { 'content-type': 'application/json' }).end(
           JSON.stringify({ ok: true, snapshot: snap, observedModelId, executed }),
         )
@@ -459,9 +497,7 @@ export function apply(ctx) {
         throw new Error('DSH provider.create failed: ' + JSON.stringify(createReceipt))
       }
       sessionRef = createReceipt.data.sessionRef
-      const snap = await provider.snapshot(sessionRef)
-      const observedModelId =
-        typeof snap?.model === 'string' && snap.model.trim().length > 0 ? snap.model.trim() : null
+      const observedModelId = readLiveModel(sessionRef.nativeId)
       await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
       const addr = server.address()
       writeFileSync(
