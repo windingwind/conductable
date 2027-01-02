@@ -1,6 +1,7 @@
 {
   "baselineId": "m2-rc-fa88f94",
   "isRealFrozenRc": true,
+  "examplesRunnableInBaseline": false,
   "gitRef": "fa88f9448e93c3bdff168e284be0330be9e97a19",
   "gitDirty": false,
   "retainedArtifactsDir": "fixtures/legacy-plugins/m2-rc-fa88f94",
@@ -43,5 +44,5 @@
       "tarballSha256": "2abdefa147a7f350630671cacbae8c126a25d03b37737086b7f32e1d19b44a14"
     }
   ],
-  "notes": "Frozen M2 RC baseline packed from clean main merge commit fa88f9448e93c3bdff168e284be0330be9e97a19 (tree = integration/m2 6b70fd4, gitDirty=false). Retained artifacts live under fixtures/legacy-plugins/m2-rc-fa88f94/ (override with CONDUCTABLE_COMP01_FROZEN_DIR) and are verified with zero compilation."
+  "notes": "Frozen M2 RC baseline packed from clean main merge commit fa88f9448e93c3bdff168e284be0330be9e97a19 (tree = integration/m2 6b70fd4, gitDirty=false). Retained artifacts live under fixtures/legacy-plugins/m2-rc-fa88f94/ (override with CONDUCTABLE_COMP01_FROZEN_DIR) and are verified with zero compilation. At M2, examples/{provider,policy,custom-client} are W0 scaffolds (examplesRunnableInBaseline=false), so COMP-02 remains NOT_VERIFIED until a Wave-2 RC freezes runnable example tarballs."
 }

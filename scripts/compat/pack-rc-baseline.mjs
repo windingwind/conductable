@@ -57,6 +57,7 @@ function runPnpm(args, opts) {
  * @typedef {{
  *   baselineId: string,
  *   isRealFrozenRc: boolean,
+ *   examplesRunnableInBaseline?: boolean,
  *   gitRef: string,
  *   gitDirty?: boolean,
  *   retainedArtifactsDir?: string | null,
@@ -111,6 +112,11 @@ export function validateComp01Baseline(parsed, sourceLabel = 'comp01-baseline') 
     throw new Error(`COMP-01 baseline missing non-empty array "expectedExports": ${sourceLabel}`)
   }
   if (obj.isRealFrozenRc) {
+    if (obj.gitDirty !== false) {
+      throw new Error(
+        `COMP-01 baseline with isRealFrozenRc=true requires clean provenance (gitDirty: false): ${sourceLabel}`,
+      )
+    }
     for (const pinField of ['pinnedTarballSha256', 'pinnedConsumerSha256']) {
       if (typeof obj[pinField] !== 'string' || !SHA256_HEX_RE.test(obj[pinField])) {
         throw new Error(
@@ -337,6 +343,7 @@ export function packBaselineFromGitRef(opts) {
     baselineId: opts.baselineId ?? `git-${resolvedCommit.slice(0, 7)}`,
     gitRef: opts.gitRef,
     resolvedCommit,
+    gitDirty: false,
     packageName,
     packageVersion: pkgJson.version,
     contractReportSha256,
@@ -455,6 +462,18 @@ export function verifyFrozenBaselineArtifacts(opts) {
   }
 
   const manifest = verifyBaselineManifest(manifestPath, baseDir)
+  if (baseline.isRealFrozenRc) {
+    if (manifest.gitDirty !== false) {
+      throw new Error(
+        `Frozen baseline manifest requires clean provenance (gitDirty: false), got ${String(manifest.gitDirty)}`,
+      )
+    }
+    if (manifest.resolvedCommit !== baseline.gitRef) {
+      throw new Error(
+        `Frozen baseline resolvedCommit mismatch: expected ${baseline.gitRef}, got ${String(manifest.resolvedCommit)}`,
+      )
+    }
+  }
   if (manifest.packageName !== baseline.packageName) {
     throw new Error(
       `Frozen baseline package name mismatch: expected ${baseline.packageName}, got ${manifest.packageName}`,
