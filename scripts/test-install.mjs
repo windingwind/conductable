@@ -667,6 +667,8 @@ async function main() {
     const migrationReopenCheck = verifyMessagingMigrationIdempotentReopen({
       messagingDbPath,
       knownBackups: migrationCheck.allBackups,
+      expectedBackupFile: migrationCheck.backupFile,
+      expectedBackupSha256: migrationCheck.backupSha256,
       workDir,
     })
     if (!migrationReopenCheck.ok) {

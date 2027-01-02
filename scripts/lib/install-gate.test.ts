@@ -935,9 +935,13 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
     expect(badTaskMode.ok).toBe(false)
     expect(badTaskMode.taskFound).toBe(false)
 
-    const badTaskCriteria = await runOverlay('bad-task-criteria', { taskSummary: 'Changed', taskRequiresReviewer: true })
-    expect(badTaskCriteria.ok).toBe(false)
-    expect(badTaskCriteria.taskFound).toBe(false)
+    const badTaskSummary = await runOverlay('bad-task-summary', { taskSummary: 'Changed' })
+    expect(badTaskSummary.ok).toBe(false)
+    expect(badTaskSummary.taskFound).toBe(false)
+
+    const badTaskReviewer = await runOverlay('bad-task-reviewer', { taskRequiresReviewer: true })
+    expect(badTaskReviewer.ok).toBe(false)
+    expect(badTaskReviewer.taskFound).toBe(false)
 
     const badDecision = await runOverlay('bad-decision', { decisionDigest: 'sha256:tampered' })
     expect(badDecision.ok).toBe(false)
@@ -958,11 +962,14 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
     mkdirSync(dbDir, { recursive: true })
     const dbPath = join(dbDir, 'messaging.sqlite')
 
-    // Create a realistic v4-shaped messaging DB with all v3/v4 tables and seeded message row
+    // Create a realistic v4-shaped messaging DB with all 7 application tables and seeded message row
     const db = new DatabaseSync(dbPath)
     db.exec(`
       CREATE TABLE messages (id TEXT PRIMARY KEY, from_id TEXT NOT NULL, from_binding_epoch INTEGER NOT NULL, content_json TEXT NOT NULL);
       CREATE TABLE deliveries (id TEXT PRIMARY KEY, wake_requested INTEGER NOT NULL DEFAULT 0, wake_batch_id TEXT);
+      CREATE TABLE delivery_endpoints_sent (delivery_id TEXT NOT NULL, endpoint_ref TEXT NOT NULL);
+      CREATE TABLE outbox (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE idempotency_keys (key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL);
       CREATE TABLE wakeup_events (id TEXT PRIMARY KEY, batch_id TEXT);
       CREATE TABLE inbox_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, delivery_id TEXT NOT NULL);
       CREATE UNIQUE INDEX idx_wakeup_batch_id ON wakeup_events(batch_id) WHERE batch_id IS NOT NULL;
@@ -1024,10 +1031,25 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       }),
     ).toMatchObject({ ok: false, reason: 'invalid-backup', backupContainsSeededMessage: false })
 
-    // Restore faithful v3 backup payload and verify positive PASS
-    const fixBakDb = new DatabaseSync(bakPath)
-    fixBakDb.exec("UPDATE messages SET content_json = '[{\"kind\":\"text\",\"text\":\"install-01 durable across upgrade\"}]' WHERE id = 'm-seed-1';")
-    fixBakDb.close()
+    // Negative control 4: backup missing one of the 7 v3 tables (DROP TABLE outbox) rejected
+    const droppedTableBak = new DatabaseSync(bakPath)
+    droppedTableBak.exec('DROP TABLE outbox;')
+    droppedTableBak.close()
+    expect(
+      verifyMessagingMigrationAndBackup({
+        messagingDbPath: dbPath,
+        existingBackups: prep.existingBackups,
+        expectedMessageId: 'm-seed-1',
+        expectedBindingEpoch: 1,
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'invalid-backup', backupHasV3Tables: false })
+
+    // Restore faithful v3 backup with all 7 tables and payload, then verify positive PASS
+    const restoreOutboxDb = new DatabaseSync(bakPath)
+    restoreOutboxDb.exec('CREATE TABLE outbox (id TEXT PRIMARY KEY, payload TEXT NOT NULL);')
+    restoreOutboxDb.exec("UPDATE messages SET content_json = '[{\"kind\":\"text\",\"text\":\"install-01 durable across upgrade\"}]' WHERE id = 'm-seed-1';")
+    restoreOutboxDb.close()
     const verified = verifyMessagingMigrationAndBackup({
       messagingDbPath: dbPath,
       existingBackups: prep.existingBackups,
@@ -1044,24 +1066,58 @@ describe('ADR-0014 §3 install store probe overlay, report validation, and dataD
       backupHasV3Tables: true,
       backupContainsSeededMessage: true,
     })
+    expect(verified.backupSha256).toMatch(/^[0-9a-f]{64}$/)
 
-    // Idempotent reopen on migrated v4 DB: passes with no new backups, fails if a duplicate v3 backup appears
+    // Idempotent reopen on migrated v4 DB: passes with original backup intact & no new backups
     expect(
       verifyMessagingMigrationIdempotentReopen({
         messagingDbPath: dbPath,
         knownBackups: verified.allBackups!,
+        expectedBackupFile: verified.backupFile!,
+        expectedBackupSha256: verified.backupSha256!,
         workDir,
       }),
     ).toMatchObject({ ok: true, liveSchemaVersion: 4, extraBackups: [] })
 
-    writeFileSync(join(dbDir, 'messaging.sqlite.v3-dup.bak'), 'dup')
+    // Negative control: duplicate v3 backup created on reopen rejected
+    const dupBakPath = join(dbDir, 'messaging.sqlite.v3-dup.bak')
+    writeFileSync(dupBakPath, 'dup')
     expect(
       verifyMessagingMigrationIdempotentReopen({
         messagingDbPath: dbPath,
         knownBackups: verified.allBackups!,
+        expectedBackupFile: verified.backupFile!,
+        expectedBackupSha256: verified.backupSha256!,
         workDir,
       }),
     ).toMatchObject({ ok: false, reason: 'duplicate-backup-created' })
+    rmSync(dupBakPath, { force: true })
+
+    // Negative control: same-name backup replacement (altered SHA-256) rejected
+    const origBakBytes = readFileSync(bakPath)
+    writeFileSync(bakPath, 'tampered-replacement')
+    expect(
+      verifyMessagingMigrationIdempotentReopen({
+        messagingDbPath: dbPath,
+        knownBackups: verified.allBackups!,
+        expectedBackupFile: verified.backupFile!,
+        expectedBackupSha256: verified.backupSha256!,
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'backup-altered' })
+
+    // Negative control: deleted backup rejected
+    rmSync(bakPath, { force: true })
+    expect(
+      verifyMessagingMigrationIdempotentReopen({
+        messagingDbPath: dbPath,
+        knownBackups: verified.allBackups!,
+        expectedBackupFile: verified.backupFile!,
+        expectedBackupSha256: verified.backupSha256!,
+        workDir,
+      }),
+    ).toMatchObject({ ok: false, reason: 'backup-missing' })
+    writeFileSync(bakPath, origBakBytes)
   })
 
   it('checkpoints committed WAL-only SQLite rows before snapshot so restore never silently drops WAL data', () => {

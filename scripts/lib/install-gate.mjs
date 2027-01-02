@@ -822,11 +822,16 @@ export function verifyMessagingMigrationAndBackup(
         .all()
         .map((t) => t.name),
     )
-    backupHasV3Tables =
-      tables.has('messages') &&
-      tables.has('deliveries') &&
-      tables.has('wakeup_events') &&
-      tables.has('inbox_events')
+    const EXPECTED_V3_TABLES = [
+      'messages',
+      'deliveries',
+      'delivery_endpoints_sent',
+      'outbox',
+      'idempotency_keys',
+      'wakeup_events',
+      'inbox_events',
+    ]
+    backupHasV3Tables = EXPECTED_V3_TABLES.every((t) => tables.has(t))
     if (backupHasV3Tables) {
       const row = bakDb
         .prepare('SELECT id, from_id, from_binding_epoch, content_json FROM messages WHERE id = ?')
@@ -849,11 +854,13 @@ export function verifyMessagingMigrationAndBackup(
     bakDb.close()
   }
   const ok = backupIntegrityOk && backupSchemaVersion === 3 && backupHasV3Tables && backupContainsSeededMessage
+  const backupSha256 = sha256File(backupPath)
   return {
     ok,
     reason: ok ? 'ok' : 'invalid-backup',
     liveSchemaVersion,
     backupFile,
+    backupSha256,
     backupSchemaVersion,
     backupIntegrityOk,
     backupHasV3Tables,
@@ -863,12 +870,22 @@ export function verifyMessagingMigrationAndBackup(
 }
 
 /**
- * Verifies idempotent reopen of `messaging.sqlite` at schema v4: `user_version` remains 4 and no
- * duplicate `.v3-*.bak` backup was written on subsequent host boots (ADR-0014 §3).
- * @param {{ messagingDbPath: string, knownBackups: readonly string[], workDir?: string }} params
+ * Verifies idempotent reopen of `messaging.sqlite` at schema v4: `user_version` remains 4, the
+ * verified pre-migration backup remains present with identical SHA-256, and no duplicate
+ * `.v3-*.bak` backup was written on subsequent host boots (ADR-0014 §3).
+ * @param {{
+ *   messagingDbPath: string,
+ *   knownBackups: readonly string[],
+ *   expectedBackupFile: string,
+ *   expectedBackupSha256: string,
+ *   workDir?: string,
+ * }} params
  * @param {{ homeDir?: string }} [deps]
  */
-export function verifyMessagingMigrationIdempotentReopen({ messagingDbPath, knownBackups, workDir }, deps = {}) {
+export function verifyMessagingMigrationIdempotentReopen(
+  { messagingDbPath, knownBackups, expectedBackupFile, expectedBackupSha256, workDir },
+  deps = {},
+) {
   if (workDir) assertPathContainedIn(messagingDbPath, workDir, 'messaging.sqlite', deps)
   if (!existsSync(messagingDbPath)) {
     return { ok: false, reason: 'missing-live-db', liveSchemaVersion: null, extraBackups: [] }
@@ -882,6 +899,14 @@ export function verifyMessagingMigrationIdempotentReopen({ messagingDbPath, know
     liveDb.close()
   }
   const dbDir = dirname(messagingDbPath)
+  const expectedBackupPath = join(dbDir, expectedBackupFile)
+  if (workDir) assertPathContainedIn(expectedBackupPath, workDir, 'messaging-pre-migration-backup', deps)
+  if (!existsSync(expectedBackupPath)) {
+    return { ok: false, reason: 'backup-missing', liveSchemaVersion, extraBackups: [] }
+  }
+  if (sha256File(expectedBackupPath) !== expectedBackupSha256) {
+    return { ok: false, reason: 'backup-altered', liveSchemaVersion, extraBackups: [] }
+  }
   const known = new Set(knownBackups)
   const extraBackups = readdirSync(dbDir)
     .filter((f) => f.startsWith(`${basename(messagingDbPath)}.v3-`) && f.endsWith('.bak') && !known.has(f))
