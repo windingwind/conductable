@@ -24,6 +24,16 @@ export const UI_REMOTE_SUPPORTED_RANGE = '^1.0.0'
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const ALLOWED_COMMAND_KEYS = new Set(['action', 'reason', 'content', 'requestId'])
 const DECISION_RESOLVE_RE = /^\/decisions\/([^/]+)\/resolve$/
+const SAFE_PUBLIC_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+  INVALID: 'invalid remote command request',
+  FORBIDDEN: 'action forbidden for authenticated principal scope',
+  NOT_FOUND: 'requested resource not found',
+  CONFLICT: 'command conflicted with current resource state',
+  EXPIRED: 'requested resource has expired',
+  UNSUPPORTED: 'requested operation is unsupported',
+  UNAVAILABLE: 'remote surface is temporarily unavailable',
+  IN_DOUBT: 'remote command outcome is in doubt',
+}
 
 /** Authenticated human/client principal resolved from an ingress token. */
 export interface UiPrincipalRecord {
@@ -117,9 +127,10 @@ export interface UiRemoteSurfaceOptions {
   readonly authenticateToken: (authToken: string | null) => UiPrincipalRecord | null
   /** Produces a read-only UI projection snapshot for an authenticated principal. */
   readonly getProjection: (principal: UiPrincipalRecord) => UiProjectionSnapshotV1
-  /** Handles an authenticated decision resolution command. */
+  /** Handles an authenticated decision resolution command with full principal & scope. */
   readonly resolveDecision?: (input: {
     readonly decisionId: string
+    readonly principal: UiPrincipalRecord
     readonly principalId: string
     readonly action: 'approve' | 'deny' | 'answer'
     readonly reason?: string
@@ -171,7 +182,12 @@ export function createUiRemoteSurface(options: UiRemoteSurfaceOptions): UiRemote
         }),
       )
     }
-    const principal = options.authenticateToken(authToken)
+    let principal: UiPrincipalRecord | null
+    try {
+      principal = options.authenticateToken(authToken)
+    } catch {
+      return fail(conductableError('UNAVAILABLE', 'remote surface authentication handler failed'))
+    }
     if (!principal) {
       return fail(
         conductableError('FORBIDDEN', 'invalid authentication token', {
@@ -201,7 +217,20 @@ export function createUiRemoteSurface(options: UiRemoteSurfaceOptions): UiRemote
     async query<T = unknown>(path: string, authToken: string | null) {
       const auth = authenticate(authToken)
       if (!auth.ok) return auth
-      const projection = options.getProjection(auth.value)
+      if (
+        path !== '/ui/projection' &&
+        path !== '/sessions' &&
+        path !== '/organization' &&
+        path !== '/decisions'
+      ) {
+        return fail(conductableError('NOT_FOUND', 'unknown UI query path'))
+      }
+      let projection: UiProjectionSnapshotV1
+      try {
+        projection = options.getProjection(auth.value)
+      } catch {
+        return fail(conductableError('UNAVAILABLE', 'remote surface projection handler failed'))
+      }
       if (path === '/ui/projection') {
         return ok(projection as unknown as T)
       }
@@ -211,10 +240,7 @@ export function createUiRemoteSurface(options: UiRemoteSurfaceOptions): UiRemote
       if (path === '/organization') {
         return ok(projection.organization as unknown as T)
       }
-      if (path === '/decisions') {
-        return ok({ items: projection.decisions } as unknown as T)
-      }
-      return fail(conductableError('NOT_FOUND', `unknown UI query path: ${path}`))
+      return ok({ items: projection.decisions } as unknown as T)
     },
 
     async command<T = unknown>(
@@ -232,14 +258,23 @@ export function createUiRemoteSurface(options: UiRemoteSurfaceOptions): UiRemote
           return fail(
             conductableError(
               'INVALID',
-              `unexpected command payload field "${key}" (caller identity is bound from auth token)`,
+              'unexpected command payload field (caller identity is bound from auth token)',
             ),
           )
         }
       }
+      if (payload.reason !== undefined && typeof payload.reason !== 'string') {
+        return fail(conductableError('INVALID', 'optional field "reason" must be a string'))
+      }
+      if (payload.content !== undefined && typeof payload.content !== 'string') {
+        return fail(conductableError('INVALID', 'optional field "content" must be a string'))
+      }
+      if (payload.requestId !== undefined && typeof payload.requestId !== 'string') {
+        return fail(conductableError('INVALID', 'optional field "requestId" must be a string'))
+      }
       const match = DECISION_RESOLVE_RE.exec(path)
       if (!match?.[1]) {
-        return fail(conductableError('NOT_FOUND', `unknown UI command path: ${path}`))
+        return fail(conductableError('NOT_FOUND', 'unknown UI command path'))
       }
       if (!options.resolveDecision) {
         return fail(conductableError('UNSUPPORTED', 'decision resolution handler is not configured'))
@@ -248,14 +283,25 @@ export function createUiRemoteSurface(options: UiRemoteSurfaceOptions): UiRemote
       if (action !== 'approve' && action !== 'deny' && action !== 'answer') {
         return fail(conductableError('INVALID', 'decision command requires action: approve | deny | answer'))
       }
-      const result = await options.resolveDecision({
-        decisionId: match[1],
-        principalId: auth.value.principalId,
-        action,
-        ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
-        ...(payload.content !== undefined ? { content: payload.content } : {}),
-        ...(payload.requestId !== undefined ? { requestId: payload.requestId } : {}),
-      })
+      let result: ResultV1<UiDecisionSummaryV1>
+      try {
+        result = await options.resolveDecision({
+          decisionId: match[1],
+          principal: auth.value,
+          principalId: auth.value.principalId,
+          action,
+          ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+          ...(payload.content !== undefined ? { content: payload.content } : {}),
+          ...(payload.requestId !== undefined ? { requestId: payload.requestId } : {}),
+        })
+      } catch {
+        return fail(conductableError('UNAVAILABLE', 'remote surface command handler failed'))
+      }
+      if (!result.ok) {
+        const code = result.error.code
+        const safeMessage = SAFE_PUBLIC_ERROR_MESSAGES[code] ?? 'remote command failed'
+        return fail(conductableError(code, safeMessage))
+      }
       return result as ResultV1<T>
     },
 

@@ -3,11 +3,18 @@
  * `examples/custom-client`; R06, R07, EXT-01, EXT-02, COMP-03, ADR-0009).
  */
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { writeEvidence } from '../../scripts/lib/evidence.mjs'
 import { parseAndValidateManifest } from '../../tools/evidence-index/index.mjs'
+import { extractModuleReferences } from '../../scripts/architecture/import-scanner.js'
+import {
+  buildAliasMap,
+  checkFileModuleRefs,
+  findForbiddenConductableDeps,
+  type PackageJsonLike,
+} from '../../scripts/architecture/manifest-deps.js'
 import {
   asIsoTimestamp,
   asRequestId,
@@ -75,18 +82,55 @@ function readPkgVersion(relPath: string): string {
   return pkg.version ?? 'unknown'
 }
 
+function walkSourceFiles(dir: string): string[] {
+  if (!existsSync(dir)) return []
+  const out: string[] = []
+  for (const name of readdirSync(dir)) {
+    if (name === 'node_modules' || name === 'lib') continue
+    const full = join(dir, name)
+    const st = statSync(full)
+    if (st.isDirectory()) out.push(...walkSourceFiles(full))
+    else if (/\.(?:[cm]?[jt]s|tsx|jsx)$/.test(name) && !name.endsWith('.d.ts')) out.push(full)
+  }
+  return out
+}
+
 function checkZeroCoreImports(): boolean {
-  for (const rel of [
-    'examples/provider/package.json',
-    'examples/policy/package.json',
-    'examples/custom-client/package.json',
-  ]) {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, rel), 'utf8')) as {
-      dependencies?: Record<string, string>
+  const apiPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'packages/api-v1/package.json'), 'utf8')) as PackageJsonLike
+  const apiExports = Object.keys(apiPkg.exports ?? {})
+    .filter((k) => k !== './package.json' && !k.endsWith('.yml'))
+    .map((k) => (k === '.' ? '@conductable/api-v1' : `@conductable/api-v1/${k.slice(2)}`))
+
+  const workspaceNameByDir = new Map<string, string>()
+  for (const group of ['packages', 'examples'] as const) {
+    const groupDir = join(REPO_ROOT, group)
+    if (!existsSync(groupDir)) continue
+    for (const entry of readdirSync(groupDir)) {
+      const pkgDir = join(groupDir, entry)
+      const pkgJsonPath = join(pkgDir, 'package.json')
+      if (!existsSync(pkgJsonPath)) continue
+      const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as PackageJsonLike
+      workspaceNameByDir.set(pkgDir, pkgJson.name)
     }
-    const deps = Object.keys(pkg.dependencies ?? {})
-    if (deps.some((d) => d.startsWith('@conductable/') && d !== '@conductable/api-v1')) {
+  }
+
+  for (const rel of ['examples/provider', 'examples/policy', 'examples/custom-client']) {
+    const pkgDir = join(REPO_ROOT, rel)
+    const pkgJson = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')) as PackageJsonLike
+    if (findForbiddenConductableDeps(pkgJson, '@conductable/api-v1', pkgDir, workspaceNameByDir).length > 0) {
       return false
+    }
+    const aliasMap = buildAliasMap(pkgJson, pkgDir, workspaceNameByDir)
+    for (const file of walkSourceFiles(join(pkgDir, 'src'))) {
+      const refs = extractModuleReferences(readFileSync(file, 'utf8'), file)
+      const violations = checkFileModuleRefs(file, refs, {
+        rootDir: REPO_ROOT,
+        pkgDir,
+        pkgRel: rel,
+        apiExports,
+        aliasMap,
+      })
+      if (violations.length > 0) return false
     }
   }
   return true
@@ -111,7 +155,7 @@ function emitExtManifest(testId: 'EXT-01' | 'EXT-02', actual: Record<string, unk
     apiV1: readPkgVersion('packages/api-v1/package.json'),
   }
   const payload = {
-    requirement: testId === 'EXT-01' ? 'R07' : 'R06',
+    requirement: 'R07',
     test: testId,
     status: passed ? ('PASS' as const) : ('FAIL' as const),
     mode: 'deterministic' as const,
@@ -597,13 +641,18 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
     fixture.setServerApiVersion('1.0.0')
     expect((await client.connect()).ok).toBe(true)
     expect((await client.queryState('/decisions')).ok).toBe(true)
-    ext02State.unauthorizedRejected = true
   })
 
-  it('connects ExampleCustomClient to @conductable/ui authorized remote surface and reads UI projection', async () => {
+  it('connects ExampleCustomClient to @conductable/ui authorized remote surface, executes command, reads UI projection, and rejects invalid/revoked tokens', async () => {
+    const decisions = new Map<string, { decisionId: string; status: 'pending' | 'approved' | 'denied'; domain: string; decidedBy?: string; reason?: string }>([
+      ['dec-1', { decisionId: 'dec-1', status: 'pending', domain: 'security' }],
+    ])
+    let resolveCalls = 0
     const surface = createUiRemoteSurface({
       authenticateToken(token) {
-        return token === 'tok-alice' ? { principalId: 'human:alice', mode: 'organization' } : null
+        return token === 'tok-alice'
+          ? { principalId: 'human:alice', mode: 'organization', scopeId: 'scope:sec' }
+          : null
       },
       getProjection(principal): UiProjectionSnapshotV1 {
         return {
@@ -617,10 +666,24 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
             participantCount: 4,
             userOverridesPreserved: true,
           },
-          decisions: [],
+          decisions: [...decisions.values()],
         }
       },
+      resolveDecision({ decisionId, principal, action, reason }) {
+        resolveCalls += 1
+        const updated = {
+          decisionId,
+          status: action === 'deny' ? ('denied' as const) : ('approved' as const),
+          domain: 'security',
+          decidedBy: principal.principalId,
+          ...(reason !== undefined ? { reason } : {}),
+        }
+        decisions.set(decisionId, updated)
+        return ok(updated)
+      },
     })
+
+    // 1. Authenticated handshake + read-only UI projection + authenticated decision command
     const client = new ExampleCustomClient({ transport: surface, authToken: 'tok-alice' })
     expect((await client.connect()).ok).toBe(true)
     const proj = await client.queryState<UiProjectionSnapshotV1>('/ui/projection')
@@ -630,9 +693,39 @@ describe('EXT-02 / COMP-03: @conductable/example-custom-client', () => {
       expect(proj.value.organization.activeTemplateId).toBe('team-two-level-conductor')
       expect(proj.value.organization.userOverridesPreserved).toBe(true)
     }
+
+    const cmd = await client.submitCommand<{ status: string; decidedBy?: string }>('/decisions/dec-1/resolve', {
+      action: 'approve',
+      reason: 'verified via real UI surface',
+    })
+    expect(cmd.ok).toBe(true)
+    if (cmd.ok) {
+      expect(cmd.value.status).toBe('approved')
+      expect(cmd.value.decidedBy).toBe('human:alice')
+    }
+    expect(resolveCalls).toBe(1)
+
+    // 2. Invalid token rejected on real UI surface
+    const invalidClient = new ExampleCustomClient({ transport: surface, authToken: 'tok-invalid' })
+    const invalidConn = await invalidClient.connect()
+    expect(invalidConn.ok).toBe(false)
+    if (!invalidConn.ok) expect(invalidConn.error.code).toBe('FORBIDDEN')
+
+    // 3. Post-revocation query AND command rejected on real UI surface with zero side effects
+    surface.revokeToken('tok-alice')
+    const revokedQuery = await client.queryState('/ui/projection')
+    expect(revokedQuery.ok).toBe(false)
+    if (!revokedQuery.ok) expect(revokedQuery.error.code).toBe('FORBIDDEN')
+
+    const revokedCmd = await client.submitCommand('/decisions/dec-1/resolve', { action: 'deny' })
+    expect(revokedCmd.ok).toBe(false)
+    if (!revokedCmd.ok) expect(revokedCmd.error.code).toBe('FORBIDDEN')
+    expect(resolveCalls).toBe(1)
+
     surface.dispose()
     ext02State.customClientVerified = true
     ext02State.uiProjectionVerified = true
+    ext02State.unauthorizedRejected = true
   })
 })
 
@@ -653,7 +746,9 @@ afterAll(() => {
       },
     },
     ext01Ok,
-    'Deterministic EXT-01 contract suite verified @conductable/example-provider and @conductable/example-policy over @conductable/api-v1 with zero core package imports.',
+    ext01Ok
+      ? 'Deterministic EXT-01 contract suite verified @conductable/example-provider and @conductable/example-policy over @conductable/api-v1 with architecture-scanned zero core imports.'
+      : 'Deterministic EXT-01 contract suite failed; see actual sub-criteria.',
   )
   const ext02Ok =
     ext02State.customClientVerified &&
@@ -663,6 +758,7 @@ afterAll(() => {
     'EXT-02',
     {
       ...ext02State,
+      scopedEventsVerified: false,
       subCriteria: {
         customClient: ext02State.customClientVerified ? 'PASS' : 'FAIL',
         uiProjection: ext02State.uiProjectionVerified ? 'PASS' : 'FAIL',
@@ -670,6 +766,8 @@ afterAll(() => {
       },
     },
     ext02Ok,
-    'Deterministic EXT-02 contract suite verified @conductable/example-custom-client over @conductable/ui authorized remote surface, read-only UI projection, and unauthorized/revoked rejection.',
+    ext02Ok
+      ? 'Deterministic EXT-02 contract suite verified @conductable/example-custom-client over @conductable/ui authorized remote surface (handshake, read-only UI projection, command, invalid-token and post-revocation rejection; scoped event stream not yet exercised).'
+      : 'Deterministic EXT-02 contract suite failed; see actual sub-criteria.',
   )
 })

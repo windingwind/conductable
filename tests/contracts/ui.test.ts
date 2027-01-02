@@ -3,7 +3,7 @@
  * (`R06`, `EXT-02`, `E06`, ADR-0009).
  */
 import { describe, expect, it } from 'vitest'
-import { ok, type ConductableErrorV1 } from '../../packages/api-v1/src/common/index.js'
+import { conductableError, fail, ok, type ConductableErrorV1 } from '../../packages/api-v1/src/common/index.js'
 import {
   createUiRemoteSurface,
   isLoopbackHost,
@@ -149,6 +149,125 @@ describe('R06 / EXT-02 / E06: @conductable/ui read-only projection and authorize
     const badConn = await badRangeClient.connect()
     expect(badConn.ok).toBe(false)
     if (!badConn.ok) expect(badConn.error.code).toBe('INCOMPATIBLE_API_VERSION')
+
+    surface.dispose()
+  })
+
+  it('passes authenticated principal scope to resolveDecision, validates optional payload field types, and never leaks raw input or callback errors', async () => {
+    const SENTINEL = 'SENTINEL_SECRET_TOKEN_9941'
+    const decisions = new Map<string, UiDecisionSummaryV1>([
+      ['dec-b-only', { decisionId: 'dec-b-only', status: 'pending', domain: 'finance' }],
+    ])
+    let resolveCalls = 0
+
+    const surface = createUiRemoteSurface({
+      authenticateToken(token) {
+        if (token === 'tok-scope-a') return { principalId: 'human:alice', mode: 'organization', scopeId: 'scope:A' }
+        if (token === 'tok-scope-b') return { principalId: 'human:alice', mode: 'organization', scopeId: 'scope:B' }
+        if (token === 'tok-auth-throw') throw new Error(`auth failed: ${SENTINEL}`)
+        if (token === 'tok-proj-throw') return { principalId: 'human:throw-proj', mode: 'personal' }
+        if (token === 'tok-cmd-throw') return { principalId: 'human:throw-cmd', mode: 'personal' }
+        if (token === 'tok-cmd-reject') return { principalId: 'human:reject-cmd', mode: 'personal' }
+        return null
+      },
+      getProjection(principal): UiProjectionSnapshotV1 {
+        if (principal.principalId === 'human:throw-proj') {
+          throw new Error(`projection leaked ${SENTINEL}`)
+        }
+        return {
+          apiVersion: UI_REMOTE_API_VERSION,
+          mode: principal.mode,
+          principalId: principal.principalId,
+          sessions: [],
+          organization: {
+            mode: principal.mode,
+            activeTemplateId: 'team-two-level-conductor',
+            participantCount: 2,
+            userOverridesPreserved: true,
+          },
+          decisions: [...decisions.values()],
+        }
+      },
+      async resolveDecision({ decisionId, principal, action, reason }) {
+        resolveCalls += 1
+        if (principal.principalId === 'human:throw-cmd') {
+          throw new Error(`sync command leaked ${SENTINEL}`)
+        }
+        if (principal.principalId === 'human:reject-cmd') {
+          return Promise.reject(new Error(`async command leaked ${SENTINEL}`))
+        }
+        if (decisionId === 'dec-b-only' && principal.scopeId !== 'scope:B') {
+          return fail(
+            conductableError('FORBIDDEN', `internal scope mismatch ${SENTINEL}`, {
+              rawSecret: SENTINEL,
+            }),
+          )
+        }
+        const updated: UiDecisionSummaryV1 = {
+          decisionId,
+          status: action === 'deny' ? 'denied' : 'approved',
+          domain: 'finance',
+          decidedBy: principal.principalId,
+          ...(reason !== undefined ? { reason } : {}),
+        }
+        decisions.set(decisionId, updated)
+        return ok(updated)
+      },
+    })
+
+    // 1. Same principal with scope:A is refused on scope:B-only decision with zero mutation and zero sentinel leak
+    const scopeARefused = await surface.command('/decisions/dec-b-only/resolve', 'tok-scope-a', {
+      action: 'approve',
+    })
+    expect(scopeARefused.ok).toBe(false)
+    if (!scopeARefused.ok) {
+      expect(scopeARefused.error.code).toBe('FORBIDDEN')
+      expect(JSON.stringify(scopeARefused)).not.toContain(SENTINEL)
+    }
+    expect(decisions.get('dec-b-only')?.status).toBe('pending')
+
+    // 2. Same principal with scope:B succeeds
+    const scopeBOk = await surface.command('/decisions/dec-b-only/resolve', 'tok-scope-b', {
+      action: 'approve',
+      reason: 'authorized in scope B',
+    })
+    expect(scopeBOk.ok).toBe(true)
+    expect(decisions.get('dec-b-only')?.status).toBe('approved')
+
+    // 3. Non-string optional reason/content/requestId rejected with INVALID before reaching handler
+    const callsBeforeInvalid = resolveCalls
+    for (const badPayload of [
+      { action: 'approve', reason: 42 },
+      { action: 'approve', content: { nested: true } },
+      { action: 'approve', requestId: 99 },
+    ]) {
+      const badRes = await surface.command(
+        '/decisions/dec-b-only/resolve',
+        'tok-scope-b',
+        badPayload as never,
+      )
+      expect(badRes.ok).toBe(false)
+      if (!badRes.ok) expect(badRes.error.code).toBe('INVALID')
+    }
+    expect(resolveCalls).toBe(callsBeforeInvalid)
+
+    // 4. Sentinel leak controls across handshake, query, and command (unknown paths, bad keys, thrown/rejected callbacks)
+    const checks = [
+      await surface.handshake('tok-auth-throw'),
+      await surface.query(`/${SENTINEL}`, 'tok-scope-a'),
+      await surface.query('/ui/projection', 'tok-proj-throw'),
+      await surface.command(`/${SENTINEL}`, 'tok-scope-a', { action: 'approve' }),
+      await surface.command('/decisions/dec-b-only/resolve', 'tok-scope-a', {
+        action: 'approve',
+        [SENTINEL]: 'x',
+      } as never),
+      await surface.command('/decisions/dec-b-only/resolve', 'tok-cmd-throw', { action: 'approve' }),
+      await surface.command('/decisions/dec-b-only/resolve', 'tok-cmd-reject', { action: 'approve' }),
+    ]
+    for (const res of checks) {
+      expect(res.ok).toBe(false)
+      expect(JSON.stringify(res)).not.toContain(SENTINEL)
+    }
 
     surface.dispose()
   })
