@@ -22,8 +22,9 @@ import {
   REPO_ROOT,
   TMP_ROOT,
   applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
   loadPinnedSdk,
-  prepareProbeEnv,
+  prepareDisposableProbeEnv,
   writeLine,
   writeTrace,
 } from './p0-b-support.mjs'
@@ -259,13 +260,17 @@ function extractMessageText(message) {
 }
 
 async function runRestartChild(ws, expectedNativeId, expectedSessionId, beforeCount) {
-  const env = prepareProbeEnv()
-  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  const disposableDir = process.env.CLAUDE_CONFIG_DIR
+  if (!disposableDir) {
+    throw new Error('Restart child requires inherited disposable CLAUDE_CONFIG_DIR from parent smoke runner.')
+  }
+  assertNotDesignatedClaudeTestHome(disposableDir)
+  const restoreEnv = applyIsolatedClaudeProcessEnv(disposableDir)
   const { sdk } = await loadPinnedSdk()
   const provider = createClaudeProvider({
     model: PROBE_MODEL,
     settingSources: ['user', 'project', 'local'],
-    configDir: env.CLAUDE_CONFIG_DIR,
+    configDir: disposableDir,
     defaultWorkspace: { rootPath: ws },
   })
   try {
@@ -331,12 +336,13 @@ function spawnRestartChild(entryPath, ws, nativeId, sessionId, beforeCount, env)
 /** Runs the real PROV-03 smoke test (incl. interrupt & real child-process restart). */
 export async function runProv03Smoke(options = {}) {
   const promoteTraces = options.promoteTraces === true
-  const env = prepareProbeEnv()
-  const restoreEnv = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  const prepared = prepareDisposableProbeEnv()
+  const restoreEnv = applyIsolatedClaudeProcessEnv(prepared.configDir)
   try {
-    return await executeProv03Smoke(env, promoteTraces)
+    return await executeProv03Smoke(prepared.env, promoteTraces)
   } finally {
     restoreEnv()
+    prepared.dispose()
   }
 }
 
