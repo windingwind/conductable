@@ -2,7 +2,17 @@
  * Bound organization view (`BoundClientV1.organization`) and the organization registry under
  * `ORGANIZATION_SERVICE_KEY` (ADR-0007 §2). Views take no caller; results are `ResultV1`, lists page.
  */
+import type { IngressVerifierV1 } from '../access/authority.js'
 import type { Disposer, IsoTimestamp, PageQueryV1, PageV1, ResultV1 } from '../common/index.js'
+import type { ChannelEndpointPlatform } from './endpoint-ref.js'
+import type {
+  IssuePairingCodeInputV1,
+  IssuePairingCodeReceiptV1,
+  RedeemPairingCodeInputV1,
+  RedeemPairingCodeReceiptV1,
+  RevokePairingCodeInputV1,
+  RevokePairingCodeReceiptV1,
+} from './pairing.js'
 import type { AuditEntryV1, BindingRecordV1, GrantRecordV1, OrganizationChangeEventV1, ParticipantRecordV1, RelationRecordV1, ScopeRecordV1 } from './records.js'
 import type {
   AuditPageQueryV1,
@@ -69,6 +79,10 @@ export interface OrganizationCommandsV1 {
   revoke: { readonly input: RevokeInputV1; readonly output: RevocationReceiptV1 }
   /** Atomically applies a previewed organization template with transactional CAS and TOCTOU guard (ADR-0015). */
   applyTemplate: { readonly input: ApplyTemplateInputV1; readonly output: ApplyTemplateReceiptV1 }
+  /** Issues an owner-authorized one-time channel pairing code (owner decision D325, ADR-0013 Q3). */
+  issuePairingCode: { readonly input: IssuePairingCodeInputV1; readonly output: IssuePairingCodeReceiptV1 }
+  /** Revokes an unredeemed channel pairing code before expiry (owner decision D325, ADR-0013 Q3). */
+  revokePairingCode: { readonly input: RevokePairingCodeInputV1; readonly output: RevokePairingCodeReceiptV1 }
 }
 
 /** Organization operations exposed to a bound client. */
@@ -119,4 +133,20 @@ export interface AuthorityPolicyV1 {
 export interface OrganizationRegistryV1 {
   /** Registers an authority policy; a duplicate id throws `CONFLICT`. */
   register(kind: 'policy', policy: AuthorityPolicyV1): Disposer
+  /**
+   * Registers the single channel pairing ingress verifier for `channel` (`telegram`, `discord`, or
+   * `feishu`), used by `redeemPairingCode` to verify `channelIdentity` credentials from unbound
+   * humans (owner decision D325, ADR-0013 Q3).
+   *
+   * Single-slot per `channel`: only the trusted channel adapter for that platform may register; a
+   * second active registration for the same `channel` (or a duplicate `verifier.id`) throws
+   * `CONFLICT`. Optional for compatibility with legacy `OrganizationRegistryV1` implementations.
+   */
+  registerPairingIngress?(channel: ChannelEndpointPlatform, verifier: IngressVerifierV1): Disposer
+  /**
+   * Redeems an owner-issued one-time pairing code using a platform-verified `channelIdentity`
+   * assertion, binding the verified sender `EndpointRef` to the code's participant
+   * (owner decision D325, ADR-0013 Q3). Optional for compatibility with legacy implementations.
+   */
+  redeemPairingCode?(input: RedeemPairingCodeInputV1): Promise<ResultV1<RedeemPairingCodeReceiptV1>>
 }

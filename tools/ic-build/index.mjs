@@ -1307,9 +1307,608 @@ export function generateM2Evidence({
   }
 }
 
+const OWNER_INPUT_BLOCKER_RE = /\b(owner input|D321|re-login|bot credentials|test app credentials|frozen RC candidate tarball|Wave-2 RC)\b/i
+const TEMPLATE_PLACEHOLDER_RE = /\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b|<[^>/\s][^>]*>/i
+const AUDIT_SUMMARY_PLACEHOLDER_RE = /^\s*(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\s*$/i
+const ALLOWED_GATE_PENDING = new Set(['no', 'YES'])
+const ALLOWED_GATE_STATUS_RE = /^`(?:PASS|PENDING|ACTIVE|NOT_VERIFIED)`(?:\s+\([^)]+\))?$/
+const ALLOWED_ARTIFACT_CELL_RE = /^(?:—|(?:`artifacts\/evidence\/[^`\s]+\/manifest\.json`(?:,\s*)?)+)$/
+const ALLOWED_SUP_STATUS = new Set(['Supplementary: PASS', 'Supplementary: NOT_VERIFIED'])
+const ALLOWED_HEX_SHA_RE = /^[0-9a-f]{7,40}$/i
+
+/** @param {string} reason */
+export function classifyNotVerifiedBlocker(reason) {
+  return OWNER_INPUT_BLOCKER_RE.test(String(reason ?? '')) ? 'owner input' : 'code / evidence run'
+}
+
 /**
- * Renders the draft PR body for `ic/m2-<yyyymmdd>` -> `main`.
+ * Builds the structured Wave-2 Integration Candidate PR-body model from raw inputs.
+ * `allPass` is derived strictly from the validated counts and blocker rows, never supplied
+ * separately; verbatim file lists (`removedFromMain`) and commit subjects (`gateChanges`)
+ * pass through without template placeholder scanning.
+ * @param {Parameters<typeof renderIcPrBody>[0]} data
+ */
+export function buildW2IcPrBodyModel(data) {
+  const pendingSet = new Set(data.pendingGates ?? [])
+  const evidenceStatus = data.committedEvidenceStatus ?? 'up-to-date'
+  const suites = data.suites ?? {}
+
+  const gates = [
+    {
+      name: '`verify` (cloud push CI)',
+      patterns: 'lint, typecheck, build, architecture, unit, contract, integration, security, e2e, compat, pack, secret-scan',
+      pending: 'no',
+      status: `\`PASS\` (run \`${data.ciRunId}\`)`,
+    },
+    {
+      name: '`api-diff` (PR-only step in `verify`)',
+      patterns: '`packages/api-v1/**` public surface diff',
+      pending: 'no',
+      status: `\`PENDING\` (runs on IC PR to \`${data.mainBranch}\`)`,
+    },
+    {
+      name: '`host` (GitHub macOS, real DSH)',
+      patterns: '`tests/host/**/*.test.ts`',
+      pending: 'no',
+      status: `\`PASS\` (run \`${data.ciRunId}\`, real DSH)`,
+    },
+    {
+      name: '`install` (GitHub macOS, packaged DSH DMG, D316)',
+      patterns: '`scripts/test-install.mjs`, `tests/install/**/*.test.ts`',
+      pending: 'no',
+      status: '`ACTIVE` (runs on `main` / IC PR)',
+    },
+    ...Object.keys(suites)
+      .toSorted()
+      .map((suiteName) => {
+        const patterns = (suites[suiteName] ?? []).map((p) => `\`${p}\``).join(', ')
+        const isPending = pendingSet.has(suiteName)
+        return {
+          name: `\`${suiteName}\``,
+          patterns: patterns || '—',
+          pending: isPending ? 'YES' : 'no',
+          status: isPending ? '`NOT_VERIFIED`' : '`ACTIVE`',
+        }
+      }),
+  ]
+
+  const notVerifiedRows = Array.isArray(data.notVerifiedRows)
+    ? data.notVerifiedRows.map((row) => ({
+        testId: row?.testId,
+        artifact: row?.artifact,
+        blocker: classifyNotVerifiedBlocker(row?.reason ?? ''),
+        reason: row?.reason,
+      }))
+    : null
+
+  const committedPass = data.evidenceCounts?.PASS
+  const committedNotVerified = data.evidenceCounts?.NOT_VERIFIED
+  const freshCounts =
+    data.freshEvidenceCounts !== undefined && data.freshEvidenceCounts !== null
+      ? {
+          PASS: data.freshEvidenceCounts.PASS,
+          NOT_VERIFIED: data.freshEvidenceCounts.NOT_VERIFIED,
+        }
+      : null
+
+  const allPass =
+    evidenceStatus === 'up-to-date' &&
+    typeof committedPass === 'number' &&
+    Number.isSafeInteger(committedPass) &&
+    committedPass > 0 &&
+    committedNotVerified === 0 &&
+    Array.isArray(notVerifiedRows) &&
+    notVerifiedRows.length === 0 &&
+    (freshCounts === null ||
+      (freshCounts.NOT_VERIFIED === 0 && freshCounts.PASS === committedPass))
+
+  return {
+    scope: {
+      icBranch: data.icBranch,
+      mainBranch: data.mainBranch,
+      integrationBranch: data.integrationBranch,
+      mainSha: data.mainSha,
+      integrationSha: data.integrationSha,
+      ciRunId: data.ciRunId,
+      removedFromMain: Array.isArray(data.removedFromMain) ? [...data.removedFromMain] : [],
+    },
+    gates,
+    expectedSuites: Object.keys(suites),
+    expectedNotVerifiedTestIds: Array.isArray(notVerifiedRows)
+      ? notVerifiedRows.map((r) => r.testId).filter((id) => typeof id === 'string' && id.trim().length > 0)
+      : [],
+    expectedSupplementaryChecks: Array.isArray(data.supplementaryRows)
+      ? data.supplementaryRows.map((s) => s?.check).filter((c) => typeof c === 'string' && c.trim().length > 0)
+      : [],
+    evidence: {
+      evidenceDocRel: 'docs/delivery/W2-evidence.md',
+      evidenceIndexRel: 'docs/delivery/evidence-index.md',
+      committedEvidenceStatus: evidenceStatus,
+      committedCounts: {
+        PASS: committedPass,
+        NOT_VERIFIED: committedNotVerified,
+      },
+      freshCounts,
+      notVerifiedRows,
+      allPass,
+      supplementaryRows: Array.isArray(data.supplementaryRows) ? [...data.supplementaryRows] : [],
+    },
+    gateChanges: Array.isArray(data.gateChanges) ? [...data.gateChanges] : [],
+    knownIssues: {
+      tradeOffCount: data.tradeOffCount ?? 0,
+    },
+  }
+}
+
+/**
+ * Validates the structured Wave-2 IC PR-body model before rendering markdown.
+ * Fails closed on missing sections/gates, missing or contradictory counts/blockers,
+ * invalid statuses/artifacts, or template placeholders (`TODO`, `TBD`, `FIXME`, `<...>`).
+ * Verbatim commit subjects and removed file paths are NOT scanned for `<...>`.
+ * @param {ReturnType<typeof buildW2IcPrBodyModel>} model
+ * @returns {string[]}
+ */
+export function validateW2IcPrBodyModel(model) {
+  const violations = []
+  if (!model || typeof model !== 'object') {
+    return ['W2 IC PR body model must be an object']
+  }
+
+  // 1. Scope summary fields (removedFromMain passes through verbatim)
+  const scope = model.scope
+  if (!scope || typeof scope !== 'object') {
+    violations.push('missing required section: scope')
+  } else {
+    for (const [label, val] of [
+      ['icBranch', scope.icBranch],
+      ['mainBranch', scope.mainBranch],
+      ['integrationBranch', scope.integrationBranch],
+    ]) {
+      if (typeof val !== 'string' || val.trim().length === 0 || TEMPLATE_PLACEHOLDER_RE.test(val)) {
+        violations.push(`scope.${label} is missing or contains a placeholder`)
+      }
+    }
+    if (typeof scope.mainSha !== 'string' || !ALLOWED_HEX_SHA_RE.test(scope.mainSha)) {
+      violations.push(`scope.mainSha must be a 7-40 hex SHA (got "${String(scope.mainSha)}")`)
+    }
+    if (typeof scope.integrationSha !== 'string' || !ALLOWED_HEX_SHA_RE.test(scope.integrationSha)) {
+      violations.push(`scope.integrationSha must be a 7-40 hex SHA (got "${String(scope.integrationSha)}")`)
+    }
+    const ciStr = scope.ciRunId === undefined || scope.ciRunId === null ? '' : String(scope.ciRunId).trim()
+    if (!ciStr || TEMPLATE_PLACEHOLDER_RE.test(ciStr)) {
+      violations.push('scope.ciRunId is missing or contains a placeholder')
+    }
+  }
+
+  // 2. Gates table rows
+  const gates = Array.isArray(model.gates) ? model.gates : null
+  if (!gates || gates.length === 0) {
+    violations.push('missing required section: gates')
+  } else {
+    const gateNames = gates.map((g) => String(g?.name ?? '').trim())
+    for (const requiredGate of ['`verify`', '`api-diff`', '`host` (GitHub macOS', '`install` (GitHub macOS']) {
+      if (!gateNames.some((n) => n.startsWith(requiredGate))) {
+        violations.push(`gates missing required row: ${requiredGate}`)
+      }
+    }
+    for (const suite of model.expectedSuites ?? []) {
+      if (!gateNames.some((n) => n === `\`${suite}\``)) {
+        violations.push(`gates missing expected suite row: \`${suite}\``)
+      }
+    }
+    for (const g of gates) {
+      if (
+        !g ||
+        typeof g.name !== 'string' ||
+        g.name.trim().length === 0 ||
+        TEMPLATE_PLACEHOLDER_RE.test(g.name) ||
+        typeof g.patterns !== 'string' ||
+        g.patterns.trim().length === 0 ||
+        TEMPLATE_PLACEHOLDER_RE.test(g.patterns)
+      ) {
+        violations.push(`gate row has missing or placeholder field: ${String(g?.name ?? 'unknown')}`)
+      }
+      if (!ALLOWED_GATE_PENDING.has(g?.pending)) {
+        violations.push(`gate row "${String(g?.name ?? 'unknown')}" has invalid pending value "${String(g?.pending)}"`)
+      }
+      if (typeof g?.status !== 'string' || !ALLOWED_GATE_STATUS_RE.test(g.status.trim()) || TEMPLATE_PLACEHOLDER_RE.test(g.status)) {
+        violations.push(`gate row "${String(g?.name ?? 'unknown')}" has invalid status "${String(g?.status)}"`)
+      }
+    }
+  }
+
+  // 3. Evidence counts, blocker consistency, and supplementary rows
+  const ev = model.evidence
+  if (!ev || typeof ev !== 'object') {
+    violations.push('missing required section: evidence')
+  } else {
+    if (
+      typeof ev.evidenceDocRel !== 'string' ||
+      !ev.evidenceDocRel.endsWith('W2-evidence.md') ||
+      TEMPLATE_PLACEHOLDER_RE.test(ev.evidenceDocRel)
+    ) {
+      violations.push(`evidence.evidenceDocRel invalid: "${String(ev.evidenceDocRel)}"`)
+    }
+    if (
+      typeof ev.evidenceIndexRel !== 'string' ||
+      !ev.evidenceIndexRel.endsWith('evidence-index.md') ||
+      TEMPLATE_PLACEHOLDER_RE.test(ev.evidenceIndexRel)
+    ) {
+      violations.push(`evidence.evidenceIndexRel invalid: "${String(ev.evidenceIndexRel)}"`)
+    }
+    const status = ev.committedEvidenceStatus
+    if (!['up-to-date', 'stale', 'missing'].includes(status)) {
+      violations.push(`evidence.committedEvidenceStatus invalid: "${String(status)}"`)
+    }
+
+    const cPass = ev.committedCounts?.PASS
+    const cNv = ev.committedCounts?.NOT_VERIFIED
+    const hasValidCommittedPass = typeof cPass === 'number' && Number.isSafeInteger(cPass) && cPass >= 0
+    const hasValidCommittedNv = typeof cNv === 'number' && Number.isSafeInteger(cNv) && cNv >= 0
+    if (!hasValidCommittedPass) {
+      violations.push('evidence.committedCounts.PASS must be an explicit non-negative integer')
+    }
+    if (!hasValidCommittedNv) {
+      violations.push('evidence.committedCounts.NOT_VERIFIED must be an explicit non-negative integer')
+    }
+
+    const fPass = ev.freshCounts?.PASS
+    const fNv = ev.freshCounts?.NOT_VERIFIED
+    const hasFresh = ev.freshCounts !== null && ev.freshCounts !== undefined
+    if (hasFresh) {
+      if (typeof fPass !== 'number' || !Number.isSafeInteger(fPass) || fPass < 0) {
+        violations.push('evidence.freshCounts.PASS must be a non-negative integer when provided')
+      }
+      if (typeof fNv !== 'number' || !Number.isSafeInteger(fNv) || fNv < 0) {
+        violations.push('evidence.freshCounts.NOT_VERIFIED must be a non-negative integer when provided')
+      }
+    }
+
+    if (!Array.isArray(ev.notVerifiedRows)) {
+      violations.push(
+        'notVerifiedRows must be provided explicitly (cannot default missing blocker data to all-pass)',
+      )
+    } else if (hasValidCommittedPass && hasValidCommittedNv) {
+      const nvRows = ev.notVerifiedRows
+      if (status === 'up-to-date') {
+        if (cNv > 0 && nvRows.length === 0) {
+          violations.push(
+            `W2: NOT_VERIFIED=${cNv} but notVerifiedRows is empty (missing blocker data cannot produce an all-pass claim)`,
+          )
+        }
+        if (cNv === 0 && nvRows.length > 0) {
+          violations.push(
+            `W2: NOT_VERIFIED=0 on up-to-date evidence contradicts ${nvRows.length} non-empty notVerifiedRows`,
+          )
+        }
+        if (cNv === 0 && nvRows.length === 0 && cPass <= 0) {
+          violations.push(
+            `cannot claim all Wave-2 criteria PASS without affirmative W2: PASS>0 (PASS=${cPass})`,
+          )
+        }
+        if (hasFresh && (fNv !== cNv || fPass !== cPass)) {
+          violations.push(
+            `up-to-date committed counts (PASS=${cPass}, NOT_VERIFIED=${cNv}) contradict fresh counts (PASS=${fPass}, NOT_VERIFIED=${fNv})`,
+          )
+        }
+      } else {
+        // Stale or missing committed matrix (dry-run refresh): clearing the final blocker is allowed
+        // without claiming committed all-pass, while fresh contradictions still fail closed.
+        if (hasFresh && fNv > 0 && nvRows.length === 0) {
+          violations.push(
+            `fresh dry-run reports W2: NOT_VERIFIED=${fNv} but notVerifiedRows is empty`,
+          )
+        }
+        if (nvRows.length === 0 && hasFresh && fPass <= 0) {
+          violations.push(`fresh dry-run has 0 blockers but W2: PASS=${fPass}`)
+        }
+        if (nvRows.length === 0 && !hasFresh && cNv === 0 && cPass <= 0) {
+          violations.push(
+            `cannot render empty blockers without affirmative PASS>0 (PASS=${cPass}, status=${status})`,
+          )
+        }
+      }
+
+      for (const expectedId of model.expectedNotVerifiedTestIds ?? []) {
+        if (!nvRows.some((r) => r?.testId === expectedId)) {
+          violations.push(`notVerifiedRows missing expected blocker ID: ${expectedId}`)
+        }
+      }
+
+      for (const row of nvRows) {
+        if (
+          !row ||
+          typeof row.testId !== 'string' ||
+          row.testId.trim().length === 0 ||
+          TEMPLATE_PLACEHOLDER_RE.test(row.testId)
+        ) {
+          violations.push(`invalid or placeholder NOT_VERIFIED testId: "${String(row?.testId)}"`)
+        }
+        if (
+          typeof row?.artifact !== 'string' ||
+          !ALLOWED_ARTIFACT_CELL_RE.test(row.artifact.trim()) ||
+          TEMPLATE_PLACEHOLDER_RE.test(row.artifact)
+        ) {
+          violations.push(`invalid artifact cell for ${String(row?.testId ?? 'unknown')}: "${String(row?.artifact)}"`)
+        }
+        if (
+          typeof row?.reason !== 'string' ||
+          row.reason.trim().length < 5 ||
+          TEMPLATE_PLACEHOLDER_RE.test(row.reason)
+        ) {
+          violations.push(
+            `invalid or placeholder NOT_VERIFIED reason for ${String(row?.testId ?? 'unknown')}: "${String(row?.reason)}"`,
+          )
+        }
+      }
+    }
+
+    // Supplementary rows
+    if (!Array.isArray(ev.supplementaryRows)) {
+      violations.push('evidence.supplementaryRows must be an array')
+    } else {
+      for (const expectedCheck of model.expectedSupplementaryChecks ?? []) {
+        if (!ev.supplementaryRows.some((s) => s?.check === expectedCheck)) {
+          violations.push(`supplementaryRows missing expected check: ${expectedCheck}`)
+        }
+      }
+      for (const s of ev.supplementaryRows) {
+        if (
+          !s ||
+          typeof s.check !== 'string' ||
+          s.check.trim().length === 0 ||
+          TEMPLATE_PLACEHOLDER_RE.test(s.check)
+        ) {
+          violations.push(`supplementary row has invalid or placeholder check: "${String(s?.check)}"`)
+        }
+        if (
+          typeof s?.artifact !== 'string' ||
+          s.artifact.trim() === '—' ||
+          !ALLOWED_ARTIFACT_CELL_RE.test(s.artifact.trim()) ||
+          TEMPLATE_PLACEHOLDER_RE.test(s.artifact)
+        ) {
+          violations.push(`supplementary row has invalid artifact: "${String(s?.artifact)}"`)
+        }
+        if (!ALLOWED_SUP_STATUS.has(s?.status)) {
+          violations.push(`supplementary row has invalid status: "${String(s?.status)}"`)
+        }
+        if (
+          typeof s?.notes !== 'string' ||
+          s.notes.trim().length === 0 ||
+          TEMPLATE_PLACEHOLDER_RE.test(s.notes)
+        ) {
+          violations.push(`supplementary row has invalid or placeholder notes: "${String(s?.notes)}"`)
+        }
+      }
+    }
+  }
+
+  // 4. Gate changes (D300b audit list): verbatim commit subjects pass through cleanly
+  if (!Array.isArray(model.gateChanges)) {
+    violations.push('gateChanges must be an array')
+  } else {
+    for (const c of model.gateChanges) {
+      if (c?.prNumber !== null && c?.prNumber !== undefined && !/^\d+$/.test(String(c.prNumber))) {
+        violations.push(`gateChanges invalid prNumber: "${String(c.prNumber)}"`)
+      }
+      if (typeof c?.sha !== 'string' || !ALLOWED_HEX_SHA_RE.test(c.sha)) {
+        violations.push(`gateChanges invalid commit sha: "${String(c?.sha)}"`)
+      }
+      const subj = typeof c?.subject === 'string' ? c.subject.trim() : ''
+      if (!subj || AUDIT_SUMMARY_PLACEHOLDER_RE.test(subj)) {
+        violations.push(`gateChanges invalid or placeholder summary: "${String(c?.subject)}"`)
+      }
+    }
+  }
+
+  // 5. Known issues
+  if (
+    !model.knownIssues ||
+    typeof model.knownIssues.tradeOffCount !== 'number' ||
+    !Number.isSafeInteger(model.knownIssues.tradeOffCount) ||
+    model.knownIssues.tradeOffCount < 0
+  ) {
+    violations.push('knownIssues.tradeOffCount must be a non-negative integer')
+  }
+
+  return violations
+}
+
+/**
+ * Renders the Wave-2 IC PR body markdown strictly from a validated structured model.
+ * @param {ReturnType<typeof buildW2IcPrBodyModel>} model
+ * @returns {string}
+ */
+export function renderW2IcPrBodyFromModel(model) {
+  const violations = validateW2IcPrBodyModel(model)
+  if (violations.length > 0) {
+    throw new Error(`Refusing W2 IC PR body:\n- ${violations.join('\n- ')}`)
+  }
+
+  const { scope, gates, evidence, gateChanges, knownIssues } = model
+  const shortMain = scope.mainSha.slice(0, 7)
+  const shortInt = scope.integrationSha.slice(0, 7)
+  const evStatus = evidence.committedEvidenceStatus
+  const isDryRunRefreshState = evStatus === 'stale' || evStatus === 'missing'
+  const nvRows = /** @type {NonNullable<typeof evidence.notVerifiedRows>} */ (evidence.notVerifiedRows)
+
+  const lines = [
+    `# Wave-2 Integration Candidate (\`${scope.icBranch}\` -> \`${scope.mainBranch}\`)`,
+    '',
+    '## Scope summary',
+    '',
+    `- **Base:** \`${scope.mainBranch}\` (\`${shortMain}\`)`,
+    `- **Source tree:** \`${scope.integrationBranch}\` (\`${shortInt}\`) assembled as a single squash commit on \`${scope.icBranch}\``,
+    `- **Verified integration push CI:** run \`${scope.ciRunId}\` — \`verify=SUCCESS\`, \`host=SUCCESS\` (real DSH host ran; no \`host skipped\` annotation)`,
+    `- **Files removed from \`${scope.mainBranch}\`:** ${scope.removedFromMain.length === 0 ? 'none' : `${scope.removedFromMain.length} file(s)`}`,
+    '',
+  ]
+
+  if (scope.removedFromMain.length > 0) {
+    lines.push('<details>')
+    lines.push(
+      `<summary>Files present on <code>${scope.mainBranch}</code> but absent on <code>${scope.integrationBranch}</code> (${scope.removedFromMain.length})</summary>`,
+    )
+    lines.push('')
+    for (const file of scope.removedFromMain) {
+      lines.push(`- \`${file}\``)
+    }
+    lines.push('')
+    lines.push('</details>')
+    lines.push('')
+  }
+
+  lines.push('## Gates table')
+  lines.push('')
+  lines.push('| Gate / Suite | Patterns | Pending (`tests/pending-gates.json`) | Integration CI Status |')
+  lines.push('| --- | --- | --- | --- |')
+  for (const g of gates) {
+    lines.push(`| ${g.name} | ${g.patterns} | ${g.pending} | ${g.status} |`)
+  }
+  lines.push('')
+
+  lines.push('## Evidence')
+  lines.push('')
+  if (evStatus === 'missing') {
+    lines.push(
+      `- Acceptance matrix: \`${evidence.evidenceDocRel}\` (**NOT YET COMMITTED** on \`${scope.integrationBranch}@${shortInt}\`; publish via an integration PR before live IC assembly)`,
+    )
+  } else if (evStatus === 'stale') {
+    lines.push(
+      `- Acceptance matrix: [\`${evidence.evidenceDocRel}\`](${evidence.evidenceDocRel}) (**STALE** vs freshly generated matrix on \`${scope.integrationBranch}@${shortInt}\`; refresh before live IC assembly)`,
+    )
+  } else {
+    lines.push(`- Acceptance matrix: [\`${evidence.evidenceDocRel}\`](${evidence.evidenceDocRel})`)
+  }
+  lines.push(`- Evidence index: [\`${evidence.evidenceIndexRel}\`](${evidence.evidenceIndexRel})`)
+  if (evStatus === 'missing') {
+    lines.push(
+      `- Requirement row counts (from fresh dry-run on \`${scope.integrationBranch}@${shortInt}\`; \`${evidence.evidenceDocRel}\` not yet committed): \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\``,
+    )
+  } else {
+    lines.push(
+      `- Requirement row counts (from committed \`${scope.integrationBranch}@${shortInt}\`): \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\``,
+    )
+  }
+  lines.push('')
+
+  // Derive all-pass strictly at render time from validated evidence AND required gate states
+  // (never trust a cached model.evidence.allPass flag; PR-only api-diff is explicitly PENDING).
+  const pendingOrNotVerifiedGates = gates
+    .filter((g) => g.pending === 'YES' || g.status.startsWith('`NOT_VERIFIED`'))
+    .map((g) => g.name)
+  const allRequiredGatesReady = pendingOrNotVerifiedGates.length === 0
+  const derivedAllPass =
+    allRequiredGatesReady &&
+    evStatus === 'up-to-date' &&
+    evidence.committedCounts.PASS > 0 &&
+    evidence.committedCounts.NOT_VERIFIED === 0 &&
+    nvRows.length === 0 &&
+    (evidence.freshCounts === null ||
+      (evidence.freshCounts.NOT_VERIFIED === 0 &&
+        evidence.freshCounts.PASS === evidence.committedCounts.PASS))
+
+  lines.push('### `NOT_VERIFIED` rows and blockers')
+  lines.push('')
+  if (isDryRunRefreshState && nvRows.length === 0) {
+    const freshPassCount = evidence.freshCounts !== null ? evidence.freshCounts.PASS : evidence.committedCounts.PASS
+    if (evStatus === 'missing') {
+      lines.push(
+        `> Note: \`${evidence.evidenceDocRel}\` is not yet committed on \`${scope.integrationBranch}@${shortInt}\`; fresh dry-run matrix has 0 \`NOT_VERIFIED\` blockers (\`W2: PASS=${freshPassCount}\`, \`W2: NOT_VERIFIED=0\`). Commit \`${evidence.evidenceDocRel}\` before live IC assembly.`,
+      )
+    } else {
+      lines.push(
+        `> Note: committed \`${evidence.evidenceDocRel}\` is stale (committed counts: \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\`); fresh dry-run matrix has 0 \`NOT_VERIFIED\` blockers (\`W2: PASS=${freshPassCount}\`, \`W2: NOT_VERIFIED=0\`). Refresh and commit \`${evidence.evidenceDocRel}\` before live IC assembly.`,
+      )
+    }
+    lines.push('')
+  } else if (evStatus === 'stale' && nvRows.length > 0) {
+    lines.push(
+      `> Note: committed \`${evidence.evidenceDocRel}\` is stale (reported \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\`); the table below lists the ${nvRows.length} unique \`NOT_VERIFIED\` test ID(s) from the fresh dry-run matrix (not all pass).`,
+    )
+    lines.push('')
+  }
+  lines.push('| Test ID | Latest Artifact | Blocker | Reason |')
+  lines.push('| --- | --- | --- | --- |')
+  if (nvRows.length === 0) {
+    if (derivedAllPass) {
+      lines.push(
+        '| _none_ | — | — | All Wave-2 acceptance criteria are `W2: PASS` (PR-only `api-diff` runs on IC PR to `main`) |',
+      )
+    } else if (!allRequiredGatesReady) {
+      lines.push(
+        `| _none_ | — | — | Not all pass: required gate(s) remain pending/NOT_VERIFIED (${pendingOrNotVerifiedGates.join(', ')}) |`,
+      )
+    } else {
+      lines.push(
+        `| _none_ | — | — | Fresh dry-run has 0 blockers; refresh committed \`${evidence.evidenceDocRel}\` before live IC assembly (committed matrix is ${evStatus}, not yet verified all-pass) |`,
+      )
+    }
+  } else {
+    for (const row of nvRows) {
+      lines.push(
+        `| \`${escapeCell(row.testId)}\` | ${row.artifact} | \`${row.blocker}\` | ${escapeCell(row.reason)} |`,
+      )
+    }
+  }
+  lines.push('')
+
+  lines.push('### Supplementary checks (uncounted)')
+  lines.push('')
+  lines.push('| Check | Latest Artifact | Status | Notes |')
+  lines.push('| --- | --- | --- | --- |')
+  if (evidence.supplementaryRows.length === 0) {
+    lines.push('| _none_ | — | — | No supplementary manifests present in this run |')
+  } else {
+    for (const s of evidence.supplementaryRows) {
+      lines.push(
+        `| ${escapeCell(s.check)} | ${s.artifact} | \`${escapeCell(s.status)}\` | ${escapeCell(s.notes)} |`,
+      )
+    }
+  }
+  lines.push('')
+
+  lines.push('## Gate changes since `main` (owner decision D300b audit list)')
+  lines.push('')
+  lines.push(
+    `Every commit touching \`.github/\`, \`tests/pending-gates.json\`, \`tests/suites.json\`, \`tests/architecture/\`, \`scripts/architecture/\`, \`scripts/run-suite.mjs\`, \`scripts/lib/suite-runner.mjs\`, or \`tools/merge-pr/\` between \`origin/${scope.mainBranch}\` and \`origin/${scope.integrationBranch}\` for post-merge audit:`,
+  )
+  lines.push('')
+  lines.push('| PR | Commit | Summary |')
+  lines.push('| --- | --- | --- |')
+  if (gateChanges.length === 0) {
+    lines.push('| _none_ | — | No gate files changed since `main` |')
+  } else {
+    for (const change of gateChanges) {
+      const prCell = change.prNumber ? `#${change.prNumber}` : '—'
+      lines.push(`| ${prCell} | \`${change.sha.slice(0, 7)}\` | ${escapeCell(change.subject)} |`)
+    }
+  }
+  lines.push('')
+
+  lines.push('## Known issues and trade-offs')
+  lines.push('')
+  lines.push('- **Owner-input blockers for remaining live Wave-2 gates:**')
+  lines.push('  - `D321` Claude test-home re-login (`CONDUCTABLE_TEST_CLAUDE_HOME`): required for live `PROV-03`, `MSG-03`, `E01`, `E02`, and `E05` runs.')
+  lines.push('  - Telegram and Discord test bot credentials: required for live `E04-channels` smoke.')
+  lines.push('  - Feishu/Lark test app credentials (`D315`): required for live `E04-feishu` smoke.')
+  lines.push(
+    `- **Recorded trade-offs:** ${knownIssues.tradeOffCount} trade-off(s) in \`docs/assumptions.md\` and \`docs/assumptions/L*.md\` (full table in [\`${evidence.evidenceDocRel}#known-limits\`](${evidence.evidenceDocRel}#known-limits)).`,
+  )
+  lines.push('')
+
+  const markdown = lines.join('\n')
+  const leakViolations = findPublicSafetyViolations(markdown)
+  if (leakViolations.length > 0) {
+    throw new Error(`Public-safety check failed for IC PR body:\n- ${leakViolations.join('\n- ')}`)
+  }
+  return markdown
+}
+
+/**
+ * Renders the draft PR body for `ic/m2-<yyyymmdd>` or `ic/w2-<yyyymmdd>` -> `main`.
  * @param {{
+ *   wave?: 'm2' | 'w2',
  *   icBranch: string,
  *   mainBranch: string,
  *   integrationBranch: string,
@@ -1323,20 +1922,25 @@ export function generateM2Evidence({
  *   evidenceCounts: Record<string, number>,
  *   committedEvidenceStatus?: 'up-to-date' | 'stale' | 'missing',
  *   gateChanges: readonly { sha: string, prNumber: string | null, subject: string }[],
+ *   notVerifiedRows?: readonly { testId: string, artifact: string, reason: string }[],
+ *   supplementaryRows?: readonly { check: string, artifact: string, status: string, notes: string }[],
+ *   tradeOffCount?: number,
  * }} data
  * @returns {string}
  */
 export function renderIcPrBody(data) {
+  if (data.wave === 'w2') {
+    return renderW2IcPrBodyFromModel(buildW2IcPrBodyModel(data))
+  }
+
   const shortMain = data.mainSha.slice(0, 7)
   const shortInt = data.integrationSha.slice(0, 7)
   const pendingSet = new Set(data.pendingGates)
   const evidenceStatus = data.committedEvidenceStatus ?? 'up-to-date'
-  const isW2 = data.wave === 'w2'
-  const waveTitle = isW2 ? 'Wave-2' : 'M2'
-  const evidenceDocRel = isW2 ? 'docs/delivery/W2-evidence.md' : 'docs/delivery/M2-evidence.md'
+  const evidenceDocRel = 'docs/delivery/M2-evidence.md'
 
   const lines = [
-    `# ${waveTitle} Integration Candidate (\`${data.icBranch}\` -> \`${data.mainBranch}\`)`,
+    `# M2 Integration Candidate (\`${data.icBranch}\` -> \`${data.mainBranch}\`)`,
     '',
     '## Scope summary',
     '',
@@ -1394,16 +1998,14 @@ export function renderIcPrBody(data) {
   }
   lines.push('- Evidence index: [`docs/delivery/evidence-index.md`](docs/delivery/evidence-index.md)')
   lines.push(
-    isW2
-      ? `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`W2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`W2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\``
-      : `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`M2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`M2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`Out of M2 scope (wave 2)=${data.evidenceCounts.OUT_OF_M2_SCOPE ?? 0}\``,
+    `- Requirement row counts (from committed \`${data.integrationBranch}@${shortInt}\`): \`M2: PASS=${data.evidenceCounts.PASS ?? 0}\`, \`M2: NOT_VERIFIED=${data.evidenceCounts.NOT_VERIFIED ?? 0}\`, \`Out of M2 scope (wave 2)=${data.evidenceCounts.OUT_OF_M2_SCOPE ?? 0}\``,
   )
   lines.push('')
 
   lines.push('## Gate changes since `main` (owner decision D300b audit list)')
   lines.push('')
   lines.push(
-    'Every commit touching `.github/`, `tests/pending-gates.json`, `tests/suites.json`, `tests/architecture/`, `scripts/architecture/`, `scripts/run-suite.mjs`, `scripts/lib/suite-runner.mjs`, or `tools/merge-pr/` between `origin/main` and `origin/integration/m2` for post-merge audit:',
+    `Every commit touching \`.github/\`, \`tests/pending-gates.json\`, \`tests/suites.json\`, \`tests/architecture/\`, \`scripts/architecture/\`, \`scripts/run-suite.mjs\`, \`scripts/lib/suite-runner.mjs\`, or \`tools/merge-pr/\` between \`origin/${data.mainBranch}\` and \`origin/${data.integrationBranch}\` for post-merge audit:`,
   )
   lines.push('')
   lines.push('| PR | Commit | Summary |')
@@ -1819,8 +2421,12 @@ export function runIcBuild(options = {}) {
     suites,
     pendingGates,
     evidenceCounts: linkedCounts,
+    freshEvidenceCounts: generatedEvidence.counts,
     committedEvidenceStatus,
     gateChanges,
+    notVerifiedRows: generatedEvidence.notVerifiedRows ?? [],
+    supplementaryRows: generatedEvidence.supplementaryRows ?? [],
+    tradeOffCount: generatedEvidence.tradeOffCount ?? 0,
   })
 
   mkdirSync(outDir, { recursive: true })
