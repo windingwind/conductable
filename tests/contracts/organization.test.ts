@@ -20,6 +20,8 @@ import {
 } from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import { writeProbeEvidence } from '../probes/support/index.js'
+import * as coordinationPlugin from '../../packages/coordination/src/index.js'
+import * as organizationPlugin from '../../packages/organization/src/index.js'
 import {
   DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
@@ -29,6 +31,7 @@ import {
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
+import * as sessionPlugin from '../../packages/session/src/index.js'
 import { apply as applySessionPlugin } from '../../packages/session/src/index.js'
 import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
@@ -1054,56 +1057,30 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       }
     }
 
-    // 6. Cordis peer declaring `[ORGANIZATION_SERVICE_KEY]: { required: false }` activates during Stage 1,
-    //    joins `migration-backup`, and when it fails Stage 1, Stage 2 stays pending with zero authority registered.
+    // 6. Real session + organization + coordination plugins in a fresh Cordis Context (no artificial Stage 1 holder):
+    //    a failing coordination DB fails Stage 1 (`migration-backup`), keeps Stages 2–6 pending, and leaves
+    //    endpoint authentication UNAVAILABLE (no authority activated despite failed migration).
     {
+      const dir = mkdtempSync(join(tmpdir(), 'conductable-org-s1-coord-'))
+      const badCoordDb = join(dir, 'bad-coordination.sqlite')
+      const seed = new DatabaseSync(badCoordDb)
+      seed.exec('PRAGMA user_version = 999;')
+      seed.close()
+
       const cordisCtx = new Context()
-      let peerStage1Joined = false
-      applySessionPlugin(cordisCtx, { dbPath: ':memory:' })
-      const rootReg = (cordisCtx as unknown as { get(k: string): ReporterRegistry | undefined }).get(
-        '__conductableRecoveryGateReporterRegistry',
-      )
-      const stage1Blocker = rootReg?.registerOwner('test-cordis-stage1-holder', ['migration-backup'])
-      stage1Blocker?.start('migration-backup')
-      const orgFork = cordisCtx.plugin({
-        name: 'conductable-organization',
-        inject: {
-          [ACCESS_SERVICE_KEY]: { required: false },
-          [RECOVERY_GATE_SERVICE_KEY]: { required: false },
-        },
-        apply: c => applyOrganizationPlugin(c, { dbPath: ':memory:' }),
-      })
-      // Mount a Stage 1 peer declaring `[ORGANIZATION_SERVICE_KEY]: { required: false }` (matching
-      // @conductable/coordination's top-level inject): because organization provides
-      // conductableOrganizationV1 synchronously in Stage 1, the peer activates while Stage 1 is
-      // still open and joins `migration-backup` before Stage 2 runs.
-      const peerFork = cordisCtx.plugin({
-        name: 'test-stage1-org-peer',
-        inject: {
-          [ORGANIZATION_SERVICE_KEY]: { required: false },
-          [RECOVERY_GATE_SERVICE_KEY]: { required: false },
-        },
-        apply(c) {
-          const g = c.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
-          const reg = (c as unknown as { get(k: string): ReporterRegistry | undefined }).get(
-            '__conductableRecoveryGateReporterRegistry',
-          )
-          const s1 = g?.snapshot().stages.find(s => s.stage === 'migration-backup')?.status
-          if (reg && (s1 === 'pending' || s1 === 'running')) {
-            peerStage1Joined = true
-            const h = reg.registerOwner('test-stage1-org-peer', ['migration-backup'])
-            h.start('migration-backup')
-            h.complete('migration-backup', 'failed')
-          }
-        },
-      })
+      const sessionFork = cordisCtx.plugin(sessionPlugin, { dbPath: ':memory:' })
+      const orgFork = cordisCtx.plugin(organizationPlugin, { dbPath: ':memory:' })
+      const coordFork = cordisCtx.plugin(coordinationPlugin, { dbPath: badCoordDb })
       try {
-        await Promise.all([orgFork.await(), peerFork.await()])
+        await sessionFork.await()
+        await orgFork.await()
+        await coordFork.await().catch(() => {
+          // Expected: coordination fails Stage 1 on unsupported schema version 999.
+        })
         const gate = cordisCtx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
         const access = cordisCtx.get(ACCESS_SERVICE_KEY) as AccessServiceV1
         expect(gate).toBeDefined()
         const stage1 = await gate.waitFor('migration-backup')
-        expect(peerStage1Joined).toBe(true)
         expect(stage1.status).toBe('failed')
         expect(gate.snapshot().stages.slice(1).map(s => s.status)).toEqual([
           'pending',
@@ -1127,8 +1104,10 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
         expect(authRes.ok).toBe(false)
         if (!authRes.ok) expect(authRes.error.code).toBe('UNAVAILABLE')
       } finally {
-        await peerFork.dispose()
+        await coordFork.dispose()
         await orgFork.dispose()
+        await sessionFork.dispose()
+        rmSync(dir, { recursive: true, force: true })
       }
     }
   })
