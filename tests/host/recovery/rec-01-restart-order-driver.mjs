@@ -515,7 +515,7 @@ async function runBoot2(ctx, mods, env, script) {
       })
       scopeCtx.plugin(mods.conductorMod, {
         enabled: true,
-        bindings: [
+        testBindings: [
           makeConductorBinding('owner', 'dsh:recovery-test', () => {
             conductorSubscribeCalls += 1
           }),

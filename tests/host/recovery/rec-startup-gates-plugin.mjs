@@ -199,7 +199,7 @@ async function runOrderedWithBarriers(ctx, mods) {
       })
       scopeCtx.plugin(conductorMod, {
         enabled: true,
-        bindings: [
+        testBindings: [
           makeConductorBinding('owner', 'rec-held-prov', () => {
             conductorSubscribeCalls += 1
           }),
@@ -399,7 +399,7 @@ async function runHeldDeliveryWithCoordReady(ctx, mods) {
       })
       scopeCtx.plugin(conductorMod, {
         enabled: true,
-        bindings: [
+        testBindings: [
           makeConductorBinding('owner', 'rec-held-deliv-prov', () => {
             conductorSubscribeCalls += 1
           }),
@@ -1040,7 +1040,7 @@ async function runFailClosedCases(ctx, mods) {
       })
       scopeCtx.plugin(conductorMod, {
         enabled: true,
-        bindings: [
+        testBindings: [
           makeConductorBinding('owner', 'dsh:stage2-fail', () => {
             conductorSubscribesAfterStage2Fail += 1
           }),
@@ -1132,7 +1132,7 @@ async function runFailClosedCases(ctx, mods) {
       })
       scopeCtx.plugin(conductorMod, {
         enabled: true,
-        bindings: [
+        testBindings: [
           makeConductorBinding('owner', 'dsh:corrupt-coord', () => {
             corruptCoordConductorSubscribes += 1
           }),

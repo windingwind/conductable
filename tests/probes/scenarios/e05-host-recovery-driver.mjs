@@ -494,7 +494,7 @@ async function runBoot2(ctx, mods, env) {
       })
       scopeCtx.plugin(mods.conductorMod, {
         enabled: true,
-        bindings: [
+        testBindings: [
           {
             participantId: 'owner',
             providerInstanceId: 'dsh:e05-live',

@@ -1,5 +1,5 @@
 import { ACCESS_SERVICE_KEY, type BoundClientV1 } from '@conductable/api-v1/access'
-import type { DecisionEventV1 } from '@conductable/api-v1/coordination'
+import { COORDINATION_SERVICE_KEY, type DecisionEventV1 } from '@conductable/api-v1/coordination'
 import type { ParticipantId } from '@conductable/api-v1/organization'
 import {
   RECOVERY_GATE_SERVICE_KEY,
@@ -216,8 +216,12 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
-  it('declares reactive ctx.inject dependencies for ACCESS_SERVICE_KEY and RECOVERY_GATE_SERVICE_KEY', () => {
-    expect(REQUIRED_PRODUCTION_SERVICES).toEqual([ACCESS_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY])
+  it('declares reactive ctx.inject dependencies for ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, and RECOVERY_GATE_SERVICE_KEY', () => {
+    expect(REQUIRED_PRODUCTION_SERVICES).toEqual([
+      ACCESS_SERVICE_KEY,
+      COORDINATION_SERVICE_KEY,
+      RECOVERY_GATE_SERVICE_KEY,
+    ])
     const injectedDeps: Array<readonly string[]> = []
     const fakeCtx = {
       get: () => undefined,
@@ -229,7 +233,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       logger: { warn: () => {} },
     } as unknown as Context
     apply(fakeCtx, { bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID }] })
-    expect(injectedDeps).toEqual([[ACCESS_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY]])
+    expect(injectedDeps).toEqual([[ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY]])
   })
 
   it('registers Stage 6 owner, awaits outbox ready, then runs start(automation) -> runtime.start() -> complete(automation, ready)', async () => {
@@ -612,7 +616,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     expect(host2.getStatus()).toMatchObject({
       state: 'unavailable',
       reason: 'missing_access_service',
-      missingDependencies: [ACCESS_SERVICE_KEY],
+      missingDependencies: [ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY],
       bindingCount: 1,
       activeBindingCount: 0,
     })

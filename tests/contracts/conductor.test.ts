@@ -1,6 +1,6 @@
 import { ACCESS_SERVICE_KEY, type BoundClientV1 } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId } from '../../packages/api-v1/src/common/index.js'
-import type { DecisionEventV1 } from '../../packages/api-v1/src/coordination/index.js'
+import { COORDINATION_SERVICE_KEY, type DecisionEventV1 } from '../../packages/api-v1/src/coordination/index.js'
 import type { EndpointRef, ParticipantId, ScopeId } from '../../packages/api-v1/src/organization/index.js'
 import {
   RECOVERY_GATE_SERVICE_KEY,
@@ -287,26 +287,11 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
     orgRepo.ensureDefaultPersonalOrg()
     const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
     const access1 = createAccessService()
-    access1.register('authority', orgRuntime.authority)
+    let disposeAuthority = access1.register('authority', orgRuntime.authority)
     access1.register('view', orgRuntime.viewProvider)
 
     const subscribedParticipants: string[] = []
     const activeListeners = new Set<(ev: DecisionEventV1) => void>()
-    access1.register('view', {
-      kind: 'coordination',
-      open: (principal) =>
-        ({
-          subscribeDecisions: (_filter: unknown, cb: (ev: DecisionEventV1) => void) => {
-            if (principal.subject.kind === 'participant') {
-              subscribedParticipants.push(principal.subject.participantId)
-            }
-            activeListeners.add(cb)
-            return () => {
-              activeListeners.delete(cb)
-            }
-          },
-        }) as never,
-    })
 
     // Seed conductor participant + active primary binding through real organization commands.
     const ownerAuth = await access1.authenticate({ kind: 'localOwner', secret: access1.getOwnerSecret() })
@@ -317,6 +302,13 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
       changes: [
         { kind: 'createParticipant', id: LEAD_P, participantKind: 'agent', name: 'Lead Conductor' },
         { kind: 'addMember', memberId: LEAD_P, scopeId: 'personal' as ScopeId },
+        {
+          kind: 'grantCapability',
+          principalId: LEAD_P,
+          capability: 'coordination.decision.respond',
+          scopeId: 'personal' as ScopeId,
+          effect: 'allow',
+        },
       ],
     })
     expect(commitRes.ok).toBe(true)
@@ -349,11 +341,12 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
     const gate1 = createRecoveryGate()
     const gate2 = createRecoveryGate()
     let accessProviderFork: { dispose(): void | Promise<void> } | undefined
+    let coordProviderFork: { dispose(): void | Promise<void> } | undefined
     let gateProviderFork: { dispose(): void | Promise<void> } | undefined
     let conductorFork: { dispose(): void | Promise<void> } | undefined
 
     try {
-      // 1. Mount conductor with serializable config ONLY before access/gate exist -> loud UNAVAILABLE.
+      // 1. Mount conductor with serializable config ONLY before access/coordination/gate exist -> loud UNAVAILABLE.
       conductorFork = root.plugin(conductorPlugin, serializableConfig)
       await flushMicrotasks()
       const statusBefore = (
@@ -362,14 +355,14 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
       expect(statusBefore).toMatchObject({
         state: 'unavailable',
         reason: 'missing_access_service',
-        missingDependencies: [ACCESS_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY],
+        missingDependencies: [ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY],
         bindingCount: 1,
         activeBindingCount: 0,
       })
       expect(warnings.some(w => w.includes('UNAVAILABLE'))).toBe(true)
       expect(activeListeners.size).toBe(0)
 
-      // 2. Provide real AccessServiceV1 + RecoveryGate -> Cordis re-wires conductor automatically.
+      // 2. Provide AccessServiceV1 + RecoveryGate WITHOUT coordination yet -> stays unavailable (no false active).
       accessProviderFork = root.plugin((c) => {
         const sc = c as unknown as { provide(k: string): void; set(k: string, v: unknown): void }
         sc.provide(ACCESS_SERVICE_KEY)
@@ -383,7 +376,6 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
         sc.set(REPORTER_REGISTRY_KEY, Object.freeze({ registerOwner: gate1.registerOwner }))
       })
       await flushMicrotasks()
-
       const g1Stages = gate1.registerOwner('test-pi01-g1', [
         'migration-backup',
         'identity-grants',
@@ -401,7 +393,39 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
         g1Stages.start(stage)
         g1Stages.complete(stage, 'ready')
       }
-      await new Promise(r => setTimeout(r, 25))
+      await new Promise(r => setTimeout(r, 20))
+      expect(activeListeners.size).toBe(0)
+      expect(
+        (root.get(CONDUCTOR_STATUS_SERVICE_KEY) as conductorPlugin.ConductorStatusHandle | undefined)?.getStatus()
+          ?.state,
+      ).toBe('unavailable')
+
+      // 3. Late-register coordination view + provide conductableCoordinationV1 WITHOUT replacing access or gate ->
+      //    conductor automatically wires, mints BoundClientV1, and transitions to active/1.
+      const provideCoord = () =>
+        root.plugin((c) => {
+          const disposeView = access1.register('view', {
+            kind: 'coordination',
+            open: (principal) =>
+              ({
+                subscribeDecisions: (_filter: unknown, cb: (ev: DecisionEventV1) => void) => {
+                  if (principal.subject.kind === 'participant') {
+                    subscribedParticipants.push(principal.subject.participantId)
+                  }
+                  activeListeners.add(cb)
+                  return () => {
+                    activeListeners.delete(cb)
+                  }
+                },
+              }) as never,
+          })
+          const sc = c as unknown as { provide(k: string): void; set(k: string, v: unknown): void }
+          sc.provide(COORDINATION_SERVICE_KEY)
+          sc.set(COORDINATION_SERVICE_KEY, { kind: 'test-coordination' })
+          c.effect(() => () => disposeView())
+        })
+      coordProviderFork = provideCoord()
+      await new Promise(r => setTimeout(r, 30))
 
       expect(activeListeners.size).toBe(1)
       expect(subscribedParticipants).toEqual([LEAD_P])
@@ -414,7 +438,36 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
         activeBindingCount: 1,
       })
 
-      // 3. Reload the recovery gate service -> old conductor runtime disposes (0 leaked listeners)
+      // 4. Invalidate authority while keeping access and gate mounted -> listeners drop to 0 AND status
+      //    immediately reports unavailable(bindings_invalidated, activeBindingCount: 0).
+      disposeAuthority()
+      await flushMicrotasks()
+      expect(activeListeners.size).toBe(0)
+      expect(
+        (root.get(CONDUCTOR_STATUS_SERVICE_KEY) as conductorPlugin.ConductorStatusHandle | undefined)?.getStatus(),
+      ).toMatchObject({
+        state: 'unavailable',
+        reason: 'bindings_invalidated',
+        bindingCount: 1,
+        activeBindingCount: 0,
+      })
+
+      // Re-register authority and reload coordination -> recovers cleanly to active/1 with zero double subscription.
+      disposeAuthority = access1.register('authority', orgRuntime.authority)
+      await coordProviderFork.dispose()
+      await flushMicrotasks()
+      coordProviderFork = provideCoord()
+      await new Promise(r => setTimeout(r, 30))
+      expect(activeListeners.size).toBe(1)
+      expect(
+        (root.get(CONDUCTOR_STATUS_SERVICE_KEY) as conductorPlugin.ConductorStatusHandle | undefined)?.getStatus(),
+      ).toMatchObject({
+        state: 'active',
+        bindingCount: 1,
+        activeBindingCount: 1,
+      })
+
+      // 5. Reload the recovery gate service -> old conductor runtime disposes (0 leaked listeners)
       //    and re-wires cleanly onto gate2.
       await gateProviderFork.dispose()
       gate1.dispose()
@@ -447,13 +500,13 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
         g2Stages.start(stage)
         g2Stages.complete(stage, 'ready')
       }
-      await new Promise(r => setTimeout(r, 25))
+      await new Promise(r => setTimeout(r, 30))
 
       expect(activeListeners.size).toBe(1)
-      expect(subscribedParticipants).toEqual([LEAD_P, LEAD_P])
       expect(hasStrictStageOrdering(gate2.observer.snapshot())).toBe(true)
     } finally {
       await conductorFork?.dispose()
+      await coordProviderFork?.dispose()
       await gateProviderFork?.dispose()
       await accessProviderFork?.dispose()
       gate1.dispose()
@@ -461,6 +514,158 @@ describe('@conductable/conductor + @conductable/session RecoveryGate contract (A
       access1.dispose()
       db.close()
       expect(activeListeners.size).toBe(0)
+    }
+  })
+
+  it('fails closed with FORBIDDEN + loud status for human participants, foreign/channel bindings, missing grants, non-primary/ambiguous bindings, and unknown/client keys in bindings[]', async () => {
+    const db = openOrganizationDb(':memory:')
+    const orgRepo = new OrganizationRepository(db)
+    orgRepo.ensureDefaultPersonalOrg()
+    const orgRuntime = createOrganizationRuntime({ repository: orgRepo })
+    const access = createAccessService()
+    access.register('authority', orgRuntime.authority)
+    access.register('view', orgRuntime.viewProvider)
+    let subscribeCount = 0
+    access.register('view', {
+      kind: 'coordination',
+      open: () =>
+        ({
+          subscribeDecisions: () => {
+            subscribeCount += 1
+            return () => {}
+          },
+        }) as never,
+    })
+
+    const ownerAuth = await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() })
+    expect(ownerAuth.ok).toBe(true)
+    if (!ownerAuth.ok) return
+
+    const HUMAN_P = 'p_human_sec' as ParticipantId
+    const AGENT_NO_GRANT = 'p_agent_no_grant' as ParticipantId
+    const AGENT_FOREIGN = 'p_agent_foreign' as ParticipantId
+    const AGENT_CH = 'p_agent_channel' as ParticipantId
+    const AGENT_NON_PRIMARY = 'p_agent_non_primary' as ParticipantId
+    const AGENT_AMBIG = 'p_agent_ambig' as ParticipantId
+
+    await ownerAuth.value.organization.command('commit', {
+      requestId: asRequestId('pi01-sec-seed'),
+      changes: [
+        { kind: 'createParticipant', id: HUMAN_P, participantKind: 'human', name: 'Human Sec' },
+        { kind: 'createParticipant', id: AGENT_NO_GRANT, participantKind: 'agent', name: 'Agent NoGrant' },
+        { kind: 'createParticipant', id: AGENT_FOREIGN, participantKind: 'agent', name: 'Agent Foreign' },
+        { kind: 'createParticipant', id: AGENT_CH, participantKind: 'agent', name: 'Agent Channel' },
+        { kind: 'createParticipant', id: AGENT_NON_PRIMARY, participantKind: 'agent', name: 'Agent NonPrimary' },
+        { kind: 'createParticipant', id: AGENT_AMBIG, participantKind: 'agent', name: 'Agent Ambig' },
+        // Grant conductor capability to all except AGENT_NO_GRANT so each negative tests its own gate.
+        { kind: 'grantCapability', principalId: HUMAN_P, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_FOREIGN, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_CH, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_NON_PRIMARY, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+        { kind: 'grantCapability', principalId: AGENT_AMBIG, capability: 'coordination.decision.respond', scopeId: 'personal' as ScopeId },
+      ],
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1'),
+      participantId: HUMAN_P,
+      endpointRef: 'telegram:bot1:10001' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1b'),
+      participantId: AGENT_NO_GRANT,
+      endpointRef: 'provider-dsh:local:nogrant-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b1c'),
+      participantId: AGENT_FOREIGN,
+      endpointRef: 'provider-codex:local:foreign-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b2'),
+      participantId: AGENT_CH,
+      endpointRef: 'telegram:bot1:10002' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b3'),
+      participantId: AGENT_NON_PRIMARY,
+      endpointRef: 'provider-dsh:local:non-primary-1' as EndpointRef,
+      primary: false,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b4'),
+      participantId: AGENT_AMBIG,
+      endpointRef: 'provider-dsh:local:ambig-1' as EndpointRef,
+      primary: true,
+    })
+    await ownerAuth.value.organization.command('bindEndpoint', {
+      requestId: asRequestId('pi01-sec-b5'),
+      participantId: AGENT_AMBIG,
+      endpointRef: 'provider-dsh:local:ambig-2' as EndpointRef,
+      primary: true,
+    })
+
+    const badConfigs: readonly conductorPlugin.ConductorPluginConfig[] = [
+      { bindings: [{ participantId: HUMAN_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
+      { bindings: [{ participantId: AGENT_NO_GRANT, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
+      { bindings: [{ participantId: AGENT_FOREIGN, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] },
+      { bindings: [{ participantId: AGENT_CH, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId, endpointRef: 'telegram:bot1:10002' as EndpointRef }] },
+      { bindings: [{ participantId: AGENT_NON_PRIMARY, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId, endpointRef: 'provider-dsh:local:non-primary-1' as EndpointRef }] },
+      { bindings: [{ participantId: AGENT_AMBIG, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId, endpointRef: 'provider-dsh:local:ambig-1' as EndpointRef }] },
+      {
+        bindings: [
+          {
+            participantId: AGENT_AMBIG,
+            providerInstanceId: DSH_PID,
+            scopeId: 'personal' as ScopeId,
+            client: { check: () => ({ ok: true, value: undefined }) },
+          } as unknown as conductorPlugin.ConductorSerializableBindingConfig,
+        ],
+      },
+    ]
+
+    try {
+      for (const cfg of badConfigs) {
+        const gate = createRecoveryGate()
+        const stages = gate.registerOwner('sec-test-1-5', [
+          'migration-backup',
+          'identity-grants',
+          'provider-register-fence',
+          'native-snapshot-reconcile',
+          'outbox',
+        ])
+        const host = createFakeCtx(
+          new Map<string, unknown>([
+            [ACCESS_SERVICE_KEY, access],
+            [COORDINATION_SERVICE_KEY, { kind: 'test-coordination' }],
+            [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+            [REPORTER_REGISTRY_KEY, Object.freeze({ registerOwner: gate.registerOwner })],
+          ]),
+        )
+        applyConductor(host.ctx, cfg)
+        for (const s of [
+          'migration-backup',
+          'identity-grants',
+          'provider-register-fence',
+          'native-snapshot-reconcile',
+          'outbox',
+        ] as const) {
+          stages.start(s)
+          stages.complete(s, 'ready')
+        }
+        await new Promise(r => setTimeout(r, 20))
+        expect(subscribeCount).toBe(0)
+        expect(gate.observer.snapshot().stages.find(s => s.stage === 'automation')?.status).toBe('failed')
+        expect(host.warnings.some(w => w.includes('FORBIDDEN'))).toBe(true)
+        host.dispose()
+        gate.dispose()
+      }
+    } finally {
+      access.dispose()
+      db.close()
     }
   })
 })
