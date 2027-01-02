@@ -228,7 +228,15 @@ export function apply(ctx) {
       })
     }
 
-    const sessionPort = adaptSessionClientToDecisionSessionPort(sessionClient, 'dsh:local')
+    const rawSessionPort = adaptSessionClientToDecisionSessionPort(sessionClient, 'dsh:local')
+    const resolveCallsByNativeId = new Map()
+    const sessionPort = {
+      subscribe: (listener) => rawSessionPort.subscribe(listener),
+      async resolveRequest(input) {
+        resolveCallsByNativeId.set(input.nativeRequestId, (resolveCallsByNativeId.get(input.nativeRequestId) ?? 0) + 1)
+        return rawSessionPort.resolveRequest(input)
+      },
+    }
     const bridge = createDshDecisionBridge({
       providerInstanceId: 'dsh:local',
       scopeId: 'scope-dec03',
@@ -276,7 +284,9 @@ export function apply(ctx) {
           decision: { action: 'approve', decisionId: dec1.id },
         }
         const apply1 = await bridge.applyDecision(dec1Applied)
+        const resolveCallsAfterApply = resolveCallsByNativeId.get(dec1.nativeRequestId) ?? 0
         const replay1 = await bridge.applyDecision(dec1Applied)
+        const resolveCallsAfterReplay = resolveCallsByNativeId.get(dec1.nativeRequestId) ?? 0
         const send1Res = await send1
         record(tracePath, 'roundtrip_approve', {
           nativeRequestId: dec1.nativeRequestId,
@@ -287,6 +297,8 @@ export function apply(ctx) {
           applyKind: apply1.ok ? apply1.value.kind : apply1.error.code,
           replayOk: replay1.ok,
           replayKind: replay1.ok ? replay1.value.kind : replay1.error.code,
+          resolveRequestCallsAfterApply: resolveCallsAfterApply,
+          resolveRequestCallsAfterReplay: resolveCallsAfterReplay,
           approvalOutcomeCountAfterReplay: approvalOutcomes.length,
           toolOutcome: approvalOutcomes[0]?.outcome ?? null,
           sendState: send1Res.ok ? send1Res.value.state : send1Res.error.code,
@@ -401,8 +413,13 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
   const createdAt = nowIsoTimestamp()
   const expiresAt = toIsoTimestamp(Date.now() + 300_000)
   const listeners = new Set<(ev: RuntimeEventV1) => void>()
-  let resolveCalls = 0
-  let resolveCallsOnConflict = 0
+  const capturedCalls: Array<{
+    readonly sessionRef: typeof sessionRef
+    readonly nativeRequestId: string
+    readonly actionDigest: string
+    readonly generation: number
+    readonly decision: { readonly action: string; readonly decisionId?: string }
+  }> = []
   const pendingReq: PendingRequest = {
     nativeRequestId: `${kind}-req-1`,
     sessionRef,
@@ -419,12 +436,24 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
       listeners.add(cb)
       return () => { listeners.delete(cb) }
     },
-    resolveRequest: async (input: { readonly actionDigest: string; readonly requestId: unknown }) => {
+    resolveRequest: async (input: {
+      readonly sessionRef: typeof sessionRef
+      readonly nativeRequestId: string
+      readonly actionDigest: string
+      readonly generation: number
+      readonly decision: { readonly action: string; readonly decisionId?: string }
+      readonly requestId: unknown
+    }) => {
+      capturedCalls.push({
+        sessionRef: input.sessionRef,
+        nativeRequestId: input.nativeRequestId,
+        actionDigest: input.actionDigest,
+        generation: input.generation,
+        decision: input.decision,
+      })
       if (input.actionDigest !== digest) {
-        resolveCallsOnConflict += 1
         return fail(conductableError('CONFLICT', 'Action digest mismatch'))
       }
-      resolveCalls += 1
       return ok({ state: 'completed' as const })
     },
   }
@@ -484,6 +513,10 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     expect(opened.ok).toBe(true)
     if (!opened.ok) throw new Error(`${kind} requestDecisionForPending failed`)
     const dec = opened.value
+    expect(dec.target).toEqual(pendingReq.sessionRef)
+    expect(dec.nativeRequestId).toBe(pendingReq.nativeRequestId)
+    expect(dec.actionDigest).toBe(pendingReq.actionDigest)
+    expect(dec.sessionGeneration).toBe(pendingReq.generation)
 
     const conflictRes = await bridge.applyDecision({
       ...dec,
@@ -495,6 +528,8 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     })
     expect(conflictRes.ok).toBe(false)
     if (!conflictRes.ok) expect(conflictRes.error.code).toBe('CONFLICT')
+    const resolveCallsOnConflict = capturedCalls.length
+    expect(resolveCallsOnConflict).toBe(0)
 
     const decided: DecisionV1 = {
       ...dec,
@@ -504,15 +539,29 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
       decision: { action: 'approve', decisionId: dec.id },
     }
     const firstApply = await bridge.applyDecision(decided)
-    const replayApply = await bridge.applyDecision(decided)
     expect(firstApply.ok).toBe(true)
-    expect(replayApply.ok).toBe(true)
     if (firstApply.ok) expect(firstApply.value.kind).toBe('applied')
+    expect(capturedCalls).toHaveLength(1)
+    expect(capturedCalls[0]).toEqual({
+      sessionRef: pendingReq.sessionRef,
+      nativeRequestId: pendingReq.nativeRequestId,
+      actionDigest: pendingReq.actionDigest,
+      generation: pendingReq.generation,
+      decision: { action: 'approve', decisionId: dec.id },
+    })
+
+    const replayApply = await bridge.applyDecision(decided)
+    expect(replayApply.ok).toBe(true)
     if (replayApply.ok) expect(replayApply.value.kind).toBe('replayed')
-    expect(resolveCalls).toBe(1)
+    expect(capturedCalls).toHaveLength(1)
     return {
-      applyOnce: firstApply.ok && firstApply.value.kind === 'applied' && replayApply.ok && replayApply.value.kind === 'replayed' && resolveCalls === 1,
-      resolveRequestCalls: resolveCalls,
+      applyOnce:
+        firstApply.ok &&
+        firstApply.value.kind === 'applied' &&
+        replayApply.ok &&
+        replayApply.value.kind === 'replayed' &&
+        capturedCalls.length === 1,
+      resolveRequestCalls: capturedCalls.length,
       replayIdempotent: replayApply.ok && replayApply.value.kind === 'replayed',
       staleDigestConflict: !conflictRes.ok && conflictRes.error.code === 'CONFLICT',
       resolveCallsOnConflict,
@@ -611,6 +660,8 @@ describe('DEC-03 real DSH host decision bridge (scripted model)', () => {
     })
     expect(approve?.replayOk).toBe(true)
     expect(approve?.replayKind).toBe('replayed')
+    expect(approve?.resolveRequestCallsAfterApply).toBe(1)
+    expect(approve?.resolveRequestCallsAfterReplay).toBe(1)
     expect(approve?.approvalOutcomeCountAfterReplay).toBe(1)
 
     // Verify shared @conductable/api-v1/common computeActionDigest equality (RFC 8785 §3.2.3 key vector)
@@ -650,18 +701,23 @@ describe('DEC-03 real DSH host decision bridge (scripted model)', () => {
 
     const codexBridgeRes = await verifyBridgeApplyOnce('codex', codexProviderDigest)
     const claudeBridgeRes = await verifyBridgeApplyOnce('claude', claudeProviderDigest)
+    const dshResolveCallsAfterApply = Number(approve?.resolveRequestCallsAfterApply ?? 0)
+    const dshResolveCallsAfterReplay = Number(approve?.resolveRequestCallsAfterReplay ?? 0)
+    const dshOutcomeCount = Number(approve?.approvalOutcomeCountAfterReplay ?? 0)
     const dshApplyOnce =
       approve?.applyOk === true &&
       approve?.applyKind === 'applied' &&
       approve?.replayOk === true &&
       approve?.replayKind === 'replayed' &&
-      approve?.approvalOutcomeCountAfterReplay === 1
+      dshResolveCallsAfterApply === 1 &&
+      dshResolveCallsAfterReplay === 1 &&
+      dshOutcomeCount === 1
 
     const providersSummary = {
       dsh: {
         sharedDigestEqual: dshSharedDigestEqual && approve?.digestMatchesRfc8785 === true,
         applyOnce: dshApplyOnce,
-        resolveRequestCalls: 1,
+        resolveRequestCalls: dshResolveCallsAfterReplay,
         replayIdempotent: approve?.replayOk === true && approve?.replayKind === 'replayed',
         staleDigestConflict: denyAndGuards?.badDigestCode === 'CONFLICT',
       },
@@ -717,8 +773,8 @@ describe('DEC-03 real DSH host decision bridge (scripted model)', () => {
           providersSummary.codex.applyOnce &&
           providersSummary.claude.applyOnce,
         applyOnce: {
-          approvedDeliveries: 1,
-          resolveRequestCalls: 1,
+          approvedDeliveries: dshOutcomeCount,
+          resolveRequestCalls: dshResolveCallsAfterReplay,
           replayIdempotent:
             providersSummary.dsh.replayIdempotent &&
             providersSummary.codex.replayIdempotent &&
@@ -731,16 +787,17 @@ describe('DEC-03 real DSH host decision bridge (scripted model)', () => {
         providers: providersSummary,
       },
       sideEffects: {
-        dshApprovalOutcomes: 1,
+        dshApprovalOutcomes: dshOutcomeCount,
+        dshResolveRequestCalls: dshResolveCallsAfterReplay,
         codexResolveRequestCalls: codexBridgeRes.resolveRequestCalls,
         claudeResolveRequestCalls: claudeBridgeRes.resolveRequestCalls,
       },
       logs: [
-        '[DEC-03] DSH real-host ctx.approval bridge + Codex & Claude decision bridges verified for shared RFC 8785 computeActionDigest equality and apply-once idempotency',
+        '[DEC-03] DSH via real host ctx.approval (scripted model); Codex and Claude via real decision bridges with fake session and coordination ports; shared RFC 8785 computeActionDigest equality and apply-once idempotency verified',
       ],
       trace: events as Record<string, unknown>[],
       notes:
-        'Real-DSH-host DEC-03 verification with per-provider shared-digest equality (RFC 8785 §3.2.3) and apply-once criteria for DSH, Codex, and Claude.',
+        'DEC-03 deterministic verification: DSH via real host ctx.approval (scripted model); Codex and Claude via the real decision bridges with fake session and coordination ports; shared RFC 8785 §3.2.3 computeActionDigest equality and apply-once criteria verified across all three providers.',
       caseSlug: 'dec03-decision-bridge',
     })
     expect(existsSync(written.manifestPath)).toBe(true)
