@@ -42,7 +42,7 @@ function runDsh(dshHome: string, args: readonly string[], envExtra: Record<strin
 }
 
 describe('Real-host integration and restart durability (@conductable/coordination)', () => {
-  it('activates BoundClientV1.coordination, enforces terminal-task grant fence, and persists tasks/ledger/leases across DSH host restarts', () => {
+  it('activates BoundClientV1.coordination, enforces terminal-task grant fence, persists tasks/ledger, and fences stale leases on Boot 2 recovery across DSH host restarts', () => {
     expect(existsSync(DSH_CLI), `pinned DSH CLI must exist at ${DSH_CLI}`).toBe(true)
     expect(existsSync(SESSION_PLUGIN), 'build @conductable/session before running host test').toBe(true)
     expect(existsSync(ORG_PLUGIN), 'build @conductable/organization before running host test').toBe(true)

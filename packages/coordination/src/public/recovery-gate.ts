@@ -106,13 +106,13 @@ export function registerCoordinationStage1Owner(
   let registeredStage1 = false
   let registeredStage5 = false
 
-  if (gate && internalRegistry && !hasExplicitReporter) {
+  if (gate && internalRegistry) {
     const preSnap = gate.snapshot()
     const preStage1 = preSnap.stages.find((s) => s.stage === 'migration-backup')?.status
     const preStage5 = preSnap.stages.find((s) => s.stage === 'outbox')?.status
     if (preStage1 === 'pending' || preStage1 === 'running') {
       const stagesToOwn: RestartRecoveryStageV1[] =
-        preStage5 === 'pending' || preStage5 === 'running'
+        !hasExplicitReporter && (preStage5 === 'pending' || preStage5 === 'running')
           ? ['migration-backup', 'outbox']
           : ['migration-backup']
       try {
@@ -168,6 +168,8 @@ export interface StartCoordinationStage5Options {
   readonly allowStandaloneWithoutGate?: boolean
   readonly pollIntervalMs?: number
   readonly restartReconcileOptions?: RestartReconcileOptions
+  /** Invoked when Stage 5 reaches aggregate readiness (or standalone/hot-reload arms). */
+  readonly onOutboxReady?: () => void
 }
 
 /** Lifecycle handle returned by `startCoordinationStage5Gate`. */
@@ -239,6 +241,7 @@ export function startCoordinationStage5Gate(
   const armOutboxLoop = () => {
     if (stopped || workerArmed) return
     workerArmed = true
+    options.onOutboxReady?.()
     timer = setInterval(kickDrain, options.pollIntervalMs ?? 25)
     timer.unref()
   }
@@ -311,27 +314,52 @@ export function startCoordinationStage5Gate(
         startupPromise = (async () => {
           let shouldArm = false
           try {
-            const stage4 = await gate.waitFor('native-snapshot-reconcile', {
-              signal: abortController.signal,
-            })
+            let stage4: Awaited<ReturnType<RecoveryGateObserverV1['waitFor']>>
+            try {
+              stage4 = await gate.waitFor('native-snapshot-reconcile', {
+                signal: abortController.signal,
+              })
+            } catch (err) {
+              if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
+                warnLog(
+                  ctx,
+                  `conductable-coordination Stage 4 wait aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                )
+              }
+              return
+            }
             if (stopped || (stage4.status !== 'ready' && stage4.status !== 'degraded')) return
+
             boundReporter.startOutbox()
-            runtime.reconcileAfterRestart(options.restartReconcileOptions)
-            await drainStartupBacklog()
+            try {
+              runtime.reconcileAfterRestart(options.restartReconcileOptions)
+              await drainStartupBacklog()
+            } catch (err) {
+              if (!stopped && !abortController.signal.aborted) {
+                safeCompleteOutbox(boundReporter, 'failed', {
+                  error: err instanceof Error ? err.name : 'unknown',
+                })
+                warnLog(
+                  ctx,
+                  `conductable-coordination Stage 5 initial pass failed: ${err instanceof Error ? err.name : 'unknown'}`,
+                )
+              }
+              return
+            }
             if (stopped) return
             safeCompleteOutbox(boundReporter, 'ready')
-            const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
-            if (stopped || stage5.status !== 'ready') return
-            shouldArm = true
-          } catch (err) {
-            if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
-              safeCompleteOutbox(boundReporter, 'failed', {
-                error: err instanceof Error ? err.name : 'unknown',
-              })
-              warnLog(
-                ctx,
-                `conductable-coordination Stage 5 startup gate aborted: ${err instanceof Error ? err.name : 'unknown'}`,
-              )
+
+            try {
+              const stage5 = await gate.waitFor('outbox', { signal: abortController.signal })
+              if (stopped || stage5.status !== 'ready') return
+              shouldArm = true
+            } catch (err) {
+              if (!stopped && !abortController.signal.aborted && !isGateCancellationError(err)) {
+                warnLog(
+                  ctx,
+                  `conductable-coordination Stage 5 readiness wait aborted: ${err instanceof Error ? err.name : 'unknown'}`,
+                )
+              }
             }
           } finally {
             if (draining === startupPromise) draining = undefined

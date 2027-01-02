@@ -122,6 +122,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
   let decisionService: ReturnType<typeof createDecisionService> | undefined
   let runtime: CoordinationRuntime | undefined
   let stage5Started = false
+  let decisionDispatchAllowed = !stage1.gate
   try {
     decisionService = createDecisionService({
       repository: activeDecisionRepo,
@@ -144,6 +145,7 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       ...(config?.autoDispatchDecisionApply !== undefined
         ? { autoDispatchDecisionApply: config.autoDispatchDecisionApply }
         : {}),
+      isDecisionDispatchAllowed: () => decisionDispatchAllowed,
     })
     publishEvents = runtime.publishEvents
 
@@ -175,6 +177,9 @@ export function apply(ctx: Context, config?: CoordinationPluginConfig): void {
       ...(config?.restartReconcileOptions
         ? { restartReconcileOptions: config.restartReconcileOptions }
         : {}),
+      onOutboxReady: () => {
+        decisionDispatchAllowed = true
+      },
     })
     stage5Started = true
 
