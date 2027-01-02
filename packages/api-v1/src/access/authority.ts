@@ -7,7 +7,12 @@
  */
 import type { Disposer, ResultV1 } from '../common/index.js'
 import type { BindingId, EndpointRef, ParticipantId } from '../organization/types.js'
-import type { IngressCredentialKind, IngressCredentialV1, IngressId } from './credentials.js'
+import {
+  REMOTE_UI_INGRESS_ID,
+  type IngressCredentialKind,
+  type IngressCredentialV1,
+  type IngressId,
+} from './credentials.js'
 import type { AccessSubjectV1, AuthorityRequestV1 } from './principal.js'
 
 /** What an ingress verifier vouches for: the endpoint the credential controls. */
@@ -30,6 +35,38 @@ export interface IngressVerifierV1 {
   readonly accepts: readonly IngressCredentialKind[]
   /** Resolves the endpoint a credential controls; `undefined` when the credential is unknown, revoked or pending. */
   verify(credential: IngressCredentialV1): Promise<VerifiedEndpointV1 | undefined>
+}
+
+/** Token verification callback for a remote or UI ingress (`kind: 'remoteUi'`, ADR-0007 §3, D326 PI-02). */
+export type RemoteUiTokenVerifierV1 = (
+  token: string,
+) => Promise<VerifiedEndpointV1 | undefined> | VerifiedEndpointV1 | undefined
+
+/** Specialized `IngressVerifierV1` restricted to `remoteUi` credentials (ADR-0007 §3, D326 PI-02). */
+export interface RemoteUiIngressVerifierV1 extends IngressVerifierV1 {
+  /** Strictly accepts `remoteUi` credentials only. */
+  readonly accepts: readonly ['remoteUi']
+}
+
+/**
+ * Builds an `IngressVerifierV1` restricted to `kind: 'remoteUi'` credentials for the given
+ * `ingressId` (defaults to `REMOTE_UI_INGRESS_ID`). Rejects other credential kinds and mismatched
+ * ingress ids with `undefined` without echoing token values.
+ */
+export function createRemoteUiIngressVerifier(input: {
+  readonly id?: IngressId
+  readonly verifyToken: RemoteUiTokenVerifierV1
+}): RemoteUiIngressVerifierV1 {
+  const id = input.id ?? REMOTE_UI_INGRESS_ID
+  return {
+    id,
+    accepts: ['remoteUi'],
+    async verify(credential: IngressCredentialV1): Promise<VerifiedEndpointV1 | undefined> {
+      if (credential.kind !== 'remoteUi' || credential.ingressId !== id) return undefined
+      if (credential.token.trim().length === 0) return undefined
+      return await input.verifyToken(credential.token)
+    },
+  }
 }
 
 /** Active endpoint binding resolved by the authority adapter. */
