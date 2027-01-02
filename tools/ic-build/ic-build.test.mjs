@@ -1711,7 +1711,15 @@ process.exit(1)
         },
         true,
       )
-      writeRun(evOk, 'E07', '2027-01-02T01-00-06Z', { actual: { upgradedCleanly: true } }, true)
+      const e07FullSubCriteria = {
+        frozenV1Unmodified: 'PASS',
+        v1V2Coexistence: 'PASS',
+        incompatibleRangeRefused: 'PASS',
+        upgradePreservesDataAndPatches: 'PASS',
+        rollbackRestoresPreviousVersion: 'PASS',
+        realDshPluginInstallUpgrade: 'PASS',
+      }
+      writeRun(evOk, 'E07', '2027-01-02T01-00-06Z', { actual: { subCriteria: e07FullSubCriteria } }, true)
       writeRun(evOk, 'E07-compat', '2027-01-02T01-00-07Z', {
         command: 'pnpm test:compat',
         actual: {
@@ -1881,7 +1889,7 @@ process.exit(1)
         },
         true,
       )
-      writeRun(evNeg, 'E07', '2027-01-02T01-01-05Z', { actual: { upgradedCleanly: true } }, true)
+      writeRun(evNeg, 'E07', '2027-01-02T01-01-05Z', { actual: { subCriteria: e07FullSubCriteria } }, true)
       writeRun(evNeg, 'E07-compat', '2027-01-02T01-01-06Z', {
         command: 'pnpm test:compat',
         actual: {
@@ -1997,10 +2005,15 @@ process.exit(1)
           reasonRe: /missing: user configuration edits preserved/,
         },
         {
-          name: 'E07 rejects upgradedCleanly=false even with passing E07-compat',
+          name: 'E07 rejects realDshPluginInstallUpgrade=NOT_VERIFIED even with passing E07-compat',
           row: 'E07',
           live: true,
-          actual: { upgradedCleanly: false },
+          actual: {
+            subCriteria: {
+              ...e07FullSubCriteria,
+              realDshPluginInstallUpgrade: 'NOT_VERIFIED',
+            },
+          },
           extraRuns: [
             {
               testId: 'E07-compat',
@@ -2023,13 +2036,13 @@ process.exit(1)
               },
             },
           ],
-          reasonRe: /missing: live extension upgrade completed cleanly/,
+          reasonRe: /missing: real DSH plugin install and upgrade verified \(E07\)/,
         },
         {
           name: 'E07 rejects E07-compat with deleted subcriteria object',
           row: 'E07',
           live: true,
-          actual: { upgradedCleanly: true },
+          actual: { subCriteria: e07FullSubCriteria },
           extraRuns: [
             {
               testId: 'E07-compat',

@@ -1194,11 +1194,57 @@ export const W2_ACCEPTANCE_TEST_META = {
       evaluateSubcriteria(
         [
           {
-            label: 'live extension upgrade completed cleanly',
+            label: 'frozen v1 extension runs unmodified (E07)',
             check: (m) => {
               const a = asRecord(m.actual)
               const sc = asRecord(a?.subCriteria)
-              return checkBooleanOrSubcriterion(sc?.liveUpgrade, a?.upgradedCleanly)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.frozenV1Unmodified)
+            },
+          },
+          {
+            label: 'v1 and v2 extension coexistence (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.v1V2Coexistence)
+            },
+          },
+          {
+            label: 'incompatible API ranges refused (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.incompatibleRangeRefused)
+            },
+          },
+          {
+            label: 'upgrade preserves durable data and user patches (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.upgradePreservesDataAndPatches)
+            },
+          },
+          {
+            label: 'rollback restores previous version cleanly (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.rollbackRestoresPreviousVersion)
+            },
+          },
+          {
+            label: 'real DSH plugin install and upgrade verified (E07)',
+            check: (m) => {
+              const a = asRecord(m.actual)
+              const sc = asRecord(a?.subCriteria)
+              if (a?.upgradedCleanly === false) return false
+              return checkBooleanOrSubcriterion(sc?.realDshPluginInstallUpgrade)
             },
           },
         ],
