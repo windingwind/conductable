@@ -222,7 +222,12 @@ function startTransportTurn(
         return { kind: 'deny', message: 'Tool permission input could not be canonicalized for approval binding.' }
       }
       if (!opened) {
-        return { kind: 'deny', message: 'Turn is no longer active in current provider generation.' }
+        return {
+          kind: 'deny',
+          message: permPrompt.signal.aborted
+            ? 'Request aborted before resolution.'
+            : 'Turn is no longer active in current provider generation.',
+        }
       }
       host.emit({ kind: 'request.opened', request: opened.request, sessionRef: record.ref })
       host.emitObserved(record, 'native-event')

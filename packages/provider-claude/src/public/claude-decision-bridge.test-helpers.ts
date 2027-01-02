@@ -337,7 +337,7 @@ export function makeFakeCoordination(now: () => IsoTimestamp = () => BASE_TIME) 
 }
 
 export async function flushMicrotasks(rounds = 10): Promise<void> {
-  await new Promise<void>((r) => setTimeout(r, 10))
+  await new Promise<void>((r) => setTimeout(r, 40))
   for (let i = 0; i < rounds; i += 1) {
     await Promise.resolve()
   }

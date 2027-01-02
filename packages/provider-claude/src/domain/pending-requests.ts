@@ -54,8 +54,9 @@ export class PendingRequestGate {
     generation: number,
     isStillActive?: () => boolean,
   ): Promise<{ readonly request: PendingRequest; readonly promise: Promise<ClaudePermissionOutcome> } | null> {
+    if (prompt.signal.aborted) return null
     const actionDigest = await computeActionDigest(prompt.toolName, prompt.input)
-    if (isStillActive && !isStillActive()) return null
+    if (prompt.signal.aborted || (isStillActive && !isStillActive())) return null
     const request: PendingRequest = {
       nativeRequestId: prompt.requestId,
       sessionRef,

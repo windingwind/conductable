@@ -443,6 +443,22 @@ describe('createClaudeDecisionBridge core flows (ADR-0011 DEC-03 / E04)', () => 
     expect(outcome.kind).toBe('deny')
     expect(coord.requestInputs).toHaveLength(0)
 
+    // Aborting during the async digest window also denies without emitting request.opened or opening a Decision.
+    const ac = new AbortController()
+    const abortedPromise = turn.params.onPermissionRequest({
+      requestId: 'req_aborted_during_digest',
+      toolUseId: 'toolu_aborted_1',
+      toolName: 'Write',
+      input: { file_path: 'aborted.txt', content: 'x' },
+      signal: ac.signal,
+    })
+    ac.abort()
+    const abortedOutcome = await abortedPromise
+    await flushMicrotasks()
+
+    expect(abortedOutcome.kind).toBe('deny')
+    expect(coord.requestInputs).toHaveLength(0)
+
     turn.finish()
     bridge.dispose()
     provider.dispose()
