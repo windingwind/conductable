@@ -354,17 +354,17 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
           deferredToolName: string
           deferredActionDigest: string
         },
-      ): { allowed: boolean; hookOutput: { hookSpecificOutput: { permissionDecision: string } } }
+      ): Promise<{ allowed: boolean; hookOutput: { hookSpecificOutput: { permissionDecision: string } } }>
     }
     const toolInput = { file_path: '/tmp/a.txt', content: 'ok' }
-    const digest = computeActionDigest('Write', toolInput)
+    const digest = await computeActionDigest('Write', toolInput)
     const expected = {
       sessionId: 's1',
       deferredToolUseId: 'toolu_1',
       deferredToolName: 'Write',
       deferredActionDigest: digest,
     }
-    const wrongSession = childMod.decideResumePreToolUse(
+    const wrongSession = await childMod.decideResumePreToolUse(
       { session_id: 'other', tool_name: 'Write', tool_input: toolInput },
       'toolu_1',
       expected,
@@ -372,7 +372,7 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     expect(wrongSession.allowed).toBe(false)
     expect(wrongSession.hookOutput.hookSpecificOutput.permissionDecision).toBe('deny')
 
-    const missingSession = childMod.decideResumePreToolUse(
+    const missingSession = await childMod.decideResumePreToolUse(
       { tool_name: 'Write', tool_input: toolInput },
       'toolu_1',
       expected,
@@ -380,7 +380,7 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     expect(missingSession.allowed).toBe(false)
     expect(missingSession.hookOutput.hookSpecificOutput.permissionDecision).toBe('deny')
 
-    const exactMatch = childMod.decideResumePreToolUse(
+    const exactMatch = await childMod.decideResumePreToolUse(
       { session_id: 's1', tool_name: 'Write', tool_input: toolInput },
       'toolu_1',
       expected,
@@ -606,9 +606,9 @@ describe('PROV-03 L3 real Claude probes', () => {
     const workspace = makeProbeWorkspace('approval')
     const allowPath = join(workspace, 'approved.txt')
     const denyPath = join(workspace, 'denied.txt')
-    const allowDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_ALLOW_OK' })
-    const tamperedContentDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_TAMPERED_CONTENT' })
-    const denyDigest = computeActionDigest('Write', { file_path: denyPath, content: 'L3_DENY_ME' })
+    const allowDigest = await computeActionDigest('Write', { file_path: allowPath, content: 'L3_ALLOW_OK' })
+    const tamperedContentDigest = await computeActionDigest('Write', { file_path: allowPath, content: 'L3_TAMPERED_CONTENT' })
+    const denyDigest = await computeActionDigest('Write', { file_path: denyPath, content: 'L3_DENY_ME' })
     const provider = makeProvider(workspace, disposableAuth?.configDir ?? null)
     const trace: Record<string, unknown>[] = []
     let allowedCount = 0

@@ -148,7 +148,7 @@ describe('createClaudeDecisionBridge restart & fail-safe semantics (ADR-0011 §4
       scopeId: SCOPE_ID,
       target: sessionRef,
       nativeRequestId: 'toolu_skip_1',
-      actionDigest: computeActionDigest('Write', { file_path: 'skip.txt' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'skip.txt' }),
       sessionGeneration: 1,
       route: [{ stageIndex: 0, approverId: APPROVER_ID, kind: 'human' }],
       currentStage: 0,
@@ -300,7 +300,7 @@ describe('createClaudeDecisionBridge restart & fail-safe semantics (ADR-0011 §4
         kind: 'approval',
         status: 'pending',
         summary: 'gen2',
-        actionDigest: computeActionDigest('Write', { file_path: 'overlap.txt', content: 'gen2' }),
+        actionDigest: await computeActionDigest('Write', { file_path: 'overlap.txt', content: 'gen2' }),
         createdAt: BASE_TIME,
         generation: 2,
       })
@@ -310,7 +310,7 @@ describe('createClaudeDecisionBridge restart & fail-safe semantics (ADR-0011 §4
         kind: 'approval',
         status: 'pending',
         summary: 'gen3',
-        actionDigest: computeActionDigest('Write', { file_path: 'overlap.txt', content: 'gen3' }),
+        actionDigest: await computeActionDigest('Write', { file_path: 'overlap.txt', content: 'gen3' }),
         createdAt: BASE_TIME,
         generation: 3,
       })
@@ -382,7 +382,7 @@ describe('createClaudeDecisionBridge restart & fail-safe semantics (ADR-0011 §4
       kind: 'approval',
       status: 'pending',
       summary: 'gen1',
-      actionDigest: computeActionDigest('Write', { file_path: 'r.txt', content: 'g1' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'r.txt', content: 'g1' }),
       createdAt: BASE_TIME,
       generation: 1,
     })
@@ -392,7 +392,7 @@ describe('createClaudeDecisionBridge restart & fail-safe semantics (ADR-0011 §4
       kind: 'approval',
       status: 'pending',
       summary: 'gen2',
-      actionDigest: computeActionDigest('Write', { file_path: 'r.txt', content: 'g2' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'r.txt', content: 'g2' }),
       createdAt: BASE_TIME,
       generation: 2,
     })
@@ -402,7 +402,7 @@ describe('createClaudeDecisionBridge restart & fail-safe semantics (ADR-0011 §4
       kind: 'approval',
       status: 'pending',
       summary: 'gen3',
-      actionDigest: computeActionDigest('Write', { file_path: 'r.txt', content: 'g3' }),
+      actionDigest: await computeActionDigest('Write', { file_path: 'r.txt', content: 'g3' }),
       createdAt: BASE_TIME,
       generation: 3,
     })
