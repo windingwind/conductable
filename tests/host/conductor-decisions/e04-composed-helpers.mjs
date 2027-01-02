@@ -2,10 +2,16 @@
  * Shared fixtures, wake/channel payload parsers, fake channel transports, and org/ingress setup
  * for the composed real-DSH-host E04 scenario (`e04-composed-driver.mjs`, R05 DEC-01..03, E04).
  */
+import { randomBytes } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 import { conductableError, fail, ok } from '../../../packages/api-v1/lib/common/index.js'
 import { COORDINATION_ACTIONS } from '../../../packages/api-v1/lib/coordination/index.js'
 import { makeSessionRef } from '../../../packages/api-v1/lib/session/index.js'
+import {
+  FakeFeishuApiClient,
+  encryptFeishuPayloadForTest,
+  signFeishuWebhookForTest,
+} from '../../../packages/channel-feishu/lib/index.js'
 
 export const INGRESS_ID = 'e04-composed:ingress'
 export const DSH_PID = 'provider-dsh:local'
@@ -20,6 +26,17 @@ export const T0 = '2027-01-01T12:00:00.000Z'
 export const EXP = '2028-01-01T00:00:00.000Z'
 export const SEC_EP = 'telegram:100001:200001'
 export const FIN_EP = 'discord:300001:400001'
+export const FEISHU_APP_ID = 'cli_e04app01'
+export const FEISHU_OPEN_ID = 'ou_e04ops0001'
+export const OPS_EP = `feishu:${FEISHU_APP_ID}:${FEISHU_OPEN_ID}`
+
+/** Generates ephemeral per-run test webhook credentials at runtime (zero static literals in repo). */
+export function createEphemeralFeishuTestConfig() {
+  return {
+    encryptKey: randomBytes(16).toString('hex'),
+    verificationToken: randomBytes(16).toString('hex'),
+  }
+}
 
 /** Appends one structured JSONL trace record to `tracePath`. */
 export function emit(tracePath, event, data = {}) {
@@ -103,7 +120,7 @@ export function parseDeliveredDecisionTuple(delivery, expected) {
   throw new Error(`channel delivery missing expected decision tuple ${JSON.stringify(expected)}`)
 }
 
-/** Deterministic E04 escalation policy: low-risk -> inner conductor; security/billing -> 2 conductors -> domain human. */
+/** Deterministic E04 escalation policy: low-risk -> inner conductor; security/billing/ops -> 2 conductors -> domain human. */
 export function makeEscalationPolicy() {
   return {
     id: 'pol-e04-composed',
@@ -114,7 +131,12 @@ export function makeEscalationPolicy() {
           reason: 'low-risk handled by inner conductor',
         }
       }
-      const human = input.domain === 'billing' ? 'p_human_fin' : 'p_human_sec'
+      const human =
+        input.domain === 'billing'
+          ? 'p_human_fin'
+          : input.domain === 'ops'
+            ? 'p_human_ops'
+            : 'p_human_sec'
       return {
         route: [
           { stageIndex: 0, approverId: 'p_lead', kind: 'conductor', domain: input.domain },
@@ -125,6 +147,54 @@ export function makeEscalationPolicy() {
       }
     },
   }
+}
+
+/** Creates an event-driven wrapper around `FakeFeishuApiClient` so tests await deliveries with zero fixed sleeps. */
+export function createObservableFeishuApiClient() {
+  const client = new FakeFeishuApiClient()
+  const waiters = []
+  const origSend = client.sendMessage.bind(client)
+  client.sendMessage = async (req) => {
+    const res = await origSend(req)
+    const sentMsg = client.sent[client.sent.length - 1]
+    if (sentMsg) {
+      for (let i = waiters.length - 1; i >= 0; i -= 1) {
+        const w = waiters[i]
+        if (w.predicate(sentMsg)) {
+          waiters.splice(i, 1)
+          w.resolve(sentMsg)
+        }
+      }
+    }
+    return res
+  }
+  const waitForSent = (predicate, timeoutMs = 15_000) => {
+    const existing = client.sent.find((m) => predicate(m))
+    if (existing) return Promise.resolve(existing)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for Feishu outbound message')), timeoutMs)
+      waiters.push({
+        predicate,
+        resolve: (val) => {
+          clearTimeout(timer)
+          resolve(val)
+        },
+      })
+    })
+  }
+  return { client, waitForSent }
+}
+
+/** Builds a signed encrypted Feishu HTTP webhook envelope (optionally tampering the signature). */
+export function buildSignedFeishuWebhook({ payload, encryptKey, timestampSec, nonce, tamperSignature = false }) {
+  const encrypted = encryptFeishuPayloadForTest(JSON.stringify(payload), encryptKey)
+  const rawBody = JSON.stringify({ encrypt: encrypted })
+  const timestamp = String(timestampSec)
+  const validSig = signFeishuWebhookForTest(timestamp, nonce, encryptKey, rawBody)
+  const signatureHex = tamperSignature
+    ? `${validSig.slice(0, -1)}${validSig.endsWith('0') ? '1' : '0'}`
+    : validSig
+  return { timestamp, nonce, signatureHex, rawBody }
 }
 
 /** Builds an `AccessPrincipalV1` backed by a real authenticated `BoundClientV1` check/invalidation lifecycle. */
@@ -224,7 +294,7 @@ export async function setupE04OrgAndBindings(access) {
     'session.resolveRequest',
     'request.approval',
   ]
-  const participants = ['p_worker', 'p_lead', 'p_director', 'p_human_sec', 'p_human_fin']
+  const participants = ['p_worker', 'p_lead', 'p_director', 'p_human_sec', 'p_human_fin', 'p_human_ops']
   unwrapOk(
     await owner.organization.command('commit', {
       requestId: 'e04-org-setup',
@@ -259,6 +329,7 @@ export async function setupE04OrgAndBindings(access) {
   const bDir = unwrapOk(await bind('e04-bind-dir', 'p_director', dirEp), 'bind p_director')
   const bSec = unwrapOk(await bind('e04-bind-sec', 'p_human_sec', SEC_EP), 'bind p_human_sec')
   const bFin = unwrapOk(await bind('e04-bind-fin', 'p_human_fin', FIN_EP), 'bind p_human_fin')
+  const bOps = unwrapOk(await bind('e04-bind-ops', 'p_human_ops', OPS_EP), 'bind p_human_ops')
 
   const tokenMap = new Map([
     ['tok-worker', { endpointRef: workerEp, epoch: bWorker.epoch }],
@@ -266,6 +337,7 @@ export async function setupE04OrgAndBindings(access) {
     ['tok-dir', { endpointRef: dirEp, epoch: bDir.epoch }],
     ['tok-sec', { endpointRef: SEC_EP, epoch: bSec.epoch }],
     ['tok-fin-1', { endpointRef: FIN_EP, epoch: bFin.epoch }],
+    ['tok-ops', { endpointRef: OPS_EP, epoch: bOps.epoch }],
   ])
   const disposeIngress = access.register('ingress', {
     id: INGRESS_ID,
@@ -288,6 +360,7 @@ export async function setupE04OrgAndBindings(access) {
     bDir,
     bSec,
     bFin,
+    bOps,
     tokenMap,
     disposeIngress,
     workerBound: await auth('tok-worker', 'auth p_worker'),
@@ -295,5 +368,6 @@ export async function setupE04OrgAndBindings(access) {
     dirBound: await auth('tok-dir', 'auth p_director'),
     secBound: await auth('tok-sec', 'auth p_human_sec'),
     finBound1: await auth('tok-fin-1', 'auth p_human_fin epoch 1'),
+    opsBound: await auth('tok-ops', 'auth p_human_ops'),
   }
 }

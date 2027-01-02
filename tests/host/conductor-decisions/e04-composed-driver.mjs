@@ -10,6 +10,7 @@
  */
 import { join } from 'node:path'
 import { conductableError, fail, ok } from '../../../packages/api-v1/lib/common/index.js'
+import { createFeishuChannelRuntime } from '../../../packages/channel-feishu/lib/index.js'
 import { createConductorRuntime } from '../../../packages/conductor/lib/index.js'
 import {
   CoordinationRepository,
@@ -37,21 +38,27 @@ import {
 } from '../../../packages/provider-dsh/lib/index.js'
 import {
   assertApplyCallMatches,
+  buildSignedFeishuWebhook,
   CLAUDE_WORKER_PID,
   CLAUDE_WORKER_SESSION,
   CODEX_PID,
   CODEX_SESSION,
+  createEphemeralFeishuTestConfig,
   createFakeChannelTransport,
+  createObservableFeishuApiClient,
   DSH_PID,
   DSH_WORKER_PID,
   DSH_WORKER_SESSION,
   emit,
   EXP,
+  FEISHU_APP_ID,
+  FEISHU_OPEN_ID,
   FIN_EP,
   INGRESS_ID,
   makeBoundPrincipal,
   makeConductorClient,
   makeEscalationPolicy,
+  OPS_EP,
   parseAndAssertWake,
   parseDeliveredDecisionTuple,
   SCOPE,
@@ -73,8 +80,8 @@ export const inject = [
 
 async function runE04(access, dshHome, tracePath) {
   const ctx = await setupE04OrgAndBindings(access)
-  const { owner, leadRef, dirRef, bWorker, bLead, bDir, bSec, bFin, tokenMap, disposeIngress } = ctx
-  const { workerBound, leadBound, dirBound, secBound, finBound1 } = ctx
+  const { owner, leadRef, dirRef, bWorker, bLead, bDir, bSec, bFin, bOps, tokenMap, disposeIngress } = ctx
+  const { workerBound, leadBound, dirBound, secBound, finBound1, opsBound } = ctx
 
   const msgDb = openMessagingDb(join(dshHome, 'e04-messaging.sqlite'))
   const msgRuntime = createMessagingRuntime({
@@ -129,7 +136,36 @@ async function runE04(access, dshHome, tracePath) {
     ['p_director', dirBound],
     ['p_human_sec', secBound],
     ['p_human_fin', finBound1],
+    ['p_human_ops', opsBound],
   ])
+
+  const feishuApiObs = createObservableFeishuApiClient()
+  const feishuCfg = createEphemeralFeishuTestConfig()
+  let feishuCallbackVerified = false
+  const feishuRuntime = createFeishuChannelRuntime({
+    appId: FEISHU_APP_ID,
+    dbPath: join(dshHome, 'e04-feishu.sqlite'),
+    apiClient: feishuApiObs.client,
+    access,
+    mode: 'http',
+    encryptKey: feishuCfg.encryptKey,
+    verificationToken: feishuCfg.verificationToken,
+    onDecisionCallback: async (client, input) => {
+      const chk = client.check()
+      if (!chk.ok) return chk
+      feishuCallbackVerified = true
+      const opsCoord = coordRuntime.viewProvider.open(makeBoundPrincipal('p_human_ops', client, bOps.epoch))
+      return opsCoord.command('respondDecision', {
+        requestId: input.requestId,
+        decisionId: input.decisionId,
+        revision: input.revision,
+        expectedActionDigest: input.actionDigest,
+        decision: { action: input.action },
+      })
+    },
+  })
+  const disposeFeishuIngress = access.register('ingress', feishuRuntime.ingressVerifier)
+  const disposeFeishuTransport = msgRuntime.registry.register('endpoint', feishuRuntime.transport)
 
   const disposeHumanNotifier = workerCoord.subscribeDecisions({ kinds: ['decision.escalated'] }, (ev) => {
     void (async () => {
@@ -637,9 +673,143 @@ async function runE04(access, dshHome, tracePath) {
       throw new Error(`expected claudeApply=applied|replayed, got ${JSON.stringify(claudeApply)}`)
     }
 
-    // Exact-once + full payload assertions across Codex (3), DSH (1), and Claude (1) bridges.
-    if (resolveCalls.length !== 3) {
-      throw new Error(`expected exactly 3 Codex resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
+    // 6. Feishu adapter leg (E04-feishu): ops domain routes through nested conductors to Feishu endpoint
+    //    with exact-once FakeFeishuApiClient delivery; signature-mismatch HTTP webhook is rejected
+    //    fail-closed before auth/mutation; valid signed+encrypted card callback approves and applies once.
+    const dOps = unwrapOk(
+      await codexBridge.requestDecisionForPending({
+        nativeRequestId: 'nr-codex-ops',
+        sessionRef: CODEX_SESSION,
+        kind: 'approval',
+        actionDigest: 'sha256:codex-ops',
+        generation: 1,
+        openedAt: T0,
+        expiresAt: EXP,
+        detail: { domain: 'ops' },
+      }),
+      'open codex ops decision',
+    )
+    await conductor.whenIdle()
+    const leadInboxOps = unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox ops').items
+    const wakeOpsLead = parseAndAssertWake(leadInboxOps, {
+      to: 'p_lead',
+      decisionId: dOps.id,
+      stage: 0,
+      revision: 0,
+      actionDigest: 'sha256:codex-ops',
+    })
+    const escOps1 = unwrapOk(
+      await leadCoord.command('escalateDecision', {
+        requestId: 'e04-ops-esc-1',
+        decisionId: wakeOpsLead.decisionId,
+        revision: wakeOpsLead.revision,
+        reason: 'escalate ops to director',
+      }),
+      'escalate ops -> director',
+    ).decision
+    if (escOps1.id !== dOps.id) throw new Error('DecisionId changed on ops stage 0 -> 1 escalation')
+    await conductor.whenIdle()
+
+    const dirInboxOps = unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox ops').items
+    const wakeOpsDir = parseAndAssertWake(dirInboxOps, {
+      to: 'p_director',
+      decisionId: dOps.id,
+      stage: 1,
+      revision: 1,
+      actionDigest: 'sha256:codex-ops',
+    })
+    const escOps2 = unwrapOk(
+      await dirCoord.command('escalateDecision', {
+        requestId: 'e04-ops-esc-2',
+        decisionId: wakeOpsDir.decisionId,
+        revision: wakeOpsDir.revision,
+        reason: 'escalate ops to Feishu human',
+      }),
+      'escalate ops -> Feishu human',
+    ).decision
+    if (escOps2.id !== dOps.id) throw new Error('DecisionId changed on ops stage 1 -> 2 escalation')
+
+    const feishuSent = await feishuApiObs.waitForSent(
+      (msg) => msg.request.receiveId === FEISHU_OPEN_ID && msg.request.content.includes(`decisionId=${dOps.id}`),
+    )
+    if (feishuSent.request.receiveIdType !== 'open_id' || feishuApiObs.client.sent.length !== 1) {
+      throw new Error(`expected exact-once Feishu open_id delivery, got ${JSON.stringify(feishuApiObs.client.sent)}`)
+    }
+    if (
+      !feishuSent.request.content.includes('revision=2') ||
+      !feishuSent.request.content.includes('stage=2') ||
+      !feishuSent.request.content.includes('actionDigest=sha256:codex-ops')
+    ) {
+      throw new Error(`Feishu delivery missing decision tuple: ${feishuSent.request.content}`)
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const feishuCardPayload = (eventId) => ({
+      schema: '2.0',
+      header: {
+        event_id: eventId,
+        event_type: 'card.action.trigger',
+        token: feishuCfg.verificationToken,
+        app_id: FEISHU_APP_ID,
+      },
+      event: {
+        operator: { open_id: FEISHU_OPEN_ID },
+        context: { open_chat_id: 'oc_e04ops0001' },
+        action: {
+          value: {
+            decisionId: dOps.id,
+            revision: 2,
+            actionDigest: 'sha256:codex-ops',
+            action: 'approve',
+            reason: 'approved via Feishu card',
+          },
+        },
+      },
+    })
+
+    // 6a. Signature-mismatch HTTP webhook MUST be rejected with FORBIDDEN and zero side effects.
+    const badSigHook = buildSignedFeishuWebhook({
+      payload: feishuCardPayload('evt_e04_feishu_bad_sig'),
+      encryptKey: feishuCfg.encryptKey,
+      timestampSec: nowSec,
+      nonce: 'n_e04_bad_sig_1',
+      tamperSignature: true,
+    })
+    const badSigRes = await feishuRuntime.handleHttpWebhook(badSigHook)
+    if (badSigRes.kind !== 'rejected' || badSigRes.code !== 'FORBIDDEN') {
+      throw new Error(`expected signature-mismatch webhook rejection (FORBIDDEN), got ${JSON.stringify(badSigRes)}`)
+    }
+    const stillPendingOps = unwrapOk(await workerCoord.query('getDecision', { decisionId: dOps.id }), 'get ops after bad sig')
+    if (stillPendingOps.status !== 'pending' || stillPendingOps.revision !== 2 || resolveCalls.length !== 3) {
+      throw new Error(`signature-mismatch webhook mutated state: ${JSON.stringify({ stillPendingOps, calls: resolveCalls.length })}`)
+    }
+
+    // 6b. Valid signed+encrypted HTTP webhook card callback authenticates p_human_ops and approves once.
+    const validHook = buildSignedFeishuWebhook({
+      payload: feishuCardPayload('evt_e04_feishu_ok'),
+      encryptKey: feishuCfg.encryptKey,
+      timestampSec: nowSec,
+      nonce: 'n_e04_valid_1',
+    })
+    const validRes = await feishuRuntime.handleHttpWebhook(validHook)
+    if (validRes.kind !== 'dispatched') {
+      throw new Error(`expected valid Feishu webhook dispatched, got ${JSON.stringify(validRes)}`)
+    }
+    if (!feishuCallbackVerified) {
+      throw new Error('expected Feishu onDecisionCallback to run with live authenticated BoundClientV1')
+    }
+    const opsApproved = unwrapOk(await workerCoord.query('getDecision', { decisionId: dOps.id }), 'get ops after valid webhook')
+    if (opsApproved.status !== 'approved' || opsApproved.decidedBy !== 'p_human_ops') {
+      throw new Error(`expected ops decision approved by p_human_ops, got ${JSON.stringify(opsApproved)}`)
+    }
+    const opsApply = unwrapOk(await codexBridge.applyDecision(opsApproved), 'codex apply ops')
+    if (opsApply.kind !== 'applied' && opsApply.kind !== 'replayed') {
+      throw new Error(`expected opsApply=applied|replayed, got ${JSON.stringify(opsApply)}`)
+    }
+
+    // Exact-once + full payload assertions across Codex (4), DSH (1), and Claude (1) bridges.
+    if (resolveCalls.length !== 4) {
+      throw new Error(`expected exactly 4 Codex resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
     }
     if (dshResolveCalls.length !== 1) {
       throw new Error(`expected exactly 1 DSH resolveRequest call total, got ${JSON.stringify(dshResolveCalls)}`)
@@ -671,6 +841,14 @@ async function runE04(access, dshHome, tracePath) {
       requestId: deterministicCodexApplyRequestId(dFin.id, finApproved.revision),
       action: 'approve',
     })
+    assertApplyCallMatches(resolveCalls[3], {
+      sessionId: CODEX_SESSION.id,
+      nativeRequestId: 'nr-codex-ops',
+      actionDigest: 'sha256:codex-ops',
+      generation: 1,
+      requestId: deterministicCodexApplyRequestId(dOps.id, opsApproved.revision),
+      action: 'approve',
+    })
     assertApplyCallMatches(dshResolveCalls[0], {
       sessionId: DSH_WORKER_SESSION.id,
       nativeRequestId: 'nr-dsh-sec',
@@ -699,6 +877,7 @@ async function runE04(access, dshHome, tracePath) {
           'nr-codex-low': 1,
           'nr-codex-sec': 1,
           'nr-codex-fin': 1,
+          'nr-codex-ops': 1,
           'nr-dsh-sec': 1,
           'nr-claude-fin': 1,
         },
@@ -706,8 +885,20 @@ async function runE04(access, dshHome, tracePath) {
       e04: {
         securityHumanAccountId: tgDelivery.address.accountId,
         billingHumanAccountId: dcDelivery.address.accountId,
+        opsHumanEndpointRef: OPS_EP,
         telegramDeliveries: tg.deliveries.length,
         discordDeliveries: dc.deliveries.length,
+        feishuDeliveries: feishuApiObs.client.sent.length,
+      },
+      e04Feishu: {
+        feishuEndpointRef: OPS_EP,
+        feishuDeliveries: feishuApiObs.client.sent.length,
+        exactOnceDelivery: feishuApiObs.client.sent.length === 1,
+        signatureMismatchRejected: true,
+        signatureMismatchCode: badSigRes.code,
+        distinctHumanRoutingVerified: true,
+        cardCallbackVerified: true,
+        feishuAppliedExactlyOnce: true,
       },
     })
   } finally {
@@ -720,6 +911,9 @@ async function runE04(access, dshHome, tracePath) {
     decService.dispose()
     decRepo.close()
     taskDb.close()
+    disposeFeishuTransport()
+    disposeFeishuIngress()
+    feishuRuntime.dispose()
     disposeTg()
     disposeDc()
     disposeWakePolicy()
@@ -734,7 +928,10 @@ export function apply(ctx) {
   const dshHome = process.env.DSH_HOME
   if (!tracePath || !dshHome) return
   void runE04(ctx.conductableAccessV1, dshHome, tracePath).catch((err) => {
-    emit(tracePath, 'probe/error', { message: err instanceof Error ? err.message : String(err) })
+    emit(tracePath, 'probe/error', {
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    })
     process.exitCode = 1
   })
 }
