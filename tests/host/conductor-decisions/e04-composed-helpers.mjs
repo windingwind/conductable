@@ -20,6 +20,8 @@ export const T0 = '2027-01-01T12:00:00.000Z'
 export const EXP = '2028-01-01T00:00:00.000Z'
 export const SEC_EP = 'telegram:100001:200001'
 export const FIN_EP = 'discord:300001:400001'
+const OPS_FEISHU_EP = 'feishu:cli_e04app01:ou_e04ops0001'
+const OTHER_FEISHU_EP = 'feishu:cli_e04app01:ou_e04sec0002'
 
 /** Appends one structured JSONL trace record to `tracePath`. */
 export function emit(tracePath, event, data = {}) {
@@ -103,7 +105,7 @@ export function parseDeliveredDecisionTuple(delivery, expected) {
   throw new Error(`channel delivery missing expected decision tuple ${JSON.stringify(expected)}`)
 }
 
-/** Deterministic E04 escalation policy: low-risk -> inner conductor; security/billing -> 2 conductors -> domain human. */
+/** Deterministic E04 escalation policy: low-risk -> inner conductor; security/billing/ops -> 2 conductors -> domain human. */
 export function makeEscalationPolicy() {
   return {
     id: 'pol-e04-composed',
@@ -114,7 +116,12 @@ export function makeEscalationPolicy() {
           reason: 'low-risk handled by inner conductor',
         }
       }
-      const human = input.domain === 'billing' ? 'p_human_fin' : 'p_human_sec'
+      const human =
+        input.domain === 'billing'
+          ? 'p_human_fin'
+          : input.domain === 'ops'
+            ? 'p_human_ops'
+            : 'p_human_sec'
       return {
         route: [
           { stageIndex: 0, approverId: 'p_lead', kind: 'conductor', domain: input.domain },
@@ -224,7 +231,7 @@ export async function setupE04OrgAndBindings(access) {
     'session.resolveRequest',
     'request.approval',
   ]
-  const participants = ['p_worker', 'p_lead', 'p_director', 'p_human_sec', 'p_human_fin']
+  const participants = ['p_worker', 'p_lead', 'p_director', 'p_human_sec', 'p_human_fin', 'p_human_ops']
   unwrapOk(
     await owner.organization.command('commit', {
       requestId: 'e04-org-setup',
@@ -258,7 +265,17 @@ export async function setupE04OrgAndBindings(access) {
   const bLead = unwrapOk(await bind('e04-bind-lead', 'p_lead', leadEp), 'bind p_lead')
   const bDir = unwrapOk(await bind('e04-bind-dir', 'p_director', dirEp), 'bind p_director')
   const bSec = unwrapOk(await bind('e04-bind-sec', 'p_human_sec', SEC_EP), 'bind p_human_sec')
+  unwrapOk(
+    await owner.organization.command('bindEndpoint', {
+      requestId: 'e04-bind-sec-feishu',
+      participantId: 'p_human_sec',
+      endpointRef: OTHER_FEISHU_EP,
+      primary: false,
+    }),
+    'bind p_human_sec secondary Feishu endpoint',
+  )
   const bFin = unwrapOk(await bind('e04-bind-fin', 'p_human_fin', FIN_EP), 'bind p_human_fin')
+  const bOps = unwrapOk(await bind('e04-bind-ops', 'p_human_ops', OPS_FEISHU_EP), 'bind p_human_ops')
 
   const tokenMap = new Map([
     ['tok-worker', { endpointRef: workerEp, epoch: bWorker.epoch }],
@@ -266,6 +283,7 @@ export async function setupE04OrgAndBindings(access) {
     ['tok-dir', { endpointRef: dirEp, epoch: bDir.epoch }],
     ['tok-sec', { endpointRef: SEC_EP, epoch: bSec.epoch }],
     ['tok-fin-1', { endpointRef: FIN_EP, epoch: bFin.epoch }],
+    ['tok-ops', { endpointRef: OPS_FEISHU_EP, epoch: bOps.epoch }],
   ])
   const disposeIngress = access.register('ingress', {
     id: INGRESS_ID,
@@ -288,6 +306,7 @@ export async function setupE04OrgAndBindings(access) {
     bDir,
     bSec,
     bFin,
+    bOps,
     tokenMap,
     disposeIngress,
     workerBound: await auth('tok-worker', 'auth p_worker'),
@@ -295,5 +314,6 @@ export async function setupE04OrgAndBindings(access) {
     dirBound: await auth('tok-dir', 'auth p_director'),
     secBound: await auth('tok-sec', 'auth p_human_sec'),
     finBound1: await auth('tok-fin-1', 'auth p_human_fin epoch 1'),
+    opsBound: await auth('tok-ops', 'auth p_human_ops'),
   }
 }

@@ -36,6 +36,12 @@ import {
   deterministicDshApplyRequestId,
 } from '../../../packages/provider-dsh/lib/index.js'
 import {
+  buildFeishuInteractiveWakeContent,
+  mountFeishuE04Runtime,
+  OPS_EP,
+  runFeishuE04Flow,
+} from './e04-composed-feishu.mjs'
+import {
   assertApplyCallMatches,
   CLAUDE_WORKER_PID,
   CLAUDE_WORKER_SESSION,
@@ -74,7 +80,7 @@ export const inject = [
 async function runE04(access, dshHome, tracePath) {
   const ctx = await setupE04OrgAndBindings(access)
   const { owner, leadRef, dirRef, bWorker, bLead, bDir, bSec, bFin, tokenMap, disposeIngress } = ctx
-  const { workerBound, leadBound, dirBound, secBound, finBound1 } = ctx
+  const { workerBound, leadBound, dirBound, secBound, finBound1, opsBound } = ctx
 
   const msgDb = openMessagingDb(join(dshHome, 'e04-messaging.sqlite'))
   const msgRuntime = createMessagingRuntime({
@@ -129,7 +135,10 @@ async function runE04(access, dshHome, tracePath) {
     ['p_director', dirBound],
     ['p_human_sec', secBound],
     ['p_human_fin', finBound1],
+    ['p_human_ops', opsBound],
   ])
+
+  const feishu = mountFeishuE04Runtime({ access, dshHome, coordRuntime, msgRuntime, workerBound })
 
   const disposeHumanNotifier = workerCoord.subscribeDecisions({ kinds: ['decision.escalated'] }, (ev) => {
     void (async () => {
@@ -137,18 +146,22 @@ async function runE04(access, dshHome, tracePath) {
       if (!got.ok) return
       const stage = got.value.route[got.value.currentStage]
       if (stage?.kind !== 'human') return
+      const content =
+        stage.approverId === 'p_human_ops'
+          ? buildFeishuInteractiveWakeContent(got.value)
+          : [
+              {
+                kind: 'text',
+                text: `Human approval required decisionId=${got.value.id} revision=${got.value.revision} stage=${got.value.currentStage} actionDigest=${got.value.actionDigest}`,
+              },
+            ]
       await ownerMsgView.command('send', {
         requestId: `e04-human-wake-${got.value.id}-r${got.value.revision}`,
         to: stage.approverId,
         scopeId: SCOPE,
         kind: 'request',
         delivery: 'wake',
-        content: [
-          {
-            kind: 'text',
-            text: `Human approval required decisionId=${got.value.id} revision=${got.value.revision} stage=${got.value.currentStage} actionDigest=${got.value.actionDigest}`,
-          },
-        ],
+        content,
       })
       while ((await msgRuntime.worker.processOnce()).kind !== 'idle') {
         // Drain until idle deterministically with zero fixed sleeps.
@@ -637,9 +650,22 @@ async function runE04(access, dshHome, tracePath) {
       throw new Error(`expected claudeApply=applied|replayed, got ${JSON.stringify(claudeApply)}`)
     }
 
-    // Exact-once + full payload assertions across Codex (3), DSH (1), and Claude (1) bridges.
-    if (resolveCalls.length !== 3) {
-      throw new Error(`expected exactly 3 Codex resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
+    // 6. Feishu adapter leg (E04-feishu): extracted to focused helper e04-composed-feishu.mjs.
+    const { dOps, opsApproved, e04Feishu } = await runFeishuE04Flow({
+      codexBridge,
+      conductor,
+      leadBound,
+      dirBound,
+      leadCoord,
+      dirCoord,
+      workerCoord,
+      feishu,
+      resolveCalls,
+    })
+
+    // Exact-once + full payload assertions across Codex (4), DSH (1), and Claude (1) bridges.
+    if (resolveCalls.length !== 4) {
+      throw new Error(`expected exactly 4 Codex resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
     }
     if (dshResolveCalls.length !== 1) {
       throw new Error(`expected exactly 1 DSH resolveRequest call total, got ${JSON.stringify(dshResolveCalls)}`)
@@ -671,6 +697,14 @@ async function runE04(access, dshHome, tracePath) {
       requestId: deterministicCodexApplyRequestId(dFin.id, finApproved.revision),
       action: 'approve',
     })
+    assertApplyCallMatches(resolveCalls[3], {
+      sessionId: CODEX_SESSION.id,
+      nativeRequestId: 'nr-codex-ops',
+      actionDigest: 'sha256:codex-ops',
+      generation: 1,
+      requestId: deterministicCodexApplyRequestId(dOps.id, opsApproved.revision),
+      action: 'approve',
+    })
     assertApplyCallMatches(dshResolveCalls[0], {
       sessionId: DSH_WORKER_SESSION.id,
       nativeRequestId: 'nr-dsh-sec',
@@ -699,6 +733,7 @@ async function runE04(access, dshHome, tracePath) {
           'nr-codex-low': 1,
           'nr-codex-sec': 1,
           'nr-codex-fin': 1,
+          'nr-codex-ops': 1,
           'nr-dsh-sec': 1,
           'nr-claude-fin': 1,
         },
@@ -706,9 +741,12 @@ async function runE04(access, dshHome, tracePath) {
       e04: {
         securityHumanAccountId: tgDelivery.address.accountId,
         billingHumanAccountId: dcDelivery.address.accountId,
+        opsHumanEndpointRef: OPS_EP,
         telegramDeliveries: tg.deliveries.length,
         discordDeliveries: dc.deliveries.length,
+        feishuDeliveries: e04Feishu.feishuDeliveries,
       },
+      e04Feishu,
     })
   } finally {
     conductor.dispose()
@@ -720,6 +758,7 @@ async function runE04(access, dshHome, tracePath) {
     decService.dispose()
     decRepo.close()
     taskDb.close()
+    feishu.dispose()
     disposeTg()
     disposeDc()
     disposeWakePolicy()
@@ -734,7 +773,10 @@ export function apply(ctx) {
   const dshHome = process.env.DSH_HOME
   if (!tracePath || !dshHome) return
   void runE04(ctx.conductableAccessV1, dshHome, tracePath).catch((err) => {
-    emit(tracePath, 'probe/error', { message: err instanceof Error ? err.message : String(err) })
+    emit(tracePath, 'probe/error', {
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    })
     process.exitCode = 1
   })
 }

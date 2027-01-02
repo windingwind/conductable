@@ -1269,9 +1269,13 @@ process.exit(0)
     assert.equal(checkLaneOwnership('lane/L3-w2-e03', ['tests/e2e/scenarios/e03-hierarchy.test.ts']).ok, true)
     assert.equal(checkLaneOwnership('lane/L3-w2-e03', ['tests/e2e/scenarios/e04-escalation.test.ts']).ok, false)
 
-    // L4: scripts/lib/install-* and own docs/adr/0014-*; scripts/compat/ and others' ADRs rejected
+    // L4: scripts/lib/install-*, docs/install/, and own docs/adr/0014-*; scripts/compat/ and others' ADRs rejected
     assert.equal(
-      checkLaneOwnership('lane/L4-w2-install', ['scripts/lib/install-matrix.mjs', 'docs/adr/0014-install-upgrade-matrix.md'], existingAdrOpts).ok,
+      checkLaneOwnership(
+        'lane/L4-w2-install',
+        ['scripts/lib/install-matrix.mjs', 'docs/install/release-matrix.md', 'docs/adr/0014-install-upgrade-matrix.md'],
+        existingAdrOpts,
+      ).ok,
       true,
     )
     assert.equal(checkLaneOwnership('lane/L4-w2-install', ['scripts/compat/freeze-rc.mjs']).ok, false)
@@ -1297,15 +1301,17 @@ process.exit(0)
       false,
     )
 
-    // L8: tests/compat/comp01*, scripts/compat/, fixtures/legacy-plugins/comp01* allowed; comp02* rejected
+    // L8: tests/compat/comp01*, scripts/compat/, fixtures/legacy-plugins/comp01*, docs/install/ allowed; comp02* rejected
     assert.equal(
       checkLaneOwnership('lane/L8-w2-comp01', [
         'tests/compat/comp01-frozen.test.ts',
         'scripts/compat/freeze-rc.mjs',
         'fixtures/legacy-plugins/comp01-rc0/package.json',
+        'docs/install/manual-upgrade-check.md',
       ]).ok,
       true,
     )
+    assert.equal(checkLaneOwnership('lane/L5-w2-templates', ['docs/install/manual-upgrade-check.md']).ok, false)
     assert.equal(checkLaneOwnership('lane/L8-w2-comp01', ['tests/compat/comp02-tarball-surface.test.ts']).ok, false)
     assert.equal(checkLaneOwnership('lane/L8-w2-comp01', ['fixtures/legacy-plugins/comp02-rc0/package.json']).ok, false)
 

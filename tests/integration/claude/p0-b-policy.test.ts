@@ -718,7 +718,6 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         rmSync(authJsonOnlyHome, { recursive: true, force: true })
         rmSync(regularCredHome, { recursive: true, force: true })
       }
-
       // 7. E01/E02 live runners & preflight never point CLAUDE_CONFIG_DIR at CONDUCTABLE_TEST_CLAUDE_HOME
       //    and clone auth into a disposable 0700 dir deleted on dispose/failure.
       const e02Ws = mkdtempSync(join(tmpdir(), 'claude-e02-guard-ws-'))
