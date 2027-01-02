@@ -884,7 +884,7 @@ export class OrganizationRepository {
       const ts = this.now()
       const res = this.db
         .prepare(
-          'UPDATE pairing_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND redeemed_at IS NULL AND expires_at >= ?',
+          'UPDATE pairing_codes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND redeemed_at IS NULL AND expires_at > ?',
         )
         .run(ts, input.pairingCodeId, ts)
       const revoked = Number(res.changes) > 0
@@ -1008,7 +1008,7 @@ export class OrganizationRepository {
         row.channel !== input.channel ||
         row.redeemed_at !== null ||
         row.revoked_at !== null ||
-        ts > row.expires_at
+        ts >= row.expires_at
       ) {
         return recordFailure()
       }
@@ -1051,16 +1051,39 @@ export class OrganizationRepository {
       let createdNewBinding = false
 
       if (sameParticipantActive) {
-        binding = {
-          id: sameParticipantActive.id,
-          participantId: sameParticipantActive.participant_id,
-          endpointRef: sameParticipantActive.endpoint_ref,
-          primary: sameParticipantActive.is_primary === 1,
-          epoch: sameParticipantActive.epoch,
-          status: sameParticipantActive.status,
-          createdAt: toIsoTimestamp(sameParticipantActive.created_at),
+        const promotePrimary = row.is_primary === 1 && sameParticipantActive.is_primary === 0
+        if (promotePrimary) {
+          this.db
+            .prepare("UPDATE bindings SET is_primary = 0 WHERE participant_id = ? AND status = 'active'")
+            .run(row.participant_id)
+          this.db
+            .prepare('UPDATE bindings SET is_primary = 1 WHERE id = ?')
+            .run(sameParticipantActive.id)
+          this.db.prepare('UPDATE org_meta SET rev = rev + 1 WHERE id = 1').run()
+          sequence = this.getOrganizationRevision()
+          binding = {
+            id: sameParticipantActive.id,
+            participantId: sameParticipantActive.participant_id,
+            endpointRef: sameParticipantActive.endpoint_ref,
+            primary: true,
+            epoch: sameParticipantActive.epoch,
+            status: sameParticipantActive.status,
+            createdAt: toIsoTimestamp(sameParticipantActive.created_at),
+          }
+          this.appendOutbox('endpointBound', binding, ts)
+          createdNewBinding = true
+        } else {
+          binding = {
+            id: sameParticipantActive.id,
+            participantId: sameParticipantActive.participant_id,
+            endpointRef: sameParticipantActive.endpoint_ref,
+            primary: sameParticipantActive.is_primary === 1,
+            epoch: sameParticipantActive.epoch,
+            status: sameParticipantActive.status,
+            createdAt: toIsoTimestamp(sameParticipantActive.created_at),
+          }
+          sequence = this.getOrganizationRevision()
         }
-        sequence = this.getOrganizationRevision()
       } else {
         if (row.is_primary === 1) {
           this.db
@@ -1068,8 +1091,8 @@ export class OrganizationRepository {
             .run(row.participant_id)
         }
         const maxEpochRow = this.db
-          .prepare('SELECT MAX(epoch) AS max_epoch FROM bindings WHERE participant_id = ? AND endpoint_ref = ?')
-          .get(row.participant_id, input.endpointRef) as { max_epoch: number | null }
+          .prepare('SELECT MAX(epoch) AS max_epoch FROM bindings WHERE participant_id = ?')
+          .get(row.participant_id) as { max_epoch: number | null }
         const epoch = (maxEpochRow.max_epoch ?? 0) + 1
         const bindingId = `bnd_${randomUUID()}`
         this.db

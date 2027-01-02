@@ -796,6 +796,14 @@ export function createOrganizationRuntime(options: OrganizationRuntimeOptions): 
         }
         if (!verified) return genericPairingRefusal()
 
+        // Re-check that the captured registration is still active and unreplaced before mutating storage.
+        if (
+          state.pairingIngressesById.get(credential.ingressId) !== slot ||
+          state.pairingIngressesByChannel.get(slot.channel) !== slot.verifier
+        ) {
+          return genericPairingRefusal()
+        }
+
         const parsed = parseChannelEndpointRef(verified.endpointRef)
         if (!parsed || parsed.platform !== slot.channel) return genericPairingRefusal()
 

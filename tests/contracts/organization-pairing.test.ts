@@ -15,8 +15,8 @@
  * - Canary scan across raw SQLite file bytes, audit, outbox, events, and error responses
  * - `bindEndpoint` retained unchanged as admin fallback
  */
-import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -262,6 +262,29 @@ describe('G3 @conductable/organization pairing codes (D325 / ADR-0013 Q3)', () =
       expect(unprivIssue.ok).toBe(false)
       if (!unprivIssue.ok) expect(unprivIssue.error.code).toBe('FORBIDDEN')
 
+      // Unprivileged participant also cannot revoke a pairing code
+      const revTarget = unwrapOk(
+        await owner.command('issuePairingCode', {
+          requestId: asRequestId('issue-for-unpriv-revoke'),
+          participantId: 'p-tg',
+          channel: 'telegram',
+          ttlMs: 600_000,
+        }),
+      )
+      const unprivRevoke = await unprivClient.organization.command('revokePairingCode', {
+        requestId: asRequestId('unpriv-revoke'),
+        pairingCodeId: revTarget.pairingCodeId,
+      })
+      expect(unprivRevoke.ok).toBe(false)
+      if (!unprivRevoke.ok) expect(unprivRevoke.error.code).toBe('FORBIDDEN')
+      const ownerRevoke = unwrapOk(
+        await owner.command('revokePairingCode', {
+          requestId: asRequestId('owner-revoke-after-unpriv'),
+          pairingCodeId: revTarget.pairingCodeId,
+        }),
+      )
+      expect(ownerRevoke.revoked).toBe(true)
+
       // Validate TTL bounds (> 15 min, <= 0, non-integer rejected)
       for (const badTtl of [MAX_PAIRING_CODE_TTL_MS + 1, 0, -100, 1.5]) {
         const res = await owner.command('issuePairingCode', {
@@ -392,26 +415,38 @@ describe('G3 @conductable/organization pairing codes (D325 / ADR-0013 Q3)', () =
       )
       expect(adminBound.epoch).toBe(1)
 
-      // Verify audit records exist for issue & redeem
+      // Verify audit records exist for issue, revoke, & redeem
       const auditPage = unwrapOk(await owner.query('audit', { limit: 100 }))
       const actions = auditPage.items.map(a => `${a.action}:${a.decision}`)
       expect(actions).toContain('organization.issuePairingCode:allow')
+      expect(actions).toContain('organization.revokePairingCode:allow')
       expect(actions).toContain('organization.redeemPairingCode:allow')
       expect(actions).toContain('organization.redeemPairingCode:deny')
 
-      // CANARY SCAN: flush SQLite and verify plaintext codes NEVER appear anywhere at rest or in logs/events
+      // Verify stored hash matches SHA-256 of issued code without exposing plaintext
+      const storedHashRow = h.db
+        .prepare('SELECT code_hash FROM pairing_codes WHERE id = ?')
+        .get(tgIssued.pairingCodeId) as { code_hash: string } | undefined
+      expect(storedHashRow?.code_hash).toBe(createHash('sha256').update(tgIssued.code!, 'utf8').digest('hex'))
+
+      // CANARY SCAN: check WAL BEFORE checkpoint AND main DB AFTER checkpoint + full error JSON, events, audit, outbox
+      const allCanaries = [tgIssued.code!, dcIssued.code!, fsIssued.code!, revTarget.code!]
+      const walPath = `${h.orgDbPath}-wal`
+      const walRawBefore = existsSync(walPath) ? readFileSync(walPath) : Buffer.alloc(0)
       h.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-      const allCanaries = [tgIssued.code!, dcIssued.code!, fsIssued.code!]
       const orgRaw = readFileSync(h.orgDbPath)
       const eventsJson = JSON.stringify(events)
       const auditJson = JSON.stringify(auditPage)
       const outboxJson = JSON.stringify(h.repo.listOutbox())
+      const replayErrJson = JSON.stringify(replayRedeem)
 
       for (const canary of allCanaries) {
+        expect(walRawBefore.includes(Buffer.from(canary, 'utf8'))).toBe(false)
         expect(orgRaw.includes(Buffer.from(canary, 'utf8'))).toBe(false)
         expect(eventsJson.includes(canary)).toBe(false)
         expect(auditJson.includes(canary)).toBe(false)
         expect(outboxJson.includes(canary)).toBe(false)
+        expect(replayErrJson.includes(canary)).toBe(false)
       }
       unsub()
     } finally {
@@ -492,10 +527,35 @@ describe('G3 @conductable/organization pairing codes (D325 / ADR-0013 Q3)', () =
       expect(revReplay.replayed).toBe(true)
       expect(revReplay.revoked).toBe(true)
 
-      h.advanceTime(6_000)
+      const codeExpiredAtDeadline = unwrapOk(
+        await owner.command('issuePairingCode', {
+          requestId: asRequestId('issue-exp-revoke-deadline'),
+          participantId: 'p-victim',
+          channel: 'telegram',
+          ttlMs: 5_000,
+        }),
+      )
+      const codeMaxTtl = unwrapOk(
+        await owner.command('issuePairingCode', {
+          requestId: asRequestId('issue-max-ttl'),
+          participantId: 'p-victim',
+          channel: 'telegram',
+          ttlMs: MAX_PAIRING_CODE_TTL_MS,
+        }),
+      )
+      // Advance clock to EXACT 5_000 ms deadline: now === expiresAt MUST be inactive for both redeem and revoke
+      h.advanceTime(5_000)
+
+      const revokeAtDeadline = unwrapOk(
+        await owner.command('revokePairingCode', {
+          requestId: asRequestId('revoke-at-exact-deadline'),
+          pairingCodeId: codeExpiredAtDeadline.pairingCodeId,
+        }),
+      )
+      expect(revokeAtDeadline.revoked).toBe(false)
 
       const failures = await Promise.all([
-        // 1. Expired
+        // 1. Expired at exact deadline (now === expiresAt)
         h.orgRuntime.registry.redeemPairingCode!({
           code: codeExpired.code!,
           credential: h.tgIngress.mint('telegram:tgbot1:30001'),
@@ -522,12 +582,25 @@ describe('G3 @conductable/organization pairing codes (D325 / ADR-0013 Q3)', () =
         }),
       ])
 
+      const allSecCanaries = [
+        codeExpired.code!,
+        codeExpiredAtDeadline.code!,
+        codeRevoked.code!,
+        codeWrongChannel.code!,
+        codeVictim.code!,
+        codeMaxTtl.code!,
+      ]
+      const failuresJson = JSON.stringify(failures)
       for (const r of failures) {
         expect(r.ok).toBe(false)
         if (!r.ok) {
           expect(r.error.code).toBe('FORBIDDEN')
           expect(r.error.message).toBe('invalid or unavailable pairing code')
+          expect(r.error.detail).toBeUndefined()
         }
+      }
+      for (const canary of allSecCanaries) {
+        expect(failuresJson.includes(canary)).toBe(false)
       }
 
       // Victim's code was NOT consumed by the impostor and still works for the real unbound human
@@ -539,6 +612,28 @@ describe('G3 @conductable/organization pairing codes (D325 / ADR-0013 Q3)', () =
       )
       expect(victimOk.participantId).toBe('p-victim')
       expect(victimOk.endpointRef).toBe('telegram:tgbot1:444444')
+
+      // Advance to exact 15-minute MAX_PAIRING_CODE_TTL_MS deadline: codeMaxTtl MUST be expired
+      h.advanceTime(MAX_PAIRING_CODE_TTL_MS - 5_000)
+      const maxTtlAtDeadline = await h.orgRuntime.registry.redeemPairingCode!({
+        code: codeMaxTtl.code!,
+        credential: h.tgIngress.mint('telegram:tgbot1:444445'),
+      })
+      expect(maxTtlAtDeadline.ok).toBe(false)
+      if (!maxTtlAtDeadline.ok) {
+        expect(maxTtlAtDeadline.error.code).toBe('FORBIDDEN')
+        expect(JSON.stringify(maxTtlAtDeadline)).not.toContain(codeMaxTtl.code!)
+      }
+
+      // Canary scan this fixture's WAL + main DB as well
+      const walPath = `${h.orgDbPath}-wal`
+      const walRawBefore = existsSync(walPath) ? readFileSync(walPath) : Buffer.alloc(0)
+      h.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      const dbRaw = readFileSync(h.orgDbPath)
+      for (const canary of allSecCanaries) {
+        expect(walRawBefore.includes(Buffer.from(canary, 'utf8'))).toBe(false)
+        expect(dbRaw.includes(Buffer.from(canary, 'utf8'))).toBe(false)
+      }
     } finally {
       h.dispose()
     }
@@ -624,6 +719,144 @@ describe('G3 @conductable/organization pairing codes (D325 / ADR-0013 Q3)', () =
         }),
       )
       expect(unblocked.participantId).toBe('p-a')
+    } finally {
+      h.dispose()
+    }
+  })
+
+  it('allocates participant-wide epochs, promotes primary:true on existing binding, and refuses disposed/replaced ingress during async verify', async () => {
+    const h = createHarness()
+    try {
+      const owner = unwrapOk(await h.access.authenticate(h.ownerCred)).organization
+      unwrapOk(
+        await owner.command('commit', {
+          requestId: asRequestId('setup-regressions'),
+          changes: [{ kind: 'createParticipant', id: 'p-multi', participantKind: 'human', name: 'Multi' }],
+        }),
+      )
+
+      // 1) Two distinct endpoints for the same participant MUST receive strictly increasing participant-wide epochs
+      const c1 = unwrapOk(
+        await owner.command('issuePairingCode', {
+          requestId: asRequestId('issue-ep-1'),
+          participantId: 'p-multi',
+          channel: 'telegram',
+          primary: false,
+        }),
+      )
+      const c2 = unwrapOk(
+        await owner.command('issuePairingCode', {
+          requestId: asRequestId('issue-ep-2'),
+          participantId: 'p-multi',
+          channel: 'telegram',
+          primary: false,
+        }),
+      )
+      const r1 = unwrapOk(
+        await h.orgRuntime.registry.redeemPairingCode!({
+          code: c1.code!,
+          credential: h.tgIngress.mint('telegram:tgbot1:610001'),
+        }),
+      )
+      const r2 = unwrapOk(
+        await h.orgRuntime.registry.redeemPairingCode!({
+          code: c2.code!,
+          credential: h.tgIngress.mint('telegram:tgbot1:610002'),
+        }),
+      )
+      expect(r1.epoch).toBe(1)
+      expect(r2.epoch).toBe(2)
+
+      // 2) Redeeming a primary:true code on an existing non-primary active binding promotes it to primary:true
+      const cPromote = unwrapOk(
+        await owner.command('issuePairingCode', {
+          requestId: asRequestId('issue-promote'),
+          participantId: 'p-multi',
+          channel: 'telegram',
+          primary: true,
+        }),
+      )
+      const rPromote = unwrapOk(
+        await h.orgRuntime.registry.redeemPairingCode!({
+          code: cPromote.code!,
+          credential: h.tgIngress.mint('telegram:tgbot1:610001'),
+        }),
+      )
+      expect(rPromote.bindingId).toBe(r1.bindingId)
+      const bindingsAfterPromote = unwrapOk(await owner.query('bindings', { participantId: 'p-multi', status: 'active' }))
+      const b1 = bindingsAfterPromote.items.find(b => b.id === r1.bindingId)
+      const b2 = bindingsAfterPromote.items.find(b => b.id === r2.bindingId)
+      expect(b1?.primary).toBe(true)
+      expect(b2?.primary).toBe(false)
+
+      // 3) Disposing or replacing a pairing ingress registration while async verify() is in-flight MUST refuse without consuming the code
+      const freshDir = mkdtempSync(join(tmpdir(), 'conductable-org-dispose-race-'))
+      const freshDb = openOrganizationDb(join(freshDir, 'org.sqlite'))
+      try {
+        const freshRepo = new OrganizationRepository(freshDb)
+        freshRepo.ensureDefaultPersonalOrg()
+        const freshOrg = createOrganizationRuntime({ repository: freshRepo })
+        const freshAccess = createAccessService()
+        freshAccess.register('authority', freshOrg.authority)
+        freshAccess.register('view', freshOrg.viewProvider)
+        const freshOwner = unwrapOk(
+          await freshAccess.authenticate({ kind: 'localOwner', secret: freshAccess.getOwnerSecret() }),
+        ).organization
+        unwrapOk(
+          await freshOwner.command('commit', {
+            requestId: asRequestId('setup-race-p'),
+            changes: [{ kind: 'createParticipant', id: 'p-race', participantKind: 'human', name: 'Race' }],
+          }),
+        )
+        const raceCode = unwrapOk(
+          await freshOwner.command('issuePairingCode', {
+            requestId: asRequestId('issue-race-code'),
+            participantId: 'p-race',
+            channel: 'telegram',
+          }),
+        )
+
+        let releaseVerify!: (v: { endpointRef: string }) => void
+        const heldVerifier: IngressVerifierV1 = {
+          id: 'race-tg' as IngressId,
+          accepts: ['channelIdentity'],
+          verify: () => new Promise(resolve => {
+            releaseVerify = resolve
+          }),
+        }
+        const disposeHeld = freshOrg.registry.registerPairingIngress!('telegram', heldVerifier)
+        const inFlight = freshOrg.registry.redeemPairingCode!({
+          code: raceCode.code!,
+          credential: { kind: 'channelIdentity', ingressId: 'race-tg' as IngressId, assertion: 'a1' },
+        })
+        // Dispose AND register a replacement verifier with the same channel + id before verify resolves
+        disposeHeld()
+        const replacement = createSingleUseChannelIngress('race-tg' as IngressId)
+        const disposeReplacement = freshOrg.registry.registerPairingIngress!('telegram', replacement.verifier)
+
+        releaseVerify({ endpointRef: 'telegram:tgbot1:620001' })
+        const raceRes = await inFlight
+        expect(raceRes.ok).toBe(false)
+        if (!raceRes.ok) {
+          expect(raceRes.error.code).toBe('FORBIDDEN')
+          expect(raceRes.error.message).toBe('invalid or unavailable pairing code')
+        }
+        // Code was NOT consumed and no binding was created; legitimate replacement can still redeem it
+        const bindingsMid = unwrapOk(await freshOwner.query('bindings', { participantId: 'p-race' }))
+        expect(bindingsMid.items).toHaveLength(0)
+
+        const afterReplacement = unwrapOk(
+          await freshOrg.registry.redeemPairingCode!({
+            code: raceCode.code!,
+            credential: replacement.mint('telegram:tgbot1:620002'),
+          }),
+        )
+        expect(afterReplacement.participantId).toBe('p-race')
+        disposeReplacement()
+      } finally {
+        freshDb.close()
+        rmSync(freshDir, { recursive: true, force: true })
+      }
     } finally {
       h.dispose()
     }
