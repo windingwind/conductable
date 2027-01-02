@@ -413,13 +413,15 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
   const createdAt = nowIsoTimestamp()
   const expiresAt = toIsoTimestamp(Date.now() + 300_000)
   const listeners = new Set<(ev: RuntimeEventV1) => void>()
-  const capturedCalls: Array<{
+  type CapturedResolveCall = {
     readonly sessionRef: typeof sessionRef
     readonly nativeRequestId: string
     readonly actionDigest: string
     readonly generation: number
     readonly decision: { readonly action: string; readonly decisionId?: string }
-  }> = []
+  }
+  const capturedCalls: CapturedResolveCall[] = []
+  const appliedCalls: CapturedResolveCall[] = []
   const pendingReq: PendingRequest = {
     nativeRequestId: `${kind}-req-1`,
     sessionRef,
@@ -436,24 +438,19 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
       listeners.add(cb)
       return () => { listeners.delete(cb) }
     },
-    resolveRequest: async (input: {
-      readonly sessionRef: typeof sessionRef
-      readonly nativeRequestId: string
-      readonly actionDigest: string
-      readonly generation: number
-      readonly decision: { readonly action: string; readonly decisionId?: string }
-      readonly requestId: unknown
-    }) => {
-      capturedCalls.push({
+    resolveRequest: async (input: CapturedResolveCall & { readonly requestId: unknown }) => {
+      const call: CapturedResolveCall = {
         sessionRef: input.sessionRef,
         nativeRequestId: input.nativeRequestId,
         actionDigest: input.actionDigest,
         generation: input.generation,
         decision: input.decision,
-      })
+      }
+      capturedCalls.push(call)
       if (input.actionDigest !== digest) {
         return fail(conductableError('CONFLICT', 'Action digest mismatch'))
       }
+      appliedCalls.push(call)
       return ok({ state: 'completed' as const })
     },
   }
@@ -528,8 +525,9 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     })
     expect(conflictRes.ok).toBe(false)
     if (!conflictRes.ok) expect(conflictRes.error.code).toBe('CONFLICT')
-    const resolveCallsOnConflict = capturedCalls.length
-    expect(resolveCallsOnConflict).toBe(0)
+    const appliedCallsOnConflict = appliedCalls.length
+    expect(appliedCallsOnConflict).toBe(0)
+    expect(capturedCalls).toHaveLength(1)
 
     const decided: DecisionV1 = {
       ...dec,
@@ -541,8 +539,9 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     const firstApply = await bridge.applyDecision(decided)
     expect(firstApply.ok).toBe(true)
     if (firstApply.ok) expect(firstApply.value.kind).toBe('applied')
-    expect(capturedCalls).toHaveLength(1)
-    expect(capturedCalls[0]).toEqual({
+    expect(appliedCalls).toHaveLength(1)
+    expect(capturedCalls).toHaveLength(2)
+    expect(appliedCalls[0]).toEqual({
       sessionRef: pendingReq.sessionRef,
       nativeRequestId: pendingReq.nativeRequestId,
       actionDigest: pendingReq.actionDigest,
@@ -553,18 +552,20 @@ async function verifyBridgeApplyOnce(kind: 'codex' | 'claude', digest: string) {
     const replayApply = await bridge.applyDecision(decided)
     expect(replayApply.ok).toBe(true)
     if (replayApply.ok) expect(replayApply.value.kind).toBe('replayed')
-    expect(capturedCalls).toHaveLength(1)
+    expect(appliedCalls).toHaveLength(1)
+    expect(capturedCalls).toHaveLength(2)
     return {
       applyOnce:
         firstApply.ok &&
         firstApply.value.kind === 'applied' &&
         replayApply.ok &&
         replayApply.value.kind === 'replayed' &&
-        capturedCalls.length === 1,
-      resolveRequestCalls: capturedCalls.length,
+        appliedCalls.length === 1 &&
+        capturedCalls.length === 2,
+      resolveRequestCalls: appliedCalls.length,
       replayIdempotent: replayApply.ok && replayApply.value.kind === 'replayed',
       staleDigestConflict: !conflictRes.ok && conflictRes.error.code === 'CONFLICT',
-      resolveCallsOnConflict,
+      resolveCallsOnConflict: appliedCallsOnConflict,
     }
   } finally {
     bridge.dispose()
