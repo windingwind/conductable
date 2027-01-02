@@ -1,5 +1,5 @@
 /**
- * Contract tests for the live channel smoke runner `tests/smoke/channels.mjs`
+ * Contract tests for the live channel connectivity smoke runner `tests/smoke/channels.mjs`
  * (`E04-channels`, `E04-feishu`, ADR-0013, D315/D316).
  */
 import { randomBytes } from 'node:crypto'
@@ -40,21 +40,16 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
     expect(smokeTestId).toBe('E04-channels')
   })
 
-  it('fails closed with NOT_VERIFIED, credentialsPresent=false, and ZERO network calls when profile credentials are missing', async () => {
+  it('fails closed with NOT_VERIFIED, credentialsPresent=false, and ZERO network calls for missing, blank, wrong-type, or non-0600 credentials', async () => {
     const emptyHome = makeTempDir('conductable-smoke-empty-')
     const evidenceRoot = makeTempDir('conductable-smoke-ev-')
     let fetchCalls = 0
+    const spyFetch = (async () => {
+      fetchCalls++
+      throw new Error('network must not be called')
+    }) as unknown as typeof fetch
 
-    const res = await runChannelsLiveSmoke({
-      dshHome: emptyHome,
-      evidenceRoot,
-      runId: 'run-missing',
-      fetchImpl: (async () => {
-        fetchCalls++
-        throw new Error('network must not be called without credentials')
-      }) as unknown as typeof fetch,
-    })
-
+    const res = await runChannelsLiveSmoke({ dshHome: emptyHome, evidenceRoot, runId: 'run-missing', fetchImpl: spyFetch })
     expect(fetchCalls).toBe(0)
     expect(res.channels.status).toBe('NOT_VERIFIED')
     expect(res.channels.environment.credentialsPresent).toBe(false)
@@ -62,120 +57,202 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
     expect(res.feishu.environment.credentialsPresent).toBe(false)
     expect(existsSync(join(evidenceRoot, 'E04-channels', 'run-missing', 'manifest.json'))).toBe(true)
     expect(existsSync(join(evidenceRoot, 'E04-feishu', 'run-missing', 'manifest.json'))).toBe(true)
-  })
 
-  it('refuses world/group-readable credential files (mode != 0600) with NOT_VERIFIED and zero network calls', async () => {
-    const dshHome = makeTempDir('conductable-smoke-perm-')
+    // Whitespace-only & wrong-type fields fail closed with 0 network calls
+    const blankHome = makeTempDir('conductable-smoke-blank-')
+    writeProfileCreds(blankHome, {
+      telegram: { botToken: '   ', botId: 'bot1', groupChatId: '-1001', expectedHumanUserId: '1001' },
+      discord: { botToken: 12345, appId: '120000000000000001', channelId: '990000000000000077', expectedHumanUserId: '980000000000000002' },
+    })
+    const blankRes = await runChannelsLiveSmoke({ dshHome: blankHome, evidenceRoot, runId: 'run-blank', fetchImpl: spyFetch })
+    expect(fetchCalls).toBe(0)
+    expect(blankRes.channels.status).toBe('NOT_VERIFIED')
+    expect(blankRes.channels.environment.credentialsPresent).toBe(false)
+
+    // Non-0600 permissions fail closed
+    const permHome = makeTempDir('conductable-smoke-perm-')
     writeProfileCreds(
-      dshHome,
+      permHome,
       { telegram: { botToken: `perm-${randomBytes(6).toString('hex')}`, botId: 'bot1', groupChatId: '-1001', expectedHumanUserId: '1001' } },
       0o644,
     )
-    const loaded = loadProfileChannelCredentials({ dshHome })
+    const loaded = loadProfileChannelCredentials({ dshHome: permHome })
     expect(loaded.ok).toBe(false)
-    expect(loaded.credentialsPresent).toBe(false)
     expect(loaded.reason).toContain('0600')
   })
 
-  it('runs Telegram, Discord, and Feishu probes from 0600 profile store, verifies sender bindings, emits both manifests, and leaks zero secrets', async () => {
+  it('requires reply reference + per-run challenge (rejects stale/unrelated messages), records honest NOT_VERIFIED connectivity facts, and leaks zero secrets', async () => {
     const dshHome = makeTempDir('conductable-smoke-live-')
     const evidenceRoot = makeTempDir('conductable-smoke-ev-live-')
     const tgToken = `TG_SMOKE_${randomBytes(10).toString('hex')}`
     const dcToken = `DC_SMOKE_${randomBytes(10).toString('hex')}`
     const fsSecret = `FS_AS_${randomBytes(10).toString('hex')}`
-    const fsVerify = `FS_VT_${randomBytes(10).toString('hex')}`
-    const fsEncrypt = `FS_EK_${randomBytes(10).toString('hex')}`
     const fsTenant = `FS_TT_${randomBytes(10).toString('hex')}`
+    const challenge = 'ack-test1234'
 
     writeProfileCreds(dshHome, {
       telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
-      discord: {
-        botToken: dcToken,
-        appId: '120000000000000001',
-        channelId: '990000000000000077',
-        expectedHumanUserId: '980000000000000002',
-      },
-      feishu: {
-        domain: 'feishu',
-        appId: 'cli_smokeA',
-        appSecret: fsSecret,
-        verificationToken: fsVerify,
-        encryptKey: fsEncrypt,
-        groupChatId: 'oc_smoke_group_01',
-        expectedHumanOpenId: 'ou_smokehuman_001',
-      },
+      discord: { botToken: dcToken, appId: '120000000000000001', channelId: '990000000000000077', expectedHumanUserId: '980000000000000002' },
+      feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
     })
 
-    const mockFetch: typeof fetch = async (input) => {
-      const url = String(input)
-      if (url.includes('/sendMessage')) {
-        return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
-      }
-      if (url.includes('/getUpdates')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            result: [
-              { update_id: 1, message: { message_id: 502, chat: { id: -100999 }, from: { id: 99999, is_bot: false }, text: 'stranger' } },
-              { update_id: 2, message: { message_id: 503, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, text: 'ok' } },
-            ],
-          }),
-          { status: 200 },
-        )
-      }
-      if (url.includes('/channels/990000000000000077/messages?after=')) {
-        return new Response(
-          JSON.stringify([{ id: '702', author: { id: '980000000000000002', bot: false }, content: 'ok' }]),
-          { status: 200 },
-        )
-      }
-      if (url.includes('/channels/990000000000000077/messages')) {
-        return new Response(JSON.stringify({ id: '701' }), { status: 200 })
-      }
-      if (url.includes('/tenant_access_token/internal')) {
-        return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
-      }
-      if (url.includes('/im/v1/messages?receive_id_type=chat_id')) {
-        return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_smoke_prompt_1' } }), { status: 200 })
-      }
-      if (url.includes('/im/v1/messages?container_id_type=chat')) {
-        return new Response(
-          JSON.stringify({
-            code: 0,
-            data: {
-              items: [
-                { message_id: 'om_smoke_prompt_1', sender: { sender_type: 'app', id: 'cli_smokeA' } },
-                { message_id: 'om_smoke_reply_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' } },
-              ],
-            },
-          }),
-          { status: 200 },
-        )
-      }
-      return new Response('not found', { status: 404 })
-    }
+    // First verify stale/unrelated messages from the CORRECT user do NOT count as replies
+    const staleRes = await runChannelsLiveSmoke({
+      dshHome,
+      evidenceRoot,
+      runId: 'run-stale',
+      challenge,
+      timeoutMs: 40,
+      pollIntervalMs: 10,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
+        if (url.includes('/getUpdates')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [{ update_id: 1, message: { message_id: 400, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 399 }, text: 'unrelated' } }],
+            }),
+            { status: 200 },
+          )
+        }
+        if (url.includes('/channels/990000000000000077/messages?after=')) {
+          return new Response(JSON.stringify([{ id: '702', author: { id: '980000000000000002', bot: false }, content: 'unrelated' }]), { status: 200 })
+        }
+        if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 })
+        if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
+        return new Response(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_stale_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: '{"text":"unrelated"}' } }] } }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    expect(staleRes.channels.status).toBe('FAIL')
+    expect(staleRes.feishu.status).toBe('FAIL')
 
-    const res = await runChannelsLiveSmoke({
+    // Now supply valid reply-referenced + challenge-bearing replies from registered humans
+    const okRes = await runChannelsLiveSmoke({
       dshHome,
       evidenceRoot,
       runId: 'run-live-ok',
+      challenge,
       timeoutMs: 1_000,
       pollIntervalMs: 10,
-      fetchImpl: mockFetch,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
+        if (url.includes('/getUpdates')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [{ update_id: 2, message: { message_id: 503, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 501 }, text: challenge } }],
+            }),
+            { status: 200 },
+          )
+        }
+        if (url.includes('/channels/990000000000000077/messages?after=')) {
+          return new Response(
+            JSON.stringify([{ id: '702', author: { id: '980000000000000002', bot: false }, message_reference: { message_id: '701' }, content: challenge }]),
+            { status: 200 },
+          )
+        }
+        if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 })
+        if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: { items: [{ message_id: 'om_reply_1', parent_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: challenge }) } }] },
+          }),
+          { status: 200 },
+        )
+      }) as unknown as typeof fetch,
     })
 
-    expect(res.channels.status).toBe('PASS')
-    expect(res.feishu.status).toBe('PASS')
-    expect(res.feishu.actual.distinctHumanRoutingVerified).toBe(true)
-    expect(res.feishu.actual.fourSecretIsolationVerified).toBe(true)
+    // Honest evidence: raw connectivity probes observe connectivity and keep aggregate E04 NOT_VERIFIED
+    expect(okRes.channels.status).toBe('NOT_VERIFIED')
+    expect((okRes.channels.actual.liveConnectivity as { telegram: { status: string }; discord: { status: string } }).telegram.status).toBe('OBSERVED')
+    expect((okRes.channels.actual.liveConnectivity as { telegram: { status: string }; discord: { status: string } }).discord.status).toBe('OBSERVED')
+    expect(okRes.feishu.status).toBe('NOT_VERIFIED')
+    expect((okRes.feishu.actual.liveConnectivity as { feishu: { status: string } }).feishu.status).toBe('OBSERVED')
+    // Unexercised E04-feishu sub-criteria MUST remain false (never fabricated!)
+    expect(okRes.feishu.actual.distinctHumanRoutingVerified).toBe(false)
+    expect(okRes.feishu.actual.cardCallbackVerified).toBe(false)
+    expect(okRes.feishu.actual.groupImpersonationRefused).toBe(false)
+    expect(okRes.feishu.actual.fourSecretIsolationVerified).toBe(false)
 
-    const allSecrets = [tgToken, dcToken, fsSecret, fsVerify, fsEncrypt, fsTenant]
-    for (const dir of res.dirs) {
+    for (const dir of okRes.dirs) {
       for (const file of ['manifest.json', 'redacted.log', 'trace.jsonl']) {
         const raw = readFileSync(join(dir, file), 'utf8')
-        for (const s of allSecrets) expect(raw).not.toContain(s)
+        for (const s of [tgToken, dcToken, fsSecret, fsTenant]) expect(raw).not.toContain(s)
       }
     }
+  })
+
+  it('rejects a late valid reply after timeoutMs and propagates E04-feishu FAIL to cliResult on mixed outcomes', async () => {
+    const dshHome = makeTempDir('conductable-smoke-late-')
+    const evidenceRoot = makeTempDir('conductable-smoke-ev-late-')
+    const tgToken = `TG_LATE_${randomBytes(8).toString('hex')}`
+    const dcToken = `DC_LATE_${randomBytes(8).toString('hex')}`
+    const fsSecret = `FS_MIX_${randomBytes(8).toString('hex')}`
+    const challenge = 'ack-late1234'
+
+    writeProfileCreds(dshHome, {
+      telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
+    })
+    const lateRes = await runChannelsLiveSmoke({
+      dshHome,
+      evidenceRoot,
+      runId: 'run-late',
+      challenge,
+      timeoutMs: 15,
+      pollIntervalMs: 5,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
+        await new Promise((r) => setTimeout(r, 60))
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [{ update_id: 2, message: { message_id: 503, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 501 }, text: challenge } }],
+          }),
+          { status: 200 },
+        )
+      }) as unknown as typeof fetch,
+    })
+    expect(lateRes.channels.status).toBe('FAIL')
+
+    // Mixed result: Telegram & Discord observed, Feishu token code 999 fails -> cliResult propagates FAIL
+    writeProfileCreds(dshHome, {
+      telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
+      discord: { botToken: dcToken, appId: '120000000000000001', channelId: '990000000000000077', expectedHumanUserId: '980000000000000002' },
+      feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
+    })
+    const mixedRes = await runChannelsLiveSmoke({
+      dshHome,
+      evidenceRoot,
+      runId: 'run-mixed',
+      challenge,
+      timeoutMs: 500,
+      pollIntervalMs: 10,
+      writeChannelsManifest: false,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input)
+        if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
+        if (url.includes('/getUpdates')) {
+          return new Response(JSON.stringify({ ok: true, result: [{ update_id: 2, message: { message_id: 503, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 501 }, text: challenge } }] }), { status: 200 })
+        }
+        if (url.includes('/channels/990000000000000077/messages?after=')) {
+          return new Response(JSON.stringify([{ id: '702', author: { id: '980000000000000002', bot: false }, message_reference: { message_id: '701' }, content: challenge }]), { status: 200 })
+        }
+        if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 })
+        return new Response(JSON.stringify({ code: 999, msg: 'invalid app_secret' }), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    expect(mixedRes.channels.status).toBe('NOT_VERIFIED')
+    expect(mixedRes.feishu.status).toBe('FAIL')
+    expect(mixedRes.cliResult.status).toBe('FAIL')
+    // Single writer: when writeChannelsManifest=false, E04-channels manifest.json is left to scripts/smoke.mjs
+    expect(existsSync(join(evidenceRoot, 'E04-channels', 'run-mixed', 'manifest.json'))).toBe(false)
+    expect(existsSync(join(evidenceRoot, 'E04-feishu', 'run-mixed', 'manifest.json'))).toBe(true)
   })
 
   it('catches secret leaks via post-run canary scan and fails closed without echoing the secret', async () => {
@@ -183,89 +260,31 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
     const evidenceRoot = makeTempDir('conductable-smoke-ev-canary-')
     const fsSecret = `FS_LEAK_${randomBytes(10).toString('hex')}`
     const fsTenant = `FS_TT_${randomBytes(10).toString('hex')}`
+    const challenge = 'ack-canary01'
 
     writeProfileCreds(dshHome, {
-      feishu: {
-        domain: 'feishu',
-        appId: 'cli_smokeA',
-        appSecret: fsSecret,
-        groupChatId: 'oc_smoke_group_01',
-        expectedHumanOpenId: 'ou_smokehuman_001',
-      },
+      feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
     })
 
     const res = await runChannelsLiveSmoke({
       dshHome,
       evidenceRoot,
       runId: 'run-canary-hit',
-      timeoutMs: 200,
+      challenge,
+      timeoutMs: 300,
       pollIntervalMs: 10,
       injectTraceHook: () => [{ leaked: Buffer.from(fsSecret, 'utf8').toString('base64') }],
       fetchImpl: (async (input: string | URL) => {
         const url = String(input)
-        if (url.includes('/tenant_access_token/internal')) {
-          return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
-        }
-        if (url.includes('/im/v1/messages?receive_id_type=chat_id')) {
-          return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_smoke_prompt_1' } }), { status: 200 })
-        }
-        return new Response(
-          JSON.stringify({
-            code: 0,
-            data: { items: [{ message_id: 'om_smoke_reply_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' } }] },
-          }),
-          { status: 200 },
-        )
+        if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
+        return new Response(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_reply_1', parent_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: challenge }) } }] } }), { status: 200 })
       }) as unknown as typeof fetch,
     })
 
     expect(res.feishu.status).toBe('FAIL')
     expect((res.feishu.actual as { canaryScanClean?: boolean }).canaryScanClean).toBe(false)
-    expect(res.feishu.actual.fourSecretIsolationVerified).toBe(false)
+    expect(res.cliResult.status).toBe('FAIL')
     expect(JSON.stringify(res)).not.toContain(fsSecret)
-  })
-
-  it('times out and fails closed when only unregistered senders reply in the group', async () => {
-    const dshHome = makeTempDir('conductable-smoke-timeout-')
-    const evidenceRoot = makeTempDir('conductable-smoke-ev-timeout-')
-    const fsSecret = `FS_TO_${randomBytes(10).toString('hex')}`
-    const fsTenant = `FS_TT_${randomBytes(10).toString('hex')}`
-
-    writeProfileCreds(dshHome, {
-      feishu: {
-        domain: 'feishu',
-        appId: 'cli_smokeA',
-        appSecret: fsSecret,
-        groupChatId: 'oc_smoke_group_01',
-        expectedHumanOpenId: 'ou_smokehuman_001',
-      },
-    })
-
-    const res = await runChannelsLiveSmoke({
-      dshHome,
-      evidenceRoot,
-      runId: 'run-timeout',
-      timeoutMs: 30,
-      pollIntervalMs: 10,
-      fetchImpl: (async (input: string | URL) => {
-        const url = String(input)
-        if (url.includes('/tenant_access_token/internal')) {
-          return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
-        }
-        if (url.includes('/im/v1/messages?receive_id_type=chat_id')) {
-          return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_smoke_prompt_1' } }), { status: 200 })
-        }
-        return new Response(
-          JSON.stringify({
-            code: 0,
-            data: { items: [{ message_id: 'om_stranger_1', sender: { sender_type: 'user', id: 'ou_stranger_999999' } }] },
-          }),
-          { status: 200 },
-        )
-      }) as unknown as typeof fetch,
-    })
-
-    expect(res.feishu.status).toBe('FAIL')
-    expect((res.feishu.actual as { feishu?: { senderVerified?: boolean } }).feishu?.senderVerified).toBe(false)
   })
 })

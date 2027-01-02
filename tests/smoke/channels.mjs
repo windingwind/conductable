@@ -1,15 +1,18 @@
 /**
- * Live channel smoke runner for `E04-channels` (Telegram, Discord) and `E04-feishu` (Feishu/Lark)
- * (ADR-0013, R06, D315/D316).
+ * Live channel connectivity smoke runner for `E04-channels` (Telegram, Discord) and `E04-feishu`
+ * (Feishu/Lark) (ADR-0013, R06, D315/D316).
  *
- * Security invariants:
- * - Reads bot/app secrets ONLY from the isolated test DSH profile's plugin credential file
- *   (`<dshHome>/data/profiles/<profile>/conductable-channels/credentials.json`, mode `0600`),
- *   NEVER from `process.env` or `process.argv`, and NEVER guesses `~/.dsh`.
- * - Without valid profile credentials, fails closed with `NOT_VERIFIED`, `credentialsPresent: false`,
- *   and ZERO network calls.
- * - Never logs, prints, or writes secret values; runs a post-run canary scan (raw, base64,
- *   base64url, hex, URL-encoded) over all emitted evidence files and result objects.
+ * Security & honesty invariants:
+ * - Reads bot/app secrets ONLY from `<dshHome>/data/profiles/<profile>/conductable-channels/credentials.json`
+ *   (mode `0600`, non-blank strings), NEVER from `process.env` or `process.argv`, never guessing `~/.dsh`.
+ * - Without valid credentials, fails closed with `NOT_VERIFIED`, `credentialsPresent: false`, and
+ *   ZERO network calls.
+ * - Requires a fresh per-run challenge AND a reply reference to the current prompt from the
+ *   registered human's canonical sender ID, bounded strictly by `timeoutMs` on fetch + body read.
+ * - Records ONLY what was actually observed (live connectivity, registered human reply binding,
+ *   and runner artifact canary scan). Leaves aggregate `E04-channels` / `E04-feishu` as
+ *   `NOT_VERIFIED` on connectivity success (or `FAIL` on any platform/canary failure) until full
+ *   adapter-routed two-human E04 / card-callback / group-impersonation acceptance is executed.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -29,9 +32,13 @@ const FEISHU_DOMAINS = Object.freeze({
 const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_POLL_INTERVAL_MS = 2_000
 
+function isNonBlankString(value) {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
 /** Expand a secret into raw, URL-encoded, base64, base64url, and hex forms for canary scanning. */
 export function expandSecretForms(label, raw) {
-  if (typeof raw !== 'string' || raw.length < 6) return []
+  if (!isNonBlankString(raw) || raw.length < 6) return []
   const buf = Buffer.from(raw, 'utf8')
   const forms = new Set([
     raw,
@@ -46,7 +53,7 @@ export function expandSecretForms(label, raw) {
     .map((needle) => ({ label, needle }))
 }
 
-/** Scan an in-memory value and/or all files under `dirs` for any registered secret form. */
+/** Scan in-memory values and/or all files under `dirs` for any registered secret form. */
 export function scanEvidenceForSecrets(values, dirs, secrets) {
   const forms = secrets.flatMap(({ label, value }) => expandSecretForms(label, value))
   if (forms.length === 0) return { clean: true, hitCount: 0, locations: [] }
@@ -60,11 +67,9 @@ export function scanEvidenceForSecrets(values, dirs, secrets) {
       }
     }
   }
-
   for (let i = 0; i < values.length; i++) {
     checkText(JSON.stringify(values[i] ?? null), `value[${i}]`)
   }
-
   const walk = (dir) => {
     if (!dir || !existsSync(dir)) return
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -79,37 +84,24 @@ export function scanEvidenceForSecrets(values, dirs, secrets) {
 
 /**
  * Load channel credentials strictly from `<dshHome>/data/profiles/<profile>/conductable-channels/credentials.json`
- * (mode `0600` on POSIX). Never reads secrets from `process.env` or `process.argv`.
+ * (mode `0600` on POSIX, non-blank string fields). Never reads secrets from `process.env` or `process.argv`.
  */
 export function loadProfileChannelCredentials(options = {}) {
   const dshHome = options.dshHome ?? process.env.CONDUCTABLE_TEST_DSH_HOME ?? ''
   const profileName = options.profileName ?? 'web'
-  if (!dshHome || !SAFE_SEGMENT_RE.test(profileName) || profileName.includes('..')) {
-    return {
-      ok: false,
-      credentialsPresent: false,
-      reason: 'CONDUCTABLE_TEST_DSH_HOME is not set to an isolated test DSH profile home',
-    }
+  if (!isNonBlankString(dshHome) || !SAFE_SEGMENT_RE.test(profileName) || profileName.includes('..')) {
+    return { ok: false, credentialsPresent: false, reason: 'CONDUCTABLE_TEST_DSH_HOME is not set to an isolated test DSH profile home' }
   }
   const credPath = resolve(dshHome, 'data', 'profiles', profileName, 'conductable-channels', 'credentials.json')
   if (!existsSync(credPath)) {
-    return {
-      ok: false,
-      credentialsPresent: false,
-      reason: 'profile channel credential file is absent (conductable-channels/credentials.json)',
-    }
+    return { ok: false, credentialsPresent: false, reason: 'profile channel credential file is absent (conductable-channels/credentials.json)' }
   }
   if (process.platform !== 'win32') {
     const mode = statSync(credPath).mode & 0o777
     if ((mode & 0o077) !== 0) {
-      return {
-        ok: false,
-        credentialsPresent: false,
-        reason: `profile channel credential file must be mode 0600 (got 0${mode.toString(8)})`,
-      }
+      return { ok: false, credentialsPresent: false, reason: `profile channel credential file must be mode 0600 (got 0${mode.toString(8)})` }
     }
   }
-
   let parsed
   try {
     parsed = JSON.parse(readFileSync(credPath, 'utf8'))
@@ -124,18 +116,19 @@ export function loadProfileChannelCredentials(options = {}) {
   const dc = parsed.discord && typeof parsed.discord === 'object' ? parsed.discord : null
   const fs = parsed.feishu && typeof parsed.feishu === 'object' ? parsed.feishu : null
 
-  const telegramReady = Boolean(tg?.botToken && tg?.botId && tg?.groupChatId && tg?.expectedHumanUserId)
-  const discordReady = Boolean(dc?.botToken && dc?.appId && dc?.channelId && dc?.expectedHumanUserId)
-  const feishuReady = Boolean(fs?.appId && fs?.appSecret && fs?.groupChatId && fs?.expectedHumanOpenId)
+  const telegramReady = Boolean(
+    tg && isNonBlankString(tg.botToken) && isNonBlankString(tg.botId) && isNonBlankString(tg.groupChatId) && isNonBlankString(tg.expectedHumanUserId),
+  )
+  const discordReady = Boolean(
+    dc && isNonBlankString(dc.botToken) && isNonBlankString(dc.appId) && isNonBlankString(dc.channelId) && isNonBlankString(dc.expectedHumanUserId),
+  )
+  const feishuReady = Boolean(
+    fs && isNonBlankString(fs.appId) && isNonBlankString(fs.appSecret) && isNonBlankString(fs.groupChatId) && isNonBlankString(fs.expectedHumanOpenId),
+  )
 
   if (!telegramReady && !discordReady && !feishuReady) {
-    return {
-      ok: false,
-      credentialsPresent: false,
-      reason: 'profile channel credential file has no complete telegram, discord, or feishu section',
-    }
+    return { ok: false, credentialsPresent: false, reason: 'profile channel credential file has no valid non-blank telegram, discord, or feishu section' }
   }
-
   return {
     ok: true,
     credentialsPresent: true,
@@ -145,207 +138,238 @@ export function loadProfileChannelCredentials(options = {}) {
   }
 }
 
+async function fetchJsonWithDeadline(fetchFn, url, init, deadline) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) return { timedOut: true }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), remaining)
+  try {
+    const res = await fetchFn(url, { ...init, signal: controller.signal })
+    if (Date.now() > deadline) return { timedOut: true }
+    const json = await res.json().catch(() => ({}))
+    if (Date.now() > deadline) return { timedOut: true }
+    return { timedOut: false, ok: res.ok, status: res.status, json }
+  } catch {
+    return { timedOut: controller.signal.aborted || Date.now() > deadline, ok: false, status: 0, json: {} }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function textMatchesChallenge(text, challenge) {
+  return typeof text === 'string' && text.includes(challenge)
+}
+
 async function runTelegramProbe(cfg, opts) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const expectedRef = `telegram:${cfg.botId}:${cfg.expectedHumanUserId}`
   if (!parseChannelEndpointRef(expectedRef)) {
-    return { status: 'FAIL', reason: 'configured telegram expectedHumanUserId is not canonical', senderVerified: false }
+    return { status: 'FAILED', reason: 'configured telegram expectedHumanUserId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
   const base = (opts.telegramBaseUrl ?? 'https://api.telegram.org').replace(/\/+$/, '')
-  const promptText = `[conductable E04-channels] Reply with "ok" to verify Telegram binding (${opts.runId}).`
-  const sendRes = await fetchFn(`${base}/bot${cfg.botToken}/sendMessage`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ chat_id: cfg.groupChatId, text: promptText }),
-  })
-  const sendJson = await sendRes.json().catch(() => ({}))
-  if (!sendRes.ok || !sendJson.ok || !sendJson.result?.message_id) {
-    return { status: 'FAIL', reason: `telegram sendMessage failed (HTTP ${sendRes.status})`, senderVerified: false }
+  const promptText = `[conductable E04-channels] Reply to this message with "${opts.challenge}".`
+  const send = await fetchJsonWithDeadline(
+    fetchFn,
+    `${base}/bot${cfg.botToken}/sendMessage`,
+    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chat_id: cfg.groupChatId, text: promptText }) },
+    deadline,
+  )
+  if (send.timedOut || !send.ok || !send.json?.ok || !send.json?.result?.message_id) {
+    return { status: 'FAILED', reason: send.timedOut ? 'telegram sendMessage timed out' : `telegram sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
   }
-  const promptMessageId = sendJson.result.message_id
-  const deadline = Date.now() + timeoutMs
+  const promptMessageId = send.json.result.message_id
   let offset = 0
   while (Date.now() <= deadline) {
-    const updRes = await fetchFn(`${base}/bot${cfg.botToken}/getUpdates`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ offset, timeout: 0 }),
-    })
-    const updJson = await updRes.json().catch(() => ({}))
-    const updates = Array.isArray(updJson.result) ? updJson.result : []
+    const upd = await fetchJsonWithDeadline(
+      fetchFn,
+      `${base}/bot${cfg.botToken}/getUpdates`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ offset, timeout: 0 }) },
+      deadline,
+    )
+    if (upd.timedOut) break
+    const updates = Array.isArray(upd.json?.result) ? upd.json.result : []
     for (const u of updates) {
       if (typeof u.update_id === 'number') offset = Math.max(offset, u.update_id + 1)
       const msg = u.message
       if (!msg || msg.from?.is_bot) continue
       if (String(msg.chat?.id ?? '') !== String(cfg.groupChatId)) continue
+      if (msg.reply_to_message?.message_id !== promptMessageId) continue
+      if (!textMatchesChallenge(msg.text, opts.challenge)) continue
       const candidateRef = `telegram:${cfg.botId}:${String(msg.from?.id ?? '')}`
       if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-        return { status: 'PASS', promptMessageId, replyMessageId: msg.message_id, senderVerified: true }
+        return { status: 'OBSERVED', promptMessageId, replyMessageId: msg.message_id, senderBindingVerified: true, challengeMatched: true }
       }
     }
-    if (Date.now() >= deadline) break
-    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
+    const rem = deadline - Date.now()
+    if (rem <= 0) break
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)))
   }
-  return { status: 'FAIL', promptMessageId, reason: 'timed out waiting for registered Telegram human reply', senderVerified: false }
+  return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Telegram human reply to prompt', senderBindingVerified: false, challengeMatched: false }
 }
 
 async function runDiscordProbe(cfg, opts) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const expectedRef = `discord:${cfg.appId}:${cfg.expectedHumanUserId}`
   if (!parseChannelEndpointRef(expectedRef)) {
-    return { status: 'FAIL', reason: 'configured discord expectedHumanUserId is not canonical', senderVerified: false }
+    return { status: 'FAILED', reason: 'configured discord expectedHumanUserId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
   const base = (opts.discordBaseUrl ?? 'https://discord.com/api/v10').replace(/\/+$/, '')
   const headers = { authorization: `Bot ${cfg.botToken}`, 'content-type': 'application/json' }
-  const sendRes = await fetchFn(`${base}/channels/${encodeURIComponent(cfg.channelId)}/messages`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ content: `[conductable E04-channels] Reply with "ok" to verify Discord binding (${opts.runId}).` }),
-  })
-  const sendJson = await sendRes.json().catch(() => ({}))
-  if (!sendRes.ok || !sendJson.id) {
-    return { status: 'FAIL', reason: `discord sendMessage failed (HTTP ${sendRes.status})`, senderVerified: false }
+  const send = await fetchJsonWithDeadline(
+    fetchFn,
+    `${base}/channels/${encodeURIComponent(cfg.channelId)}/messages`,
+    { method: 'POST', headers, body: JSON.stringify({ content: `[conductable E04-channels] Reply to this message with "${opts.challenge}".` }) },
+    deadline,
+  )
+  if (send.timedOut || !send.ok || !send.json?.id) {
+    return { status: 'FAILED', reason: send.timedOut ? 'discord sendMessage timed out' : `discord sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
   }
-  const promptMessageId = String(sendJson.id)
-  const deadline = Date.now() + timeoutMs
+  const promptMessageId = String(send.json.id)
   while (Date.now() <= deadline) {
-    const listRes = await fetchFn(
+    const list = await fetchJsonWithDeadline(
+      fetchFn,
       `${base}/channels/${encodeURIComponent(cfg.channelId)}/messages?after=${encodeURIComponent(promptMessageId)}&limit=10`,
       { headers },
+      deadline,
     )
-    const msgs = await listRes.json().catch(() => [])
-    if (Array.isArray(msgs)) {
-      for (const m of msgs) {
-        if (!m?.author || m.author.bot) continue
-        const candidateRef = `discord:${cfg.appId}:${String(m.author.id ?? '')}`
-        if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-          return { status: 'PASS', promptMessageId, replyMessageId: String(m.id), senderVerified: true }
-        }
+    if (list.timedOut) break
+    const msgs = Array.isArray(list.json) ? list.json : []
+    for (const m of msgs) {
+      if (!m?.author || m.author.bot) continue
+      if (String(m.message_reference?.message_id ?? '') !== promptMessageId) continue
+      if (!textMatchesChallenge(m.content, opts.challenge)) continue
+      const candidateRef = `discord:${cfg.appId}:${String(m.author.id ?? '')}`
+      if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
+        return { status: 'OBSERVED', promptMessageId, replyMessageId: String(m.id), senderBindingVerified: true, challengeMatched: true }
       }
     }
-    if (Date.now() >= deadline) break
-    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
+    const rem = deadline - Date.now()
+    if (rem <= 0) break
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)))
   }
-  return { status: 'FAIL', promptMessageId, reason: 'timed out waiting for registered Discord human reply', senderVerified: false }
+  return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Discord human reply to prompt', senderBindingVerified: false, challengeMatched: false }
 }
 
 async function runFeishuProbe(cfg, opts, secretBag) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const domain = cfg.domain === 'lark' ? 'lark' : 'feishu'
   const base = (opts.feishuBaseUrl ?? FEISHU_DOMAINS[domain]).replace(/\/+$/, '')
   const expectedRef = `feishu:${cfg.appId}:${cfg.expectedHumanOpenId}`
   if (!parseChannelEndpointRef(expectedRef)) {
-    return { status: 'FAIL', reason: 'configured feishu expectedHumanOpenId is not canonical', senderVerified: false }
+    return { status: 'FAILED', reason: 'configured feishu expectedHumanOpenId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
 
   let tenantToken = ''
   try {
-    const tokRes = await fetchFn(`${base}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ app_id: cfg.appId, app_secret: cfg.appSecret }),
-    })
-    const tokJson = await tokRes.json().catch(() => ({}))
-    if (!tokRes.ok || tokJson.code !== 0 || typeof tokJson.tenant_access_token !== 'string') {
-      return { status: 'FAIL', reason: `feishu tenant_access_token failed (HTTP ${tokRes.status})`, senderVerified: false }
+    const tok = await fetchJsonWithDeadline(
+      fetchFn,
+      `${base}/open-apis/auth/v3/tenant_access_token/internal`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ app_id: cfg.appId, app_secret: cfg.appSecret }) },
+      deadline,
+    )
+    if (tok.timedOut || !tok.ok || tok.json?.code !== 0 || !isNonBlankString(tok.json?.tenant_access_token)) {
+      return { status: 'FAILED', reason: tok.timedOut ? 'feishu token timed out' : `feishu tenant_access_token failed (HTTP ${tok.status})`, senderBindingVerified: false, challengeMatched: false }
     }
-    tenantToken = tokJson.tenant_access_token
+    tenantToken = tok.json.tenant_access_token
     secretBag.push({ label: 'feishuTenantAccessToken', value: tenantToken })
 
     const headers = { authorization: `Bearer ${tenantToken}`, 'content-type': 'application/json' }
-    const sendRes = await fetchFn(`${base}/open-apis/im/v1/messages?receive_id_type=chat_id`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        receive_id: cfg.groupChatId,
-        msg_type: 'text',
-        content: JSON.stringify({
-          text: `[conductable E04-feishu] Reply with "ok" to verify Feishu binding (${opts.runId}).`,
+    const send = await fetchJsonWithDeadline(
+      fetchFn,
+      `${base}/open-apis/im/v1/messages?receive_id_type=chat_id`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          receive_id: cfg.groupChatId,
+          msg_type: 'text',
+          content: JSON.stringify({ text: `[conductable E04-feishu] Reply to this message with "${opts.challenge}".` }),
         }),
-      }),
-    })
-    const sendJson = await sendRes.json().catch(() => ({}))
-    const promptMessageId = sendJson.data?.message_id
-    if (!sendRes.ok || sendJson.code !== 0 || typeof promptMessageId !== 'string') {
-      return { status: 'FAIL', reason: `feishu sendMessage failed (HTTP ${sendRes.status})`, senderVerified: false }
+      },
+      deadline,
+    )
+    const promptMessageId = send.json?.data?.message_id
+    if (send.timedOut || !send.ok || send.json?.code !== 0 || !isNonBlankString(promptMessageId)) {
+      return { status: 'FAILED', reason: send.timedOut ? 'feishu sendMessage timed out' : `feishu sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
     }
 
     const startTimeSec = Math.floor(Date.now() / 1000) - 5
-    const deadline = Date.now() + timeoutMs
     while (Date.now() <= deadline) {
-      const listRes = await fetchFn(
+      const list = await fetchJsonWithDeadline(
+        fetchFn,
         `${base}/open-apis/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(cfg.groupChatId)}&start_time=${startTimeSec}&page_size=20`,
         { headers },
+        deadline,
       )
-      const listJson = await listRes.json().catch(() => ({}))
-      const items = Array.isArray(listJson.data?.items) ? listJson.data.items : []
+      if (list.timedOut) break
+      const items = Array.isArray(list.json?.data?.items) ? list.json.data.items : []
       for (const item of items) {
         if (item.message_id === promptMessageId) continue
         if (item.sender?.sender_type !== 'user') continue
+        if (item.parent_id !== promptMessageId && item.root_id !== promptMessageId) continue
+        const bodyContent = typeof item.body?.content === 'string' ? item.body.content : ''
+        if (!textMatchesChallenge(bodyContent, opts.challenge)) continue
         const candidateRef = `feishu:${cfg.appId}:${String(item.sender?.id ?? '')}`
         if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-          return { status: 'PASS', promptMessageId, replyMessageId: item.message_id, senderVerified: true }
+          return { status: 'OBSERVED', promptMessageId, replyMessageId: item.message_id, senderBindingVerified: true, challengeMatched: true }
         }
       }
-      if (Date.now() >= deadline) break
-      await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))))
+      const rem = deadline - Date.now()
+      if (rem <= 0) break
+      await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)))
     }
-    return { status: 'FAIL', promptMessageId, reason: 'timed out waiting for registered Feishu human reply', senderVerified: false }
+    return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human reply to prompt', senderBindingVerified: false, challengeMatched: false }
   } finally {
     tenantToken = ''
   }
 }
 
-function writeCompanionEvidence(testId, runId, payload, traceLines, evidenceRoot) {
-  const dir = evidenceRoot
-    ? join(evidenceRoot, testId, runId)
-    : join('artifacts', 'evidence', testId, runId)
+function writeRowArtifacts(testId, runId, payload, traceLines, evidenceRoot, writeManifest) {
+  const dir = evidenceRoot ? join(evidenceRoot, testId, runId) : join('artifacts', 'evidence', testId, runId)
   mkdirSync(dir, { recursive: true })
   const logPath = join(dir, 'redacted.log')
   const tracePath = join(dir, 'trace.jsonl')
   writeFileSync(logPath, `[${testId}] status=${payload.status} credentialsPresent=${payload.environment.credentialsPresent}\n`, 'utf8')
   writeFileSync(tracePath, traceLines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8')
-  if (evidenceRoot) {
-    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: testId, mode: 'real', ...payload, trace: [tracePath] }, null, 2) + '\n', 'utf8')
-    return { dir, logPath, tracePath }
+  if (writeManifest) {
+    if (evidenceRoot) {
+      writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ requirement: 'R06', test: testId, mode: 'real', ...payload, trace: [tracePath] }, null, 2) + '\n', 'utf8')
+    } else {
+      writeEvidence({ requirement: 'R06', test: testId, mode: 'real', runId, ...payload, trace: [tracePath] })
+    }
   }
-  writeEvidence({
-    requirement: 'R06',
-    test: testId,
-    mode: 'real',
-    runId,
-    ...payload,
-    trace: [tracePath],
-  })
   return { dir, logPath, tracePath }
 }
 
-/** Execute the live channel smoke for both `E04-channels` and `E04-feishu`. */
+/** Execute the live channel connectivity smoke for `E04-channels` and `E04-feishu`. */
 export async function runChannelsLiveSmoke(options = {}) {
   const runId = options.runId ?? new Date().toISOString().replace(/[:.]/g, '-')
+  const challenge = options.challenge ?? `ack-${runId.replace(/[^A-Za-z0-9]/g, '').slice(-8)}`
+  const writeChannelsManifest = options.writeChannelsManifest ?? Boolean(options.evidenceRoot)
   const loaded = loadProfileChannelCredentials(options)
 
   if (!loaded.ok) {
     const chPayload = {
       status: 'NOT_VERIFIED',
       environment: { credentialsPresent: false },
-      expected: { telegram: 'PASS', discord: 'PASS', senderIdentityVerified: true, canaryScanClean: true },
-      actual: { credentialsPresent: false, networkCallsAttempted: 0, telegram: 'NOT_VERIFIED', discord: 'NOT_VERIFIED' },
+      expected: { liveConnectivity: { telegram: 'OBSERVED', discord: 'OBSERVED' }, canaryScanClean: true },
+      actual: { credentialsPresent: false, networkCallsAttempted: 0, liveConnectivity: { telegram: 'NOT_VERIFIED', discord: 'NOT_VERIFIED' } },
       notes: loaded.reason,
     }
     const fsPayload = {
       status: 'NOT_VERIFIED',
       environment: { credentialsPresent: false },
-      expected: { feishu: 'PASS', senderIdentityVerified: true, canaryScanClean: true },
+      expected: { liveConnectivity: { feishu: 'OBSERVED' }, canaryScanClean: true },
       actual: {
         credentialsPresent: false,
         networkCallsAttempted: 0,
+        liveConnectivity: { feishu: 'NOT_VERIFIED' },
         distinctHumanRoutingVerified: false,
         cardCallbackVerified: false,
         groupImpersonationRefused: false,
@@ -353,55 +377,65 @@ export async function runChannelsLiveSmoke(options = {}) {
       },
       notes: loaded.reason,
     }
-    const chDir = writeCompanionEvidence('E04-channels', runId, chPayload, [{ event: 'smoke/skip', reason: loaded.reason }], options.evidenceRoot)
-    const fsDir = writeCompanionEvidence('E04-feishu', runId, fsPayload, [{ event: 'smoke/skip', reason: loaded.reason }], options.evidenceRoot)
-    return { channels: { ...chPayload, trace: [chDir.tracePath] }, feishu: { ...fsPayload, trace: [fsDir.tracePath] }, dirs: [chDir.dir, fsDir.dir] }
+    const chDir = writeRowArtifacts('E04-channels', runId, chPayload, [{ event: 'smoke/skip', reason: loaded.reason }], options.evidenceRoot, writeChannelsManifest)
+    const fsDir = writeRowArtifacts('E04-feishu', runId, fsPayload, [{ event: 'smoke/skip', reason: loaded.reason }], options.evidenceRoot, true)
+    return {
+      channels: { ...chPayload, trace: [chDir.tracePath] },
+      feishu: { ...fsPayload, trace: [fsDir.tracePath] },
+      cliResult: { ...chPayload, trace: [chDir.tracePath] },
+      dirs: [chDir.dir, fsDir.dir],
+    }
   }
 
   const secretBag = []
-  if (loaded.telegram?.botToken) secretBag.push({ label: 'telegramBotToken', value: loaded.telegram.botToken })
-  if (loaded.telegram?.webhookSecret) secretBag.push({ label: 'telegramWebhookSecret', value: loaded.telegram.webhookSecret })
-  if (loaded.discord?.botToken) secretBag.push({ label: 'discordBotToken', value: loaded.discord.botToken })
-  if (loaded.feishu?.appSecret) secretBag.push({ label: 'feishuAppSecret', value: loaded.feishu.appSecret })
-  if (loaded.feishu?.verificationToken) secretBag.push({ label: 'feishuVerificationToken', value: loaded.feishu.verificationToken })
-  if (loaded.feishu?.encryptKey) secretBag.push({ label: 'feishuEncryptKey', value: loaded.feishu.encryptKey })
+  if (isNonBlankString(loaded.telegram?.botToken)) secretBag.push({ label: 'telegramBotToken', value: loaded.telegram.botToken })
+  if (isNonBlankString(loaded.telegram?.webhookSecret)) secretBag.push({ label: 'telegramWebhookSecret', value: loaded.telegram.webhookSecret })
+  if (isNonBlankString(loaded.discord?.botToken)) secretBag.push({ label: 'discordBotToken', value: loaded.discord.botToken })
+  if (isNonBlankString(loaded.feishu?.appSecret)) secretBag.push({ label: 'feishuAppSecret', value: loaded.feishu.appSecret })
+  if (isNonBlankString(loaded.feishu?.verificationToken)) secretBag.push({ label: 'feishuVerificationToken', value: loaded.feishu.verificationToken })
+  if (isNonBlankString(loaded.feishu?.encryptKey)) secretBag.push({ label: 'feishuEncryptKey', value: loaded.feishu.encryptKey })
 
-  const probeOpts = { ...options, runId }
-  const tgRes = loaded.telegram ? await runTelegramProbe(loaded.telegram, probeOpts) : { status: 'NOT_VERIFIED', senderVerified: false }
-  const dcRes = loaded.discord ? await runDiscordProbe(loaded.discord, probeOpts) : { status: 'NOT_VERIFIED', senderVerified: false }
-  const fsRes = loaded.feishu ? await runFeishuProbe(loaded.feishu, probeOpts, secretBag) : { status: 'NOT_VERIFIED', senderVerified: false }
+  const probeOpts = { ...options, runId, challenge }
+  const tgRes = loaded.telegram ? await runTelegramProbe(loaded.telegram, probeOpts) : { status: 'NOT_VERIFIED', senderBindingVerified: false, challengeMatched: false }
+  const dcRes = loaded.discord ? await runDiscordProbe(loaded.discord, probeOpts) : { status: 'NOT_VERIFIED', senderBindingVerified: false, challengeMatched: false }
+  const fsRes = loaded.feishu ? await runFeishuProbe(loaded.feishu, probeOpts, secretBag) : { status: 'NOT_VERIFIED', senderBindingVerified: false, challengeMatched: false }
 
   const chCreds = Boolean(loaded.telegram && loaded.discord)
-  let chStatus = !chCreds ? 'NOT_VERIFIED' : tgRes.status === 'PASS' && dcRes.status === 'PASS' ? 'PASS' : 'FAIL'
+  const chFailed = tgRes.status === 'FAILED' || dcRes.status === 'FAILED'
   const fsCreds = Boolean(loaded.feishu)
-  let fsStatus = !fsCreds ? 'NOT_VERIFIED' : fsRes.status === 'PASS' ? 'PASS' : 'FAIL'
+  const fsFailed = fsRes.status === 'FAILED'
 
+  // Honest evidence: raw connectivity probes NEVER claim full E04 PASS; they report FAIL on
+  // failure or NOT_VERIFIED with observed liveConnectivity facts until full adapter-routed E04 runs.
   const chPayload = {
-    status: chStatus,
+    status: chFailed ? 'FAIL' : 'NOT_VERIFIED',
     environment: { credentialsPresent: chCreds },
-    expected: { telegram: 'PASS', discord: 'PASS', senderIdentityVerified: true, canaryScanClean: true },
+    expected: { liveConnectivity: { telegram: 'OBSERVED', discord: 'OBSERVED' }, canaryScanClean: true },
     actual: {
       credentialsPresent: chCreds,
-      telegram: { status: tgRes.status, senderVerified: tgRes.senderVerified },
-      discord: { status: dcRes.status, senderVerified: dcRes.senderVerified },
+      liveConnectivity: { telegram: tgRes, discord: dcRes },
       canaryScanClean: true,
     },
-    notes: chCreds ? 'Live Telegram/Discord channel smoke run.' : 'Missing Telegram or Discord credentials in profile store.',
+    notes: chFailed
+      ? 'Telegram or Discord live connectivity probe failed.'
+      : 'Live connectivity observed only; full adapter-routed two-human E04-channels acceptance remains NOT_VERIFIED.',
   }
   const fsPayload = {
-    status: fsStatus,
+    status: fsFailed ? 'FAIL' : 'NOT_VERIFIED',
     environment: { credentialsPresent: fsCreds },
-    expected: { feishu: 'PASS', senderIdentityVerified: true, canaryScanClean: true },
+    expected: { liveConnectivity: { feishu: 'OBSERVED' }, canaryScanClean: true },
     actual: {
       credentialsPresent: fsCreds,
-      feishu: { status: fsRes.status, senderVerified: fsRes.senderVerified },
-      distinctHumanRoutingVerified: fsRes.status === 'PASS' && fsRes.senderVerified,
-      cardCallbackVerified: fsRes.status === 'PASS' && fsRes.senderVerified,
-      groupImpersonationRefused: fsRes.status === 'PASS',
-      fourSecretIsolationVerified: fsRes.status === 'PASS',
+      liveConnectivity: { feishu: fsRes },
+      distinctHumanRoutingVerified: false,
+      cardCallbackVerified: false,
+      groupImpersonationRefused: false,
+      fourSecretIsolationVerified: false,
       canaryScanClean: true,
     },
-    notes: fsCreds ? 'Live Feishu/Lark channel smoke run.' : 'Missing Feishu credentials in profile store.',
+    notes: fsFailed
+      ? 'Feishu/Lark live connectivity probe failed.'
+      : 'Live connectivity observed only; full adapter-routed two-human card/impersonation/4-secret E04-feishu acceptance remains NOT_VERIFIED.',
   }
 
   const chTrace = [{ event: 'smoke/done', test: 'E04-channels', telegram: tgRes.status, discord: dcRes.status }]
@@ -411,8 +445,8 @@ export async function runChannelsLiveSmoke(options = {}) {
     fsTrace.push(...options.injectTraceHook('E04-feishu'))
   }
 
-  const chDir = writeCompanionEvidence('E04-channels', runId, chPayload, chTrace, options.evidenceRoot)
-  const fsDir = writeCompanionEvidence('E04-feishu', runId, fsPayload, fsTrace, options.evidenceRoot)
+  const chDir = writeRowArtifacts('E04-channels', runId, chPayload, chTrace, options.evidenceRoot, writeChannelsManifest)
+  const fsDir = writeRowArtifacts('E04-feishu', runId, fsPayload, fsTrace, options.evidenceRoot, true)
 
   const scan = scanEvidenceForSecrets([chPayload, fsPayload], [chDir.dir, fsDir.dir], secretBag)
   if (!scan.clean) {
@@ -421,21 +455,31 @@ export async function runChannelsLiveSmoke(options = {}) {
     chPayload.notes = `canary scan failed (${scan.hitCount} secret hit(s))`
     fsPayload.status = 'FAIL'
     fsPayload.actual.canaryScanClean = false
-    fsPayload.actual.fourSecretIsolationVerified = false
     fsPayload.notes = `canary scan failed (${scan.hitCount} secret hit(s))`
-    writeCompanionEvidence('E04-channels', runId, chPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot)
-    writeCompanionEvidence('E04-feishu', runId, fsPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot)
+    writeRowArtifacts('E04-channels', runId, chPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, writeChannelsManifest)
+    writeRowArtifacts('E04-feishu', runId, fsPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, true)
+  }
+
+  // Propagate any configured-platform failure (including E04-feishu) to the CLI return status so
+  // scripts/smoke.mjs never exits 0/3 when a configured platform failed.
+  const cliStatus = chPayload.status === 'FAIL' || fsPayload.status === 'FAIL' ? 'FAIL' : chPayload.status
+  const cliResult = {
+    ...chPayload,
+    status: cliStatus,
+    actual: { ...chPayload.actual, feishuStatus: fsPayload.status },
+    trace: [chDir.tracePath],
   }
 
   return {
     channels: { ...chPayload, trace: [chDir.tracePath] },
     feishu: { ...fsPayload, trace: [fsDir.tracePath] },
+    cliResult,
     dirs: [chDir.dir, fsDir.dir],
   }
 }
 
-/** Driver entry point invoked by `scripts/smoke.mjs channels`. */
+/** Driver entry point invoked by `scripts/smoke.mjs channels` (single writer for E04-channels manifest). */
 export async function run() {
-  const res = await runChannelsLiveSmoke()
-  return res.channels
+  const res = await runChannelsLiveSmoke({ writeChannelsManifest: false })
+  return res.cliResult
 }

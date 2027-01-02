@@ -37,8 +37,10 @@ export async function run() { /* real host/provider run */ }
 - **Isolated test DSH profile home**: set `CONDUCTABLE_TEST_DSH_HOME` to a dedicated isolated test
   home (never your personal `~/.dsh`).
 - **Bot / app accounts**:
-  - **Telegram**: a dedicated test bot (`botToken`, `botId`) added to a dedicated test group
-    (`groupChatId`), plus a registered human test user ID (`expectedHumanUserId`, numeric).
+  - **Telegram**: a **dedicated** test bot (`botToken`, `botId`) added to a dedicated test group
+    (`groupChatId`), plus a registered human test user ID (`expectedHumanUserId`, numeric). Do not
+    share this bot with another consumer: `getUpdates` advances the bot's update offset and would
+    consume updates intended for other listeners.
   - **Discord**: a dedicated test bot (`botToken`, `appId`) with Message Content / Read Message
     History in a dedicated test channel (`channelId`), plus a registered human snowflake
     (`expectedHumanUserId`).
@@ -90,8 +92,11 @@ CONDUCTABLE_TEST_DSH_HOME=/path/to/isolated-test-dsh-home pnpm test:smoke:channe
 
 - **Without credentials**: exits `3` (`NOT_VERIFIED`), sets `credentialsPresent: false`, makes zero
   network calls, and writes `NOT_VERIFIED` manifests for both `E04-channels` and `E04-feishu`.
-- **With credentials**: posts one approval prompt to each configured test group, waits up to 120 s
-  for the registered human's reply, verifies the canonical sender identity binding (`telegram:*`,
-  `discord:*`, `feishu:*`), runs a post-run canary scan across all emitted evidence files, and
-  writes redacted manifests under `artifacts/evidence/E04-channels/` and
-  `artifacts/evidence/E04-feishu/`.
+- **With credentials**: posts one challenge prompt to each configured test group, waits up to 120 s
+  for the registered human to **reply directly to that prompt message** with the per-run challenge
+  token, verifies the canonical sender identity binding (`telegram:*`, `discord:*`, `feishu:*`),
+  runs a post-run canary scan across all emitted evidence files, and writes redacted manifests
+  under `artifacts/evidence/E04-channels/` and `artifacts/evidence/E04-feishu/`. This connectivity
+  smoke records `liveConnectivity` observations and leaves aggregate `E04-channels` / `E04-feishu`
+  as `NOT_VERIFIED` (or `FAIL` on any platform/canary error) until full adapter-routed two-human
+  acceptance runs.
