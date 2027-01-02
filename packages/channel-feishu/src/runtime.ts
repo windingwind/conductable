@@ -355,7 +355,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
         const target = options.defaultTargetParticipantId
         const scopeId = options.defaultScopeId
         if (!target || !scopeId) {
-          store.clearInboundPending(clock(), cursor)
           return {
             kind: 'rejected',
             code: 'UNAVAILABLE',
@@ -389,7 +388,6 @@ export function createFeishuChannelRuntime(options: FeishuChannelRuntimeOptions)
 
       const requestId = asRequestId(`ch:fs:card:${event.eventId}`)
       if (!options.onDecisionCallback) {
-        store.clearInboundPending(clock(), cursor)
         return {
           kind: 'rejected',
           code: 'UNAVAILABLE',

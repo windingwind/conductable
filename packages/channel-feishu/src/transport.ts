@@ -148,6 +148,7 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
         let receipt: DeliveryReceiptV1
         try {
           const res = await deps.apiClient.sendMessage(req)
+          const settledAt = deps.clock()
           if (res.kind === 'ok') {
             if (!FEISHU_MESSAGE_ID_RE.test(res.messageId) || containsFeishuSecret(res.messageId, deps.activeSecrets())) {
               const safeReason = 'Feishu API returned invalid or unsafe message_id'
@@ -160,7 +161,7 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
                 errorCode: null,
                 reason: safeReason,
                 nextRetryAt: null,
-                updatedAt: now,
+                updatedAt: settledAt,
               })
               receipt = { kind: 'in_doubt', reason: safeReason }
             } else {
@@ -173,14 +174,14 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
                 errorCode: null,
                 reason: null,
                 nextRetryAt: null,
-                updatedAt: now,
+                updatedAt: settledAt,
               })
               receipt = { kind: 'delivered', externalReceiptId: res.messageId }
             }
           } else if (res.kind === 'rate_limited') {
             const safeReason = deps.scrub(res.message)
             const nextRetryAt =
-              res.retryAfterMs !== undefined && res.retryAfterMs > 0 ? now + res.retryAfterMs : null
+              res.retryAfterMs !== undefined && res.retryAfterMs > 0 ? settledAt + res.retryAfterMs : null
             deps.store.recordCorrelation({
               deliveryId: member.deliveryId,
               endpointRef,
@@ -190,7 +191,7 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
               errorCode: 'FS_RATE_LIMIT',
               reason: safeReason,
               nextRetryAt,
-              updatedAt: now,
+              updatedAt: settledAt,
             })
             receipt = { kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' }
           } else if (res.kind === 'timeout' || res.kind === 'server_error') {
@@ -204,7 +205,7 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
               errorCode: null,
               reason: safeReason,
               nextRetryAt: null,
-              updatedAt: now,
+              updatedAt: settledAt,
             })
             receipt = { kind: 'in_doubt', reason: safeReason }
           } else {
@@ -220,11 +221,12 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
               errorCode,
               reason: safeReason,
               nextRetryAt: null,
-              updatedAt: now,
+              updatedAt: settledAt,
             })
             receipt = { kind: 'failed', retryable: false, errorCode }
           }
         } catch (err) {
+          const settledAt = deps.clock()
           const msg = err instanceof Error ? err.message : String(err)
           const safeReason = deps.scrub(msg)
           deps.store.recordCorrelation({
@@ -236,7 +238,7 @@ export function createFeishuTransport(deps: FeishuTransportDependencies): Endpoi
             errorCode: null,
             reason: safeReason,
             nextRetryAt: null,
-            updatedAt: now,
+            updatedAt: settledAt,
           })
           receipt = { kind: 'in_doubt', reason: safeReason }
         }

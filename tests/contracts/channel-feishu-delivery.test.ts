@@ -247,36 +247,39 @@ describe('@conductable/channel-feishu delivery, backoff, cursor & redaction (ADR
     rt2.dispose()
   })
 
-  it('honors Retry-After backoff deadline on FS_RATE_LIMIT (just before and at deadline)', async () => {
+  it('honors Retry-After backoff deadline from response time across reopen (64,999ms deferred, 65,000ms sent)', async () => {
     const dbPath = makeTempDb()
-    let nowMs = 1_700_000_000_000
-    const api = new FakeFeishuApiClient()
-    api.enqueueResult({ kind: 'rate_limited', retryAfterMs: 60_000, message: 'HTTP 429' })
-    api.enqueueResult({ kind: 'ok', messageId: 'om_after_backoff_1' })
-
-    const rt = createFeishuChannelRuntime({ appId: 'cli_appA', dbPath, apiClient: api, clock: () => nowMs })
+    let nowMs = 0
+    let calls = 0
+    const api = {
+      async sendMessage() {
+        calls++
+        if (calls === 1) {
+          nowMs += 5_000
+          return { kind: 'rate_limited' as const, retryAfterMs: 60_000, message: 'HTTP 429' }
+        }
+        return { kind: 'ok' as const, messageId: 'om_after_backoff_1' }
+      },
+    }
     const addr = { providerId: 'feishu', accountId: 'cli_appA:ou_12345678abcd' }
     const out = makeOutbound('del_rl_1', ['rate limited msg'])
 
+    const rt1 = createFeishuChannelRuntime({ appId: 'cli_appA', dbPath, apiClient: api, clock: () => nowMs })
+    expect((await rt1.transport.deliver(addr, out))[0]?.receipt).toEqual({ kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' })
+    expect(calls).toBe(1)
+    rt1.dispose()
+
+    // Reopen SQLite: response settled at 5,000ms + 60,000ms => deadline is 65,000ms
+    const rt2 = createFeishuChannelRuntime({ appId: 'cli_appA', dbPath, apiClient: api, clock: () => nowMs })
     try {
-      // Initial attempt at t=0 -> FS_RATE_LIMIT (1 API call)
-      const r1 = await rt.transport.deliver(addr, out)
-      expect(r1[0]?.receipt).toEqual({ kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' })
-      expect(api.sent).toHaveLength(1)
-
-      // Just before deadline (t + 59_999ms) -> deferred without calling API
-      nowMs += 59_999
-      const r2 = await rt.transport.deliver(addr, out)
-      expect(r2[0]?.receipt).toEqual({ kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' })
-      expect(api.sent).toHaveLength(1)
-
-      // At exact deadline (t + 60_000ms) -> sends and succeeds
-      nowMs += 1
-      const r3 = await rt.transport.deliver(addr, out)
-      expect(r3[0]?.receipt).toEqual({ kind: 'delivered', externalReceiptId: 'om_after_backoff_1' })
-      expect(api.sent).toHaveLength(2)
+      nowMs = 64_999
+      expect((await rt2.transport.deliver(addr, out))[0]?.receipt).toEqual({ kind: 'failed', retryable: true, errorCode: 'FS_RATE_LIMIT' })
+      expect(calls).toBe(1)
+      nowMs = 65_000
+      expect((await rt2.transport.deliver(addr, out))[0]?.receipt).toEqual({ kind: 'delivered', externalReceiptId: 'om_after_backoff_1' })
+      expect(calls).toBe(2)
     } finally {
-      rt.dispose()
+      rt2.dispose()
     }
   })
 

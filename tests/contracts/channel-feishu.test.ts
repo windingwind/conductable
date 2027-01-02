@@ -452,4 +452,47 @@ describe('@conductable/channel-feishu ingress & plugin boundary (ADR-0013 Amendm
     expect(afterDispose.kind).toBe('rejected')
     if (afterDispose.kind === 'rejected') expect(afterDispose.code).toBe('UNAVAILABLE')
   })
+
+  it('preserves cursor barrier on local UNAVAILABLE (missing onDecisionCallback) across reopen and advances on retry', async () => {
+    const dbPath = makeTempDb()
+    const { access } = makeMockAccess({ allowedEndpointRefs: new Set(['feishu:cli_appA:ou_12345678abcd']) })
+    const baseOpts = {
+      appId: 'cli_appA',
+      dbPath,
+      apiClient: new FakeFeishuApiClient(),
+      access,
+      defaultTargetParticipantId: 'p_conductor' as ParticipantId,
+      defaultScopeId: 'scope_root' as ScopeId,
+    }
+    const card3 = {
+      kind: 'card.action.trigger' as const,
+      eventId: 'evt_loc_3',
+      sequence: 3,
+      operatorOpenId: 'ou_12345678abcd',
+      actionValue: { decisionId: 'dec_1', revision: 0, actionDigest: 'sha256:a', action: 'approve' as const },
+    }
+    const rt1 = createFeishuChannelRuntime(baseOpts)
+    const unreg1 = access.register('ingress', rt1.ingressVerifier)
+    try {
+      await rt1.handleInboundEvent({ kind: 'im.message.receive_v1', eventId: 'evt_loc_2', sequence: 2, sender: { openId: 'ou_12345678abcd', senderType: 'user' }, content: '{"text":"two"}' })
+      const r3 = await rt1.handleInboundEvent(card3)
+      expect(r3.kind === 'rejected' && r3.code).toBe('UNAVAILABLE')
+      await rt1.handleInboundEvent({ kind: 'im.message.receive_v1', eventId: 'evt_loc_4', sequence: 4, sender: { openId: 'ou_12345678abcd', senderType: 'user' }, content: '{"text":"four"}' })
+      expect(rt1.getLastSequence()).toBe(2)
+    } finally {
+      unreg1()
+      rt1.dispose()
+    }
+
+    const rt2 = createFeishuChannelRuntime({ ...baseOpts, onDecisionCallback: async () => ok({ recorded: true }) })
+    const unreg2 = access.register('ingress', rt2.ingressVerifier)
+    try {
+      expect(rt2.getLastSequence()).toBe(2)
+      expect(await rt2.handleInboundEvent(card3)).toEqual({ kind: 'dispatched', requestId: asRequestId('ch:fs:card:evt_loc_3') })
+      expect(rt2.getLastSequence()).toBe(4)
+    } finally {
+      unreg2()
+      rt2.dispose()
+    }
+  })
 })
