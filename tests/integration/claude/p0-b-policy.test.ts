@@ -2,7 +2,7 @@
  * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
  * CLI argument validation, and sentinel-secret redaction.
  */
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -27,14 +27,22 @@ import {
 } from './p0-b-policy.mjs'
 import { buildSubprocessEnv } from '../../../packages/provider-claude/src/infra/sdk-transport.js'
 import {
+  TMP_ROOT,
   applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
   createEphemeralClaudeConfigDir,
+  hasClaudeConfigAuth,
   loadPinnedSdk,
+  prepareDisposableProbeEnv,
   prepareProbeEnv,
   redactValue,
   summarizeMessage,
   withIsolatedP0bEnv,
 } from './p0-b-support.mjs'
+import { createRealClaudeLiveSession } from '../../probes/ring/live-ring-runner.js'
+import { checkRingPreflight } from '../../probes/ring/ring-preflight.js'
+import { createResolvedToolAttachment } from '../../../packages/api-v1/src/session/index.js'
 import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
 import {
   resolveClaudeProbeAuth,
@@ -454,39 +462,55 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
           configDir: authDir,
           authMode: 'config-dir',
         })
-        const childEnv = prepareProbeEnv(ambientInput)
-        expect(childEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
-        expect(childEnv['ANTHROPIC_API_KEY']).toBeUndefined()
-        expect(childEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
-        expect(childEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
-        expect(childEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
-
-        // Scoped process.env isolation ensures provider's buildSubprocessEnv(configDir) also sees ZERO ambient ANTHROPIC_* keys.
-        const prevAnthropic = {
-          ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
-          ANTHROPIC_AUTH_TOKEN: process.env['ANTHROPIC_AUTH_TOKEN'],
-          ANTHROPIC_BASE_URL: process.env['ANTHROPIC_BASE_URL'],
-          ANTHROPIC_CUSTOM_HEADERS: process.env['ANTHROPIC_CUSTOM_HEADERS'],
-        }
-        process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
-        process.env['ANTHROPIC_AUTH_TOKEN'] = 'synthetic-ambient-token-for-test'
-        process.env['ANTHROPIC_BASE_URL'] = 'https://ambient.example.test'
-        process.env['ANTHROPIC_CUSTOM_HEADERS'] = 'X-Ambient: 1'
-        const restoreIsolated = applyIsolatedClaudeProcessEnv(authDir)
+        const prepared = prepareDisposableProbeEnv(ambientInput)
         try {
-          const providerEnv = buildSubprocessEnv(authDir)
-          expect(providerEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
-          expect(providerEnv['ANTHROPIC_API_KEY']).toBeUndefined()
-          expect(providerEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
-          expect(providerEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
-          expect(providerEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
-        } finally {
-          restoreIsolated()
-          for (const [k, v] of Object.entries(prevAnthropic)) {
-            if (v === undefined) delete process.env[k]
-            else process.env[k] = v
+          expect(prepared.configDir).not.toBe(authDir)
+          expect(prepared.env['CLAUDE_CONFIG_DIR']).toBe(prepared.configDir)
+          expect(statSync(prepared.configDir).mode & 0o777).toBe(0o700)
+          expect(statSync(join(prepared.configDir, 'settings.json')).mode & 0o777).toBe(0o600)
+          expect(() => assertNotDesignatedClaudeTestHome(prepared.configDir, ambientInput)).not.toThrow()
+          expect(prepared.env['ANTHROPIC_API_KEY']).toBeUndefined()
+          expect(prepared.env['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
+          expect(prepared.env['ANTHROPIC_BASE_URL']).toBeUndefined()
+          expect(prepared.env['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
+
+          // Passing the designated test home directly (or via symlink) MUST fail closed.
+          expect(() => applyIsolatedClaudeProcessEnv(authDir, ambientInput)).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+          const linkPath = join(emptyHome, 'claude-home-link')
+          symlinkSync(authDir, linkPath)
+          expect(() => assertNotDesignatedClaudeTestHome(linkPath, ambientInput)).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+
+          // Scoped process.env isolation ensures provider's buildSubprocessEnv(disposableDir) sees ZERO ambient ANTHROPIC_* keys.
+          const prevAnthropic = {
+            ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+            ANTHROPIC_AUTH_TOKEN: process.env['ANTHROPIC_AUTH_TOKEN'],
+            ANTHROPIC_BASE_URL: process.env['ANTHROPIC_BASE_URL'],
+            ANTHROPIC_CUSTOM_HEADERS: process.env['ANTHROPIC_CUSTOM_HEADERS'],
           }
+          process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+          process.env['ANTHROPIC_AUTH_TOKEN'] = 'synthetic-ambient-token-for-test'
+          process.env['ANTHROPIC_BASE_URL'] = 'https://ambient.example.test'
+          process.env['ANTHROPIC_CUSTOM_HEADERS'] = 'X-Ambient: 1'
+          const restoreIsolated = applyIsolatedClaudeProcessEnv(prepared.configDir, ambientInput)
+          try {
+            const providerEnv = buildSubprocessEnv(prepared.configDir)
+            expect(providerEnv['CLAUDE_CONFIG_DIR']).toBe(prepared.configDir)
+            expect(providerEnv['CLAUDE_CONFIG_DIR']).not.toBe(authDir)
+            expect(providerEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+            expect(providerEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
+            expect(providerEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
+            expect(providerEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
+          } finally {
+            restoreIsolated()
+            for (const [k, v] of Object.entries(prevAnthropic)) {
+              if (v === undefined) delete process.env[k]
+              else process.env[k] = v
+            }
+          }
+        } finally {
+          prepared.dispose()
         }
+        expect(existsSync(prepared.configDir)).toBe(false)
       } finally {
         rmSync(ambientDir, { recursive: true, force: true })
       }
@@ -556,20 +580,28 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
       }
 
       writeFixtureTranscript(ambientDir, 'AMBIENT_TRANSCRIPT_MARKER')
-      writeFixtureTranscript(designatedDir, 'DESIGNATED_TRANSCRIPT_MARKER')
+      writeFileSync(join(designatedDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
 
       process.env['CLAUDE_CONFIG_DIR'] = ambientDir
       process.env['CONDUCTABLE_TEST_CLAUDE_HOME'] = designatedDir
       process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
 
-      const messages = await withIsolatedP0bEnv(async () => {
+      let disposableDirUsed = ''
+      const messages = await withIsolatedP0bEnv(async (env) => {
+        disposableDirUsed = String(env['CLAUDE_CONFIG_DIR'] ?? '')
+        expect(disposableDirUsed).not.toBe(designatedDir)
+        expect(disposableDirUsed).not.toBe(ambientDir)
+        writeFixtureTranscript(disposableDirUsed, 'DISPOSABLE_TRANSCRIPT_MARKER')
         const { sdk } = await loadPinnedSdk()
         return sdk.getSessionMessages(sessionId, { dir: canonicalWs })
       })
 
       const serialized = JSON.stringify(messages)
-      expect(serialized).toContain('DESIGNATED_TRANSCRIPT_MARKER')
+      expect(serialized).toContain('DISPOSABLE_TRANSCRIPT_MARKER')
       expect(serialized).not.toContain('AMBIENT_TRANSCRIPT_MARKER')
+      // Designated test home was never written to and disposable dir was deleted on exit.
+      expect(existsSync(join(designatedDir, 'projects'))).toBe(false)
+      expect(existsSync(disposableDirUsed)).toBe(false)
       // Parent env is restored after withIsolatedP0bEnv exits.
       expect(process.env['CLAUDE_CONFIG_DIR']).toBe(ambientDir)
       expect(process.env['ANTHROPIC_API_KEY']).toBe('synthetic-ambient-key-for-test')
@@ -581,6 +613,112 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
       rmSync(ambientDir, { recursive: true, force: true })
       rmSync(designatedDir, { recursive: true, force: true })
       rmSync(wsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects ..scratch containment bypass, symlink-only auth, and nested destination before mkdir; isolates MSG-03 ring factory', async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), 'claude-guard-strict-'))
+    const symlinkOnlyHome = mkdtempSync(join(tmpdir(), 'claude-symlink-only-'))
+    const helperTarget = join(fakeHome, 'real-settings.json')
+    try {
+      writeFileSync(helperTarget, JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+      writeFileSync(join(fakeHome, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+
+      // 1. '..scratch' inside test home MUST be rejected (not mistaken for '../').
+      const env = { CONDUCTABLE_TEST_CLAUDE_HOME: fakeHome }
+      expect(() => assertNotDesignatedClaudeTestHome(join(fakeHome, '..scratch'), env)).toThrow(
+        /CONDUCTABLE_TEST_CLAUDE_HOME/,
+      )
+
+      // 2. Destination nested inside source MUST fail BEFORE mkdir/copy (zero files created under source).
+      const beforeEntries = readdirSync(fakeHome).toSorted()
+      expect(() =>
+        cloneClaudeAuthToDisposableConfigDir(fakeHome, join(fakeHome, 'nested-dest'), env),
+      ).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME|inside source/)
+      expect(readdirSync(fakeHome).toSorted()).toEqual(beforeEntries)
+
+      // 3. Symlink-only settings.json MUST NOT authenticate preflight (returns false / NOT_VERIFIED).
+      symlinkSync(helperTarget, join(symlinkOnlyHome, 'settings.json'))
+      expect(hasClaudeConfigAuth(symlinkOnlyHome)).toBe(false)
+      expect(resolveClaudeProbeAuth({ CONDUCTABLE_TEST_CLAUDE_HOME: symlinkOnlyHome })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+
+      // 4. MSG-03 createRealClaudeLiveSession clones auth into a disposable dir and never writes into homeDir.
+      const ringBefore = readdirSync(fakeHome).toSorted()
+      const attachment = createResolvedToolAttachment(
+        {
+          participantId: 'p_ring_guard' as never,
+          bindingId: 'b_ring_guard' as never,
+          epoch: 1,
+          toolsetRef: 'ts_ring_guard' as never,
+          capabilityProfileRef: 'cp_ring_guard' as never,
+        },
+        {
+          kind: 'mcp-stdio',
+          serverName: 'conductable',
+          command: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+          env: {},
+        },
+      )
+      const session = await createRealClaudeLiveSession({ homeDir: fakeHome, attachment })
+      try {
+        expect(readdirSync(fakeHome).toSorted()).toEqual(ringBefore)
+        expect(existsSync(join(fakeHome, 'conductable-pending-sessions.json'))).toBe(false)
+      } finally {
+        await session.dispose()
+      }
+      expect(readdirSync(fakeHome).toSorted()).toEqual(ringBefore)
+
+      // 5. Startup ENOENT (nonexistent TMPDIR) restores CLAUDE_CONFIG_DIR and removes the cloned dir.
+      const disposableRoot = join(TMP_ROOT, 'disposable-config')
+      const beforeCloneCount = existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0
+      const savedTmpDir = process.env['TMPDIR']
+      const savedCfgDir = process.env['CLAUDE_CONFIG_DIR']
+      process.env['CLAUDE_CONFIG_DIR'] = '/sentinel/prior-claude-dir'
+      process.env['TMPDIR'] = join(fakeHome, 'nonexistent-tmpdir-for-enoent')
+      try {
+        await expect(createRealClaudeLiveSession({ homeDir: fakeHome, attachment })).rejects.toThrow(/ENOENT/)
+        expect(process.env['CLAUDE_CONFIG_DIR']).toBe('/sentinel/prior-claude-dir')
+        const afterCloneCount = existsSync(disposableRoot) ? readdirSync(disposableRoot).length : 0
+        expect(afterCloneCount).toBe(beforeCloneCount)
+      } finally {
+        if (savedTmpDir === undefined) delete process.env['TMPDIR']
+        else process.env['TMPDIR'] = savedTmpDir
+        if (savedCfgDir === undefined) delete process.env['CLAUDE_CONFIG_DIR']
+        else process.env['CLAUDE_CONFIG_DIR'] = savedCfgDir
+      }
+
+      // 6. ring-preflight agrees with cloneClaudeAuthToDisposableConfigDir: rejects symlink-only .credentials.json and auth.json-only.
+      const symlinkCredHome = mkdtempSync(join(tmpdir(), 'claude-ring-symlink-cred-'))
+      const authJsonOnlyHome = mkdtempSync(join(tmpdir(), 'claude-ring-authjson-'))
+      const regularCredHome = mkdtempSync(join(tmpdir(), 'claude-ring-regular-cred-'))
+      const credTarget = join(fakeHome, 'cred-target.json')
+      try {
+        writeFileSync(credTarget, JSON.stringify({ accessToken: 'tok-regular' }), 'utf8')
+        symlinkSync(credTarget, join(symlinkCredHome, '.credentials.json'))
+        writeFileSync(join(authJsonOnlyHome, 'auth.json'), JSON.stringify({ accessToken: 'tok-authjson' }), 'utf8')
+        writeFileSync(join(regularCredHome, '.credentials.json'), JSON.stringify({ accessToken: 'tok-regular' }), 'utf8')
+
+        const symlinkReport = await checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: symlinkCredHome })
+        expect(symlinkReport.harnesses.find((h) => h.harness === 'claude')?.ready).toBe(false)
+
+        const authJsonReport = await checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: authJsonOnlyHome })
+        expect(authJsonReport.harnesses.find((h) => h.harness === 'claude')?.ready).toBe(false)
+
+        const regularReport = await checkRingPreflight({ CONDUCTABLE_TEST_CLAUDE_HOME: regularCredHome })
+        expect(regularReport.harnesses.find((h) => h.harness === 'claude')?.ready).toBe(true)
+      } finally {
+        rmSync(symlinkCredHome, { recursive: true, force: true })
+        rmSync(authJsonOnlyHome, { recursive: true, force: true })
+        rmSync(regularCredHome, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true })
+      rmSync(symlinkOnlyHome, { recursive: true, force: true })
     }
   })
 })

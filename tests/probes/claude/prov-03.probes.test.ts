@@ -21,6 +21,8 @@ import {
 } from '../../../packages/provider-claude/src/index.js'
 import {
   applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
   stripAmbientAnthropicEnv,
 } from '../../integration/claude/p0-b-support.mjs'
 import {
@@ -108,6 +110,7 @@ async function sendAndAwaitSettled(
 function runRestartChild(payload: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
   const childEnv = stripAmbientAnthropicEnv({ ...process.env })
   if (typeof payload['configDir'] === 'string' && payload['configDir'].length > 0) {
+    assertNotDesignatedClaudeTestHome(payload['configDir'])
     childEnv['CLAUDE_CONFIG_DIR'] = payload['configDir']
   } else {
     delete childEnv['CLAUDE_CONFIG_DIR']
@@ -385,17 +388,61 @@ describe('PROV-03 L3 probe auth & evidence guards (deterministic)', () => {
     expect(exactMatch.allowed).toBe(true)
     expect(exactMatch.hookOutput.hookSpecificOutput.permissionDecision).toBe('allow')
   })
+
+  it('refuses to run with CLAUDE_CONFIG_DIR pointing at CONDUCTABLE_TEST_CLAUDE_HOME and clones only auth files to a disposable 0700 dir', () => {
+    const fakeTestHome = mkdtempSync(join(tmpdir(), 'claude-test-home-guard-'))
+    try {
+      writeFileSync(join(fakeTestHome, '.credentials.json'), JSON.stringify({ accessToken: 'tok-guard' }), 'utf8')
+      writeFileSync(join(fakeTestHome, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+      writeFileSync(join(fakeTestHome, 'conductable-pending-sessions.json'), '[]', 'utf8')
+      mkdirSync(join(fakeTestHome, 'projects'), { recursive: true })
+      writeFileSync(join(fakeTestHome, 'projects', 'old.jsonl'), '{}\n', 'utf8')
+
+      const fakeEnv = { CONDUCTABLE_TEST_CLAUDE_HOME: fakeTestHome }
+      expect(() => assertNotDesignatedClaudeTestHome(fakeTestHome, fakeEnv)).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+      expect(() => assertNotDesignatedClaudeTestHome(join(fakeTestHome, 'sub'), fakeEnv)).toThrow(
+        /CONDUCTABLE_TEST_CLAUDE_HOME/,
+      )
+      expect(() => applyIsolatedClaudeProcessEnv(fakeTestHome, fakeEnv)).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+
+      const cloned = cloneClaudeAuthToDisposableConfigDir(fakeTestHome)
+      try {
+        expect(cloned.configDir).not.toBe(fakeTestHome)
+        expect(cloned.configDir.startsWith(join(REPO_ROOT, 'artifacts', 'tmp'))).toBe(true)
+        expect(() => assertNotDesignatedClaudeTestHome(cloned.configDir, fakeEnv)).not.toThrow()
+        expect(existsSync(join(cloned.configDir, '.credentials.json'))).toBe(true)
+        expect(existsSync(join(cloned.configDir, 'settings.json'))).toBe(true)
+        expect(existsSync(join(cloned.configDir, 'conductable-pending-sessions.json'))).toBe(false)
+        expect(existsSync(join(cloned.configDir, 'projects'))).toBe(false)
+      } finally {
+        cloned.dispose()
+      }
+      expect(existsSync(cloned.configDir)).toBe(false)
+      expect(existsSync(join(fakeTestHome, '.credentials.json'))).toBe(true)
+    } finally {
+      rmSync(fakeTestHome, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('PROV-03 L3 real Claude probes', () => {
   let restoreAmbientEnv: (() => void) | null = null
+  let disposableAuth: { readonly configDir: string; dispose(): void } | null = null
   beforeEach(() => {
     const auth = resolveClaudeProbeAuth()
-    restoreAmbientEnv = auth.configDir ? applyIsolatedClaudeProcessEnv(auth.configDir) : null
+    if (auth.hasCredentials && auth.configDir) {
+      disposableAuth = cloneClaudeAuthToDisposableConfigDir(auth.configDir)
+      restoreAmbientEnv = applyIsolatedClaudeProcessEnv(disposableAuth.configDir)
+    } else {
+      disposableAuth = null
+      restoreAmbientEnv = null
+    }
   })
   afterEach(() => {
     restoreAmbientEnv?.()
     restoreAmbientEnv = null
+    disposableAuth?.dispose()
+    disposableAuth = null
   })
 
   it('interrupt: real in-flight turn yields explicit SDK cancellation evidence', async (ctx) => {
@@ -406,7 +453,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       return
     }
     const workspace = makeProbeWorkspace('interrupt')
-    const provider = makeProvider(workspace, auth.configDir)
+    const provider = makeProvider(workspace, disposableAuth?.configDir ?? null)
     const trace: Record<string, unknown>[] = []
     let liveExecutionId: string | null = null
     let turnCompletedExecutionId: string | null = null
@@ -497,7 +544,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       return
     }
     const workspace = makeProbeWorkspace('resume')
-    const provider = makeProvider(workspace, auth.configDir)
+    const provider = makeProvider(workspace, disposableAuth?.configDir ?? null)
     try {
       const created = await provider.create({
         requestId: asRequestId('l3-res-create'),
@@ -562,7 +609,7 @@ describe('PROV-03 L3 real Claude probes', () => {
     const allowDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_ALLOW_OK' })
     const tamperedContentDigest = computeActionDigest('Write', { file_path: allowPath, content: 'L3_TAMPERED_CONTENT' })
     const denyDigest = computeActionDigest('Write', { file_path: denyPath, content: 'L3_DENY_ME' })
-    const provider = makeProvider(workspace, auth.configDir)
+    const provider = makeProvider(workspace, disposableAuth?.configDir ?? null)
     const trace: Record<string, unknown>[] = []
     let allowedCount = 0
     let deniedCount = 0
@@ -670,7 +717,7 @@ describe('PROV-03 L3 real Claude probes', () => {
       return
     }
     const workspace = makeProbeWorkspace('reserved-restart')
-    const configDir = resolveRunConfigDir(workspace, auth.configDir)
+    const configDir = resolveRunConfigDir(workspace, disposableAuth?.configDir ?? null)
     const provider = makeProvider(workspace, configDir)
     try {
       const created = await provider.create({
@@ -715,7 +762,7 @@ describe('PROV-03 L3 real Claude probes', () => {
     }
     const secret = `CW-${randomBytes(3).toString('hex').toUpperCase()}`
     const workspace = makeProbeWorkspace('memory-restart')
-    const configDir = resolveRunConfigDir(workspace, auth.configDir)
+    const configDir = resolveRunConfigDir(workspace, disposableAuth?.configDir ?? null)
     const provider = makeProvider(workspace, configDir)
     try {
       const created = await provider.create({

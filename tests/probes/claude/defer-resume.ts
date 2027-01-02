@@ -2,12 +2,17 @@
  * Live probe runner and deterministic outcome evaluator for PROV-03 Claude `PreToolUse`
  * `defer` / cross-process `resume` evidence (spec pp.24, 32).
  *
- * Spawns two separate Node processes with strictly scrubbed environments (using only the
- * designated `CONDUCTABLE_TEST_CLAUDE_HOME` as `CLAUDE_CONFIG_DIR`) so the restart boundary is a
- * real OS process boundary, and classifies the observed SDK behavior with zero assumptions.
+ * Spawns two separate Node processes with strictly scrubbed environments sharing a disposable
+ * mode-0700 clone under `artifacts/tmp` (auth files copied read-only from `CONDUCTABLE_TEST_CLAUDE_HOME`,
+ * deleted in `finally`, never writing to the test home) so the restart boundary is a real OS
+ * process boundary, and classifies the observed SDK behavior with zero assumptions.
  */
 import { execFile } from 'node:child_process'
 import { join, resolve } from 'node:path'
+import {
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
+} from '../../integration/claude/p0-b-support.mjs'
 import type { EvidenceStatus } from '../support/index.js'
 
 const CHILD_SCRIPT = resolve(import.meta.dirname, 'defer-resume-child.mjs')
@@ -162,6 +167,7 @@ export function evaluateDeferResumeObservation(obs: DeferResumeObservation): Def
 }
 
 function runDeferChild(payload: Record<string, unknown>, configDir: string): Promise<Record<string, unknown>> {
+  assertNotDesignatedClaudeTestHome(configDir)
   const env: NodeJS.ProcessEnv = {
     PATH: process.env['PATH'] ?? '/usr/bin:/bin',
     HOME: process.env['HOME'] ?? String(payload['workspace']),
@@ -200,7 +206,7 @@ function runDeferChild(payload: Record<string, unknown>, configDir: string): Pro
   })
 }
 
-/** Runs the two-process live Claude `PreToolUse` defer/resume probe using only `configDir`. */
+/** Runs the two-process live Claude `PreToolUse` defer/resume probe using a disposable clone of `configDir`. */
 export async function runLiveDeferResumeProbe(options: {
   readonly configDir: string
   readonly workspace: string
@@ -210,70 +216,76 @@ export async function runLiveDeferResumeProbe(options: {
   readonly observation: DeferResumeObservation
   readonly evaluation: DeferResumeEvaluation
 }> {
-  const targetFile = join(options.workspace, 'deferred-approval.txt')
-  const phase1 = await runDeferChild(
-    {
-      phase: 'defer',
-      configDir: options.configDir,
-      workspace: options.workspace,
-      model: options.model,
-      targetFile,
-      expectedContent: options.expectedContent,
-    },
-    options.configDir,
-  )
-
-  const sessionId = typeof phase1['sessionId'] === 'string' ? phase1['sessionId'] : null
-  const deferredToolUseId = typeof phase1['deferredToolUseId'] === 'string' ? phase1['deferredToolUseId'] : null
-  const deferredToolName = typeof phase1['deferredToolName'] === 'string' ? phase1['deferredToolName'] : null
-  const deferredActionDigest =
-    typeof phase1['deferredActionDigest'] === 'string' ? phase1['deferredActionDigest'] : null
-
-  let resumeAttempted = false
-  let phase2: Record<string, unknown> = {}
-  if (sessionId && deferredToolUseId && deferredToolName && deferredActionDigest) {
-    resumeAttempted = true
-    phase2 = await runDeferChild(
+  const disposable = cloneClaudeAuthToDisposableConfigDir(options.configDir)
+  try {
+    assertNotDesignatedClaudeTestHome(disposable.configDir)
+    const targetFile = join(options.workspace, 'deferred-approval.txt')
+    const phase1 = await runDeferChild(
       {
-        phase: 'resume',
-        configDir: options.configDir,
+        phase: 'defer',
+        configDir: disposable.configDir,
         workspace: options.workspace,
         model: options.model,
         targetFile,
         expectedContent: options.expectedContent,
-        sessionId,
-        deferredToolUseId,
-        deferredToolName,
-        deferredActionDigest,
       },
-      options.configDir,
+      disposable.configDir,
     )
-  }
 
-  const observation: DeferResumeObservation = {
-    sessionId,
-    preToolUseSawWrite: phase1['preToolUseSawWrite'] === true,
-    turn1StopReason: typeof phase1['turn1StopReason'] === 'string' ? phase1['turn1StopReason'] : null,
-    turn1TerminalReason: typeof phase1['turn1TerminalReason'] === 'string' ? phase1['turn1TerminalReason'] : null,
-    deferredToolUseId,
-    deferredToolName,
-    deferredActionDigest,
-    fileWrittenBeforeResume: phase1['fileWrittenBeforeResume'] === true,
-    resumeAttempted,
-    resumedSessionId: typeof phase2['resumedSessionId'] === 'string' ? phase2['resumedSessionId'] : null,
-    resumedToolUseId: typeof phase2['resumedToolUseId'] === 'string' ? phase2['resumedToolUseId'] : null,
-    resumedToolName: typeof phase2['resumedToolName'] === 'string' ? phase2['resumedToolName'] : null,
-    resumedActionDigest: typeof phase2['resumedActionDigest'] === 'string' ? phase2['resumedActionDigest'] : null,
-    correlated: phase2['correlated'] === true,
-    unmatchedCalls: typeof phase2['unmatchedCalls'] === 'number' ? phase2['unmatchedCalls'] : 0,
-    turn2StopReason: typeof phase2['turn2StopReason'] === 'string' ? phase2['turn2StopReason'] : null,
-    turn2TerminalReason: typeof phase2['turn2TerminalReason'] === 'string' ? phase2['turn2TerminalReason'] : null,
-    fileWrittenAfterResume: phase2['fileWrittenAfterResume'] === true,
-    fileContentMatches: phase2['fileContentMatches'] === true,
-  }
+    const sessionId = typeof phase1['sessionId'] === 'string' ? phase1['sessionId'] : null
+    const deferredToolUseId = typeof phase1['deferredToolUseId'] === 'string' ? phase1['deferredToolUseId'] : null
+    const deferredToolName = typeof phase1['deferredToolName'] === 'string' ? phase1['deferredToolName'] : null
+    const deferredActionDigest =
+      typeof phase1['deferredActionDigest'] === 'string' ? phase1['deferredActionDigest'] : null
 
-  return {
-    observation,
-    evaluation: evaluateDeferResumeObservation(observation),
+    let resumeAttempted = false
+    let phase2: Record<string, unknown> = {}
+    if (sessionId && deferredToolUseId && deferredToolName && deferredActionDigest) {
+      resumeAttempted = true
+      phase2 = await runDeferChild(
+        {
+          phase: 'resume',
+          configDir: disposable.configDir,
+          workspace: options.workspace,
+          model: options.model,
+          targetFile,
+          expectedContent: options.expectedContent,
+          sessionId,
+          deferredToolUseId,
+          deferredToolName,
+          deferredActionDigest,
+        },
+        disposable.configDir,
+      )
+    }
+
+    const observation: DeferResumeObservation = {
+      sessionId,
+      preToolUseSawWrite: phase1['preToolUseSawWrite'] === true,
+      turn1StopReason: typeof phase1['turn1StopReason'] === 'string' ? phase1['turn1StopReason'] : null,
+      turn1TerminalReason: typeof phase1['turn1TerminalReason'] === 'string' ? phase1['turn1TerminalReason'] : null,
+      deferredToolUseId,
+      deferredToolName,
+      deferredActionDigest,
+      fileWrittenBeforeResume: phase1['fileWrittenBeforeResume'] === true,
+      resumeAttempted,
+      resumedSessionId: typeof phase2['resumedSessionId'] === 'string' ? phase2['resumedSessionId'] : null,
+      resumedToolUseId: typeof phase2['resumedToolUseId'] === 'string' ? phase2['resumedToolUseId'] : null,
+      resumedToolName: typeof phase2['resumedToolName'] === 'string' ? phase2['resumedToolName'] : null,
+      resumedActionDigest: typeof phase2['resumedActionDigest'] === 'string' ? phase2['resumedActionDigest'] : null,
+      correlated: phase2['correlated'] === true,
+      unmatchedCalls: typeof phase2['unmatchedCalls'] === 'number' ? phase2['unmatchedCalls'] : 0,
+      turn2StopReason: typeof phase2['turn2StopReason'] === 'string' ? phase2['turn2StopReason'] : null,
+      turn2TerminalReason: typeof phase2['turn2TerminalReason'] === 'string' ? phase2['turn2TerminalReason'] : null,
+      fileWrittenAfterResume: phase2['fileWrittenAfterResume'] === true,
+      fileContentMatches: phase2['fileContentMatches'] === true,
+    }
+
+    return {
+      observation,
+      evaluation: evaluateDeferResumeObservation(observation),
+    }
+  } finally {
+    disposable.dispose()
   }
 }

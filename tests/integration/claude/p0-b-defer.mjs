@@ -18,15 +18,17 @@ import {
   PROBE_MODEL,
   REPO_ROOT,
   TMP_ROOT,
+  assertNotDesignatedClaudeTestHome,
   loadPinnedSdk,
-  prepareProbeEnv,
+  prepareDisposableProbeEnv,
+  stripAmbientAnthropicEnv,
   summarizeMessage,
   writeLine,
   writeTrace,
 } from './p0-b-support.mjs'
 
 /** Run P0-B.3: defer a Write via PreToolUse, then resume and approve by digest in a fresh child process. */
-export async function runDeferRestartProbe(entryScriptPath, promoteTraces = false) {
+export async function runDeferRestartProbe(entryScriptPath, promoteTraces = false, providedEnv = null) {
   const { sdk } = await loadPinnedSdk()
   const ws = join(TMP_ROOT, `ws3-${Date.now()}`)
   mkdirSync(ws, { recursive: true })
@@ -36,57 +38,66 @@ export async function runDeferRestartProbe(entryScriptPath, promoteTraces = fals
     targetPath: 'deferred.txt',
     expectedContent: 'DEFERRED_OK',
   })
-  const env = prepareProbeEnv()
+  const prepared = providedEnv ? null : prepareDisposableProbeEnv()
+  const env = providedEnv ?? prepared.env
+  assertNotDesignatedClaudeTestHome(env.CLAUDE_CONFIG_DIR)
   const trace = []
+  try {
+    writeLine('[P0-B.3] Part A: trigger PreToolUse defer on exact fixture Write')
+    const partA = await runDeferTurn(sdk, ws, env, deferFile, fixturePolicy, trace)
+    const fileExistedWhileDeferred = existsSync(deferFile)
+    const deferred = partA.result?.deferred_tool_use ?? null
+    const deferredDigest = deferred ? canonicalActionDigest(deferred.name, deferred.input ?? {}) : null
+    const digestMatchesFixture =
+      deferred?.name === 'Write' && deferredDigest === fixturePolicy.expectedDigest
+    writeLine(
+      `[P0-B.3] Part A done: sessionId=${partA.sessionId} terminal_reason=${partA.result?.terminal_reason} fileExisted=${fileExistedWhileDeferred}`,
+    )
 
-  writeLine('[P0-B.3] Part A: trigger PreToolUse defer on exact fixture Write')
-  const partA = await runDeferTurn(sdk, ws, env, deferFile, fixturePolicy, trace)
-  const fileExistedWhileDeferred = existsSync(deferFile)
-  const deferred = partA.result?.deferred_tool_use ?? null
-  const deferredDigest = deferred ? canonicalActionDigest(deferred.name, deferred.input ?? {}) : null
-  const digestMatchesFixture =
-    deferred?.name === 'Write' && deferredDigest === fixturePolicy.expectedDigest
-  writeLine(
-    `[P0-B.3] Part A done: sessionId=${partA.sessionId} terminal_reason=${partA.result?.terminal_reason} fileExisted=${fileExistedWhileDeferred}`,
-  )
+    const child =
+      partA.sessionId && deferred?.id && digestMatchesFixture
+        ? await spawnResumeChild(entryScriptPath, {
+            ws,
+            sessionId: partA.sessionId,
+            toolUseId: deferred.id,
+            toolName: 'Write',
+            actionDigest: fixturePolicy.expectedDigest,
+            env,
+          })
+        : { events: [], errorCode: 'DEFERRED_FIXTURE_MISMATCH' }
+    for (const ev of child.events) trace.push(ev)
+    if (child.errorCode) trace.push({ phase: 'child_resume_error', errorCode: child.errorCode })
 
-  const child =
-    partA.sessionId && deferred?.id && digestMatchesFixture
-      ? await spawnResumeChild(entryScriptPath, {
-          ws,
-          sessionId: partA.sessionId,
-          toolUseId: deferred.id,
-          toolName: 'Write',
-          actionDigest: fixturePolicy.expectedDigest,
-          env,
-        })
-      : { events: [], errorCode: 'DEFERRED_FIXTURE_MISMATCH' }
-  for (const ev of child.events) trace.push(ev)
-  if (child.errorCode) trace.push({ phase: 'child_resume_error', errorCode: child.errorCode })
+    const fileExistsAfterResume = existsSync(deferFile)
+    const fileContent = fileExistsAfterResume ? readFileSync(deferFile, 'utf8') : null
+    trace.push({ phase: 'post_resume_verify', fileExistedWhileDeferred, fileExistsAfterResume, exactContent: fileContent === 'DEFERRED_OK' })
 
-  const fileExistsAfterResume = existsSync(deferFile)
-  const fileContent = fileExistsAfterResume ? readFileSync(deferFile, 'utf8') : null
-  trace.push({ phase: 'post_resume_verify', fileExistedWhileDeferred, fileExistsAfterResume, exactContent: fileContent === 'DEFERRED_OK' })
-
-  const checks = evaluateDeferChecks(
-    partA,
-    deferred,
-    fixturePolicy.expectedDigest,
-    digestMatchesFixture,
-    fileExistedWhileDeferred,
-    child,
-    fileContent,
-  )
-  assertAllChecksPassed('P0-B.3', checks)
-  const tracePath = writeTrace('p0-b-3-defer-and-restart.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
-  writeLine(`[P0-B.3] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
-  return { checks, tracePath }
+    const checks = evaluateDeferChecks(
+      partA,
+      deferred,
+      fixturePolicy.expectedDigest,
+      digestMatchesFixture,
+      fileExistedWhileDeferred,
+      child,
+      fileContent,
+    )
+    assertAllChecksPassed('P0-B.3', checks)
+    const tracePath = writeTrace('p0-b-3-defer-and-restart.jsonl', trace, [ws, REPO_ROOT], promoteTraces)
+    writeLine(`[P0-B.3] Checks: ${JSON.stringify(checks)} | trace: ${tracePath}`)
+    return { checks, tracePath }
+  } finally {
+    prepared?.dispose()
+  }
 }
 
 /** Child-process entry point: resume a deferred session with digest-bound single-use approval gate. */
 export async function runDeferredResumeChild(params) {
   const { sdk } = await loadPinnedSdk()
-  const env = prepareProbeEnv()
+  const env = params.env ?? stripAmbientAnthropicEnv({ ...process.env })
+  if (!env.CLAUDE_CONFIG_DIR) {
+    throw new Error('runDeferredResumeChild requires inherited disposable CLAUDE_CONFIG_DIR from parent')
+  }
+  assertNotDesignatedClaudeTestHome(env.CLAUDE_CONFIG_DIR)
   const events = []
   const gate = createDeferredApprovalGate(params)
 
