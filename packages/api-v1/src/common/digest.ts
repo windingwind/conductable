@@ -16,11 +16,19 @@ import { isWellFormedUnicode, type Brand } from './primitives.js'
 /** Payload digest string `sha256:<64 lowercase hex>` over the canonical JSON of a payload. */
 export type PayloadDigest = Brand<string, 'PayloadDigest'>
 
+/** Action digest string `sha256:<64 lowercase hex>` over the RFC 8785 canonical JSON of an action payload. */
+export type ActionDigest = Brand<string, 'ActionDigest'>
+
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/
 const UTF8 = new TextEncoder()
 
 /** Returns true when `value` has the `sha256:<64 lowercase hex>` payload digest form. */
 export function isPayloadDigest(value: unknown): value is PayloadDigest {
+  return typeof value === 'string' && DIGEST_RE.test(value)
+}
+
+/** Returns true when `value` has the `sha256:<64 lowercase hex>` action digest form. */
+export function isActionDigest(value: unknown): value is ActionDigest {
   return typeof value === 'string' && DIGEST_RE.test(value)
 }
 
@@ -94,4 +102,14 @@ export async function payloadDigest(value: JsonValue): Promise<PayloadDigest> {
   }
   const hash = await subtle.digest('SHA-256', bytes)
   return `sha256:${toHex(new Uint8Array(hash))}` as PayloadDigest
+}
+
+/**
+ * Computes an `ActionDigest` (`sha256:<64 lowercase hex>`) over the UTF-8 RFC 8785 canonical JSON
+ * of `value` (`canonicalJson(value)`). Rejects loudly with `RangeError` for non-finite numbers
+ * (`NaN`, `Infinity`, `-Infinity`) and other non-canonicalizable inputs (never silently nulling
+ * them), and rejects with `ConductableErrorV1` (`UNSUPPORTED`) when Web Crypto is unavailable.
+ */
+export async function computeActionDigest(value: JsonValue): Promise<ActionDigest> {
+  return (await payloadDigest(value)) as unknown as ActionDigest
 }
