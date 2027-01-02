@@ -458,12 +458,13 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
     svcApprove.dispose()
   })
 
-  it('rechecks expiry and principal binding immediately before CAS after final async participant lookup', async () => {
-    for (const mode of ['expire', 'revoke'] as const) {
+  it('rechecks expiry, principal binding, and grant authorization immediately before CAS after final async lookup', async () => {
+    for (const mode of ['expire', 'revoke-binding', 'revoke-grant'] as const) {
       const repo = new InMemoryDecisionRepository()
       let currentNow: IsoTimestamp = T0
       let lookupCalls = 0
-      let active = true
+      let bindingActive = true
+      let grantActive = true
       const svc = createDecisionService({
         repository: repo,
         verifyNativeRequest: ALLOW_NATIVE,
@@ -472,7 +473,8 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
           lookupCalls += 1
           if (lookupCalls === 2) {
             if (mode === 'expire') currentNow = EXP
-            if (mode === 'revoke') active = false
+            if (mode === 'revoke-binding') bindingActive = false
+            if (mode === 'revoke-grant') grantActive = false
           }
           return KINDS[id]
         },
@@ -486,10 +488,15 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
       })
       expect(opened.ok).toBe(true)
       if (opened.ok) {
-        const base = makePrincipal(HUMAN_SEC_P)
+        const actor = mode === 'revoke-grant' ? HUMAN_ADMIN_P : HUMAN_SEC_P
+        const base = makePrincipal(actor, async (req) =>
+          grantActive && (mode !== 'revoke-grant' || req.action === 'coordination.decision.approve')
+            ? ok(undefined)
+            : fail(conductableError('FORBIDDEN', 'grant revoked mid-flight')),
+        )
         const dynamicPrincipal: AccessPrincipalV1 = {
           ...base,
-          check: () => (active ? ok(undefined) : fail(conductableError('FORBIDDEN', 'revoked mid-flight'))),
+          check: () => (bindingActive ? ok(undefined) : fail(conductableError('FORBIDDEN', 'revoked mid-flight'))),
         }
         const res = await svc.openView(dynamicPrincipal).command('respondDecision', {
           requestId: asRequestId(`fin-r-${mode}`), decisionId: opened.value.decision.id,
@@ -498,6 +505,7 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
         expect(res.ok).toBe(false)
         if (!res.ok) expect(res.error.code).toBe(mode === 'expire' ? 'EXPIRED' : 'FORBIDDEN')
         expect(repo.getDecision(opened.value.decision.id)?.status).toBe('pending')
+        expect(repo.getDecision(opened.value.decision.id)?.revision).toBe(0)
         expect(repo.getApplyCorrelation(opened.value.decision.id)).toBeUndefined()
         await new Promise((r) => setTimeout(r, 10))
         expect(events).toEqual([])

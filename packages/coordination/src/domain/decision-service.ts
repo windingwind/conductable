@@ -348,10 +348,6 @@ class DecisionRuntime {
     if (!currentElig.allowed) {
       return fail(conductableError('FORBIDDEN', currentElig.reason))
     }
-    if (currentElig.mode !== preElig.mode) {
-      const reAuth = await authorizeRespond(principal, current, currentElig.mode)
-      if (!reAuth.ok) return reAuth
-    }
 
     const nextRev = (current.revision + 1) as Revision
     const nextStatus = v.decision.action === 'deny' ? 'denied' : 'approved'
@@ -370,7 +366,10 @@ class DecisionRuntime {
     }
     const expectedPayloadDigest = await computeResolveRequestDigest(provisionalNext, applyRequestId)
 
-    // Final synchronous binding & expiry checks immediately before CAS (no awaits after this point).
+    // Re-authorize after the final async lookup/digest work so mid-flight grant revocations are caught
+    // even when the eligibility mode is unchanged, followed immediately by synchronous binding/expiry checks.
+    const reAuth = await authorizeRespond(principal, current, currentElig.mode)
+    if (!reAuth.ok) return reAuth
     const finalValid = principal.check()
     if (!finalValid.ok) return finalValid
     const now = this.clock()
