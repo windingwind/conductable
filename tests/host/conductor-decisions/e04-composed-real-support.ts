@@ -314,9 +314,11 @@ export function preflightE04RealHomes(
 /**
  * Writes the ESM Cordis driver plugin for the disposable live DSH host.
  *
- * Uses `provider.create(...)` and `content` (matching `@conductable/provider-dsh`), waits for
- * correlated `command.settled` on `/resolve` (propagating rejected/in-doubt receipts faithfully),
- * and reports the actual observed session model ID (never a literal fallback).
+ * Selects a real model from `ctx.llm.listModels('deepseek-account')` (matching
+ * `tests/probes/dsh/l3-dsh-real-model.test.ts`), fails closed before any `provider.create()` or
+ * live turn when no default provider/model is available, passes `defaultLlmProvider` and
+ * `defaultLlmModel` to `createDshRuntimeProvider(...)`, gates `e04_real_approval_tool` via
+ * `tools/pre-execute` (`{ kind: 'ask' }`), and waits for correlated `command.settled` on `/resolve`.
  */
 export function writeDshLiveApprovalPlugin(pluginPath: string): void {
   const src = `
@@ -327,11 +329,32 @@ import { createCordisDshHostPort, createDshRuntimeProvider } from ${JSON.stringi
 export const name = 'conductable-e04-real-dsh-driver'
 export const inject = ['agents', 'sessions', 'sessionPersistence', 'llm', 'tools', 'approval']
 
+const LLM_PROVIDER = 'deepseek-account'
+
 async function readJson(req) {
   const chunks = []
   for await (const c of req) chunks.push(typeof c === 'string' ? Buffer.from(c) : c)
   const raw = Buffer.concat(chunks).toString('utf8').trim()
   return raw ? JSON.parse(raw) : {}
+}
+
+async function selectRealModel(ctx) {
+  if (typeof ctx?.llm?.listModels !== 'function') return null
+  const parsedAttempts = Number.parseInt(process.env.E04_DSH_MODEL_POLL_ATTEMPTS ?? '40', 10)
+  const parsedInterval = Number.parseInt(process.env.E04_DSH_MODEL_POLL_INTERVAL_MS ?? '250', 10)
+  const maxAttempts = Number.isFinite(parsedAttempts) && parsedAttempts > 0 ? parsedAttempts : 40
+  const intervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 0 ? parsedInterval : 250
+  let models = []
+  for (let i = 0; i < maxAttempts; i++) {
+    const listed = await ctx.llm.listModels(LLM_PROVIDER)
+    models = Array.isArray(listed) ? listed : []
+    if (models.length > 0) break
+    if (i + 1 < maxAttempts && intervalMs > 0) {
+      await new Promise((r) => setTimeout(r, intervalMs))
+    }
+  }
+  const chosen = models.find((m) => m && m.id === 'deepseek-flash') ?? models[0] ?? null
+  return chosen && typeof chosen.id === 'string' && chosen.id.trim().length > 0 ? chosen : null
 }
 
 export function apply(ctx) {
@@ -341,10 +364,9 @@ export function apply(ctx) {
   if (!readyFile || !token || !callbackUrl) return
 
   let executed = 0
-  let callSeq = 0
-  ctx.tools.register({
+  const disposeTool = ctx.tools.register({
     name: 'e04_real_approval_tool',
-    description: 'Records an approved E04 marker string after explicit ctx.approval.request.',
+    description: 'Records an approved E04 marker string after native DSH tools/pre-execute approval.',
     parameters: {
       type: 'object',
       properties: { marker: { type: 'string' } },
@@ -360,21 +382,19 @@ export function apply(ctx) {
         return [{ type: 'text', text: JSON.stringify(value) }]
       },
     },
-    async execute(args, execution) {
-      callSeq += 1
-      const callId = execution?.callId ?? execution?.toolCallId ?? ('e04-call-' + callSeq)
-      const outcome = await ctx.approval.request({
-        agent: execution?.agent,
-        toolName: 'e04_real_approval_tool',
-        callId,
-        reason: 'Execute E04 real approval tool',
-        signal: execution?.signal,
-      })
+    async execute(args) {
       const marker = String(args?.marker ?? '')
-      if (outcome === 'allowed-once' || outcome === 'allowed-always') executed += 1
-      return { outcome, marker }
+      executed += 1
+      return { outcome: 'executed', marker }
     },
   })
+
+  const disposePre = ctx.on('tools/pre-execute', (exec, next) => {
+    if (exec?.name === 'e04_real_approval_tool') {
+      return { kind: 'ask', reason: 'Execute E04 real approval tool' }
+    }
+    return next()
+  }, { prepend: true })
 
   const readLiveModel = (nativeId) => {
     const live = ctx.agents.get(nativeId)
@@ -382,25 +402,12 @@ export function apply(ctx) {
     return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : null
   }
 
-  const provider = createDshRuntimeProvider(createCordisDshHostPort(ctx), {
-    providerInstanceId: 'dsh:e04-real',
-  })
-
+  let provider = null
   let sessionRef = null
-  const unsub = provider.subscribe((ev) => {
-    if (
-      ev.kind === 'request.opened' ||
-      ev.kind === 'request.closed' ||
-      ev.kind === 'command.settled' ||
-      ev.kind === 'turn.completed'
-    ) {
-      void fetch(callbackUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
-        body: JSON.stringify({ event: ev, executed }),
-      }).catch(() => undefined)
-    }
-  })
+  let selectedModelId = null
+  let unsub = null
+  let server = null
+  let disposed = false
 
   const waitForSettled = (requestId, timeoutMs = 30_000) =>
     new Promise((resolveWait, rejectWait) => {
@@ -417,91 +424,132 @@ export function apply(ctx) {
       })
     })
 
-  const server = createServer(async (req, res) => {
-    if (req.headers.authorization !== 'Bearer ' + token) {
-      res.writeHead(403).end()
-      return
-    }
-    try {
-      const body = await readJson(req)
-      if (req.url === '/send' && req.method === 'POST') {
-        const receipt = await provider.execute(sessionRef, {
-          kind: 'send',
-          requestId: body.requestId,
-          content: body.content,
-        })
-        const status = receipt.status === 'rejected' ? 409 : 200
-        res.writeHead(status, { 'content-type': 'application/json' }).end(
-          JSON.stringify({ ok: receipt.status !== 'rejected', receipt }),
-        )
-        return
-      }
-      if (req.url === '/resolve' && req.method === 'POST') {
-        const settledPromise = waitForSettled(body.requestId)
-        const receipt = await provider.execute(sessionRef, {
-          kind: 'resolveRequest',
-          requestId: body.requestId,
-          nativeRequestId: body.nativeRequestId,
-          actionDigest: body.actionDigest,
-          generation: body.generation,
-          decision: body.decision,
-        })
-        if (receipt.status === 'rejected') {
-          settledPromise.catch(() => undefined)
-          res.writeHead(409, { 'content-type': 'application/json' }).end(
-            JSON.stringify({ ok: false, state: 'rejected', receipt, error: receipt.error }),
-          )
-          return
-        }
-        if (receipt.status === 'in-doubt') {
-          settledPromise.catch(() => undefined)
-          res.writeHead(200, { 'content-type': 'application/json' }).end(
-            JSON.stringify({ ok: true, state: 'in-doubt', receipt, executed }),
-          )
-          return
-        }
-        const settled = await settledPromise
-        if (settled.outcome === 'failed') {
-          res.writeHead(409, { 'content-type': 'application/json' }).end(
-            JSON.stringify({ ok: false, state: 'failed', receipt, error: settled.error }),
-          )
-          return
-        }
-        const state = settled.outcome === 'completed' ? 'completed' : 'in-doubt'
-        res.writeHead(200, { 'content-type': 'application/json' }).end(
-          JSON.stringify({ ok: true, state, receipt, executed }),
-        )
-        return
-      }
-      if (req.url === '/snapshot' && req.method === 'GET') {
-        const snap = await provider.snapshot(sessionRef)
-        const observedModelId = readLiveModel(sessionRef.nativeId)
-        res.writeHead(200, { 'content-type': 'application/json' }).end(
-          JSON.stringify({ ok: true, snapshot: snap, observedModelId, executed }),
-        )
-        return
-      }
-      res.writeHead(404).end()
-    } catch (err) {
-      res.writeHead(500, { 'content-type': 'application/json' }).end(
-        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
-      )
-    }
-  })
-
   void (async () => {
     try {
+      const chosen = await selectRealModel(ctx)
+      if (disposed) return
+      if (!chosen) {
+        throw new Error('No real DSH model available for provider ' + LLM_PROVIDER)
+      }
+      selectedModelId = chosen.id.trim()
+      provider = createDshRuntimeProvider(createCordisDshHostPort(ctx), {
+        providerInstanceId: 'dsh:e04-real',
+        defaultLlmProvider: LLM_PROVIDER,
+        defaultLlmModel: selectedModelId,
+      })
+
+      unsub = provider.subscribe((ev) => {
+        if (
+          ev.kind === 'request.opened' ||
+          ev.kind === 'request.closed' ||
+          ev.kind === 'command.settled' ||
+          ev.kind === 'turn.completed'
+        ) {
+          void fetch(callbackUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+            body: JSON.stringify({ event: ev, executed }),
+          }).catch(() => undefined)
+        }
+      })
+
       const createReceipt = await provider.create({ requestId: 'e04-dsh-create', title: 'e04-real-dsh' })
+      if (disposed) return
       if (createReceipt.status !== 'accepted' || !createReceipt.data?.sessionRef) {
         throw new Error('DSH provider.create failed: ' + JSON.stringify(createReceipt))
       }
       sessionRef = createReceipt.data.sessionRef
       const observedModelId = readLiveModel(sessionRef.nativeId)
+
+      server = createServer(async (req, res) => {
+        if (req.headers.authorization !== 'Bearer ' + token) {
+          res.writeHead(403).end()
+          return
+        }
+        try {
+          const body = await readJson(req)
+          if (req.url === '/send' && req.method === 'POST') {
+            const receipt = await provider.execute(sessionRef, {
+              kind: 'send',
+              requestId: body.requestId,
+              content: body.content,
+            })
+            const status = receipt.status === 'rejected' ? 409 : 200
+            res.writeHead(status, { 'content-type': 'application/json' }).end(
+              JSON.stringify({ ok: receipt.status !== 'rejected', receipt }),
+            )
+            return
+          }
+          if (req.url === '/resolve' && req.method === 'POST') {
+            const settledPromise = waitForSettled(body.requestId)
+            const receipt = await provider.execute(sessionRef, {
+              kind: 'resolveRequest',
+              requestId: body.requestId,
+              nativeRequestId: body.nativeRequestId,
+              actionDigest: body.actionDigest,
+              generation: body.generation,
+              decision: body.decision,
+            })
+            if (receipt.status === 'rejected') {
+              settledPromise.catch(() => undefined)
+              res.writeHead(409, { 'content-type': 'application/json' }).end(
+                JSON.stringify({ ok: false, state: 'rejected', receipt, error: receipt.error }),
+              )
+              return
+            }
+            if (receipt.status === 'in-doubt') {
+              settledPromise.catch(() => undefined)
+              res.writeHead(200, { 'content-type': 'application/json' }).end(
+                JSON.stringify({ ok: true, state: 'in-doubt', receipt, executed }),
+              )
+              return
+            }
+            const settled = await settledPromise
+            if (settled.outcome === 'failed') {
+              res.writeHead(409, { 'content-type': 'application/json' }).end(
+                JSON.stringify({ ok: false, state: 'failed', receipt, error: settled.error }),
+              )
+              return
+            }
+            const state = settled.outcome === 'completed' ? 'completed' : 'in-doubt'
+            res.writeHead(200, { 'content-type': 'application/json' }).end(
+              JSON.stringify({ ok: true, state, receipt, executed }),
+            )
+            return
+          }
+          if (req.url === '/snapshot' && req.method === 'GET') {
+            const snap = await provider.snapshot(sessionRef)
+            const liveModel = readLiveModel(sessionRef.nativeId)
+            res.writeHead(200, { 'content-type': 'application/json' }).end(
+              JSON.stringify({
+                ok: true,
+                snapshot: snap,
+                observedModelId: liveModel,
+                requestedModelId: selectedModelId,
+                executed,
+              }),
+            )
+            return
+          }
+          res.writeHead(404).end()
+        } catch (err) {
+          res.writeHead(500, { 'content-type': 'application/json' }).end(
+            JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+          )
+        }
+      })
+
       await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
       const addr = server.address()
       writeFileSync(
         readyFile,
-        JSON.stringify({ ok: true, port: addr.port, sessionRef, observedModelId }),
+        JSON.stringify({
+          ok: true,
+          port: addr.port,
+          sessionRef,
+          observedModelId,
+          requestedModelId: selectedModelId,
+        }),
         'utf8',
       )
     } catch (err) {
@@ -514,8 +562,11 @@ export function apply(ctx) {
   })()
 
   ctx.on('dispose', () => {
-    unsub()
-    server.close()
+    disposed = true
+    if (typeof unsub === 'function') unsub()
+    if (typeof disposePre === 'function') disposePre()
+    if (typeof disposeTool === 'function') disposeTool()
+    server?.close()
   })
 }
 `
