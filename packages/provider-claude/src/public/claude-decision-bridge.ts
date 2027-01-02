@@ -92,12 +92,19 @@ interface InFlightEntry<T> {
   readonly promise: Promise<ResultV1<T>>
 }
 
+interface LiveBindingNode {
+  readonly generation: number
+  readonly actionDigest: string
+  prev: LiveBindingNode | null
+  failed: boolean
+}
+
 /** Creates an idempotent, revision- and fingerprint-fenced Claude-to-Decision bridge over public v1 ports. */
 export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions): ClaudeDecisionBridge {
   const now = options.now ?? nowIsoTimestamp
   const closedNativeKeys = new Set<string>()
   const openNativeKeys = new Set<string>()
-  const openNativeBindingByReq = new Map<string, { readonly generation: number; readonly actionDigest: string }>()
+  const openNativeBindingByReq = new Map<string, LiveBindingNode>()
   const inFlightIntake = new Map<string, InFlightEntry<DecisionV1>>()
   const highestRevisionByDecision = new Map<DecisionId, number>()
   const appliedByRevision = new Map<string, CachedApplyEntry>()
@@ -149,17 +156,22 @@ export function createClaudeDecisionBridge(options: ClaudeDecisionBridgeOptions)
       return existing.promise
     }
 
-    const nextBinding = {
+    const nextBinding: LiveBindingNode = {
       generation: snap.generation,
       actionDigest: snap.actionDigest,
+      prev: existingBinding ?? null,
+      failed: false,
     }
     const hadOpenKey = openNativeKeys.has(key)
     openNativeKeys.add(key)
     openNativeBindingByReq.set(reqKey, nextBinding)
 
     const rollbackBinding = () => {
+      nextBinding.failed = true
       if (openNativeBindingByReq.get(reqKey) === nextBinding) {
-        if (existingBinding) openNativeBindingByReq.set(reqKey, existingBinding)
+        let candidate = nextBinding.prev
+        while (candidate && candidate.failed) candidate = candidate.prev
+        if (candidate) openNativeBindingByReq.set(reqKey, candidate)
         else openNativeBindingByReq.delete(reqKey)
       }
       if (!hadOpenKey) openNativeKeys.delete(key)
