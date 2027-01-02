@@ -10,17 +10,19 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { collectAcceptedCandidateShas, createLiveIcAdapter, generateM2Evidence, runIcBuild } from './index.mjs'
+import { generateW2Evidence, runW2IcBuild } from './w2.mjs'
 
 /** @param {readonly string[]} argv */
 function parseArgs(argv) {
   let dryRun = false
   let evidenceOnly = false
+  let wave = 'm2'
   let dateStamp
   let outDir
   let output
   let repo = 'windingwind/conductable'
   let mainBranch = 'main'
-  let integrationBranch = 'integration/m2'
+  let integrationBranch
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -28,6 +30,13 @@ function parseArgs(argv) {
       dryRun = true
     } else if (arg === '--evidence-only') {
       evidenceOnly = true
+    } else if (arg === '--wave' && argv[i + 1]) {
+      const val = argv[i + 1].toLowerCase()
+      if (val !== 'm2' && val !== 'w2') {
+        throw new RangeError(`Invalid --wave "${argv[i + 1]}" (expected m2 or w2)`)
+      }
+      wave = val
+      i += 1
     } else if (arg === '--date' && argv[i + 1]) {
       dateStamp = argv[i + 1]
       i += 1
@@ -50,7 +59,17 @@ function parseArgs(argv) {
       throw new RangeError(`Unknown argument: ${arg}`)
     }
   }
-  return { dryRun, evidenceOnly, dateStamp, outDir, output, repo, mainBranch, integrationBranch }
+  return {
+    dryRun,
+    evidenceOnly,
+    wave,
+    dateStamp,
+    outDir,
+    output,
+    repo,
+    mainBranch,
+    integrationBranch: integrationBranch ?? (wave === 'w2' ? 'integration/w2' : 'integration/m2'),
+  }
 }
 
 /** @param {string} p */
@@ -93,7 +112,9 @@ try {
     assertSafeDryRunPath(opts.outDir, repoRoot)
   }
   if (opts.evidenceOnly) {
-    const dryRunOutDir = opts.outDir ?? resolve(repoRoot, 'artifacts/tmp/ic')
+    const isW2 = opts.wave === 'w2'
+    const evidenceDocName = isW2 ? 'W2-evidence.md' : 'M2-evidence.md'
+    const dryRunOutDir = opts.outDir ?? resolve(repoRoot, isW2 ? 'artifacts/tmp/ic-w2' : 'artifacts/tmp/ic')
     if (opts.dryRun && opts.output) {
       assertSafeDryRunPath(opts.output, repoRoot)
     }
@@ -109,25 +130,33 @@ try {
     }
     const gitAdapter = createLiveIcAdapter({ repo: opts.repo, repoRoot })
     const acceptedCandidateShas = collectAcceptedCandidateShas(gitAdapter, candidateSha)
-    const res = generateM2Evidence({
+    const generateFn = isW2 ? generateW2Evidence : generateM2Evidence
+    const res = generateFn({
       repoRoot,
       candidateSha,
       acceptedCandidateShas,
       candidateBranch: opts.integrationBranch,
     })
     const target = opts.dryRun
-      ? (opts.output ?? join(dryRunOutDir, 'M2-evidence.md'))
-      : (opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md'))
-    if (opts.dryRun) assertSafeDryRunPath(target, repoRoot)
+      ? (opts.output ?? join(dryRunOutDir, evidenceDocName))
+      : (opts.output ?? resolve(repoRoot, `docs/delivery/${evidenceDocName}`))
+    const indexTarget = join(dirname(target), 'evidence-index.md')
+    if (opts.dryRun) {
+      assertSafeDryRunPath(target, repoRoot)
+      assertSafeDryRunPath(indexTarget, repoRoot)
+    }
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, res.markdown, 'utf8')
+    writeFileSync(indexTarget, res.evidenceIndexMarkdown, 'utf8')
     process.stdout.write(
-      `Wrote ${target} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; M2:PASS=${res.counts.PASS}, M2:NOT_VERIFIED=${res.counts.NOT_VERIFIED}, OutOfM2=${res.counts.OUT_OF_M2_SCOPE})\n`,
+      isW2
+        ? `Wrote ${target} and ${indexTarget} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; W2:PASS=${res.counts.PASS}, W2:NOT_VERIFIED=${res.counts.NOT_VERIFIED})\n`
+        : `Wrote ${target} and ${indexTarget} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; M2:PASS=${res.counts.PASS}, M2:NOT_VERIFIED=${res.counts.NOT_VERIFIED}, OutOfM2=${res.counts.OUT_OF_M2_SCOPE})\n`,
     )
     process.exit(0)
   }
 
-  const result = runIcBuild(opts)
+  const result = opts.wave === 'w2' ? runW2IcBuild(opts) : runIcBuild(opts)
   if (!result.ok) {
     if (result.mainSha || result.integrationSha) {
       process.stderr.write(`origin/${opts.mainBranch}: ${result.mainSha ?? 'unresolved'}\n`)
@@ -140,7 +169,7 @@ try {
   process.stdout.write(`origin/${opts.mainBranch}: ${result.mainSha}\n`)
   process.stdout.write(`origin/${opts.integrationBranch}: ${result.integrationSha}\n\n`)
   process.stdout.write(`${result.message}\n\n`)
-  process.stdout.write('=== Diffstat (main..integration/m2) ===\n')
+  process.stdout.write(`=== Diffstat (${opts.mainBranch}..${opts.integrationBranch}) ===\n`)
   process.stdout.write(`${result.diffstat}\n\n`)
   process.stdout.write(
     `=== Files present on ${opts.mainBranch} but absent on ${opts.integrationBranch} (${result.removedFromMain.length}) ===\n`,
