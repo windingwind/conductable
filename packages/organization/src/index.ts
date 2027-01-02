@@ -89,6 +89,17 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+function safeErrorName(err: unknown): string {
+  try {
+    if (err instanceof Error && typeof err.name === 'string' && err.name.length > 0) {
+      return err.name
+    }
+  } catch {
+    // Never let a throwing error getter prevent fail-closed gate transitions.
+  }
+  return 'unknown'
+}
+
 /** Activate `@conductable/organization`, provide registry, and register authority/view on access. */
 export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
@@ -99,22 +110,26 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   let orgGateHandle: InternalRecoveryStageHandle | undefined
   let registeredStage1 = false
   let registeredStage2 = false
-  if (gate && internalRegistry) {
+  let stage1Status: string | undefined
+  let stage2Status: string | undefined
+  if (gate) {
     const snap = gate.snapshot()
-    const stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
-    const stage2Status = snap.stages.find(s => s.stage === 'identity-grants')?.status
-    const stagesToOwn: RestartRecoveryStageV1[] = []
-    if (stage1Status === 'pending' || stage1Status === 'running') {
-      stagesToOwn.push('migration-backup')
-      registeredStage1 = true
-    }
-    if (stage2Status === 'pending' || stage2Status === 'running') {
-      stagesToOwn.push('identity-grants')
-      registeredStage2 = true
-    }
-    if (stagesToOwn.length > 0) {
-      orgGateHandle = internalRegistry.registerOwner('conductable-organization', stagesToOwn)
-      if (registeredStage1) orgGateHandle.start('migration-backup')
+    stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
+    stage2Status = snap.stages.find(s => s.stage === 'identity-grants')?.status
+    if (internalRegistry) {
+      const stagesToOwn: RestartRecoveryStageV1[] = []
+      if (stage1Status === 'pending' || stage1Status === 'running') {
+        stagesToOwn.push('migration-backup')
+        registeredStage1 = true
+      }
+      if (stage2Status === 'pending' || stage2Status === 'running') {
+        stagesToOwn.push('identity-grants')
+        registeredStage2 = true
+      }
+      if (stagesToOwn.length > 0) {
+        orgGateHandle = internalRegistry.registerOwner('conductable-organization', stagesToOwn)
+        if (registeredStage1) orgGateHandle.start('migration-backup')
+      }
     }
   }
 
@@ -125,9 +140,7 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   } catch (err) {
     if (orgGateHandle && registeredStage1) {
       try {
-        orgGateHandle.complete('migration-backup', 'failed', {
-          error: err instanceof Error ? err.name : 'unknown',
-        })
+        orgGateHandle.complete('migration-backup', 'failed', { error: safeErrorName(err) })
       } catch {
         // Ignore gate errors while propagating the storage failure.
       }
@@ -137,20 +150,56 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
 
   try {
     const repository = new OrganizationRepository(db)
-    repository.ensureDefaultPersonalOrg()
     const runtime = createOrganizationRuntime({ repository })
+    // Provide OrganizationRegistryV1 synchronously during Stage 1 so Cordis peers that declare
+    // conductableOrganizationV1 in `inject` (such as @conductable/coordination) activate inside
+    // Stage 1 and can join the `migration-backup` barrier (ADR-0012 §1/§4). Authority and bound
+    // org views remain unregistered until Stage 2 (`identity-grants`), keeping ingress fail-closed.
     ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
     const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
     const disposers: Array<() => void> = []
-    if (access) {
-      disposers.push(access.register('authority', runtime.authority))
-      disposers.push(access.register('view', runtime.viewProvider))
-    }
-
     const abortController = new AbortController()
     let disposed = false
+
+    const activateIdentityGrants = (requireAccess: boolean): void => {
+      repository.ensureDefaultPersonalOrg()
+      if (disposed) return
+      if (!access) {
+        if (requireAccess) throw new Error('conductableAccessV1 unavailable during Stage 2 identity-grants')
+        return
+      }
+      const registered: Array<() => void> = []
+      try {
+        registered.push(access.register('authority', runtime.authority))
+        registered.push(access.register('view', runtime.viewProvider))
+      } catch (err) {
+        for (let i = registered.length - 1; i >= 0; i -= 1) {
+          try {
+            registered[i]?.()
+          } catch {
+            // Best-effort rollback of partial registration on Stage 2 failure.
+          }
+        }
+        throw err
+      }
+      disposers.push(...registered)
+    }
+
+    let stage1Completed = false
+    const completeStage1Ready = (): void => {
+      if (stage1Completed || !orgGateHandle || !registeredStage1) return
+      stage1Completed = true
+      try {
+        orgGateHandle.complete('migration-backup', 'ready')
+      } catch {
+        // Ignore gate completion errors on dispose/shutdown.
+      }
+    }
     if (orgGateHandle && registeredStage1) {
-      orgGateHandle.complete('migration-backup', 'ready')
+      // Complete Stage 1 on a microtask after ctx.provide(ORGANIZATION_SERVICE_KEY, ...) so Cordis
+      // peers waiting on conductableOrganizationV1 (e.g. @conductable/coordination) activate while
+      // Stage 1 is still open and can register as `migration-backup` owners (matching session).
+      queueMicrotask(completeStage1Ready)
     }
     if (gate && orgGateHandle && registeredStage2) {
       const boundHandle = orgGateHandle
@@ -159,25 +208,38 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
           const stage1 = await gate.waitFor('migration-backup', { signal: abortController.signal })
           if (disposed || stage1.status !== 'ready') return
           boundHandle.start('identity-grants')
-          boundHandle.complete('identity-grants', 'ready')
+          try {
+            activateIdentityGrants(true)
+            if (disposed) return
+            boundHandle.complete('identity-grants', 'ready')
+          } catch (err) {
+            if (!disposed) {
+              try {
+                boundHandle.complete('identity-grants', 'failed', { error: safeErrorName(err) })
+              } catch {
+                // Ignore gate completion errors while failing Stage 2 closed.
+              }
+            }
+          }
         } catch {
           // Cleanly absorb abort/disposal without unhandled rejections.
         }
       })()
+    } else if (!gate || (stage1Status === 'ready' && stage2Status === 'ready')) {
+      activateIdentityGrants(false)
     }
 
     ctx.effect(() => () => {
       disposed = true
       abortController.abort()
+      completeStage1Ready()
       for (const dispose of disposers) dispose()
       db.close()
     })
   } catch (err) {
     if (orgGateHandle && registeredStage1) {
       try {
-        orgGateHandle.complete('migration-backup', 'failed', {
-          error: err instanceof Error ? err.name : 'unknown',
-        })
+        orgGateHandle.complete('migration-backup', 'failed', { error: safeErrorName(err) })
       } catch {
         // Ignore gate errors while propagating the startup failure.
       }

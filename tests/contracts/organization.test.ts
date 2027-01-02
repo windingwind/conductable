@@ -9,18 +9,30 @@ import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { IngressId } from '../../packages/api-v1/src/access/index.js'
+import { Context } from '@deepseek-ai/cordis'
+import { ACCESS_SERVICE_KEY, type AccessServiceV1, type IngressId } from '../../packages/api-v1/src/access/index.js'
 import { asRequestId, isIsoTimestamp, toIsoTimestamp } from '../../packages/api-v1/src/common/index.js'
-import type { OrganizationEditV1 } from '../../packages/api-v1/src/organization/index.js'
+import { ORGANIZATION_SERVICE_KEY, type OrganizationEditV1 } from '../../packages/api-v1/src/organization/index.js'
+import {
+  RECOVERY_GATE_SERVICE_KEY,
+  type RecoveryGateObserverV1,
+  type RestartRecoveryStageV1,
+} from '../../packages/api-v1/src/session/index.js'
 import { describe, expect, it } from 'vitest'
 import { writeProbeEvidence } from '../probes/support/index.js'
+import * as coordinationPlugin from '../../packages/coordination/src/index.js'
+import * as organizationPlugin from '../../packages/organization/src/index.js'
 import {
+  DEFAULT_OWNER_ENDPOINT_REF,
   DEFAULT_OWNER_PARTICIPANT_ID,
   DEFAULT_PERSONAL_SCOPE_ID,
   OrganizationRepository,
+  apply as applyOrganizationPlugin,
   createOrganizationRuntime,
   openOrganizationDb,
 } from '../../packages/organization/src/index.js'
+import * as sessionPlugin from '../../packages/session/src/index.js'
+import { apply as applySessionPlugin } from '../../packages/session/src/index.js'
 import { createTestAccessService, unwrapOk } from './access-fixture.js'
 
 const OWNER_CRED = { kind: 'localOwner' as const, secret: 'test-local-owner-secret' }
@@ -60,6 +72,22 @@ function setupOrg(clock: () => number = () => 10_000) {
   access.register('authority', runtime.authority)
   access.register('view', runtime.viewProvider)
   return { db, repo, runtime, access }
+}
+
+function makeStage2FakeCtx() {
+  const provided = new Map<string, unknown>()
+  const disposers: Array<() => Promise<void> | void> = []
+  const ctx = {
+    get: (k: string) => provided.get(k),
+    provide: (k: string, v: unknown) => {
+      provided.set(k, v)
+    },
+    effect: (fn: () => () => Promise<void> | void) => {
+      disposers.push(fn())
+    },
+    logger: { warn: () => {} },
+  } as unknown as Context
+  return { ctx, provided, disposers }
 }
 
 describe('ORG-01..03: @conductable/organization public v1 contract', () => {
@@ -801,6 +829,286 @@ describe('ORG-01..03: @conductable/organization public v1 contract', () => {
       }
     } finally {
       db.close()
+    }
+  })
+
+  it('ADR-0012 §4: loads authority only in Stage 2 (identity-grants), fails closed without partial registration on Stage 2 error, and cleans up on dispose', async () => {
+    interface StageHandle {
+      start(stage: RestartRecoveryStageV1): void
+      complete(stage: RestartRecoveryStageV1, outcome: 'ready' | 'degraded' | 'failed'): void
+    }
+    interface ReporterRegistry {
+      registerOwner(ownerId: string, stages: readonly RestartRecoveryStageV1[]): StageHandle
+    }
+
+    // 1. Order: no authority is registered while Stage 1 (migration-backup) is still running;
+    //    once Stage 1 completes ready, Stage 2 seeds personal org, registers authority/view, and completes ready.
+    {
+      const { ctx, provided, disposers } = makeStage2FakeCtx()
+      applySessionPlugin(ctx, { dbPath: ':memory:' })
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const registry = provided.get('__conductableRecoveryGateReporterRegistry') as ReporterRegistry
+      const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceV1
+      const blocker = registry.registerOwner('test-stage1-blocker', ['migration-backup'])
+      blocker.start('migration-backup')
+
+      access.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify() {
+          return { endpointRef: DEFAULT_OWNER_ENDPOINT_REF, epoch: 1 }
+        },
+      })
+
+      applyOrganizationPlugin(ctx, { dbPath: ':memory:' })
+      try {
+        await Promise.resolve()
+        // Stage 1 still blocked -> OrganizationRegistryV1 is provided for Stage 1 peers,
+        // while Stage 2 stays pending and authority is NOT yet registered (fails closed with UNAVAILABLE)
+        expect(gate.snapshot().stages[0]?.status).toBe('running')
+        expect(gate.snapshot().stages[1]?.status).toBe('pending')
+        expect(provided.get(ORGANIZATION_SERVICE_KEY)).toBeDefined()
+        const beforeStage2 = await access.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-before',
+        })
+        expect(beforeStage2.ok).toBe(false)
+        if (!beforeStage2.ok) expect(beforeStage2.error.code).toBe('UNAVAILABLE')
+
+        // Release Stage 1 -> Stage 2 runs ensureDefaultPersonalOrg + registers authority/view and becomes ready
+        blocker.complete('migration-backup', 'ready')
+        const stage2 = await gate.waitFor('identity-grants')
+        expect(stage2.status).toBe('ready')
+        const afterStage2 = await access.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-after',
+        })
+        expect(afterStage2.ok).toBe(true)
+
+        // Dispose unregisters authority cleanly
+        for (const d of disposers.splice(0)) await d()
+        const afterDispose = await access.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-disposed',
+        })
+        expect(afterDispose.ok).toBe(false)
+        if (!afterDispose.ok) expect(afterDispose.error.code).toBe('UNAVAILABLE')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // 2. Stage 2 failure (e.g. view registration throws after authority registered, or DB write fails):
+    //    rolls back any partial authority registration, marks Stage 2 failed, and keeps later stages pending.
+    {
+      const { ctx, provided, disposers } = makeStage2FakeCtx()
+      applySessionPlugin(ctx, { dbPath: ':memory:' })
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const realAccess = provided.get(ACCESS_SERVICE_KEY) as AccessServiceV1
+
+      realAccess.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify() {
+          return { endpointRef: DEFAULT_OWNER_ENDPOINT_REF, epoch: 1 }
+        },
+      })
+
+      // Wrap access so 'authority' registers first and 'view' throws an Error whose `name` getter also throws,
+      // proving both partial rollback and resilience against hostile error getters.
+      const failingAccess: AccessServiceV1 = {
+        apiVersion: realAccess.apiVersion,
+        authenticate: realAccess.authenticate.bind(realAccess),
+        register(kind: string, item: unknown) {
+          if (kind === 'view') {
+            const hostile = new Error('injected-stage2-view-failure')
+            Object.defineProperty(hostile, 'name', {
+              get() {
+                throw new Error('hostile-name-getter')
+              },
+            })
+            throw hostile
+          }
+          return (realAccess.register as (k: string, v: unknown) => () => void)(kind, item)
+        },
+      }
+      provided.set(ACCESS_SERVICE_KEY, failingAccess)
+
+      applyOrganizationPlugin(ctx, { dbPath: ':memory:' })
+      try {
+        const stage2 = await gate.waitFor('identity-grants')
+        expect(stage2.status).toBe('failed')
+        expect(gate.snapshot().stages.slice(2).map(s => s.status)).toEqual([
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+        ])
+        // Partial authority registration was rolled back -> authenticate fails closed with UNAVAILABLE
+        const authRes = await realAccess.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-fail',
+        })
+        expect(authRes.ok).toBe(false)
+        if (!authRes.ok) expect(authRes.error.code).toBe('UNAVAILABLE')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // 3. Dispose before Stage 1 completes aborts Stage 2 cleanly without registering authority
+    {
+      const { ctx, provided, disposers } = makeStage2FakeCtx()
+      applySessionPlugin(ctx, { dbPath: ':memory:' })
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const registry = provided.get('__conductableRecoveryGateReporterRegistry') as ReporterRegistry
+      const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceV1
+      const blocker = registry.registerOwner('test-stage1-dispose-blocker', ['migration-backup'])
+      blocker.start('migration-backup')
+
+      access.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify() {
+          return { endpointRef: DEFAULT_OWNER_ENDPOINT_REF, epoch: 1 }
+        },
+      })
+
+      applyOrganizationPlugin(ctx, { dbPath: ':memory:' })
+      // Dispose org plugin (last disposer) while Stage 1 is still blocked
+      const orgDisposer = disposers.pop()
+      await orgDisposer?.()
+      blocker.complete('migration-backup', 'ready')
+      await gate.waitFor('migration-backup')
+      await Promise.resolve()
+      try {
+        expect(gate.snapshot().stages[0]?.status).toBe('ready')
+        expect(gate.snapshot().stages[1]?.status).toBe('pending')
+        const authRes = await access.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-aborted',
+        })
+        expect(authRes.ok).toBe(false)
+        if (!authRes.ok) expect(authRes.error.code).toBe('UNAVAILABLE')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // 4. Gated startup without conductableAccessV1 fails Stage 2 closed and keeps Stages 3–6 pending
+    {
+      const { ctx, provided, disposers } = makeStage2FakeCtx()
+      applySessionPlugin(ctx, { dbPath: ':memory:' })
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      provided.delete(ACCESS_SERVICE_KEY)
+
+      applyOrganizationPlugin(ctx, { dbPath: ':memory:' })
+      try {
+        const stage2 = await gate.waitFor('identity-grants')
+        expect(stage2.status).toBe('failed')
+        expect(gate.snapshot().stages.slice(2).map(s => s.status)).toEqual([
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+        ])
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // 5. Visible gate without internal reporter registry while Stage 1 is still running fails closed (no sync activation)
+    {
+      const { ctx, provided, disposers } = makeStage2FakeCtx()
+      applySessionPlugin(ctx, { dbPath: ':memory:' })
+      const gate = provided.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+      const registry = provided.get('__conductableRecoveryGateReporterRegistry') as ReporterRegistry
+      const access = provided.get(ACCESS_SERVICE_KEY) as AccessServiceV1
+      const blocker = registry.registerOwner('test-stage1-no-reporter', ['migration-backup'])
+      blocker.start('migration-backup')
+      provided.delete('__conductableRecoveryGateReporterRegistry')
+
+      access.register('ingress', {
+        id: TEST_INGRESS,
+        accepts: ['endpointBinding'],
+        async verify() {
+          return { endpointRef: DEFAULT_OWNER_ENDPOINT_REF, epoch: 1 }
+        },
+      })
+
+      applyOrganizationPlugin(ctx, { dbPath: ':memory:' })
+      try {
+        await Promise.resolve()
+        expect(gate.snapshot().stages[0]?.status).toBe('running')
+        const authRes = await access.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-norep',
+        })
+        expect(authRes.ok).toBe(false)
+        if (!authRes.ok) expect(authRes.error.code).toBe('UNAVAILABLE')
+      } finally {
+        for (const d of disposers) await d()
+      }
+    }
+
+    // 6. Real session + organization + coordination plugins in a fresh Cordis Context (no artificial Stage 1 holder):
+    //    a failing coordination DB fails Stage 1 (`migration-backup`), keeps Stages 2–6 pending, and leaves
+    //    endpoint authentication UNAVAILABLE (no authority activated despite failed migration).
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'conductable-org-s1-coord-'))
+      const badCoordDb = join(dir, 'bad-coordination.sqlite')
+      const seed = new DatabaseSync(badCoordDb)
+      seed.exec('PRAGMA user_version = 999;')
+      seed.close()
+
+      const cordisCtx = new Context()
+      const sessionFork = cordisCtx.plugin(sessionPlugin, { dbPath: ':memory:' })
+      const orgFork = cordisCtx.plugin(organizationPlugin, { dbPath: ':memory:' })
+      const coordFork = cordisCtx.plugin(coordinationPlugin, { dbPath: badCoordDb })
+      try {
+        await sessionFork.await()
+        await orgFork.await()
+        await coordFork.await().catch(() => {
+          // Expected: coordination fails Stage 1 on unsupported schema version 999.
+        })
+        const gate = cordisCtx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1
+        const access = cordisCtx.get(ACCESS_SERVICE_KEY) as AccessServiceV1
+        expect(gate).toBeDefined()
+        const stage1 = await gate.waitFor('migration-backup')
+        expect(stage1.status).toBe('failed')
+        expect(gate.snapshot().stages.slice(1).map(s => s.status)).toEqual([
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+          'pending',
+        ])
+        access.register('ingress', {
+          id: TEST_INGRESS,
+          accepts: ['endpointBinding'],
+          async verify() {
+            return { endpointRef: DEFAULT_OWNER_ENDPOINT_REF, epoch: 1 }
+          },
+        })
+        const authRes = await access.authenticate({
+          kind: 'endpointBinding',
+          ingressId: TEST_INGRESS,
+          token: 'tok-peer-s1',
+        })
+        expect(authRes.ok).toBe(false)
+        if (!authRes.ok) expect(authRes.error.code).toBe('UNAVAILABLE')
+      } finally {
+        await coordFork.dispose()
+        await orgFork.dispose()
+        await sessionFork.dispose()
+        rmSync(dir, { recursive: true, force: true })
+      }
     }
   })
 })
