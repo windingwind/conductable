@@ -265,6 +265,51 @@ function emitNotVerified(
   }
 }
 
+const STAGE_ERROR_CODES: Readonly<Record<string, string>> = {
+  'preflight-verify': 'E07_PREFLIGHT_ARTIFACT_INVALID',
+  setup: 'E07_SETUP_FAILED',
+  boot1: 'E07_BOOT1_FAILED',
+  'upgrade-staging': 'E07_UPGRADE_STAGING_FAILED',
+  boot2: 'E07_BOOT2_FAILED',
+  'cleanup-and-isolation': 'E07_ISOLATION_FAILED',
+  'emit-and-validate': 'E07_ELIGIBILITY_FAILED',
+}
+
+const TRACE_STRIP_KEYS = new Set([
+  'error',
+  'message',
+  'stack',
+  'detail',
+  'content',
+  'prompt',
+  'reply',
+])
+
+/**
+ * Strips free-form error/text fields from trace events before persisting them to `trace.jsonl`,
+ * ensuring arbitrary exception strings or provider outputs never leak into evidence files.
+ */
+export function sanitizeE07TraceEvent(event: unknown): Record<string, unknown> {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) {
+    return { event: 'unknown' }
+  }
+  const src = event as Record<string, unknown>
+  if (src['event'] === 'probe/error') {
+    return {
+      ...(typeof src['ts'] === 'string' ? { ts: src['ts'] } : {}),
+      event: 'probe/error',
+      ...(typeof src['scenario'] === 'string' ? { scenario: src['scenario'] } : {}),
+      errorCode: 'E07_DRIVER_ERROR',
+    }
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(src)) {
+    if (TRACE_STRIP_KEYS.has(k)) continue
+    out[k] = v
+  }
+  return out
+}
+
 export interface PersistE07FailureInput {
   readonly evidenceRoot?: string
   readonly error: unknown
@@ -277,14 +322,17 @@ export interface PersistE07FailureInput {
 }
 
 /**
- * Writes a sanitized `E07` `FAIL` manifest so failed execution attempts are persisted on disk
- * (preventing `tools/ic-build/w2.mjs` from crediting a stale earlier same-commit `PASS`).
+ * Writes a sanitized `E07` `FAIL` manifest using only fixed stage/error codes (never raw
+ * exception messages) so failed execution attempts are persisted on disk without leaking
+ * arbitrary error text or credentials, and preventing `tools/ic-build/w2.mjs` from crediting
+ * a stale earlier same-commit `PASS`.
  */
 export function persistE07Failure(input: PersistE07FailureInput): WrittenProbeEvidence {
-  const errorMessage = input.error instanceof Error ? input.error.message : String(input.error)
+  const errorCode = STAGE_ERROR_CODES[input.stage] ?? 'E07_EXECUTION_FAILED'
   const versions: Record<string, string | null> = { node: process.version }
   if (input.fromHostVersion) versions['dshFrom'] = input.fromHostVersion
   if (input.toHostVersion) versions['dshTo'] = input.toHostVersion
+  const sanitizedTrace = input.trace?.map((ev) => sanitizeE07TraceEvent(ev))
   return writeProbeEvidence({
     ...(input.evidenceRoot !== undefined ? { rootDir: input.evidenceRoot } : {}),
     requirement: 'R07',
@@ -305,14 +353,14 @@ export function persistE07Failure(input: PersistE07FailureInput): WrittenProbeEv
       },
       upgradedCleanly: false,
       failedStage: input.stage,
-      error: errorMessage,
+      errorCode,
     },
     logs: [
       ...(input.logs ?? []),
-      `[E07-live] FAIL at stage=${input.stage}: ${errorMessage}`,
+      `[E07-live] FAIL stage=${input.stage} code=${errorCode}`,
     ],
-    ...(input.trace && input.trace.length > 0 ? { trace: input.trace } : {}),
-    notes: `E07 live mode=real probe FAILED at stage=${input.stage}: ${errorMessage}`,
+    ...(sanitizedTrace && sanitizedTrace.length > 0 ? { trace: sanitizedTrace } : {}),
+    notes: `E07 live mode=real probe FAILED (stage=${input.stage}, code=${errorCode}).`,
     caseSlug: 'e07-live-dsh',
   })
 }
@@ -400,37 +448,14 @@ export async function runLiveE07(options: RunLiveE07Options = {}): Promise<RunLi
     )
   }
 
-  // 2. Verify both packaged .app bundles and bind version preflight strictly to baseApp.dshCli.
-  const crossHost = resolveCrossHostUpgradeApp(baseAppPath, upgradeAppPath)
-  if (!crossHost.available || !crossHost.app) {
-    return emitNotVerified(
-      evidenceRoot,
-      [`DSH_APP_UPGRADE (verified 0.4.1-alpha.2 .app) is required for live alpha.1->alpha.2 E07 (${crossHost.reason})`],
-      true,
-    )
-  }
-  const baseApp = verifyPackagedDesktopApp(baseAppPath)
-  const upgradeApp = crossHost.app
-
-  const preflight = preflightDshTestHome({ ...env, DSH_CLI: baseApp.dshCli })
-  if (!preflight.ok) {
-    return emitNotVerified(evidenceRoot, preflight.reasons, false)
-  }
-
-  const baselineDesc = loadComp01Baseline(REPO_ROOT)
-  if (!baselineDesc.isRealFrozenRc) {
-    return emitNotVerified(
-      evidenceRoot,
-      [`COMP-01 baseline ${baselineDesc.baselineId} has isRealFrozenRc=false; retained frozen RC required`],
-      true,
-    )
-  }
-
-  const workDir = makeTempDir('w2-e07-live-work')
-  const profilePluginDir = join(workDir, 'e07-profile-plugins')
-  mkdirSync(profilePluginDir, { recursive: true })
+  // 2. Start failure-recording boundary before throwing artifact/bundle checks so invalid supplied
+  //    app bundles or corrupt baseline descriptors persist a sanitized E07 FAIL (ordinary missing
+  //    prerequisites still return NOT_VERIFIED).
+  let workDir: string | null = null
   let host: IsolatedDshHost | null = null
-  let currentStage = 'setup'
+  let currentStage = 'preflight-verify'
+  let fromHostVersion: string | null = null
+  let toHostVersion: string | null = null
   const observedModels: ModelIdentity[] = []
   const collectedTrace: unknown[] = []
   const collectedLogs: string[] = []
@@ -441,14 +466,46 @@ export async function runLiveE07(options: RunLiveE07Options = {}): Promise<RunLi
         ...(evidenceRoot !== undefined ? { evidenceRoot } : {}),
         getFailureState: () => ({
           stage: currentStage,
-          fromHostVersion: baseApp.version,
-          toHostVersion: upgradeApp.version,
+          fromHostVersion,
+          toHostVersion,
           observedModels,
           trace: collectedTrace,
           logs: collectedLogs,
         }),
       },
       async () => {
+        const crossHost = resolveCrossHostUpgradeApp(baseAppPath, upgradeAppPath)
+        if (!crossHost.available || !crossHost.app) {
+          return emitNotVerified(
+            evidenceRoot,
+            [`DSH_APP_UPGRADE (verified 0.4.1-alpha.2 .app) is required for live alpha.1->alpha.2 E07 (${crossHost.reason})`],
+            true,
+          )
+        }
+        const baseApp = verifyPackagedDesktopApp(baseAppPath)
+        const upgradeApp = crossHost.app
+        fromHostVersion = baseApp.version
+        toHostVersion = upgradeApp.version
+
+        const preflight = preflightDshTestHome({ ...env, DSH_CLI: baseApp.dshCli })
+        if (!preflight.ok) {
+          return emitNotVerified(evidenceRoot, preflight.reasons, false)
+        }
+
+        const baselineDesc = loadComp01Baseline(REPO_ROOT)
+        if (!baselineDesc.isRealFrozenRc) {
+          return emitNotVerified(
+            evidenceRoot,
+            [`COMP-01 baseline ${baselineDesc.baselineId} has isRealFrozenRc=false; retained frozen RC required`],
+            true,
+          )
+        }
+
+        currentStage = 'setup'
+        workDir = makeTempDir('w2-e07-live-work')
+        const profilePluginDir = join(workDir, 'e07-profile-plugins')
+        mkdirSync(profilePluginDir, { recursive: true })
+
         const trimmedFrozenDir = env['CONDUCTABLE_COMP01_FROZEN_DIR']?.trim() || undefined
         const resolvedFrozenDir = resolveFrozenBaselineDir(REPO_ROOT, baselineDesc, trimmedFrozenDir ?? '')
         const prepared = prepareComp01FrozenConsumer({
@@ -564,7 +621,7 @@ export async function runLiveE07(options: RunLiveE07Options = {}): Promise<RunLi
         let events1: Awaited<ReturnType<typeof waitForHostE2eEvent>>
         try {
           events1 = await waitForHostE2eEvent(trace1Path, 'probe/done', 105_000)
-          collectedTrace.push(...events1.map((e) => ({ ...e })))
+          collectedTrace.push(...events1.map((e) => sanitizeE07TraceEvent(e)))
           const errEv1 = events1.find((e) => e.event === 'probe/error')
           if (errEv1) throw new Error(`E07 live boot1 error: ${String(errEv1['error'])}`)
         } finally {
@@ -639,7 +696,7 @@ export async function runLiveE07(options: RunLiveE07Options = {}): Promise<RunLi
         let events2: Awaited<ReturnType<typeof waitForHostE2eEvent>>
         try {
           events2 = await waitForHostE2eEvent(trace2Path, 'probe/done', 105_000)
-          collectedTrace.push(...events2.map((e) => ({ ...e })))
+          collectedTrace.push(...events2.map((e) => sanitizeE07TraceEvent(e)))
           const errEv2 = events2.find((e) => e.event === 'probe/error')
           if (errEv2) throw new Error(`E07 live boot2 error: ${String(errEv2['error'])}`)
         } finally {
@@ -800,6 +857,8 @@ export async function runLiveE07(options: RunLiveE07Options = {}): Promise<RunLi
     if (host) {
       await cleanupDisposableDshHost(host)
     }
-    rmSync(workDir, { recursive: true, force: true })
+    if (workDir) {
+      rmSync(workDir, { recursive: true, force: true })
+    }
   }
 }

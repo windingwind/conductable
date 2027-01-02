@@ -229,7 +229,10 @@ describe('Wave-2 live-tier E07 cross-host DSH upgrade probe (alpha.1 -> alpha.2,
     })
     expect(existsSync(priorPass.manifestPath)).toBe(true)
 
-    // 2. Subsequent attempt fails at boot2 (bad nonce) -> MUST persist sanitized FAIL alongside prior PASS
+    // 2. Subsequent attempt fails at boot2 with a synthetic token canary in both Error and probe/error
+    //    trace -> MUST persist sanitized FAIL alongside prior PASS, with ZERO canary leakage across
+    //    manifest.json, redacted.log, and trace.jsonl.
+    const canary = 'syntheticTokenOnly12345'
     await expect(
       runWithE07FailurePersistence(
         {
@@ -240,26 +243,80 @@ describe('Wave-2 live-tier E07 cross-host DSH upgrade probe (alpha.1 -> alpha.2,
             toHostVersion: '0.4.1-alpha.2',
             observedModels: [{ provider: 'dsh', modelId: 'deepseek-flash', kind: 'real' }],
             logs: ['[E07-live] boot1 ok'],
-            trace: [{ event: 'e07/boot1' }],
+            trace: [
+              { event: 'e07/boot1' },
+              {
+                ts: '2027-01-02T09:00:00.000Z',
+                event: 'probe/error',
+                scenario: 'e07-live-boot2',
+                error: `bearer ${canary}`,
+              },
+            ],
           }),
         },
         async () => {
-          throw new Error('Boot 2 post-upgrade verification failed: bad nonce')
+          throw new Error(`Boot 2 post-upgrade verification failed: bad nonce bearer ${canary}`)
         },
       ),
     ).rejects.toThrow(/bad nonce/)
 
     const runDirs = readdirSync(join(evidenceRoot, 'E07')).toSorted()
     expect(runDirs.length).toBe(2)
-    const latestManifest = JSON.parse(
-      readFileSync(join(evidenceRoot, 'E07', runDirs[runDirs.length - 1]!, 'manifest.json'), 'utf8'),
-    ) as { status: string; test: string; mode: string; actual: { failedStage?: string } }
+    const failDir = join(evidenceRoot, 'E07', runDirs[runDirs.length - 1]!)
+    const failManifestRaw = readFileSync(join(failDir, 'manifest.json'), 'utf8')
+    const failLogRaw = readFileSync(join(failDir, 'redacted.log'), 'utf8')
+    const failTraceRaw = readFileSync(join(failDir, 'trace.jsonl'), 'utf8')
+    expect(failManifestRaw).not.toContain(canary)
+    expect(failLogRaw).not.toContain(canary)
+    expect(failTraceRaw).not.toContain(canary)
+
+    const latestManifest = JSON.parse(failManifestRaw) as {
+      status: string
+      test: string
+      mode: string
+      actual: { failedStage?: string; errorCode?: string }
+    }
     expect(latestManifest.test).toBe('E07')
     expect(latestManifest.status).toBe('FAIL')
     expect(latestManifest.mode).toBe('real')
     expect(latestManifest.actual.failedStage).toBe('boot2')
+    expect(latestManifest.actual.errorCode).toBe('E07_BOOT2_FAILED')
 
-    // 3. Eligibility rejection removes tentative PASS and persists only FAIL
+    // 3. Invalid supplied app bundle (two distinct existing dirs, upgrade missing Contents/Info.plist)
+    //    under the same evidenceRoot -> rejects AND persists a sanitized preflight-verify FAIL.
+    const fakeDshHome = join(workDir, 'fake-dsh-home')
+    const fakeBaseApp = join(workDir, 'FakeBase.app')
+    const fakeInvalidUpgradeApp = join(workDir, 'FakeInvalidUpgrade.app')
+    mkdirSync(fakeDshHome, { recursive: true })
+    mkdirSync(fakeBaseApp, { recursive: true })
+    mkdirSync(fakeInvalidUpgradeApp, { recursive: true })
+    writeFileSync(join(fakeDshHome, '.credentials.yaml'), 'deepseek:\n  token: fake-token-for-preflight\n', 'utf8')
+
+    await expect(
+      runLiveE07({
+        env: {
+          PATH: process.env['PATH'],
+          CONDUCTABLE_TEST_DSH_HOME: fakeDshHome,
+          DSH_APP: fakeBaseApp,
+          DSH_APP_UPGRADE: fakeInvalidUpgradeApp,
+        },
+        evidenceRoot,
+      }),
+    ).rejects.toThrow(/Info\.plist/i)
+
+    const runDirsAfterInvalidBundle = readdirSync(join(evidenceRoot, 'E07')).toSorted()
+    expect(runDirsAfterInvalidBundle.length).toBe(3)
+    const invalidBundleManifest = JSON.parse(
+      readFileSync(
+        join(evidenceRoot, 'E07', runDirsAfterInvalidBundle[runDirsAfterInvalidBundle.length - 1]!, 'manifest.json'),
+        'utf8',
+      ),
+    ) as { status: string; actual: { failedStage?: string; errorCode?: string } }
+    expect(invalidBundleManifest.status).toBe('FAIL')
+    expect(invalidBundleManifest.actual.failedStage).toBe('preflight-verify')
+    expect(invalidBundleManifest.actual.errorCode).toBe('E07_PREFLIGHT_ARTIFACT_INVALID')
+
+    // 4. Eligibility rejection removes tentative PASS and persists only FAIL
     const eligRoot = join(workDir, 'evidence-elig')
     await expect(
       runWithE07FailurePersistence(

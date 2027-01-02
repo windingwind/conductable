@@ -21,6 +21,7 @@ export const inject = [
 ]
 
 export const E07_LIVE_PROVIDER_ID = 'dsh:local'
+export const E07_LIVE_MODEL_ID = 'deepseek-flash'
 
 function emit(tracePath, event, data = {}) {
   appendFileSync(
@@ -38,13 +39,13 @@ function unwrapOk(res, label) {
 }
 
 async function selectLiveDshModel(ctx) {
-  let models = []
   for (let i = 0; i < 40; i += 1) {
-    models = await ctx.llm.listModels('deepseek-account')
-    if (models.length > 0) break
+    const models = await ctx.llm.listModels('deepseek-account')
+    const matched = models.find((m) => m.id === E07_LIVE_MODEL_ID)
+    if (matched) return matched
     await new Promise((r) => setTimeout(r, 250))
   }
-  return models.find((m) => m.id === 'deepseek-flash') ?? models[0] ?? null
+  return null
 }
 
 async function waitForMountedProvider(sessionClient, providerInstanceId, timeoutMs = 20_000) {
@@ -164,7 +165,7 @@ export function apply(ctx) {
 
       const chosen = await selectLiveDshModel(ctx)
       if (!chosen) {
-        throw new Error('No deepseek-account models available in live DSH host')
+        throw new Error(`Configured live DSH model ${E07_LIVE_MODEL_ID} not available in deepseek-account catalog`)
       }
       await waitForMountedProvider(owner.session, E07_LIVE_PROVIDER_ID)
 
