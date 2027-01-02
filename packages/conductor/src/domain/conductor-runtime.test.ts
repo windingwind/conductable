@@ -264,12 +264,13 @@ describe('ConductorRuntime & Cordis plugin (R05 DEC-01..03, ADR-0011)', () => {
     const fakeCtx = { effect: (fn: () => () => void) => { cleanups.push(fn()) } } as unknown as Context
 
     apply(fakeCtx, {
-      bindings: [{ participantId: LEAD_P, client: lead.client, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client: lead.client, providerInstanceId: DSH_PID }],
       awaitOutboxReady: () => readyPromise,
     })
     expect(bus.listeners.size).toBe(0)
     releaseReady()
     await readyPromise
+    await Promise.resolve()
     await Promise.resolve()
     expect(bus.listeners.size).toBe(1)
     for (const c of cleanups) c()
@@ -281,7 +282,7 @@ describe('ConductorRuntime & Cordis plugin (R05 DEC-01..03, ADR-0011)', () => {
     apply(
       { effect: (fn: () => () => void) => { cleanups2.push(fn()) } } as unknown as Context,
       {
-        bindings: [{ participantId: LEAD_P, client: lead.client, providerInstanceId: DSH_PID }],
+        testBindings: [{ participantId: LEAD_P, client: lead.client, providerInstanceId: DSH_PID }],
         awaitOutboxReady: () => readyPromise2,
       },
     )

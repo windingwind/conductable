@@ -1,6 +1,6 @@
-import type { BoundClientV1 } from '@conductable/api-v1/access'
-import type { DecisionEventV1 } from '@conductable/api-v1/coordination'
-import type { ParticipantId } from '@conductable/api-v1/organization'
+import { ACCESS_SERVICE_KEY, type BoundClientV1 } from '@conductable/api-v1/access'
+import { COORDINATION_SERVICE_KEY, type DecisionEventV1 } from '@conductable/api-v1/coordination'
+import type { ParticipantId, ScopeId } from '@conductable/api-v1/organization'
 import {
   RECOVERY_GATE_SERVICE_KEY,
   RESTART_RECOVERY_STAGES,
@@ -12,7 +12,13 @@ import {
 } from '@conductable/api-v1/session'
 import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
-import { apply, inject, name } from './index.js'
+import {
+  CONDUCTOR_STATUS_SERVICE_KEY,
+  REQUIRED_PRODUCTION_SERVICES,
+  apply,
+  name,
+  type ConductorStatusHandle,
+} from './index.js'
 
 const REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry'
 const DSH_PID = 'provider-dsh:local' as ProviderInstanceId
@@ -177,8 +183,12 @@ function createFakeCtx(
 ) {
   const cleanups: Array<() => void> = []
   const warnings: string[] = []
+  const provided = new Map<string, unknown>()
   const ctx = {
-    get: (key: string) => services.get(key),
+    get: (key: string) => services.get(key) ?? provided.get(key),
+    provide: (key: string, value: unknown) => {
+      provided.set(key, value)
+    },
     effect: (fn: () => () => void) => {
       cleanups.push(fn())
     },
@@ -192,6 +202,7 @@ function createFakeCtx(
   return {
     ctx,
     warnings,
+    getStatus: () => (provided.get(CONDUCTOR_STATUS_SERVICE_KEY) as ConductorStatusHandle | undefined)?.getStatus(),
     dispose: () => {
       for (const c of cleanups) c()
     },
@@ -199,15 +210,30 @@ function createFakeCtx(
 }
 
 async function flushMicrotasks(): Promise<void> {
-  await Promise.resolve()
-  await Promise.resolve()
-  await Promise.resolve()
+  for (let i = 0; i < 8; i += 1) {
+    await Promise.resolve()
+  }
 }
 
 describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
-  it('declares optional Cordis injections for RECOVERY_GATE_SERVICE_KEY and the reporter registry', () => {
-    expect(inject[RECOVERY_GATE_SERVICE_KEY]).toEqual({ required: false })
-    expect(inject[REPORTER_REGISTRY_KEY]).toEqual({ required: false })
+  it('declares reactive ctx.inject dependencies for ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, and RECOVERY_GATE_SERVICE_KEY', () => {
+    expect(REQUIRED_PRODUCTION_SERVICES).toEqual([
+      ACCESS_SERVICE_KEY,
+      COORDINATION_SERVICE_KEY,
+      RECOVERY_GATE_SERVICE_KEY,
+    ])
+    const injectedDeps: Array<readonly string[]> = []
+    const fakeCtx = {
+      get: () => undefined,
+      provide: () => {},
+      effect: () => {},
+      inject: (deps: readonly string[]) => {
+        injectedDeps.push([...deps])
+      },
+      logger: { warn: () => {} },
+    } as unknown as Context
+    apply(fakeCtx, { bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }] })
+    expect(injectedDeps).toEqual([[ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY, RECOVERY_GATE_SERVICE_KEY]])
   })
 
   it('registers Stage 6 owner, awaits outbox ready, then runs start(automation) -> runtime.start() -> complete(automation, ready)', async () => {
@@ -225,7 +251,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     )
 
     apply(ctx, {
-      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
     })
 
     // Registered synchronously during apply(), but automation stays inactive while outbox is pending.
@@ -261,7 +287,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     )
 
     apply(ctx, {
-      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
     })
 
     gate.releaseOutbox('failed')
@@ -279,7 +305,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     const { ctx, warnings, dispose } = createFakeCtx(new Map())
 
     apply(ctx, {
-      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
     })
     await flushMicrotasks()
 
@@ -297,7 +323,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     )
 
     apply(ctx, {
-      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
       awaitOutboxReady: () => Promise.resolve(),
     })
     gate.releaseOutbox('ready')
@@ -321,7 +347,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       ]),
     )
     apply(host1.ctx, {
-      bindings: [{ participantId: LEAD_P, client: c1, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client: c1, providerInstanceId: DSH_PID }],
     })
     await flushMicrotasks()
     expect(l1.size).toBe(1)
@@ -339,7 +365,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       ]),
     )
     apply(host2.ctx, {
-      bindings: [{ participantId: LEAD_P, client: c2, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client: c2, providerInstanceId: DSH_PID }],
     })
     await flushMicrotasks()
     expect(l2.size).toBe(0)
@@ -366,7 +392,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       )
 
       apply(ctx, {
-        bindings: [
+        testBindings: [
           { participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID },
           { participantId: 'p_conductor_dir' as ParticipantId, client: second.client, providerInstanceId: DSH_PID },
         ],
@@ -417,7 +443,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       )
 
       apply(ctx, {
-        bindings: [
+        testBindings: [
           { participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID },
           { participantId: 'p_conductor_mid' as ParticipantId, client: second.client, providerInstanceId: DSH_PID },
           { participantId: 'p_conductor_dir' as ParticipantId, client: third.client, providerInstanceId: DSH_PID },
@@ -466,7 +492,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       )
 
       apply(ctx, {
-        bindings: [{ participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID }],
+        testBindings: [{ participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID }],
       })
       gate.releaseOutbox('ready')
       await flushMicrotasks()
@@ -494,7 +520,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       ]),
     )
     apply(host1.ctx, {
-      bindings: [{ participantId: LEAD_P, client: c1, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client: c1, providerInstanceId: DSH_PID }],
     })
     host1.dispose()
     expect(gate1.waitAborted()).toBe(true)
@@ -513,7 +539,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
       ]),
     )
     apply(host2.ctx, {
-      bindings: [{ participantId: LEAD_P, client: c2, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client: c2, providerInstanceId: DSH_PID }],
     })
     gate2.disposeGate()
     await flushMicrotasks()
@@ -535,7 +561,7 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
 
     apply(ctx, {
       enabled: false,
-      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+      testBindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
     })
     gate.releaseOutbox('ready')
     await flushMicrotasks()
@@ -545,5 +571,55 @@ describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
     expect(warnings).toEqual([])
 
     dispose()
+  })
+
+  it('warns loudly and reports UNAVAILABLE status when zero bindings are configured or conductableAccessV1 is absent for serializable bindings', async () => {
+    // 1. Zero bindings with recovery gate present: warns loudly, status=unavailable(no_bindings_configured),
+    //    and still completes Stage 6 ready so host boot does not deadlock on personal installs.
+    const gate1 = createFakeGate()
+    const host1 = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate1.observer],
+        [REPORTER_REGISTRY_KEY, gate1.registry],
+      ]),
+    )
+    apply(host1.ctx, {})
+    gate1.releaseOutbox('ready')
+    await flushMicrotasks()
+    expect(host1.warnings.some(w => w.includes('zero bindings'))).toBe(true)
+    expect(host1.getStatus()).toMatchObject({
+      state: 'unavailable',
+      reason: 'no_bindings_configured',
+      bindingCount: 0,
+      activeBindingCount: 0,
+    })
+    expect(gate1.events).toEqual([
+      `register:${name}:automation`,
+      'start:automation',
+      'complete:automation:ready',
+    ])
+    host1.dispose()
+
+    // 2. Serializable bindings configured without conductableAccessV1: loud UNAVAILABLE log + status.
+    const gate2 = createFakeGate()
+    const host2 = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate2.observer],
+        [REPORTER_REGISTRY_KEY, gate2.registry],
+      ]),
+    )
+    apply(host2.ctx, {
+      bindings: [{ participantId: LEAD_P, providerInstanceId: DSH_PID, scopeId: 'personal' as ScopeId }],
+    })
+    await flushMicrotasks()
+    expect(host2.warnings.some(w => w.includes('UNAVAILABLE') && w.includes('conductableAccessV1'))).toBe(true)
+    expect(host2.getStatus()).toMatchObject({
+      state: 'unavailable',
+      reason: 'missing_access_service',
+      missingDependencies: [ACCESS_SERVICE_KEY, COORDINATION_SERVICE_KEY],
+      bindingCount: 1,
+      activeBindingCount: 0,
+    })
+    host2.dispose()
   })
 })

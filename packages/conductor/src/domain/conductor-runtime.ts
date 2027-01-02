@@ -55,6 +55,8 @@ export interface ConductorRuntimeOptions {
   readonly clock?: () => IsoTimestamp
   /** Optional warning logger for non-fatal wake/session errors. */
   readonly warn?: (message: string) => void
+  /** Optional callback invoked whenever the number of live subscribed bindings changes (e.g. on invalidation). */
+  readonly onActiveBindingsChanged?: (activeCount: number) => void
 }
 
 /** Runtime handle returned by `createConductorRuntime`. */
@@ -65,6 +67,8 @@ export interface ConductorRuntimeHandle {
   setEnabled(enabled: boolean): void
   /** Returns true when conductor automation is currently enabled and started. */
   isActive(): boolean
+  /** Returns the number of bindings currently holding live Decision subscriptions. */
+  getActiveBindingCount(): number
   /** Resolves when all currently queued event handlers have finished (for deterministic tests). */
   whenIdle(): Promise<void>
   /** Unsubscribes all listeners and releases runtime handles cleanly. */
@@ -104,12 +108,14 @@ class ConductorRuntime {
   private readonly bindings: readonly ConductorBindingConfig[]
   private readonly clock: () => IsoTimestamp
   private readonly warn: (msg: string) => void
+  private readonly onActiveBindingsChanged: ((activeCount: number) => void) | undefined
   private readonly confirmedEndpoints = new Map<ParticipantId, { readonly sessionRef: SessionRef; readonly endpointRef: EndpointRef }>()
   private readonly inFlightSessions = new Map<
     ParticipantId,
     { readonly generation: number; promise: Promise<EndpointRef | undefined> }
   >()
   private readonly pendingWork = new Set<Promise<void>>()
+  private readonly activeBindingIds = new Set<ParticipantId>()
   private disposers: Disposer[] = []
   private subscriptionGeneration = 0
   private started = false
@@ -121,6 +127,7 @@ class ConductorRuntime {
     this.enabled = options.enabled ?? true
     this.clock = options.clock ?? (() => new Date().toISOString() as IsoTimestamp)
     this.warn = options.warn ?? (() => {})
+    this.onActiveBindingsChanged = options.onActiveBindingsChanged
   }
 
   start(): void {
@@ -142,6 +149,10 @@ class ConductorRuntime {
 
   isActive(): boolean {
     return !this.disposed && this.started && this.enabled
+  }
+
+  getActiveBindingCount(): number {
+    return this.activeBindingIds.size
   }
 
   async whenIdle(): Promise<void> {
@@ -178,8 +189,16 @@ class ConductorRuntime {
         const unsubInv = binding.client.onInvalidated(() => {
           unsub()
           this.confirmedEndpoints.delete(binding.participantId)
+          if (this.activeBindingIds.delete(binding.participantId)) {
+            try {
+              this.onActiveBindingsChanged?.(this.activeBindingIds.size)
+            } catch {
+              // Isolate status-observer errors during invalidation.
+            }
+          }
         })
         this.disposers.push(unsubInv)
+        this.activeBindingIds.add(binding.participantId)
       }
     } catch (err) {
       this.unsubscribeAll()
@@ -190,6 +209,7 @@ class ConductorRuntime {
   private unsubscribeAll(): void {
     this.subscriptionGeneration += 1
     this.inFlightSessions.clear()
+    this.activeBindingIds.clear()
     const current = this.disposers
     this.disposers = []
     for (const dispose of current) {
@@ -382,6 +402,7 @@ export function createConductorRuntime(options: ConductorRuntimeOptions): Conduc
     start: () => runtime.start(),
     setEnabled: enabled => runtime.setEnabled(enabled),
     isActive: () => runtime.isActive(),
+    getActiveBindingCount: () => runtime.getActiveBindingCount(),
     whenIdle: () => runtime.whenIdle(),
     dispose: () => runtime.dispose(),
   }
