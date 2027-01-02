@@ -234,6 +234,36 @@ export function resolveComp01Status(opts) {
 }
 
 /**
+ * Computes the honest aggregate COMP-01 frozen-RC manifest status (ADR-0009, A-L6-03).
+ *
+ * - Never returns `'PASS'` while `baseline.examplesRunnableInBaseline` is `false` or omitted.
+ * - Throws if a caller attempts to assert `frozenExamplesRunnableVerified: true` against a
+ *   baseline where `examplesRunnableInBaseline !== true`.
+ *
+ * @param {{
+ *   baseline: { isRealFrozenRc: boolean, examplesRunnableInBaseline?: boolean },
+ *   usedRetainedFrozenArtifacts: boolean,
+ *   frozenExamplesRunnableVerified: boolean,
+ * }} opts
+ * @returns {'PASS' | 'NOT_VERIFIED'}
+ */
+export function resolveComp01AggregateStatus(opts) {
+  const consumerStatus = resolveComp01Status(opts)
+  if (opts.baseline.examplesRunnableInBaseline !== true) {
+    if (opts.frozenExamplesRunnableVerified) {
+      throw new Error(
+        'COMP-01 cannot claim frozenExamplesRunnableVerified=true while examplesRunnableInBaseline is false (A-L6-03)',
+      )
+    }
+    return 'NOT_VERIFIED'
+  }
+  if (consumerStatus !== 'PASS' || !opts.frozenExamplesRunnableVerified) {
+    return 'NOT_VERIFIED'
+  }
+  return 'PASS'
+}
+
+/**
  * Resolves `gitRef` to a full 40-character commit SHA inside `repoRoot`.
  * @param {string} repoRoot
  * @param {string} gitRef

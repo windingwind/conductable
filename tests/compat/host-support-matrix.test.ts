@@ -1,5 +1,6 @@
 /**
- * R08 Compatibility Gate — Host Support Matrix.
+ * R08 Compatibility Gate — Host Support Matrix (`COMP-01`, spec p.36).
+ * Emits evidence manifest `artifacts/evidence/COMP-01/` (renamed from `COMP-HOST` to match spec row `COMP-01`).
  *
  * Verifies:
  * 1. Pinned DSH Desktop & CLI versions, `@deepseek-ai/cordis` declared + installed version/peer
@@ -65,7 +66,7 @@ afterAll(() => {
   const status = hostMatrixPassed === HOST_MATRIX_EXPECTED ? 'PASS' : 'FAIL'
   emitCompatEvidence({
     requirement: 'R07',
-    test: 'COMP-HOST',
+    test: 'COMP-01',
     status,
     command: 'corepack pnpm test:compat',
     expected: {
