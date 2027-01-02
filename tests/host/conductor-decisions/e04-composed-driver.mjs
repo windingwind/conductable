@@ -24,6 +24,10 @@ import {
   openMessagingDb,
 } from '../../../packages/messaging/lib/index.js'
 import {
+  createClaudeDecisionBridge,
+  deterministicClaudeApplyRequestId,
+} from '../../../packages/provider-claude/lib/index.js'
+import {
   createCodexDecisionBridge,
   deterministicCodexApplyRequestId,
 } from '../../../packages/provider-codex/lib/index.js'
@@ -33,6 +37,8 @@ import {
 } from '../../../packages/provider-dsh/lib/index.js'
 import {
   assertApplyCallMatches,
+  CLAUDE_WORKER_PID,
+  CLAUDE_WORKER_SESSION,
   CODEX_PID,
   CODEX_SESSION,
   createFakeChannelTransport,
@@ -150,11 +156,13 @@ async function runE04(access, dshHome, tracePath) {
     })()
   })
 
-  // Record every single resolveRequest call for both Codex and DSH bridges.
+  // Record every single resolveRequest call for Codex, DSH, and Claude bridges.
   const codexListeners = new Set()
   const dshListeners = new Set()
+  const claudeListeners = new Set()
   const resolveCalls = []
   const dshResolveCalls = []
+  const claudeResolveCalls = []
   const makeApplyResolver = (sink) => (decision) => {
     const approverId = decision.decidedBy
     const bound = approverId ? approverBoundByParticipant.get(approverId) : undefined
@@ -205,6 +213,21 @@ async function runE04(access, dshHome, tracePath) {
     defaultExpiresAt: () => EXP,
     resolveDomain: (pending) => pending.detail?.['domain'],
     resolveApproverApplyPort: makeApplyResolver(dshResolveCalls),
+    now: () => T0,
+  })
+  const claudeBridge = createClaudeDecisionBridge({
+    providerInstanceId: CLAUDE_WORKER_PID,
+    scopeId: SCOPE,
+    coordination: workerCoord,
+    session: {
+      subscribe: (listener) => {
+        claudeListeners.add(listener)
+        return () => { claudeListeners.delete(listener) }
+      },
+    },
+    defaultExpiresAt: () => EXP,
+    resolveDomain: (pending) => pending.detail?.['domain'],
+    resolveApproverApplyPort: makeApplyResolver(claudeResolveCalls),
     now: () => T0,
   })
 
@@ -540,12 +563,89 @@ async function runE04(access, dshHome, tracePath) {
       throw new Error(`expected dshApply=applied|replayed, got ${JSON.stringify(dshApply)}`)
     }
 
-    // Exact-once + full payload assertions across both Codex (3 calls) and DSH (1 call) bridges.
+    // 5. Claude native approval (#171): p_lead -> p_director -> p_human_fin (Discord), exact-once via Claude bridge.
+    const dClaude = unwrapOk(
+      await claudeBridge.requestDecisionForPending({
+        nativeRequestId: 'nr-claude-fin',
+        sessionRef: CLAUDE_WORKER_SESSION,
+        kind: 'approval',
+        actionDigest: 'sha256:claude-fin',
+        generation: 1,
+        openedAt: T0,
+        expiresAt: EXP,
+        detail: { domain: 'billing' },
+      }),
+      'claude open billing',
+    )
+    await conductor.whenIdle()
+    const wakeClaudeLead = parseAndAssertWake(
+      unwrapOk(await leadBound.messaging.query('inbox', { scopeId: SCOPE }), 'lead inbox claude').items,
+      { to: 'p_lead', decisionId: dClaude.id, stage: 0, revision: 0, actionDigest: 'sha256:claude-fin' },
+    )
+    const escClaude1 = unwrapOk(
+      await leadCoord.command('escalateDecision', {
+        requestId: 'e04-claude-esc-1',
+        decisionId: wakeClaudeLead.decisionId,
+        revision: wakeClaudeLead.revision,
+        reason: 'escalate claude billing to director',
+      }),
+      'escalate claude -> director',
+    ).decision
+    if (escClaude1.id !== dClaude.id) throw new Error('DecisionId changed on Claude stage 0 -> 1 escalation')
+    await conductor.whenIdle()
+
+    const wakeClaudeDir = parseAndAssertWake(
+      unwrapOk(await dirBound.messaging.query('inbox', { scopeId: SCOPE }), 'dir inbox claude').items,
+      { to: 'p_director', decisionId: dClaude.id, stage: 1, revision: 1, actionDigest: 'sha256:claude-fin' },
+    )
+    const escClaude2 = unwrapOk(
+      await dirCoord.command('escalateDecision', {
+        requestId: 'e04-claude-esc-2',
+        decisionId: wakeClaudeDir.decisionId,
+        revision: wakeClaudeDir.revision,
+        reason: 'escalate claude billing to finance human',
+      }),
+      'escalate claude -> human',
+    ).decision
+    if (escClaude2.id !== dClaude.id) throw new Error('DecisionId changed on Claude stage 1 -> 2 escalation')
+
+    const dcClaudeDelivery = await dc.waitForDelivery(
+      (addr, out) =>
+        addr.accountId === '400001' &&
+        out.members.some((m) => m.message.content[0]?.text?.includes(`decisionId=${dClaude.id}`)),
+    )
+    const dcClaudeTuple = parseDeliveredDecisionTuple(dcClaudeDelivery, {
+      accountId: '400001',
+      to: 'p_human_fin',
+      decisionId: dClaude.id,
+      stage: 2,
+      revision: 2,
+      actionDigest: 'sha256:claude-fin',
+    })
+    const claudeApproved = unwrapOk(
+      await finCoord2.command('respondDecision', {
+        requestId: 'e04-claude-fin-approve',
+        decisionId: dcClaudeTuple.decisionId,
+        revision: dcClaudeTuple.revision,
+        expectedActionDigest: dcClaudeTuple.actionDigest,
+        decision: { action: 'approve' },
+      }),
+      'approve claude billing',
+    ).decision
+    const claudeApply = unwrapOk(await claudeBridge.applyDecision(claudeApproved), 'claude apply billing')
+    if (claudeApply.kind !== 'applied' && claudeApply.kind !== 'replayed') {
+      throw new Error(`expected claudeApply=applied|replayed, got ${JSON.stringify(claudeApply)}`)
+    }
+
+    // Exact-once + full payload assertions across Codex (3), DSH (1), and Claude (1) bridges.
     if (resolveCalls.length !== 3) {
       throw new Error(`expected exactly 3 Codex resolveRequest calls total, got ${JSON.stringify(resolveCalls)}`)
     }
     if (dshResolveCalls.length !== 1) {
       throw new Error(`expected exactly 1 DSH resolveRequest call total, got ${JSON.stringify(dshResolveCalls)}`)
+    }
+    if (claudeResolveCalls.length !== 1) {
+      throw new Error(`expected exactly 1 Claude resolveRequest call total, got ${JSON.stringify(claudeResolveCalls)}`)
     }
     assertApplyCallMatches(resolveCalls[0], {
       sessionId: CODEX_SESSION.id,
@@ -579,6 +679,14 @@ async function runE04(access, dshHome, tracePath) {
       requestId: deterministicDshApplyRequestId(dDsh.id, dshApproved.revision),
       action: 'approve',
     })
+    assertApplyCallMatches(claudeResolveCalls[0], {
+      sessionId: CLAUDE_WORKER_SESSION.id,
+      nativeRequestId: 'nr-claude-fin',
+      actionDigest: 'sha256:claude-fin',
+      generation: 1,
+      requestId: deterministicClaudeApplyRequestId(dClaude.id, claudeApproved.revision),
+      action: 'approve',
+    })
 
     emit(tracePath, 'e04/pass', {
       dec01: { nestedConductorLevels: 2, lowLevelHandledByInnerConductor: true, serialEscalationPreservedDecisionId: true },
@@ -586,7 +694,14 @@ async function runE04(access, dshHome, tracePath) {
       dec03: {
         codexBridgeAppliedExactlyOnce: true,
         dshBridgeAppliedExactlyOnce: true,
-        exactOnceCounts: { 'nr-codex-low': 1, 'nr-codex-sec': 1, 'nr-codex-fin': 1, 'nr-dsh-sec': 1 },
+        claudeBridgeAppliedExactlyOnce: true,
+        exactOnceCounts: {
+          'nr-codex-low': 1,
+          'nr-codex-sec': 1,
+          'nr-codex-fin': 1,
+          'nr-dsh-sec': 1,
+          'nr-claude-fin': 1,
+        },
       },
       e04: {
         securityHumanAccountId: tgDelivery.address.accountId,
@@ -599,6 +714,7 @@ async function runE04(access, dshHome, tracePath) {
     conductor.dispose()
     codexBridge.dispose()
     dshBridge.dispose()
+    claudeBridge.dispose()
     disposeHumanNotifier()
     coordRuntime.dispose()
     decService.dispose()
