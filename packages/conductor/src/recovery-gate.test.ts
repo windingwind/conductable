@@ -1,0 +1,435 @@
+import type { BoundClientV1 } from '@conductable/api-v1/access'
+import type { DecisionEventV1 } from '@conductable/api-v1/coordination'
+import type { ParticipantId } from '@conductable/api-v1/organization'
+import {
+  RECOVERY_GATE_SERVICE_KEY,
+  RESTART_RECOVERY_STAGES,
+  type ProviderInstanceId,
+  type RecoveryGateObserverV1,
+  type RecoveryStageRecordV1,
+  type RecoveryStageStatusV1,
+  type RestartRecoveryStageV1,
+} from '@conductable/api-v1/session'
+import type { Context } from '@deepseek-ai/cordis'
+import { describe, expect, it } from 'vitest'
+import { apply, inject, name } from './index.js'
+
+const REPORTER_REGISTRY_KEY = '__conductableRecoveryGateReporterRegistry'
+const DSH_PID = 'provider-dsh:local' as ProviderInstanceId
+const LEAD_P = 'p_conductor_lead' as ParticipantId
+
+function makeSubscribingClient(options?: {
+  readonly throwOnSubscribe?: Error
+  readonly onSubscribe?: () => void
+}) {
+  const listeners = new Set<(ev: DecisionEventV1) => void>()
+  const client = {
+    check: () => ({ ok: true, value: undefined }),
+    onInvalidated: () => () => {},
+    coordination: {
+      subscribeDecisions: (
+        _filter: unknown,
+        cb: (ev: DecisionEventV1) => void,
+      ): (() => void) => {
+        if (options?.throwOnSubscribe) throw options.throwOnSubscribe
+        options?.onSubscribe?.()
+        listeners.add(cb)
+        return () => {
+          listeners.delete(cb)
+        }
+      },
+    },
+  } as unknown as BoundClientV1
+  return { client, listeners }
+}
+
+interface FakeGateController {
+  readonly observer: RecoveryGateObserverV1
+  readonly registry: {
+    registerOwner(
+      ownerId: string,
+      stages: readonly RestartRecoveryStageV1[],
+    ): {
+      start(stage: RestartRecoveryStageV1, detail?: Readonly<Record<string, unknown>>): void
+      complete(
+        stage: RestartRecoveryStageV1,
+        outcome: 'ready' | 'degraded' | 'failed',
+        detail?: Readonly<Record<string, unknown>>,
+      ): void
+    }
+  }
+  readonly events: string[]
+  readonly registeredOwners: Array<{ readonly ownerId: string; readonly stages: readonly RestartRecoveryStageV1[] }>
+  readonly waitAborted: () => boolean
+  setStageStatus(stage: RestartRecoveryStageV1, status: RecoveryStageStatusV1): void
+  releaseOutbox(status: 'ready' | 'failed'): void
+  disposeGate(): void
+}
+
+function createFakeGate(): FakeGateController {
+  const statuses = new Map<RestartRecoveryStageV1, RecoveryStageStatusV1>(
+    RESTART_RECOVERY_STAGES.map(s => [s, 'pending']),
+  )
+  const events: string[] = []
+  const registeredOwners: Array<{ readonly ownerId: string; readonly stages: readonly RestartRecoveryStageV1[] }> = []
+  let outboxResolve: ((rec: RecoveryStageRecordV1) => void) | undefined
+  let outboxReject: ((err: unknown) => void) | undefined
+  let aborted = false
+  let seq = 0
+
+  const makeRecord = (stage: RestartRecoveryStageV1, status: RecoveryStageStatusV1): RecoveryStageRecordV1 => ({
+    stage,
+    status,
+    startSeq: status === 'pending' ? null : ++seq,
+    completeSeq: status === 'pending' || status === 'running' ? null : ++seq,
+    startedAt: status === 'pending' ? null : ('2027-01-01T00:00:00.000Z' as RecoveryStageRecordV1['startedAt']),
+    completedAt:
+      status === 'pending' || status === 'running'
+        ? null
+        : ('2027-01-01T00:00:00.000Z' as RecoveryStageRecordV1['completedAt']),
+  })
+
+  const observer: RecoveryGateObserverV1 = {
+    snapshot: () => ({
+      stages: RESTART_RECOVERY_STAGES.map(stage => makeRecord(stage, statuses.get(stage) ?? 'pending')),
+      transitions: [],
+    }),
+    waitFor: (stage, options) => {
+      const current = statuses.get(stage) ?? 'pending'
+      if (current === 'ready' || current === 'degraded' || current === 'failed') {
+        return Promise.resolve(makeRecord(stage, current))
+      }
+      if (options?.signal?.aborted) {
+        aborted = true
+        return Promise.reject({ code: 'UNAVAILABLE', message: 'aborted' })
+      }
+      return new Promise<RecoveryStageRecordV1>((resolve, reject) => {
+        const onAbort = () => {
+          aborted = true
+          reject({ code: 'UNAVAILABLE', message: 'aborted' })
+        }
+        options?.signal?.addEventListener('abort', onAbort, { once: true })
+        outboxResolve = rec => {
+          options?.signal?.removeEventListener('abort', onAbort)
+          resolve(rec)
+        }
+        outboxReject = err => {
+          options?.signal?.removeEventListener('abort', onAbort)
+          reject(err)
+        }
+      })
+    },
+    subscribe: () => () => {},
+  }
+
+  const registry = {
+    registerOwner(ownerId: string, stages: readonly RestartRecoveryStageV1[]) {
+      for (const stage of stages) {
+        const s = statuses.get(stage)
+        if (s === 'ready' || s === 'degraded' || s === 'failed') {
+          throw { code: 'CONFLICT', message: `stage ${stage} already terminal` }
+        }
+      }
+      registeredOwners.push({ ownerId, stages: [...stages] })
+      events.push(`register:${ownerId}:${stages.join(',')}`)
+      return {
+        start(stage: RestartRecoveryStageV1) {
+          statuses.set(stage, 'running')
+          events.push(`start:${stage}`)
+        },
+        complete(stage: RestartRecoveryStageV1, outcome: 'ready' | 'degraded' | 'failed') {
+          statuses.set(stage, outcome)
+          events.push(`complete:${stage}:${outcome}`)
+        },
+      }
+    },
+  }
+
+  return {
+    observer,
+    registry,
+    events,
+    registeredOwners,
+    waitAborted: () => aborted,
+    setStageStatus: (stage, status) => {
+      statuses.set(stage, status)
+    },
+    releaseOutbox: status => {
+      statuses.set('outbox', status)
+      outboxResolve?.(makeRecord('outbox', status))
+    },
+    disposeGate: () => {
+      outboxReject?.({ code: 'UNAVAILABLE', message: 'Recovery gate disposed' })
+    },
+  }
+}
+
+function createFakeCtx(services: ReadonlyMap<string, unknown>) {
+  const cleanups: Array<() => void> = []
+  const warnings: string[] = []
+  const ctx = {
+    get: (key: string) => services.get(key),
+    effect: (fn: () => () => void) => {
+      cleanups.push(fn())
+    },
+    logger: {
+      warn: (msg: string) => {
+        warnings.push(msg)
+      },
+    },
+  } as unknown as Context
+  return {
+    ctx,
+    warnings,
+    dispose: () => {
+      for (const c of cleanups) c()
+    },
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+describe('@conductable/conductor Stage 6 recovery gate (ADR-0012)', () => {
+  it('declares optional Cordis injections for RECOVERY_GATE_SERVICE_KEY and the reporter registry', () => {
+    expect(inject[RECOVERY_GATE_SERVICE_KEY]).toEqual({ required: false })
+    expect(inject[REPORTER_REGISTRY_KEY]).toEqual({ required: false })
+  })
+
+  it('registers Stage 6 owner, awaits outbox ready, then runs start(automation) -> runtime.start() -> complete(automation, ready)', async () => {
+    const gate = createFakeGate()
+    const { client, listeners } = makeSubscribingClient({
+      onSubscribe: () => {
+        gate.events.push('runtime:start')
+      },
+    })
+    const { ctx, warnings, dispose } = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+        [REPORTER_REGISTRY_KEY, gate.registry],
+      ]),
+    )
+
+    apply(ctx, {
+      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+    })
+
+    // Registered synchronously during apply(), but automation stays inactive while outbox is pending.
+    expect(gate.registeredOwners).toEqual([{ ownerId: name, stages: ['automation'] }])
+    expect(listeners.size).toBe(0)
+    expect(gate.events).toEqual([`register:${name}:automation`])
+
+    // Release Stage 5 ('outbox') as ready.
+    gate.releaseOutbox('ready')
+    await flushMicrotasks()
+
+    expect(listeners.size).toBe(1)
+    expect(gate.events).toEqual([
+      `register:${name}:automation`,
+      'start:automation',
+      'runtime:start',
+      'complete:automation:ready',
+    ])
+    expect(warnings).toEqual([])
+
+    dispose()
+    expect(listeners.size).toBe(0)
+  })
+
+  it('fails closed when Stage 5 (outbox) completes failed', async () => {
+    const gate = createFakeGate()
+    const { client, listeners } = makeSubscribingClient()
+    const { ctx, warnings, dispose } = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+        [REPORTER_REGISTRY_KEY, gate.registry],
+      ]),
+    )
+
+    apply(ctx, {
+      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+    })
+
+    gate.releaseOutbox('failed')
+    await flushMicrotasks()
+
+    expect(listeners.size).toBe(0)
+    expect(gate.events).toEqual([`register:${name}:automation`])
+    expect(warnings.some(w => w.includes('failed closed'))).toBe(true)
+
+    dispose()
+  })
+
+  it('fails closed when conductableRecoveryGateV1 is absent without awaitOutboxReady', async () => {
+    const { client, listeners } = makeSubscribingClient()
+    const { ctx, warnings, dispose } = createFakeCtx(new Map())
+
+    apply(ctx, {
+      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+    })
+    await flushMicrotasks()
+
+    expect(listeners.size).toBe(0)
+    expect(warnings.some(w => w.includes('conductableRecoveryGateV1 is absent'))).toBe(true)
+
+    dispose()
+  })
+
+  it('fails closed when conductableRecoveryGateV1 is present without reporter registry (even if awaitOutboxReady is passed)', async () => {
+    const gate = createFakeGate()
+    const { client, listeners } = makeSubscribingClient()
+    const { ctx, warnings, dispose } = createFakeCtx(
+      new Map<string, unknown>([[RECOVERY_GATE_SERVICE_KEY, gate.observer]]),
+    )
+
+    apply(ctx, {
+      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+      awaitOutboxReady: () => Promise.resolve(),
+    })
+    gate.releaseOutbox('ready')
+    await flushMicrotasks()
+
+    expect(listeners.size).toBe(0)
+    expect(warnings.some(w => w.includes('failed closed'))).toBe(true)
+
+    dispose()
+  })
+
+  it('supports hot-reload when both outbox and automation are already ready, and fails closed if automation or outbox is already failed', async () => {
+    const readyGate = createFakeGate()
+    readyGate.setStageStatus('outbox', 'ready')
+    readyGate.setStageStatus('automation', 'ready')
+    const { client: c1, listeners: l1 } = makeSubscribingClient()
+    const host1 = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, readyGate.observer],
+        [REPORTER_REGISTRY_KEY, readyGate.registry],
+      ]),
+    )
+    apply(host1.ctx, {
+      bindings: [{ participantId: LEAD_P, client: c1, providerInstanceId: DSH_PID }],
+    })
+    await flushMicrotasks()
+    expect(l1.size).toBe(1)
+    expect(readyGate.registeredOwners).toEqual([])
+    expect(host1.warnings).toEqual([])
+    host1.dispose()
+
+    const failedGate = createFakeGate()
+    failedGate.setStageStatus('outbox', 'failed')
+    const { client: c2, listeners: l2 } = makeSubscribingClient()
+    const host2 = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, failedGate.observer],
+        [REPORTER_REGISTRY_KEY, failedGate.registry],
+      ]),
+    )
+    apply(host2.ctx, {
+      bindings: [{ participantId: LEAD_P, client: c2, providerInstanceId: DSH_PID }],
+    })
+    await flushMicrotasks()
+    expect(l2.size).toBe(0)
+    expect(host2.warnings.some(w => w.includes('failed closed'))).toBe(true)
+    host2.dispose()
+  })
+
+  it('reports complete(automation, failed) and cleans up partial subscriptions if runtime.start() throws after Stage 6 starts', async () => {
+    const gate = createFakeGate()
+    const first = makeSubscribingClient()
+    const second = makeSubscribingClient({
+      throwOnSubscribe: new Error('subscribe boom'),
+    })
+    const { ctx, warnings, dispose } = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+        [REPORTER_REGISTRY_KEY, gate.registry],
+      ]),
+    )
+
+    apply(ctx, {
+      bindings: [
+        { participantId: LEAD_P, client: first.client, providerInstanceId: DSH_PID },
+        { participantId: 'p_conductor_dir' as ParticipantId, client: second.client, providerInstanceId: DSH_PID },
+      ],
+    })
+    gate.releaseOutbox('ready')
+    await flushMicrotasks()
+
+    expect(first.listeners.size).toBe(0)
+    expect(second.listeners.size).toBe(0)
+    expect(gate.events).toEqual([
+      `register:${name}:automation`,
+      'start:automation',
+      'complete:automation:failed',
+    ])
+    expect(warnings.some(w => w.includes('Stage 6 startup gate aborted'))).toBe(true)
+
+    dispose()
+  })
+
+  it('cancels cleanly on dispose before Stage 5 completes and on external gate disposal', async () => {
+    const gate1 = createFakeGate()
+    const { client: c1, listeners: l1 } = makeSubscribingClient()
+    const host1 = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate1.observer],
+        [REPORTER_REGISTRY_KEY, gate1.registry],
+      ]),
+    )
+    apply(host1.ctx, {
+      bindings: [{ participantId: LEAD_P, client: c1, providerInstanceId: DSH_PID }],
+    })
+    host1.dispose()
+    expect(gate1.waitAborted()).toBe(true)
+    gate1.releaseOutbox('ready')
+    await flushMicrotasks()
+    expect(l1.size).toBe(0)
+    expect(gate1.events).toEqual([`register:${name}:automation`])
+    expect(host1.warnings).toEqual([])
+
+    const gate2 = createFakeGate()
+    const { client: c2, listeners: l2 } = makeSubscribingClient()
+    const host2 = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate2.observer],
+        [REPORTER_REGISTRY_KEY, gate2.registry],
+      ]),
+    )
+    apply(host2.ctx, {
+      bindings: [{ participantId: LEAD_P, client: c2, providerInstanceId: DSH_PID }],
+    })
+    gate2.disposeGate()
+    await flushMicrotasks()
+    expect(l2.size).toBe(0)
+    expect(gate2.events).toEqual([`register:${name}:automation`])
+    expect(host2.warnings).toEqual([])
+    host2.dispose()
+  })
+
+  it('does not register or start when enabled is false', async () => {
+    const gate = createFakeGate()
+    const { client, listeners } = makeSubscribingClient()
+    const { ctx, warnings, dispose } = createFakeCtx(
+      new Map<string, unknown>([
+        [RECOVERY_GATE_SERVICE_KEY, gate.observer],
+        [REPORTER_REGISTRY_KEY, gate.registry],
+      ]),
+    )
+
+    apply(ctx, {
+      enabled: false,
+      bindings: [{ participantId: LEAD_P, client, providerInstanceId: DSH_PID }],
+    })
+    gate.releaseOutbox('ready')
+    await flushMicrotasks()
+
+    expect(gate.registeredOwners).toEqual([])
+    expect(listeners.size).toBe(0)
+    expect(warnings).toEqual([])
+
+    dispose()
+  })
+})
