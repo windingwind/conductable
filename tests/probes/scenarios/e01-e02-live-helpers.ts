@@ -146,23 +146,26 @@ export function preflightThreeHomesIsolated(
     reasons.push(`Ambient Claude override vars must be unset: ${ambientClaude.join(', ')}`)
   }
 
-  const dshRes = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_DSH_HOME', 'dsh', sourceEnv)
+  // Per owner decision D309, CONDUCTABLE_TEST_DSH_HOME is used strictly as a read-only
+  // `.credentials.yaml` source copied 0600 into a disposable artifacts/tmp/ host (never booted in-place).
+  const rawDshHome = sourceEnv['CONDUCTABLE_TEST_DSH_HOME']?.trim() ?? ''
+  const dshHome = rawDshHome.length > 0 ? resolve(rawDshHome) : null
   const codexRes = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CODEX_HOME', 'codex', sourceEnv)
   const claudeRes = resolveIsolatedHarnessHome('CONDUCTABLE_TEST_CLAUDE_HOME', 'claude', sourceEnv)
 
-  if (!dshRes.ok) reasons.push(dshRes.reason)
-  else if (!isReadableDirectory(dshRes.homeDir)) reasons.push(`Unreadable CONDUCTABLE_TEST_DSH_HOME`)
+  if (!dshHome) reasons.push('CONDUCTABLE_TEST_DSH_HOME is not set')
+  else if (!isReadableDirectory(dshHome)) reasons.push('Unreadable CONDUCTABLE_TEST_DSH_HOME')
   if (!codexRes.ok) reasons.push(codexRes.reason)
-  else if (!isReadableDirectory(codexRes.homeDir)) reasons.push(`Unreadable CONDUCTABLE_TEST_CODEX_HOME`)
+  else if (!isReadableDirectory(codexRes.homeDir)) reasons.push('Unreadable CONDUCTABLE_TEST_CODEX_HOME')
   if (!claudeRes.ok) reasons.push(claudeRes.reason)
-  else if (!isReadableDirectory(claudeRes.homeDir)) reasons.push(`Unreadable CONDUCTABLE_TEST_CLAUDE_HOME`)
+  else if (!isReadableDirectory(claudeRes.homeDir)) reasons.push('Unreadable CONDUCTABLE_TEST_CLAUDE_HOME')
 
-  if (reasons.length > 0 || !dshRes.ok || !codexRes.ok || !claudeRes.ok) {
+  if (reasons.length > 0 || !dshHome || !codexRes.ok || !claudeRes.ok) {
     return { ok: false, reasons, versions: { dsh: null, codex: null, claude: null } }
   }
 
   // Only after all three designated homes exist and are readable do we invoke isolated CLIs.
-  const dshCreds = join(dshRes.homeDir, '.credentials.yaml')
+  const dshCreds = join(dshHome, '.credentials.yaml')
   if (!existsSync(dshCreds) || readFileSync(dshCreds, 'utf8').trim().length === 0) {
     reasons.push('CONDUCTABLE_TEST_DSH_HOME lacks usable .credentials.yaml')
   }
@@ -208,7 +211,7 @@ export function preflightThreeHomesIsolated(
   if (reasons.length > 0) return { ok: false, reasons, versions }
   return {
     ok: true,
-    dshHome: dshRes.homeDir,
+    dshHome,
     codexHome: codexRes.homeDir,
     claudeHome: claudeRes.homeDir,
     versions,
