@@ -14,9 +14,12 @@ import type {
 } from '@conductable/api-v1/access'
 import {
   asRequestId,
+  conductableError,
   type ConductableErrorCode,
   type ResultV1,
+  type Revision,
 } from '@conductable/api-v1/common'
+import type { DecisionId } from '@conductable/api-v1/coordination'
 import type {
   DeliveryId,
   DeliveryReceiptV1,
@@ -120,6 +123,7 @@ export interface DiscordChannelRuntime {
   readonly ingressId: IngressId
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setAccess(access: AccessServiceV1 | undefined): void
   handleInboundEvent(event: DiscordInboundEvent, meta?: DiscordInboundMeta): Promise<DiscordInboundOutcome>
   getLastSequence(): number | undefined
   dispose(): void
@@ -127,6 +131,30 @@ export interface DiscordChannelRuntime {
 
 const GENERIC_AUTH_REFUSAL = 'Access denied.'
 const DEFAULT_MAX_TIMESTAMP_SKEW_SECONDS = 300
+
+function defaultDiscordDecisionCallback(
+  client: BoundClientV1,
+  input: DiscordDecisionCallbackInput,
+): Promise<ResultV1<unknown>> {
+  if (!client.coordination) {
+    return Promise.resolve({
+      ok: false,
+      error: conductableError('UNAVAILABLE', 'coordination service is not available'),
+    })
+  }
+  return client.coordination.command('respondDecision', {
+    requestId: asRequestId(input.requestId),
+    decisionId: input.decisionId as DecisionId,
+    revision: input.revision as Revision,
+    expectedActionDigest: input.actionDigest,
+    decision: {
+      action: input.action,
+      decisionId: input.decisionId,
+      ...(input.answer !== undefined ? { answer: input.answer } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    },
+  })
+}
 
 interface VerifiedDiscordWebhookInteraction {
   readonly interactionId: string
@@ -244,6 +272,8 @@ export function createDiscordChannelRuntime(
   const secretsToRedact = options.botTokenForRedaction ? [options.botTokenForRedaction] : []
   const scrub = (text: string) => redactDiscordSecrets(text, secretsToRedact)
   const inFlight = new Map<string, Promise<void>>()
+  let activeAccess: AccessServiceV1 | undefined = options.access
+  const decisionCallback = options.onDecisionCallback ?? defaultDiscordDecisionCallback
 
   const transport: EndpointTransportV1 = {
     id: 'discord',
@@ -499,7 +529,7 @@ export function createDiscordChannelRuntime(
       // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
       store.recordInboundPending(eventId, now, cursor)
 
-      if (!options.access) {
+      if (!activeAccess) {
         return {
           kind: 'rejected',
           code: 'UNAVAILABLE',
@@ -509,7 +539,7 @@ export function createDiscordChannelRuntime(
       }
 
       const assertion = assertions.mint(endpointRef)
-      const authRes = await options.access.authenticate({
+      const authRes = await activeAccess.authenticate({
         kind: 'channelIdentity',
         ingressId,
         assertion,
@@ -542,14 +572,6 @@ export function createDiscordChannelRuntime(
             message: 'malformed Discord component interaction payload',
           }
         }
-        if (!options.onDecisionCallback) {
-          return {
-            kind: 'rejected',
-            code: 'UNAVAILABLE',
-            externalNotice: 'Decision service is currently unavailable.',
-            message: 'coordination decision handler is not configured',
-          }
-        }
         if (
           scrub(parsed.decisionId) !== parsed.decisionId ||
           scrub(parsed.actionDigest) !== parsed.actionDigest
@@ -566,7 +588,7 @@ export function createDiscordChannelRuntime(
           ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
           ...(parsed.reason !== undefined ? { reason: scrub(parsed.reason) } : {}),
         }
-        const cbRes = await options.onDecisionCallback(client, safeCallback)
+        const cbRes = await decisionCallback(client, safeCallback)
         if (!cbRes.ok) {
           return {
             kind: 'rejected',
@@ -629,6 +651,9 @@ export function createDiscordChannelRuntime(
     ingressId,
     ingressVerifier,
     transport,
+    setAccess(next: AccessServiceV1 | undefined): void {
+      activeAccess = next
+    },
     handleInboundEvent,
     getLastSequence(): number | undefined {
       const val = store.getCursor('last_sequence')

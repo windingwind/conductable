@@ -17,7 +17,9 @@ import {
   conductableError,
   type ConductableErrorCode,
   type ResultV1,
+  type Revision,
 } from '@conductable/api-v1/common'
+import type { DecisionId } from '@conductable/api-v1/coordination'
 import type {
   DeliveryId,
   DeliveryReceiptV1,
@@ -121,12 +123,37 @@ export interface TelegramChannelRuntime {
   readonly ingressId: IngressId
   readonly ingressVerifier: IngressVerifierV1
   readonly transport: EndpointTransportV1
+  setAccess(access: AccessServiceV1 | undefined): void
   handleInboundUpdate(update: TelegramInboundUpdate, meta?: TelegramInboundMeta): Promise<TelegramInboundOutcome>
   getLastUpdateId(): number | undefined
   dispose(): void
 }
 
 const GENERIC_AUTH_REFUSAL = 'Access denied.'
+
+function defaultTelegramDecisionCallback(
+  client: BoundClientV1,
+  input: TelegramDecisionCallbackInput,
+): Promise<ResultV1<unknown>> {
+  if (!client.coordination) {
+    return Promise.resolve({
+      ok: false,
+      error: conductableError('UNAVAILABLE', 'coordination service is not available'),
+    })
+  }
+  return client.coordination.command('respondDecision', {
+    requestId: asRequestId(input.requestId),
+    decisionId: input.decisionId as DecisionId,
+    revision: input.revision as Revision,
+    expectedActionDigest: input.actionDigest,
+    decision: {
+      action: input.action,
+      decisionId: input.decisionId,
+      ...(input.answer !== undefined ? { answer: input.answer } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    },
+  })
+}
 
 function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8')
@@ -199,6 +226,8 @@ export function createTelegramChannelRuntime(
   ]
   const scrub = (text: string) => redactTelegramSecrets(text, secretsToRedact)
   const inFlight = new Map<string, Promise<void>>()
+  let activeAccess: AccessServiceV1 | undefined = options.access
+  const decisionCallback = options.onDecisionCallback ?? defaultTelegramDecisionCallback
 
   const transport: EndpointTransportV1 = {
     id: 'telegram',
@@ -391,7 +420,7 @@ export function createTelegramChannelRuntime(
       // or transient UNAVAILABLE auth failures never advance the resume cursor past this event.
       store.recordInboundPending(eventId, now, cursor)
 
-      if (!options.access) {
+      if (!activeAccess) {
         return {
           kind: 'rejected',
           code: 'UNAVAILABLE',
@@ -401,7 +430,7 @@ export function createTelegramChannelRuntime(
       }
 
       const assertion = assertions.mint(endpointRef)
-      const authRes = await options.access.authenticate({
+      const authRes = await activeAccess.authenticate({
         kind: 'channelIdentity',
         ingressId,
         assertion,
@@ -436,14 +465,6 @@ export function createTelegramChannelRuntime(
             message: 'malformed Telegram callback_query payload',
           }
         }
-        if (!options.onDecisionCallback) {
-          return {
-            kind: 'rejected',
-            code: 'UNAVAILABLE',
-            externalNotice: 'Decision service is currently unavailable.',
-            message: 'coordination decision handler is not configured',
-          }
-        }
         if (
           scrub(parsed.decisionId) !== parsed.decisionId ||
           scrub(parsed.actionDigest) !== parsed.actionDigest
@@ -461,7 +482,7 @@ export function createTelegramChannelRuntime(
           ...(parsed.answer !== undefined ? { answer: scrub(parsed.answer) } : {}),
           ...(parsed.reason !== undefined ? { reason: scrub(parsed.reason) } : {}),
         }
-        const cbRes = await options.onDecisionCallback(client, safeCallback)
+        const cbRes = await decisionCallback(client, safeCallback)
         if (!cbRes.ok) {
           if (cbRes.error.code !== 'UNAVAILABLE' && cbRes.error.code !== 'IN_DOUBT') {
             store.clearInboundPending(now, cursor)
@@ -528,6 +549,9 @@ export function createTelegramChannelRuntime(
     ingressId,
     ingressVerifier,
     transport,
+    setAccess(next: AccessServiceV1 | undefined): void {
+      activeAccess = next
+    },
     handleInboundUpdate,
     getLastUpdateId(): number | undefined {
       const val = store.getCursor('last_update_id')

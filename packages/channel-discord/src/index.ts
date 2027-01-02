@@ -32,6 +32,11 @@ import {
   parseDiscordEndpointRef,
   type ParsedDiscordEndpointRef,
 } from './endpoint-ref.js'
+import {
+  createDiscordPollingInboundSource,
+  type DiscordInboundSource,
+  type DiscordPollingInboundOptions,
+} from './inbound.js'
 import { redactDiscordSecrets } from './redact.js'
 import {
   createDiscordChannelRuntime,
@@ -68,15 +73,28 @@ export interface DiscordPluginConfig {
   readonly appId?: string
   readonly dbPath?: string
   readonly apiClient?: DiscordApiClient
+  readonly inboundSource?: DiscordInboundSource
   readonly botToken?: string
   readonly publicKeyHex?: string
+  readonly pollChannelIds?: readonly string[]
+  readonly dmRecipientIds?: readonly string[]
+  readonly pollIntervalMs?: number
   readonly ingressId?: IngressId
   readonly defaultTargetParticipantId?: ParticipantId
   readonly defaultScopeId?: ScopeId
+  readonly fetchImpl?: typeof fetch
   readonly onDecisionCallback?: (
     client: BoundClientV1,
     input: DiscordDecisionCallbackInput,
   ) => Promise<ResultV1<unknown>>
+  readonly onStatus?: (status: DiscordPluginStatus) => void
+}
+
+/** Loud availability status emitted by `@conductable/channel-discord` (D326 PI-01). */
+export interface DiscordPluginStatus {
+  readonly status: 'ACTIVE' | 'UNAVAILABLE'
+  readonly missingDependencies: readonly string[]
+  readonly inboundActive: boolean
 }
 
 export {
@@ -86,6 +104,7 @@ export {
   buildDiscordEndpointRef,
   createDiscordChannelRuntime,
   createDiscordHttpClient,
+  createDiscordPollingInboundSource,
   parseDiscordEndpointRef,
   redactDiscordSecrets,
   resolveDiscordDbPath,
@@ -99,7 +118,9 @@ export {
   type DiscordInboundEvent,
   type DiscordInboundMeta,
   type DiscordInboundOutcome,
+  type DiscordInboundSource,
   type DiscordOutboundCorrelationRow,
+  type DiscordPollingInboundOptions,
   type DiscordProfilePathContext,
   type DiscordSendMessageRequest,
   type DiscordSendMessageResult,
@@ -108,19 +129,20 @@ export {
   type ParsedDiscordEndpointRef,
 }
 
-/** Activate `@conductable/channel-discord`, registering ingress + transport and cleanup on dispose. */
+/** Activate `@conductable/channel-discord`, resolving services via `ctx.inject` with reload re-wiring. */
 export function apply(ctx: Context, config?: DiscordPluginConfig): void {
   const dbPath = resolveDiscordDbPath(ctx as unknown as DiscordProfilePathContext, config?.dbPath)
-  const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
-  const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
   const appId = config?.appId ?? '000000000000000000'
   const apiClient =
     config?.apiClient ??
     (config?.botToken
-      ? createDiscordHttpClient({ botToken: config.botToken })
+      ? createDiscordHttpClient({
+          botToken: config.botToken,
+          ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+        })
       : {
           async sendMessage() {
-            return { kind: 'error', status: 503, message: 'discord bot token not configured' }
+            return { kind: 'error' as const, status: 503, message: 'discord bot token not configured' }
           },
         })
 
@@ -128,7 +150,6 @@ export function apply(ctx: Context, config?: DiscordPluginConfig): void {
     appId,
     dbPath,
     apiClient,
-    ...(access ? { access } : {}),
     ...(config?.ingressId !== undefined ? { ingressId: config.ingressId } : {}),
     ...(config?.publicKeyHex !== undefined ? { publicKeyHex: config.publicKeyHex } : {}),
     ...(config?.botToken !== undefined ? { botTokenForRedaction: config.botToken } : {}),
@@ -139,22 +160,102 @@ export function apply(ctx: Context, config?: DiscordPluginConfig): void {
     ...(config?.onDecisionCallback !== undefined ? { onDecisionCallback: config.onDecisionCallback } : {}),
   })
 
-  const disposers: Disposer[] = []
-  try {
-    if (access) {
-      disposers.push(access.register('ingress', runtime.ingressVerifier))
+  let hasAccess = false
+  let hasMessaging = false
+  let inboundActive = false
+  const logWarn = (msg: string) => {
+    const logger = (ctx as unknown as { logger?: { warn?: (m: string) => void } }).logger
+    if (typeof logger?.warn === 'function') logger.warn(msg)
+    else console.warn(`[${name}] ${msg}`)
+  }
+  const emitStatus = () => {
+    const missing: string[] = []
+    if (!hasAccess) missing.push(ACCESS_SERVICE_KEY)
+    if (!hasMessaging) missing.push(MESSAGING_SERVICE_KEY)
+    if (!inboundActive) missing.push('botToken+pollChannelIds/dmRecipientIds/inboundSource')
+    const status: DiscordPluginStatus = {
+      status: missing.length === 0 ? 'ACTIVE' : 'UNAVAILABLE',
+      missingDependencies: missing,
+      inboundActive,
     }
-    if (messaging) {
-      disposers.push(messaging.register('endpoint', runtime.transport))
+    config?.onStatus?.(status)
+    if (status.status === 'UNAVAILABLE') {
+      logWarn(`UNAVAILABLE: missing dependency/config (${missing.join(', ')})`)
     }
-  } catch (err) {
-    for (const d of disposers.toReversed()) d()
-    runtime.dispose()
-    throw err
   }
 
+  const bindAccess = (access: AccessServiceV1, scopeCtx: Context) => {
+    runtime.setAccess(access)
+    const disposeIngress = access.register('ingress', runtime.ingressVerifier)
+    hasAccess = true
+    emitStatus()
+    scopeCtx.effect(() => () => {
+      disposeIngress()
+      runtime.setAccess(undefined)
+      hasAccess = false
+      emitStatus()
+    })
+  }
+  const bindMessaging = (messaging: MessagingRegistryV1, scopeCtx: Context) => {
+    const disposeTransport = messaging.register('endpoint', runtime.transport)
+    hasMessaging = true
+    emitStatus()
+    scopeCtx.effect(() => () => {
+      disposeTransport()
+      hasMessaging = false
+      emitStatus()
+    })
+  }
+
+  const fallbackDisposers: Disposer[] = []
+  if (typeof ctx.inject === 'function') {
+    ctx.inject([ACCESS_SERVICE_KEY], (subCtx) => {
+      bindAccess(subCtx.get(ACCESS_SERVICE_KEY) as AccessServiceV1, subCtx)
+    })
+    ctx.inject([MESSAGING_SERVICE_KEY], (subCtx) => {
+      bindMessaging(subCtx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1, subCtx)
+    })
+  } else {
+    const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
+    const messaging = ctx.get(MESSAGING_SERVICE_KEY) as MessagingRegistryV1 | undefined
+    if (access) {
+      runtime.setAccess(access)
+      const d = access.register('ingress', runtime.ingressVerifier)
+      hasAccess = true
+      fallbackDisposers.push(() => { d(); runtime.setAccess(undefined); hasAccess = false })
+    }
+    if (messaging) {
+      const d = messaging.register('endpoint', runtime.transport)
+      hasMessaging = true
+      fallbackDisposers.push(() => { d(); hasMessaging = false })
+    }
+  }
+
+  const hasPollTargets = Boolean((config?.pollChannelIds?.length ?? 0) > 0 || (config?.dmRecipientIds?.length ?? 0) > 0)
+  const inboundSource: DiscordInboundSource | undefined =
+    config?.inboundSource ??
+    (config?.botToken && hasPollTargets
+      ? createDiscordPollingInboundSource({
+          botToken: config.botToken,
+          ...(config.pollChannelIds ? { pollChannelIds: config.pollChannelIds } : {}),
+          ...(config.dmRecipientIds ? { dmRecipientIds: config.dmRecipientIds } : {}),
+          ...(config.pollIntervalMs !== undefined ? { pollIntervalMs: config.pollIntervalMs } : {}),
+          ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+          onError: (m) => logWarn(`UNAVAILABLE: ${m}`),
+        })
+      : undefined)
+
+  let stopInbound: Disposer | undefined
+  if (inboundSource) {
+    stopInbound = inboundSource.start((event) => runtime.handleInboundEvent(event))
+    inboundActive = true
+  }
+  emitStatus()
+
   ctx.effect(() => () => {
-    for (const d of disposers.toReversed()) d()
+    stopInbound?.()
+    inboundActive = false
+    for (const d of fallbackDisposers.toReversed()) d()
     runtime.dispose()
   })
 }
