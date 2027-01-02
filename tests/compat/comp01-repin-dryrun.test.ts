@@ -11,8 +11,9 @@
  *    BEFORE promoting `examplesRunnableInBaseline: true`, keeping any prior descriptor intact.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
 import {
@@ -167,16 +168,54 @@ describe('COMP-01 single-step baseline re-pin dry-run and fail-closed controls',
     expect(readFileSync(sentinelPath, 'utf8')).toBe('must-survive\n')
     expect(readFileSync(existingDescriptorPath, 'utf8')).toBe(existingDescriptorBody)
 
-    // Dry-run refuses destinations outside scratch space (e.g., under fixtures/legacy-plugins/).
+    // Dry-run refuses destinations outside scratch space (e.g., under fixtures/legacy-plugins/),
+    // even when TMPDIR is set to an ancestor of the checkout.
+    const forbiddenFixtureDir = join(REPO_ROOT, 'fixtures/legacy-plugins/should-never-exist')
+    const prevTmpDir = process.env['TMPDIR']
+    process.env['TMPDIR'] = dirname(REPO_ROOT)
+    try {
+      await expect(
+        repinRcBaseline({
+          repoRoot: REPO_ROOT,
+          gitRef: 'HEAD',
+          outDir: forbiddenFixtureDir,
+          dryRun: true,
+        }),
+      ).rejects.toThrow(/must reside under artifacts\/tmp\//)
+    } finally {
+      if (prevTmpDir === undefined) delete process.env['TMPDIR']
+      else process.env['TMPDIR'] = prevTmpDir
+    }
+    expect(existsSync(forbiddenFixtureDir)).toBe(false)
+
+    // Non-dry-run refuses a symlinked parent inside artifacts/tmp that points outside the repository.
+    const outsideTmp = mkdtempSync(join(tmpdir(), 'comp01-repin-outside-'))
+    tempDirs.push(outsideTmp)
+    const linkPath = join(workDir, 'outside-link')
+    symlinkSync(outsideTmp, linkPath, 'dir')
     await expect(
       repinRcBaseline({
         repoRoot: REPO_ROOT,
         gitRef: 'HEAD',
-        outDir: join(REPO_ROOT, 'fixtures/legacy-plugins/should-never-exist'),
-        dryRun: true,
+        outDir: join(linkPath, 'bundle'),
+        baselinePath: join(workDir, 'alt-baseline.json'),
+        dryRun: false,
       }),
-    ).rejects.toThrow(/must reside under artifacts\/tmp\/ or OS temp dir/)
-    expect(existsSync(join(REPO_ROOT, 'fixtures/legacy-plugins/should-never-exist'))).toBe(false)
+    ).rejects.toThrow(/must reside canonically inside the repository/)
+    expect(existsSync(join(outsideTmp, 'bundle'))).toBe(false)
+
+    // Non-dry-run refuses a descriptor path inside or aliasing the bundle directory before creating it.
+    const collidingDir = join(workDir, 'check-collision')
+    await expect(
+      repinRcBaseline({
+        repoRoot: REPO_ROOT,
+        gitRef: 'HEAD',
+        outDir: collidingDir,
+        baselinePath: join(collidingDir, 'baseline-manifest.json'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/inside or aliasing the retained bundle directory/)
+    expect(existsSync(collidingDir)).toBe(false)
   })
 
   it('rejects non-runnable M2 W0 scaffold examples before promoting or overwriting an existing descriptor', async () => {
