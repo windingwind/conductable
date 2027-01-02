@@ -5,9 +5,11 @@
  * Packs `@conductable/api-v1`, pre-compiles `fixtures/legacy-plugins/rc-consumer`, and builds +
  * packs the three runnable example plugins (`examples/provider`, `examples/policy`,
  * `examples/custom-client`) from a pinned `main` commit via `git archive` (zero working-tree
- * mutation), writes the clean zero-compilation retained artifact bundle, validates and updates
+ * mutation), stages everything in an isolated temporary directory, verifies hashes AND runtime
+ * runnability of all three staged examples BEFORE publishing, refuses occupied or unsafe
+ * destinations, and only then publishes the verified bundle and updates
  * `fixtures/legacy-plugins/comp01-baseline.json` (`isRealFrozenRc: true`,
- * `examplesRunnableInBaseline: true`), and verifies the retained bundle with zero compilation.
+ * `examplesRunnableInBaseline: true`).
  *
  * Usage:
  *   node scripts/compat/repin-rc-baseline.mjs --ref <40-hex-main-sha> [--baseline-id <id>] [--out <dir>] [--baseline <path>] [--dry-run]
@@ -15,9 +17,11 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -35,6 +39,9 @@ import {
   verifyBaselineManifest,
   verifyFrozenBaselineArtifacts,
 } from './pack-rc-baseline.mjs'
+import { verifyStagedExamplesRunnable } from './verify-staged-examples.mjs'
+
+export { verifyStagedExamplesRunnable }
 
 const DEFAULT_BASELINE_REL = 'fixtures/legacy-plugins/comp01-baseline.json'
 const EXAMPLE_ENTRIES = Object.freeze([
@@ -93,14 +100,66 @@ function linkHostNodeModule(repoRoot, stageDir, pkgName) {
 }
 
 /**
+ * Returns true when `candidate` is strictly inside `parentDir`.
+ * @param {string} parentDir
+ * @param {string} candidate
+ */
+function isStrictlyInside(parentDir, candidate) {
+  const rel = relative(resolve(parentDir), resolve(candidate))
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/**
+ * Validates that `outDir` is safe and unoccupied BEFORE any build or file mutation occurs.
+ * - Refuses `repoRoot`, `fixtures/legacy-plugins`, or any non-empty existing path.
+ * - In dry-run mode, constrains `outDir` strictly to scratch space (`artifacts/tmp/` or `os.tmpdir()`).
+ * - In non-dry-run mode, requires `outDir` to be inside `repoRoot` so `retainedArtifactsDir` is
+ *   always a valid repo-relative path (never silently `null`).
+ * @param {{ repoRoot: string, outDir: string, dryRun: boolean }} opts
+ */
+function assertSafeUnoccupiedOutDir(opts) {
+  const repoRoot = resolve(opts.repoRoot)
+  const outDir = resolve(opts.outDir)
+  const fixturesRoot = resolve(repoRoot, 'fixtures/legacy-plugins')
+  const scratchTmp = resolve(repoRoot, 'artifacts/tmp')
+  const osTmp = resolve(tmpdir())
+
+  if (outDir === repoRoot || outDir === fixturesRoot || isStrictlyInside(outDir, repoRoot)) {
+    throw new Error(`Refusing unsafe output directory: ${outDir}`)
+  }
+  if (opts.dryRun) {
+    if (!isStrictlyInside(scratchTmp, outDir) && !isStrictlyInside(osTmp, outDir)) {
+      throw new Error(
+        `Dry-run output directory must reside under artifacts/tmp/ or OS temp dir, got: ${outDir}`,
+      )
+    }
+  } else if (!isStrictlyInside(repoRoot, outDir)) {
+    throw new Error(
+      `Non-dry-run output directory must reside inside the repository so retainedArtifactsDir is portable, got: ${outDir}`,
+    )
+  }
+
+  if (existsSync(outDir)) {
+    const st = statSync(outDir)
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing to overwrite existing non-directory path: ${outDir}`)
+    }
+    if (readdirSync(outDir).length > 0) {
+      throw new Error(`Refusing to overwrite non-empty destination directory: ${outDir}`)
+    }
+  }
+}
+
+/**
  * Builds and packs the three example packages from `commit` against the baseline `@conductable/api-v1`
  * tarball into `outDir/examples/` and writes `outDir/examples/SHA256SUMS`.
  * @param {{ repoRoot: string, commit: string, apiTarballPath: string, outDir: string }} opts
  */
 function packExamplesFromCommit(opts) {
-  const stageDir = mkdtempSync(join(tmpdir(), 'conductable-repin-examples-'))
+  const scratchBase = join(opts.repoRoot, 'artifacts/tmp')
+  mkdirSync(scratchBase, { recursive: true })
+  const stageDir = mkdtempSync(join(scratchBase, 'repin-examples-'))
   const examplesOutDir = join(opts.outDir, 'examples')
-  rmSync(examplesOutDir, { recursive: true, force: true })
   mkdirSync(examplesOutDir, { recursive: true })
 
   try {
@@ -185,8 +244,8 @@ function toRepoRelativeOrNull(repoRoot, targetPath) {
 
 /**
  * Packs a clean zero-compilation COMP-01 frozen-RC baseline (including runnable examples) from
- * `gitRef`, validates and verifies the retained bundle, and updates `comp01-baseline.json`
- * (or writes a non-mutating `.dryrun.json` descriptor when `dryRun` is true).
+ * `gitRef` in an isolated staging directory, verifies hashes AND example runnability before
+ * publishing, and only then writes the verified bundle + descriptor.
  *
  * @param {{
  *   repoRoot: string,
@@ -197,7 +256,7 @@ function toRepoRelativeOrNull(repoRoot, targetPath) {
  *   dryRun?: boolean,
  * }} opts
  */
-export function repinRcBaseline(opts) {
+export async function repinRcBaseline(opts) {
   const repoRoot = resolve(opts.repoRoot)
   const commit = resolveGitCommit(repoRoot, opts.gitRef)
   const shortSha = commit.slice(0, 7)
@@ -210,77 +269,100 @@ export function repinRcBaseline(opts) {
       ? resolve(repoRoot, 'artifacts/tmp', `repin-dryrun-${baselineId}`)
       : resolve(repoRoot, 'fixtures/legacy-plugins', baselineId)
 
-  rmSync(outDir, { recursive: true, force: true })
-  mkdirSync(outDir, { recursive: true })
+  // Fail closed BEFORE any packing or mutation if destination is unsafe or non-empty.
+  assertSafeUnoccupiedOutDir({ repoRoot, outDir, dryRun })
 
-  // 1. Pack @conductable/api-v1 and pre-compile rc-consumer from `commit`.
-  const built = packBaselineFromGitRef({
-    repoRoot,
-    gitRef: commit,
-    outDir,
-    baselineId,
-  })
-
-  // 2. Pack the three runnable example plugins from the exact same `commit`.
-  const examples = packExamplesFromCommit({
-    repoRoot,
-    commit,
-    apiTarballPath: built.tarballPath,
-    outDir,
-  })
-
-  // 3. Strip build sources and consumer node_modules so zero compilation is physically enforced.
-  rmSync(join(outDir, 'baseline-src'), { recursive: true, force: true })
-  rmSync(join(outDir, 'consumer', 'src'), { recursive: true, force: true })
-  rmSync(join(outDir, 'consumer', 'tsconfig.json'), { force: true })
-  rmSync(join(outDir, 'consumer', 'node_modules'), { recursive: true, force: true })
-
-  // 4. Construct and validate the pinned COMP-01 baseline descriptor.
-  const retainedRel = dryRun ? null : toRepoRelativeOrNull(repoRoot, outDir)
-  const descriptor = validateComp01Baseline(
-    {
-      baselineId,
-      isRealFrozenRc: true,
-      examplesRunnableInBaseline: true,
+  const scratchBase = join(repoRoot, 'artifacts/tmp')
+  mkdirSync(scratchBase, { recursive: true })
+  const stageOutDir = mkdtempSync(join(scratchBase, `repin-stage-${baselineId}-`))
+  try {
+    // 1. Pack @conductable/api-v1 and pre-compile rc-consumer from `commit` inside staging dir.
+    const built = packBaselineFromGitRef({
+      repoRoot,
       gitRef: commit,
-      gitDirty: false,
-      retainedArtifactsDir: retainedRel,
-      packageName: built.manifest.packageName,
-      packageVersion: built.manifest.packageVersion,
-      consumerPath: 'fixtures/legacy-plugins/rc-consumer',
-      contractReportSha256: built.manifest.contractReportSha256,
-      pinnedTarballSha256: built.manifest.tarballSha256,
-      pinnedConsumerSha256: built.manifest.compiledConsumerSha256,
-      expectedExports: built.manifest.exports,
-      examples,
-      notes: `Frozen RC baseline packed from clean commit ${commit} (gitDirty=false, examplesRunnableInBaseline=true). Retained artifacts are verified with zero compilation.`,
-    },
-    baselineId,
-  )
+      outDir: stageOutDir,
+      baselineId,
+    })
 
-  // 5. Verify retained manifest, SHA256SUMS, api-v1 tarball, compiled consumer, and all 3 examples.
-  verifyBaselineManifest(built.manifestPath, outDir)
-  const verified = verifyFrozenBaselineArtifacts({
-    baselineDir: outDir,
-    baseline: descriptor,
-    repoRoot,
-    requireCleanProvenance: true,
-  })
+    // 2. Pack the three runnable example plugins from the exact same `commit` inside staging dir.
+    const examples = packExamplesFromCommit({
+      repoRoot,
+      commit,
+      apiTarballPath: built.tarballPath,
+      outDir: stageOutDir,
+    })
 
-  const descriptorPath = dryRun
-    ? join(outDir, 'comp01-baseline.dryrun.json')
-    : resolve(repoRoot, opts.baselinePath ?? DEFAULT_BASELINE_REL)
-  mkdirSync(dirname(descriptorPath), { recursive: true })
-  writeFileSync(descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`, 'utf8')
+    // 3. Strip build sources and consumer node_modules so zero compilation is physically enforced.
+    rmSync(join(stageOutDir, 'baseline-src'), { recursive: true, force: true })
+    rmSync(join(stageOutDir, 'consumer', 'src'), { recursive: true, force: true })
+    rmSync(join(stageOutDir, 'consumer', 'tsconfig.json'), { force: true })
+    rmSync(join(stageOutDir, 'consumer', 'node_modules'), { recursive: true, force: true })
 
-  return {
-    dryRun,
-    baselineId,
-    resolvedCommit: commit,
-    outDir,
-    descriptorPath,
-    descriptor,
-    verified,
+    // 4. Construct and validate the pinned COMP-01 baseline descriptor.
+    const retainedRel = dryRun ? null : toRepoRelativeOrNull(repoRoot, outDir)
+    const descriptor = validateComp01Baseline(
+      {
+        baselineId,
+        isRealFrozenRc: true,
+        examplesRunnableInBaseline: true,
+        gitRef: commit,
+        gitDirty: false,
+        retainedArtifactsDir: retainedRel,
+        packageName: built.manifest.packageName,
+        packageVersion: built.manifest.packageVersion,
+        consumerPath: 'fixtures/legacy-plugins/rc-consumer',
+        contractReportSha256: built.manifest.contractReportSha256,
+        pinnedTarballSha256: built.manifest.tarballSha256,
+        pinnedConsumerSha256: built.manifest.compiledConsumerSha256,
+        expectedExports: built.manifest.exports,
+        examples,
+        notes: `Frozen RC baseline packed from clean commit ${commit} (gitDirty=false, examplesRunnableInBaseline=true). Retained artifacts are verified with zero compilation.`,
+      },
+      baselineId,
+    )
+
+    // 5. Verify staged manifest, SHA256SUMS, hashes, AND actual runnability of all 3 staged examples
+    // BEFORE publishing anything to `outDir` or `descriptorPath`.
+    verifyBaselineManifest(built.manifestPath, stageOutDir)
+    const stagedVerified = verifyFrozenBaselineArtifacts({
+      baselineDir: stageOutDir,
+      baseline: descriptor,
+      repoRoot,
+      requireCleanProvenance: true,
+    })
+    await verifyStagedExamplesRunnable({
+      apiTarballPath: stagedVerified.tarballPath,
+      examples: stagedVerified.examples,
+    })
+
+    // 6. Publish verified bundle atomically into the unoccupied destination, then write descriptor.
+    mkdirSync(outDir, { recursive: true })
+    cpSync(stageOutDir, outDir, { recursive: true })
+
+    const publishedVerified = verifyFrozenBaselineArtifacts({
+      baselineDir: outDir,
+      baseline: descriptor,
+      repoRoot,
+      requireCleanProvenance: true,
+    })
+
+    const descriptorPath = dryRun
+      ? join(outDir, 'comp01-baseline.dryrun.json')
+      : resolve(repoRoot, opts.baselinePath ?? DEFAULT_BASELINE_REL)
+    mkdirSync(dirname(descriptorPath), { recursive: true })
+    writeFileSync(descriptorPath, `${JSON.stringify(descriptor, null, 2)}\n`, 'utf8')
+
+    return {
+      dryRun,
+      baselineId,
+      resolvedCommit: commit,
+      outDir,
+      descriptorPath,
+      descriptor,
+      verified: publishedVerified,
+    }
+  } finally {
+    rmSync(stageOutDir, { recursive: true, force: true })
   }
 }
 
@@ -315,7 +397,7 @@ function parseCliArgs(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const repoRoot = resolve('.')
   const args = parseCliArgs(process.argv.slice(2))
-  const res = repinRcBaseline({
+  const res = await repinRcBaseline({
     repoRoot,
     gitRef: args.ref,
     ...(args.baselineId ? { baselineId: args.baselineId } : {}),

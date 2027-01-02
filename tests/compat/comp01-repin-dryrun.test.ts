@@ -1,17 +1,20 @@
 /**
- * Dry-run verification of `scripts/compat/repin-rc-baseline.mjs` against the current
- * `integration/w2` HEAD (`R07` / `COMP-01` / `ADR-0009`).
+ * Dry-run and fail-closed safety tests for `scripts/compat/repin-rc-baseline.mjs`
+ * (`R07` / `COMP-01` / `ADR-0009`).
  *
- * Confirms that re-pinning from a Wave-2 commit with runnable examples works in a single step
- * (packing `@conductable/api-v1`, pre-compiling `rc-consumer`, packing all three runnable example
- * tarballs, stripping sources, validating the descriptor with `isRealFrozenRc: true` and
- * `examplesRunnableInBaseline: true`, and executing both the pre-compiled consumer and all three
- * examples unmodified against the current build) WITHOUT modifying the checked-in
- * `fixtures/legacy-plugins/comp01-baseline.json`.
+ * Covers:
+ * 1. Single-step dry-run against current `integration/w2` HEAD passes full zero-compilation
+ *    consumer + real-composition runnable-example verification without modifying tracked fixtures.
+ * 2. Occupied destination directories and unsafe/non-scratch dry-run paths are refused BEFORE any
+ *    file mutation, preserving sentinel files and existing descriptors byte-for-byte.
+ * 3. Non-runnable M2 W0 scaffold examples (`fixtures/legacy-plugins/m2-rc-fa88f94`) are rejected
+ *    BEFORE promoting `examplesRunnableInBaseline: true`, keeping any prior descriptor intact.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
 import {
   packCurrentApiV1Tarball,
   resolveComp01Status,
@@ -19,10 +22,26 @@ import {
   runUnmodifiedConsumerAgainstTarball,
   verifyFrozenBaselineArtifacts,
 } from '../../scripts/compat/pack-rc-baseline.mjs'
-import { repinRcBaseline } from '../../scripts/compat/repin-rc-baseline.mjs'
+import { repinRcBaseline, verifyStagedExamplesRunnable } from '../../scripts/compat/repin-rc-baseline.mjs'
 import { verifyRunnableExamplesInRealComposition } from './comp01-runnable-examples.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
+const M2_MAIN_COMMIT = 'fa88f9448e93c3bdff168e284be0330be9e97a19'
+
+const M2_W0_SCAFFOLD_EXAMPLES = [
+  {
+    packageName: '@conductable/example-provider',
+    relPath: 'fixtures/legacy-plugins/m2-rc-fa88f94/examples/conductable-example-provider-0.0.0.tgz',
+  },
+  {
+    packageName: '@conductable/example-policy',
+    relPath: 'fixtures/legacy-plugins/m2-rc-fa88f94/examples/conductable-example-policy-0.0.0.tgz',
+  },
+  {
+    packageName: '@conductable/example-custom-client',
+    relPath: 'fixtures/legacy-plugins/m2-rc-fa88f94/examples/conductable-example-custom-client-0.0.0.tgz',
+  },
+] as const
 
 function makeTempDir(prefix: string): string {
   const base = join(REPO_ROOT, 'artifacts', 'tmp')
@@ -30,7 +49,16 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(base, `${prefix}-`))
 }
 
-describe('COMP-01 single-step baseline re-pin dry-run against current HEAD', () => {
+function hasGitCommit(commit: string): boolean {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${commit}^{commit}`], { cwd: REPO_ROOT, stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+describe('COMP-01 single-step baseline re-pin dry-run and fail-closed controls', () => {
   const tempDirs: string[] = []
 
   afterEach(() => {
@@ -50,7 +78,7 @@ describe('COMP-01 single-step baseline re-pin dry-run against current HEAD', () 
     const candidateDir = join(workDir, 'candidate')
 
     const headCommit = resolveGitCommit(REPO_ROOT, 'HEAD')
-    const repinned = repinRcBaseline({
+    const repinned = await repinRcBaseline({
       repoRoot: REPO_ROOT,
       gitRef: 'HEAD',
       outDir: retainedDir,
@@ -112,5 +140,86 @@ describe('COMP-01 single-step baseline re-pin dry-run against current HEAD', () 
     expect(runnableResult.policyDeniedAndRestored).toBe(true)
     expect(runnableResult.customClientVerified).toBe(true)
     expect(resolveComp01Status({ baseline: repinned.descriptor, usedRetainedFrozenArtifacts: true })).toBe('PASS')
+  }, 60_000)
+
+  it('refuses occupied destinations and non-scratch dry-run paths without deleting sentinel files or existing descriptors', async () => {
+    const workDir = makeTempDir('comp01-repin-occupied')
+    tempDirs.push(workDir)
+    const occupiedDir = join(workDir, 'occupied')
+    mkdirSync(occupiedDir, { recursive: true })
+    const sentinelPath = join(occupiedDir, 'keep.txt')
+    writeFileSync(sentinelPath, 'must-survive\n', 'utf8')
+
+    const existingDescriptorPath = join(workDir, 'existing-baseline.json')
+    const existingDescriptorBody = '{"baselineId":"prior-pin"}\n'
+    writeFileSync(existingDescriptorPath, existingDescriptorBody, 'utf8')
+
+    await expect(
+      repinRcBaseline({
+        repoRoot: REPO_ROOT,
+        gitRef: 'HEAD',
+        outDir: occupiedDir,
+        baselinePath: existingDescriptorPath,
+        dryRun: true,
+      }),
+    ).rejects.toThrow(/non-empty destination directory/)
+
+    expect(readFileSync(sentinelPath, 'utf8')).toBe('must-survive\n')
+    expect(readFileSync(existingDescriptorPath, 'utf8')).toBe(existingDescriptorBody)
+
+    // Dry-run refuses destinations outside scratch space (e.g., under fixtures/legacy-plugins/).
+    await expect(
+      repinRcBaseline({
+        repoRoot: REPO_ROOT,
+        gitRef: 'HEAD',
+        outDir: join(REPO_ROOT, 'fixtures/legacy-plugins/should-never-exist'),
+        dryRun: true,
+      }),
+    ).rejects.toThrow(/must reside under artifacts\/tmp\/ or OS temp dir/)
+    expect(existsSync(join(REPO_ROOT, 'fixtures/legacy-plugins/should-never-exist'))).toBe(false)
+  })
+
+  it('rejects non-runnable M2 W0 scaffold examples before promoting or overwriting an existing descriptor', async () => {
+    const workDir = makeTempDir('comp01-repin-m2-reject')
+    tempDirs.push(workDir)
+    const apiTar = packCurrentApiV1Tarball(REPO_ROOT, workDir)
+
+    // Direct runnability gate against the checked-in M2 W0 scaffold tarballs (always runs even in shallow CI).
+    const m2Scaffolds = M2_W0_SCAFFOLD_EXAMPLES.map((entry) => {
+      const tarballPath = resolve(REPO_ROOT, entry.relPath)
+      return {
+        packageName: entry.packageName,
+        tarballPath,
+        tarballSha256: sha256Hex(readFileSync(tarballPath)),
+      }
+    })
+    await expect(
+      verifyStagedExamplesRunnable({
+        apiTarballPath: apiTar.tarballPath,
+        examples: m2Scaffolds,
+      }),
+    ).rejects.toThrow(/not a runnable/)
+
+    // Full CLI/function negative control when M2 commit fa88f94 is available in local git history:
+    // proves the pre-existing descriptor stays untouched and outDir is never published.
+    if (hasGitCommit(M2_MAIN_COMMIT)) {
+      const targetOutDir = join(workDir, 'm2-should-not-publish')
+      const priorDescriptorPath = join(workDir, 'prior-comp01-baseline.json')
+      const priorDescriptorBody = '{"baselineId":"keep-existing"}\n'
+      writeFileSync(priorDescriptorPath, priorDescriptorBody, 'utf8')
+
+      await expect(
+        repinRcBaseline({
+          repoRoot: REPO_ROOT,
+          gitRef: M2_MAIN_COMMIT,
+          outDir: targetOutDir,
+          baselinePath: priorDescriptorPath,
+          dryRun: false,
+        }),
+      ).rejects.toThrow(/not a runnable/)
+
+      expect(readFileSync(priorDescriptorPath, 'utf8')).toBe(priorDescriptorBody)
+      expect(existsSync(targetOutDir)).toBe(false)
+    }
   }, 60_000)
 })
