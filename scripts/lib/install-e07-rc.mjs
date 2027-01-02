@@ -9,7 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import {
   loadComp01Baseline,
   packBaselineFromGitRef,
@@ -82,16 +82,30 @@ export function isValidComp01ConsumerOutput(output, expected = EXPECTED_COMP01_C
 
 /**
  * Prepares L8's COMP-01 RC consumer artifact for E07 install/upgrade verification.
- * Uses `frozenDir` (`CONDUCTABLE_COMP01_FROZEN_DIR`) with zero compilation when supplied;
- * otherwise builds the pinned stand-in rehearsal baseline from `comp01-baseline.json`
- * (`isRealFrozenRc: false`, keeping aggregate status `NOT_VERIFIED`).
+ * Resolves the retained frozen RC directory from `frozenDir` (`CONDUCTABLE_COMP01_FROZEN_DIR`)
+ * or `baseline.retainedArtifactsDir` relative to `repoRoot`. Whenever `baseline.isRealFrozenRc`
+ * is true or a retained directory is resolved, verifies the retained artifacts with zero
+ * compilation via `verifyFrozenBaselineArtifacts` (failing closed if missing/mismatched);
+ * `packBaselineFromGitRef` is reserved strictly for stand-in rehearsals (`isRealFrozenRc: false`).
  * @param {{ repoRoot: string, workDir: string, frozenDir?: string, baselinePath?: string }} params
  */
 export function prepareComp01FrozenConsumer({ repoRoot, workDir, frozenDir, baselinePath }) {
   const baseline = loadComp01Baseline(repoRoot, baselinePath)
-  if (frozenDir && frozenDir.trim().length > 0) {
-    const trimmedDir = frozenDir.trim()
-    const verified = verifyFrozenBaselineArtifacts({ baselineDir: trimmedDir, baseline })
+  const trimmedFrozenDir = frozenDir && frozenDir.trim().length > 0 ? frozenDir.trim() : undefined
+  const retainedRel =
+    /** @type {{ retainedArtifactsDir?: unknown }} */ (baseline).retainedArtifactsDir
+  const retainedDir =
+    typeof retainedRel === 'string' && retainedRel.trim().length > 0
+      ? resolve(repoRoot, retainedRel.trim())
+      : undefined
+  const resolvedFrozenDir = trimmedFrozenDir ?? retainedDir
+  if (baseline.isRealFrozenRc || resolvedFrozenDir) {
+    const verified = verifyFrozenBaselineArtifacts({
+      baselineDir: resolvedFrozenDir,
+      baseline,
+      repoRoot,
+      requireCleanProvenance: baseline.isRealFrozenRc,
+    })
     return {
       baselineId: baseline.baselineId,
       isRealFrozenRc: baseline.isRealFrozenRc,

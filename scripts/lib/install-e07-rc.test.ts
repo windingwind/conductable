@@ -67,6 +67,7 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
         baselineId: 'rc1-frozen',
         gitRef: 'deadbeef',
         resolvedCommit: 'deadbeef',
+        gitDirty: false,
         packageName: '@conductable/api-v1',
         packageVersion: '1.0.0-rc.1',
         contractReportSha256: reportSha,
@@ -90,6 +91,7 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
         baselineId: 'rc1-frozen',
         isRealFrozenRc: true,
         gitRef: 'deadbeef',
+        gitDirty: false,
         packageName: '@conductable/api-v1',
         packageVersion: '1.0.0-rc.1',
         consumerPath: 'fixtures/legacy-plugins/rc-consumer',
@@ -110,6 +112,90 @@ describe('prepareComp01FrozenConsumer (retained frozen-dir path, zero build step
       baselineId: 'rc1-frozen',
       isRealFrozenRc: true,
       compiledConsumerPath: join(frozenDir, 'consumer', 'dist', 'consumer.js'),
+      consumerSha256: consumerSha,
+      source: 'frozen-dir',
+    })
+
+    // Negative control: isRealFrozenRc=true with neither frozenDir nor retainedArtifactsDir fails closed
+    // (never falls back to packBaselineFromGitRef).
+    expect(() =>
+      prepareComp01FrozenConsumer({
+        repoRoot,
+        workDir,
+        baselinePath,
+      }),
+    ).toThrow(/CONDUCTABLE_COMP01_FROZEN_DIR/)
+  })
+
+  it('resolves baseline.retainedArtifactsDir when frozenDir is unset in a non-git repoRoot (shallow-clone regression)', () => {
+    const workDir = makeTempDir('e07-retained-rel-')
+    const repoRoot = join(workDir, 'non-git-repo')
+    const retainedRel = 'fixtures/legacy-plugins/m2-rc-sim'
+    const retainedDir = join(repoRoot, retainedRel)
+    mkdirSync(join(retainedDir, 'tarballs'), { recursive: true })
+    mkdirSync(join(retainedDir, 'consumer', 'dist'), { recursive: true })
+
+    const tarballBytes = Buffer.from('retained-m2-rc-api-v1-tarball')
+    const consumerBytes = Buffer.from('console.log("{}")\n')
+    const tarballSha = createHash('sha256').update(tarballBytes).digest('hex')
+    const consumerSha = createHash('sha256').update(consumerBytes).digest('hex')
+    const reportSha = 'b'.repeat(64)
+
+    writeFileSync(join(retainedDir, 'tarballs', 'conductable-api-v1.tgz'), tarballBytes)
+    writeFileSync(join(retainedDir, 'consumer', 'dist', 'consumer.js'), consumerBytes)
+    writeFileSync(
+      join(retainedDir, 'baseline-manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        baselineId: 'm2-rc-sim',
+        gitRef: 'fa88f94',
+        resolvedCommit: 'fa88f94',
+        gitDirty: false,
+        packageName: '@conductable/api-v1',
+        packageVersion: '0.0.0',
+        contractReportSha256: reportSha,
+        exports: ['.', './common', './session'],
+        tarball: 'tarballs/conductable-api-v1.tgz',
+        tarballSha256: tarballSha,
+        tarballBytes: tarballBytes.length,
+        compiledConsumer: 'consumer/dist/consumer.js',
+        compiledConsumerSha256: consumerSha,
+      }, null, 2),
+    )
+    writeFileSync(
+      join(retainedDir, 'SHA256SUMS'),
+      `${tarballSha}  tarballs/conductable-api-v1.tgz\n${consumerSha}  consumer/dist/consumer.js\n`,
+    )
+
+    const baselinePath = join(repoRoot, 'fixtures', 'legacy-plugins', 'comp01-baseline.json')
+    writeFileSync(
+      baselinePath,
+      JSON.stringify({
+        baselineId: 'm2-rc-sim',
+        isRealFrozenRc: true,
+        gitRef: 'fa88f94',
+        gitDirty: false,
+        retainedArtifactsDir: retainedRel,
+        packageName: '@conductable/api-v1',
+        packageVersion: '0.0.0',
+        consumerPath: 'fixtures/legacy-plugins/rc-consumer',
+        contractReportSha256: reportSha,
+        pinnedTarballSha256: tarballSha,
+        pinnedConsumerSha256: consumerSha,
+        expectedExports: ['.', './common', './session'],
+      }, null, 2),
+    )
+
+    // frozenDir is omitted (unset CONDUCTABLE_COMP01_FROZEN_DIR) and repoRoot is not a git repo.
+    const res = prepareComp01FrozenConsumer({
+      repoRoot,
+      workDir,
+      baselinePath,
+    })
+    expect(res).toEqual({
+      baselineId: 'm2-rc-sim',
+      isRealFrozenRc: true,
+      compiledConsumerPath: join(retainedDir, 'consumer', 'dist', 'consumer.js'),
       consumerSha256: consumerSha,
       source: 'frozen-dir',
     })
