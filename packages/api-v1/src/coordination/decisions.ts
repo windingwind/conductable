@@ -70,6 +70,18 @@ export interface DecisionRouteStageV1 {
   readonly policyRef?: EscalationPolicyId
 }
 
+/** Audit metadata recorded when an authorized human overrides an active stage (ADR-0011 Q4, D325). */
+export interface DecisionOverrideV1 {
+  /** Zero-based stage index that was superseded by the human override. */
+  readonly supersededStage: number
+  /** Approver whose active stage was superseded, when present on the route. */
+  readonly supersededApproverId?: ParticipantId
+  /** Human participant who executed the override. */
+  readonly overriddenBy: ParticipantId
+  /** Standardized audit note: `'override of stage N by <participant>'`. */
+  readonly note: string
+}
+
 /** Durable Decision aggregate DTO (spec p.28; JSON-serializable, no secrets or live handles). */
 export interface DecisionV1 {
   /** Stable Decision identifier preserved across all escalation hops. */
@@ -118,6 +130,8 @@ export interface DecisionV1 {
   readonly decidedAt?: IsoTimestamp
   /** Final decision payload recorded when `status` is `approved` or `denied`. */
   readonly decision?: RequestDecisionV1
+  /** Audit record when an authorized human overrode an active stage (ADR-0011 Q4, D325). */
+  readonly override?: DecisionOverrideV1
 }
 
 /** Deterministic route explanation returned by `explainDecisionRoute` (spec p.28). */
@@ -175,6 +189,8 @@ export type DecisionEventV1 =
       readonly status: 'approved' | 'denied'
       /** Participant that made the decision. */
       readonly decidedBy: ParticipantId
+      /** Present when an authorized human overrode an active stage (ADR-0011 Q4, D325). */
+      readonly override?: DecisionOverrideV1
     })
   | (DecisionEventBaseV1 & {
       /** The native-request apply state transitioned. */

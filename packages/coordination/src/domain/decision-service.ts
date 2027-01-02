@@ -46,6 +46,11 @@ import {
   type BoundApplyContext,
   type DecisionApplyRuntimeContext,
 } from './decision-apply.js'
+import {
+  authorizeRespond,
+  buildDecisionOverrideAudit,
+  evaluateRespondEligibility,
+} from './decision-override.js'
 import { executeDecisionQuery } from './decision-queries.js'
 import type {
   DecisionClientView,
@@ -54,6 +59,7 @@ import type {
   DecisionServiceHandle,
   DecisionServiceOptions,
   NativeRequestVerifier,
+  ParticipantKindResolver,
 } from './decision-types.js'
 import { deterministicApplyRequestId, EscalationPolicyRegistry } from './routing.js'
 
@@ -64,6 +70,7 @@ export type {
   DecisionServiceHandle,
   DecisionServiceOptions,
   NativeRequestVerifier,
+  ParticipantKindResolver,
 } from './decision-types.js'
 
 interface ActiveSub {
@@ -95,6 +102,7 @@ class DecisionRuntime {
   private readonly repo: DecisionRepository
   private readonly verifyNativeRequest: NativeRequestVerifier | undefined
   private readonly resolveSessionClient: ((principal: AccessPrincipalV1) => SessionClientV1 | undefined) | undefined
+  private readonly resolveParticipantKind: ParticipantKindResolver | undefined
   private readonly clock: () => IsoTimestamp
   private readonly idGen: () => DecisionId
   private readonly warn: (msg: string) => void
@@ -107,6 +115,7 @@ class DecisionRuntime {
     this.repo = options.repository
     this.verifyNativeRequest = options.verifyNativeRequest
     this.resolveSessionClient = options.resolveSessionClient
+    this.resolveParticipantKind = options.resolveParticipantKind
     this.clock = options.clock ?? (() => new Date().toISOString() as IsoTimestamp)
     this.idGen = options.idGenerator ?? (() => asDecisionId(`dec_${randomUUID()}`))
     this.warn = options.warn ?? (() => {})
@@ -317,46 +326,61 @@ class DecisionRuntime {
 
     const preRead = this.repo.getDecision(v.decisionId)
     if (!preRead) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
-    if (!isActiveStageParticipant(principal, preRead)) {
-      return fail(conductableError('FORBIDDEN', 'Principal is not the active stage approver for this Decision'))
+    const preElig = await evaluateRespondEligibility(principal, preRead, this.resolveParticipantKind)
+    if (!preElig.allowed) {
+      return fail(conductableError('FORBIDDEN', preElig.reason))
     }
-    const auth = await principal.authorize({ action: 'coordination.decision.respond', scopeId: preRead.scopeId, resourceRef: preRead.id })
+    const auth = await authorizeRespond(principal, preRead, preElig.mode)
     if (!auth.ok) return auth
     const stillValid = principal.check()
     if (!stillValid.ok) return stillValid
 
-    // Re-read after awaits so concurrent terminal transitions (e.g. request.closed) are observed before CAS.
+    // Re-read after awaits so concurrent terminal transitions or stage escalations are observed before CAS.
     const current = this.repo.getDecision(v.decisionId)
     if (!current) return fail(conductableError('NOT_FOUND', `Decision not found: ${v.decisionId}`))
     if (current.status !== 'pending' || current.applyState === 'in-doubt') {
       return fail(conductableError('CONFLICT', `Decision '${current.id}' cannot be decided (${current.status}/${current.applyState})`))
     }
-    const now = this.clock()
-    if (Date.parse(current.expiresAt) <= Date.parse(now)) {
-      return fail(conductableError('EXPIRED', `Decision '${current.id}' has expired`))
-    }
     if (current.actionDigest !== v.expectedActionDigest) {
       return fail(conductableError('CONFLICT', 'Decision expectedActionDigest mismatch'))
     }
-    if (!isActiveStageParticipant(principal, current)) {
-      return fail(conductableError('FORBIDDEN', 'Principal is not the active stage approver for this Decision'))
+    const currentElig = await evaluateRespondEligibility(principal, current, this.resolveParticipantKind)
+    if (!currentElig.allowed) {
+      return fail(conductableError('FORBIDDEN', currentElig.reason))
     }
 
     const nextRev = (current.revision + 1) as Revision
     const nextStatus = v.decision.action === 'deny' ? 'denied' : 'approved'
     const decidedBy = actorParticipantId(principal)
-    const next: DecisionV1 = {
+    const override =
+      currentElig.mode === 'active' ? undefined : buildDecisionOverrideAudit(current, decidedBy)
+    const applyRequestId = deterministicApplyRequestId(current.id, nextRev)
+    const provisionalNext: DecisionV1 = {
       ...current,
       revision: nextRev,
       status: nextStatus,
       applyState: 'pending',
-      updatedAt: now,
       decidedBy,
-      decidedAt: now,
       decision: v.decision,
+      ...(override ? { override } : {}),
     }
-    const applyRequestId = deterministicApplyRequestId(current.id, nextRev)
-    const expectedPayloadDigest = await computeResolveRequestDigest(next, applyRequestId)
+    const expectedPayloadDigest = await computeResolveRequestDigest(provisionalNext, applyRequestId)
+
+    // Re-authorize after the final async lookup/digest work so mid-flight grant revocations are caught
+    // even when the eligibility mode is unchanged, followed immediately by synchronous binding/expiry checks.
+    const reAuth = await authorizeRespond(principal, current, currentElig.mode)
+    if (!reAuth.ok) return reAuth
+    const finalValid = principal.check()
+    if (!finalValid.ok) return finalValid
+    const now = this.clock()
+    if (Date.parse(current.expiresAt) <= Date.parse(now)) {
+      return fail(conductableError('EXPIRED', `Decision '${current.id}' has expired`))
+    }
+    const next: DecisionV1 = {
+      ...provisionalNext,
+      updatedAt: now,
+      decidedAt: now,
+    }
     const res = this.repo.updateDecisionCasAtomic({
       decisionId: current.id,
       expectedRevision: v.revision,
@@ -372,7 +396,16 @@ class DecisionRuntime {
       },
     })
     if (res.ok && !res.value.replayed) {
-      this.emit({ ...this.nextBase(res.value.decision), kind: 'decision.decided', status: nextStatus, decidedBy }, current.scopeId)
+      this.emit(
+        {
+          ...this.nextBase(res.value.decision),
+          kind: 'decision.decided',
+          status: nextStatus,
+          decidedBy,
+          ...(override ? { override } : {}),
+        },
+        current.scopeId,
+      )
     }
     return res
   }

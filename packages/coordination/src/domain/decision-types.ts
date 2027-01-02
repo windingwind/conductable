@@ -13,6 +13,7 @@ import type {
   DecisionV1,
   EscalationPolicyV1,
 } from '@conductable/api-v1/coordination'
+import type { ParticipantId, ParticipantKind } from '@conductable/api-v1/organization'
 import type { RuntimeEventV1, SessionClientV1 } from '@conductable/api-v1/session'
 import type { DecisionRepository } from '../infra/decision-repository.js'
 import type { BoundApplyContext } from './decision-apply.js'
@@ -52,6 +53,11 @@ export type NativeRequestVerifier = (input: {
   readonly sessionGeneration: number
 }) => Promise<ResultV1<void>>
 
+/** Resolves an organization participant's kind (`'human' | 'agent' | 'service'`) for human-override checks (D325). */
+export type ParticipantKindResolver = (
+  participantId: ParticipantId,
+) => Promise<ParticipantKind | undefined> | ParticipantKind | undefined
+
 /** Configuration options for `createDecisionService`. */
 export interface DecisionServiceOptions {
   /** Durable Decision repository (`SqliteDecisionRepository` in production, `InMemoryDecisionRepository` in tests). */
@@ -60,6 +66,8 @@ export interface DecisionServiceOptions {
   readonly verifyNativeRequest?: NativeRequestVerifier
   /** Optional session view resolver for same-principal `reconcileDecision` command execution. */
   readonly resolveSessionClient?: (principal: AccessPrincipalV1) => SessionClientV1 | undefined
+  /** Optional participant-kind lookup verifying human identity for direct overrides (ADR-0011 Q4, D325). */
+  readonly resolveParticipantKind?: ParticipantKindResolver
   /** Optional injected wall-clock ISO timestamp source. */
   readonly clock?: () => IsoTimestamp
   /** Optional injected DecisionId generator. */

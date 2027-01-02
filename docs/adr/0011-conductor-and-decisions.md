@@ -238,9 +238,19 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
 3. **Escalation timeout ownership**: should stage-timeout auto-escalation timers run in
    `@conductable/coordination` (deterministic, still escalates to humans when `@conductable/conductor`
    is disabled) rather than `@conductable/conductor`? (Proposed: `@conductable/coordination`.)
-4. **Direct human override of an active conductor stage**: may an authorized human later on the
-   route decide a `pending` Decision at the current `revision` via CAS without waiting for the
-   conductor to escalate first? (Proposed: yes, matching `spec p.28`.)
+4. **Direct human override of an active conductor stage (RESOLVED — YES, D325)**: an authorized
+   human participant (positively verified as `kind === 'human'` via organization participant-kind
+   lookup; fails closed if the verifier is unavailable) who is a later `human` approver on the
+   Decision's route (authorized via `coordination.decision.respond` or `coordination.decision.approve`),
+   or an off-route human who holds the distinct scoped `coordination.decision.approve` grant on the
+   Decision's scope (ordinary `coordination.decision.respond` alone does not authorize off-route
+   overrides), may decide a `pending` Decision directly at the current `revision` via CAS (stale
+   `revision` -> `CONFLICT`) without waiting for the active conductor stage to escalate. The
+   original `DecisionId` is preserved, both `DecisionV1.override` and the emitted `decision.decided`
+   event record `override of stage N by <participant>`, and the active conductor stage closes as
+   superseded (subsequent conductor `respondDecision`/`escalateDecision` fails with `CONFLICT`,
+   emitting no duplicate apply). Agents/services and earlier-stage approvers may NOT override
+   (`FORBIDDEN`).
 5. **Escalation policy cardinality**: should `CoordinationRegistryV1.register('escalationPolicy', ...)`
    allow a single active policy plugin (like `AuthorityAdapterV1` / `ToolAttachmentResolverV1`) or
    multiple domain-scoped policies ordered by priority?
