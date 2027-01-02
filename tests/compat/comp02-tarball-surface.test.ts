@@ -1,6 +1,7 @@
 /**
- * R07 Compatibility Gate (`COMP-02`) — Packed-tarball `@conductable/api-v1` browser safety,
- * declaration portability, and deep-import rejection.
+ * Supplementary packed-tarball `@conductable/api-v1` browser safety, declaration portability,
+ * and deep-import rejection (`COMP-02-SURFACE`; uncounted in R01–R08 PASS totals).
+ * File retains `comp02-tarball-surface` path for minimal diff; emits `artifacts/evidence/COMP-02-SURFACE/`.
  *
  * Every sub-criterion runs strictly against a freshly packed `@conductable/api-v1` tarball
  * extracted into clean isolated consumer directories outside the workspace tree (`os.tmpdir()`,
@@ -263,7 +264,7 @@ describe('COMP-02: packed-tarball api-v1 browser safety, declaration portability
 
     emitCompatEvidence({
       requirement: 'R07',
-      test: 'COMP-02',
+      test: 'COMP-02-SURFACE',
       status: allPassed ? 'PASS' : 'FAIL',
       command: 'corepack pnpm test:compat',
       expected: {

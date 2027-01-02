@@ -462,7 +462,7 @@ describe('COMP-03: incompatible apiRange negotiation refusal and clean registrat
     }
   })
 
-  it('COMP-03 evidence isolation: a passing COMP-HOST run cannot supersede a failing COMP-03 negotiation run in either order', () => {
+  it('COMP-03 evidence isolation: a passing COMP-01 host-matrix run cannot supersede a failing COMP-03 negotiation run in either order', () => {
     const baseManifest = {
       requirement: 'R07',
       mode: 'deterministic',
@@ -490,12 +490,12 @@ describe('COMP-03: incompatible apiRange negotiation refusal and clean registrat
           'utf8',
         )
 
-        mkdirSync(join(evidenceDir, 'COMP-HOST', hostRunId), { recursive: true })
+        mkdirSync(join(evidenceDir, 'COMP-01', hostRunId), { recursive: true })
         writeFileSync(
-          join(evidenceDir, 'COMP-HOST', hostRunId, 'manifest.json'),
+          join(evidenceDir, 'COMP-01', hostRunId, 'manifest.json'),
           JSON.stringify({
             ...baseManifest,
-            test: 'COMP-HOST',
+            test: 'COMP-01',
             status: 'PASS',
             actual: { passedCases: 15, dshCliChecked: true },
           }),
@@ -506,7 +506,7 @@ describe('COMP-03: incompatible apiRange negotiation refusal and clean registrat
         expect(violations).toEqual([])
         const byId = new Map(entries.map(e => [e['testId'], e]))
         expect(byId.get('COMP-03')?.['status']).toBe('FAIL')
-        expect(byId.get('COMP-HOST')?.['status']).toBe('PASS')
+        expect(byId.get('COMP-01')?.['status']).toBe('PASS')
       } finally {
         rmSync(evidenceDir, { recursive: true, force: true })
       }

@@ -3,7 +3,7 @@
  * verifier, live binding verifier, and bidirectional E02 ring validator for live E01/E02 probes.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
   type RequestId,
@@ -16,11 +16,16 @@ import type {
   SessionId,
   SessionRef,
 } from '../../../packages/api-v1/src/session/index.js'
+import {
+  TMP_ROOT,
+  assertNotDesignatedClaudeTestHome,
+  createEphemeralClaudeConfigDir,
+  hasClaudeConfigAuth,
+} from '../../integration/claude/p0-b-support.mjs'
 import { getDshVersion } from '../../integration/support/index.js'
 import { buildIsolatedCodexEnv, isReadableDirectory } from '../codex/codex-env-isolation.mjs'
 import {
   findAmbientClaudeOverrideVars,
-  hasUsableClaudeHomeAuth,
   hasUsableDshCredentials,
   type RingHopRecord,
 } from '../ring/ring-preflight.js'
@@ -197,33 +202,35 @@ export function preflightThreeHomesIsolated(
     }
   }
 
-  const claudeEnv: NodeJS.ProcessEnv = {
-    PATH: sourceEnv['PATH'] ?? '/usr/bin:/bin',
-    HOME: sourceEnv['HOME'] ?? claudeRes.homeDir,
-    ...(sourceEnv['USER'] ? { USER: sourceEnv['USER'] } : {}),
-    ...(sourceEnv['LOGNAME'] ? { LOGNAME: sourceEnv['LOGNAME'] } : {}),
-    ...(sourceEnv['TMPDIR'] ? { TMPDIR: sourceEnv['TMPDIR'] } : {}),
-    ...(sourceEnv['LANG'] ? { LANG: sourceEnv['LANG'] } : {}),
-    CLAUDE_CONFIG_DIR: claudeRes.homeDir,
+  const ephemeralClaudeParent = join(TMP_ROOT, 'ephemeral-config')
+  let claudeVersion: string | null = null
+  let ephemeralParentSafe = true
+  try {
+    assertNotDesignatedClaudeTestHome(ephemeralClaudeParent, sourceEnv)
+  } catch (err) {
+    ephemeralParentSafe = false
+    reasons.push(err instanceof Error ? err.message : String(err))
   }
-  const claudeVerRes = runIsolatedCli('claude', ['--version'], claudeEnv)
-  const claudeVersion = claudeVerRes.status === 0 && claudeVerRes.out ? claudeVerRes.out.split(/\r?\n/)[0] ?? null : null
-  if (!claudeVersion) {
-    reasons.push('claude CLI unavailable in isolated env')
-  } else {
-    let hasAuth = hasUsableClaudeHomeAuth(claudeRes.homeDir)
-    if (!hasAuth) {
-      const authStatusRes = runIsolatedCli('claude', ['auth', 'status'], claudeEnv)
-      if (authStatusRes.status === 0 && authStatusRes.stdout) {
-        try {
-          const parsed = JSON.parse(authStatusRes.stdout) as { loggedIn?: unknown }
-          if (parsed && typeof parsed === 'object' && parsed.loggedIn === true) hasAuth = true
-        } catch {
-          // Non-JSON or malformed output is not valid auth.
-        }
+  if (ephemeralParentSafe) {
+    const ephemeralClaudeDir = createEphemeralClaudeConfigDir(ephemeralClaudeParent)
+    try {
+      const claudeEnv: NodeJS.ProcessEnv = {
+        PATH: sourceEnv['PATH'] ?? '/usr/bin:/bin',
+        HOME: sourceEnv['HOME'] ?? ephemeralClaudeDir,
+        ...(sourceEnv['USER'] ? { USER: sourceEnv['USER'] } : {}),
+        ...(sourceEnv['LOGNAME'] ? { LOGNAME: sourceEnv['LOGNAME'] } : {}),
+        ...(sourceEnv['TMPDIR'] ? { TMPDIR: sourceEnv['TMPDIR'] } : {}),
+        ...(sourceEnv['LANG'] ? { LANG: sourceEnv['LANG'] } : {}),
+        CLAUDE_CONFIG_DIR: ephemeralClaudeDir,
       }
+      const claudeVerRes = runIsolatedCli('claude', ['--version'], claudeEnv)
+      claudeVersion = claudeVerRes.status === 0 && claudeVerRes.out ? claudeVerRes.out.split(/\r?\n/)[0] ?? null : null
+    } finally {
+      rmSync(ephemeralClaudeDir, { recursive: true, force: true })
     }
-    if (!hasAuth) {
+    if (!claudeVersion) {
+      reasons.push('claude CLI unavailable in isolated env')
+    } else if (!hasClaudeConfigAuth(claudeRes.homeDir)) {
       reasons.push('CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials')
     }
   }

@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { hasClaudeConfigAuth } from '../../integration/claude/p0-b-support.mjs'
 import {
   resolveCanonicalPath,
   resolveIsolatedHarnessHome,
@@ -102,8 +103,6 @@ function hasAnyField(obj: Record<string, unknown> | null, keys: readonly string[
 const DSH_PROVIDER_SECTIONS = ['deepseek-account', 'deepseek', 'anthropic', 'openai', 'openrouter'] as const
 const DSH_DRIVER_RECORD_TYPES = new Set(['deepseek-account-platform', 'deepseek-account'])
 const DSH_CREDENTIAL_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token', 'apiKey', 'api_key', 'token'] as const
-const CLAUDE_OAUTH_FIELDS = ['accessToken', 'access_token', 'refreshToken', 'refresh_token'] as const
-const CLAUDE_TOP_LEVEL_FIELDS = ['accessToken', 'access_token', 'oauthToken', 'apiKey', 'api_key', 'sessionKey'] as const
 
 /** Ambient Anthropic env vars forwarded by `@conductable/provider-claude`'s subprocess allowlist. */
 export const AMBIENT_CLAUDE_OVERRIDE_VARS = [
@@ -165,21 +164,9 @@ export function hasUsableDshCredentials(homeDir: string): boolean {
   }
 }
 
+/** Delegates to the shared regular-file Claude auth predicate (`p0-b-support.mjs`). */
 export function hasUsableClaudeHomeAuth(homeDir: string): boolean {
-  for (const filename of ['.credentials.json', 'auth.json']) {
-    const candidate = join(homeDir, filename)
-    if (!existsSync(candidate)) continue
-    try {
-      const root = asRecord(JSON.parse(readFileSync(candidate, 'utf8')))
-      if (!root) continue
-      if (hasAnyField(asRecord(root['claudeAiOauth']), CLAUDE_OAUTH_FIELDS)) return true
-      if (hasAnyField(asRecord(root['oauthAccount']), CLAUDE_OAUTH_FIELDS)) return true
-      if (hasAnyField(root, CLAUDE_TOP_LEVEL_FIELDS)) return true
-    } catch {
-      // Malformed JSON is not usable auth.
-    }
-  }
-  return false
+  return hasClaudeConfigAuth(homeDir)
 }
 
 function checkCodexLoggedIn(codexHome: string): boolean {
@@ -303,13 +290,13 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
         : 'CONDUCTABLE_TEST_CLAUDE_HOME is not set (never ~/.claude).',
     }
   }
-  if (!hasUsableClaudeHomeAuth(home.homeDir)) {
+  if (!hasClaudeConfigAuth(home.homeDir)) {
     return {
       harness: 'claude',
       ready: false,
       homeDir: home.homeDir,
       cliVersion: version,
-      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials (.credentials.json or auth.json).',
+      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials (.credentials.json, credentials.json, or settings.json).',
     }
   }
   const ambientOverrides = findAmbientClaudeOverrideVars(env)

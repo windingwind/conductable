@@ -105,6 +105,8 @@ export interface CoordinationRuntimeOptions {
   /** Optional subscription hook forwarding `request.closed` session events to `decisionService.handleSessionEvent`. */
   readonly subscribeSessionEvents?: (listener: (event: RuntimeEventV1) => void) => Disposer
   /** When `false`, defers Decision `dispatchApply` to `processOutboxOnce()` instead of dispatching on `respondDecision`. */
+  /** Optional predicate gating immediate Decision apply dispatch during Boot 2 recovery (ADR-0012). */
+  readonly isDecisionDispatchAllowed?: () => boolean
   readonly autoDispatchDecisionApply?: boolean
 }
 
@@ -342,7 +344,9 @@ export function createCoordinationRuntime(options: CoordinationRuntimeOptions): 
               if (session) {
                 const ctx: BoundApplyContext = { principal, session }
                 const reqKey = decisionRequestKey(dec.target.id, dec.nativeRequestId, dec.sessionGeneration)
-                const autoDispatch = options.autoDispatchDecisionApply !== false
+                const autoDispatch =
+                  options.autoDispatchDecisionApply !== false &&
+                  (options.isDecisionDispatchAllowed ? options.isDecisionDispatchAllowed() : true)
                 recordApproverContext(dec.id, reqKey, ctx, !autoDispatch)
                 if (autoDispatch) {
                   const applied = await options.decisionService.dispatchApply(dec.id, ctx)

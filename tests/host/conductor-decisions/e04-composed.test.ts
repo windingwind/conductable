@@ -76,6 +76,7 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
         const dec02 = passEv?.['dec02'] as Record<string, unknown>
         const dec03 = passEv?.['dec03'] as Record<string, unknown>
         const e04 = passEv?.['e04'] as Record<string, unknown>
+        const e04Feishu = passEv?.['e04Feishu'] as Record<string, unknown>
 
         expect(dec01).toEqual({
           nestedConductorLevels: 2,
@@ -95,6 +96,7 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
             'nr-codex-low': 1,
             'nr-codex-sec': 1,
             'nr-codex-fin': 1,
+            'nr-codex-ops': 1,
             'nr-dsh-sec': 1,
             'nr-claude-fin': 1,
           },
@@ -102,11 +104,26 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
         expect(e04).toEqual({
           securityHumanAccountId: '200001',
           billingHumanAccountId: '400001',
+          opsHumanEndpointRef: 'feishu:cli_e04app01:ou_e04ops0001',
           telegramDeliveries: 2,
           discordDeliveries: 2,
+          feishuDeliveries: 1,
+        })
+        expect(e04Feishu).toEqual({
+          feishuEndpointRef: 'feishu:cli_e04app01:ou_e04ops0001',
+          feishuDeliveries: 1,
+          exactOnceDelivery: true,
+          interactiveCardActionParsed: true,
+          signatureMismatchRejected: true,
+          signatureMismatchCode: 'FORBIDDEN',
+          mismatchedActionDigestRejected: true,
+          wrongOperatorRejected: true,
+          distinctHumanRoutingVerified: true,
+          cardCallbackVerified: true,
+          feishuAppliedExactlyOnce: true,
         })
 
-        // Emit structured E04 / DEC-01..03 sub-criterion evidence aligned with L8 (`actual.subCriteria`) and validate via tools/evidence-index.
+        // Emit structured E04 / DEC-01..03 + E04-feishu sub-criterion evidence aligned with L8 (`actual.subCriteria`) and validate via tools/evidence-index.
         const subCriteria: Record<string, 'PASS' | 'FAIL' | 'NOT_VERIFIED'> = {
           'DEC-01.nestedConductorsGte2': 'PASS',
           'DEC-01.lowLevelInnerConductorHandled': 'PASS',
@@ -118,7 +135,10 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
           'DEC-03.dshBridgeAppliedOnce': 'PASS',
           'DEC-03.claudeBridgeAppliedOnce': 'PASS',
           'E04.twoHumansDomainRoutedFakeChannels': 'PASS',
+          'E04.feishuBridgeAppliedOnce': 'PASS',
+          'E04.feishuSignatureMismatchRejected': 'PASS',
           'E04.liveChannelBots': 'NOT_VERIFIED',
+          'E04.feishuLiveApp': 'NOT_VERIFIED',
         }
         const written = writeProbeEvidence({
           requirement: 'R05',
@@ -136,19 +156,54 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
             dec01: { nestedConductorLevels: 2, lowLevelHandledByInnerConductor: true, serialEscalationPreservedDecisionId: true },
             dec02: { concurrentRevisionCasSingleWinner: true, staleActionDigestRefused: true, revokedApproverBlockedAndNeverRelayed: true },
             dec03: { codexBridgeAppliedExactlyOnce: true, dshBridgeAppliedExactlyOnce: true, claudeBridgeAppliedExactlyOnce: true },
-            e04: { twoDomainHumansOverChannelTransports: true },
+            e04: { twoDomainHumansOverChannelTransports: true, feishuExactOnceAndSigMismatchRejected: true },
           },
-          actual: { subCriteria, dec01, dec02, dec03, e04 },
+          actual: { subCriteria, dec01, dec02, dec03, e04, e04Feishu },
           sideEffects: { resolveCounts: dec03['exactOnceCounts'] },
-          logs: ['[E04] composed real-DSH-host nested conductors + two domain humans + Codex, DSH, and Claude decision bridges passed'],
+          logs: ['[E04] composed real-DSH-host nested conductors + Telegram/Discord/Feishu + Codex, DSH, and Claude decision bridges passed'],
           trace: events as Record<string, unknown>[],
           notes:
-            'Composed real-DSH-host E04 + DEC-01..03 passed with real mounted access/org services, separate messaging/coordination/conductor runtimes, real Codex, DSH, and Claude decision bridges, fake Telegram/Discord transports, and scripted session/apply ports; overall E04 remains NOT_VERIFIED pending live test bots and overall DEC-03 stays NOT_VERIFIED in W2 evidence until all three providers share computeActionDigest.',
+            'Composed real-DSH-host E04 + DEC-01..03 + E04-feishu passed with real mounted access/org services, separate messaging/coordination/conductor runtimes, real Codex/DSH/Claude decision bridges, real @conductable/channel-feishu runtime with FakeFeishuApiClient, fake Telegram/Discord transports, and scripted session/apply ports; overall E04/E04-feishu remain NOT_VERIFIED pending live test bots/app and overall DEC-03 stays NOT_VERIFIED until all three providers share computeActionDigest.',
           caseSlug: 'e04-composed-host',
         })
         expect(existsSync(written.manifestPath)).toBe(true)
         expect(written.logPath && existsSync(written.logPath)).toBe(true)
         expect(written.tracePath && existsSync(written.tracePath)).toBe(true)
+
+        const feishuSubCriteria: Record<string, 'PASS' | 'FAIL' | 'NOT_VERIFIED'> = {
+          'E04-feishu.exactOnceDelivery': 'PASS',
+          'E04-feishu.signatureMismatchRejected': 'PASS',
+          'E04-feishu.cardCallbackVerified': 'PASS',
+          'E04-feishu.distinctHumanRoutingVerified': 'PASS',
+          'E04-feishu.liveFeishuApp': 'NOT_VERIFIED',
+        }
+        const writtenFeishu = writeProbeEvidence({
+          requirement: 'R06',
+          testId: 'E04-feishu',
+          status: 'NOT_VERIFIED',
+          mode: 'scripted',
+          command: 'corepack pnpm@11.28.5 test:host',
+          versions: {
+            node: process.version,
+            conductable: '0.0.0',
+            dsh: '0.4.1-alpha.1',
+            channel: '@conductable/channel-feishu (FakeFeishuApiClient)',
+          },
+          expected: {
+            exactOnceDelivery: true,
+            signatureMismatchRejected: true,
+            distinctHumanRoutingVerified: true,
+            cardCallbackVerified: true,
+          },
+          actual: { subCriteria: feishuSubCriteria, ...e04Feishu, liveFeishuAppVerified: false },
+          sideEffects: { feishuDeliveries: e04Feishu['feishuDeliveries'], resolveCounts: { 'nr-codex-ops': 1 } },
+          logs: ['[E04-feishu] bridge-level Feishu exact-once delivery, signature-mismatch rejection, and signed card approval passed'],
+          trace: events as Record<string, unknown>[],
+          notes:
+            'Bridge-level E04-feishu passed on real DSH host using @conductable/channel-feishu and deterministic FakeFeishuApiClient; live Feishu remains NOT_VERIFIED until the owner test app exists.',
+          caseSlug: 'e04-feishu-composed-host',
+        })
+        expect(existsSync(writtenFeishu.manifestPath)).toBe(true)
 
         const evidenceIndexPath = resolve(ROOT, 'tools/evidence-index/index.mjs')
         const evidenceIndex = (await import(evidenceIndexPath)) as {
@@ -157,13 +212,18 @@ describe('Composed real-DSH-host E04: nested conductors, two domain humans, and 
             meta: { readonly testId: string; readonly runId: string; readonly relPath: string },
           ): { readonly violations: readonly string[] }
         }
-        const runId = basename(dirname(written.manifestPath))
-        const checked = evidenceIndex.parseAndValidateManifest(readFileSync(written.manifestPath, 'utf8'), {
-          testId: 'E04',
-          runId,
-          relPath: `artifacts/evidence/E04/${runId}/manifest.json`,
-        })
-        expect(checked.violations).toEqual([])
+        for (const [testId, manifestPath] of [
+          ['E04', written.manifestPath],
+          ['E04-feishu', writtenFeishu.manifestPath],
+        ] as const) {
+          const runId = basename(dirname(manifestPath))
+          const checked = evidenceIndex.parseAndValidateManifest(readFileSync(manifestPath, 'utf8'), {
+            testId,
+            runId,
+            relPath: `artifacts/evidence/${testId}/${runId}/manifest.json`,
+          })
+          expect(checked.violations).toEqual([])
+        }
       } finally {
         await boot.shutdown({ timeoutMs: 10_000 })
       }

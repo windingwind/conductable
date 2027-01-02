@@ -12,8 +12,13 @@ import { makeSessionRef } from '../../../packages/api-v1/lib/session/index.js'
 /** Cordis plugin name. */
 export const name = 'conductable-coordination-host-driver'
 
-/** Injects real access, organization, and coordination services from the mounted plugins. */
-export const inject = ['conductableAccessV1', 'conductableOrganizationV1', 'conductableCoordinationV1']
+/** Injects real access, organization, coordination, and recovery gate services from the mounted plugins. */
+export const inject = [
+  'conductableAccessV1',
+  'conductableOrganizationV1',
+  'conductableCoordinationV1',
+  'conductableRecoveryGateV1',
+]
 
 const TEST_INGRESS_ID = 'coord-host:ingress'
 const SESS_A = makeSessionRef('claude:host', 'sess-coord-a')
@@ -280,7 +285,16 @@ async function runSeedPhase(access, coordination, traceFile) {
   }
 }
 
-async function runVerifyPhase(access, traceFile) {
+async function runVerifyPhase(access, recoveryGate, traceFile) {
+  const stage5 = await recoveryGate.waitFor('outbox')
+  if (stage5.status !== 'ready') {
+    throw new Error(`Expected Stage 5 (outbox) ready after restart, got ${stage5.status}`)
+  }
+  const stage1 = recoveryGate.snapshot().stages.find((s) => s.stage === 'migration-backup')
+  if (stage1?.status !== 'ready') {
+    throw new Error(`Expected Stage 1 (migration-backup) ready after restart, got ${stage1?.status}`)
+  }
+
   const ownerClient = unwrapOk(
     await access.authenticate({ kind: 'localOwner', secret: access.getOwnerSecret() }),
     'authenticate localOwner verify',
@@ -334,10 +348,14 @@ async function runVerifyPhase(access, traceFile) {
       throw new Error(`Expected NOT_FOUND for ext on t2 after restart, got ${JSON.stringify(extAfterRestart)}`)
     }
 
-    // Persisted lease on SESS_B survived restart.
+    // Boot 2 Stage 5 recovery fenced the stale pre-restart lease on SESS_B and marked t3's run in-doubt.
     const lease = unwrapOk(await lead.coordination.query('getSessionLease', { sessionRef: SESS_B }), 'getSessionLease verify')
-    if (!lease || lease.sessionRef.id !== SESS_B.id) {
-      throw new Error(`Expected persisted lease on SESS_B after restart, got ${JSON.stringify(lease)}`)
+    if (lease !== null) {
+      throw new Error(`Expected stale lease on SESS_B to be fenced after restart, got ${JSON.stringify(lease)}`)
+    }
+    const t3Runs = unwrapOk(await lead.coordination.query('listRuns', { taskId: t3.id }), 'listRuns t3 verify').items
+    if (t3Runs.length !== 1 || t3Runs[0].state !== 'in-doubt') {
+      throw new Error(`Expected t3 run state 'in-doubt' after restart reconcile, got ${JSON.stringify(t3Runs)}`)
     }
 
     emit(traceFile, {
@@ -346,7 +364,10 @@ async function runVerifyPhase(access, traceFile) {
       taskCount: tasks.length,
       replayedT1: replay.replayed,
       extStillFenced: !extAfterRestart.ok,
-      persistedLeaseId: lease.leaseId,
+      stage1Status: stage1.status,
+      stage5Status: stage5.status,
+      staleLeaseFenced: lease === null,
+      t3RunStateAfterRestart: t3Runs[0].state,
     })
   } finally {
     disposeIngress()
@@ -368,12 +389,16 @@ export function apply(ctx) {
   try {
     const access = ctx.get('conductableAccessV1')
     const coordination = ctx.get('conductableCoordinationV1')
-    if (!access || !coordination) {
+    const recoveryGate = ctx.get('conductableRecoveryGateV1')
+    if (!access || !coordination || !recoveryGate) {
       emit(traceFile, { phase, status: 'FAIL', errorName: 'MissingServiceError' })
       finish(1)
       return
     }
-    const run = phase === 'seed' ? runSeedPhase(access, coordination, traceFile) : runVerifyPhase(access, traceFile)
+    const run =
+      phase === 'seed'
+        ? runSeedPhase(access, coordination, traceFile)
+        : runVerifyPhase(access, recoveryGate, traceFile)
     run.then(
       () => finish(0),
       (err) => {
