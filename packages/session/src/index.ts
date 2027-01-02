@@ -3,7 +3,7 @@
  * `conductableSessionV1` backed by profile-local SQLite (`node:sqlite`, ADR-0005, ADR-0007 §2, §9).
  * Uses only `@conductable/api-v1` across conductable package boundaries and never imports providers.
  */
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import { ACCESS_SERVICE_KEY } from '@conductable/api-v1/access'
 import { RECOVERY_GATE_SERVICE_KEY, SESSION_SERVICE_KEY } from '@conductable/api-v1/session'
 import { createAccessService } from './access/access-service.js'
@@ -38,8 +38,10 @@ export interface SessionPluginConfig {
   readonly allowStandaloneRecovery?: boolean
   /**
    * Optional explicit list of Stage 1 (`migration-backup`) owner plugin IDs that must complete
-   * before Stage 1 can advance to `'ready'` (ADR-0012 §1). When omitted, `@conductable/session`
-   * automatically discovers mounted peer storage plugins from the Cordis registry.
+   * before Stage 1 can advance to `'ready'` (ADR-0012 §1). Always unioned with peer storage
+   * plugins already mounted in this recovery-gate scope during the initial boot turn; plugins
+   * mounted sequentially/asynchronously after `@conductable/session`'s Stage 1 microtask must be
+   * declared here to hold Stage 1 deterministically.
    */
   readonly expectedStage1Owners?: readonly string[]
   /**
@@ -60,12 +62,31 @@ const KNOWN_STAGE1_OWNER_PLUGINS: ReadonlySet<string> = new Set([
 ])
 
 function discoverMountedStage1Owners(ctx: Context): string[] {
-  const reg = (ctx as unknown as { registry?: { values?: () => Iterable<{ name?: unknown }> } }).registry
+  const reg = (
+    ctx as unknown as {
+      registry?: {
+        values?: () => Iterable<{
+          name?: unknown
+          fibers?: Iterable<{ ctx?: Record<symbol, Record<string, unknown> | undefined> }>
+        }>
+      }
+    }
+  ).registry
   if (!reg || typeof reg.values !== 'function') return []
+  const isolateSym = Context.isolate
+  const myGateSlot = (ctx as unknown as Record<symbol, Record<string, unknown> | undefined>)[isolateSym]?.[
+    RECOVERY_GATE_SERVICE_KEY
+  ]
   const found: string[] = []
   for (const runtime of reg.values()) {
-    if (typeof runtime?.name === 'string' && KNOWN_STAGE1_OWNER_PLUGINS.has(runtime.name)) {
-      found.push(runtime.name)
+    if (typeof runtime?.name !== 'string' || !KNOWN_STAGE1_OWNER_PLUGINS.has(runtime.name)) continue
+    if (!runtime.fibers) continue
+    for (const fiber of runtime.fibers) {
+      const fiberGateSlot = fiber?.ctx?.[isolateSym]?.[RECOVERY_GATE_SERVICE_KEY]
+      if (fiberGateSlot === myGateSlot) {
+        found.push(runtime.name)
+        break
+      }
     }
   }
   return found
@@ -149,11 +170,9 @@ export function apply(ctx: Context, config?: SessionPluginConfig): void {
       queueMicrotask(() => {
         if (disposed) return
         try {
-          if (config?.expectedStage1Owners === undefined) {
-            const discoveredPeers = discoverMountedStage1Owners(ctx)
-            if (discoveredPeers.length > 0) {
-              recoveryGate.declareOwners('migration-backup', discoveredPeers)
-            }
+          const discoveredPeers = discoverMountedStage1Owners(ctx)
+          if (discoveredPeers.length > 0) {
+            recoveryGate.declareOwners('migration-backup', discoveredPeers)
           }
           sessionMigrationOwner.complete('migration-backup', 'ready')
         } catch {
