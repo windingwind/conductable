@@ -1,0 +1,296 @@
+/**
+ * Pure mapping, validation, fingerprinting, and `SessionClientV1` adapter helpers for the
+ * Claude ADR-0011 Decision bridge (`claude-decision-bridge.ts`; R05 `DEC-03`, `E04`).
+ */
+import {
+  asRequestId,
+  conductableError,
+  fail,
+  isIsoTimestamp,
+  ok,
+  toIsoTimestamp,
+  type CommandReceiptV1,
+  type Disposer,
+  type IsoTimestamp,
+  type RequestId,
+  type ResultV1,
+} from '@conductable/api-v1/common'
+import type {
+  CoordinationClientV1,
+  DecisionId,
+  DecisionV1,
+  RequestDecisionInputV1,
+} from '@conductable/api-v1/coordination'
+import type { ScopeId } from '@conductable/api-v1/organization'
+import type {
+  PendingRequest,
+  ProviderInstanceId,
+  RequestDecisionV1,
+  RuntimeEventV1,
+  SessionClientV1,
+  SessionCommandReceiptV1,
+  SessionRef,
+} from '@conductable/api-v1/session'
+
+/** Result of dispatching a bound `resolveRequest` through `SessionClientV1` or a test adapter. */
+export interface ClaudeApplyDispatchResult {
+  /** Settlement state reported by the session ledger (`completed`, `reserved`/`dispatched`, `in-doubt`, or `failed`). */
+  readonly state: SessionCommandReceiptV1['state']
+  /** Optional underlying provider/session command receipt. */
+  readonly receipt?: CommandReceiptV1
+}
+
+/** Narrow session port for subscribing to Claude session events and dispatching bound `resolveRequest`. */
+export interface ClaudeDecisionSessionPort {
+  /** Subscribes to runtime session events (`request.opened`, `request.closed`, `provider.connectivity`, `provider.resyncRequired`). */
+  subscribe(listener: (event: RuntimeEventV1) => void): Disposer
+  /** Dispatches a bound `resolveRequest` back to the target Claude session. */
+  resolveRequest(input: {
+    readonly sessionRef: SessionRef
+    readonly requestId: RequestId
+    readonly nativeRequestId: string
+    readonly actionDigest: string
+    readonly generation: number
+    readonly decision: RequestDecisionV1
+  }): Promise<ResultV1<ClaudeApplyDispatchResult>>
+}
+
+/** Narrow apply-only port bound to the approving participant's authority (`BoundClientV1.session`). */
+export type ClaudeApproverApplyPort = Pick<ClaudeDecisionSessionPort, 'resolveRequest'>
+
+/** Narrow coordination client port consumed by the Claude decision bridge. */
+export type ClaudeDecisionCoordinationPort = Pick<
+  CoordinationClientV1,
+  'query' | 'command' | 'subscribeDecisions'
+>
+
+/** Outcome returned when applying a durable `DecisionV1` back to a pending Claude turn. */
+export interface ClaudeDecisionApplyOutcome {
+  /** Confirmed completion (`applied`), unconfirmed dispatch (`pending`), uncertain (`in-doubt`), duplicate (`replayed`), or refused (`skipped`). */
+  readonly kind: 'applied' | 'pending' | 'in-doubt' | 'replayed' | 'skipped'
+  /** Optional human-readable reason when skipped or pending/in-doubt. */
+  readonly reason?: string
+  /** Underlying command receipt when available. */
+  readonly receipt?: CommandReceiptV1
+}
+
+/** Options for mapping a Claude `PendingRequest` into `RequestDecisionInputV1`. */
+export interface MapClaudeRequestOptions {
+  /** Organization scope governing authorization and escalation routing. */
+  readonly scopeId: ScopeId
+  /** Returns a deterministic RFC 3339 expiration deadline for `pending` when `pending.expiresAt` is absent. */
+  readonly defaultExpiresAt: (pending: PendingRequest) => IsoTimestamp
+  /** Optional domain extractor for multi-human routing (defaults to `detail.toolName`). */
+  readonly resolveDomain?: (pending: PendingRequest) => string | undefined
+}
+
+/** Builds a collision-free key for a native Claude request within one session generation. */
+export function claudeNativeRequestKey(sessionId: string, generation: number, nativeRequestId: string): string {
+  return `${sessionId}::g${generation}::${nativeRequestId}`
+}
+
+/** Builds an immutable fingerprint of the Decision fields governing native apply binding. */
+export function claudeDecisionApplyFingerprint(decision: DecisionV1): string {
+  return JSON.stringify([
+    decision.target.providerInstanceId,
+    decision.target.id,
+    decision.nativeRequestId,
+    decision.sessionGeneration,
+    decision.actionDigest,
+    decision.status,
+    decision.decision ?? null,
+  ])
+}
+
+/** Clones caller-owned `target` and `decision` objects so mid-await mutation cannot alter dispatch. */
+export function snapshotClaudeDecisionForApply(decision: DecisionV1): DecisionV1 {
+  return {
+    ...decision,
+    target: { ...decision.target },
+    ...(decision.decision !== undefined ? { decision: { ...decision.decision } } : {}),
+  }
+}
+
+/** Clones caller-owned `sessionRef` and `detail` on `PendingRequest` before intake validation/scheduling. */
+export function snapshotClaudePendingForIntake(pending: PendingRequest): PendingRequest {
+  return {
+    ...pending,
+    sessionRef: { ...pending.sessionRef },
+    ...(pending.detail !== undefined ? { detail: { ...pending.detail } } : {}),
+  }
+}
+
+/** Computes a deterministic idempotency `RequestId` for opening a Decision from a Claude pending request. */
+export function deterministicClaudeRequestDecisionId(pending: PendingRequest): RequestId {
+  return asRequestId(
+    `claude-decision-req:${pending.sessionRef.id}:g${pending.generation}:${pending.nativeRequestId}`,
+  )
+}
+
+/**
+ * Computes the canonical revision-fenced `RequestId` matching `@conductable/coordination`'s
+ * `deterministicApplyRequestId(decisionId, revision)` and Codex's bridge so concurrent applies deduplicate.
+ */
+export function deterministicClaudeApplyRequestId(decisionId: DecisionId, revision: number): RequestId {
+  return asRequestId(`apply_v1_${decisionId}_r${revision}`)
+}
+
+/** Derives a deterministic `IsoTimestamp` deadline from `pending.createdAt` + `ttlMs` (default 5 min). */
+export function deriveClaudeDecisionExpiresAt(pending: PendingRequest, ttlMs = 300_000): IsoTimestamp {
+  const createdMs = Date.parse(pending.createdAt)
+  const baseMs = Number.isNaN(createdMs) ? Date.now() : createdMs
+  return toIsoTimestamp(baseMs + ttlMs)
+}
+
+function deriveDefaultClaudeDomain(pending: PendingRequest): string | undefined {
+  const detail = pending.detail
+  if (!detail) return undefined
+  const toolName = detail['toolName']
+  if (typeof toolName === 'string' && toolName.trim().length > 0) return toolName.trim()
+  return undefined
+}
+
+/** Maps a Claude `PendingRequest` (`canUseTool` / `PreToolUse`) into an identity-free `RequestDecisionInputV1`. */
+export function mapClaudePendingRequestToDecisionInput(
+  pending: PendingRequest,
+  options: MapClaudeRequestOptions,
+): RequestDecisionInputV1 {
+  const domain = options.resolveDomain ? options.resolveDomain(pending) : deriveDefaultClaudeDomain(pending)
+  return {
+    requestId: deterministicClaudeRequestDecisionId(pending),
+    target: pending.sessionRef,
+    nativeRequestId: pending.nativeRequestId,
+    actionDigest: pending.actionDigest,
+    sessionGeneration: pending.generation,
+    scopeId: options.scopeId,
+    ...(domain !== undefined ? { domain } : {}),
+    expiresAt: pending.expiresAt ?? options.defaultExpiresAt(pending),
+  }
+}
+
+/** Adapts a bound `SessionClientV1` (filtered to `providerInstanceId`) to `ClaudeDecisionSessionPort`. */
+export function adaptSessionClientToClaudeDecisionPort(
+  session: SessionClientV1,
+  providerInstanceId: ProviderInstanceId,
+): ClaudeDecisionSessionPort {
+  return {
+    subscribe: (listener) =>
+      session.subscribe(
+        {
+          providerInstanceId,
+          kinds: ['request.opened', 'request.closed', 'provider.connectivity', 'provider.resyncRequired'],
+        },
+        listener,
+      ),
+    async resolveRequest(input) {
+      const res = await session.command('resolveRequest', {
+        sessionId: input.sessionRef.id,
+        requestId: input.requestId,
+        nativeRequestId: input.nativeRequestId,
+        actionDigest: input.actionDigest,
+        generation: input.generation,
+        decision: input.decision,
+      })
+      if (!res.ok) return res
+      const state = res.value.state
+      if (state === 'failed') {
+        return fail(res.value.error ?? conductableError('CONFLICT', 'resolveRequest failed'))
+      }
+      return ok({
+        state,
+        receipt: {
+          requestId: input.requestId,
+          status: state === 'in-doubt' ? 'in-doubt' : 'accepted',
+          ...(res.value.error ? { error: res.value.error } : {}),
+        },
+      })
+    },
+  }
+}
+
+function isExpiredTimestamp(nowIso: IsoTimestamp, expiresAt: IsoTimestamp): boolean {
+  if (!isIsoTimestamp(nowIso) || !isIsoTimestamp(expiresAt)) return true
+  const nowMs = Date.parse(nowIso)
+  const expMs = Date.parse(expiresAt)
+  return Number.isNaN(nowMs) || Number.isNaN(expMs) || nowMs >= expMs
+}
+
+function validatePayloadConsistency(
+  decision: DecisionV1,
+):
+  | { readonly ok: true; readonly payload: RequestDecisionV1 }
+  | { readonly ok: false; readonly reason: string; readonly conflict: boolean } {
+  const payload = decision.decision
+  if (!payload) return { ok: false, reason: 'Decision has no RequestDecisionV1 payload', conflict: false }
+  if (payload.decisionId !== undefined && payload.decisionId !== decision.id) {
+    return { ok: false, reason: 'Nested decisionId does not match DecisionV1.id', conflict: true }
+  }
+  if (decision.status === 'denied' && payload.action !== 'deny') {
+    return { ok: false, reason: `Denied decision cannot carry action '${payload.action}'`, conflict: true }
+  }
+  if (decision.status === 'approved' && payload.action !== 'approve' && payload.action !== 'answer') {
+    return { ok: false, reason: `Approved decision cannot carry action '${payload.action}'`, conflict: true }
+  }
+  if (payload.action === 'answer' && typeof payload.answer !== 'string') {
+    return { ok: false, reason: 'Question answer action requires a string answer', conflict: true }
+  }
+  return { ok: true, payload }
+}
+
+/** Validates provider ownership, status/applyState, payload consistency, expiry, monotonic revision, and native liveness. */
+export function validateClaudeDecisionForApply(
+  decision: DecisionV1,
+  providerInstanceId: ProviderInstanceId,
+  nowIso: IsoTimestamp,
+  closedNativeKeys: ReadonlySet<string>,
+  highestRevisionByDecision: ReadonlyMap<DecisionId, number>,
+):
+  | { readonly ok: true; readonly payload: RequestDecisionV1 }
+  | { readonly ok: false; readonly reason: string; readonly conflict?: boolean } {
+  if (decision.target.providerInstanceId !== providerInstanceId) {
+    return { ok: false, reason: `Decision targets foreign provider '${decision.target.providerInstanceId}'` }
+  }
+  if (decision.status !== 'approved' && decision.status !== 'denied') {
+    return { ok: false, reason: `Decision status '${decision.status}' is not applicable (never auto-approve)` }
+  }
+  if (decision.applyState !== 'pending') {
+    return { ok: false, reason: `Decision applyState '${decision.applyState}' is not pending; refusing apply` }
+  }
+  const consistency = validatePayloadConsistency(decision)
+  if (!consistency.ok) return consistency
+  if (isExpiredTimestamp(nowIso, decision.expiresAt)) {
+    return { ok: false, reason: 'Decision has expired; refusing apply' }
+  }
+  const prevRev = highestRevisionByDecision.get(decision.id) ?? 0
+  if (decision.revision < prevRev) {
+    return {
+      ok: false,
+      conflict: true,
+      reason: `Stale decision revision ${decision.revision} < highest observed ${prevRev}`,
+    }
+  }
+  const key = claudeNativeRequestKey(decision.target.id, decision.sessionGeneration, decision.nativeRequestId)
+  if (closedNativeKeys.has(key)) {
+    return { ok: false, reason: 'Native Claude request is already closed, expired, or disconnected' }
+  }
+  return { ok: true, payload: consistency.payload }
+}
+
+/** Maps a `ClaudeApplyDispatchResult` into a `ClaudeDecisionApplyOutcome`. */
+export function mapClaudeDispatchResultToOutcome(result: ClaudeApplyDispatchResult): ClaudeDecisionApplyOutcome {
+  if (result.state === 'completed') {
+    return { kind: 'applied', ...(result.receipt ? { receipt: result.receipt } : {}) }
+  }
+  if (result.state === 'in-doubt') {
+    return {
+      kind: 'in-doubt',
+      reason: 'Apply outcome is uncertain; reconcile via commandStatus without blind resend',
+      ...(result.receipt ? { receipt: result.receipt } : {}),
+    }
+  }
+  return {
+    kind: 'pending',
+    reason: `Apply command is ${result.state}; awaiting settlement`,
+    ...(result.receipt ? { receipt: result.receipt } : {}),
+  }
+}
