@@ -5,6 +5,7 @@ Scripts supporting `COMP-01`, `COMP-02`, `COMP-03`, and `E07-compat`:
 - `build-rc-fixture.mjs`: packs the current `@conductable/api-v1` development fixture and verifies `fixtures/legacy-plugins/api-v1-rc-fixture.json`.
 - `pack-rc-baseline.mjs`: packs a content-addressed `@conductable/api-v1` tarball + pre-compiled `rc-consumer` from a git ref, and verifies retained frozen-RC artifact directories with zero compilation.
 - `repin-rc-baseline.mjs`: single-step re-pinning tool that stages `@conductable/api-v1`, `rc-consumer`, and all three runnable example plugins (`examples/provider`, `examples/policy`, `examples/custom-client`) from a pinned `main` commit in a fresh temp directory, verifies hashes and example runnability before publishing, refuses occupied/unsafe destinations, and updates `fixtures/legacy-plugins/comp01-baseline.json` (`isRealFrozenRc: true`, `examplesRunnableInBaseline: true`).
+- `check-r1-distribution.mjs`: R1 distribution readiness checker (`ADR-0014` / `D316`); packs all 15 npm-bound `packages/*` into `artifacts/tmp/`, audits `package.json` metadata and tarball contents (zero publish), and optionally (`--with-dsh`) installs every packed DSH plugin tarball into a disposable DSH test profile via `dsh plugin add`.
 
 ## Re-pinning the COMP-01 Baseline After W2 IC Merges to `main`
 
