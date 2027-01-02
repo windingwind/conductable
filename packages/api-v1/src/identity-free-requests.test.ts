@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { ConductorCommandsV1, ConductorQueriesV1 } from './conductor/index.js'
 import type { CoordinationCommandsV1, CoordinationQueriesV1 } from './coordination/index.js'
 import type { AckRequestV1, DeliveryQueryV1, InboxPageQueryV1, ReplyRequestV1, SendRequestV1 } from './messaging/index.js'
 import type { AuthorityQueryV1, BindEndpointInputV1, CommitInputV1, RevokeInputV1 } from './organization/index.js'
@@ -29,6 +30,8 @@ const checks: readonly true[] = [
   true satisfies IdentityFree<InputsOf<SessionClientQueriesV1>>,
   true satisfies IdentityFree<InputsOf<CoordinationCommandsV1>>,
   true satisfies IdentityFree<InputsOf<CoordinationQueriesV1>>,
+  true satisfies IdentityFree<InputsOf<ConductorCommandsV1>>,
+  true satisfies IdentityFree<InputsOf<ConductorQueriesV1>>,
 ]
 
 describe('bound-client request types', () => {

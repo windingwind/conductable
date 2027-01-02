@@ -6,6 +6,7 @@
  */
 import type {
   Brand,
+  Cursor,
   Disposer,
   IsoTimestamp,
   PageQueryV1,
@@ -345,6 +346,8 @@ export interface DecisionEventFilterV1 {
   readonly decisionId?: DecisionId
   /** Optional subset of Decision event kinds. */
   readonly kinds?: readonly DecisionEventKind[]
+  /** Optional cursor to replay committed decision events after before streaming live. */
+  readonly after?: Cursor
 }
 
 /** Listener invoked for each authorized `DecisionEventV1`. */

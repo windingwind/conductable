@@ -3,12 +3,12 @@
  * the principal the access service bound this view to. Every call re-checks binding validity and
  * authority, and returns a `ResultV1`; expected failures never reject.
  */
-import type { Disposer, PageV1, RequestId, ResultV1 } from '../common/index.js'
+import type { Disposer, PageQueryV1, PageV1, RequestId, ResultV1 } from '../common/index.js'
 import type { CreateSessionInputV1, HistoryEntryV1, HistoryQueryV1, MessageAttachmentV1, RequestDecisionV1 } from './commands.js'
 import type { RuntimeEventKind, RuntimeEventV1 } from './events.js'
 import type { ExecutionRef, ProviderInstanceId, SessionId } from './ids.js'
 import type { SessionCommandReceiptV1, SessionCommandRecordV1 } from './ledger.js'
-import type { CapabilitySet, SessionObservation } from './observation.js'
+import type { CapabilitySet, SessionConnectivity, SessionObservation } from './observation.js'
 import type { DiscoverQueryV1 } from './provider.js'
 import type { ToolAttachmentRef } from './tool-attachment.js'
 
@@ -18,8 +18,30 @@ export interface SessionListQueryV1 extends DiscoverQueryV1 {
   readonly providerInstanceId?: ProviderInstanceId
 }
 
+/** Paged query input for listing registered runtime provider instances. */
+export interface ListProvidersQueryV1 extends PageQueryV1 {
+  /** Optional harness kind filter (e.g. `'dsh'`, `'codex'`, `'claude'`). */
+  readonly harnessKind?: string
+}
+
+/** Read-only summary of one registered runtime provider instance (`session.query('providers', ...)`). */
+export interface ProviderSummaryV1 {
+  /** Registered provider instance identifier (e.g. `'dsh:local'`, `'codex:local'`, `'claude:local'`). */
+  readonly providerInstanceId: ProviderInstanceId
+  /** Harness / runtime kind reported by the provider (e.g. `'dsh'`, `'codex'`, `'claude'`). */
+  readonly harnessKind: string
+  /** Optional runtime version reported by the provider. */
+  readonly runtimeVersion?: string
+  /** Current transport connectivity of the provider instance. */
+  readonly connectivity: SessionConnectivity
+  /** Three-axis capability set evaluated for the bound principal. */
+  readonly capabilities: CapabilitySet
+}
+
 /** Named read-only queries of the bound session view. */
 export interface SessionClientQueriesV1 {
+  /** Lists registered provider instances visible to the bound principal without waking cold agents. */
+  providers: { readonly input: ListProvidersQueryV1; readonly output: PageV1<ProviderSummaryV1> }
   /** Lists readable sessions without waking cold agents. */
   list: { readonly input: SessionListQueryV1; readonly output: PageV1<SessionObservation> }
   /** Latest projection of one session; `NOT_FOUND` also when the principal may not read it. */

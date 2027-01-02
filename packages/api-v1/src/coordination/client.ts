@@ -30,6 +30,7 @@ import type {
   ListReportsQueryV1,
   ListRunsQueryV1,
   ListTasksQueryV1,
+  QueryReportsQueryV1,
   RecordAttemptOutcomeInputV1,
   ReportCommandReceiptV1,
   RetryAttemptInputV1,
@@ -54,6 +55,8 @@ export interface CoordinationQueriesV1 {
   listAttempts: { readonly input: ListAttemptsQueryV1; readonly output: PageV1<AttemptRecordV1> }
   /** Lists independent reports submitted for a task. */
   listReports: { readonly input: ListReportsQueryV1; readonly output: PageV1<TaskReportRecordV1> }
+  /** Lists independent reports matching optional task, scope, and/or recipient filters. */
+  queryReports: { readonly input: QueryReportsQueryV1; readonly output: PageV1<TaskReportRecordV1> }
   /** Inspects the active execution lease held on a session, or `null` when idle. */
   getSessionLease: { readonly input: GetSessionLeaseQueryV1; readonly output: ExecutionLeaseV1 | null }
 }

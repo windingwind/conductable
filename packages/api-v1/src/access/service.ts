@@ -5,6 +5,7 @@
  * method takes a caller, sender or reader and no consumer can obtain a default owner view.
  */
 import type { Disposer, ResultV1 } from '../common/index.js'
+import type { ConductorClientV1 } from '../conductor/client.js'
 import type { CoordinationClientV1 } from '../coordination/client.js'
 import type { MessagingClientV1 } from '../messaging/client.js'
 import type { OrganizationClientV1 } from '../organization/client.js'
@@ -26,6 +27,8 @@ export interface BoundClientV1 {
   readonly session: SessionClientV1
   /** Coordination view bound to the principal (optional until `@conductable/session` wires the slot). */
   readonly coordination?: CoordinationClientV1
+  /** Conductor configuration view bound to the principal; returns `UNAVAILABLE` when `@conductable/conductor` is absent. */
+  readonly conductor?: ConductorClientV1
   /** Ok while the binding is valid; `FORBIDDEN` once invalidated. */
   check(): ResultV1<void>
   /** Calls `listener` once when the client is invalidated. */
@@ -57,6 +60,12 @@ export type BoundViewProviderV1 =
       readonly kind: 'coordination'
       /** Opens the coordination view for `principal`. */
       open(principal: AccessPrincipalV1): CoordinationClientV1
+    }
+  | {
+      /** View slot. */
+      readonly kind: 'conductor'
+      /** Opens the conductor configuration view for `principal`. */
+      open(principal: AccessPrincipalV1): ConductorClientV1
     }
 
 /** Access service provided under `ACCESS_SERVICE_KEY`. Registrations throw a `CONFLICT` error on a duplicate active slot or id. */
