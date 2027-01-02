@@ -339,6 +339,12 @@ jobs:
             [ "$team" = "$DSH_TEAM_ID" ] || fail "TeamIdentifier '$team' != $DSH_TEAM_ID ($ver)"
             spctl --assess --type execute "$out_app" || fail "spctl rejected $ver"
           }
+          # Same preflight as host (A-16): a missing pin skips, except for main; a malformed SHA fails.
+          [ -n "$DSH_VERSION" ] && [ -n "$DSH_DMG_URL" ] && [ -n "$DSH_DMG_SHA256" ] \
+            && [ -n "$DSH_VERSION_2" ] && [ -n "$DSH_DMG2_URL" ] && [ -n "$DSH_DMG2_SHA256" ] && [ -n "$DSH_TEAM_ID" ] \
+            || skip_or_fail_main "DSH versions, download URLs, SHA-256s or team id not pinned"
+          [[ "$DSH_DMG_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "pinned alpha.1 SHA-256 is not 64 lowercase hex digits"
+          [[ "$DSH_DMG2_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "pinned alpha.2 SHA-256 is not 64 lowercase hex digits"
           fetch_and_verify_dmg "$DSH_VERSION" "$DSH_DMG_URL" "$DSH_DMG_SHA256" "$RUNNER_TEMP/dsh-alpha1/DeepSeek Harness.app"
           fetch_and_verify_dmg "$DSH_VERSION_2" "$DSH_DMG2_URL" "$DSH_DMG2_SHA256" "$RUNNER_TEMP/dsh-alpha2/DeepSeek Harness.app"
           {
@@ -367,7 +373,7 @@ jobs:
           pnpm test:install || rc=$?
           # Exit 3 = NOT_VERIFIED: a hard fail for main and PRs into main; a warning elsewhere
           if [ "$rc" -eq 3 ] && [ "$INSTALL_SKIP_FORBIDDEN" != true ]; then
-            echo "::warning title=install NOT_VERIFIED::pnpm test:install exited 3 (NOT_VERIFIED)"
+            echo "::warning title=install skipped (NOT_VERIFIED)::pnpm test:install exited 3 (NOT_VERIFIED)"
             exit 0
           fi
           exit "$rc"
