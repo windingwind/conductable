@@ -217,8 +217,26 @@ describe('tools/ic-build Wave-2 structured PR-body model & fail-closed validatio
         auditViolations.some((v) => /gateChanges invalid or placeholder summary/.test(v)),
     )
 
+    // 10. Codex4 Major 2a: dropping COMP-02 via notVerifiedRows.pop() fails validation
+    const poppedBlocker = baseModel()
+    poppedBlocker.evidence.notVerifiedRows.pop()
+    assert.ok(
+      validateW2IcPrBodyModel(poppedBlocker).some((v) => /notVerifiedRows missing expected blocker ID: COMP-02/.test(v)),
+      'must reject dropped COMP-02 blocker row',
+    )
+
+    // 11. Codex4 Major 2b: replacing populated supplementaryRows with [] fails validation
+    const clearedSup = baseModel()
+    clearedSup.evidence.supplementaryRows = []
+    assert.ok(
+      validateW2IcPrBodyModel(clearedSup).some((v) => /supplementaryRows missing expected check/.test(v)),
+      'must reject clearing populated supplementaryRows',
+    )
+
     // Rendering any invalid model throws
     assert.throws(() => renderW2IcPrBodyFromModel(badGateStatus), /Refusing W2 IC PR body/)
+    assert.throws(() => renderW2IcPrBodyFromModel(poppedBlocker), /Refusing W2 IC PR body/)
+    assert.throws(() => renderW2IcPrBodyFromModel(clearedSup), /Refusing W2 IC PR body/)
   })
 
   it('rejects missing/contradictory counts and blocker data (Codex4 Major 2 + earlier controls) while preserving stale/missing dry-run refresh', () => {
@@ -293,7 +311,7 @@ describe('tools/ic-build Wave-2 structured PR-body model & fail-closed validatio
     assert.doesNotMatch(staleBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
     assert.match(staleBody, /\| `E01` \| — \| `owner input` \|/)
 
-    // 8. Affirmative all-pass (PASS=48, NOT_VERIFIED=0, up-to-date, notVerifiedRows=[]) -> succeeds with all-pass row
+    // 8. Affirmative all-pass (PASS=48, NOT_VERIFIED=0, up-to-date, notVerifiedRows=[], no pending gates) -> succeeds with all-pass row
     const allPassBody = renderIcPrBody(
       makeBaseW2Input({
         evidenceCounts: { PASS: 48, NOT_VERIFIED: 0 },
@@ -303,7 +321,34 @@ describe('tools/ic-build Wave-2 structured PR-body model & fail-closed validatio
     )
     assert.match(allPassBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
 
+    // 8b. Codex4 Major 1a: pendingGates=['compat'] MUST prevent all-pass even when PASS=48, NOT_VERIFIED=0, notVerifiedRows=[]
+    const pendingGateBody = renderIcPrBody(
+      makeBaseW2Input({
+        evidenceCounts: { PASS: 48, NOT_VERIFIED: 0 },
+        committedEvidenceStatus: 'up-to-date',
+        notVerifiedRows: [],
+        pendingGates: ['compat'],
+      }),
+    )
+    assert.doesNotMatch(pendingGateBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+    assert.match(pendingGateBody, /Not all pass: required gate\(s\) remain pending\/NOT_VERIFIED \(`compat`\)/)
+
+    // 8c. Codex4 Major 1b: mutating committedEvidenceStatus to 'stale' on a pre-built model MUST NOT trust cached allPass=true
+    const mutatedModel = buildW2IcPrBodyModel(
+      makeBaseW2Input({
+        evidenceCounts: { PASS: 48, NOT_VERIFIED: 0 },
+        committedEvidenceStatus: 'up-to-date',
+        notVerifiedRows: [],
+      }),
+    )
+    assert.equal(mutatedModel.evidence.allPass, true)
+    mutatedModel.evidence.committedEvidenceStatus = 'stale'
+    const mutatedBody = renderW2IcPrBodyFromModel(mutatedModel)
+    assert.doesNotMatch(mutatedBody, /All Wave-2 acceptance criteria are `W2: PASS`/)
+    assert.match(mutatedBody, /Fresh dry-run has 0 blockers; refresh committed/)
+
     // 9. Clearing final blocker on stale or missing committed matrix -> succeeds, emits refresh-required row, NEVER claims committed all-pass
+    //    and missing matrix labels counts as fresh dry-run (not "from committed")
     for (const st of ['stale', 'missing']) {
       const cleared = renderIcPrBody(
         makeBaseW2Input({
@@ -315,6 +360,10 @@ describe('tools/ic-build Wave-2 structured PR-body model & fail-closed validatio
       )
       assert.match(cleared, /Fresh dry-run has 0 blockers; refresh committed/)
       assert.doesNotMatch(cleared, /All Wave-2 acceptance criteria are `W2: PASS`/)
+      if (st === 'missing') {
+        assert.match(cleared, /from fresh dry-run on `integration\/w2@/)
+        assert.doesNotMatch(cleared, /from committed `integration\/w2@/)
+      }
     }
 
     // 10. End-to-end dry-run artifact output via runW2IcBuild (pure in-memory adapter, zero git ops):

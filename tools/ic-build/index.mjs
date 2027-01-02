@@ -1414,6 +1414,12 @@ export function buildW2IcPrBodyModel(data) {
     },
     gates,
     expectedSuites: Object.keys(suites),
+    expectedNotVerifiedTestIds: Array.isArray(notVerifiedRows)
+      ? notVerifiedRows.map((r) => r.testId).filter((id) => typeof id === 'string' && id.trim().length > 0)
+      : [],
+    expectedSupplementaryChecks: Array.isArray(data.supplementaryRows)
+      ? data.supplementaryRows.map((s) => s?.check).filter((c) => typeof c === 'string' && c.trim().length > 0)
+      : [],
     evidence: {
       evidenceDocRel: 'docs/delivery/W2-evidence.md',
       evidenceIndexRel: 'docs/delivery/evidence-index.md',
@@ -1603,6 +1609,12 @@ export function validateW2IcPrBodyModel(model) {
         }
       }
 
+      for (const expectedId of model.expectedNotVerifiedTestIds ?? []) {
+        if (!nvRows.some((r) => r?.testId === expectedId)) {
+          violations.push(`notVerifiedRows missing expected blocker ID: ${expectedId}`)
+        }
+      }
+
       for (const row of nvRows) {
         if (
           !row ||
@@ -1635,6 +1647,11 @@ export function validateW2IcPrBodyModel(model) {
     if (!Array.isArray(ev.supplementaryRows)) {
       violations.push('evidence.supplementaryRows must be an array')
     } else {
+      for (const expectedCheck of model.expectedSupplementaryChecks ?? []) {
+        if (!ev.supplementaryRows.some((s) => s?.check === expectedCheck)) {
+          violations.push(`supplementaryRows missing expected check: ${expectedCheck}`)
+        }
+      }
       for (const s of ev.supplementaryRows) {
         if (
           !s ||
@@ -1764,21 +1781,46 @@ export function renderW2IcPrBodyFromModel(model) {
     lines.push(`- Acceptance matrix: [\`${evidence.evidenceDocRel}\`](${evidence.evidenceDocRel})`)
   }
   lines.push(`- Evidence index: [\`${evidence.evidenceIndexRel}\`](${evidence.evidenceIndexRel})`)
-  lines.push(
-    `- Requirement row counts (from committed \`${scope.integrationBranch}@${shortInt}\`): \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\``,
-  )
+  if (evStatus === 'missing') {
+    lines.push(
+      `- Requirement row counts (from fresh dry-run on \`${scope.integrationBranch}@${shortInt}\`; \`${evidence.evidenceDocRel}\` not yet committed): \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\``,
+    )
+  } else {
+    lines.push(
+      `- Requirement row counts (from committed \`${scope.integrationBranch}@${shortInt}\`): \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\``,
+    )
+  }
   lines.push('')
+
+  // Derive all-pass strictly at render time from validated evidence AND required gate states
+  // (never trust a cached model.evidence.allPass flag; PR-only api-diff is explicitly PENDING).
+  const pendingOrNotVerifiedGates = gates
+    .filter((g) => g.pending === 'YES' || g.status.startsWith('`NOT_VERIFIED`'))
+    .map((g) => g.name)
+  const allRequiredGatesReady = pendingOrNotVerifiedGates.length === 0
+  const derivedAllPass =
+    allRequiredGatesReady &&
+    evStatus === 'up-to-date' &&
+    evidence.committedCounts.PASS > 0 &&
+    evidence.committedCounts.NOT_VERIFIED === 0 &&
+    nvRows.length === 0 &&
+    (evidence.freshCounts === null ||
+      (evidence.freshCounts.NOT_VERIFIED === 0 &&
+        evidence.freshCounts.PASS === evidence.committedCounts.PASS))
 
   lines.push('### `NOT_VERIFIED` rows and blockers')
   lines.push('')
   if (isDryRunRefreshState && nvRows.length === 0) {
-    const freshSummary =
-      evidence.freshCounts !== null
-        ? ` (\`W2: PASS=${evidence.freshCounts.PASS}\`, \`W2: NOT_VERIFIED=0\`)`
-        : ''
-    lines.push(
-      `> Note: committed \`${evidence.evidenceDocRel}\` is ${evStatus} (committed counts: \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\`); fresh dry-run matrix has 0 \`NOT_VERIFIED\` blockers${freshSummary}. Refresh and commit \`${evidence.evidenceDocRel}\` before live IC assembly.`,
-    )
+    const freshPassCount = evidence.freshCounts !== null ? evidence.freshCounts.PASS : evidence.committedCounts.PASS
+    if (evStatus === 'missing') {
+      lines.push(
+        `> Note: \`${evidence.evidenceDocRel}\` is not yet committed on \`${scope.integrationBranch}@${shortInt}\`; fresh dry-run matrix has 0 \`NOT_VERIFIED\` blockers (\`W2: PASS=${freshPassCount}\`, \`W2: NOT_VERIFIED=0\`). Commit \`${evidence.evidenceDocRel}\` before live IC assembly.`,
+      )
+    } else {
+      lines.push(
+        `> Note: committed \`${evidence.evidenceDocRel}\` is stale (committed counts: \`W2: PASS=${evidence.committedCounts.PASS}\`, \`W2: NOT_VERIFIED=${evidence.committedCounts.NOT_VERIFIED}\`); fresh dry-run matrix has 0 \`NOT_VERIFIED\` blockers (\`W2: PASS=${freshPassCount}\`, \`W2: NOT_VERIFIED=0\`). Refresh and commit \`${evidence.evidenceDocRel}\` before live IC assembly.`,
+      )
+    }
     lines.push('')
   } else if (evStatus === 'stale' && nvRows.length > 0) {
     lines.push(
@@ -1789,8 +1831,14 @@ export function renderW2IcPrBodyFromModel(model) {
   lines.push('| Test ID | Latest Artifact | Blocker | Reason |')
   lines.push('| --- | --- | --- | --- |')
   if (nvRows.length === 0) {
-    if (evidence.allPass) {
-      lines.push('| _none_ | — | — | All Wave-2 acceptance criteria are `W2: PASS` |')
+    if (derivedAllPass) {
+      lines.push(
+        '| _none_ | — | — | All Wave-2 acceptance criteria are `W2: PASS` (PR-only `api-diff` runs on IC PR to `main`) |',
+      )
+    } else if (!allRequiredGatesReady) {
+      lines.push(
+        `| _none_ | — | — | Not all pass: required gate(s) remain pending/NOT_VERIFIED (${pendingOrNotVerifiedGates.join(', ')}) |`,
+      )
     } else {
       lines.push(
         `| _none_ | — | — | Fresh dry-run has 0 blockers; refresh committed \`${evidence.evidenceDocRel}\` before live IC assembly (committed matrix is ${evStatus}, not yet verified all-pass) |`,
