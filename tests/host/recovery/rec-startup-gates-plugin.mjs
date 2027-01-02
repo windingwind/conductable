@@ -708,8 +708,8 @@ async function runFailClosedCases(ctx, mods) {
       } catch {
         badSchemaThrew = true
       }
-      await sleep(40)
       const observer1 = provided1.get(apiSession.RECOVERY_GATE_SERVICE_KEY)
+      await waitForCondition(() => observer1.snapshot().stages[0]?.status === 'failed')
       const snap1 = observer1.snapshot()
       stage1FailedStatus = snap1.stages[0]?.status
       stage1DownstreamPending = snap1.stages.slice(1).every((s) => s.status === 'pending')

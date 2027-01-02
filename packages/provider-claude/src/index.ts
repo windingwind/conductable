@@ -79,6 +79,22 @@ function createCordisLogger(ctx: Context): ClaudeLogger {
 }
 
 export { ClaudeRuntimeProvider } from './public/claude-provider.js'
+export {
+  adaptSessionClientToClaudeDecisionPort,
+  createClaudeDecisionBridge,
+  deriveClaudeDecisionExpiresAt,
+  deterministicClaudeApplyRequestId,
+  deterministicClaudeRequestDecisionId,
+  mapClaudePendingRequestToDecisionInput,
+  type ClaudeApplyDispatchResult,
+  type ClaudeApproverApplyPort,
+  type ClaudeDecisionApplyOutcome,
+  type ClaudeDecisionBridge,
+  type ClaudeDecisionBridgeOptions,
+  type ClaudeDecisionCoordinationPort,
+  type ClaudeDecisionSessionPort,
+  type MapClaudeRequestOptions,
+} from './public/claude-decision-bridge.js'
 export { ClaudeSdkTransport } from './infra/sdk-transport.js'
 export {
   CLAUDE_RECONCILE_PHASES,
