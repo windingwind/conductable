@@ -52,7 +52,7 @@ function satisfiesV2Range(version, range) {
   })
 }
 
-function attachTestV2Facade(ctx) {
+async function attachTestV2Facade(ctx) {
   const sessionV1 = ctx.get('conductableSessionV1')
   const organizationV1 = ctx.get('conductableOrganizationV1')
   const sessionV2 = {
@@ -112,7 +112,17 @@ function attachTestV2Facade(ctx) {
       }
     },
   }
-  return { sessionV2, organizationV2 }
+  const fork = ctx.plugin({
+    name: 'conductable-e07-v2-facade',
+    apply(c) {
+      c.provide('conductableSessionV2', sessionV2)
+      c.provide('conductableOrganizationV2', organizationV2)
+    },
+  })
+  await fork.await()
+  return {
+    dispose: () => fork.dispose(),
+  }
 }
 
 function captureUnsupportedCodeAndMessage(fn) {
@@ -194,9 +204,12 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
     'auth worker_a',
   )
 
-  // Attach test-v2 facade alongside v1 on the real DSH Cordis context.
+  // Attach and publish test-v2 facade under the two L6 service keys on the real DSH Cordis context,
+  // then resolve both services from `ctx` and verify service + client majors === 2.
   const exampleProvMod = await import(exampleProviderUrl)
-  const v2 = attachTestV2Facade(ctx)
+  const v2Handle = await attachTestV2Facade(ctx)
+  const sessionV2 = ctx.get('conductableSessionV2')
+  const organizationV2 = ctx.get('conductableOrganizationV2')
   const v1ProvId = 'example:e07-host-v1'
   const v2ProvId = 'example:e07-host-v2'
   const v1Prov = new exampleProvMod.ExampleRuntimeProvider({ id: v1ProvId })
@@ -206,11 +219,11 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
     'provider',
     exampleProvMod.buildExampleProviderRegistration(v1Prov, { id: v1ProvId, apiRange: '^1.0.0' }),
   )
-  const disposeV2Prov = v2.sessionV2.register(
+  const disposeV2Prov = sessionV2.register(
     'provider',
     exampleProvMod.buildExampleProviderRegistration(v2Prov, { id: v2ProvId, apiRange: '^2.0.0' }),
   )
-  const disposeV2Policy = v2.organizationV2.register('policy', {
+  const disposeV2Policy = organizationV2.register('policy', {
     id: 'e07-host-v2-policy',
     name: 'E07 Host V2 Policy',
     apiRange: '^2.0.0',
@@ -220,8 +233,8 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
     },
   })
 
-  const sessionV2Client = v2.sessionV2.openClient(owner)
-  const workerOrgV2 = v2.organizationV2.openClient(workerClient)
+  const sessionV2Client = sessionV2.openClient(owner)
+  const workerOrgV2 = organizationV2.openClient(workerClient)
 
   // Coexistence: create sessions on v1 and v2 and read back across facades.
   const v1Created = unwrapOk(
@@ -254,13 +267,13 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
   const badOldProv = new exampleProvMod.ExampleRuntimeProvider({ id: 'example:e07-host-bad-old' })
   const badNewProv = new exampleProvMod.ExampleRuntimeProvider({ id: 'example:e07-host-bad-new' })
   const refuseV2Old = captureUnsupportedCodeAndMessage(() =>
-    v2.sessionV2.register(
+    sessionV2.register(
       'provider',
       exampleProvMod.buildExampleProviderRegistration(badOldProv, { id: 'example:e07-host-bad-old', apiRange: '^1.0.0' }),
     ),
   )
   const refuseV2New = captureUnsupportedCodeAndMessage(() =>
-    v2.sessionV2.register(
+    sessionV2.register(
       'provider',
       exampleProvMod.buildExampleProviderRegistration(badNewProv, { id: 'example:e07-host-bad-new', apiRange: '^3.0.0' }),
     ),
@@ -272,7 +285,7 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
     ),
   )
   const refusePolicyOld = captureUnsupportedCodeAndMessage(() =>
-    v2.organizationV2.register('policy', {
+    organizationV2.register('policy', {
       id: 'e07-host-bad-pol-old',
       name: 'Bad Old',
       apiRange: '^1.0.0',
@@ -280,7 +293,7 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
     }),
   )
   const refusePolicyNew = captureUnsupportedCodeAndMessage(() =>
-    v2.organizationV2.register('policy', {
+    organizationV2.register('policy', {
       id: 'e07-host-bad-pol-new',
       name: 'Bad New',
       apiRange: '^3.0.0',
@@ -289,11 +302,11 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
   )
 
   // Prove zero partial registration: re-register every refused ID with a compatible range and dispose.
-  v2.sessionV2.register(
+  sessionV2.register(
     'provider',
     exampleProvMod.buildExampleProviderRegistration(badOldProv, { id: 'example:e07-host-bad-old', apiRange: '^2.0.0' }),
   )()
-  v2.sessionV2.register(
+  sessionV2.register(
     'provider',
     exampleProvMod.buildExampleProviderRegistration(badNewProv, { id: 'example:e07-host-bad-new', apiRange: '^2.0.0' }),
   )()
@@ -301,13 +314,13 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
     'provider',
     exampleProvMod.buildExampleProviderRegistration(badNewProv, { id: 'example:e07-host-bad-v1', apiRange: '^1.0.0' }),
   )()
-  v2.organizationV2.register('policy', {
+  organizationV2.register('policy', {
     id: 'e07-host-bad-pol-old',
     name: 'Clean Old',
     apiRange: '^2.0.0',
     evaluate: () => undefined,
   })()
-  v2.organizationV2.register('policy', {
+  organizationV2.register('policy', {
     id: 'e07-host-bad-pol-new',
     name: 'Clean New',
     apiRange: '^2.0.0',
@@ -345,9 +358,14 @@ export async function runE07Boot1(ctx, mods, tracePath, statePath) {
   disposeV1Prov()
   v2Prov.dispose()
   v1Prov.dispose()
+  await v2Handle.dispose()
 
   writeJson(statePath, { workerAId, preUpgradeName })
   emit(tracePath, 'e07/boot1', {
+    sessionV2ServiceMajor: sessionV2.apiMajor,
+    orgV2ServiceMajor: organizationV2.apiMajor,
+    sessionV2ClientMajor: sessionV2Client.apiMajor,
+    orgV2ClientMajor: workerOrgV2.apiMajor,
     v1SessionId: v1Created.sessionId,
     v2SessionId: v2Created.sessionId,
     distinctSessionIds: v1Created.sessionId !== v2Created.sessionId,
@@ -400,11 +418,15 @@ export async function runE07Boot2(ctx, mods, tracePath, statePath) {
   emit(tracePath, 'probe/done', { scenario: 'e07-boot2' })
 }
 
-/** Boot 3: verify rollback restored pre-upgrade template history and worker name. */
+/** Boot 3: verify rollback restored pre-upgrade template history, worker name, and baseline API RC activation. */
 export async function runE07Boot3(ctx, mods, tracePath, statePath) {
   const saved = readJson(statePath)
+  const profileDir = process.env.CONDUCTABLE_E07_RC_PROFILE_DIR
+  if (!profileDir) throw new Error('CONDUCTABLE_E07_RC_PROFILE_DIR is required')
+
   const turnTriggers = new Map()
   const { owner } = await mountConductableStack(ctx, mods, turnTriggers)
+  await activateFrozenRcPlugin(ctx, profileDir)
 
   const templates = unwrapOk(await owner.organization.query('listTemplates', {}), 'boot3 templates')
   const participants = unwrapOk(await owner.organization.query('participants', {}), 'boot3 participants')

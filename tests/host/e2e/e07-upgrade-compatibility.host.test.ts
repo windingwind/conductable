@@ -18,11 +18,16 @@
  */
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { extractTarballToNodeModules } from '../../../scripts/compat/build-rc-fixture.mjs'
-import { loadComp01Baseline, packCurrentApiV1Tarball } from '../../../scripts/compat/pack-rc-baseline.mjs'
+import { buildApiReport } from '../../../scripts/api-report.mjs'
+import { extractTarballToNodeModules, sha256Hex } from '../../../scripts/compat/build-rc-fixture.mjs'
+import {
+  loadComp01Baseline,
+  packCurrentApiV1Tarball,
+  verifyFrozenBaselineArtifacts,
+} from '../../../scripts/compat/pack-rc-baseline.mjs'
 import {
   E07_FROZEN_RC_PKG_NAME,
   createFrozenRcPluginTarball,
@@ -135,17 +140,27 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     mkdirSync(profilePluginDir, { recursive: true })
     mkdirSync(backupDir, { recursive: true })
 
-    // Prepare L4's packed unmodified COMP-01 RC consumer plugin tarball + current @conductable/api-v1 tarball.
-    if (!process.env['CONDUCTABLE_COMP01_FROZEN_DIR']) {
-      ensureBaselineCommitAvailable(REPO_ROOT, loadComp01Baseline(REPO_ROOT).gitRef)
+    // Prepare L4's packed unmodified COMP-01 RC consumer plugin tarball + baseline & candidate @conductable/api-v1 tarballs.
+    const trimmedFrozenDir = process.env['CONDUCTABLE_COMP01_FROZEN_DIR']?.trim() || undefined
+    const baselineDesc = loadComp01Baseline(REPO_ROOT)
+    if (!trimmedFrozenDir && !baselineDesc.isRealFrozenRc) {
+      ensureBaselineCommitAvailable(REPO_ROOT, baselineDesc.gitRef)
     }
     const prepared = prepareComp01FrozenConsumer({
       repoRoot: REPO_ROOT,
       workDir,
-      ...(process.env['CONDUCTABLE_COMP01_FROZEN_DIR']
-        ? { frozenDir: process.env['CONDUCTABLE_COMP01_FROZEN_DIR'] }
-        : {}),
+      ...(trimmedFrozenDir ? { frozenDir: trimmedFrozenDir } : {}),
     })
+    const baselineApiTarballPath = trimmedFrozenDir
+      ? verifyFrozenBaselineArtifacts({ baselineDir: trimmedFrozenDir, baseline: baselineDesc }).tarballPath
+      : (() => {
+          const baseRoot = resolve(dirname(prepared.compiledConsumerPath), '../..')
+          const manifest = JSON.parse(readFileSync(join(baseRoot, 'baseline-manifest.json'), 'utf8')) as {
+            tarball: string
+          }
+          return resolve(baseRoot, manifest.tarball)
+        })()
+    const baselineApiTarballSha256 = sha256Hex(readFileSync(baselineApiTarballPath))
     const rcPluginTarball = createFrozenRcPluginTarball({
       destTarball: join(workDir, 'e07-frozen-rc-consumer.tgz'),
       scratchDir: workDir,
@@ -156,13 +171,40 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     })
     extractTarballToNodeModules(rcPluginTarball.tarballPath, profilePluginDir, E07_FROZEN_RC_PKG_NAME)
     const currentApiTar = packCurrentApiV1Tarball(REPO_ROOT, workDir)
-    stageProfileApiGraph(profilePluginDir, currentApiTar.tarballPath, '0.0.0')
+    expect(currentApiTar.tarballSha256).not.toBe(baselineApiTarballSha256)
 
-    // Seed operator-owned user patch file inside host.homeDir and snapshot its byte-for-byte SHA-256.
+    // Boot 1 stages the real BASELINE @conductable/api-v1 tarball.
+    stageProfileApiGraph(profilePluginDir, baselineApiTarballPath, '0.0.0')
+    const stagedApiDir = join(profilePluginDir, 'node_modules', '@conductable', 'api-v1')
+    const baselineApiReportSha = sha256Hex(buildApiReport(stagedApiDir))
+
+    // Seed a valid operator-owned Cordis plugin + patch file loaded on ALL THREE boots and verify
+    // both its observable activation effect AND byte-for-byte patch preservation.
+    const operatorPluginPath = join(workDir, 'user-operator-plugin.mjs')
+    writeFileSync(
+      operatorPluginPath,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'export const name = "conductable-e07-operator-patch";',
+        'export function apply() {',
+        '  const out = process.env.CONDUCTABLE_E07_OPERATOR_OUT;',
+        '  const nonce = process.env.CONDUCTABLE_E07_OPERATOR_NONCE;',
+        '  if (out && nonce) writeFileSync(out, JSON.stringify({ nonce, marker: "operator-patch-active-v1" }), "utf8");',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
     const userPatchPath = join(host.homeDir, 'user-custom.patch.yml')
     writeFileSync(
       userPatchPath,
-      '# Operator custom patch preserved byte-for-byte across real DSH boots, upgrades, and rollback\n- insert:\n    - id: custom-user-override\n      name: example-user-plugin\n',
+      [
+        '# Operator custom patch loaded on all three boots and preserved byte-for-byte',
+        '- insert:',
+        '    - id: conductable-e07-operator-patch',
+        `      name: ${JSON.stringify(operatorPluginPath)}`,
+        '',
+      ].join('\n'),
       'utf8',
     )
     const initialUserFiles = verifyByteForByteFiles(host.homeDir, [{ label: 'user-patch', path: userPatchPath }])
@@ -175,13 +217,17 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     const trace3Path = join(host.homeDir, 'e07-boot3.jsonl')
     const rcReport1Path = join(workDir, 'e07-rc-report-boot1.json')
     const rcReport2Path = join(workDir, 'e07-rc-report-boot2.json')
+    const rcReport3Path = join(workDir, 'e07-rc-report-boot3.json')
+    const opOut1Path = join(workDir, 'e07-op-boot1.json')
+    const opOut2Path = join(workDir, 'e07-op-boot2.json')
+    const opOut3Path = join(workDir, 'e07-op-boot3.json')
 
     // ------------------------------------------------------------------
     // Boot 1: v1+v2 coexistence, range refusal, zero partial registration,
-    //         RC consumer activation at api-v1@0.0.0, seed template + edit
+    //         RC consumer activation against BASELINE api-v1@0.0.0, seed template + edit
     // ------------------------------------------------------------------
     const proc1 = await host.boot({
-      patches: [patchFile],
+      patches: [patchFile, userPatchPath],
       timeoutMs: 45_000,
       extraEnv: {
         ...baseModuleEnv(),
@@ -191,6 +237,8 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
         CONDUCTABLE_E07_RC_PROFILE_DIR: profilePluginDir,
         CONDUCTABLE_E07_RC_PROBE_OUT: rcReport1Path,
         CONDUCTABLE_E07_RC_PROBE_NONCE: 'e07-boot1-nonce',
+        CONDUCTABLE_E07_OPERATOR_OUT: opOut1Path,
+        CONDUCTABLE_E07_OPERATOR_NONCE: 'e07-op-boot1',
       },
     })
     let events1: Awaited<ReturnType<typeof waitForHostE2eEvent>>
@@ -201,6 +249,10 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
       await proc1.shutdown()
     }
 
+    expect(JSON.parse(readFileSync(opOut1Path, 'utf8'))).toEqual({
+      nonce: 'e07-op-boot1',
+      marker: 'operator-patch-active-v1',
+    })
     const rcReport1 = readFrozenRcActivationReport({
       reportPath: rcReport1Path,
       expectedNonce: 'e07-boot1-nonce',
@@ -212,6 +264,10 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
 
     const boot1 = events1.find(e => e.event === 'e07/boot1')
     expect(boot1).toBeDefined()
+    expect(boot1?.['sessionV2ServiceMajor']).toBe(2)
+    expect(boot1?.['orgV2ServiceMajor']).toBe(2)
+    expect(boot1?.['sessionV2ClientMajor']).toBe(2)
+    expect(boot1?.['orgV2ClientMajor']).toBe(2)
     expect(boot1?.['distinctSessionIds']).toBe(true)
     expect(boot1?.['v1ListHasBoth']).toBe(true)
     expect(boot1?.['v2ListHasBoth']).toBe(true)
@@ -231,7 +287,7 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     expect(refusals['refusePolicyOld']?.code).toBe('UNSUPPORTED')
     expect(refusals['refusePolicyNew']?.code).toBe('UNSUPPORTED')
 
-    // Backup pre-upgrade SQLite databases and upgrade staged api-v1 to 0.0.1.
+    // Backup pre-upgrade SQLite databases and upgrade staged api-v1 from BASELINE to CURRENT CANDIDATE (0.0.1).
     const orgDbPath = findProfileSqlitePath(host.homeDir, 'organization.sqlite')
     const msgDbPath = findProfileSqlitePath(host.homeDir, 'messaging.sqlite')
     const orgBackupPath = join(backupDir, 'organization.sqlite.bak')
@@ -239,14 +295,16 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     copyFileSync(orgDbPath, orgBackupPath)
     copyFileSync(msgDbPath, msgBackupPath)
     stageProfileApiGraph(profilePluginDir, currentApiTar.tarballPath, '0.0.1')
+    const upgradedApiReportSha = sha256Hex(buildApiReport(stagedApiDir))
+    expect(upgradedApiReportSha).not.toBe(baselineApiReportSha)
 
     // ------------------------------------------------------------------
-    // Boot 2: upgraded real DSH process — verify byte-for-byte user patch,
-    //         persisted template/worker state, RC consumer at api-v1@0.0.1,
-    //         and apply post-upgrade edit
+    // Boot 2: upgraded real DSH process — verify byte-for-byte user patch +
+    //         active operator plugin, persisted template/worker state, RC
+    //         consumer at candidate api-v1@0.0.1, and apply post-upgrade edit
     // ------------------------------------------------------------------
     const proc2 = await host.boot({
-      patches: [patchFile],
+      patches: [patchFile, userPatchPath],
       timeoutMs: 45_000,
       extraEnv: {
         ...baseModuleEnv(),
@@ -256,6 +314,8 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
         CONDUCTABLE_E07_RC_PROFILE_DIR: profilePluginDir,
         CONDUCTABLE_E07_RC_PROBE_OUT: rcReport2Path,
         CONDUCTABLE_E07_RC_PROBE_NONCE: 'e07-boot2-nonce',
+        CONDUCTABLE_E07_OPERATOR_OUT: opOut2Path,
+        CONDUCTABLE_E07_OPERATOR_NONCE: 'e07-op-boot2',
       },
     })
     let events2: Awaited<ReturnType<typeof waitForHostE2eEvent>>
@@ -266,6 +326,10 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
       await proc2.shutdown()
     }
 
+    expect(JSON.parse(readFileSync(opOut2Path, 'utf8'))).toEqual({
+      nonce: 'e07-op-boot2',
+      marker: 'operator-patch-active-v1',
+    })
     const rcReport2 = readFrozenRcActivationReport({
       reportPath: rcReport2Path,
       expectedNonce: 'e07-boot2-nonce',
@@ -288,20 +352,29 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     expect(boot2?.['workerNameAfterPostUpgradeEdit']).toBe('Worker A (Post-Upgrade Real Host)')
 
     // ------------------------------------------------------------------
-    // Boot 3: restore SQLite backup (rollback) while leaving user patch
-    //         untouched; verify rollback restored pre-upgrade state
+    // Boot 3: restore BOTH pre-upgrade SQLite backup AND baseline api-v1@0.0.0
+    //         tarball (rollback) while leaving user patch untouched; verify
+    //         fresh baseline RC activation, active operator patch, and rollback state
     // ------------------------------------------------------------------
     copyFileSync(orgBackupPath, orgDbPath)
     copyFileSync(msgBackupPath, msgDbPath)
+    stageProfileApiGraph(profilePluginDir, baselineApiTarballPath, '0.0.0')
+    const rolledBackApiReportSha = sha256Hex(buildApiReport(stagedApiDir))
+    expect(rolledBackApiReportSha).toBe(baselineApiReportSha)
 
     const proc3 = await host.boot({
-      patches: [patchFile],
+      patches: [patchFile, userPatchPath],
       timeoutMs: 45_000,
       extraEnv: {
         ...baseModuleEnv(),
         CONDUCTABLE_HOST_E2E_SCENARIO: 'e07-boot3',
         CONDUCTABLE_HOST_E2E_TRACE: trace3Path,
         CONDUCTABLE_HOST_E2E_STATE: statePath,
+        CONDUCTABLE_E07_RC_PROFILE_DIR: profilePluginDir,
+        CONDUCTABLE_E07_RC_PROBE_OUT: rcReport3Path,
+        CONDUCTABLE_E07_RC_PROBE_NONCE: 'e07-boot3-nonce',
+        CONDUCTABLE_E07_OPERATOR_OUT: opOut3Path,
+        CONDUCTABLE_E07_OPERATOR_NONCE: 'e07-op-boot3',
       },
     })
     let events3: Awaited<ReturnType<typeof waitForHostE2eEvent>>
@@ -311,6 +384,19 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     } finally {
       await proc3.shutdown()
     }
+
+    expect(JSON.parse(readFileSync(opOut3Path, 'utf8'))).toEqual({
+      nonce: 'e07-op-boot3',
+      marker: 'operator-patch-active-v1',
+    })
+    const rcReport3 = readFrozenRcActivationReport({
+      reportPath: rcReport3Path,
+      expectedNonce: 'e07-boot3-nonce',
+      expectedConsumerSha256: prepared.consumerSha256,
+      expectedApiV1Version: '0.0.0',
+      workDir,
+    })
+    expect(rcReport3.ok).toBe(true)
 
     const userFilesAfterRollback = verifyByteForByteFiles(
       host.homeDir,
@@ -323,9 +409,10 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
     expect(boot3?.['templatePersistedAfterRollback']).toBe(true)
     expect(boot3?.['workerNameAfterRollback']).toBe('Worker A (Pre-Upgrade Real Host)')
 
+    const usedRetainedSource = prepared.source === 'frozen-dir' && prepared.isRealFrozenRc
     const subCriteria = {
-      standinBaselineRehearsal: 'PASS',
-      frozenV1Unmodified: prepared.isRealFrozenRc ? 'PASS' : 'NOT_VERIFIED',
+      standinBaselineRehearsal: usedRetainedSource ? 'NOT_APPLICABLE' : 'PASS',
+      frozenV1Unmodified: usedRetainedSource ? 'PASS' : 'NOT_VERIFIED',
       v1V2Coexistence: 'PASS',
       incompatibleRangeRefused: 'PASS',
       upgradePreservesDataAndPatches: 'PASS',
@@ -343,7 +430,9 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
       },
       actual: {
         subCriteria,
+        consumerSource: prepared.source,
         userPatchSha256: initialUserFiles.digests['user-patch'],
+        baselineApiTarballSha256,
         rcPluginTarballSha256: rcPluginTarball.sha256,
         rcConsumerSha256: prepared.consumerSha256,
         currentApiTarballSha256: currentApiTar.tarballSha256,
@@ -351,14 +440,17 @@ describe('Wave-2 real-DSH-host E07 scenario driver (upgrade compatibility, v1+v2
       sideEffects: {
         realDshBoots: 3,
         sqliteRollbackVerified: true,
+        apiTarballRollbackVerified: true,
       },
       logs: [
-        '[E07-host] boot1 verified packed RC consumer activation (0.0.0), v1+v2 coexistence, and incompatible range refusal with zero partial registration',
-        '[E07-host] boot2 verified byte-for-byte user patch, persisted template/worker state, and packed RC consumer activation against upgraded api-v1@0.0.1',
-        '[E07-host] boot3 verified rollback restored pre-upgrade state and preserved user patch byte-for-byte',
+        '[E07-host] boot1 verified packed RC consumer activation against baseline api-v1@0.0.0, active operator patch, v1+v2 coexistence (major 2 services+clients), and incompatible range refusal with zero partial registration',
+        '[E07-host] boot2 verified byte-for-byte + active operator patch, persisted template/worker state, and packed RC consumer activation against upgraded candidate api-v1@0.0.1',
+        '[E07-host] boot3 verified rollback restored pre-upgrade SQLite + baseline api-v1@0.0.0 with fresh RC activation report and byte-for-byte + active operator patch',
       ],
       trace: [...events1, ...events2, ...events3].map(e => ({ ...e })),
-      notes: 'Real pinned DSH host E07 run composing L4 frozen-RC plugin activation and byte-for-byte user-patch checks with L6 v1+test-v2 coexistence and range refusal across 3 real DSH boots; frozenV1Unmodified remains NOT_VERIFIED until retained RC artifacts are pinned.',
+      notes: usedRetainedSource
+        ? 'Real pinned DSH host E07 run verified retained frozen RC consumer across baseline -> candidate -> baseline rollback, active byte-for-byte operator patch, and v1+test-v2 coexistence.'
+        : 'Real pinned DSH host E07 run verified stand-in baseline -> candidate -> baseline rollback, active byte-for-byte operator patch, and v1+test-v2 coexistence; frozenV1Unmodified remains NOT_VERIFIED until retained RC artifacts are pinned.',
       evidenceRoot,
       caseSlug: 'e07-host-scripted',
     })
