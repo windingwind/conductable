@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import type { IngressId, IngressVerifierV1 } from '../access/index.js'
+import { conductableError, isConductableErrorV1 } from '../common/index.js'
 import {
   isValidPairingCodeTtlMs,
   MAX_PAIRING_CODE_TTL_MS,
+  type ChannelEndpointPlatform,
   type IssuePairingCodeInputV1,
   type IssuePairingCodeReceiptV1,
   type OrganizationCommandsV1,
@@ -93,5 +96,49 @@ describe('organization pairing contract (D325 / ADR-0013 Q3)', () => {
     expect(revokeOut.revoked).toBe(true)
     expect(redeemIn.credential.kind).toBe('channelIdentity')
     expect(redeemOut.epoch).toBe(1)
+  })
+
+  it('enforces single-slot per-channel pairing ingress registration with CONFLICT on duplicate', () => {
+    const slots = new Map<ChannelEndpointPlatform, IngressVerifierV1>()
+    const byId = new Set<IngressId>()
+    const registry: OrganizationRegistryV1 = {
+      register: () => () => {},
+      registerPairingIngress(channel, verifier) {
+        if (slots.has(channel) || byId.has(verifier.id)) {
+          throw conductableError('CONFLICT', `pairing ingress already registered for ${channel}`)
+        }
+        slots.set(channel, verifier)
+        byId.add(verifier.id)
+        return () => {
+          slots.delete(channel)
+          byId.delete(verifier.id)
+        }
+      },
+    }
+
+    const v1: IngressVerifierV1 = {
+      id: 'channel-telegram' as IngressId,
+      accepts: ['channelIdentity'],
+      verify: async () => undefined,
+    }
+    const v2: IngressVerifierV1 = {
+      id: 'rogue-telegram' as IngressId,
+      accepts: ['channelIdentity'],
+      verify: async () => undefined,
+    }
+
+    const dispose1 = registry.registerPairingIngress!('telegram', v1)
+    let caught: unknown
+    try {
+      registry.registerPairingIngress!('telegram', v2)
+    } catch (err) {
+      caught = err
+    }
+    expect(isConductableErrorV1(caught) && caught.code === 'CONFLICT').toBe(true)
+
+    // Disposing frees the single slot for re-registration
+    dispose1()
+    const dispose2 = registry.registerPairingIngress!('telegram', v2)
+    dispose2()
   })
 })

@@ -42,15 +42,18 @@ export interface IssuePairingCodeInputV1 {
 /**
  * Receipt of `issuePairingCode`.
  *
- * Plaintext `code` is present ONLY when `replayed === false`. Replaying the same `requestId`
- * returns `replayed: true` with `code` omitted so plaintext codes are never persisted at rest.
+ * Plaintext `code` is present ONLY on initial issuance (`replayed === false`) and MUST be omitted
+ * on idempotent replay (`replayed === true`) so plaintext codes are never persisted at rest.
  */
 export interface IssuePairingCodeReceiptV1 {
   /** Idempotency key. */
   readonly requestId: RequestId
   /** Stable id of the issued pairing code (safe to log and pass to `revokePairingCode`). */
   readonly pairingCodeId: PairingCodeId
-  /** High-entropy single-use plaintext code; present ONLY on initial issuance (`replayed === false`). */
+  /**
+   * High-entropy single-use plaintext code.
+   * Present ONLY when `replayed === false`; MUST be `undefined` when `replayed === true`.
+   */
   readonly code?: string
   /** Target participant the code is scoped to. */
   readonly participantId: ParticipantId

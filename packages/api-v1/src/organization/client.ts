@@ -4,6 +4,7 @@
  */
 import type { IngressVerifierV1 } from '../access/authority.js'
 import type { Disposer, IsoTimestamp, PageQueryV1, PageV1, ResultV1 } from '../common/index.js'
+import type { ChannelEndpointPlatform } from './endpoint-ref.js'
 import type {
   IssuePairingCodeInputV1,
   IssuePairingCodeReceiptV1,
@@ -133,11 +134,15 @@ export interface OrganizationRegistryV1 {
   /** Registers an authority policy; a duplicate id throws `CONFLICT`. */
   register(kind: 'policy', policy: AuthorityPolicyV1): Disposer
   /**
-   * Registers a channel pairing ingress verifier used by `redeemPairingCode` to verify
-   * `channelIdentity` credentials from unbound humans (owner decision D325, ADR-0013 Q3).
-   * Optional for compatibility with legacy `OrganizationRegistryV1` implementations.
+   * Registers the single channel pairing ingress verifier for `channel` (`telegram`, `discord`, or
+   * `feishu`), used by `redeemPairingCode` to verify `channelIdentity` credentials from unbound
+   * humans (owner decision D325, ADR-0013 Q3).
+   *
+   * Single-slot per `channel`: only the trusted channel adapter for that platform may register; a
+   * second active registration for the same `channel` (or a duplicate `verifier.id`) throws
+   * `CONFLICT`. Optional for compatibility with legacy `OrganizationRegistryV1` implementations.
    */
-  registerPairingIngress?(verifier: IngressVerifierV1): Disposer
+  registerPairingIngress?(channel: ChannelEndpointPlatform, verifier: IngressVerifierV1): Disposer
   /**
    * Redeems an owner-issued one-time pairing code using a platform-verified `channelIdentity`
    * assertion, binding the verified sender `EndpointRef` to the code's participant
