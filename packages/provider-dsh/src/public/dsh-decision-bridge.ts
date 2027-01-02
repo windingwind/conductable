@@ -11,16 +11,17 @@
  * and is fenced so it can never settle a subsequent request.
  */
 import {
+  canonicalJson,
   conductableError,
   fail,
   nowIsoTimestamp,
   ok,
   type IsoTimestamp,
+  type JsonValue,
   type ResultV1,
 } from '@conductable/api-v1/common'
 import type { DecisionId, DecisionV1 } from '@conductable/api-v1/coordination'
 import type { PendingRequest, ProviderInstanceId } from '@conductable/api-v1/session'
-import { canonicalJsonRfc8785 } from '../domain/action-digest.js'
 import {
   decisionApplyFingerprint,
   deterministicDshApplyRequestId,
@@ -123,7 +124,7 @@ export function createDshDecisionBridge(options: DshDecisionBridgeOptions): DshD
       )
     }
     const input = mapDshPendingRequestToDecisionInput(snap, options)
-    const fingerprint = canonicalJsonRfc8785(input)
+    const fingerprint = canonicalJson(input as unknown as JsonValue)
 
     const existing = inFlightIntake.get(key)
     if (existing) {

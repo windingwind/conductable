@@ -125,8 +125,8 @@ describe('E2E Authz A.2: approval expiry and parameter binding', () => {
       toolName: 'bash',
       arguments: { command: 'rm -rf /workspace', cwd: '/workspace' },
     }
-    const exactActionDigest = computeActionDigest('approval', originalActionPayload)
-    const modifiedActionDigest = computeActionDigest('approval', modifiedActionPayload)
+    const exactActionDigest = await computeActionDigest('approval', originalActionPayload)
+    const modifiedActionDigest = await computeActionDigest('approval', modifiedActionPayload)
     expect(modifiedActionDigest).not.toBe(exactActionDigest)
 
     // Open a pending approval request on s1 with the derived actionDigest and 30s expiry window

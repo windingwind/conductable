@@ -131,6 +131,8 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   /** Ownership restored by the session service (and detached managed sessions), keyed by nativeId. */
   private readonly restoredOwnership = new Map<string, RestoredOwnershipRecord>()
   private readonly pending = new PendingRequestTracker()
+  /** Tracks async `openApproval`/`openQuestion` digest computations so `snapshot`/`discover` never observe a half-open window. */
+  private readonly openingRequests = new Set<Promise<unknown>>()
   private readonly listeners = new Set<(event: RuntimeEventV1) => void>()
   /** Transient correlation cache for create dispatches (business ledger lives in SessionService). */
   private readonly createCorrelation = new Map<string, CommandReceiptV1<CreateSessionReceiptDataV1>>()
@@ -189,6 +191,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   /** Lists live, persisted, and restored-reserved DSH sessions without waking cold agents. */
   async discover(query?: DiscoverQueryV1): Promise<PageV1<SessionObservation>> {
     try {
+      if (this.openingRequests.size > 0) await Promise.allSettled(this.openingRequests)
       const byId = new Map<string, SessionObservation>()
       const persisted = await this.port.listPersistedSessions()
       for (const snap of persisted) {
@@ -237,6 +240,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       throw conductableError('NOT_FOUND', `Session "${ref.nativeId}" does not belong to "${this.providerId}"`)
     }
     try {
+      if (this.openingRequests.size > 0) await Promise.allSettled(this.openingRequests)
       const live = this.port.getLiveAgent(ref.nativeId)
       const persisted = await this.port.statPersistedSession(ref.nativeId)
       const restored = this.restoredOwnership.get(ref.nativeId)
@@ -350,6 +354,7 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
   async history(ref: SessionRef, query?: HistoryQueryV1): Promise<PageV1<HistoryEntryV1>> {
     await this.snapshot(ref)
     try {
+      if (this.openingRequests.size > 0) await Promise.allSettled(this.openingRequests)
       const live = this.port.getLiveAgent(ref.nativeId)
       const rawEvents = live
         ? live.session.snapshotEvents()
@@ -803,23 +808,53 @@ export class DshRuntimeProvider implements RuntimeProviderV1 {
       }),
       this.port.onApprovalRequest((req) => {
         if (!this.owned.has(req.agent.id)) return undefined
-        const ref = makeSessionRef(this.providerId, asNativeSessionId(req.agent.id))
-        const { pending, promise } = this.pending.openApproval(ref, this.generation, req, (closed) => {
+        const agentId = req.agent.id
+        const ref = makeSessionRef(this.providerId, asNativeSessionId(agentId))
+        const gen = this.generation
+        const opened = this.pending.openApproval(ref, gen, req, (closed) => {
           this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
         })
-        this.emit({ kind: 'request.opened', sessionRef: ref, request: pending, source: 'native-event', confidence: 'authoritative' })
-        return promise
+        this.openingRequests.add(opened)
+        const cleanup = (): void => {
+          this.openingRequests.delete(opened)
+        }
+        opened.then(cleanup, cleanup)
+        return (async () => {
+          const { pending, promise } = await opened
+          if (pending.status === 'expired') return promise
+          if (this.disposed || this.generation !== gen || !this.owned.has(agentId)) {
+            this.pending.expireAll(ref.id)
+            return 'cancelled' as const
+          }
+          this.emit({ kind: 'request.opened', sessionRef: ref, request: pending, source: 'native-event', confidence: 'authoritative' })
+          return promise
+        })()
       }),
       this.port.onUserQuestionRequest((req) => {
         if (!req.agent || !this.owned.has(req.agent.id)) return undefined
-        const ref = makeSessionRef(this.providerId, asNativeSessionId(req.agent.id))
-        const { pending, promise } = this.pending.openQuestion(ref, this.generation, req, (closed) => {
+        const agentId = req.agent.id
+        const ref = makeSessionRef(this.providerId, asNativeSessionId(agentId))
+        const gen = this.generation
+        const opened = this.pending.openQuestion(ref, gen, req, (closed) => {
           this.emitRequestClosed(closed.sessionRef, closed.nativeRequestId, 'expired', closed.generation)
         })
-        for (const item of pending) {
-          this.emit({ kind: 'request.opened', sessionRef: ref, request: item, source: 'native-event', confidence: 'authoritative' })
+        this.openingRequests.add(opened)
+        const cleanup = (): void => {
+          this.openingRequests.delete(opened)
         }
-        return promise
+        opened.then(cleanup, cleanup)
+        return (async () => {
+          const { pending, promise } = await opened
+          if (pending.every((item) => item.status === 'expired')) return promise
+          if (this.disposed || this.generation !== gen || !this.owned.has(agentId)) {
+            this.pending.expireAll(ref.id)
+            return { answers: [] }
+          }
+          for (const item of pending) {
+            this.emit({ kind: 'request.opened', sessionRef: ref, request: item, source: 'native-event', confidence: 'authoritative' })
+          }
+          return promise
+        })()
       }),
     )
   }

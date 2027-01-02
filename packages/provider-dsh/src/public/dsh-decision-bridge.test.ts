@@ -7,11 +7,14 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   asRequestId,
   asRevision,
+  canonicalJson,
+  computeActionDigest as computeSharedActionDigest,
   conductableError,
   fail,
   ok,
   toIsoTimestamp,
   type Disposer,
+  type JsonValue,
   type ResultV1,
 } from '@conductable/api-v1/common'
 import {
@@ -30,7 +33,7 @@ import {
   type RuntimeEventV1,
   type SessionClientV1,
 } from '@conductable/api-v1/session'
-import { canonicalJsonRfc8785, computeActionDigest } from '../domain/action-digest.js'
+import { computeActionDigest } from '../domain/action-digest.js'
 import {
   adaptSessionClientToDecisionSessionPort,
   createDshDecisionBridge,
@@ -55,12 +58,15 @@ const PAST = toIsoTimestamp(Date.parse('2027-01-01T11:50:00.000Z'))
 
 function makePending(overrides: Partial<PendingRequest> = {}): PendingRequest {
   const detail = overrides.detail ?? { toolName: 'bash', callId: 'c1', arguments: { cmd: 'ls -la', cwd: '/work' } }
+  const actionDigest =
+    overrides.actionDigest ??
+    `sha256:${createHash('sha256').update(canonicalJson({ kind: 'approval', payload: detail } as JsonValue)).digest('hex')}`
   return {
     nativeRequestId: 'dsh-appr-uuid-1',
     sessionRef: { id: SESSION_ID, providerInstanceId: PROVIDER_ID, nativeId: asNativeSessionId('native-1') },
     kind: 'approval',
     status: 'pending',
-    actionDigest: computeActionDigest('approval', detail),
+    actionDigest,
     summary: 'Approve bash',
     generation: 1,
     createdAt: NOW,
@@ -187,31 +193,42 @@ function createFakePorts() {
 }
 
 describe('RFC 8785 canonical JSON and actionDigest', () => {
-  it('orders keys strictly by UTF-16 code units (including integer keys like "10" before "2"), normalizes -0, omits undefined object properties, and binds tool arguments', () => {
-    const a = { z: 1, a: -0, B: true, undef: undefined, nested: { b: [2, undefined, 1], a: 'hi' } }
-    const b = { nested: { a: 'hi', b: [2, null, 1] }, B: true, a: 0, z: 1 }
-    expect(canonicalJsonRfc8785(a)).toBe('{"B":true,"a":0,"nested":{"a":"hi","b":[2,null,1]},"z":1}')
-    expect(canonicalJsonRfc8785(a)).toBe(canonicalJsonRfc8785(b))
+  it('delegates to @conductable/api-v1 computeActionDigest (RFC 8785 §3.2.3 keys, integer keys, __proto__, -0, tool arguments, and NaN/Infinity rejection)', async () => {
+    const rfc8785 = {
+      '\ufb33': 'hebrew-presentation',
+      '😀': 'grinning-face',
+      '\u20ac': 'euro',
+      '\u0080': 'control',
+      a: 'lower',
+      A: 'upper',
+      '1': 'digit',
+      '\r': 'cr',
+    }
+    expect(await computeActionDigest('approval', rfc8785)).toBe(
+      await computeSharedActionDigest({ kind: 'approval', payload: rfc8785 } as JsonValue),
+    )
 
     // Regression: ES integer-index key enumeration must NOT reorder "10" after "2",
-    // and own "__proto__" keys from JSON.parse must be preserved verbatim.
-    expect(canonicalJsonRfc8785({ arguments: { '10': 'ten', '2': 'two' } })).toBe(
-      '{"arguments":{"10":"ten","2":"two"}}',
+    // -0 normalizes to 0, and own "__proto__" keys from JSON.parse must be preserved verbatim.
+    expect(await computeActionDigest('approval', { '2': 1, '10': 2, zero: -0 })).toBe(
+      await computeSharedActionDigest({ kind: 'approval', payload: { '10': 2, '2': 1, zero: 0 } }),
     )
-    expect(canonicalJsonRfc8785({ '2': 1, '10': 2 })).toBe('{"10":2,"2":1}')
-    expect(canonicalJsonRfc8785(JSON.parse('{"__proto__":1}') as unknown)).toBe('{"__proto__":1}')
+    const protoPayload = JSON.parse('{"__proto__":1}') as Record<string, unknown>
+    expect(await computeActionDigest('approval', protoPayload)).toBe(
+      await computeSharedActionDigest({ kind: 'approval', payload: protoPayload as JsonValue }),
+    )
 
-    // Independent SHA-256 check (not derived from computeActionDigest) proving tool arguments are hashed
+    // Independent SHA-256 check proving tool arguments are hashed
     const expectedCanonical =
       '{"kind":"approval","payload":{"arguments":{"10":"ten","2":"two"},"callId":"c1","reason":"run","toolName":"bash"}}'
     const independentSha = `sha256:${createHash('sha256').update(expectedCanonical).digest('hex')}`
-    const digestA = computeActionDigest('approval', {
+    const digestA = await computeActionDigest('approval', {
       toolName: 'bash',
       callId: 'c1',
       reason: 'run',
       arguments: { '2': 'two', '10': 'ten' },
     })
-    const digestB = computeActionDigest('approval', {
+    const digestB = await computeActionDigest('approval', {
       toolName: 'bash',
       callId: 'c1',
       reason: 'run',
@@ -220,16 +237,14 @@ describe('RFC 8785 canonical JSON and actionDigest', () => {
     expect(digestA).toBe(independentSha)
     expect(digestA).not.toBe(digestB)
 
-    // Non-finite numbers (including JSON.parse overflow 1e400 -> Infinity) must be rejected,
-    // never silently normalized to null (RFC 8785 parity with api-v1 canonicalJson).
+    // Non-finite numbers (including JSON.parse overflow 1e400 -> Infinity and NaN) must be rejected,
+    // never silently normalized to null.
     const overflow = JSON.parse('{"amount":1e400}') as Record<string, unknown>
-    expect(() => canonicalJsonRfc8785(overflow)).toThrow(RangeError)
-    expect(() => computeActionDigest('approval', overflow)).toThrow(RangeError)
-    expect(() => canonicalJsonRfc8785({ amount: Number.NaN })).toThrow(RangeError)
-    expect(() => canonicalJsonRfc8785({ amount: -Infinity })).toThrow(RangeError)
+    await expect(computeActionDigest('approval', overflow)).rejects.toThrow(RangeError)
+    await expect(computeActionDigest('approval', { amount: Number.NaN })).rejects.toThrow(RangeError)
+    await expect(computeActionDigest('approval', { amount: -Infinity })).rejects.toThrow(RangeError)
     // Explicit null remains valid and deterministic
-    expect(canonicalJsonRfc8785({ amount: null })).toBe('{"amount":null}')
-    expect(computeActionDigest('approval', { amount: null })).toMatch(/^sha256:[0-9a-f]{64}$/)
+    expect(await computeActionDigest('approval', { amount: null })).toMatch(/^sha256:[0-9a-f]{64}$/)
   })
 })
 

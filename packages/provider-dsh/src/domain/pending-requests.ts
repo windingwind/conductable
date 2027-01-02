@@ -48,12 +48,12 @@ export class PendingRequestTracker {
   private readonly entries = new Map<string, TrackedEntry>()
 
   /** Registers an incoming DSH approval waterfall and returns its `PendingRequest` + promise. */
-  openApproval(
+  async openApproval(
     sessionRef: SessionRef,
     generation: number,
     req: DshApprovalRequest,
     onExpired: (closed: PendingRequest) => void,
-  ): { readonly pending: PendingRequest; readonly promise: Promise<DshApprovalOutcome> } {
+  ): Promise<{ readonly pending: PendingRequest; readonly promise: Promise<DshApprovalOutcome> }> {
     const nativeRequestId = `dsh-appr-${randomUUID()}`
     const toolArguments =
       req.arguments !== undefined
@@ -65,16 +65,22 @@ export class PendingRequestTracker {
       ...(toolArguments !== undefined ? { arguments: toolArguments } : {}),
       ...(req.reason !== undefined ? { reason: req.reason } : {}),
     }
+    const actionDigest = await computeActionDigest('approval', detail)
     const pending: PendingRequest = {
       nativeRequestId,
       sessionRef,
       kind: 'approval',
       status: 'pending',
-      actionDigest: computeActionDigest('approval', detail),
+      actionDigest,
       summary: req.reason ?? `Approve tool "${req.toolName}"`,
       generation,
       createdAt: nowIsoTimestamp(),
       detail,
+    }
+    if (req.signal?.aborted) {
+      const expired: PendingRequest = { ...pending, status: 'expired' }
+      onExpired(expired)
+      return { pending: expired, promise: Promise.resolve('cancelled') }
     }
     const promise = new Promise<DshApprovalOutcome>((resolve) => {
       this.entries.set(nativeRequestId, { kind: 'approval', request: pending, resolve })
@@ -92,12 +98,45 @@ export class PendingRequestTracker {
   }
 
   /** Registers a DSH user-question batch as one `PendingRequest` per question, preserving all choices. */
-  openQuestion(
+  async openQuestion(
     sessionRef: SessionRef,
     generation: number,
     req: DshUserQuestionRequest,
     onExpired: (closed: PendingRequest) => void,
-  ): { readonly pending: readonly PendingRequest[]; readonly promise: Promise<DshUserQuestionAnswer> } {
+  ): Promise<{ readonly pending: readonly PendingRequest[]; readonly promise: Promise<DshUserQuestionAnswer> }> {
+    const prepared: {
+      readonly nativeRequestId: string
+      readonly questionId: string
+      readonly choices: readonly string[]
+      readonly pending: PendingRequest
+    }[] = []
+    for (const item of req.questions) {
+      const nativeRequestId = `dsh-q-${randomUUID()}`
+      const choices = (item.options ?? []).map((o) => o.label)
+      const detail = { questionId: item.id, question: item.question, choices }
+      const actionDigest = await computeActionDigest('question', detail)
+      prepared.push({
+        nativeRequestId,
+        questionId: item.id,
+        choices,
+        pending: {
+          nativeRequestId,
+          sessionRef,
+          kind: 'question',
+          status: 'pending',
+          actionDigest,
+          summary: item.question,
+          generation,
+          createdAt: nowIsoTimestamp(),
+          detail,
+        },
+      })
+    }
+    if (req.signal?.aborted) {
+      const expiredList = prepared.map((p) => ({ ...p.pending, status: 'expired' as const }))
+      for (const expired of expiredList) onExpired(expired)
+      return { pending: expiredList, promise: Promise.resolve({ answers: [] }) }
+    }
     const pendingList: PendingRequest[] = []
     const itemIds = req.questions.map((q) => q.id)
     const requestIds: string[] = []
@@ -109,28 +148,14 @@ export class PendingRequestTracker {
         resolve,
         settled: false,
       }
-      for (const item of req.questions) {
-        const nativeRequestId = `dsh-q-${randomUUID()}`
-        const choices = (item.options ?? []).map((o) => o.label)
-        const detail = { questionId: item.id, question: item.question, choices }
-        const pending: PendingRequest = {
-          nativeRequestId,
-          sessionRef,
-          kind: 'question',
-          status: 'pending',
-          actionDigest: computeActionDigest('question', detail),
-          summary: item.question,
-          generation,
-          createdAt: nowIsoTimestamp(),
-          detail,
-        }
-        requestIds.push(nativeRequestId)
-        pendingList.push(pending)
-        this.entries.set(nativeRequestId, {
+      for (const entry of prepared) {
+        requestIds.push(entry.nativeRequestId)
+        pendingList.push(entry.pending)
+        this.entries.set(entry.nativeRequestId, {
           kind: 'question-item',
-          request: pending,
-          questionId: item.id,
-          choices,
+          request: entry.pending,
+          questionId: entry.questionId,
+          choices: entry.choices,
           batch,
         })
       }

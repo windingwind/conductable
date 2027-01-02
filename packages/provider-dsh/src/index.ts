@@ -14,7 +14,7 @@ import { createCordisDshHostPort } from './infra/dsh-host-port.js'
 import { SUPPORTED_DSH_CAPABILITIES } from './public/dsh-capabilities.js'
 import { createDshRuntimeProvider, type DshRuntimeProviderOptions } from './public/dsh-runtime-provider.js'
 
-export { canonicalJsonRfc8785, computeActionDigest, mapDshHistoryEntry } from './domain/action-digest.js'
+export { computeActionDigest, mapDshHistoryEntry } from './domain/action-digest.js'
 export { PendingRequestTracker, type ResolveRequestResult } from './domain/pending-requests.js'
 export {
   adaptSessionClientToDecisionSessionPort,
