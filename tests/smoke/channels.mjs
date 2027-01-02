@@ -32,6 +32,135 @@ const FEISHU_DOMAINS = Object.freeze({
 const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_POLL_INTERVAL_MS = 2_000
 
+function encodeVarint(value) {
+  let v = BigInt(value)
+  const out = []
+  do {
+    let byte = Number(v & 0x7fn)
+    v >>= 7n
+    if (v > 0n) byte |= 0x80
+    out.push(byte)
+  } while (v > 0n)
+  return Uint8Array.from(out)
+}
+
+function decodeVarint(buf, offset) {
+  let value = 0n
+  let shift = 0n
+  let i = offset
+  while (i < buf.length) {
+    const b = buf[i++]
+    value |= BigInt(b & 0x7f) << shift
+    if ((b & 0x80) === 0) return { value, offset: i }
+    shift += 7n
+    if (shift > 63n) throw new Error('varint overflow')
+  }
+  throw new Error('truncated varint')
+}
+
+function concatBytes(parts) {
+  const total = parts.reduce((n, p) => n + p.length, 0)
+  const out = new Uint8Array(total)
+  let pos = 0
+  for (const p of parts) {
+    out.set(p, pos)
+    pos += p.length
+  }
+  return out
+}
+
+function encodeLengthDelimited(fieldNum, bytes) {
+  return concatBytes([encodeVarint((fieldNum << 3) | 2), encodeVarint(bytes.length), bytes])
+}
+
+/** Encode a Feishu/Lark long-connection `pbbp2.Frame` protobuf message. */
+export function encodePbbp2Frame(frame) {
+  const parts = []
+  const enc = new TextEncoder()
+  if (frame.seqId !== undefined) parts.push(encodeVarint((1 << 3) | 0), encodeVarint(frame.seqId))
+  if (frame.logId !== undefined) parts.push(encodeVarint((2 << 3) | 0), encodeVarint(frame.logId))
+  if (frame.service !== undefined) parts.push(encodeVarint((3 << 3) | 0), encodeVarint(frame.service))
+  if (frame.method !== undefined) parts.push(encodeVarint((4 << 3) | 0), encodeVarint(frame.method))
+  for (const h of frame.headers ?? []) {
+    const hb = concatBytes([
+      encodeLengthDelimited(1, enc.encode(String(h.key))),
+      encodeLengthDelimited(2, enc.encode(String(h.value))),
+    ])
+    parts.push(encodeLengthDelimited(5, hb))
+  }
+  if (frame.payloadEncoding) parts.push(encodeLengthDelimited(6, enc.encode(frame.payloadEncoding)))
+  if (frame.payloadType) parts.push(encodeLengthDelimited(7, enc.encode(frame.payloadType)))
+  if (frame.payload && frame.payload.length > 0) parts.push(encodeLengthDelimited(8, frame.payload))
+  if (frame.logIdNew) parts.push(encodeLengthDelimited(9, enc.encode(frame.logIdNew)))
+  return concatBytes(parts)
+}
+
+/** Decode a Feishu/Lark long-connection `pbbp2.Frame` protobuf message. */
+export function decodePbbp2Frame(raw) {
+  const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
+  const dec = new TextDecoder()
+  const frame = { seqId: 0n, logId: 0n, service: 0, method: 0, headers: [], payloadEncoding: '', payloadType: '', payload: new Uint8Array(0), logIdNew: '' }
+  let i = 0
+  while (i < buf.length) {
+    const tag = decodeVarint(buf, i)
+    i = tag.offset
+    const fieldNum = Number(tag.value >> 3n)
+    const wireType = Number(tag.value & 7n)
+    if (wireType === 0) {
+      const val = decodeVarint(buf, i)
+      i = val.offset
+      if (fieldNum === 1) frame.seqId = val.value
+      else if (fieldNum === 2) frame.logId = val.value
+      else if (fieldNum === 3) frame.service = Number(val.value)
+      else if (fieldNum === 4) frame.method = Number(val.value)
+    } else if (wireType === 2) {
+      const len = decodeVarint(buf, i)
+      i = len.offset
+      const end = i + Number(len.value)
+      const slice = buf.subarray(i, end)
+      i = end
+      if (fieldNum === 5) {
+        let hi = 0
+        let key = ''
+        let value = ''
+        while (hi < slice.length) {
+          const ht = decodeVarint(slice, hi)
+          hi = ht.offset
+          const hfn = Number(ht.value >> 3n)
+          const hwt = Number(ht.value & 7n)
+          if (hwt === 2) {
+            const hl = decodeVarint(slice, hi)
+            hi = hl.offset
+            const hs = slice.subarray(hi, hi + Number(hl.value))
+            hi += Number(hl.value)
+            if (hfn === 1) key = dec.decode(hs)
+            else if (hfn === 2) value = dec.decode(hs)
+          } else if (hwt === 0) {
+            hi = decodeVarint(slice, hi).offset
+          } else if (hwt === 1) {
+            hi += 8
+          } else if (hwt === 5) {
+            hi += 4
+          } else {
+            break
+          }
+        }
+        frame.headers.push({ key, value })
+      } else if (fieldNum === 6) frame.payloadEncoding = dec.decode(slice)
+      else if (fieldNum === 7) frame.payloadType = dec.decode(slice)
+      else if (fieldNum === 8) frame.payload = slice
+      else if (fieldNum === 9) frame.logIdNew = dec.decode(slice)
+    } else if (wireType === 1) {
+      i += 8
+    } else if (wireType === 5) {
+      i += 4
+    } else {
+      break
+    }
+  }
+  return frame
+}
+
 function isNonBlankString(value) {
   return typeof value === 'string' && value.trim().length > 0
 }
@@ -256,16 +385,21 @@ async function runDiscordProbe(cfg, opts) {
 
 async function runFeishuProbe(cfg, opts, secretBag) {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const WsCtor = opts.wsImpl ?? globalThis.WebSocket
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)
-  const pollMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const domain = cfg.domain === 'lark' ? 'lark' : 'feishu'
   const base = (opts.feishuBaseUrl ?? FEISHU_DOMAINS[domain]).replace(/\/+$/, '')
   const expectedRef = `feishu:${cfg.appId}:${cfg.expectedHumanOpenId}`
   if (!parseChannelEndpointRef(expectedRef)) {
     return { status: 'FAILED', reason: 'configured feishu expectedHumanOpenId is not canonical', senderBindingVerified: false, challengeMatched: false }
   }
+  if (typeof WsCtor !== 'function') {
+    return { status: 'FAILED', reason: 'WebSocket implementation is unavailable for Feishu long-connection', senderBindingVerified: false, challengeMatched: false }
+  }
 
   let tenantToken = ''
+  let ws = null
+  let pingTimer = null
   try {
     const tok = await fetchJsonWithDeadline(
       fetchFn,
@@ -279,6 +413,153 @@ async function runFeishuProbe(cfg, opts, secretBag) {
     tenantToken = tok.json.tenant_access_token
     secretBag.push({ label: 'feishuTenantAccessToken', value: tenantToken })
 
+    // Use Feishu long-connection (WebSocket) for im.message.receive_v1 so only minimal ADR-0013 §A.2
+    // scopes (im:message:send_as_bot + im:message.group_at_msg:readonly) are required—no chat history scope.
+    const wsEp = await fetchJsonWithDeadline(
+      fetchFn,
+      `${base}/callback/ws/endpoint`,
+      { method: 'POST', headers: { 'content-type': 'application/json', locale: 'zh' }, body: JSON.stringify({ AppID: cfg.appId, AppSecret: cfg.appSecret }) },
+      deadline,
+    )
+    const wsUrl = wsEp.json?.data?.URL
+    if (wsEp.timedOut || !wsEp.ok || wsEp.json?.code !== 0 || !isNonBlankString(wsUrl)) {
+      return { status: 'FAILED', reason: wsEp.timedOut ? 'feishu ws endpoint timed out' : `feishu ws endpoint failed (HTTP ${wsEp.status})`, senderBindingVerified: false, challengeMatched: false }
+    }
+    let serviceId = 0
+    try {
+      const parsedWsUrl = new URL(wsUrl)
+      serviceId = Number(parsedWsUrl.searchParams.get('service_id') ?? 0) || 0
+      const ticket = parsedWsUrl.searchParams.get('ticket')
+      if (isNonBlankString(ticket)) secretBag.push({ label: 'feishuWsTicket', value: ticket })
+    } catch {
+      return { status: 'FAILED', reason: 'feishu ws endpoint returned invalid URL', senderBindingVerified: false, challengeMatched: false }
+    }
+
+    let promptMessageId = ''
+    const bufferedEvents = []
+    const chunkCache = new Map()
+    let resolveMatch = null
+    const matchPromise = new Promise((r) => {
+      resolveMatch = r
+    })
+
+    const tryMatchEvent = (evJson) => {
+      if (!promptMessageId || !evJson || evJson.header?.event_type !== 'im.message.receive_v1') return false
+      if (evJson.header?.app_id !== cfg.appId) return false
+      const ev = evJson.event
+      const msg = ev?.message
+      if (!ev || !msg) return false
+      if (ev.sender?.sender_type !== 'user') return false
+      if (msg.chat_id !== cfg.groupChatId) return false
+      if (!isNonBlankString(msg.message_id) || msg.message_id === promptMessageId) return false
+      const replyTarget = msg.parent_id ?? msg.root_id
+      if (replyTarget !== promptMessageId) return false
+      if (msg.message_type !== undefined && msg.message_type !== 'text') return false
+      if (typeof msg.content !== 'string') return false
+      let parsedContent
+      try {
+        parsedContent = JSON.parse(msg.content)
+      } catch {
+        return false
+      }
+      const text = typeof parsedContent?.text === 'string' ? parsedContent.text : ''
+      if (!textMatchesChallenge(text, opts.challenge)) return false
+      const mentions = Array.isArray(msg.mentions) ? msg.mentions : []
+      const hasMentionEvidence = mentions.some((m) => isNonBlankString(m?.key) && text.includes(m.key))
+      if (!hasMentionEvidence) return false
+      const senderOpenId = ev.sender?.sender_id?.open_id ?? ''
+      const candidateRef = `feishu:${cfg.appId}:${String(senderOpenId)}`
+      if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
+        resolveMatch({ status: 'OBSERVED', promptMessageId, replyMessageId: msg.message_id, senderBindingVerified: true, challengeMatched: true })
+        return true
+      }
+      return false
+    }
+
+    ws = new WsCtor(wsUrl)
+    ws.binaryType = 'arraybuffer'
+    const opened = await new Promise((resolveOpen) => {
+      const rem = deadline - Date.now()
+      if (rem <= 0) return resolveOpen(false)
+      const t = setTimeout(() => resolveOpen(false), rem)
+      const onOpen = () => {
+        clearTimeout(t)
+        resolveOpen(true)
+      }
+      const onFail = () => {
+        clearTimeout(t)
+        resolveOpen(false)
+      }
+      ws.addEventListener('open', onOpen, { once: true })
+      ws.addEventListener('error', onFail, { once: true })
+      ws.addEventListener('close', onFail, { once: true })
+    })
+    if (!opened) {
+      return { status: 'FAILED', reason: 'feishu long-connection WebSocket failed to open before deadline', senderBindingVerified: false, challengeMatched: false }
+    }
+
+    const pingSec = Number(wsEp.json?.data?.ClientConfig?.PingInterval ?? 120)
+    if (Number.isFinite(pingSec) && pingSec > 0) {
+      pingTimer = setInterval(() => {
+        try {
+          if (ws?.readyState === 1) {
+            ws.send(encodePbbp2Frame({ seqId: 0n, logId: 0n, service: serviceId, method: 0, headers: [{ key: 'type', value: 'ping' }] }))
+          }
+        } catch {
+          /* ignore */
+        }
+      }, Math.max(5_000, pingSec * 1_000))
+    }
+
+    ws.addEventListener('message', async (evt) => {
+      try {
+        let bytes
+        if (evt.data instanceof Uint8Array) bytes = evt.data
+        else if (evt.data instanceof ArrayBuffer) bytes = new Uint8Array(evt.data)
+        else if (typeof evt.data?.arrayBuffer === 'function') bytes = new Uint8Array(await evt.data.arrayBuffer())
+        else return
+        const frame = decodePbbp2Frame(bytes)
+        if (frame.method !== 1) return
+        const headerMap = new Map(frame.headers.map((h) => [h.key, h.value]))
+        let payloadBytes = frame.payload
+        const sum = Number(headerMap.get('sum') ?? 1)
+        const seq = Number(headerMap.get('seq') ?? 0)
+        const mid = headerMap.get('message_id') ?? ''
+        if (sum > 1 && mid) {
+          if (!Number.isInteger(sum) || sum > 64 || !Number.isInteger(seq) || seq < 0 || seq >= sum) return
+          const slots = chunkCache.get(mid) ?? Array.from({ length: sum }, () => null)
+          slots[seq] = payloadBytes
+          chunkCache.set(mid, slots)
+          if (slots.some((s) => s === null)) return
+          chunkCache.delete(mid)
+          payloadBytes = concatBytes(slots)
+        }
+        // Acknowledge receipt so Feishu marks the long-connection event delivered cleanly.
+        try {
+          if (ws?.readyState === 1) {
+            ws.send(
+              encodePbbp2Frame({
+                seqId: frame.seqId,
+                logId: frame.logId,
+                service: frame.service,
+                method: 1,
+                headers: [...frame.headers, { key: 'biz_rt', value: '0' }],
+                payload: new TextEncoder().encode(JSON.stringify({ code: 200 })),
+              }),
+            )
+          }
+        } catch {
+          /* ignore */
+        }
+        if (headerMap.get('type') && headerMap.get('type') !== 'event') return
+        const evJson = JSON.parse(new TextDecoder().decode(payloadBytes))
+        if (!promptMessageId) bufferedEvents.push(evJson)
+        else tryMatchEvent(evJson)
+      } catch {
+        /* ignore malformed frames */
+      }
+    })
+
     const headers = { authorization: `Bearer ${tenantToken}`, 'content-type': 'application/json' }
     const send = await fetchJsonWithDeadline(
       fetchFn,
@@ -289,44 +570,51 @@ async function runFeishuProbe(cfg, opts, secretBag) {
         body: JSON.stringify({
           receive_id: cfg.groupChatId,
           msg_type: 'text',
-          content: JSON.stringify({ text: `[conductable E04-feishu] Reply to this message with "${opts.challenge}".` }),
+          content: JSON.stringify({ text: `[conductable E04-feishu] Reply to this message and @mention this bot with "${opts.challenge}".` }),
         }),
       },
       deadline,
     )
-    const promptMessageId = send.json?.data?.message_id
-    if (send.timedOut || !send.ok || send.json?.code !== 0 || !isNonBlankString(promptMessageId)) {
+    promptMessageId = isNonBlankString(send.json?.data?.message_id) ? send.json.data.message_id : ''
+    if (send.timedOut || !send.ok || send.json?.code !== 0 || !promptMessageId) {
       return { status: 'FAILED', reason: send.timedOut ? 'feishu sendMessage timed out' : `feishu sendMessage failed (HTTP ${send.status})`, senderBindingVerified: false, challengeMatched: false }
     }
 
-    const startTimeSec = Math.floor(Date.now() / 1000) - 5
-    while (Date.now() <= deadline) {
-      const list = await fetchJsonWithDeadline(
-        fetchFn,
-        `${base}/open-apis/im/v1/messages?container_id_type=chat&container_id=${encodeURIComponent(cfg.groupChatId)}&start_time=${startTimeSec}&page_size=20`,
-        { headers },
-        deadline,
-      )
-      if (list.timedOut) break
-      const items = Array.isArray(list.json?.data?.items) ? list.json.data.items : []
-      for (const item of items) {
-        if (item.message_id === promptMessageId) continue
-        if (item.sender?.sender_type !== 'user') continue
-        const replyTarget = item.parent_id ?? item.root_id
-        if (replyTarget !== promptMessageId) continue
-        const bodyContent = typeof item.body?.content === 'string' ? item.body.content : ''
-        if (!textMatchesChallenge(bodyContent, opts.challenge)) continue
-        const candidateRef = `feishu:${cfg.appId}:${String(item.sender?.id ?? '')}`
-        if (candidateRef === expectedRef && parseChannelEndpointRef(candidateRef)) {
-          return { status: 'OBSERVED', promptMessageId, replyMessageId: item.message_id, senderBindingVerified: true, challengeMatched: true }
-        }
-      }
-      const rem = deadline - Date.now()
-      if (rem <= 0) break
-      await new Promise((r) => setTimeout(r, Math.min(pollMs, rem)))
+    for (const evJson of bufferedEvents) {
+      if (tryMatchEvent(evJson)) return await matchPromise
     }
-    return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human reply to prompt', senderBindingVerified: false, challengeMatched: false }
+    bufferedEvents.length = 0
+
+    const rem = deadline - Date.now()
+    if (rem <= 0) {
+      return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human @mention reply via long-connection', senderBindingVerified: false, challengeMatched: false }
+    }
+    let timeoutHandle = null
+    const wsClosedPromise = new Promise((r) => {
+      if (ws.readyState !== 1) return r({ closed: true })
+      ws.addEventListener('close', () => r({ closed: true }), { once: true })
+      ws.addEventListener('error', () => r({ closed: true }), { once: true })
+    })
+    const outcome = await Promise.race([
+      matchPromise,
+      wsClosedPromise,
+      new Promise((r) => {
+        timeoutHandle = setTimeout(() => r(null), rem)
+      }),
+    ])
+    if (timeoutHandle) clearTimeout(timeoutHandle)
+    if (outcome && !outcome.closed) return outcome
+    if (outcome?.closed) {
+      return { status: 'FAILED', promptMessageId, reason: 'feishu long-connection closed before receiving reply', senderBindingVerified: false, challengeMatched: false }
+    }
+    return { status: 'FAILED', promptMessageId, reason: 'timed out waiting for registered Feishu human @mention reply via long-connection', senderBindingVerified: false, challengeMatched: false }
   } finally {
+    if (pingTimer) clearInterval(pingTimer)
+    try {
+      ws?.close()
+    } catch {
+      /* ignore */
+    }
     tenantToken = ''
   }
 }

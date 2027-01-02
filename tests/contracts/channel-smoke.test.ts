@@ -10,11 +10,59 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  decodePbbp2Frame,
+  encodePbbp2Frame,
   loadProfileChannelCredentials,
   requirement,
   runChannelsLiveSmoke,
   test as smokeTestId,
 } from '../smoke/channels.mjs'
+
+function makeFeishuEventFrame(eventObj: Record<string, unknown>, seqId = 1n): Uint8Array {
+  return encodePbbp2Frame({
+    seqId,
+    logId: 10n,
+    service: 42,
+    method: 1,
+    headers: [{ key: 'type', value: 'event' }],
+    payload: new TextEncoder().encode(JSON.stringify(eventObj)),
+  })
+}
+
+function makeFakeFeishuWsCtor(framesToEmit: Uint8Array[], delayMs = 5, ackLog?: Uint8Array[]) {
+  return class FakeFeishuWs extends EventTarget {
+    readyState = 0
+    binaryType = 'arraybuffer'
+    readonly url: string
+    private timers: ReturnType<typeof setTimeout>[] = []
+    constructor(url: string) {
+      super()
+      this.url = url
+      const t1 = setTimeout(() => {
+        this.readyState = 1
+        this.dispatchEvent(new Event('open'))
+        for (let i = 0; i < framesToEmit.length; i++) {
+          const frame = framesToEmit[i]!
+          const t2 = setTimeout(() => {
+            if (this.readyState === 1) {
+              this.dispatchEvent(new MessageEvent('message', { data: frame }))
+            }
+          }, delayMs * (i + 1))
+          this.timers.push(t2)
+        }
+      }, 1)
+      this.timers.push(t1)
+    }
+    send(data: Uint8Array) {
+      if (ackLog) ackLog.push(data)
+    }
+    close() {
+      this.readyState = 3
+      for (const t of this.timers) clearTimeout(t)
+      this.timers = []
+    }
+  }
+}
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -98,7 +146,73 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
       feishu: { domain: 'feishu', appId: 'cli_smokeA', appSecret: fsSecret, groupChatId: 'oc_smoke_group_01', expectedHumanOpenId: 'ou_smokehuman_001' },
     })
 
-    // First verify stale/unrelated messages from the CORRECT user do NOT count as replies
+    // First verify stale/unrelated/spoofed messages from the CORRECT user do NOT count as replies,
+    // and Feishu uses long-connection WS (NEVER GET /im/v1/messages?container_id_type=chat history)
+    let feishuHistoryCalls = 0
+    const staleWs = makeFakeFeishuWsCtor([
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: { message_id: 'om_stale_1', chat_id: 'oc_smoke_group_01', content: '{"text":"unrelated"}' },
+        },
+      }),
+      // Challenge placed only in an unrelated JSON field (not text) MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: 'om_extra_1',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            mentions: [{ key: '@_user_1' }],
+            content: JSON.stringify({ text: '@_user_1 not the challenge', extra: challenge }),
+          },
+        },
+      }, 2n),
+      // Missing @mention evidence MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: 'om_nomention_1',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            content: JSON.stringify({ text: challenge }),
+          },
+        },
+      }, 3n),
+      // Missing header.app_id MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: 'om_noapp_1',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            mentions: [{ key: '@_user_1' }],
+            content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
+          },
+        },
+      }, 4n),
+      // Blank message_id MUST NOT match
+      makeFeishuEventFrame({
+        header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+          message: {
+            message_id: '   ',
+            chat_id: 'oc_smoke_group_01',
+            parent_id: 'om_prompt_1',
+            mentions: [{ key: '@_user_1' }],
+            content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
+          },
+        },
+      }, 5n),
+    ])
     const staleRes = await runChannelsLiveSmoke({
       dshHome,
       evidenceRoot,
@@ -106,8 +220,10 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
       challenge,
       timeoutMs: 40,
       pollIntervalMs: 10,
+      wsImpl: staleWs as unknown as typeof WebSocket,
       fetchImpl: (async (input: string | URL) => {
         const url = String(input)
+        if (url.includes('container_id_type=chat')) feishuHistoryCalls++
         if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
         if (url.includes('/getUpdates')) {
           return new Response(
@@ -123,26 +239,37 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
         }
         if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 })
         if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        if (url.includes('/callback/ws/endpoint')) return new Response(JSON.stringify({ code: 0, data: { URL: 'wss://feishu.invalid/ws?service_id=42', ClientConfig: { PingInterval: 120 } } }), { status: 200 })
         if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
-        // Reject both unrelated item AND same-thread reply to a different parent (parent_id=om_other, root_id=om_prompt_1)
-        return new Response(
-          JSON.stringify({
-            code: 0,
-            data: {
-              items: [
-                { message_id: 'om_stale_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: '{"text":"unrelated"}' } },
-                { message_id: 'om_nested_1', parent_id: 'om_other', root_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: challenge }) } },
-              ],
-            },
-          }),
-          { status: 200 },
-        )
+        return new Response('unexpected', { status: 500 })
       }) as unknown as typeof fetch,
     })
+    expect(feishuHistoryCalls).toBe(0)
     expect(staleRes.channels.status).toBe('FAIL')
     expect(staleRes.feishu.status).toBe('FAIL')
 
     // Now supply valid reply-referenced + challenge-bearing replies from registered humans
+    // (Feishu arrives via long-connection im.message.receive_v1 with @mention, and client ACKs it)
+    const ackFrames: Uint8Array[] = []
+    const okWs = makeFakeFeishuWsCtor(
+      [
+        makeFeishuEventFrame({
+          header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+          event: {
+            sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+            message: {
+              message_id: 'om_reply_1',
+              chat_id: 'oc_smoke_group_01',
+              parent_id: 'om_prompt_1',
+              mentions: [{ key: '@_user_1' }],
+              content: JSON.stringify({ text: `@_user_1 ${challenge}` }),
+            },
+          },
+        }, 7n),
+      ],
+      5,
+      ackFrames,
+    )
     const okRes = await runChannelsLiveSmoke({
       dshHome,
       evidenceRoot,
@@ -150,8 +277,10 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
       challenge,
       timeoutMs: 1_000,
       pollIntervalMs: 10,
+      wsImpl: okWs as unknown as typeof WebSocket,
       fetchImpl: (async (input: string | URL) => {
         const url = String(input)
+        if (url.includes('container_id_type=chat')) feishuHistoryCalls++
         if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 })
         if (url.includes('/getUpdates')) {
           return new Response(
@@ -170,16 +299,14 @@ describe('tests/smoke/channels.mjs live channel smoke runner contract (E04-chann
         }
         if (url.includes('/channels/990000000000000077/messages')) return new Response(JSON.stringify({ id: '701' }), { status: 200 })
         if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        if (url.includes('/callback/ws/endpoint')) return new Response(JSON.stringify({ code: 0, data: { URL: 'wss://feishu.invalid/ws?service_id=42', ClientConfig: { PingInterval: 120 } } }), { status: 200 })
         if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
-        return new Response(
-          JSON.stringify({
-            code: 0,
-            data: { items: [{ message_id: 'om_reply_1', parent_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: challenge }) } }] },
-          }),
-          { status: 200 },
-        )
+        return new Response('unexpected', { status: 500 })
       }) as unknown as typeof fetch,
     })
+    expect(feishuHistoryCalls).toBe(0)
+    expect(ackFrames.length).toBeGreaterThanOrEqual(1)
+    expect(decodePbbp2Frame(ackFrames[0]!).seqId).toBe(7n)
 
     // Honest evidence: raw connectivity probes observe connectivity and keep aggregate E04 NOT_VERIFIED
     expect(okRes.channels.status).toBe('NOT_VERIFIED')
@@ -358,11 +485,21 @@ globalThis.fetch = async (input, init) => {
       timeoutMs: 300,
       pollIntervalMs: 10,
       injectTraceHook: () => [{ leaked: Buffer.from(fsSecret, 'utf8').toString('base64') }],
+      wsImpl: makeFakeFeishuWsCtor([
+        makeFeishuEventFrame({
+          header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+          event: {
+            sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } },
+            message: { message_id: 'om_reply_1', chat_id: 'oc_smoke_group_01', parent_id: 'om_prompt_1', mentions: [{ key: '@_user_1' }], content: JSON.stringify({ text: `@_user_1 ${challenge}` }) },
+          },
+        }),
+      ]) as unknown as typeof WebSocket,
       fetchImpl: (async (input: string | URL) => {
         const url = String(input)
         if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: fsTenant, expire: 7200 }), { status: 200 })
+        if (url.includes('/callback/ws/endpoint')) return new Response(JSON.stringify({ code: 0, data: { URL: 'wss://feishu.invalid/ws?service_id=42', ClientConfig: { PingInterval: 120 } } }), { status: 200 })
         if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 })
-        return new Response(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_reply_1', parent_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: challenge }) } }] } }), { status: 200 })
+        return new Response('unexpected', { status: 500 })
       }) as unknown as typeof fetch,
     })
 
@@ -519,14 +656,47 @@ fs.writeFileSync = function (file, data, opts) {
 };
 syncBuiltinESMExports();
 let lastChallenge = '';
+let activeWs = null;
+function encVarint(v) {
+  let n = BigInt(v); const out = [];
+  do { let b = Number(n & 0x7fn); n >>= 7n; if (n > 0n) b |= 0x80; out.push(b); } while (n > 0n);
+  return Uint8Array.from(out);
+}
+function encLD(f, bytes) {
+  const a = encVarint((f << 3) | 2), b = encVarint(bytes.length), out = new Uint8Array(a.length + b.length + bytes.length);
+  out.set(a, 0); out.set(b, a.length); out.set(bytes, a.length + b.length); return out;
+}
+function makeFrame(obj) {
+  const enc = new TextEncoder();
+  const parts = [encVarint(8), encVarint(1), encVarint(32), encVarint(1), encLD(8, enc.encode(JSON.stringify(obj)))];
+  const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+  let pos = 0; for (const p of parts) { out.set(p, pos); pos += p.length; } return out;
+}
+globalThis.WebSocket = class FakeWs extends EventTarget {
+  readyState = 0; binaryType = 'arraybuffer';
+  constructor() { super(); activeWs = this; setTimeout(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); }, 1); }
+  send() {}
+  close() { this.readyState = 3; }
+};
 globalThis.fetch = async (input, init) => {
   const url = String(input);
   const body = typeof init?.body === 'string' ? init.body : '';
   const m = body.match(/ack-[A-Za-z0-9]+/);
   if (m) lastChallenge = m[0];
   if (url.includes('/tenant_access_token/internal')) return new Response(JSON.stringify({ code: 0, tenant_access_token: ${JSON.stringify(fsTenant)}, expire: 7200 }), { status: 200 });
-  if (url.includes('/im/v1/messages?receive_id_type=chat_id')) return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 });
-  return new Response(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_reply_1', parent_id: 'om_prompt_1', sender: { sender_type: 'user', id: 'ou_smokehuman_001' }, body: { content: JSON.stringify({ text: lastChallenge }) } }] } }), { status: 200 });
+  if (url.includes('/callback/ws/endpoint')) return new Response(JSON.stringify({ code: 0, data: { URL: 'wss://feishu.invalid/ws?service_id=42', ClientConfig: { PingInterval: 120 } } }), { status: 200 });
+  if (url.includes('/im/v1/messages?receive_id_type=chat_id')) {
+    setTimeout(() => {
+      if (activeWs?.readyState === 1) {
+        activeWs.dispatchEvent(new MessageEvent('message', { data: makeFrame({
+          header: { event_type: 'im.message.receive_v1', app_id: 'cli_smokeA' },
+          event: { sender: { sender_type: 'user', sender_id: { open_id: 'ou_smokehuman_001' } }, message: { message_id: 'om_reply_1', chat_id: 'oc_smoke_group_01', parent_id: 'om_prompt_1', mentions: [{ key: '@_user_1' }], content: JSON.stringify({ text: '@_user_1 ' + lastChallenge }) } },
+        }) }));
+      }
+    }, 5);
+    return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_prompt_1' } }), { status: 200 });
+  }
+  return new Response('unexpected', { status: 500 });
 };
 `,
       'utf8',
