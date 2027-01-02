@@ -75,7 +75,7 @@ const REVIEWER_SUBSTRING_RE = /dsh-[a-z0-9_-]*review/i
 
 /** Per-lane file ownership prefixes (AGENTS.md, lane briefs, and wave-2 ADR-0008..0015). */
 const LANE_OWNERSHIP = {
-  1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/'],
+  1: ['packages/session/', 'packages/conductor/', 'tests/contracts/session', 'tests/contracts/provider/', 'tests/contracts/conductor', 'tests/host/session-restart/', 'tests/host/conductor/', 'tests/host/conductor-decisions/'],
   2: ['packages/provider-codex/', 'tests/contracts/provider-codex.test.ts', 'tests/integration/codex/', 'tests/probes/codex/', 'tests/smoke/codex.mjs', 'fixtures/traces/codex/', 'tests/host/codex/', 'tests/host/recovery/rec-02', 'docs/upstream-matrix.md'],
   3: ['packages/provider-claude/', 'packages/coordination/', 'tests/contracts/provider-claude.test.ts', 'tests/contracts/coordination', 'tests/integration/claude/', 'tests/probes/claude/', 'tests/smoke/claude.mjs', 'fixtures/traces/claude/', 'tests/host/claude/', 'tests/host/coordination/', 'tests/e2e/scenarios/e03', 'docs/upstream-matrix.md'],
   4: ['packages/provider-dsh/', 'packages/bundle/', 'tests/contracts/provider-dsh.test.ts', 'tests/host/dsh/', 'tests/host/storage/', 'tests/host/plugins/', 'tests/host/support/', 'tests/probes/dsh/', 'tests/smoke/dsh.mjs', 'tests/integration/support/', 'fixtures/traces/dsh/', 'docs/upstream/', 'docs/upstream-matrix.md', 'docs/adr/0014-', 'scripts/test-install.mjs', 'scripts/lib/install-', 'scripts/pack-all.mjs', 'tests/install/'],

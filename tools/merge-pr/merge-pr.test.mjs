@@ -1251,8 +1251,14 @@ process.exit(0)
       },
     }
 
-    // L1: unchanged; packages/coordination decision files stay out of scope (coordinator per PR)
-    assert.equal(checkLaneOwnership('lane/L1-w2-decisions', ['packages/session/src/index.ts']).ok, true)
+    // L1: owns tests/host/conductor-decisions/ (ADR-0011); packages/coordination decision files stay out of scope (coordinator per PR)
+    assert.equal(
+      checkLaneOwnership('lane/L1-w2-decisions', [
+        'packages/session/src/index.ts',
+        'tests/host/conductor-decisions/dec-host.test.ts',
+      ]).ok,
+      true,
+    )
     assert.equal(checkLaneOwnership('lane/L1-w2-decisions', ['packages/coordination/src/decisions.ts']).ok, false)
 
     // L2: tests/host/recovery/rec-02* only (not rec-01*)
