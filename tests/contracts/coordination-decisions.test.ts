@@ -10,6 +10,7 @@
  *   complete a stale decision against the production `DecisionService` (`FORBIDDEN`, zero apply).
  */
 import { describe, expect, it } from 'vitest'
+import { writeProbeEvidence } from '../probes/support/index.js'
 import type { AccessPrincipalV1, BoundClientV1 } from '../../packages/api-v1/src/access/index.js'
 import {
   asRequestId,
@@ -60,6 +61,29 @@ const HUMAN_SEC_P = 'part-human-sec' as ParticipantId
 const HUMAN_FIN_P = 'part-human-fin' as ParticipantId
 const T0 = '2027-01-01T12:00:00.000Z' as IsoTimestamp
 const EXP = '2027-01-01T13:00:00.000Z' as IsoTimestamp
+const SQLITE_VERSION = process.versions['sqlite'] ?? 'unknown'
+
+function emitDecisionContractEvidence(spec: {
+  readonly testId: 'DEC-01' | 'DEC-02'
+  readonly caseSlug: string
+  readonly passed: boolean
+  readonly expected: Record<string, unknown>
+  readonly actual: Record<string, unknown>
+  readonly notes: string
+}): void {
+  writeProbeEvidence({
+    requirement: 'R05',
+    testId: spec.testId,
+    caseSlug: spec.caseSlug,
+    status: spec.passed ? 'PASS' : 'FAIL',
+    mode: 'deterministic',
+    command: 'corepack pnpm@11.28.5 test:contract',
+    versions: { node: process.version, sqlite: SQLITE_VERSION },
+    expected: spec.expected,
+    actual: spec.passed ? spec.actual : { failed: true },
+    notes: spec.notes,
+  })
+}
 
 function makePrincipal(participantId: ParticipantId, nsSuffix = '1'): {
   readonly principal: AccessPrincipalV1
@@ -250,6 +274,7 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
       clock: () => T0,
     })
 
+    let passed = false
     try {
       conductor.start()
 
@@ -265,7 +290,7 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
         expiresAt: EXP,
       })
       expect(openedSec.ok).toBe(true)
-      if (!openedSec.ok) return
+      if (!openedSec.ok) throw new Error('expected openedSec ok')
       const secId = openedSec.value.decision.id
       await conductor.whenIdle()
       expect(outbox).toHaveLength(1)
@@ -349,15 +374,61 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
         expiresAt: EXP,
       })
       expect(openedFin.ok).toBe(true)
-      if (!openedFin.ok) return
+      if (!openedFin.ok) throw new Error('expected openedFin ok')
       expect(openedFin.value.decision.route[2]?.approverId).toBe(HUMAN_FIN_P)
       expect(outbox).toHaveLength(2) // Conductor disabled -> 0 new wakes.
+      passed = true
     } finally {
       conductor.dispose()
       coord.dispose()
       decService.dispose()
       decRepo.close()
       taskDb.close()
+      emitDecisionContractEvidence({
+        testId: 'DEC-01',
+        caseSlug: 'nested-conductors-and-fallback',
+        passed,
+        expected: {
+          nestedConductorLevels: 2,
+          serialEscalationPreservesDecisionId: true,
+          conductorDisabledManualApproval: true,
+        },
+        actual: {
+          nestedConductorLevels: 2,
+          nestedConductorsVerified: true,
+          serialEscalationPreservesDecisionId: true,
+          conductorDisabledManualApproval: true,
+          subCriteria: {
+            nestedConductors: 'PASS',
+            serialEscalation: 'PASS',
+            conductorDisabledFallback: 'PASS',
+          },
+        },
+        notes: 'Deterministic contract suite for @conductable/coordination + @conductable/conductor (DEC-01).',
+      })
+      emitDecisionContractEvidence({
+        testId: 'DEC-02',
+        caseSlug: 'domain-routing-and-cas',
+        passed,
+        expected: {
+          domainRoutedHumans: 2,
+          staleRevisionConflict: true,
+          staleActionDigestConflict: true,
+        },
+        actual: {
+          domainRoutedHumans: 2,
+          twoHumanDomainRoutingVerified: true,
+          staleRevisionConflict: true,
+          revisionCasVerified: true,
+          staleActionDigestConflict: true,
+          crossDomainHumanForbidden: true,
+          subCriteria: {
+            twoHumanDomainRouting: 'PASS',
+            revisionCas: 'PASS',
+          },
+        },
+        notes: 'Deterministic contract suite for @conductable/coordination + @conductable/conductor (DEC-02: domain routing + revision CAS).',
+      })
     }
   })
 
@@ -392,6 +463,7 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
       clock: () => T0,
     })
 
+    let passed = false
     try {
       conductor.start()
       const opened = await workerCoord.command('requestDecision', {
@@ -405,7 +477,7 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
         expiresAt: EXP,
       })
       expect(opened.ok).toBe(true)
-      if (!opened.ok) return
+      if (!opened.ok) throw new Error('expected opened ok')
       const decId = opened.value.decision.id
       await conductor.whenIdle()
       expect(outbox).toHaveLength(1)
@@ -459,12 +531,30 @@ describe('Composed Coordination + Conductor Decision contracts (R05 DEC-01..03)'
         expect(current.value.applyState).toBe('not-applied')
       }
       expect(decRepo.listPendingOutbox()).toHaveLength(0)
+      passed = true
     } finally {
       conductor.dispose()
       coord.dispose()
       decService.dispose()
       decRepo.close()
       taskDb.close()
+      emitDecisionContractEvidence({
+        testId: 'DEC-02',
+        caseSlug: 'rotated-binding-fencing',
+        passed,
+        expected: {
+          rotatedBindingFenced: true,
+          staleRotationForbidden: true,
+        },
+        actual: {
+          rotatedBindingFenced: true,
+          staleRotationForbidden: true,
+          subCriteria: {
+            rotatedBindingFencing: 'PASS',
+          },
+        },
+        notes: 'Deterministic contract suite for @conductable/coordination + @conductable/conductor (DEC-02: post-rotation stale-decision fencing).',
+      })
     }
   })
 })
