@@ -283,14 +283,23 @@ function cloneAndValidateSchema(
       const reqItemsRes = readOwnArrayItems(raw.get('required'), `${path}.required`)
       if (!reqItemsRes.ok) return reqItemsRes
       const reqList: string[] = []
+      const seenReq = new Set<string>()
       for (let i = 0; i < reqItemsRes.value.length; i++) {
         const item = reqItemsRes.value[i]
         if (!isNonEmptyString(item)) {
           return invalid(`${path}.required[${i}] must be a non-empty string`)
         }
+        if (seenReq.has(item)) {
+          return invalid(`${path}.required contains duplicate entry '${item}'`)
+        }
+        seenReq.add(item)
         reqList.push(item)
       }
       cloned['required'] = reqList
+    }
+
+    if (schemaType === 'array' && !raw.has('items')) {
+      return invalid(`${path} array schema must declare an items schema`)
     }
 
     if (raw.has('items')) {

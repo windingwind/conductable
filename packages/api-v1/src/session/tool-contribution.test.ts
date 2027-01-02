@@ -50,6 +50,15 @@ describe('ToolContributionV1 contract (PI-05 / R07)', () => {
               maxItems: 10,
               items: { type: 'string', minLength: 1 },
             },
+            rows: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['label'],
+                properties: { label: { type: 'string' } },
+              },
+            },
           },
         },
       }),
@@ -148,6 +157,49 @@ describe('ToolContributionV1 contract (PI-05 / R07)', () => {
           type: 'object',
           additionalProperties: false,
           properties: { participantId: { type: 'string' } },
+        },
+      },
+      // Arrays without items (root property and nested array; Codex3/4 Major 1)
+      {
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { rows: { type: 'array' } },
+        },
+      },
+      {
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            matrix: {
+              type: 'array',
+              items: { type: 'array' },
+            },
+          },
+        },
+      },
+      // Duplicate required entries at root and nested depth (Codex3/4 Major 2)
+      {
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['text', 'text'],
+          properties: { text: { type: 'string' } },
+        },
+      },
+      {
+        inputSchema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            nested: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['k', 'k'],
+              properties: { k: { type: 'string' } },
+            },
+          },
         },
       },
     ]
