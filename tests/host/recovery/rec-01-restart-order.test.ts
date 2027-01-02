@@ -209,11 +209,12 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
     hosts.push(gatesHost)
     const { summary: startupGates, events: gatesEvents } = await runStartupGatesSuite(gatesHost)
 
-    // ADR-0012 §4 items 4 & 6: simulated-only Stage 2 failure keeps aggregate REC-01 NOT_VERIFIED.
+    // ADR-0012 §4 items 4 & 6: real production Stage 2 failure (stage2SimulatedReporterFailure === false)
+    // and real corrupt-coordination-DB Stage 1 failure now pass, allowing aggregate REC-01 PASS.
     expect(resolveRec01AggregateStatus({ stage2SimulatedReporterFailure: true })).toBe('NOT_VERIFIED')
     expect(resolveRec01AggregateStatus({ stage2SimulatedReporterFailure: false })).toBe('PASS')
     const rec01Status = resolveRec01AggregateStatus(startupGates.failClosed)
-    expect(rec01Status).toBe('NOT_VERIFIED')
+    expect(rec01Status).toBe('PASS')
 
     const evidence = writeProbeEvidence({
       requirement: 'R08',
@@ -237,14 +238,15 @@ describe('REC-01 (R08): real-DSH-host restart recovery order (spec p.32)', () =>
         gatedSideEffects: 0,
         pendingRequests: 0,
         stage2SimulatedReporterFailure: false,
+        corruptCoordStage1Status: 'failed',
       },
       actual: { ...summary, startupGates },
       sideEffects: { sideEffects: summary?.sideEffects, gatedSideEffects: summary?.gatedSideEffects },
       trace: [...boot1Events, ...boot2Events, ...gatesEvents],
       notes:
-        'Real-DSH-host Boot 1 -> restart -> Boot 2 recovery and ADR-0012 §4 startup-gate checks passed across all five production plugins (zero test-registered Stage 5/6 owners, verified backup integrity + seeded rows, persisted generation advancement, independent messaging + coordination Stage 5 barriers, production conductor runtime.start() subscription, revocation, degraded provider, Stage 1 bad-schema fail-closed, missing Stage 2 fail-closed, and simulated Stage 2 reporter failure with queued wake). Aggregate REC-01 stays NOT_VERIFIED solely because production @conductable/organization currently registers authority during Stage 1 rather than Stage 2, leaving the independent Stage 2 authority-load failure simulated-only (ADR-0012 §4 items 4 & 6).',
+        'Full real-DSH-host Boot 1 -> restart -> Boot 2 recovery and ADR-0012 §4 startup-gate checks passed across all five production plugins (zero test-registered gate owners anywhere, verified backup integrity + seeded rows, persisted generation advancement, independent messaging + coordination Stage 5 barriers, production conductor runtime.start() subscription, revocation, degraded provider, Stage 1 bad-schema & corrupt-coordination-DB fail-closed, missing Stage 2 fail-closed, and real production @conductable/organization Stage 2 authority-load failure with queued wake).',
     })
     expect(evidence.manifest.mode).toBe('scripted')
-    expect(evidence.manifest.status).toBe('NOT_VERIFIED')
+    expect(evidence.manifest.status).toBe('PASS')
   }, 120_000)
 })

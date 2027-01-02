@@ -119,7 +119,8 @@ export async function runStartupGatesSuite(host: IsolatedDshHost): Promise<{
   expect(summary.degraded['deliveredCount']).toBe(1)
   expect(summary.degraded['redactedClean']).toBe(true)
 
-  // 4. Fail-closed controls: Stage 1 bad schema, missing Stage 2 owner, and simulated Stage 2 reporter failure with due wake.
+  // 4. Fail-closed controls: Stage 1 bad messaging schema, missing Stage 2 owner,
+  //    real production Stage 2 authority-load failure with due wake, and real corrupt coordination DB Stage 1 failure.
   expect(summary.failClosed['badSchemaThrew']).toBe(true)
   expect(summary.failClosed['stage1FailedStatus']).toBe('failed')
   expect(summary.failClosed['stage1DownstreamPending']).toBe(true)
@@ -129,13 +130,17 @@ export async function runStartupGatesSuite(host: IsolatedDshHost): Promise<{
   expect(summary.failClosed['stage2DownstreamPending']).toBe(true)
   expect(summary.failClosed['deliveredWithoutStage2']).toBe(0)
   expect(summary.failClosed['automationWithoutStage2']).toBe(0)
-  expect(summary.failClosed['stage2SimulatedReporterFailure']).toBe(true)
+  expect(summary.failClosed['stage2SimulatedReporterFailure']).toBe(false)
   expect(summary.failClosed['stage1ReadyBeforeStage2Fail']).toBe(true)
   expect(summary.failClosed['stage2FailedStatus']).toBe('failed')
   expect(summary.failClosed['stage2FailedDownstreamPending']).toBe(true)
   expect(summary.failClosed['stage2FailedWakeState']).toBe('accepted')
   expect(summary.failClosed['deliveredAfterStage2Fail']).toBe(0)
   expect(summary.failClosed['conductorSubscribesAfterStage2Fail']).toBe(0)
+  expect(summary.failClosed['corruptCoordStage1Status']).toBe('failed')
+  expect(summary.failClosed['corruptCoordDownstreamPending']).toBe(true)
+  expect(summary.failClosed['corruptCoordDelivered']).toBe(0)
+  expect(summary.failClosed['corruptCoordConductorSubscribes']).toBe(0)
 
   return { summary, events }
 }

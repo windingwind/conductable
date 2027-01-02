@@ -26,12 +26,15 @@
  *   5. `fail-closed`: (a) real Stage 1 failure via `PRAGMA user_version = 999` messaging DB
  *      keeps Stages 2–6 `pending`; (b) missing Stage 2 owner (`session` + `messaging` +
  *      `coordination` + `conductor` without `organization`) keeps Stages 2–6 `pending` with
- *      0 drains and 0 conductor subscriptions; (c) simulated Stage 2 reporter failure after
- *      Stage 1 succeeds (with a real due wake queued and routable transport registered) keeps
- *      Stage 1 `ready`, Stage 2 `failed`, Stages 3–6 `pending`, the wake `accepted` with 0
- *      deliveries, and 0 conductor subscriptions.
+ *      0 drains and 0 conductor subscriptions; (c) real production `@conductable/organization`
+ *      Stage 2 authority-load failure after Stage 1 succeeds (all 5 production plugins mounted,
+ *      zero `registerOwner` calls, real due wake queued with routable transport) keeps Stage 1
+ *      `ready`, Stage 2 `failed`, Stages 3–6 `pending`, wake `accepted` with 0 deliveries, and
+ *      0 conductor subscriptions; (d) real corrupt `coordination.sqlite` Stage 1 failure (all
+ *      5 production plugins mounted in real Cordis ordering) keeps Stage 1 `failed`, Stages
+ *      2–6 `pending`, 0 deliveries, and 0 conductor subscriptions.
  */
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -880,41 +883,34 @@ async function runFailClosedCases(ctx, mods) {
     await fork2.dispose()
   }
 
-  // Case C: Simulated Stage 2 reporter failure after Stage 1 succeeds, with a real due wake
-  // queued and a routable transport registered. (Production `@conductable/organization` currently
-  // loads SQLite/default org during Stage 1 and has no fallible Stage 2 authority-load hook, so
-  // this tests the downstream fail-closed contract via a simulated Stage 2 reporter failure.)
-  // Asserts Stage 1 `ready`, Stage 2 `failed`, Stages 3–6 `pending`, the queued wake remains
-  // `accepted` with 0 deliveries, and 0 conductor subscriptions.
+  // Case C: Real production `@conductable/organization` Stage 2 (`identity-grants`) authority-load
+  // failure AFTER Stage 1 (`migration-backup`) succeeds, with all five production plugins mounted
+  // (zero `registerOwner` calls) and a real due wake queued with a routable transport registered.
+  // Pre-registering a conflicting authority on `conductableAccessV1` causes production
+  // `@conductable/organization`'s Stage 2 `activateIdentityGrants(true)` to fail on
+  // `access.register('authority', ...)` and report Stage 2 `failed` while keeping Stage 1 `ready`.
   let captured3 = null
   let deliveredAfterStage2Fail = 0
   let conductorSubscribesAfterStage2Fail = 0
-  let triggerStage2Fail = null
-  const stage2FailGate = new Promise((resolve) => {
-    triggerStage2Fail = resolve
-  })
   const fork3 = ctx.plugin({
     name: 'rec-gates-stage2-failed-scope',
     apply(scopeCtx) {
       scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
       scopeCtx.plugin({
-        name: 'rec-gates-stage2-fault-injector',
-        inject: [apiSession.RECOVERY_GATE_SERVICE_KEY],
-        apply(faultCtx) {
-          const gate = faultCtx.get(apiSession.RECOVERY_GATE_SERVICE_KEY)
-          const reg = faultCtx.get('__conductableRecoveryGateReporterRegistry')
-          const stage2Handle = reg.registerOwner('rec-stage2-simulated-failure', ['identity-grants'])
-          void gate
-            .waitFor('migration-backup')
-            .then(async (s1) => {
-              if (s1.status !== 'ready') return
-              await stage2FailGate
-              stage2Handle.start('identity-grants')
-              stage2Handle.complete('identity-grants', 'failed', { error: 'SimulatedAuthorityLoadError' })
-            })
-            .catch(() => {})
+        name: 'rec-gates-stage2-authority-conflict',
+        inject: ['conductableAccessV1'],
+        apply(conflictCtx) {
+          const access = conflictCtx.get('conductableAccessV1')
+          const disposeConflict = access.register('authority', {
+            ownerParticipant: () => 'owner',
+            isBindingActive: () => true,
+            resolveBinding: async () => undefined,
+            authorize: async () => ({ ok: true, value: undefined }),
+          })
+          conflictCtx.effect(() => disposeConflict)
         },
       })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
       scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
       scopeCtx.plugin(coordMod, {
         dbPath: ':memory:',
@@ -959,6 +955,7 @@ async function runFailClosedCases(ctx, mods) {
         }))
       },
     })
+    await observer.waitFor('identity-grants')
     const ownerAuth3 = await access.authenticate({
       kind: 'localOwner',
       secret: access.getOwnerSecret(),
@@ -970,13 +967,10 @@ async function runFailClosedCases(ctx, mods) {
       scopeId: 'personal',
       kind: 'direct',
       delivery: 'wake',
-      content: [{ kind: 'text', text: 'must stay accepted when Stage 2 fails' }],
+      content: [{ kind: 'text', text: 'must stay accepted when production Stage 2 fails' }],
     })
     if (!sendRes3.ok) throw new Error(`Case C send failed: ${sendRes3.error.code}`)
 
-    // Trigger simulated Stage 2 reporter failure now that a real due wake is queued.
-    triggerStage2Fail()
-    await observer.waitFor('identity-grants')
     await sleep(60)
     const snap3 = observer.snapshot()
     stage1ReadyBeforeStage2Fail = snap3.stages[0]?.status === 'ready'
@@ -987,8 +981,71 @@ async function runFailClosedCases(ctx, mods) {
     })
     stage2FailedWakeState = deliv3.ok ? deliv3.value.state : null
   } finally {
-    triggerStage2Fail?.()
     await fork3.dispose()
+  }
+
+  // Case D: Real corrupt `coordination.sqlite` Stage 1 (`migration-backup`) fail-closed check
+  // with all five production plugins mounted in real Cordis ordering.
+  const corruptCoordDir = mkdtempSync(join(tmpdir(), 'rec-corrupt-coord-'))
+  const corruptCoordDbPath = join(corruptCoordDir, 'coordination.sqlite')
+  writeFileSync(corruptCoordDbPath, 'corrupt-non-sqlite-bytes-for-rec01-stage1-fail-closed\n', 'utf8')
+  let captured4 = null
+  let corruptCoordDelivered = 0
+  let corruptCoordConductorSubscribes = 0
+  const fork4 = ctx.plugin({
+    name: 'rec-gates-corrupt-coord-scope',
+    apply(scopeCtx) {
+      scopeCtx.plugin(sessionMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(orgMod, { dbPath: ':memory:' })
+      scopeCtx.plugin(msgMod, { dbPath: ':memory:', pollIntervalMs: 10 })
+      scopeCtx.plugin(coordMod, {
+        dbPath: corruptCoordDbPath,
+        decisionDbPath: ':memory:',
+        autoDispatchDecisionApply: false,
+      })
+      scopeCtx.plugin(conductorMod, {
+        enabled: true,
+        bindings: [
+          makeConductorBinding('owner', 'dsh:corrupt-coord', () => {
+            corruptCoordConductorSubscribes += 1
+          }),
+        ],
+      })
+      scopeCtx.plugin({
+        name: 'rec-gates-corrupt-coord-capture',
+        inject: ['conductableMessagingV1', apiSession.RECOVERY_GATE_SERVICE_KEY],
+        apply(inner) {
+          captured4 = {
+            msgRegistry: inner.get('conductableMessagingV1'),
+            observer: inner.get(apiSession.RECOVERY_GATE_SERVICE_KEY),
+          }
+        },
+      })
+    },
+  })
+  let corruptCoordStage1Status = null
+  let corruptCoordDownstreamPending = false
+  try {
+    await waitForCondition(() => captured4 !== null)
+    const { msgRegistry, observer } = captured4
+    msgRegistry.register('endpoint', {
+      id: 'rec-corrupt-coord-transport',
+      async deliver(_addr, outbound) {
+        corruptCoordDelivered += outbound.members.length
+        return outbound.members.map((m) => ({
+          deliveryId: m.deliveryId,
+          receipt: { kind: 'delivered', externalReceiptId: `corrupt-coord-${m.deliveryId}` },
+        }))
+      },
+    })
+    await observer.waitFor('migration-backup')
+    await sleep(60)
+    const snap4 = observer.snapshot()
+    corruptCoordStage1Status = snap4.stages[0]?.status ?? null
+    corruptCoordDownstreamPending = snap4.stages.slice(1).every((s) => s.status === 'pending')
+  } finally {
+    await fork4.dispose()
+    rmSync(corruptCoordDir, { recursive: true, force: true })
   }
 
   return {
@@ -1001,13 +1058,17 @@ async function runFailClosedCases(ctx, mods) {
     stage2DownstreamPending,
     deliveredWithoutStage2,
     automationWithoutStage2,
-    stage2SimulatedReporterFailure: true,
+    stage2SimulatedReporterFailure: false,
     stage1ReadyBeforeStage2Fail,
     stage2FailedStatus,
     stage2FailedDownstreamPending,
     stage2FailedWakeState,
     deliveredAfterStage2Fail,
     conductorSubscribesAfterStage2Fail,
+    corruptCoordStage1Status,
+    corruptCoordDownstreamPending,
+    corruptCoordDelivered,
+    corruptCoordConductorSubscribes,
   }
 }
 
