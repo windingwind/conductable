@@ -162,33 +162,45 @@ class ConductorRuntime {
     this.unsubscribeAll()
     this.subscriptionGeneration += 1
     const gen = this.subscriptionGeneration
-    for (const binding of this.bindings) {
-      if (!binding.client.check().ok) continue
-      const coord = binding.client.coordination
-      if (!coord) continue
-      const filter = {
-        kinds: ['decision.opened', 'decision.escalated'] as const,
-        ...(binding.scopeId !== undefined ? { scopeId: binding.scopeId } : {}),
+    try {
+      for (const binding of this.bindings) {
+        if (!binding.client.check().ok) continue
+        const coord = binding.client.coordination
+        if (!coord) continue
+        const filter = {
+          kinds: ['decision.opened', 'decision.escalated'] as const,
+          ...(binding.scopeId !== undefined ? { scopeId: binding.scopeId } : {}),
+        }
+        const unsub = coord.subscribeDecisions(filter, event => {
+          this.enqueueWork(this.handleEvent(binding, event, gen))
+        })
+        this.disposers.push(unsub)
+        const unsubInv = binding.client.onInvalidated(() => {
+          unsub()
+          this.confirmedEndpoints.delete(binding.participantId)
+        })
+        this.disposers.push(unsubInv)
       }
-      const unsub = coord.subscribeDecisions(filter, event => {
-        this.enqueueWork(this.handleEvent(binding, event, gen))
-      })
-      const unsubInv = binding.client.onInvalidated(() => {
-        unsub()
-        this.confirmedEndpoints.delete(binding.participantId)
-      })
-      this.disposers.push(() => {
-        unsub()
-        unsubInv()
-      })
+    } catch (err) {
+      this.unsubscribeAll()
+      throw err
     }
   }
 
   private unsubscribeAll(): void {
     this.subscriptionGeneration += 1
     this.inFlightSessions.clear()
-    for (const dispose of this.disposers) dispose()
+    const current = this.disposers
     this.disposers = []
+    for (const dispose of current) {
+      try {
+        dispose()
+      } catch (err) {
+        this.warn(
+          `conductable-conductor: subscription cleanup failed (${err instanceof Error ? err.name : 'unknown'})`,
+        )
+      }
+    }
   }
 
   private isCurrentGeneration(gen: number): boolean {

@@ -165,7 +165,11 @@ export function apply(ctx: Context, config?: ConductorPluginConfig): void {
               boundHandle.complete('automation', 'ready')
             } catch (err) {
               if (stageStarted) {
-                runtime.dispose()
+                try {
+                  runtime.dispose()
+                } catch {
+                  // Isolate rollback cleanup errors so Stage 6 failure is always reported.
+                }
                 try {
                   boundHandle.complete('automation', 'failed', {
                     error: err instanceof Error ? err.name : 'unknown',
