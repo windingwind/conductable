@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { canonicalJson, isPayloadDigest, payloadDigest } from './digest.js'
+import { canonicalJson, computeActionDigest, isActionDigest, isPayloadDigest, payloadDigest } from './digest.js'
 import { commandPayloadDigest } from './ledger.js'
 import type { JsonValue } from './validation.js'
 
@@ -82,5 +82,83 @@ describe('payloadDigest', () => {
     expect(isPayloadDigest(`sha256:${'A'.repeat(64)}`)).toBe(false)
     expect(isPayloadDigest('sha256:abc')).toBe(false)
     expect(isPayloadDigest(42)).toBe(false)
+  })
+})
+
+describe('computeActionDigest (RFC 8785 vectors)', () => {
+  it('matches RFC 8785 §3.2.3 UTF-16 code-unit key ordering (non-ASCII, surrogate pair before U+FB33, mixed case)', async () => {
+    // Official RFC 8785 §3.2.3 sorting test vector:
+    // '\r' (0x000D) < '1' (0x0031) < 'A' (0x0041) < 'a' (0x0061) < '\u0080' < '\u20ac' < '😀' (0xD83D 0xDE00) < '\ufb33' (0xFB33)
+    const inputA: JsonValue = {
+      '\ufb33': 'hebrew-presentation',
+      '😀': 'grinning-face',
+      '\u20ac': 'euro',
+      '\u0080': 'control',
+      a: 'lower',
+      A: 'upper',
+      '1': 'digit',
+      '\r': 'cr',
+    }
+    const inputB: JsonValue = {
+      '\r': 'cr',
+      '1': 'digit',
+      A: 'upper',
+      a: 'lower',
+      '\u0080': 'control',
+      '\u20ac': 'euro',
+      '😀': 'grinning-face',
+      '\ufb33': 'hebrew-presentation',
+    }
+
+    const expectedCanonical =
+      '{"\\r":"cr","1":"digit","A":"upper","a":"lower","\u0080":"control","\u20ac":"euro","😀":"grinning-face","\ufb33":"hebrew-presentation"}'
+    expect(canonicalJson(inputA)).toBe(expectedCanonical)
+    expect(canonicalJson(inputB)).toBe(expectedCanonical)
+
+    const digestA = await computeActionDigest(inputA)
+    const digestB = await computeActionDigest(inputB)
+    expect(digestA).toBe(nodeSha256(expectedCanonical))
+    expect(digestB).toBe(digestA)
+    expect(digestA).toBe(await payloadDigest(inputA))
+    expect(isActionDigest(digestA)).toBe(true)
+  })
+
+  it('matches RFC 8785 §3.2.2.3 number serialization and nested structures', async () => {
+    const vectorA: JsonValue = {
+      numbers: [Number('333333333.33333329'), 1e30, 4.5, 2e-3, 0.000000000000000000000000001, -0, 1e20, 1e21, 1e-6, 1e-7],
+      nested: { Z: 'last-upper', z: 'last-lower', 'café': { b: false, a: true } },
+    }
+    const vectorB: JsonValue = {
+      nested: { 'café': { a: true, b: false }, z: 'last-lower', Z: 'last-upper' },
+      numbers: [333333333.3333333, 1e+30, 4.50, 0.002, 1e-27, 0, 100000000000000000000, 1e+21, 0.000001, 1e-7],
+    }
+
+    const expectedCanonical =
+      '{"nested":{"Z":"last-upper","café":{"a":true,"b":false},"z":"last-lower"},"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27,0,100000000000000000000,1e+21,0.000001,1e-7]}'
+    expect(canonicalJson(vectorA)).toBe(expectedCanonical)
+    expect(await computeActionDigest(vectorA)).toBe(nodeSha256(expectedCanonical))
+    expect(await computeActionDigest(vectorB)).toBe(await computeActionDigest(vectorA))
+  })
+
+  it('rejects non-finite numbers loudly (never silently nulling them) at top-level and nested depths', async () => {
+    const nonFiniteCases: unknown[] = [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      { action: 'exec', timeout: Number.NaN },
+      { action: 'exec', retries: Number.POSITIVE_INFINITY },
+      { action: 'exec', nested: [1, Number.NEGATIVE_INFINITY] },
+    ]
+    for (const bad of nonFiniteCases) {
+      await expect(computeActionDigest(bad as JsonValue)).rejects.toThrow(RangeError)
+    }
+  })
+
+  it('recognizes only the canonical sha256:<64 lowercase hex> ActionDigest form', () => {
+    expect(isActionDigest(`sha256:${'f'.repeat(64)}`)).toBe(true)
+    expect(isActionDigest(`sha256:${'F'.repeat(64)}`)).toBe(false)
+    expect(isActionDigest(`sha256:${'a'.repeat(63)}`)).toBe(false)
+    expect(isActionDigest(`sha512:${'a'.repeat(64)}`)).toBe(false)
+    expect(isActionDigest(null)).toBe(false)
   })
 })
