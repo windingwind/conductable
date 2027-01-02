@@ -13,12 +13,13 @@
  * using strictly `CONDUCTABLE_TEST_DSH_HOME`, `CONDUCTABLE_TEST_CODEX_HOME`, and
  * `CONDUCTABLE_TEST_CLAUDE_HOME`, serially under the host lock (`pnpm test:probes`).
  */
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   evaluateE05LiveOutcome,
   EXPECTED_SPEC_P32_ORDER,
+  runE05ClaudeDeferStage,
   runLiveE05Recovery,
   type E05LiveObservation,
 } from './e05-live-runner.js'
@@ -206,6 +207,87 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
         },
       }).status,
     ).toBe('FAIL')
+  })
+
+  it('isolates E05 Claude defer/resume in a disposable mode-0700 clone, never mutates the test home, and cleans up on success or error', async () => {
+    const sourceHome = makeTempDir('e05-claude-src-home')
+    const workspace = makeTempDir('e05-claude-workspace')
+    tempDirs.push(sourceHome, workspace)
+
+    const credPayload = JSON.stringify({ claudeAiOauth: { accessToken: 'tok-e05-guard-only' } })
+    writeFileSync(join(sourceHome, '.credentials.json'), credPayload, 'utf8')
+    writeFileSync(join(sourceHome, 'settings.json'), JSON.stringify({ theme: 'dark' }), 'utf8')
+    writeFileSync(join(sourceHome, 'unrelated-note.txt'), 'must-not-be-copied', 'utf8')
+    const sourceBefore = readdirSync(sourceHome).toSorted()
+
+    const savedClaudeHome = process.env['CONDUCTABLE_TEST_CLAUDE_HOME']
+    const savedCfgDir = process.env['CLAUDE_CONFIG_DIR']
+    process.env['CONDUCTABLE_TEST_CLAUDE_HOME'] = sourceHome
+    process.env['CLAUDE_CONFIG_DIR'] = '/sentinel/e05-prior-claude-dir'
+
+    let observedDisposableDir = ''
+    try {
+      const evaluation = await runE05ClaudeDeferStage({
+        claudeSourceHome: sourceHome,
+        workspace,
+        model: 'claude-haiku-4-5-20251001',
+        runner: async (opts) => {
+          observedDisposableDir = opts.configDir
+          expect(opts.configDir).not.toBe(sourceHome)
+          expect(opts.configDir.startsWith(join(REPO_ROOT, 'artifacts', 'tmp'))).toBe(true)
+          expect(opts.configDir).toContain('disposable-config')
+          expect(process.env['CLAUDE_CONFIG_DIR']).toBe(opts.configDir)
+          expect(statSync(opts.configDir).mode & 0o777).toBe(0o700)
+          expect(existsSync(join(opts.configDir, '.credentials.json'))).toBe(true)
+          expect(existsSync(join(opts.configDir, 'settings.json'))).toBe(true)
+          expect(existsSync(join(opts.configDir, 'unrelated-note.txt'))).toBe(false)
+          // Simulate Claude mutating and deleting files inside its active CLAUDE_CONFIG_DIR.
+          writeFileSync(join(opts.configDir, 'conductable-pending-sessions.json'), '{}', 'utf8')
+          rmSync(join(opts.configDir, '.credentials.json'), { force: true })
+          return {
+            evaluation: {
+              supported: true,
+              outcome: 'correlated_resume',
+              status: 'PASS',
+              observedBehavior: 'guard test pass',
+              deferredToolUseId: 'toolu_guard',
+              resumedToolUseId: 'toolu_guard',
+              correlated: true,
+              fileWrittenBeforeResume: false,
+              fileWrittenAfterResume: true,
+            },
+          }
+        },
+      })
+      expect(evaluation.status).toBe('PASS')
+      expect(existsSync(observedDisposableDir)).toBe(false)
+      expect(process.env['CLAUDE_CONFIG_DIR']).toBe('/sentinel/e05-prior-claude-dir')
+      expect(readdirSync(sourceHome).toSorted()).toEqual(sourceBefore)
+      expect(readFileSync(join(sourceHome, '.credentials.json'), 'utf8')).toBe(credPayload)
+
+      // Error path MUST also clean up the disposable clone and restore CLAUDE_CONFIG_DIR.
+      let failingDisposableDir = ''
+      await expect(
+        runE05ClaudeDeferStage({
+          claudeSourceHome: sourceHome,
+          workspace,
+          model: 'claude-haiku-4-5-20251001',
+          runner: async (opts) => {
+            failingDisposableDir = opts.configDir
+            throw new Error('simulated defer runner failure')
+          },
+        }),
+      ).rejects.toThrow('simulated defer runner failure')
+      expect(failingDisposableDir.length).toBeGreaterThan(0)
+      expect(existsSync(failingDisposableDir)).toBe(false)
+      expect(process.env['CLAUDE_CONFIG_DIR']).toBe('/sentinel/e05-prior-claude-dir')
+      expect(readdirSync(sourceHome).toSorted()).toEqual(sourceBefore)
+    } finally {
+      if (savedClaudeHome === undefined) delete process.env['CONDUCTABLE_TEST_CLAUDE_HOME']
+      else process.env['CONDUCTABLE_TEST_CLAUDE_HOME'] = savedClaudeHome
+      if (savedCfgDir === undefined) delete process.env['CLAUDE_CONFIG_DIR']
+      else process.env['CLAUDE_CONFIG_DIR'] = savedCfgDir
+    }
   })
 
   it('records NOT_VERIFIED for both E05 and REC-01 with credentialsPresent=false and zero live launches under an empty environment', async () => {

@@ -15,6 +15,11 @@ import {
   getDshVersion,
   type IsolatedDshHost,
 } from '../../integration/support/index.js'
+import {
+  applyIsolatedClaudeProcessEnv,
+  assertNotDesignatedClaudeTestHome,
+  cloneClaudeAuthToDisposableConfigDir,
+} from '../../integration/claude/p0-b-support.mjs'
 import { runLiveDeferResumeProbe, type DeferResumeEvaluation } from '../claude/defer-resume.js'
 import { PINNED_CODEX_VERSION } from '../codex/l3-codex-harness.js'
 import { checkRingPreflight, type RingPreflightReport } from '../ring/ring-preflight.js'
@@ -160,6 +165,48 @@ async function runRealDshHostRestart(
   }
 }
 
+/** Runner callback invoked by `runE05ClaudeDeferStage` with the disposable Claude config dir. */
+export type E05ClaudeDeferRunner = (options: {
+  readonly configDir: string
+  readonly workspace: string
+  readonly model: string
+  readonly expectedContent: string
+}) => Promise<{ readonly evaluation: DeferResumeEvaluation }>
+
+/**
+ * Runs the E05 Claude `PreToolUse` defer/resume stage using a disposable mode-0700 clone of
+ * `claudeSourceHome` under `artifacts/tmp` (never pointing `CLAUDE_CONFIG_DIR` at the test home
+ * itself, never writing back to `claudeSourceHome`, and deleting the clone in `finally`).
+ */
+export async function runE05ClaudeDeferStage(options: {
+  readonly claudeSourceHome: string
+  readonly workspace: string
+  readonly model: string
+  readonly expectedContent?: string
+  readonly runner?: E05ClaudeDeferRunner
+}): Promise<DeferResumeEvaluation> {
+  const disposable = cloneClaudeAuthToDisposableConfigDir(options.claudeSourceHome)
+  let restoreEnv: (() => void) | null = null
+  try {
+    assertNotDesignatedClaudeTestHome(disposable.configDir)
+    restoreEnv = applyIsolatedClaudeProcessEnv(disposable.configDir)
+    const runProbe = options.runner ?? runLiveDeferResumeProbe
+    const res = await runProbe({
+      configDir: disposable.configDir,
+      workspace: options.workspace,
+      model: options.model,
+      expectedContent: options.expectedContent ?? 'E05_CLAUDE_DEFER_RESUMED_OK',
+    })
+    return res.evaluation
+  } finally {
+    try {
+      restoreEnv?.()
+    } finally {
+      disposable.dispose()
+    }
+  }
+}
+
 /** Options for `runLiveE05Recovery`. */
 export interface RunLiveE05Options {
   readonly env?: NodeJS.ProcessEnv
@@ -299,13 +346,11 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
   let claudeEval: DeferResumeEvaluation
   const claudeModelId = 'claude-haiku-4-5-20251001'
   try {
-    const claudeRes = await runLiveDeferResumeProbe({
-      configDir: claudeHome,
+    claudeEval = await runE05ClaudeDeferStage({
+      claudeSourceHome: claudeHome,
       workspace: claudeWorkDir,
       model: claudeModelId,
-      expectedContent: 'E05_CLAUDE_DEFER_RESUMED_OK',
     })
-    claudeEval = claudeRes.evaluation
   } finally {
     rmSync(claudeWorkDir, { recursive: true, force: true })
   }
