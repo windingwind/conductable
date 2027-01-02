@@ -370,5 +370,65 @@ globalThis.fetch = async (input, init) => {
     expect((res.feishu.actual as { canaryScanClean?: boolean }).canaryScanClean).toBe(false)
     expect(res.cliResult.status).toBe('FAIL')
     expect(JSON.stringify(res)).not.toContain(fsSecret)
+    for (const dir of res.dirs) {
+      for (const file of ['manifest.json', 'redacted.log', 'trace.jsonl']) {
+        const raw = readFileSync(join(dir, file), 'utf8')
+        expect(raw).not.toContain(fsSecret)
+        expect(raw).not.toContain(Buffer.from(fsSecret, 'utf8').toString('base64'))
+      }
+    }
+  })
+
+  it('dispatcher subprocess replaces tainted manifest/log/trace on canary hit in reply message_id and exits 1 with zero secret bytes on disk', () => {
+    const repoRoot = resolve(import.meta.dirname, '../..')
+    const dshHome = makeTempDir('conductable-smoke-taint-home-')
+    const workDir = makeTempDir('conductable-smoke-taint-cwd-')
+    const tgToken = `TG_ECHO_${randomBytes(8).toString('hex')}`
+
+    writeProfileCreds(dshHome, {
+      telegram: { botToken: tgToken, botId: 'bot42', groupChatId: '-100999', expectedHumanUserId: '10001' },
+    })
+
+    const preloadPath = join(workDir, 'stub-taint-fetch.mjs')
+    writeFileSync(
+      preloadPath,
+      `let lastChallenge = '';
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  const body = typeof init?.body === 'string' ? init.body : '';
+  const m = body.match(/ack-[A-Za-z0-9]+/);
+  if (m) lastChallenge = m[0];
+  if (url.includes('/sendMessage')) return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }), { status: 200 });
+  return new Response(JSON.stringify({ ok: true, result: [{ update_id: 2, message: { message_id: ${JSON.stringify(`echo_${tgToken}`)}, chat: { id: -100999 }, from: { id: 10001, is_bot: false }, reply_to_message: { message_id: 501 }, text: lastChallenge } }] }), { status: 200 });
+};
+`,
+      'utf8',
+    )
+
+    const child = spawnSync(
+      process.execPath,
+      ['--import', pathToFileURL(preloadPath).href, resolve(repoRoot, 'scripts/smoke.mjs'), 'channels'],
+      { cwd: repoRoot, env: { ...process.env, CONDUCTABLE_TEST_DSH_HOME: dshHome }, encoding: 'utf8' },
+    )
+    expect(child.status).toBe(1)
+    const match = child.stderr.match(/Evidence:\s*(\S+)/)
+    expect(match).not.toBeNull()
+    const chDir = resolve(repoRoot, match![1]!)
+    const runId = chDir.split('/').pop()!
+    const fsDir = resolve(repoRoot, 'artifacts/evidence/E04-feishu', runId)
+    try {
+      const chManifest = JSON.parse(readFileSync(join(chDir, 'manifest.json'), 'utf8'))
+      expect(chManifest.status).toBe('FAIL')
+      expect(chManifest.actual.canaryScanClean).toBe(false)
+      for (const dir of [chDir, fsDir]) {
+        for (const file of ['manifest.json', 'redacted.log', 'trace.jsonl']) {
+          const raw = readFileSync(join(dir, file), 'utf8')
+          expect(raw).not.toContain(tgToken)
+        }
+      }
+    } finally {
+      rmSync(chDir, { recursive: true, force: true })
+      rmSync(fsDir, { recursive: true, force: true })
+    }
   })
 })

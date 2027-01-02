@@ -21,6 +21,7 @@ const TARGETS = {
   channels: { requirement: 'R06', test: 'E04-channels' },
 }
 const EXIT_CODES = { PASS: 0, FAIL: 1, BLOCKED: 3, NOT_VERIFIED: 3, NOT_APPLICABLE: 3 }
+const SEVERITY = { PASS: 0, NOT_APPLICABLE: 0, NOT_VERIFIED: 1, BLOCKED: 1, FAIL: 2 }
 /** Result fields a driver may set; target identity and mode always come from the dispatcher. */
 const RESULT_FIELDS = ['status', 'runId', 'expected', 'actual', 'versions', 'environment', 'trace', 'sideEffects', 'notes']
 
@@ -36,21 +37,30 @@ if (!declared) {
 }
 const { outcome, exitStatus, driver } = await runTarget(target, declared)
 const { dir } = writeEvidence({ ...outcome, ...declared, mode: 'real' })
-let finalStatus = exitStatus ?? outcome.status
+let finalStatus =
+  exitStatus && SEVERITY[exitStatus] > SEVERITY[outcome.status] ? exitStatus : outcome.status
 if (typeof driver?.postWriteVerify === 'function') {
   const verified = await driver.postWriteVerify(dir)
   if (verified && verified.ok === false) {
+    // Replace the published manifest with a minimal safe failure record (never spreading tainted outcome).
     writeEvidence({
-      ...outcome,
       ...declared,
+      ...(outcome.runId ? { runId: outcome.runId } : {}),
       mode: 'real',
       status: 'FAIL',
+      expected: null,
+      actual: { canaryScanClean: false, redactedOnCanaryHit: true },
+      trace: [],
+      sideEffects: null,
       notes: verified.reason ?? 'post-write verification failed',
     })
+    if (typeof driver.postWriteVerify === 'function') {
+      await driver.postWriteVerify(dir, { finalCheck: true })
+    }
     finalStatus = 'FAIL'
   }
 }
-console.error(`[smoke:${target}] ${outcome.status} (exit=${finalStatus}). Evidence: ${dir}`)
+console.error(`[smoke:${target}] ${finalStatus === 'FAIL' ? 'FAIL' : outcome.status} (exit=${finalStatus}). Evidence: ${dir}`)
 process.exit(EXIT_CODES[finalStatus])
 
 /** Runs the target's driver; a missing driver is NOT_VERIFIED and a throwing driver is FAIL. */

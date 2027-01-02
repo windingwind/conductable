@@ -453,27 +453,50 @@ export async function runChannelsLiveSmoke(options = {}) {
   const chDir = writeRowArtifacts('E04-channels', runId, chPayload, chTrace, options.evidenceRoot, writeChannelsManifest)
   const fsDir = writeRowArtifacts('E04-feishu', runId, fsPayload, fsTrace, options.evidenceRoot, true)
 
+  let finalCh = chPayload
+  let finalFs = fsPayload
   const scan = scanEvidenceForSecrets([chPayload, fsPayload], [chDir.dir, fsDir.dir], secretBag)
   if (!scan.clean) {
-    chPayload.status = 'FAIL'
-    chPayload.actual.canaryScanClean = false
-    chPayload.notes = `canary scan failed (${scan.hitCount} secret hit(s))`
-    fsPayload.status = 'FAIL'
-    fsPayload.actual.canaryScanClean = false
-    fsPayload.notes = `canary scan failed (${scan.hitCount} secret hit(s))`
-    writeRowArtifacts('E04-channels', runId, chPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, writeChannelsManifest)
-    writeRowArtifacts('E04-feishu', runId, fsPayload, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, true)
+    const safeReason = `canary scan failed (${scan.hitCount} secret hit(s))`
+    // Replace tainted payloads and disk artifacts completely with minimal safe failure records.
+    finalCh = {
+      status: 'FAIL',
+      environment: { credentialsPresent: chCreds },
+      expected: null,
+      actual: { canaryScanClean: false, redactedOnCanaryHit: true },
+      notes: safeReason,
+    }
+    finalFs = {
+      status: 'FAIL',
+      environment: { credentialsPresent: fsCreds },
+      expected: null,
+      actual: {
+        canaryScanClean: false,
+        redactedOnCanaryHit: true,
+        distinctHumanRoutingVerified: false,
+        cardCallbackVerified: false,
+        groupImpersonationRefused: false,
+        fourSecretIsolationVerified: false,
+      },
+      notes: safeReason,
+    }
+    writeRowArtifacts('E04-channels', runId, finalCh, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, writeChannelsManifest)
+    writeRowArtifacts('E04-feishu', runId, finalFs, [{ event: 'smoke/canary_fail', hitCount: scan.hitCount }], options.evidenceRoot, true)
+    const rescan = scanEvidenceForSecrets([finalCh, finalFs], [chDir.dir, fsDir.dir], secretBag)
+    if (!rescan.clean) {
+      throw new Error('canary scrub failed to clean emitted artifacts')
+    }
   }
 
   // Keep E04-channels row status independent of E04-feishu while propagating any configured-platform
   // failure via `exitStatus` so scripts/smoke.mjs exits 1 without corrupting E04-channels's manifest.
-  const exitStatus = chPayload.status === 'FAIL' || fsPayload.status === 'FAIL' ? 'FAIL' : chPayload.status
+  const exitStatus = finalCh.status === 'FAIL' || finalFs.status === 'FAIL' ? 'FAIL' : finalCh.status
   lastRunSecrets = secretBag
   return {
     runId,
-    channels: { ...chPayload, runId, trace: [chDir.tracePath] },
-    feishu: { ...fsPayload, runId, trace: [fsDir.tracePath] },
-    cliResult: { ...chPayload, runId, exitStatus, trace: [chDir.tracePath] },
+    channels: { ...finalCh, runId, trace: [chDir.tracePath] },
+    feishu: { ...finalFs, runId, trace: [fsDir.tracePath] },
+    cliResult: { ...finalCh, runId, exitStatus, trace: [chDir.tracePath] },
     dirs: [chDir.dir, fsDir.dir],
   }
 }
@@ -484,9 +507,23 @@ export async function run() {
   return res.cliResult
 }
 
-/** Post-write verification hook invoked by `scripts/smoke.mjs` AFTER the final manifest.json is written. */
-export async function postWriteVerify(writtenDir) {
+/**
+ * Post-write verification hook invoked by `scripts/smoke.mjs` AFTER the final manifest.json is
+ * written. On a hit, wipes tainted log/trace files in `writtenDir` and retains secrets for the
+ * dispatcher's `finalCheck: true` rescan before clearing them.
+ */
+export async function postWriteVerify(writtenDir, opts = {}) {
   const scan = scanEvidenceForSecrets([], [writtenDir], lastRunSecrets)
+  if (opts.finalCheck) {
+    lastRunSecrets = []
+    return scan.clean ? { ok: true } : { ok: false, reason: `final canary check failed (${scan.hitCount} hit(s))` }
+  }
+  if (!scan.clean) {
+    // Overwrite log/trace in writtenDir with minimal safe failure lines before dispatcher rewrites manifest.json.
+    writeFileSync(join(writtenDir, 'redacted.log'), '[E04-channels] status=FAIL canaryScanClean=false\n', 'utf8')
+    writeFileSync(join(writtenDir, 'trace.jsonl'), `${JSON.stringify({ event: 'smoke/canary_fail', hitCount: scan.hitCount })}\n`, 'utf8')
+    return { ok: false, reason: `post-write canary scan failed (${scan.hitCount} secret hit(s))` }
+  }
   lastRunSecrets = []
-  return scan.clean ? { ok: true } : { ok: false, reason: `post-write canary scan failed (${scan.hitCount} secret hit(s))` }
+  return { ok: true }
 }
