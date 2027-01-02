@@ -125,10 +125,12 @@ export function awaitSuccessfulSessionTurn(
     readonly sessionId: SessionId
     readonly requestId: RequestId
     readonly label: string
+    readonly waitFor?: 'command-settled' | 'turn-completed'
     readonly timeoutMs?: number
   },
 ): Promise<{ readonly requestId: RequestId; readonly outcome: 'completed' }> {
   const timeoutMs = params.timeoutMs ?? 120_000
+  const waitFor = params.waitFor ?? 'command-settled'
   return new Promise((resolvePromise, rejectPromise) => {
     const timer = setTimeout(() => {
       dispose()
@@ -137,9 +139,9 @@ export function awaitSuccessfulSessionTurn(
     const dispose = subscribe((ev) => {
       if (ev.kind === 'command.settled') {
         if (ev.requestId !== params.requestId) return
-        clearTimeout(timer)
-        dispose()
         if (ev.outcome !== 'completed') {
+          clearTimeout(timer)
+          dispose()
           rejectPromise(
             new Error(
               `${params.label} settled with non-completed outcome=${ev.outcome}${ev.error ? ` (${ev.error.code})` : ''}`,
@@ -147,13 +149,25 @@ export function awaitSuccessfulSessionTurn(
           )
           return
         }
-        resolvePromise({ requestId: ev.requestId, outcome: 'completed' })
+        if (waitFor === 'command-settled') {
+          clearTimeout(timer)
+          dispose()
+          resolvePromise({ requestId: ev.requestId, outcome: 'completed' })
+        }
         return
       }
-      if (ev.kind === 'turn.completed' && ev.sessionRef.id === params.sessionId && ev.outcome !== 'completed') {
-        clearTimeout(timer)
-        dispose()
-        rejectPromise(new Error(`${params.label} turn completed with non-completed outcome=${ev.outcome}`))
+      if (ev.kind === 'turn.completed' && ev.sessionRef.id === params.sessionId) {
+        if (ev.outcome !== 'completed') {
+          clearTimeout(timer)
+          dispose()
+          rejectPromise(new Error(`${params.label} turn completed with non-completed outcome=${ev.outcome}`))
+          return
+        }
+        if (waitFor === 'turn-completed') {
+          clearTimeout(timer)
+          dispose()
+          resolvePromise({ requestId: params.requestId, outcome: 'completed' })
+        }
       }
     })
   })
@@ -328,7 +342,7 @@ function createDshLiveRegistryAdapter(
       displayName: 'E01 Live DSH Provider',
       version: dshVersion,
       runtimeVersion: dshVersion,
-      supportedCapabilities: ['session.discover', 'session.create', 'session.send'],
+      supportedCapabilities: ['session.discover', 'session.create', 'session.createEmpty', 'session.send'],
     }),
     capabilities: async () => ({
       providerInstanceId,
@@ -337,6 +351,7 @@ function createDshLiveRegistryAdapter(
       capabilities: {
         'session.discover': { supported: true, available: true, authorized: true },
         'session.create': { supported: true, available: true, authorized: true },
+        'session.createEmpty': { supported: true, available: true, authorized: true },
         'session.send': { supported: true, available: true, authorized: true },
       },
     }),
@@ -455,6 +470,7 @@ async function createAllowlistedCodexLiveSession(params: {
         sessionId: ref.id,
         requestId: reqId,
         label: `codex:${requestId}`,
+        waitFor: 'turn-completed',
       })
       const receipt = await provider.execute(
         ref,
@@ -557,11 +573,16 @@ export async function runLiveE01(options?: {
     'e01 owner auth',
   )
 
-  const sendAndAwaitCompleted = async (sessionId: SessionId, requestIdStr: string, content: string) => {
+  const sendAndAwaitCompleted = async (
+    sessionId: SessionId,
+    requestIdStr: string,
+    content: string,
+    waitFor: 'command-settled' | 'turn-completed' = 'command-settled',
+  ) => {
     const reqId = asRequestId(requestIdStr)
     const settled = awaitSuccessfulSessionTurn(
       (cb) => owner.session.subscribe({ sessionId, kinds: ['command.settled', 'turn.completed'] }, cb),
-      { sessionId, requestId: reqId, label: requestIdStr },
+      { sessionId, requestId: reqId, label: requestIdStr, waitFor },
     )
     unwrapOk(
       await owner.session.command('send', { sessionId, requestId: reqId, content }),
@@ -689,7 +710,7 @@ export async function runLiveE01(options?: {
       sendAndAwaitCompleted(dshSessionId, 'e01-dsh-init', 'Reply with E01-DSH-INIT only.'),
     )
     await recordAttempt(attempts, 'codex-init-turn', 'codex', 'e01-codex-init', () =>
-      sendAndAwaitCompleted(codexSessionId, 'e01-codex-init', 'Reply with E01-CODEX-INIT only.'),
+      sendAndAwaitCompleted(codexSessionId, 'e01-codex-init', 'Reply with E01-CODEX-INIT only.', 'turn-completed'),
     )
     await recordAttempt(attempts, 'claude-init-turn', 'claude', 'e01-claude-init', () =>
       sendAndAwaitCompleted(claudeSessionId, 'e01-claude-init', 'Reply with E01-CLAUDE-INIT only.'),
@@ -722,7 +743,12 @@ export async function runLiveE01(options?: {
       sendAndAwaitCompleted(dshSessionId, 'e01-dsh-after-claude-uninstall', 'Reply with E01-DSH-LIVE only.'),
     )
     await recordAttempt(attempts, 'codex-during-claude-uninstall', 'codex', 'e01-codex-after-claude-uninstall', () =>
-      sendAndAwaitCompleted(codexSessionId, 'e01-codex-after-claude-uninstall', 'Reply with E01-CODEX-LIVE only.'),
+      sendAndAwaitCompleted(
+        codexSessionId,
+        'e01-codex-after-claude-uninstall',
+        'Reply with E01-CODEX-LIVE only.',
+        'turn-completed',
+      ),
     )
     const dshObs1 = unwrapOk(await owner.session.query('get', { sessionId: dshSessionId }), 'dsh get 1')
     const codexObs1 = unwrapOk(await owner.session.query('get', { sessionId: codexSessionId }), 'codex get 1')
