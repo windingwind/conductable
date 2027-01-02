@@ -89,6 +89,17 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+function safeErrorName(err: unknown): string {
+  try {
+    if (err instanceof Error && typeof err.name === 'string' && err.name.length > 0) {
+      return err.name
+    }
+  } catch {
+    // Never let a throwing error getter prevent fail-closed gate transitions.
+  }
+  return 'unknown'
+}
+
 /** Activate `@conductable/organization`, provide registry, and register authority/view on access. */
 export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   const gate = ctx.get(RECOVERY_GATE_SERVICE_KEY) as RecoveryGateObserverV1 | undefined
@@ -101,22 +112,24 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   let registeredStage2 = false
   let stage1Status: string | undefined
   let stage2Status: string | undefined
-  if (gate && internalRegistry) {
+  if (gate) {
     const snap = gate.snapshot()
     stage1Status = snap.stages.find(s => s.stage === 'migration-backup')?.status
     stage2Status = snap.stages.find(s => s.stage === 'identity-grants')?.status
-    const stagesToOwn: RestartRecoveryStageV1[] = []
-    if (stage1Status === 'pending' || stage1Status === 'running') {
-      stagesToOwn.push('migration-backup')
-      registeredStage1 = true
-    }
-    if (stage2Status === 'pending' || stage2Status === 'running') {
-      stagesToOwn.push('identity-grants')
-      registeredStage2 = true
-    }
-    if (stagesToOwn.length > 0) {
-      orgGateHandle = internalRegistry.registerOwner('conductable-organization', stagesToOwn)
-      if (registeredStage1) orgGateHandle.start('migration-backup')
+    if (internalRegistry) {
+      const stagesToOwn: RestartRecoveryStageV1[] = []
+      if (stage1Status === 'pending' || stage1Status === 'running') {
+        stagesToOwn.push('migration-backup')
+        registeredStage1 = true
+      }
+      if (stage2Status === 'pending' || stage2Status === 'running') {
+        stagesToOwn.push('identity-grants')
+        registeredStage2 = true
+      }
+      if (stagesToOwn.length > 0) {
+        orgGateHandle = internalRegistry.registerOwner('conductable-organization', stagesToOwn)
+        if (registeredStage1) orgGateHandle.start('migration-backup')
+      }
     }
   }
 
@@ -127,9 +140,7 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   } catch (err) {
     if (orgGateHandle && registeredStage1) {
       try {
-        orgGateHandle.complete('migration-backup', 'failed', {
-          error: err instanceof Error ? err.name : 'unknown',
-        })
+        orgGateHandle.complete('migration-backup', 'failed', { error: safeErrorName(err) })
       } catch {
         // Ignore gate errors while propagating the storage failure.
       }
@@ -140,15 +151,19 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   try {
     const repository = new OrganizationRepository(db)
     const runtime = createOrganizationRuntime({ repository })
-    ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
     const access = ctx.get(ACCESS_SERVICE_KEY) as AccessServiceV1 | undefined
     const disposers: Array<() => void> = []
     const abortController = new AbortController()
     let disposed = false
 
-    const activateIdentityGrants = (): void => {
+    const activateIdentityGrants = (requireAccess: boolean): void => {
       repository.ensureDefaultPersonalOrg()
-      if (disposed || !access) return
+      if (disposed) return
+      if (!access) {
+        if (requireAccess) throw new Error('conductableAccessV1 unavailable during Stage 2 identity-grants')
+        ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
+        return
+      }
       const registered: Array<() => void> = []
       try {
         registered.push(access.register('authority', runtime.authority))
@@ -164,6 +179,9 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
         throw err
       }
       disposers.push(...registered)
+      // Provide OrganizationRegistryV1 only after authority + view are registered so Cordis
+      // dependents injecting conductableOrganizationV1 cannot sign in before Stage 2 is ready.
+      ctx.provide(ORGANIZATION_SERVICE_KEY, runtime.registry)
     }
 
     if (orgGateHandle && registeredStage1) {
@@ -177,15 +195,13 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
           if (disposed || stage1.status !== 'ready') return
           boundHandle.start('identity-grants')
           try {
-            activateIdentityGrants()
+            activateIdentityGrants(true)
             if (disposed) return
             boundHandle.complete('identity-grants', 'ready')
           } catch (err) {
             if (!disposed) {
               try {
-                boundHandle.complete('identity-grants', 'failed', {
-                  error: err instanceof Error ? err.name : 'unknown',
-                })
+                boundHandle.complete('identity-grants', 'failed', { error: safeErrorName(err) })
               } catch {
                 // Ignore gate completion errors while failing Stage 2 closed.
               }
@@ -195,8 +211,8 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
           // Cleanly absorb abort/disposal without unhandled rejections.
         }
       })()
-    } else if (stage1Status !== 'failed' && stage2Status !== 'failed') {
-      activateIdentityGrants()
+    } else if (!gate || (stage1Status === 'ready' && stage2Status === 'ready')) {
+      activateIdentityGrants(false)
     }
 
     ctx.effect(() => () => {
@@ -208,9 +224,7 @@ export function apply(ctx: Context, config?: OrganizationPluginConfig): void {
   } catch (err) {
     if (orgGateHandle && registeredStage1) {
       try {
-        orgGateHandle.complete('migration-backup', 'failed', {
-          error: err instanceof Error ? err.name : 'unknown',
-        })
+        orgGateHandle.complete('migration-backup', 'failed', { error: safeErrorName(err) })
       } catch {
         // Ignore gate errors while propagating the startup failure.
       }
