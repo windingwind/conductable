@@ -73,7 +73,7 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   { label: 'API key sentinel', re: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/ },
   {
     label: 'local absolute path',
-    re: /(?:\/Volumes\/|\/Users\/[A-Za-z0-9._-]+\/|\/home\/[A-Za-z0-9._-]+\/|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+[\\/])/,
+    re: /(?:\/Volumes\/|\/Users\/[A-Za-z0-9._-]+\/|\/home\/[A-Za-z0-9._-]+\/|[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)[A-Za-z0-9._-]+(?:\\{1,2}|\/))/,
   },
 ]
 

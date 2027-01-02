@@ -101,8 +101,10 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     const syntheticWinPath = ['C:', 'Users', 'alice', 'project'].join('\\')
     const syntheticNpmToken = ['npm', '0'.repeat(24)].join('_')
     // Intentionally omit lib/index.js and lib/index.d.ts while keeping lib/ present.
+    // Put each platform's local path in its own file so no platform match can mask another.
     writeFileSync(join(stagePkg, 'lib/other.js'), `export const mac = "${syntheticMacPath}"\n`)
-    writeFileSync(join(stagePkg, 'lib/paths.js'), `export const p = ["${syntheticLinuxPath}", "${syntheticWinPath.replace(/\\/g, '\\\\')}"]\n`)
+    writeFileSync(join(stagePkg, 'lib/linux-path.js'), `export const linux = "${syntheticLinuxPath}"\n`)
+    writeFileSync(join(stagePkg, 'lib/win-path.js'), `export const win = ${JSON.stringify(syntheticWinPath)}\n`)
     writeFileSync(join(stagePkg, 'lib/NOTICE'), `canary=${syntheticNpmToken}\n`)
     writeFileSync(join(stagePkg, 'lib/index.test.js'), 'export const t = 1\n')
     writeFileSync(join(stagePkg, 'fixtures/leak.json'), '{}\n')
@@ -121,7 +123,8 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     expect(audit.violations.some((v) => v.includes('undeclared file in tarball: undeclared.txt'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden npm token found in lib/NOTICE'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/other.js'))).toBe(true)
-    expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/paths.js'))).toBe(true)
+    expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/linux-path.js'))).toBe(true)
+    expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/win-path.js'))).toBe(true)
 
     // Dump-config parser rejects wrong-suffix IDs and wrong package names on the same entry,
     // while accepting exact (id, name) pairs even when disabled: true.
