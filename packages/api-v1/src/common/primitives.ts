@@ -13,14 +13,18 @@ export type Disposer = () => void
 /** Nominal brand helper for opaque IDs and validated scalar types. */
 export type Brand<T, B extends string> = T & { readonly __brand: B }
 
-/** Caller-supplied idempotency key carried by every side-effecting command (spec pp.16, 20). */
+/** Caller-supplied idempotency key carried by every side-effecting command (spec pp.16, 20; ADR-0007 §7). */
 export type RequestId = Brand<string, 'RequestId'>
+
+/**
+ * Opaque ledger namespace of one authenticated identity (ADR-0007 §7). Issued by the access service,
+ * stable across binding epochs of the same participant, and never parsed by consumers; it keys
+ * idempotency history so no caller can read another caller's records.
+ */
+export type IdentityNamespace = Brand<string, 'IdentityNamespace'>
 
 /** Opaque pagination cursor returned by paged queries. */
 export type Cursor = Brand<string, 'Cursor'>
-
-/** ISO-8601 / RFC 3339 timestamp string (UTC recommended). */
-export type IsoTimestamp = Brand<string, 'IsoTimestamp'>
 
 /** Monotonic non-negative safe integer revision for optimistic concurrency (spec p.17). */
 export type Revision = Brand<number, 'Revision'>
@@ -42,8 +46,8 @@ export interface PageQueryV1 {
   readonly cursor?: Cursor
 }
 
-/** Standard cursor-paged query response envelope. */
-export interface Page<T> {
+/** Standard cursor-paged query response envelope (directive §8: every list query pages). */
+export interface PageV1<T> {
   /** Items in this page. */
   readonly items: readonly T[]
   /** Cursor for fetching the next page; omitted when no more pages exist. */
@@ -58,7 +62,10 @@ export const COMMAND_RECEIPT_STATUSES = ['accepted', 'rejected', 'in-doubt'] as 
 /** Union of command receipt statuses. */
 export type CommandReceiptStatus = (typeof COMMAND_RECEIPT_STATUSES)[number]
 
-/** Immediate synchronous acknowledgement returned by a side-effecting command. */
+/**
+ * Immediate acknowledgement returned by a provider SPI command (`RuntimeProviderV1`).
+ * Public bound-client commands return `ResultV1<...Receipt>` instead (see `result.ts`).
+ */
 export interface CommandReceiptV1<TData = Readonly<Record<string, unknown>>> {
   /** Caller-supplied idempotency key echoed back. */
   readonly requestId: RequestId
@@ -109,15 +116,17 @@ export function asRevision(value: number): Revision {
   return value
 }
 
-const ISO_TIMESTAMP_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/
-
-/** Returns true when `value` is a valid ISO-8601 / RFC 3339 timestamp string. */
-export function isIsoTimestamp(value: unknown): value is IsoTimestamp {
-  return typeof value === 'string' && ISO_TIMESTAMP_RE.test(value) && !Number.isNaN(Date.parse(value))
-}
-
-/** Returns the current wall-clock time formatted as an `IsoTimestamp`. */
-export function nowIsoTimestamp(): IsoTimestamp {
-  return new Date().toISOString() as IsoTimestamp
+/** Returns true when `value` contains no lone UTF-16 surrogates (UTF-8 encoding is lossless). */
+export function isWellFormedUnicode(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false
+      i += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false
+    }
+  }
+  return true
 }

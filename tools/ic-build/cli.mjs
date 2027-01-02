@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+/**
+ * CLI entrypoint for `tools/ic-build` (M2 Integration Candidate assembly).
+ *
+ * Usage:
+ *   node tools/ic-build/cli.mjs [--dry-run] [--date YYYYMMDD] [--out-dir <path>] [--repo owner/name]
+ *   node tools/ic-build/cli.mjs --evidence-only [--dry-run] [--out-dir <path>] [--output docs/delivery/M2-evidence.md]
+ */
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
+import { collectAcceptedCandidateShas, createLiveIcAdapter, generateM2Evidence, runIcBuild } from './index.mjs'
+
+/** @param {readonly string[]} argv */
+function parseArgs(argv) {
+  let dryRun = false
+  let evidenceOnly = false
+  let dateStamp
+  let outDir
+  let output
+  let repo = 'windingwind/conductable'
+  let mainBranch = 'main'
+  let integrationBranch = 'integration/m2'
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--dry-run') {
+      dryRun = true
+    } else if (arg === '--evidence-only') {
+      evidenceOnly = true
+    } else if (arg === '--date' && argv[i + 1]) {
+      dateStamp = argv[i + 1]
+      i += 1
+    } else if (arg === '--out-dir' && argv[i + 1]) {
+      outDir = resolve(argv[i + 1])
+      i += 1
+    } else if (arg === '--output' && argv[i + 1]) {
+      output = resolve(argv[i + 1])
+      i += 1
+    } else if (arg === '--repo' && argv[i + 1]) {
+      repo = argv[i + 1]
+      i += 1
+    } else if (arg === '--main' && argv[i + 1]) {
+      mainBranch = argv[i + 1]
+      i += 1
+    } else if (arg === '--integration' && argv[i + 1]) {
+      integrationBranch = argv[i + 1]
+      i += 1
+    } else {
+      throw new RangeError(`Unknown argument: ${arg}`)
+    }
+  }
+  return { dryRun, evidenceOnly, dateStamp, outDir, output, repo, mainBranch, integrationBranch }
+}
+
+/** @param {string} p */
+function canonicalPath(p) {
+  const abs = resolve(p)
+  if (existsSync(abs)) return realpathSync(abs)
+  const parent = dirname(abs)
+  if (parent !== abs && existsSync(parent)) {
+    return join(realpathSync(parent), abs.slice(parent.length + 1))
+  }
+  return abs
+}
+
+/**
+ * Ensures a `--dry-run` destination never points inside a tracked repository path:
+ * if `targetPath` is inside `repoRoot`, it MUST be inside `<repoRoot>/artifacts/tmp/`.
+ * @param {string} targetPath
+ * @param {string} repoRoot
+ */
+function assertSafeDryRunPath(targetPath, repoRoot) {
+  const absRepo = canonicalPath(repoRoot)
+  const absTarget = canonicalPath(targetPath)
+  const relToRepo = relative(absRepo, absTarget)
+  const insideRepo = relToRepo === '' || (!relToRepo.startsWith('..') && !relToRepo.startsWith('/'))
+  if (!insideRepo) return
+  const allowedTmpRoot = join(absRepo, 'artifacts', 'tmp')
+  const relToTmp = relative(allowedTmpRoot, absTarget)
+  const insideTmp = relToTmp === '' || (!relToTmp.startsWith('..') && !relToTmp.startsWith('/'))
+  if (!insideTmp) {
+    throw new RangeError(
+      `Refusing --dry-run write to tracked repository path (${absTarget}); dry-run outputs inside the repo must live under ${allowedTmpRoot}`,
+    )
+  }
+}
+
+try {
+  const opts = parseArgs(process.argv.slice(2))
+  const repoRoot = process.cwd()
+  if (opts.dryRun && opts.outDir) {
+    assertSafeDryRunPath(opts.outDir, repoRoot)
+  }
+  if (opts.evidenceOnly) {
+    const dryRunOutDir = opts.outDir ?? resolve(repoRoot, 'artifacts/tmp/ic')
+    if (opts.dryRun && opts.output) {
+      assertSafeDryRunPath(opts.output, repoRoot)
+    }
+    let candidateSha = 'unknown'
+    try {
+      candidateSha = execFileSync('git', ['rev-parse', `origin/${opts.integrationBranch}`], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim()
+    } catch {
+      // Fallback to unknown if git ref is unavailable
+    }
+    const gitAdapter = createLiveIcAdapter({ repo: opts.repo, repoRoot })
+    const acceptedCandidateShas = collectAcceptedCandidateShas(gitAdapter, candidateSha)
+    const res = generateM2Evidence({
+      repoRoot,
+      candidateSha,
+      acceptedCandidateShas,
+      candidateBranch: opts.integrationBranch,
+    })
+    const target = opts.dryRun
+      ? (opts.output ?? join(dryRunOutDir, 'M2-evidence.md'))
+      : (opts.output ?? resolve(repoRoot, 'docs/delivery/M2-evidence.md'))
+    const indexTarget = join(dirname(target), 'evidence-index.md')
+    if (opts.dryRun) {
+      assertSafeDryRunPath(target, repoRoot)
+      assertSafeDryRunPath(indexTarget, repoRoot)
+    }
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, res.markdown, 'utf8')
+    writeFileSync(indexTarget, res.evidenceIndexMarkdown, 'utf8')
+    process.stdout.write(
+      `Wrote ${target} and ${indexTarget} (${res.rowCount} requirement rows, ${res.tradeOffCount} trade-offs; M2:PASS=${res.counts.PASS}, M2:NOT_VERIFIED=${res.counts.NOT_VERIFIED}, OutOfM2=${res.counts.OUT_OF_M2_SCOPE})\n`,
+    )
+    process.exit(0)
+  }
+
+  const result = runIcBuild(opts)
+  if (!result.ok) {
+    if (result.mainSha || result.integrationSha) {
+      process.stderr.write(`origin/${opts.mainBranch}: ${result.mainSha ?? 'unresolved'}\n`)
+      process.stderr.write(`origin/${opts.integrationBranch}: ${result.integrationSha ?? 'unresolved'}\n`)
+    }
+    process.stderr.write(`${result.message}\n`)
+    process.exit(1)
+  }
+
+  process.stdout.write(`origin/${opts.mainBranch}: ${result.mainSha}\n`)
+  process.stdout.write(`origin/${opts.integrationBranch}: ${result.integrationSha}\n\n`)
+  process.stdout.write(`${result.message}\n\n`)
+  process.stdout.write('=== Diffstat (main..integration/m2) ===\n')
+  process.stdout.write(`${result.diffstat}\n\n`)
+  process.stdout.write(
+    `=== Files present on ${opts.mainBranch} but absent on ${opts.integrationBranch} (${result.removedFromMain.length}) ===\n`,
+  )
+  if (result.removedFromMain.length === 0) {
+    process.stdout.write('(none)\n')
+  } else {
+    for (const file of result.removedFromMain) {
+      process.stdout.write(`- ${file}\n`)
+    }
+  }
+  process.stdout.write(`\nArtifacts written under: ${opts.outDir ?? resolve(process.cwd(), 'artifacts/tmp/ic')}\n`)
+  process.exit(0)
+} catch (err) {
+  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+  process.exit(1)
+}

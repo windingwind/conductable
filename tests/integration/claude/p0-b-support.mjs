@@ -5,7 +5,7 @@
  * redaction, and staged trace writing (ignored artifacts/tmp by default; promoted on request).
  */
 import { createRequire } from 'node:module'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +22,6 @@ export const TMP_ROOT = join(REPO_ROOT, 'artifacts/tmp/p0-b-claude')
 export const STAGED_TRACE_DIR = join(TMP_ROOT, 'traces')
 
 const HOME = homedir()
-const DEFAULT_CONFIG_DIR = join(HOME, '.claude-rai')
 /** Model used for real P0-B probe turns (overridable via CONDUCTABLE_CLAUDE_PROBE_MODEL). */
 export const PROBE_MODEL = process.env.CONDUCTABLE_CLAUDE_PROBE_MODEL || 'claude-haiku-4-5-20251001'
 
@@ -34,15 +33,158 @@ export async function loadPinnedSdk() {
   return { sdk, z }
 }
 
-/** Build subprocess env and align process.env.CLAUDE_CONFIG_DIR for in-process history APIs. */
-export function prepareProbeEnv() {
-  const configDir = process.env.CLAUDE_CONFIG_DIR || DEFAULT_CONFIG_DIR
-  if (!process.env.ANTHROPIC_API_KEY && !process.env.CLAUDE_CONFIG_DIR) {
-    process.env.CLAUDE_CONFIG_DIR = configDir
+function hasNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function hasValidCredentialsJson(filePath) {
+  if (!existsSync(filePath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    for (const key of ['accessToken', 'apiKey', 'token', 'oauthToken']) {
+      if (hasNonEmptyString(parsed[key])) return true
+    }
+    const oauth = parsed['claudeAiOauth']
+    if (oauth !== null && typeof oauth === 'object' && !Array.isArray(oauth)) {
+      if (hasNonEmptyString(oauth['accessToken']) || hasNonEmptyString(oauth['refreshToken'])) return true
+    }
+  } catch {
+    return false
   }
-  const env = { ...process.env }
-  if (!env.ANTHROPIC_API_KEY) env.CLAUDE_CONFIG_DIR = configDir
+  return false
+}
+
+/** Returns true only when `configDir` contains actual Claude auth configuration (not an empty dir or `{}`). */
+export function hasClaudeConfigAuth(configDir) {
+  if (!hasNonEmptyString(configDir) || !existsSync(configDir)) return false
+  for (const credFile of ['.credentials.json', 'credentials.json']) {
+    if (hasValidCredentialsJson(join(configDir, credFile))) return true
+  }
+  const settingsPath = join(configDir, 'settings.json')
+  if (!existsSync(settingsPath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    if (hasNonEmptyString(parsed['apiKeyHelper'])) return true
+    const env = parsed['env']
+    if (env !== null && typeof env === 'object') {
+      if (hasNonEmptyString(env['ANTHROPIC_API_KEY']) || hasNonEmptyString(env['ANTHROPIC_AUTH_TOKEN'])) {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Creates an isolated mode-0700 writable config directory for API-key-only runs (never under HOME). */
+export function createEphemeralClaudeConfigDir(parentDir = join(TMP_ROOT, 'ephemeral-config')) {
+  mkdirSync(parentDir, { recursive: true })
+  const dir = mkdtempSync(join(parentDir, 'claude-cfg-'))
+  chmodSync(dir, 0o700)
+  return dir
+}
+
+/**
+ * Resolves live Claude credentials strictly from `CONDUCTABLE_TEST_CLAUDE_HOME`.
+ * Ignores ambient `CLAUDE_CONFIG_DIR` and `ANTHROPIC_API_KEY` entirely and never derives a path under HOME.
+ */
+export function resolveClaudeLiveCredentials(baseEnv = process.env) {
+  const designated = typeof baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME === 'string'
+    ? baseEnv.CONDUCTABLE_TEST_CLAUDE_HOME.trim()
+    : ''
+  if (!designated) {
+    return {
+      hasCredentials: false,
+      configDir: null,
+      authMode: 'none',
+      reason: 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir (ambient CLAUDE_CONFIG_DIR and ANTHROPIC_API_KEY are ignored).',
+    }
+  }
+  const resolvedDir = resolve(designated)
+  if (!hasClaudeConfigAuth(resolvedDir)) {
+    return {
+      hasCredentials: false,
+      configDir: null,
+      authMode: 'none',
+      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME does not contain valid Claude auth configuration; set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir.',
+    }
+  }
+  return {
+    hasCredentials: true,
+    configDir: resolvedDir,
+    authMode: 'config-dir',
+    reason: null,
+  }
+}
+
+/** Removes every ambient `ANTHROPIC_*` variable from `targetEnv` in place. */
+export function stripAmbientAnthropicEnv(targetEnv) {
+  for (const key of Object.keys(targetEnv)) {
+    if (key.startsWith('ANTHROPIC_')) {
+      delete targetEnv[key]
+    }
+  }
+  return targetEnv
+}
+
+/**
+ * Temporarily scopes `process.env` to `configDir` while stripping every ambient `ANTHROPIC_*`
+ * variable so in-process SDK transports (`buildSubprocessEnv`) never inherit ambient credentials
+ * or custom endpoints. Call the returned disposer in `finally` to restore `process.env`.
+ */
+export function applyIsolatedClaudeProcessEnv(configDir) {
+  const saved = new Map()
+  saved.set('CLAUDE_CONFIG_DIR', process.env.CLAUDE_CONFIG_DIR)
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('ANTHROPIC_')) {
+      saved.set(key, process.env[key])
+      delete process.env[key]
+    }
+  }
+  process.env.CLAUDE_CONFIG_DIR = configDir
+  let restored = false
+  return () => {
+    if (restored) return
+    restored = true
+    for (const [key, value] of saved.entries()) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+/**
+ * Build child subprocess env strictly from `CONDUCTABLE_TEST_CLAUDE_HOME`.
+ * Strips every ambient `ANTHROPIC_*` variable and overwrites any ambient `CLAUDE_CONFIG_DIR` with
+ * the designated test home so live runs never use an ambient session account or endpoint.
+ */
+export function prepareProbeEnv(baseEnv = process.env) {
+  const auth = resolveClaudeLiveCredentials(baseEnv)
+  if (!auth.hasCredentials || !auth.configDir) {
+    throw new Error(auth.reason ?? 'Set CONDUCTABLE_TEST_CLAUDE_HOME to a dedicated authenticated Claude config dir.')
+  }
+  const env = stripAmbientAnthropicEnv({ ...baseEnv })
+  env.CLAUDE_CONFIG_DIR = auth.configDir
   return env
+}
+
+/**
+ * Runs an async P0-B probe entry point under an isolated `process.env` scoped to
+ * `CONDUCTABLE_TEST_CLAUDE_HOME` (stripping every ambient `ANTHROPIC_*` variable), restoring
+ * `process.env` in `finally`. Ensures parent-side SDK reads (`getSessionMessages`, `getSessionInfo`)
+ * and child processes all read strictly from the designated test home.
+ */
+export async function withIsolatedP0bEnv(fn) {
+  const env = prepareProbeEnv()
+  const restore = applyIsolatedClaudeProcessEnv(env.CLAUDE_CONFIG_DIR)
+  try {
+    return await fn(env)
+  } finally {
+    restore()
+  }
 }
 
 /** Recursively redact paths, emails, Bearer tokens, API keys, and secret fields. */

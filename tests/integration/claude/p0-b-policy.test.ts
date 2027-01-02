@@ -2,7 +2,18 @@
  * Deterministic offline tests for P0-B approval policies, digest binding, replay rejection,
  * CLI argument validation, and sentinel-secret redaction.
  */
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { asRequestId } from '../../../packages/api-v1/src/common/index.js'
+import type { RuntimeEventV1 } from '../../../packages/api-v1/src/session/index.js'
+import {
+  ClaudeRuntimeProvider,
+  ClaudeSdkTransport,
+  createClaudeProvider,
+  resolveClaudeConfig,
+} from '../../../packages/provider-claude/src/index.js'
 import {
   ProbeArgumentError,
   ProbeRuntimeError,
@@ -14,8 +25,92 @@ import {
   isPathInsideWorkspace,
   parseScenarioArg,
 } from './p0-b-policy.mjs'
-import { redactValue, summarizeMessage } from './p0-b-support.mjs'
-import { decideProv03Approval } from './prov-03-smoke.mjs'
+import { buildSubprocessEnv } from '../../../packages/provider-claude/src/infra/sdk-transport.js'
+import {
+  applyIsolatedClaudeProcessEnv,
+  createEphemeralClaudeConfigDir,
+  loadPinnedSdk,
+  prepareProbeEnv,
+  redactValue,
+  summarizeMessage,
+  withIsolatedP0bEnv,
+} from './p0-b-support.mjs'
+import { decideProv03Approval, evaluateInterruptEvidence } from './prov-03-smoke.mjs'
+import {
+  resolveClaudeProbeAuth,
+  writeClaudeMissingCredentialsEvidence,
+} from '../../probes/claude/evidence.js'
+
+async function runAdapterInterruptCase(mode: 'aborted_streaming' | 'max_tokens' | 'pipe_error') {
+  let releaseTurn: (() => void) | null = null
+  const fakeQueryFn = ((input: { readonly options?: { readonly sessionId?: string } }) => {
+    const sid = input.options?.sessionId ?? '11111111-1111-4111-8111-111111111111'
+    const gen = (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: sid, model: 'test', claude_code_version: '2.1.358' }
+      await new Promise<void>((r) => {
+        releaseTurn = r
+      })
+      if (mode === 'pipe_error') throw new Error('EPIPE: broken pipe')
+      if (mode === 'max_tokens') {
+        yield { type: 'result', subtype: 'success', is_error: false, stop_reason: 'max_tokens', terminal_reason: 'completed' }
+        return
+      }
+      yield {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        stop_reason: null,
+        terminal_reason: 'aborted_streaming',
+      }
+      throw new Error('Claude Code returned an error result: [ede_diagnostic]')
+    })()
+    return Object.assign(gen, {
+      interrupt: async () => {
+        releaseTurn?.()
+      },
+      close: () => {
+        releaseTurn?.()
+      },
+    })
+  }) as unknown as ConstructorParameters<typeof ClaudeSdkTransport>[2]
+
+  const transport = new ClaudeSdkTransport(resolveClaudeConfig({ configDir: '/tmp/unused-m16-case' }), undefined, fakeQueryFn)
+  const provider = new ClaudeRuntimeProvider(transport)
+  const events: RuntimeEventV1[] = []
+  provider.subscribe((e) => events.push(e))
+
+  const createReceipt = await provider.create({
+    requestId: asRequestId(`m16-create-${mode}`),
+    workspace: { rootPath: '/tmp/ws' },
+    initialPrompt: 'work',
+  })
+  const ref = createReceipt.data?.sessionRef
+  const liveExecutionId = createReceipt.data?.execution?.nativeExecutionId
+  if (!ref || !liveExecutionId) throw new Error('expected live create')
+
+  const intReceipt = await provider.execute(ref, {
+    kind: 'interrupt',
+    requestId: asRequestId(`m16-int-${mode}`),
+  })
+  for (let i = 0; i < 40; i += 1) {
+    if ((await provider.snapshot(ref)).activity === 'idle') break
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  const turnDone = events.find((e) => e.kind === 'turn.completed')
+  const settled = events.find((e) => e.kind === 'command.settled' && e.requestId === `m16-create-${mode}`)
+  provider.dispose()
+  return {
+    evidencePass: evaluateInterruptEvidence({
+      sendAccepted: createReceipt.status === 'accepted',
+      liveExecutionId,
+      interruptReceiptStatus: intReceipt.status,
+      turnCompletedExecutionId: turnDone?.kind === 'turn.completed' ? turnDone.execution.nativeExecutionId : null,
+      turnCompletedOutcome: turnDone?.kind === 'turn.completed' ? turnDone.outcome : null,
+    }),
+    turnOutcome: turnDone?.kind === 'turn.completed' ? turnDone.outcome : null,
+    settledOutcome: settled?.kind === 'command.settled' ? settled.outcome : null,
+  }
+}
 
 describe('P0-B scoped approval policy', () => {
   const ws = '/tmp/conductable-p0b-ws'
@@ -200,5 +295,292 @@ describe('PROV-03 smoke approval resolver (Blocker 1 regression)', () => {
         spec,
       ),
     ).toEqual({ action: 'approve', kind: 'mcp_allow' })
+  })
+
+  it('M16: rejects natural completion before interrupt and requires interrupted outcome for the exact live execution', () => {
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'accepted',
+        turnCompletedExecutionId: 'sess:turn-3',
+        turnCompletedOutcome: 'completed',
+      }),
+    ).toBe(false)
+
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'rejected',
+        turnCompletedExecutionId: 'sess:turn-3',
+        turnCompletedOutcome: 'interrupted',
+      }),
+    ).toBe(false)
+
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'accepted',
+        turnCompletedExecutionId: 'sess:turn-2',
+        turnCompletedOutcome: 'interrupted',
+      }),
+    ).toBe(false)
+
+    expect(
+      evaluateInterruptEvidence({
+        sendAccepted: true,
+        liveExecutionId: 'sess:turn-3',
+        interruptReceiptStatus: 'accepted',
+        turnCompletedExecutionId: 'sess:turn-3',
+        turnCompletedOutcome: 'interrupted',
+      }),
+    ).toBe(true)
+  })
+
+  it('M16 adapter path: preserves SDK cancellation, keeps max_tokens natural, and reports pipe errors as uncertain', async () => {
+    const cancelled = await runAdapterInterruptCase('aborted_streaming')
+    expect(cancelled).toEqual({ evidencePass: true, turnOutcome: 'interrupted', settledOutcome: 'completed' })
+
+    const maxTokens = await runAdapterInterruptCase('max_tokens')
+    expect(maxTokens).toEqual({ evidencePass: false, turnOutcome: 'completed', settledOutcome: 'completed' })
+
+    const pipeError = await runAdapterInterruptCase('pipe_error')
+    expect(pipeError).toEqual({ evidencePass: false, turnOutcome: 'failed', settledOutcome: 'in-doubt' })
+  })
+
+  it('credential isolation: empty HOME plus no explicit env yields NOT_VERIFIED and derives no CLAUDE_CONFIG_DIR', async () => {
+    const emptyHome = mkdtempSync(join(tmpdir(), 'claude-empty-home-'))
+    const authDir = mkdtempSync(join(tmpdir(), 'claude-explicit-home-'))
+    const tmpEvidenceRoot = mkdtempSync(join(tmpdir(), 'claude-not-verified-'))
+    const saved = {
+      HOME: process.env['HOME'],
+      ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+      CLAUDE_CONFIG_DIR: process.env['CLAUDE_CONFIG_DIR'],
+      CONDUCTABLE_TEST_CLAUDE_HOME: process.env['CONDUCTABLE_TEST_CLAUDE_HOME'],
+    }
+    try {
+      // 1. resolveClaudeProbeAuth never derives a path under HOME.
+      expect(resolveClaudeProbeAuth({ HOME: emptyHome })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+      expect(resolveClaudeProbeAuth({ HOME: '' })).toEqual({
+        hasCredentials: false,
+        configDir: null,
+        authMode: 'none',
+      })
+
+      // 2. Missing credentials evidence records NOT_VERIFIED.
+      const written = writeClaudeMissingCredentialsEvidence('empty-home-guard', tmpEvidenceRoot)
+      const manifest = JSON.parse(readFileSync(written.manifestPath, 'utf8')) as { status?: string }
+      expect(manifest.status).toBe('NOT_VERIFIED')
+
+      // 3. prepareProbeEnv fails closed when CONDUCTABLE_TEST_CLAUDE_HOME is absent.
+      expect(() => prepareProbeEnv({ HOME: emptyHome })).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+
+      // 4. tests/smoke/claude.mjs returns NOT_VERIFIED and leaves CLAUDE_CONFIG_DIR unset when no env is set,
+      //    and rejects empty dirs or empty "{}" .credentials.json for CONDUCTABLE_TEST_CLAUDE_HOME.
+      process.env['HOME'] = emptyHome
+      delete process.env['ANTHROPIC_API_KEY']
+      delete process.env['CLAUDE_CONFIG_DIR']
+      delete process.env['CONDUCTABLE_TEST_CLAUDE_HOME']
+      const smokeDriver = (await import('../../smoke/claude.mjs')) as {
+        run: () => Promise<{ status: string; actual?: string; notes?: string }>
+      }
+      const smokeRes = await smokeDriver.run()
+      expect(smokeRes.status).toBe('NOT_VERIFIED')
+      expect(smokeRes.actual).toContain('CONDUCTABLE_TEST_CLAUDE_HOME')
+      expect(process.env['CLAUDE_CONFIG_DIR']).toBeUndefined()
+
+      for (const envVar of ['CLAUDE_CONFIG_DIR', 'CONDUCTABLE_TEST_CLAUDE_HOME'] as const) {
+        const emptyCfg = mkdtempSync(join(tmpdir(), `claude-smoke-empty-${envVar}-`))
+        try {
+          process.env[envVar] = emptyCfg
+          expect((await smokeDriver.run()).status).toBe('NOT_VERIFIED')
+          writeFileSync(join(emptyCfg, '.credentials.json'), '{}\n', 'utf8')
+          expect((await smokeDriver.run()).status).toBe('NOT_VERIFIED')
+        } finally {
+          delete process.env[envVar]
+          rmSync(emptyCfg, { recursive: true, force: true })
+        }
+      }
+
+      // 5. Ambient-only CLAUDE_CONFIG_DIR / ANTHROPIC_API_KEY gives NOT_VERIFIED;
+      //    ambient + designated CONDUCTABLE_TEST_CLAUDE_HOME selects designated and strips ambient values from child env.
+      const ambientDir = mkdtempSync(join(tmpdir(), 'claude-ambient-dir-'))
+      try {
+        writeFileSync(join(authDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+        writeFileSync(join(ambientDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+
+        // Ambient-only -> NOT_VERIFIED / throws.
+        expect(
+          resolveClaudeProbeAuth({
+            HOME: emptyHome,
+            CLAUDE_CONFIG_DIR: ambientDir,
+            ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          }),
+        ).toEqual({ hasCredentials: false, configDir: null, authMode: 'none' })
+        expect(() =>
+          prepareProbeEnv({
+            HOME: emptyHome,
+            CLAUDE_CONFIG_DIR: ambientDir,
+            ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          }),
+        ).toThrow(/CONDUCTABLE_TEST_CLAUDE_HOME/)
+
+        process.env['CLAUDE_CONFIG_DIR'] = ambientDir
+        process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+        const ambientOnlySmoke = await smokeDriver.run()
+        expect(ambientOnlySmoke.status).toBe('NOT_VERIFIED')
+        expect(ambientOnlySmoke.actual).toContain('CONDUCTABLE_TEST_CLAUDE_HOME')
+        delete process.env['CLAUDE_CONFIG_DIR']
+        delete process.env['ANTHROPIC_API_KEY']
+
+        // Ambient + designated -> selects designated and child env + provider buildSubprocessEnv have NO ambient ANTHROPIC_* values.
+        const ambientInput = {
+          HOME: emptyHome,
+          CLAUDE_CONFIG_DIR: ambientDir,
+          ANTHROPIC_API_KEY: 'synthetic-ambient-key-for-test',
+          ANTHROPIC_AUTH_TOKEN: 'synthetic-ambient-token-for-test',
+          ANTHROPIC_BASE_URL: 'https://ambient.example.test',
+          ANTHROPIC_CUSTOM_HEADERS: 'X-Ambient: 1',
+          CONDUCTABLE_TEST_CLAUDE_HOME: authDir,
+        }
+        expect(resolveClaudeProbeAuth(ambientInput)).toEqual({
+          hasCredentials: true,
+          configDir: authDir,
+          authMode: 'config-dir',
+        })
+        const childEnv = prepareProbeEnv(ambientInput)
+        expect(childEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
+        expect(childEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+        expect(childEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
+        expect(childEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
+        expect(childEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
+
+        // Scoped process.env isolation ensures provider's buildSubprocessEnv(configDir) also sees ZERO ambient ANTHROPIC_* keys.
+        const prevAnthropic = {
+          ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+          ANTHROPIC_AUTH_TOKEN: process.env['ANTHROPIC_AUTH_TOKEN'],
+          ANTHROPIC_BASE_URL: process.env['ANTHROPIC_BASE_URL'],
+          ANTHROPIC_CUSTOM_HEADERS: process.env['ANTHROPIC_CUSTOM_HEADERS'],
+        }
+        process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+        process.env['ANTHROPIC_AUTH_TOKEN'] = 'synthetic-ambient-token-for-test'
+        process.env['ANTHROPIC_BASE_URL'] = 'https://ambient.example.test'
+        process.env['ANTHROPIC_CUSTOM_HEADERS'] = 'X-Ambient: 1'
+        const restoreIsolated = applyIsolatedClaudeProcessEnv(authDir)
+        try {
+          const providerEnv = buildSubprocessEnv(authDir)
+          expect(providerEnv['CLAUDE_CONFIG_DIR']).toBe(authDir)
+          expect(providerEnv['ANTHROPIC_API_KEY']).toBeUndefined()
+          expect(providerEnv['ANTHROPIC_AUTH_TOKEN']).toBeUndefined()
+          expect(providerEnv['ANTHROPIC_BASE_URL']).toBeUndefined()
+          expect(providerEnv['ANTHROPIC_CUSTOM_HEADERS']).toBeUndefined()
+        } finally {
+          restoreIsolated()
+          for (const [k, v] of Object.entries(prevAnthropic)) {
+            if (v === undefined) delete process.env[k]
+            else process.env[k] = v
+          }
+        }
+      } finally {
+        rmSync(ambientDir, { recursive: true, force: true })
+      }
+
+      // 6. Offline reservation test: isolated mode-0700 ephemeral config dir outside HOME supports prompt-less create().
+      const ephemeralParent = mkdtempSync(join(tmpdir(), 'claude-ephemeral-parent-'))
+      const wsDir = mkdtempSync(join(tmpdir(), 'claude-apikey-ws-'))
+      try {
+        const allocatedDir = createEphemeralClaudeConfigDir(ephemeralParent)
+        expect(allocatedDir.startsWith(emptyHome)).toBe(false)
+        const provider = createClaudeProvider({
+          configDir: allocatedDir,
+          defaultWorkspace: { rootPath: wsDir },
+        })
+        try {
+          const receipt = await provider.create({
+            requestId: asRequestId('offline-ephemeral-empty-create'),
+            workspace: { rootPath: wsDir },
+          })
+          expect(receipt.status).toBe('accepted')
+          expect(receipt.data?.nativeState).toBe('reserved')
+        } finally {
+          provider.dispose()
+        }
+      } finally {
+        rmSync(ephemeralParent, { recursive: true, force: true })
+        rmSync(wsDir, { recursive: true, force: true })
+      }
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      rmSync(emptyHome, { recursive: true, force: true })
+      rmSync(authDir, { recursive: true, force: true })
+      rmSync(tmpEvidenceRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('P0-B parent-side SDK history read uses designated CONDUCTABLE_TEST_CLAUDE_HOME over ambient CLAUDE_CONFIG_DIR', async () => {
+    const ambientDir = mkdtempSync(join(tmpdir(), 'claude-p0b-ambient-'))
+    const designatedDir = mkdtempSync(join(tmpdir(), 'claude-p0b-designated-'))
+    const wsDir = mkdtempSync(join(tmpdir(), 'claude-p0b-ws-'))
+    const saved = {
+      CLAUDE_CONFIG_DIR: process.env['CLAUDE_CONFIG_DIR'],
+      CONDUCTABLE_TEST_CLAUDE_HOME: process.env['CONDUCTABLE_TEST_CLAUDE_HOME'],
+      ANTHROPIC_API_KEY: process.env['ANTHROPIC_API_KEY'],
+    }
+    try {
+      const canonicalWs = realpathSync(wsDir)
+      const encodedProjectDir = canonicalWs.replace(/[^A-Za-z0-9]/g, '-')
+      const sessionId = '33333333-3333-4333-8333-333333333333'
+
+      const writeFixtureTranscript = (rootDir: string, marker: string): void => {
+        writeFileSync(join(rootDir, 'settings.json'), JSON.stringify({ apiKeyHelper: '/bin/true' }), 'utf8')
+        const projectDir = join(rootDir, 'projects', encodedProjectDir)
+        mkdirSync(projectDir, { recursive: true })
+        const entry = {
+          type: 'assistant',
+          uuid: '44444444-4444-4444-8444-444444444444',
+          parentUuid: null,
+          sessionId,
+          cwd: canonicalWs,
+          message: { role: 'assistant', content: [{ type: 'text', text: marker }] },
+        }
+        writeFileSync(join(projectDir, `${sessionId}.jsonl`), `${JSON.stringify(entry)}\n`, 'utf8')
+      }
+
+      writeFixtureTranscript(ambientDir, 'AMBIENT_TRANSCRIPT_MARKER')
+      writeFixtureTranscript(designatedDir, 'DESIGNATED_TRANSCRIPT_MARKER')
+
+      process.env['CLAUDE_CONFIG_DIR'] = ambientDir
+      process.env['CONDUCTABLE_TEST_CLAUDE_HOME'] = designatedDir
+      process.env['ANTHROPIC_API_KEY'] = 'synthetic-ambient-key-for-test'
+
+      const messages = await withIsolatedP0bEnv(async () => {
+        const { sdk } = await loadPinnedSdk()
+        return sdk.getSessionMessages(sessionId, { dir: canonicalWs })
+      })
+
+      const serialized = JSON.stringify(messages)
+      expect(serialized).toContain('DESIGNATED_TRANSCRIPT_MARKER')
+      expect(serialized).not.toContain('AMBIENT_TRANSCRIPT_MARKER')
+      // Parent env is restored after withIsolatedP0bEnv exits.
+      expect(process.env['CLAUDE_CONFIG_DIR']).toBe(ambientDir)
+      expect(process.env['ANTHROPIC_API_KEY']).toBe('synthetic-ambient-key-for-test')
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      rmSync(ambientDir, { recursive: true, force: true })
+      rmSync(designatedDir, { recursive: true, force: true })
+      rmSync(wsDir, { recursive: true, force: true })
+    }
   })
 })

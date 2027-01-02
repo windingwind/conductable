@@ -2,19 +2,22 @@
  * Outbox delivery worker and IN_DOUBT reconciler for `@conductable/messaging`.
  *
  * Persists target endpoint + IN_DOUBT BEFORE external transport I/O so lost
- * receipts or exceptions never cause blind resends (spec p.26). Releases batched
- * messages anchored to first enqueue and reconciles IN_DOUBT against the recorded
- * endpoint before any further action.
+ * receipts or exceptions never cause blind resends (spec p.26). Settles batched
+ * `EndpointTransportV1` deliveries per member atomically (missing member receipts
+ * remain `IN_DOUBT`) and reconciles each `IN_DOUBT` member independently with
+ * bounded timeout and per-item failure isolation.
  */
+import { randomUUID } from 'node:crypto'
 import type {
   DeliveryId,
   DeliveryReceiptV1,
   EndpointAddressV1,
   EndpointProviderId,
-  EndpointProviderV1,
+  EndpointTransportV1,
+  MemberReceiptV1,
   WakeupPolicyV1,
 } from '@conductable/api-v1/messaging'
-import type { ClaimedOutboxItem, MessagingRepository } from './repository.js'
+import type { BatchSettlementEntry, ClaimedOutboxItem, MessagingRepository } from './repository.js'
 import { DEFAULT_WAKEUP_POLICY, decideWakeup } from './wakeup.js'
 
 /** Resolves a participant ID to its target endpoint address for outbound delivery. */
@@ -28,7 +31,7 @@ export type TargetRunningProbe = (participantId: string) => boolean
 /** Options for constructing `DeliveryWorker`. */
 export interface DeliveryWorkerOptions {
   readonly repository: MessagingRepository
-  readonly getProvider: (providerId: EndpointProviderId) => EndpointProviderV1 | undefined
+  readonly getTransport: (providerId: EndpointProviderId) => EndpointTransportV1 | undefined
   readonly getWakeupPolicy: () => WakeupPolicyV1
   readonly resolveAddress?: EndpointAddressResolver
   readonly isTargetRunning?: TargetRunningProbe
@@ -36,6 +39,8 @@ export interface DeliveryWorkerOptions {
   readonly leaseMs?: number
   readonly maxAttempts?: number
   readonly retryDelayMs?: number
+  readonly reconcileTimeoutMs?: number
+  readonly onBeforeBatchPeerSettle?: () => void
 }
 
 /** Result of processing one outbox item. */
@@ -67,15 +72,19 @@ export function parseEndpointKey(raw: string | undefined): EndpointAddressV1 | u
     }
     return undefined
   } catch {
-    // Non-JSON endpointRef (e.g. inbox:participant) is not a transport address.
     return undefined
   }
+}
+
+/** Optional post-commit cleanup hook implemented by stateful transports (e.g. `@conductable/agent-tools`). */
+interface PostCommitCleanupTransport extends EndpointTransportV1 {
+  confirmSettled?(deliveryIds: readonly DeliveryId[]): void
 }
 
 /** Outbox delivery worker that persists uncertain state before external I/O. */
 export class DeliveryWorker {
   private readonly repository: MessagingRepository
-  private readonly getProvider: (providerId: EndpointProviderId) => EndpointProviderV1 | undefined
+  private readonly getTransport: (providerId: EndpointProviderId) => EndpointTransportV1 | undefined
   private readonly getWakeupPolicy: () => WakeupPolicyV1
   private readonly resolveAddress: EndpointAddressResolver
   private readonly isTargetRunning: TargetRunningProbe
@@ -83,10 +92,12 @@ export class DeliveryWorker {
   private readonly leaseMs: number
   private readonly maxAttempts: number
   private readonly retryDelayMs: number
+  private readonly reconcileTimeoutMs: number
+  private readonly onBeforeBatchPeerSettle?: () => void
 
   constructor(options: DeliveryWorkerOptions) {
     this.repository = options.repository
-    this.getProvider = options.getProvider
+    this.getTransport = options.getTransport
     this.getWakeupPolicy = options.getWakeupPolicy
     this.resolveAddress = options.resolveAddress ?? (() => undefined)
     this.isTargetRunning = options.isTargetRunning ?? (() => false)
@@ -94,6 +105,10 @@ export class DeliveryWorker {
     this.leaseMs = options.leaseMs ?? 10_000
     this.maxAttempts = options.maxAttempts ?? 3
     this.retryDelayMs = options.retryDelayMs ?? 1_000
+    this.reconcileTimeoutMs = options.reconcileTimeoutMs ?? 5_000
+    if (options.onBeforeBatchPeerSettle !== undefined) {
+      this.onBeforeBatchPeerSettle = options.onBeforeBatchPeerSettle
+    }
   }
 
   /** Claim and process at most one due outbox item (plus any due batch peers). */
@@ -109,7 +124,7 @@ export class DeliveryWorker {
       deliveryMode: claimed.message.delivery,
       hopCount: claimed.message.hopCount,
       targetRunning: this.isTargetRunning(claimed.delivery.recipientId),
-      enqueuedAt: claimed.message.createdAt,
+      enqueuedAt: Date.parse(claimed.message.createdAt),
       ...(lastWakeAt !== undefined ? { lastWakeAt } : {}),
       recentWakeCount: this.repository.countRecentWakes(claimed.delivery.recipientId, ts - policy.budgetWindowMs),
       now: ts,
@@ -138,8 +153,15 @@ export class DeliveryWorker {
     ts: number,
   ): Promise<ProcessOutcome> {
     const address = await this.resolveAddress(primary.delivery.recipientId)
-    const provider = address ? this.getProvider(address.providerId) : undefined
-    if (!address || !provider) {
+    if (!address) {
+      // M6: unresolved non-inbox deliveries (wake/batch) defer until a transport registers,
+      // independently of shouldWake (e.g. even when targetRunning downgrades wake to false).
+      if (primary.message.delivery !== 'inbox') {
+        const deferUntil = ts + this.retryDelayMs
+        this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+        for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+        return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
+      }
       if (!this.repository.markDeliveredIfClaimed(primary.delivery.id, primary.outboxId, primary.claimedUntil, `inbox:${primary.delivery.recipientId}`, undefined, ts)) {
         return { kind: 'idle' }
       }
@@ -147,6 +169,14 @@ export class DeliveryWorker {
         this.repository.markDeliveredIfClaimed(peer.delivery.id, peer.outboxId, peer.claimedUntil, `inbox:${peer.delivery.recipientId}`, undefined, ts)
       }
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
+    }
+
+    const transport = this.getTransport(address.providerId)
+    if (!transport) {
+      const deferUntil = ts + this.retryDelayMs
+      this.repository.deferOutbox(primary.delivery.id, primary.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+      for (const peer of peers) this.repository.deferOutbox(peer.delivery.id, peer.outboxId, deferUntil, ts, 'endpoint-provider-missing')
+      return { kind: 'deferred', deliveryId: primary.delivery.id, reason: 'endpoint-provider-missing' }
     }
 
     const epKey = encodeEndpointKey(address)
@@ -160,87 +190,141 @@ export class DeliveryWorker {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: false }
     }
 
-    // Conditionally transition pending -> IN_DOUBT on our exact claim BEFORE external I/O.
-    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts)) {
+    // Persist every member's IN_DOUBT state + wake batch metadata BEFORE external I/O,
+    // so every member is independently reconcilable and a confirmed wake counts once per batch.
+    const wakeBatchId = shouldWake ? `wkb_${randomUUID()}` : undefined
+    if (!this.repository.beginExternalAttempt(primary.delivery.id, primary.outboxId, primary.claimedUntil, epKey, ts, undefined, shouldWake, wakeBatchId)) {
       return { kind: 'idle' }
     }
-    const activePeers = peers.filter(p => this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts))
+    const activePeers = peers.filter(p =>
+      this.repository.beginExternalAttempt(p.delivery.id, p.outboxId, p.claimedUntil, epKey, ts, undefined, shouldWake, wakeBatchId),
+    )
     const activeItems = [primary, ...activePeers]
 
-    let receipt: DeliveryReceiptV1
+    let memberReceipts: readonly MemberReceiptV1[]
     try {
-      const outbound = {
-        deliveryId: primary.delivery.id,
-        message: primary.message,
+      memberReceipts = await transport.deliver(address, {
+        members: activeItems.map(item => ({ deliveryId: item.delivery.id, message: item.message })),
         wake: shouldWake,
-        ...(activePeers.length > 0 ? { batchMessages: activePeers.map(p => p.message) } : {}),
-      }
-      receipt = await provider.deliver(address, outbound)
+      })
     } catch {
-      // Transport threw after possible side effect; leave parked in IN_DOUBT for reconciliation.
       return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: 'transport-exception' }
     }
 
-    return this.settleReceipt(activeItems, epKey, shouldWake, receipt)
+    return this.settleMemberReceipts(activeItems, transport, epKey, shouldWake, wakeBatchId, memberReceipts)
   }
 
-  private settleReceipt(
+  private settleMemberReceipts(
     items: readonly ClaimedOutboxItem[],
+    transport: EndpointTransportV1,
     epKey: string,
     shouldWake: boolean,
-    receipt: DeliveryReceiptV1,
+    wakeBatchId: string | undefined,
+    receipts: readonly MemberReceiptV1[],
   ): ProcessOutcome {
     const primary = items[0]
     if (!primary) return { kind: 'idle' }
     const afterTs = this.now()
+    const byId = new Map<DeliveryId, DeliveryReceiptV1>()
+    for (const r of receipts) byId.set(r.deliveryId, r.receipt)
 
-    if (receipt.kind === 'delivered') {
-      if (shouldWake) this.repository.recordWake(primary.delivery.recipientId, afterTs)
-      for (const item of items) {
-        this.repository.recordEndpointSent(item.delivery.id, epKey, afterTs)
-        this.repository.markDelivered(item.delivery.id, item.outboxId, epKey, receipt.externalReceiptId, afterTs)
+    const entries: BatchSettlementEntry[] = items.map(item => {
+      const receipt = byId.get(item.delivery.id) ?? { kind: 'in_doubt', reason: 'missing-member-receipt' }
+      if (receipt.kind === 'delivered') {
+        return {
+          kind: 'delivered',
+          deliveryId: item.delivery.id,
+          outboxId: item.outboxId,
+          endpointRef: epKey,
+          ...(receipt.externalReceiptId !== undefined ? { externalReceiptId: receipt.externalReceiptId } : {}),
+        }
       }
+      if (receipt.kind === 'in_doubt') {
+        return {
+          kind: 'in_doubt',
+          deliveryId: item.delivery.id,
+          outboxId: item.outboxId,
+          endpointRef: epKey,
+          reason: receipt.reason,
+          detachFromBatchParent: true,
+        }
+      }
+      return {
+        kind: 'failed',
+        deliveryId: item.delivery.id,
+        outboxId: item.outboxId,
+        retryable: receipt.retryable,
+        errorCode: receipt.errorCode,
+        attempts: item.delivery.attempts,
+        maxAttempts: this.maxAttempts,
+        retryDelayMs: this.retryDelayMs,
+      }
+    })
+
+    const anyDelivered = entries.some(e => e.kind === 'delivered')
+    const wakeRecord =
+      shouldWake && anyDelivered
+        ? { participantId: primary.delivery.recipientId, ts: afterTs, ...(wakeBatchId !== undefined ? { batchId: wakeBatchId } : {}) }
+        : undefined
+    this.repository.settleBatch(entries, wakeRecord, afterTs, this.onBeforeBatchPeerSettle)
+
+    // Notify transport ONLY after SQLite COMMIT so crash/rollback before commit preserves correlation rows.
+    const settledIds = entries
+      .filter(
+        e =>
+          e.kind === 'delivered'
+          || (e.kind === 'failed' && (!e.retryable || e.attempts >= e.maxAttempts)),
+      )
+      .map(e => e.deliveryId)
+    if (settledIds.length > 0) {
+      ;(transport as PostCommitCleanupTransport).confirmSettled?.(settledIds)
+    }
+
+    const primaryReceipt = byId.get(primary.delivery.id) ?? { kind: 'in_doubt', reason: 'missing-member-receipt' }
+    if (primaryReceipt.kind === 'delivered') {
       return { kind: 'delivered', deliveryId: primary.delivery.id, wake: shouldWake }
     }
-    if (receipt.kind === 'in_doubt') {
-      for (const item of items) this.repository.markInDoubt(item.delivery.id, item.outboxId, epKey, receipt.reason, afterTs)
-      return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: receipt.reason }
+    if (primaryReceipt.kind === 'in_doubt') {
+      return { kind: 'in_doubt', deliveryId: primary.delivery.id, reason: primaryReceipt.reason }
     }
-    for (const item of items) {
-      this.repository.failOrDeadLetter(
-        item.delivery.id,
-        item.outboxId,
-        receipt.retryable,
-        receipt.errorCode,
-        item.delivery.attempts,
-        this.maxAttempts,
-        this.retryDelayMs,
-        afterTs,
-      )
-    }
-    const dead = !receipt.retryable || primary.delivery.attempts >= this.maxAttempts
+    const dead = !primaryReceipt.retryable || primary.delivery.attempts >= this.maxAttempts
     return dead
-      ? { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: receipt.errorCode }
-      : { kind: 'retried', deliveryId: primary.delivery.id, errorCode: receipt.errorCode }
+      ? { kind: 'dead_letter', deliveryId: primary.delivery.id, errorCode: primaryReceipt.errorCode }
+      : { kind: 'retried', deliveryId: primary.delivery.id, errorCode: primaryReceipt.errorCode }
   }
 
-  /** Reconcile `IN_DOUBT` deliveries against their persisted endpoint without blindly resending. */
+  /** Reconcile `IN_DOUBT` deliveries independently with bounded per-item timeout and failure isolation. */
   async reconcileInDoubt(): Promise<number> {
     let resolved = 0
     for (const delivery of this.repository.listInDoubt()) {
-      const address = parseEndpointKey(delivery.endpointRef) ?? (await this.resolveAddress(delivery.recipientId))
-      const provider = address ? this.getProvider(address.providerId) : undefined
-      if (!address || !provider?.reconcile) continue
-      const outcome = await provider.reconcile(delivery.id, address)
-      const ts = this.now()
-      if (outcome.kind === 'delivered') {
-        this.repository.resolveInDoubt(delivery.id, 'delivered', outcome.externalReceiptId, ts)
-        resolved++
-      } else if (outcome.kind === 'failed' && !outcome.retryable) {
-        this.repository.resolveInDoubt(delivery.id, 'dead_letter', outcome.errorCode, ts)
-        resolved++
+      try {
+        const address = parseEndpointKey(delivery.endpointRef) ?? (await this.resolveAddress(delivery.recipientId))
+        const transport = address ? this.getTransport(address.providerId) : undefined
+        if (!address || !transport?.reconcile) continue
+        const outcome = await this.runBoundedReconcile(transport.reconcile(delivery.id, address))
+        if (!outcome) continue
+        const ts = this.now()
+        if (this.repository.resolveInDoubtOutcome(delivery.id, outcome, ts)) {
+          ;(transport as PostCommitCleanupTransport).confirmSettled?.([delivery.id])
+          resolved++
+        }
+      } catch {
+        // Isolate per-item reconcile failure: keep item IN_DOUBT and continue scanning.
       }
     }
     return resolved
+  }
+
+  private async runBoundedReconcile(pending: Promise<DeliveryReceiptV1>): Promise<DeliveryReceiptV1 | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const timeout = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), this.reconcileTimeoutMs)
+        timer.unref?.()
+      })
+      return await Promise.race([pending, timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 }

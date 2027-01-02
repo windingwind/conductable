@@ -1,0 +1,16 @@
+{
+  "requirement": "R08",
+  "test": "REC-01",
+  "mode": "real",
+  "models": [
+    {
+      "provider": "dsh",
+      "kind": "scripted",
+      "modelId": "rec-scripted-1"
+    }
+  ],
+  "status": "PASS",
+  "versions": {
+    "node": "v24.21.0"
+  }
+}

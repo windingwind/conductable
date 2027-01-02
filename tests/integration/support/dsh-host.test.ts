@@ -5,7 +5,7 @@
  * env allowlisting, reserved override rejection, secret-free error summaries, per-boot log
  * diffing, signal-during-grace handling, and child cleanup on log-read failures.
  */
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -166,7 +166,6 @@ describe('isolated DSH host support (deterministic)', () => {
     process.env.ANTHROPIC_AUTH_TOKEN = 'sentinel-anthropic-ambient'
     try {
       expect(getDshVersion(fakeCli)).toBe('0.4.1-alpha.1')
-      const { existsSync, readFileSync } = await import('node:fs')
       const seenHome = readFileSync(versionHomeFile, 'utf8').trim()
       expect(seenHome.startsWith(TMP_BASE)).toBe(true)
       expect(seenHome.startsWith(join(homedir(), '.dsh'))).toBe(false)
@@ -281,12 +280,17 @@ describe('isolated DSH host support (deterministic)', () => {
       dir,
       'dsh',
       `
-      process.stdout.write('dsh web: http://127.0.0.1:46666/?token=ok\\n')
-      setTimeout(() => { process.kill(process.pid, 'SIGTERM') }, 20)
+      process.stdout.write('dsh web: http://127.0.0.1:46666/?token=ok\\n', () => {
+        process.kill(process.pid, 'SIGTERM')
+      })
       `,
     )
 
-    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'signal-race' })
+    const host = await createIsolatedDshHost({
+      cliPath: fakeCli,
+      prefix: 'signal-race',
+      bootDeps: { stderrFlushGraceMs: 400 },
+    })
     hosts.push(host)
 
     const result = await host.boot({ allowActivationFailure: true })
@@ -323,7 +327,6 @@ describe('isolated DSH host support (deterministic)', () => {
     hosts.push(host)
 
     await expect(host.boot()).rejects.toThrow('simulated EACCES reading startup log')
-    const { readFileSync } = await import('node:fs')
     const childPid = Number(readFileSync(pidFile, 'utf8').trim())
     expect(Number.isInteger(childPid)).toBe(true)
     expect(isPidAlive(childPid)).toBe(false)
@@ -357,5 +360,143 @@ describe('isolated DSH host support (deterministic)', () => {
       { id: 'broken-a', name: 'pkg-a', reason: 'Error: boom' },
       { id: 'pending-b', name: 'pkg-b', reason: 'pending (waiting for service: missingSvc)' },
     ])
+  })
+
+  it('requires a new assistant entry after the recall user message in PROV-01 smoke recall verification', async () => {
+    const { hasFreshRecallReply } = (await import('../../smoke/dsh.mjs')) as {
+      hasFreshRecallReply: (
+        beforeCount: number,
+        afterItems: readonly { readonly role: string; readonly content: string }[],
+        codeword: string,
+      ) => boolean
+    }
+    const preRestartHistory = [
+      { role: 'user', content: 'Remember this exact codeword for later: CWDEADBEEF.' },
+      { role: 'assistant', content: 'Stored CWDEADBEEF.' },
+    ]
+    const beforeCount = preRestartHistory.length
+
+    // Earlier assistant message echoed the codeword, but recall turn produced NO new assistant reply -> MUST be false.
+    const afterNoNewReply = [
+      ...preRestartHistory,
+      { role: 'user', content: 'What codeword did I ask you to remember earlier?' },
+    ]
+    expect(hasFreshRecallReply(beforeCount, afterNoNewReply, 'CWDEADBEEF')).toBe(false)
+
+    // New assistant reply after the recall user message containing the codeword -> true.
+    const afterFreshReply = [
+      ...afterNoNewReply,
+      { role: 'assistant', content: 'CWDEADBEEF' },
+    ]
+    expect(hasFreshRecallReply(beforeCount, afterFreshReply, 'CWDEADBEEF')).toBe(true)
+  })
+
+  it('escalates a slow first SIGTERM to a second SIGTERM force-exit before SIGKILL', async () => {
+    const dir = await makeTempDir('fake-second-sigterm')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      let termCount = 0
+      process.on('SIGTERM', () => {
+        termCount += 1
+        if (termCount >= 2) process.exit(0)
+      })
+      process.stdout.write('dsh web: http://127.0.0.1:48888/?token=ok\\n')
+      setInterval(() => {}, 1000)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'second-sigterm' })
+    hosts.push(host)
+
+    const booted = await host.boot()
+    const exit = await booted.shutdown({ timeoutMs: 200 })
+    expect(exit).toMatchObject({ exitCode: 0, signal: null, phase: 'second-signal' })
+    expect(exit.elapsedMs).toBeGreaterThanOrEqual(150)
+    expect(booted.isRunning()).toBe(false)
+  })
+
+  it('waits for a delayed fatal exit when expectExit is true and collects startup logs', async () => {
+    const dir = await makeTempDir('fake-delayed-fatal')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      const fs = require('node:fs')
+      const path = require('node:path')
+      setTimeout(() => {
+        const logsDir = path.join(process.env.DSH_HOME, 'logs')
+        fs.mkdirSync(logsDir, { recursive: true })
+        fs.writeFileSync(path.join(logsDir, 'startup-delayed.log'), 'fatal webserver port invalid\\n')
+        process.exit(1)
+      }, 250)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'delayed-fatal' })
+    hosts.push(host)
+
+    const failed = await host.boot({
+      allowActivationFailure: true,
+      expectExit: true,
+      timeoutMs: 5_000,
+    })
+    expect(failed.activation.ok).toBe(false)
+    expect(failed.activation.exitCode).toBe(1)
+    expect(failed.activation.startupLogs.map((l) => l.name)).toEqual(['startup-delayed.log'])
+  })
+
+  it('defaults DSH_TELEMETRY_DISABLED=1 and prepends a no-hmr patch unless enableHmr is true', async () => {
+    const dir = await makeTempDir('fake-no-hmr')
+    const fakeCli = writeFakeCli(
+      dir,
+      'dsh',
+      `
+      const fs = require('node:fs')
+      const outPath = process.env.CAPTURE_FILE
+      const patchIdx = process.argv.indexOf('--patch')
+      const patchPath = patchIdx >= 0 ? process.argv[patchIdx + 1] : null
+      const patchBody = patchPath && fs.existsSync(patchPath) ? fs.readFileSync(patchPath, 'utf8') : null
+      fs.writeFileSync(outPath, JSON.stringify({
+        telemetry: process.env.DSH_TELEMETRY_DISABLED ?? null,
+        argv: process.argv.slice(2),
+        patchBody,
+      }))
+      process.stdout.write('dsh web: http://127.0.0.1:47777/?token=ok\\n')
+      setInterval(() => {}, 1000)
+      `,
+    )
+
+    const host = await createIsolatedDshHost({ cliPath: fakeCli, prefix: 'no-hmr-defaults' })
+    hosts.push(host)
+
+    const defaultCapture = join(dir, 'default.json')
+    const bootedDefault = await host.boot({ extraEnv: { CAPTURE_FILE: defaultCapture } })
+    await bootedDefault.shutdown()
+    const def = JSON.parse(readFileSync(defaultCapture, 'utf8')) as {
+      telemetry: string | null
+      argv: string[]
+      patchBody: string | null
+    }
+    expect(def.telemetry).toBe('1')
+    expect(def.argv).toContain('--patch')
+    expect(def.patchBody).toContain('- id: hmr')
+    expect(def.patchBody).toContain('disabled: true')
+
+    const optOutCapture = join(dir, 'optout.json')
+    const bootedOptOut = await host.boot({
+      enableHmr: true,
+      extraEnv: { CAPTURE_FILE: optOutCapture, DSH_TELEMETRY_DISABLED: '0' },
+    })
+    await bootedOptOut.shutdown()
+    const opt = JSON.parse(readFileSync(optOutCapture, 'utf8')) as {
+      telemetry: string | null
+      argv: string[]
+      patchBody: string | null
+    }
+    expect(opt.telemetry).toBe('0')
+    expect(opt.argv).not.toContain('--patch')
+    expect(opt.patchBody).toBeNull()
   })
 })

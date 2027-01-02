@@ -1,0 +1,9 @@
+{"ts":"2026-12-31T15:36:20.182Z","event":"p0-c/create","nativeId":"0d0c0346-07ab-4f9f-a33e-a9708b64ccdd"}
+{"ts":"2026-12-31T15:36:22.415Z","event":"p0-c/send-identity","nativeId":"0d0c0346-07ab-4f9f-a33e-a9708b64ccdd","identityCallerIds":["0d0c0346-07ab-4f9f-a33e-a9708b64ccdd"],"callerMatchesAgent":true,"status":"idle"}
+{"ts":"2026-12-31T15:36:22.732Z","event":"p0-c/approval-roundtrip","seenApprovalCount":2,"executedActions":["allow-me"],"auditEvents":[{"type":"approval/asked","outcome":null},{"type":"approval/decided","outcome":"allowed-once"},{"type":"approval/asked","outcome":null},{"type":"approval/decided","outcome":"rejected"}]}
+{"ts":"2026-12-31T15:36:22.734Z","event":"p0-c/user-question-roundtrip","answered":[{"id":"q1","selected":["staging"]}]}
+{"ts":"2026-12-31T15:36:22.735Z","event":"p0-c/agentless-tool-refused","isError":true,"text":"[{\"type\":\"text\",\"text\":\"Error: MISSING_AGENT_CALLER: identity-sensitive operation refused\"}]"}
+{"ts":"2026-12-31T15:36:22.833Z","event":"p0-c/interrupt","statusBeforeCancel":"running","statusAfterCancel":"idle"}
+{"ts":"2026-12-31T15:36:22.936Z","event":"p0-c/resume","nativeId":"0d0c0346-07ab-4f9f-a33e-a9708b64ccdd","resumedId":"0d0c0346-07ab-4f9f-a33e-a9708b64ccdd","idPreserved":true,"persistedFound":true,"seqBeforeDispose":65,"seqAfterResume":66}
+{"ts":"2026-12-31T15:36:22.998Z","event":"p0-c/dispose-and-ownership","toolPresentBefore":true,"toolPresentAfter":false,"nonOwnedStillAlive":true,"listenerSilentAfterDispose":true}
+{"ts":"2026-12-31T15:36:23.031Z","event":"probe/done","ok":true}

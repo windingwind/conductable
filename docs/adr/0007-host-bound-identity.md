@@ -33,9 +33,8 @@ an OS sandbox and does not isolate trusted plugins or same-UID processes.
    platforms and UI resolve identity from their authenticated connection. The local owner credential is
    a random secret created on first start in the profile data directory (mode 0600). No default owner
    view and no fixed owner credential.
-4. **Organization absent** (*awaiting owner confirmation*). No service falls back to "any identity".
-   Proposed: only the local owner credential authenticates; external ingress (agent tools, channels)
-   returns `UNAVAILABLE`.
+4. **Organization absent** (owner decision D300(d); internal record). No service falls back to "any identity": only the local owner credential
+   authenticates; external ingress (agent tools, channels) returns `UNAVAILABLE`.
 5. **Checked on every use.** Every query, command and subscription checks authority and binding
    validity. Revocation or epoch change invalidates existing clients and subscriptions immediately.
 6. **Binding and delegation (B1, M8).** `bindEndpoint` requires authority over the target participant
@@ -56,7 +55,10 @@ an OS sandbox and does not isolate trusted plugins or same-UID processes.
 8. **Hop accounting is host-derived (M7).** A turn started by a delivery carries that delivery's
    causation context into every send or reply from that turn; payloads cannot reset or lower it.
 9. **Authority port in api-v1.** The session authorization interface moves from `@conductable/session`
-   to `api-v1/session` so organization supplies it without a package import.
+   to `api-v1/access` as `AuthorityAdapterV1`, one port for every domain, so organization supplies it
+   without a package import. `AccessServiceV1` is implemented inside `@conductable/session` (an internal
+   module, no new package boundary): session is part of every installation, and access must keep working
+   when organization is absent (§4), so organization cannot host it.
 10. **v1 alignment without version changes (M18, m8).** Queries: paging and expected errors; commands:
     receipts and correlation ids where a command has a lifecycle; registrations: lifecycle; events:
     source, order and subscription; ISO-8601 time and common id formats; no raw SQLite/RPC errors or

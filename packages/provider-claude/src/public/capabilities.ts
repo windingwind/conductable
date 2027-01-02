@@ -56,6 +56,7 @@ export function evaluateCapability(
   if (record?.ownership === 'observed' && isMutating) {
     return { supported: true, available: online, authorized: false, reason: 'Observed sessions are read-only.' }
   }
-  const available = cap === 'session.interrupt' && record ? online && record.lifecycle === 'live' : online
+  const available =
+    cap === 'session.interrupt' && record ? online && record.activity === 'running' : online
   return { supported: true, available, authorized: true }
 }
