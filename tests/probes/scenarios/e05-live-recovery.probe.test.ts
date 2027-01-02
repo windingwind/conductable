@@ -208,7 +208,7 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     ).toBe('FAIL')
   })
 
-  it('records NOT_VERIFIED with credentialsPresent=false and zero live launches under an empty environment', async () => {
+  it('records NOT_VERIFIED for both E05 and REC-01 with credentialsPresent=false and zero live launches under an empty environment', async () => {
     const evidenceRoot = makeTempDir('e05-empty-env')
     tempDirs.push(evidenceRoot)
     const res = await runLiveE05Recovery({ env: {}, evidenceRoot })
@@ -216,15 +216,19 @@ describe('Wave-2 E05 live three-harness restart recovery (R08 / spec pp.32, 36)'
     expect(res.credentialsPresent).toBe(false)
     expect(res.e05Manifest.status).toBe('NOT_VERIFIED')
     expect(res.e05Manifest.credentialsPresent).toBe(false)
+    expect(res.rec01Manifest?.status).toBe('NOT_VERIFIED')
+    expect(res.rec01Manifest?.credentialsPresent).toBe(false)
     expect(res.releaseGateEligible).toBe(false)
   }, 30_000)
 
-  it('runs live three-harness E05 restart recovery when isolated test homes are configured (otherwise NOT_VERIFIED)', async () => {
+  it('runs live three-harness E05 restart recovery when isolated test homes are configured (otherwise NOT_VERIFIED and skipped)', async (ctx) => {
     const res = await runLiveE05Recovery()
     if (!res.credentialsPresent) {
       expect(res.status).toBe('NOT_VERIFIED')
       expect(res.e05Manifest.status).toBe('NOT_VERIFIED')
+      expect(res.rec01Manifest?.status).toBe('NOT_VERIFIED')
       expect(res.releaseGateEligible).toBe(false)
+      ctx.skip(res.e05Manifest.notes ?? 'Isolated test homes not configured')
       return
     }
     expect(res.status).toBe('PASS')

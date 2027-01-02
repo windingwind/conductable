@@ -629,13 +629,20 @@ async function runBoot2(ctx, mods, env) {
       15_000,
     )
 
-    // Verify restored recipient inbox contains the exact seeded message/delivery after reconcile.
+    // Verify restored recipient inbox contains the exact seeded message/delivery, delivered state, and payload text.
     let recipientInboxRecovered = false
     if (targetAuth.ok) {
       const targetInbox = await targetAuth.value.messaging.query('inbox', {})
       if (targetInbox.ok) {
         recipientInboxRecovered = targetInbox.value.items.some(
-          (entry) => entry.delivery.id === persisted.deliveryId && entry.message.id === persisted.messageId,
+          (entry) =>
+            entry.delivery.id === persisted.deliveryId &&
+            entry.delivery.state === 'delivered' &&
+            entry.message.id === persisted.messageId &&
+            Array.isArray(entry.message.content) &&
+            entry.message.content.some(
+              (part) => part.kind === 'text' && part.text === 'E05 durable inbox recovery payload',
+            ),
         )
       }
     }

@@ -189,7 +189,8 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
   const preflight: RingPreflightReport = await checkRingPreflight(env)
 
   if (!preflight.ready) {
-    const written = writeProbeEvidence({
+    const missingNotes = `NOT_VERIFIED: ${preflight.missingReasons.join('; ')}`
+    const e05Written = writeProbeEvidence({
       requirement: 'R08',
       testId: 'E05',
       status: 'NOT_VERIFIED',
@@ -204,18 +205,37 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
         missingReasons: preflight.missingReasons,
       },
       sideEffects: null,
-      logs: [`[E05-live] preflight NOT_VERIFIED: ${preflight.missingReasons.join('; ')}`],
+      logs: [`[E05-live] preflight ${missingNotes}`],
       trace: [{ phase: 'preflight', ready: false, missingReasons: preflight.missingReasons }],
-      notes: `NOT_VERIFIED: ${preflight.missingReasons.join('; ')}`,
+      notes: missingNotes,
       rootDir: evidenceRoot,
       caseSlug: 'e05-live-missing-credentials',
+    })
+    const rec01Written = writeProbeEvidence({
+      requirement: 'R08',
+      testId: 'REC-01',
+      status: 'NOT_VERIFIED',
+      mode: 'real',
+      credentialsPresent: false,
+      versions: { dsh: preflight.versions['dsh'] ?? null, node: process.version },
+      command,
+      expected: { observedOrder: [...EXPECTED_SPEC_P32_ORDER], generationFenced: true, outboxBarrierVerified: true },
+      actual: { preflightReady: false, missingReasons: preflight.missingReasons },
+      sideEffects: null,
+      logs: [`[REC-01-live] preflight ${missingNotes}`],
+      trace: [{ phase: 'preflight', ready: false, missingReasons: preflight.missingReasons }],
+      notes: missingNotes,
+      rootDir: evidenceRoot,
+      caseSlug: 'rec-01-live-missing-credentials',
     })
     return {
       status: 'NOT_VERIFIED',
       credentialsPresent: false,
-      e05Manifest: written.manifest,
-      e05Dir: written.dir,
-      releaseGateEligible: evaluateReleaseGateEligibility(written.manifest, { manifestDir: written.dir }).eligible,
+      e05Manifest: e05Written.manifest,
+      e05Dir: e05Written.dir,
+      rec01Manifest: rec01Written.manifest,
+      rec01Dir: rec01Written.dir,
+      releaseGateEligible: evaluateReleaseGateEligibility(e05Written.manifest, { manifestDir: e05Written.dir }).eligible,
     }
   }
 
@@ -226,7 +246,8 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
 
   const dshRun = await runRealDshHostRestart(dshHome, dshVersion)
   if (!dshRun.ok) {
-    const written = writeProbeEvidence({
+    const unavailNotes = `NOT_VERIFIED: ${dshRun.notVerifiedReason}`
+    const e05Written = writeProbeEvidence({
       requirement: 'R08',
       testId: 'E05',
       status: 'NOT_VERIFIED',
@@ -239,16 +260,35 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
       sideEffects: null,
       logs: [`[E05-live] DSH account unavailable: ${dshRun.notVerifiedReason}`],
       trace: dshRun.trace,
-      notes: `NOT_VERIFIED: ${dshRun.notVerifiedReason}`,
+      notes: unavailNotes,
       rootDir: evidenceRoot,
       caseSlug: 'e05-live-dsh-unavailable',
+    })
+    const rec01Written = writeProbeEvidence({
+      requirement: 'R08',
+      testId: 'REC-01',
+      status: 'NOT_VERIFIED',
+      mode: 'real',
+      credentialsPresent: false,
+      versions: { dsh: dshVersion, node: process.version },
+      command,
+      expected: { observedOrder: [...EXPECTED_SPEC_P32_ORDER], generationFenced: true, outboxBarrierVerified: true },
+      actual: { dshAccountUnavailable: true, reason: dshRun.notVerifiedReason },
+      sideEffects: null,
+      logs: [`[REC-01-live] DSH account unavailable: ${dshRun.notVerifiedReason}`],
+      trace: dshRun.trace,
+      notes: unavailNotes,
+      rootDir: evidenceRoot,
+      caseSlug: 'rec-01-live-dsh-unavailable',
     })
     return {
       status: 'NOT_VERIFIED',
       credentialsPresent: false,
-      e05Manifest: written.manifest,
-      e05Dir: written.dir,
-      releaseGateEligible: evaluateReleaseGateEligibility(written.manifest, { manifestDir: written.dir }).eligible,
+      e05Manifest: e05Written.manifest,
+      e05Dir: e05Written.dir,
+      rec01Manifest: rec01Written.manifest,
+      rec01Dir: rec01Written.dir,
+      releaseGateEligible: evaluateReleaseGateEligibility(e05Written.manifest, { manifestDir: e05Written.dir }).eligible,
     }
   }
 
@@ -333,6 +373,18 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
 
   // Keep full R1 REC-01 honestly NOT_VERIFIED until production @conductable/coordination and
   // @conductable/conductor wire Stage 5/6 startup gates across Boot 2 (ADR-0012 §4).
+  // Derive component summary strictly from the actual checks rather than assuming pass.
+  const recChecks = evaluated.rec01ComponentActual
+  const recFailedChecks: string[] = []
+  if (recChecks['strictOrder'] !== true) recFailedChecks.push('spec p.32 order')
+  if (recChecks['generationFenced'] !== true) recFailedChecks.push('generation fencing')
+  if (recChecks['staleApprovalRejected'] !== true) recFailedChecks.push('stale-approval rejection')
+  if (recChecks['outboxBarrierVerified'] !== true) recFailedChecks.push('Stage 5 outbox barrier')
+  const rec01Notes =
+    recFailedChecks.length === 0
+      ? 'Real DSH host Boot 1 -> Boot 2 component checks observed (spec p.32 order, generation fencing, stale-approval rejection, Stage 5 outbox reconcile); full R1 REC-01 stays NOT_VERIFIED until @conductable/coordination and @conductable/conductor wire production Stage 5/6 startup gates.'
+      : `Real DSH host Boot 1 -> Boot 2 component check failures (${recFailedChecks.join(', ')}); full R1 REC-01 stays NOT_VERIFIED until component failures are fixed and production Stage 5/6 startup gates are wired.`
+
   const rec01Written: WrittenProbeEvidence = writeProbeEvidence({
     requirement: 'R08',
     testId: 'REC-01',
@@ -358,8 +410,7 @@ export async function runLiveE05Recovery(options: RunLiveE05Options = {}): Promi
     },
     logs,
     trace: dshRun.trace,
-    notes:
-      'Real DSH host Boot 1 -> Boot 2 component observations passed (spec p.32 order, generation fencing, stale-approval rejection, Stage 5 outbox reconcile); full R1 REC-01 stays NOT_VERIFIED until @conductable/coordination and @conductable/conductor wire production Stage 5/6 startup gates.',
+    notes: rec01Notes,
     rootDir: evidenceRoot,
     caseSlug: 'rec-01-live-boot2-component',
   })
