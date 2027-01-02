@@ -3,62 +3,25 @@
  *
  * Pure helpers with no host I/O so approval binding and transcript mapping are trivially testable.
  */
-import { createHash } from 'node:crypto'
-import { canonicalJson, type JsonValue } from '@conductable/api-v1/common'
+import {
+  computeActionDigest as computeSharedActionDigest,
+  type ActionDigest,
+  type JsonValue,
+} from '@conductable/api-v1/common'
 import type { HistoryEntryV1, PendingRequestKind } from '@conductable/api-v1/session'
 import type { DshSessionEvent } from '../infra/dsh-host-port.js'
 
-function normalizeForCanonicalJson(value: unknown): JsonValue {
-  if (value === null || value === undefined) return null
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new RangeError(`RFC 8785 canonical JSON cannot encode non-finite number: ${String(value)}`)
-    }
-    return Object.is(value, -0) ? 0 : value
-  }
-  if (typeof value === 'boolean' || typeof value === 'string') return value
-  if (Array.isArray(value)) {
-    const out: JsonValue[] = []
-    for (let i = 0; i < value.length; i += 1) {
-      out.push(normalizeForCanonicalJson(value[i]))
-    }
-    return out
-  }
-  if (typeof value === 'object') {
-    const obj = value as Record<string, unknown>
-    // Preserve own keys including "__proto__" without prototype mutation, omitting undefined values.
-    const out = Object.create(null) as Record<string, JsonValue>
-    for (const key of Object.keys(obj)) {
-      const v = obj[key]
-      if (v === undefined) continue
-      Object.defineProperty(out, key, {
-        value: normalizeForCanonicalJson(v),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      })
-    }
-    return out
-  }
-  return null
-}
-
 /**
- * Serializes a JSON-compatible value into RFC 8785 (JCS) canonical JSON using `@conductable/api-v1`'s
- * shared `canonicalJson` serializer after normalizing `undefined` values while preserving own keys
- * (including `"__proto__"` and integer-like keys such as `"10"` before `"2"`).
+ * Computes a deterministic RFC 8785 SHA-256 `ActionDigest` binding a volatile native request's
+ * kind and payload via `@conductable/api-v1/common`'s shared `computeActionDigest`.
+ * Rejects with `RangeError` for non-finite numbers (`NaN`, `Infinity`, `-Infinity`) or other
+ * non-canonicalizable inputs.
  */
-export function canonicalJsonRfc8785(value: unknown): string {
-  return canonicalJson(normalizeForCanonicalJson(value))
-}
-
-/** Computes a deterministic SHA-256 digest binding a volatile native request's kind and payload. */
-export function computeActionDigest(
+export async function computeActionDigest(
   kind: PendingRequestKind,
   payload: Readonly<Record<string, unknown>>,
-): string {
-  const canonical = canonicalJsonRfc8785({ kind, payload })
-  return `sha256:${createHash('sha256').update(canonical).digest('hex')}`
+): Promise<ActionDigest> {
+  return computeSharedActionDigest({ kind, payload } as JsonValue)
 }
 
 function normalizeArguments(raw: unknown): unknown {

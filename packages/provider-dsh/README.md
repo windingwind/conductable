@@ -9,8 +9,11 @@ DSH Cordis services (`ctx.agents`, `ctx.sessions`, `ctx.sessionPersistence`, `ap
 - Cordis plugin entry: `name = 'conductable-provider-dsh'`, `inject`, `apply(ctx, config?)`.
   Registers with `conductableSessionV1` when present and unwinds owned handles on dispose/reload.
 - Programmatic exports: `createDshRuntimeProvider`, `DshRuntimeProvider`, `createCordisDshHostPort`,
-  `PendingRequestTracker`, `buildDshCapabilities`, `SUPPORTED_DSH_CAPABILITIES`, `computeActionDigest`,
-  `mapDshHistoryEntry`, and port types (`DshHostPort`, `DshAgent`, `DshAgentHandle`, etc.).
+  `PendingRequestTracker`, `buildDshCapabilities`, `SUPPORTED_DSH_CAPABILITIES`, `computeActionDigest`
+  (async, delegating to `@conductable/api-v1/common`), `mapDshHistoryEntry`, and port types
+  (`DshHostPort`, `DshAgent`, `DshAgentHandle`, etc.).
+- Breaking change note: the package-local `canonicalJsonRfc8785` export was removed; import
+  `canonicalJson` and `computeActionDigest` directly from `@conductable/api-v1/common`.
 
 ## Configuration
 

@@ -6,6 +6,10 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
+  computeActionDigest as computeSharedActionDigest,
+  type JsonValue,
+} from '@conductable/api-v1/common'
+import {
   asNativeSessionId,
   asProviderInstanceId,
   makeSessionRef,
@@ -28,7 +32,7 @@ const FAKE_AGENT: DshAgent = {
 describe('PendingRequestTracker', () => {
   it('binds approval resolution to nativeRequestId, actionDigest, and generation', async () => {
     const tracker = new PendingRequestTracker()
-    const { pending, promise } = tracker.openApproval(
+    const { pending, promise } = await tracker.openApproval(
       REF,
       1,
       { agent: FAKE_AGENT, toolName: 'bash', callId: 'c1', reason: 'run tests' },
@@ -36,7 +40,7 @@ describe('PendingRequestTracker', () => {
     )
 
     expect(pending.actionDigest).toBe(
-      computeActionDigest('approval', { toolName: 'bash', callId: 'c1', reason: 'run tests' }),
+      await computeActionDigest('approval', { toolName: 'bash', callId: 'c1', reason: 'run tests' }),
     )
 
     const badDigest = tracker.resolve(REF, pending.nativeRequestId, 'sha256:wrong', 1, { action: 'approve' })
@@ -55,7 +59,7 @@ describe('PendingRequestTracker', () => {
 
   it('resolves deny decisions to rejected and expires pending requests on abort or expireAll', async () => {
     const tracker = new PendingRequestTracker()
-    const denied = tracker.openApproval(REF, 1, { agent: FAKE_AGENT, toolName: 'write' }, () => {})
+    const denied = await tracker.openApproval(REF, 1, { agent: FAKE_AGENT, toolName: 'write' }, () => {})
     const res = tracker.resolve(REF, denied.pending.nativeRequestId, denied.pending.actionDigest, 1, {
       action: 'deny',
     })
@@ -64,7 +68,7 @@ describe('PendingRequestTracker', () => {
 
     const controller = new AbortController()
     const expiredEvents: string[] = []
-    const aborted = tracker.openApproval(
+    const aborted = await tracker.openApproval(
       REF,
       1,
       { agent: FAKE_AGENT, toolName: 'rm', signal: controller.signal },
@@ -74,7 +78,7 @@ describe('PendingRequestTracker', () => {
     expect(await aborted.promise).toBe('cancelled')
     expect(expiredEvents).toEqual([aborted.pending.nativeRequestId])
 
-    const q = tracker.openQuestion(
+    const q = await tracker.openQuestion(
       REF,
       1,
       { agent: FAKE_AGENT, questions: [{ id: 'q1', question: 'Env?', options: [{ label: 'staging' }] }] },
@@ -100,19 +104,19 @@ describe('PendingRequestTracker', () => {
       },
     })
 
-    const reqA = tracker.openApproval(
+    const reqA = await tracker.openApproval(
       REF,
       1,
       { agent: makeAgentWithCall('c-a', '{"cmd":"ls","cwd":"/tmp"}'), toolName: 'bash', callId: 'c-a' },
       () => {},
     )
-    const reqASameCanonical = tracker.openApproval(
+    const reqASameCanonical = await tracker.openApproval(
       REF,
       1,
       { agent: makeAgentWithCall('c-a', '{"cwd":"/tmp","cmd":"ls"}'), toolName: 'bash', callId: 'c-a' },
       () => {},
     )
-    const reqB = tracker.openApproval(
+    const reqB = await tracker.openApproval(
       REF,
       1,
       { agent: makeAgentWithCall('c-a', '{"cmd":"rm -rf /","cwd":"/tmp"}'), toolName: 'bash', callId: 'c-a' },
@@ -136,6 +140,90 @@ describe('PendingRequestTracker', () => {
 
     tracker.expireAll()
     await Promise.all([reqA.promise, reqASameCanonical.promise, reqB.promise])
+  })
+
+  it('matches @conductable/api-v1 computeActionDigest for RFC 8785 §3.2.3 keys and rejects NaN', async () => {
+    const rfc8785PayloadReversed = {
+      '\ufb33': 'hebrew-presentation',
+      '😀': 'grinning-face',
+      '\u20ac': 'euro',
+      '\u0080': 'control',
+      a: 'lower',
+      A: 'upper',
+      '1': 'digit',
+      '\r': 'cr',
+    }
+    const rfc8785PayloadCanonical = {
+      '\r': 'cr',
+      '1': 'digit',
+      A: 'upper',
+      a: 'lower',
+      '\u0080': 'control',
+      '\u20ac': 'euro',
+      '😀': 'grinning-face',
+      '\ufb33': 'hebrew-presentation',
+    }
+
+    const expected = await computeSharedActionDigest({
+      kind: 'approval',
+      payload: rfc8785PayloadCanonical,
+    } as JsonValue)
+
+    const digestReversed = await computeActionDigest('approval', rfc8785PayloadReversed)
+    const digestCanonical = await computeActionDigest('approval', rfc8785PayloadCanonical)
+    expect(digestReversed).toBe(expected)
+    expect(digestCanonical).toBe(expected)
+
+    // PendingRequestTracker must emit the exact same shared computeActionDigest for the live request.
+    const tracker = new PendingRequestTracker()
+    const { pending, promise } = await tracker.openApproval(
+      REF,
+      1,
+      { agent: FAKE_AGENT, toolName: 'rfc8785-tool', arguments: rfc8785PayloadReversed },
+      () => {},
+    )
+    const expectedLive = await computeSharedActionDigest({
+      kind: 'approval',
+      payload: { toolName: 'rfc8785-tool', arguments: rfc8785PayloadCanonical },
+    } as JsonValue)
+    expect(pending.actionDigest).toBe(expectedLive)
+    tracker.expireAll()
+    await promise
+
+    // NaN (and non-finite numbers) must throw RangeError, never silently normalize to null.
+    await expect(computeActionDigest('approval', { amount: Number.NaN })).rejects.toThrow(RangeError)
+    await expect(
+      tracker.openApproval(REF, 1, { agent: FAKE_AGENT, toolName: 'bad', arguments: { amount: Number.NaN } }, () => {}),
+    ).rejects.toThrow(RangeError)
+  })
+
+  it('expires only the targeted request when two pending requests exist in the same session', async () => {
+    const tracker = new PendingRequestTracker()
+    const staleGen1 = await tracker.openApproval(
+      REF,
+      1,
+      { agent: FAKE_AGENT, toolName: 'bash', callId: 'c-stale' },
+      () => {},
+    )
+    const liveGen2 = await tracker.openApproval(
+      REF,
+      2,
+      { agent: FAKE_AGENT, toolName: 'write', callId: 'c-live' },
+      () => {},
+    )
+
+    const closed = tracker.expire(staleGen1.pending.nativeRequestId)
+    expect(closed?.nativeRequestId).toBe(staleGen1.pending.nativeRequestId)
+    expect(closed?.status).toBe('expired')
+    expect(await staleGen1.promise).toBe('cancelled')
+
+    // The sibling generation-2 request in the same session remains live and resolvable.
+    expect(tracker.listForSession(REF.id).map((r) => r.nativeRequestId)).toEqual([liveGen2.pending.nativeRequestId])
+    const res = tracker.resolve(REF, liveGen2.pending.nativeRequestId, liveGen2.pending.actionDigest, 2, {
+      action: 'approve',
+    })
+    expect(res.ok).toBe(true)
+    expect(await liveGen2.promise).toBe('allowed-once')
   })
 
   it('maps durable DSH session events to HistoryEntryV1 and ignores non-transcript events', () => {

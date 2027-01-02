@@ -4,6 +4,7 @@
  */
 import {
   asRequestId,
+  canonicalJson,
   conductableError,
   fail,
   isIsoTimestamp,
@@ -12,6 +13,7 @@ import {
   type CommandReceiptV1,
   type Disposer,
   type IsoTimestamp,
+  type JsonValue,
   type RequestId,
   type ResultV1,
 } from '@conductable/api-v1/common'
@@ -31,7 +33,6 @@ import type {
   SessionCommandReceiptV1,
   SessionRef,
 } from '@conductable/api-v1/session'
-import { canonicalJsonRfc8785 } from '../domain/action-digest.js'
 
 /** Result of dispatching a bound `resolveRequest` through `SessionClientV1` or a test adapter. */
 export interface DshApplyDispatchResult {
@@ -92,14 +93,24 @@ export function nativeRequestKey(sessionId: string, generation: number, nativeRe
 
 /** Builds an immutable RFC 8785 fingerprint of the Decision fields governing native apply binding. */
 export function decisionApplyFingerprint(decision: DecisionV1): string {
-  return canonicalJsonRfc8785([
+  const res = decision.decision
+  const decisionJson: JsonValue =
+    res === undefined
+      ? null
+      : ({
+          action: res.action,
+          ...(res.answer !== undefined ? { answer: res.answer } : {}),
+          ...(res.reason !== undefined ? { reason: res.reason } : {}),
+          ...(res.decisionId !== undefined ? { decisionId: res.decisionId } : {}),
+        } as JsonValue)
+  return canonicalJson([
     decision.target.providerInstanceId,
     decision.target.id,
     decision.nativeRequestId,
     decision.sessionGeneration,
     decision.actionDigest,
     decision.status,
-    decision.decision ?? null,
+    decisionJson,
   ])
 }
 

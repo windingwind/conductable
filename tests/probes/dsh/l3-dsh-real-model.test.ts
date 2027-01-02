@@ -249,8 +249,8 @@ export function apply(ctx) {
         arguments: { code: 'L3-BIND-91', tag: 'alpha' },
         ...(pendingReq.detail?.reason !== undefined ? { reason: pendingReq.detail.reason } : {}),
       }
-      const expectedCanonicalDigest = computeActionDigest('approval', expectedDetail)
-      const mutatedTagDigest = computeActionDigest('approval', {
+      const expectedCanonicalDigest = await computeActionDigest('approval', expectedDetail)
+      const mutatedTagDigest = await computeActionDigest('approval', {
         ...expectedDetail,
         arguments: { code: 'L3-BIND-91', tag: 'beta' },
       })
