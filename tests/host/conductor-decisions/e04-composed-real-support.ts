@@ -7,7 +7,7 @@
  * - Never passes `CONDUCTABLE_TEST_DSH_HOME`, `CONDUCTABLE_TEST_CODEX_HOME`, or
  *   `CONDUCTABLE_TEST_CLAUDE_HOME` directly to any CLI or provider subprocess; always clones
  *   minimal auth files into a disposable `0700` directory under `artifacts/tmp/` deleted in `finally`.
- * - Rejects symlinks and ambient Claude override env vars fail-closed before launching any process.
+ * - Rejects symlinks, equal-or-inside clone paths, and ambient Claude override env vars fail-closed.
  */
 import { spawnSync } from 'node:child_process'
 import {
@@ -20,7 +20,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   cloneClaudeAuthToDisposableConfigDir,
@@ -61,6 +61,7 @@ export type E04RealPreflightResult =
       readonly dshHome: string
       readonly codexHome: string
       readonly claudeHome: string
+      readonly dshCliPath: string | undefined
       readonly versions: Readonly<Record<string, string | null>>
     }
   | {
@@ -73,6 +74,12 @@ function ensureScratchParent(parentDir?: string): string {
   const base = parentDir ? resolve(parentDir) : TMP_ROOT
   mkdirSync(base, { recursive: true })
   return base
+}
+
+function isEqualOrInside(candidate: string, ancestor: string): boolean {
+  const c = resolve(candidate)
+  const a = resolve(ancestor)
+  return c === a || c.startsWith(`${a}${sep}`)
 }
 
 /**
@@ -94,11 +101,14 @@ export function cloneCodexAuthToDisposableDir(
   }
 
   const base = ensureScratchParent(parentDir)
+  if (isEqualOrInside(base, resolvedSource)) {
+    throw new Error('Disposable Codex parent directory must not equal or be inside designated source home')
+  }
   const homeDir = mkdtempSync(join(base, 'e04-codex-home-'))
   chmodSync(homeDir, 0o700)
-  if (resolve(homeDir) === resolvedSource) {
+  if (isEqualOrInside(homeDir, resolvedSource)) {
     rmSync(homeDir, { recursive: true, force: true })
-    throw new Error('Disposable Codex home must not equal designated source home')
+    throw new Error('Disposable Codex home must not equal or be inside designated source home')
   }
 
   try {
@@ -134,9 +144,12 @@ export function cloneCodexAuthToDisposableDir(
 
 /**
  * Creates a disposable isolated DSH host under `artifacts/tmp/` and copies `.credentials.yaml`
- * (`0600`, symlinks rejected) from the read-only `sourceDshHome`.
+ * (`0600`, symlinks rejected) from the read-only `sourceDshHome`, using the exact resolved `cliPath`.
  */
-export async function prepareDisposableDshHome(sourceDshHome: string): Promise<IsolatedDshHost> {
+export async function prepareDisposableDshHome(
+  sourceDshHome: string,
+  cliPath?: string,
+): Promise<IsolatedDshHost> {
   const resolvedSource = resolve(sourceDshHome)
   const credSrc = join(resolvedSource, '.credentials.yaml')
   if (!existsSync(credSrc)) {
@@ -147,16 +160,24 @@ export async function prepareDisposableDshHome(sourceDshHome: string): Promise<I
     throw new Error('CONDUCTABLE_TEST_DSH_HOME/.credentials.yaml must be a regular file')
   }
 
-  const host = await createIsolatedDshHost({ prefix: 'e04-real-dsh', profile: 'web' })
-  assertNotOwnerHarnessHome(host.homeDir, 'dsh')
-  if (resolve(host.homeDir) === resolvedSource) {
-    await host.cleanup()
-    throw new Error('Disposable DSH home must not equal designated source home')
+  const host = await createIsolatedDshHost({
+    prefix: 'e04-real-dsh',
+    profile: 'web',
+    ...(cliPath ? { cliPath } : {}),
+  })
+  try {
+    assertNotOwnerHarnessHome(host.homeDir, 'dsh')
+    if (isEqualOrInside(host.homeDir, resolvedSource)) {
+      throw new Error('Disposable DSH home must not equal or be inside designated source home')
+    }
+    const credDest = join(host.homeDir, '.credentials.yaml')
+    copyFileSync(credSrc, credDest)
+    chmodSync(credDest, 0o600)
+    return host
+  } catch (err) {
+    await host.cleanup().catch(() => undefined)
+    throw err
   }
-  const credDest = join(host.homeDir, '.credentials.yaml')
-  copyFileSync(credSrc, credDest)
-  chmodSync(credDest, 0o600)
-  return host
 }
 
 function runIsolatedCli(
@@ -211,9 +232,10 @@ export function preflightE04RealHomes(
     return { ok: false, reasons, versions: { dsh: null, codex: null, claude: null } }
   }
 
+  const dshCliPath = sourceEnv['DSH_CLI']?.trim() || undefined
   let dshVersion: string | null = null
   try {
-    dshVersion = getDshVersion(sourceEnv['DSH_CLI'])
+    dshVersion = getDshVersion(dshCliPath)
   } catch {
     reasons.push('DSH CLI version check failed')
   }
@@ -272,6 +294,7 @@ export function preflightE04RealHomes(
     dshHome,
     codexHome: codexRes.homeDir,
     claudeHome: claudeRes.homeDir,
+    dshCliPath,
     versions,
   }
 }
@@ -279,9 +302,9 @@ export function preflightE04RealHomes(
 /**
  * Writes the ESM Cordis driver plugin for the disposable live DSH host.
  *
- * Uses the real logged-in DeepSeek model (no scripted adapter), registers one tool
- * (`e04_real_approval_tool`) with `approval: 'always'`, and exposes a bearer-protected loopback
- * HTTP control plane (`/send`, `/resolve`, `/snapshot`) plus event callback to the E04 runner.
+ * Uses `provider.create(...)` and `content` (matching `@conductable/provider-dsh`), waits for
+ * correlated `command.settled` on `/resolve` (propagating rejected/in-doubt receipts faithfully),
+ * and reports the actual observed session model ID (never a literal fallback).
  */
 export function writeDshLiveApprovalPlugin(pluginPath: string): void {
   const src = `
@@ -327,7 +350,12 @@ export function apply(ctx) {
 
   let sessionRef = null
   const unsub = provider.subscribe((ev) => {
-    if (ev.kind === 'request.opened' || ev.kind === 'request.closed' || ev.kind === 'command.settled') {
+    if (
+      ev.kind === 'request.opened' ||
+      ev.kind === 'request.closed' ||
+      ev.kind === 'command.settled' ||
+      ev.kind === 'turn.completed'
+    ) {
       void fetch(callbackUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
@@ -335,6 +363,21 @@ export function apply(ctx) {
       }).catch(() => undefined)
     }
   })
+
+  const waitForSettled = (requestId, timeoutMs = 30_000) =>
+    new Promise((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => {
+        off()
+        rejectWait(new Error('timed out waiting for command.settled ' + requestId))
+      }, timeoutMs)
+      const off = provider.subscribe((ev) => {
+        if (ev.kind === 'command.settled' && ev.requestId === requestId) {
+          clearTimeout(timer)
+          off()
+          resolveWait(ev)
+        }
+      })
+    })
 
   const server = createServer(async (req, res) => {
     if (req.headers.authorization !== 'Bearer ' + token) {
@@ -347,12 +390,16 @@ export function apply(ctx) {
         const receipt = await provider.execute(sessionRef, {
           kind: 'send',
           requestId: body.requestId,
-          text: body.text,
+          content: body.content,
         })
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, receipt }))
+        const status = receipt.status === 'rejected' ? 409 : 200
+        res.writeHead(status, { 'content-type': 'application/json' }).end(
+          JSON.stringify({ ok: receipt.status !== 'rejected', receipt }),
+        )
         return
       }
       if (req.url === '/resolve' && req.method === 'POST') {
+        const settledPromise = waitForSettled(body.requestId)
         const receipt = await provider.execute(sessionRef, {
           kind: 'resolveRequest',
           requestId: body.requestId,
@@ -361,12 +408,40 @@ export function apply(ctx) {
           generation: body.generation,
           decision: body.decision,
         })
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, receipt, executed }))
+        if (receipt.status === 'rejected') {
+          settledPromise.catch(() => undefined)
+          res.writeHead(409, { 'content-type': 'application/json' }).end(
+            JSON.stringify({ ok: false, state: 'rejected', receipt, error: receipt.error }),
+          )
+          return
+        }
+        if (receipt.status === 'in-doubt') {
+          settledPromise.catch(() => undefined)
+          res.writeHead(200, { 'content-type': 'application/json' }).end(
+            JSON.stringify({ ok: true, state: 'in-doubt', receipt, executed }),
+          )
+          return
+        }
+        const settled = await settledPromise
+        if (settled.outcome === 'failed') {
+          res.writeHead(409, { 'content-type': 'application/json' }).end(
+            JSON.stringify({ ok: false, state: 'failed', receipt, error: settled.error }),
+          )
+          return
+        }
+        const state = settled.outcome === 'completed' ? 'completed' : 'in-doubt'
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({ ok: true, state, receipt, executed }),
+        )
         return
       }
       if (req.url === '/snapshot' && req.method === 'GET') {
         const snap = await provider.snapshot(sessionRef)
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, snapshot: snap, executed }))
+        const observedModelId =
+          typeof snap?.model === 'string' && snap.model.trim().length > 0 ? snap.model.trim() : null
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({ ok: true, snapshot: snap, observedModelId, executed }),
+        )
         return
       }
       res.writeHead(404).end()
@@ -379,21 +454,25 @@ export function apply(ctx) {
 
   void (async () => {
     try {
-      const created = await provider.createSession({ requestId: 'e04-dsh-create', title: 'e04-real-dsh' })
-      sessionRef = created.sessionRef
-      const models = await ctx.llm.listModels()
-      const modelId = models[0]?.id ?? 'deepseek-chat'
+      const createReceipt = await provider.create({ requestId: 'e04-dsh-create', title: 'e04-real-dsh' })
+      if (createReceipt.status !== 'accepted' || !createReceipt.data?.sessionRef) {
+        throw new Error('DSH provider.create failed: ' + JSON.stringify(createReceipt))
+      }
+      sessionRef = createReceipt.data.sessionRef
+      const snap = await provider.snapshot(sessionRef)
+      const observedModelId =
+        typeof snap?.model === 'string' && snap.model.trim().length > 0 ? snap.model.trim() : null
       await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
       const addr = server.address()
       writeFileSync(
         readyFile,
-        JSON.stringify({ ok: true, port: addr.port, sessionRef, modelId }),
+        JSON.stringify({ ok: true, port: addr.port, sessionRef, observedModelId }),
         'utf8',
       )
     } catch (err) {
       writeFileSync(
         readyFile,
-        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+        JSON.stringify({ ok: false, error: err instanceof Error ? err.message : JSON.stringify(err) }),
         'utf8',
       )
     }

@@ -1,21 +1,63 @@
 /**
- * Tests for the `mode=real` variant of composed E04 (`e04-composed-real.ts`, `R05 E04`, D309, #215).
+ * Offline & live-gated tests for the `mode=real` variant of composed E04
+ * (`e04-composed-real.ts`, `R05 E04`, D309, #215).
  *
- * Covers:
- * 1. Fail-closed `NOT_VERIFIED` preflight when D309 test homes are absent (zero subprocesses,
- *    valid `artifacts/evidence/E04` manifest validated via `tools/evidence-index`).
- * 2. Fail-closed `NOT_VERIFIED` when ambient Claude override vars (`ANTHROPIC_API_KEY`) are set.
- * 3. Disposable Codex home cloning (`0700` dir, `0600` files, symlink refusal, cleanup on dispose,
- *    never pointing `CODEX_HOME` at the designated source directory).
- * 4. Live-gated `runRealComposedE04({ env: process.env })`: fails closed cleanly with
- *    `NOT_VERIFIED` in CI / credential-free environments and drives real Codex, DSH, and Claude
- *    providers when all three D309 test homes are explicitly supplied.
+ * Offline controls verify every failure & wiring seam without invoking live models:
+ * 1. Fail-closed `NOT_VERIFIED` preflight with empty env & ambient Claude override refusal.
+ * 2. Disposable Codex clone (`0700`/`0600`, equal-or-inside refusal, symlink refusal, cleanup).
+ * 3. Mid-setup throw cleanup: disposable Codex & Claude clones deleted and `CLAUDE_CONFIG_DIR` restored.
+ * 4. Generated DSH live approval plugin verified offline against real `createDshRuntimeProvider`
+ *    (`provider.create()`, `content`, rejected `/resolve` -> 409, settled completed -> 200).
+ * 5. Claude `providerInstanceId: CLAUDE_PID` bridge wiring (matching opens Decision, foreign ignored).
+ * 6. `resolveWithCorrelatedSettlement` + `assertStrictBridgeApplied` controls (rejected, in-doubt,
+ *    disconnect/timeout, and correlated completed).
+ * 7. `driveNestedConductorEscalation` controls (disabled conductor fails; wrong human address fails).
+ * 8. Live-gated `runRealComposedE04({ env: process.env })` (fails closed `NOT_VERIFIED` without D309 homes).
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runRealComposedE04 } from './e04-composed-real.js'
-import { cloneCodexAuthToDisposableDir, preflightE04RealHomes } from './e04-composed-real-support.js'
+import {
+  asRequestId,
+  conductableError,
+  nowIsoTimestamp,
+  ok,
+} from '../../../packages/api-v1/src/common/index.js'
+import type { DecisionId } from '../../../packages/api-v1/src/coordination/index.js'
+import type { ParticipantId, ScopeId } from '../../../packages/api-v1/src/organization/index.js'
+import {
+  asNativeSessionId,
+  asProviderInstanceId,
+  makeSessionRef,
+  type RuntimeEventV1,
+  type RuntimeProviderV1,
+} from '../../../packages/api-v1/src/session/index.js'
+
+type ProviderExecuteReceipt = Awaited<ReturnType<RuntimeProviderV1['execute']>>
+import { createClaudeDecisionBridge } from '../../../packages/provider-claude/src/index.js'
+import { CLAUDE_PID, runRealComposedE04 } from './e04-composed-real.js'
+import {
+  assertStrictBridgeApplied,
+  createFakeChannelTransport,
+  driveNestedConductorEscalation,
+  parseHumanChannelDelivery,
+  resolveWithCorrelatedSettlement,
+} from './e04-composed-real-escalation.js'
+import {
+  cloneCodexAuthToDisposableDir,
+  preflightE04RealHomes,
+  writeDshLiveApprovalPlugin,
+} from './e04-composed-real-support.js'
 
 const ROOT = resolve(import.meta.dirname, '../../..')
 const TMP_ROOT = join(ROOT, 'artifacts', 'tmp')
@@ -30,7 +72,7 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     }
   })
 
-  it('fails closed NOT_VERIFIED with zero subprocesses when D309 test homes are absent', async () => {
+  it('fails closed NOT_VERIFIED with zero subprocesses when D309 test homes are absent or ambient overrides exist', async () => {
     mkdirSync(TMP_ROOT, { recursive: true })
     const evidenceRoot = mkdtempSync(join(TMP_ROOT, 'e04-real-ev-'))
     scratchDirs.push(evidenceRoot)
@@ -59,17 +101,13 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
       relPath: `artifacts/evidence/E04/${runId}/manifest.json`,
     })
     expect(checked.violations).toEqual([])
-  })
 
-  it('fails closed NOT_VERIFIED when ambient Claude override env vars are set', () => {
     const pre = preflightE04RealHomes({ ANTHROPIC_API_KEY: 'ambient-override-forbidden' })
     expect(pre.ok).toBe(false)
-    if (!pre.ok) {
-      expect(pre.reasons.some((r) => r.includes('ANTHROPIC_API_KEY'))).toBe(true)
-    }
+    if (!pre.ok) expect(pre.reasons.some((r) => r.includes('ANTHROPIC_API_KEY'))).toBe(true)
   })
 
-  it('clones Codex auth into a 0700 disposable dir with 0600 files, rejects symlinks, and cleans up', () => {
+  it('clones Codex auth into 0700/0600 disposable dir, rejects equal-or-inside and symlinks, and cleans up on throw', async () => {
     mkdirSync(TMP_ROOT, { recursive: true })
     const parent = mkdtempSync(join(TMP_ROOT, 'e04-codex-clone-test-'))
     scratchDirs.push(parent)
@@ -77,6 +115,12 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     mkdirSync(src, { recursive: true })
     writeFileSync(join(src, 'auth.json'), '{"tokens":{}}\n', 'utf8')
     writeFileSync(join(src, 'config.toml'), 'model = "gpt-5.4"\n', 'utf8')
+
+    // Equal-or-inside parent directory refused.
+    expect(() => cloneCodexAuthToDisposableDir(src, src, {})).toThrow(/equal or be inside/i)
+    const insideDir = join(src, 'nested')
+    mkdirSync(insideDir, { recursive: true })
+    expect(() => cloneCodexAuthToDisposableDir(src, insideDir, {})).toThrow(/equal or be inside/i)
 
     const cloned = cloneCodexAuthToDisposableDir(src, parent, {})
     try {
@@ -97,12 +141,340 @@ describe('Real-mode composed E04 (Codex + DSH + Claude, D309 disposable homes, R
     writeFileSync(outside, '{}', 'utf8')
     symlinkSync(outside, join(symSrc, 'auth.json'))
     expect(() => cloneCodexAuthToDisposableDir(symSrc, parent, {})).toThrow(/symlink/i)
+
+    // Mid-setup throw cleanup: both disposable clones deleted & CLAUDE_CONFIG_DIR restored.
+    const fakeClaudeSrc = join(parent, 'source-claude')
+    mkdirSync(fakeClaudeSrc, { recursive: true })
+    writeFileSync(join(fakeClaudeSrc, 'settings.json'), '{"apiKeyHelper":"echo synthetic"}\n', 'utf8')
+    const fakeDshSrc = join(parent, 'source-dsh')
+    mkdirSync(fakeDshSrc, { recursive: true })
+    writeFileSync(join(fakeDshSrc, '.credentials.yaml'), 'deepseek:\n  token: t\n', 'utf8')
+
+    const prevClaudeDir = process.env['CLAUDE_CONFIG_DIR']
+    let observedCodexClone = ''
+    let observedClaudeClone = ''
+    await expect(
+      runRealComposedE04({
+        env: {},
+        preflightOverride: {
+          ok: true,
+          dshHome: fakeDshSrc,
+          codexHome: src,
+          claudeHome: fakeClaudeSrc,
+          dshCliPath: undefined,
+          versions: { dsh: '0.4.1-alpha.1', codex: '0.180.0', claude: '2.1.114' },
+        },
+        onAfterClones: ({ codexCloneDir, claudeCloneDir }) => {
+          observedCodexClone = codexCloneDir
+          observedClaudeClone = claudeCloneDir
+          throw new Error('injected mid-setup failure')
+        },
+      }),
+    ).rejects.toThrow('injected mid-setup failure')
+    expect(observedCodexClone).not.toBe('')
+    expect(observedClaudeClone).not.toBe('')
+    expect(existsSync(observedCodexClone)).toBe(false)
+    expect(existsSync(observedClaudeClone)).toBe(false)
+    expect(process.env['CLAUDE_CONFIG_DIR']).toBe(prevClaudeDir)
+  })
+
+  it('generated DSH driver uses provider.create() + content and propagates rejected /resolve', async () => {
+    mkdirSync(TMP_ROOT, { recursive: true })
+    const dir = mkdtempSync(join(TMP_ROOT, 'e04-dsh-plugin-test-'))
+    scratchDirs.push(dir)
+    const pluginPath = join(dir, 'driver.mjs')
+    const readyFile = join(dir, 'ready.json')
+    writeDshLiveApprovalPlugin(pluginPath)
+
+    const mod = (await import(pathToFileURL(pluginPath).href)) as {
+      apply(ctx: unknown): void
+    }
+    const prevReady = process.env['E04_DSH_READY_FILE']
+    const prevTok = process.env['E04_DSH_TOKEN']
+    const prevUrl = process.env['E04_DSH_CALLBACK_URL']
+    process.env['E04_DSH_READY_FILE'] = readyFile
+    process.env['E04_DSH_TOKEN'] = 'test-tok'
+    process.env['E04_DSH_CALLBACK_URL'] = 'http://127.0.0.1:1/noop'
+
+    let disposer: (() => void) | undefined
+    const followups: string[] = []
+    try {
+      const liveAgent = {
+        id: 'dsh-native-1',
+        sessionId: 'dsh-native-1',
+        agentId: 'default',
+        model: 'deepseek-reasoner',
+        status: 'idle',
+        session: { id: 'dsh-native-1', events: [] },
+        followup: async (text: string) => {
+          followups.push(text)
+        },
+        whenIdle: async () => undefined,
+        on: () => () => undefined,
+        onEvent: () => () => undefined,
+        subscribe: () => () => undefined,
+        messages: [],
+        dispose: () => undefined,
+      }
+      const fakeCtx = {
+        tools: { register: () => undefined },
+        agents: {
+          create: async () => ({ agent: liveAgent, dispose: () => undefined }),
+          resume: async () => ({ agent: liveAgent, dispose: () => undefined }),
+          get: (id: string) => (id === 'dsh-native-1' ? liveAgent : undefined),
+          list: () => [liveAgent],
+          on: () => () => undefined,
+        },
+        llm: { listModels: async () => [] },
+        approval: {
+          onRequest: () => () => undefined,
+          addMiddleware: () => () => undefined,
+        },
+        sessionPersistence: {
+          list: async () => [],
+          load: async () => undefined,
+          stat: async () => undefined,
+        },
+        sessions: {
+          get: () => undefined,
+          list: () => [],
+          on: () => () => undefined,
+        },
+        parallel: async () => [],
+        on: (ev: string, fn: () => void) => {
+          if (ev === 'dispose') disposer = fn
+          return () => undefined
+        },
+      }
+      mod.apply(fakeCtx)
+      const deadline = Date.now() + 5_000
+      while (!existsSync(readyFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const ready = JSON.parse(readFileSync(readyFile, 'utf8')) as {
+        ok: boolean
+        port: number
+        sessionRef?: { nativeId: string }
+        error?: string
+      }
+      expect(ready.ok, `DSH driver boot error: ${ready.error ?? ''}`).toBe(true)
+      expect(ready.sessionRef?.nativeId).toBe('dsh-native-1')
+
+      // /send with `content` succeeds; /resolve with unknown nativeRequestId returns HTTP 409 (rejected).
+      const sendRes = await fetch(`http://127.0.0.1:${ready.port}/send`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test-tok' },
+        body: JSON.stringify({ requestId: 'req-send-1', content: 'hello-dsh' }),
+      })
+      expect(sendRes.status).toBe(200)
+      const resolveRes = await fetch(`http://127.0.0.1:${ready.port}/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test-tok' },
+        body: JSON.stringify({
+          requestId: 'req-res-unknown',
+          nativeRequestId: 'nr-does-not-exist',
+          actionDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+          generation: 1,
+          decision: { action: 'approve' },
+        }),
+      })
+      expect(resolveRes.status).toBe(409)
+    } finally {
+      disposer?.()
+      if (prevReady === undefined) delete process.env['E04_DSH_READY_FILE']
+      else process.env['E04_DSH_READY_FILE'] = prevReady
+      if (prevTok === undefined) delete process.env['E04_DSH_TOKEN']
+      else process.env['E04_DSH_TOKEN'] = prevTok
+      if (prevUrl === undefined) delete process.env['E04_DSH_CALLBACK_URL']
+      else process.env['E04_DSH_CALLBACK_URL'] = prevUrl
+    }
+  })
+
+  it('controls: Claude CLAUDE_PID bridge filtering, correlated settlement (rejected/in-doubt/completed), and wake-driven escalation', async () => {
+    // 1. Claude bridge accepts CLAUDE_PID and ignores foreign claude:local.
+    const listeners = new Set<(ev: RuntimeEventV1) => void>()
+    const opened: string[] = []
+    const bridge = createClaudeDecisionBridge({
+      providerInstanceId: CLAUDE_PID,
+      scopeId: 's_ctrl' as ScopeId,
+      coordination: {
+        command: async (_name, input) => {
+          opened.push((input as { nativeRequestId: string }).nativeRequestId)
+          return ok({ decision: { id: 'dec_1' } }) as never
+        },
+        query: async () => ok({ items: [] }) as never,
+        subscribeDecisions: () => () => undefined,
+      },
+      session: {
+        subscribe: (fn) => {
+          listeners.add(fn)
+          return () => { listeners.delete(fn) }
+        },
+      },
+      resolveApproverApplyPort: () => ok({ resolveRequest: async () => ok({ state: 'completed' }) }),
+      defaultExpiresAt: () => nowIsoTimestamp(),
+    })
+    const foreignRef = makeSessionRef(asProviderInstanceId('claude:local'), asNativeSessionId('s1'))
+    const matchRef = makeSessionRef(CLAUDE_PID, asNativeSessionId('s2'))
+    for (const fn of listeners) {
+      fn({
+        kind: 'request.opened',
+        providerInstanceId: foreignRef.providerInstanceId,
+        sessionRef: foreignRef,
+        generation: 1,
+        sequence: 1,
+        occurredAt: nowIsoTimestamp(),
+        source: 'native-event',
+        confidence: 'authoritative',
+        request: {
+          nativeRequestId: 'nr-foreign',
+          sessionRef: foreignRef,
+          kind: 'approval',
+          status: 'pending',
+          summary: 'foreign approval',
+          createdAt: nowIsoTimestamp(),
+          actionDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+          generation: 1,
+        },
+      })
+      fn({
+        kind: 'request.opened',
+        providerInstanceId: matchRef.providerInstanceId,
+        sessionRef: matchRef,
+        generation: 1,
+        sequence: 2,
+        occurredAt: nowIsoTimestamp(),
+        source: 'native-event',
+        confidence: 'authoritative',
+        request: {
+          nativeRequestId: 'nr-matching',
+          sessionRef: matchRef,
+          kind: 'approval',
+          status: 'pending',
+          summary: 'matching approval',
+          createdAt: nowIsoTimestamp(),
+          actionDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000002',
+          generation: 1,
+        },
+      })
+    }
+    await new Promise((r) => setTimeout(r, 20))
+    expect(opened).toEqual(['nr-matching'])
+    bridge.dispose()
+
+    // 2. Correlated settlement controls: rejected -> fail; in-doubt -> in-doubt (refused by assertStrictBridgeApplied);
+    //    timeout/disconnect -> in-doubt; accepted + settled completed -> completed.
+    const baseInput = {
+      sessionRef: matchRef,
+      requestId: asRequestId('req-settle-1'),
+      nativeRequestId: 'nr-1',
+      actionDigest: 'sha256:1',
+      generation: 1,
+      decision: { action: 'approve' as const },
+    }
+    const rejRes = await resolveWithCorrelatedSettlement(
+      {
+        subscribe: () => () => undefined,
+        execute: async () => ({
+          requestId: baseInput.requestId,
+          status: 'rejected',
+          error: conductableError('CONFLICT', 'stale'),
+        }) as unknown as ProviderExecuteReceipt,
+      },
+      baseInput,
+    )
+    expect(rejRes.ok).toBe(false)
+
+    const inDoubtRes = await resolveWithCorrelatedSettlement(
+      {
+        subscribe: () => () => undefined,
+        execute: async () => ({ requestId: baseInput.requestId, status: 'in-doubt' }) as unknown as ProviderExecuteReceipt,
+      },
+      baseInput,
+    )
+    expect(inDoubtRes.ok && inDoubtRes.value.state).toBe('in-doubt')
+    expect(() => assertStrictBridgeApplied(ok({ kind: 'in-doubt' }), 'in-doubt check')).toThrow(/did not settle as applied/)
+
+    const disconnectRes = await resolveWithCorrelatedSettlement(
+      {
+        subscribe: () => () => undefined,
+        execute: async () => ({ requestId: baseInput.requestId, status: 'accepted' }) as unknown as ProviderExecuteReceipt,
+      },
+      baseInput,
+      40,
+    )
+    expect(disconnectRes.ok && disconnectRes.value.state).toBe('in-doubt')
+
+    const settleSubs = new Set<(ev: RuntimeEventV1) => void>()
+    const okRes = await resolveWithCorrelatedSettlement(
+      {
+        subscribe: (fn) => {
+          settleSubs.add(fn)
+          return () => { settleSubs.delete(fn) }
+        },
+        execute: async () => {
+          queueMicrotask(() => {
+            for (const fn of settleSubs) {
+              fn({
+                kind: 'command.settled',
+                providerInstanceId: CLAUDE_PID,
+                sessionRef: matchRef,
+                generation: 1,
+                sequence: 3,
+                occurredAt: nowIsoTimestamp(),
+                source: 'native-event',
+                confidence: 'authoritative',
+                requestId: baseInput.requestId,
+                outcome: 'completed',
+              })
+            }
+          })
+          return { requestId: baseInput.requestId, status: 'accepted' } as unknown as ProviderExecuteReceipt
+        },
+      },
+      baseInput,
+    )
+    expect(okRes.ok && okRes.value.state).toBe('completed')
+
+    // 3. Disabled conductor (empty inbox) and wrong-address human delivery both fail closed.
+    const fakeTg = createFakeChannelTransport('telegram')
+    await expect(
+      driveNestedConductorEscalation({
+        decisionId: 'dec_missing_wake' as DecisionId,
+        scopeId: 's_ctrl' as ScopeId,
+        requestPrefix: 'ctrl',
+        conductor: { whenIdle: async () => undefined } as never,
+        leadBound: { messaging: { query: async () => ok({ items: [] }) } } as never,
+        dirBound: { messaging: { query: async () => ok({ items: [] }) } } as never,
+        leadCoord: {} as never,
+        dirCoord: {} as never,
+        expectedHuman: 'p_human_sec' as ParticipantId,
+        expectedAccountId: '200001',
+        channel: fakeTg,
+      }),
+    ).rejects.toThrow(/Missing conductor inbox wake/)
+
+    expect(() =>
+      parseHumanChannelDelivery(
+        {
+          address: { providerId: 'telegram', accountId: '999999' },
+          outbound: { wake: true, members: [] },
+        } as never,
+        {
+          accountId: '200001',
+          to: 'p_human_sec' as ParticipantId,
+          decisionId: 'dec_1' as DecisionId,
+          stage: 2,
+          revision: 2,
+        },
+      ),
+    ).toThrow(/Unexpected human channel address/)
   })
 
   it('writes artifacts/evidence/E04 cleanly (NOT_VERIFIED when D309 test homes are absent)', async () => {
-    // Strip D309 homes if not all three are explicitly provided; never invokes live models without all three.
     const result = await runRealComposedE04({ env: process.env })
-    expect(['PASS', 'NOT_VERIFIED']).toContain(result.status)
+    expect(result.status).toBe('NOT_VERIFIED')
+    expect(result.releaseGateEligible).toBe(false)
     expect(existsSync(result.written.manifestPath)).toBe(true)
   }, 300_000)
 })

@@ -6,9 +6,12 @@
  * transports, using strictly disposable clones of the D309 test homes (`CONDUCTABLE_TEST_DSH_HOME`,
  * `CONDUCTABLE_TEST_CODEX_HOME`, `CONDUCTABLE_TEST_CLAUDE_HOME`).
  *
- * Fails closed with `status: 'NOT_VERIFIED'` and zero subprocess launches when any designated test
- * home is absent or lacks auth credentials. Emits `artifacts/evidence/E04/` manifests with
- * per-criterion observations aligned with `tools/ic-build/w2.mjs`.
+ * Evidence honesty:
+ * - Fails closed `NOT_VERIFIED` with zero subprocesses when credentials are absent.
+ * - Even when all three real providers and security controls pass, overall `E04` stays
+ *   `status: 'NOT_VERIFIED'` (`releaseGateEligible: false`) while channel transports are faked;
+ *   individual real-provider & security criteria are recorded as `'PASS'` under `actual.subCriteria`,
+ *   and any failure forces overall `status: 'FAIL'`.
  */
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -33,12 +36,7 @@ import {
   type CoordinationClientV1,
   type DecisionId,
 } from '../../../packages/api-v1/src/coordination/index.js'
-import type {
-  EndpointAddressV1,
-  EndpointTransportV1,
-  OutboundDeliveryV1,
-  WakeupPolicyId,
-} from '../../../packages/api-v1/src/messaging/index.js'
+import type { WakeupPolicyId } from '../../../packages/api-v1/src/messaging/index.js'
 import type {
   BindingId,
   EndpointRef,
@@ -48,12 +46,12 @@ import type {
 import {
   asNativeSessionId,
   asProviderInstanceId,
+  createResolvedToolAttachment,
   makeSessionRef,
   type CapabilityProfileRef,
   type RuntimeEventV1,
   type SessionRef,
   type ToolsetRef,
-  createResolvedToolAttachment,
 } from '../../../packages/api-v1/src/session/index.js'
 import { createConductorRuntime } from '../../../packages/conductor/src/index.js'
 import {
@@ -105,10 +103,19 @@ import {
 } from '../../probes/support/index.js'
 import { writeHostRestartPatch } from '../support/index.js'
 import {
+  assertStrictBridgeApplied,
+  createFakeChannelTransport,
+  driveNestedConductorEscalation,
+  resolveWithCorrelatedSettlement,
+  verifyPlainTextApprovalBlocked,
+} from './e04-composed-real-escalation.js'
+import {
   cloneCodexAuthToDisposableDir,
   preflightE04RealHomes,
   prepareDisposableDshHome,
   writeDshLiveApprovalPlugin,
+  type DisposableCodexHome,
+  type E04RealPreflightResult,
 } from './e04-composed-real-support.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -120,12 +127,14 @@ const REAL_COMMAND =
 
 const SCOPE = 's_e04_real' as ScopeId
 const INGRESS = 'e04-real:ingress' as IngressId
-const DSH_COND_PID = asProviderInstanceId('provider-dsh:local')
-const CODEX_PID = asProviderInstanceId('codex:e04-real')
-const DSH_PID = asProviderInstanceId('dsh:e04-real')
-const CLAUDE_PID = asProviderInstanceId('claude:e04-real')
+export const DSH_COND_PID = asProviderInstanceId('provider-dsh:local')
+export const CODEX_PID = asProviderInstanceId('codex:e04-real')
+export const DSH_PID = asProviderInstanceId('dsh:e04-real')
+export const CLAUDE_PID = asProviderInstanceId('claude:e04-real')
 const SEC_EP = 'telegram:100001:200001' as EndpointRef
 const FIN_EP = 'discord:300001:400001' as EndpointRef
+const SEC_ACCOUNT_ID = '200001'
+const FIN_ACCOUNT_ID = '400001'
 
 /** Options for `runRealComposedE04`. */
 export interface RunRealComposedE04Options {
@@ -135,62 +144,23 @@ export interface RunRealComposedE04Options {
   readonly evidenceRoot?: string
   /** Optional Claude model override (defaults to `claude-haiku-4-5-20251001`). */
   readonly claudeModel?: string
+  /** Optional test-only preflight override (used by offline cleanup-on-throw controls). */
+  readonly preflightOverride?: E04RealPreflightResult
+  /** Optional test-only hook invoked right after disposable clones + env isolation (for throw cleanup tests). */
+  readonly onAfterClones?: (ctx: { readonly codexCloneDir: string; readonly claudeCloneDir: string }) => void
 }
 
 /** Structured result returned by `runRealComposedE04`. */
 export interface RunRealComposedE04Result {
-  readonly status: 'PASS' | 'FAIL' | 'NOT_VERIFIED'
+  readonly status: 'FAIL' | 'NOT_VERIFIED'
   readonly releaseGateEligible: boolean
   readonly manifest: ProbeEvidenceManifest
   readonly written: WrittenProbeEvidence
 }
 
-interface FakeDelivery {
-  readonly address: EndpointAddressV1
-  readonly outbound: OutboundDeliveryV1
-}
-
 function unwrapOk<T>(res: ResultV1<T>, label: string): T {
   if (!res.ok) throw new Error(`${label} failed: ${res.error.code} ${res.error.message}`)
   return res.value
-}
-
-function createFakeTransport(id: 'telegram' | 'discord') {
-  const deliveries: FakeDelivery[] = []
-  const waiters: Array<{
-    predicate: (d: FakeDelivery) => boolean
-    resolve: (d: FakeDelivery) => void
-  }> = []
-  const transport: EndpointTransportV1 = {
-    id,
-    async deliver(address, outbound) {
-      const entry = { address, outbound }
-      deliveries.push(entry)
-      for (let i = waiters.length - 1; i >= 0; i -= 1) {
-        const w = waiters[i]
-        if (w && w.predicate(entry)) {
-          waiters.splice(i, 1)
-          w.resolve(entry)
-        }
-      }
-      return outbound.members.map((m) => ({ deliveryId: m.deliveryId, receipt: { kind: 'delivered' as const } }))
-    },
-  }
-  const waitForDelivery = (predicate: (d: FakeDelivery) => boolean, timeoutMs = 20_000): Promise<FakeDelivery> => {
-    const existing = deliveries.find(predicate)
-    if (existing) return Promise.resolve(existing)
-    return new Promise((res, rej) => {
-      const timer = setTimeout(() => rej(new Error(`timed out waiting for ${id} delivery`)), timeoutMs)
-      waiters.push({
-        predicate,
-        resolve: (val) => {
-          clearTimeout(timer)
-          res(val)
-        },
-      })
-    })
-  }
-  return { transport, deliveries, waitForDelivery }
 }
 
 function makePrincipal(participantId: ParticipantId, bound: BoundClientV1, epoch: number): AccessPrincipalV1 {
@@ -272,43 +242,18 @@ async function waitForFileJson<T>(filePath: string, timeoutMs = 30_000): Promise
   throw new Error(`Timed out waiting for ${filePath}`)
 }
 
-function makeClaudeSessionPort(provider: ClaudeRuntimeProvider): ClaudeDecisionSessionPort {
-  return {
-    subscribe: (listener) => provider.subscribe(listener),
-    async resolveRequest(input) {
-      let settle!: (ev: Extract<RuntimeEventV1, { kind: 'command.settled' }>) => void
-      const settledPromise = new Promise<Extract<RuntimeEventV1, { kind: 'command.settled' }>>((r) => {
-        settle = r
-      })
-      const unsub = provider.subscribe((ev) => {
-        if (ev.kind === 'command.settled' && ev.requestId === input.requestId) {
-          unsub()
-          settle(ev)
-        }
-      })
-      const receipt = await provider.execute(input.sessionRef, {
-        kind: 'resolveRequest',
-        requestId: input.requestId,
-        nativeRequestId: input.nativeRequestId,
-        actionDigest: input.actionDigest,
-        generation: input.generation,
-        decision: input.decision,
-      })
-      if (receipt.status === 'rejected') {
-        unsub()
-        return fail(receipt.error ?? conductableError('CONFLICT', 'Claude rejected resolveRequest'))
-      }
-      if (receipt.status === 'in-doubt') {
-        unsub()
-        return ok({ state: 'in-doubt', receipt })
-      }
-      const settled = await settledPromise
-      if (settled.outcome === 'failed') {
-        return fail(settled.error ?? conductableError('CONFLICT', 'Claude apply failed'))
-      }
-      return ok({ state: settled.outcome === 'completed' ? 'completed' : 'in-doubt', receipt })
-    },
+async function waitForClaudeIdle(provider: ClaudeRuntimeProvider, ref: SessionRef, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if ((await provider.snapshot(ref)).activity === 'idle') return
+    await new Promise((r) => setTimeout(r, 150))
   }
+  throw new Error(`Claude session ${ref.id} did not settle to idle within ${timeoutMs}ms`)
+}
+
+function extractObservedModelId(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim().length > 0) return value.trim()
+  return null
 }
 
 /**
@@ -326,7 +271,7 @@ export async function runRealComposedE04(
     trace.push({ ts: nowIsoTimestamp(), event, ...data })
   }
 
-  const preflight = preflightE04RealHomes(sourceEnv)
+  const preflight = options.preflightOverride ?? preflightE04RealHomes(sourceEnv)
   if (!preflight.ok) {
     pushTrace('e04-real/preflight-not-verified', { reasons: preflight.reasons })
     logs.push(`[E04-real] NOT_VERIFIED: ${preflight.reasons.join('; ')}`)
@@ -368,25 +313,36 @@ export async function runRealComposedE04(
     return { status: 'NOT_VERIFIED', releaseGateEligible: false, manifest: written.manifest, written }
   }
 
-  mkdirSync(TMP_ROOT, { recursive: true })
-  const scratchDir = mkdtempSync(join(TMP_ROOT, 'e04-composed-real-'))
-  const clonedCodex = cloneCodexAuthToDisposableDir(preflight.codexHome, scratchDir, sourceEnv)
-  const clonedClaude = cloneClaudeAuthToDisposableConfigDir(preflight.claudeHome, scratchDir, sourceEnv)
-  const dshHost = await prepareDisposableDshHome(preflight.dshHome)
-  const restoreClaudeEnv = applyIsolatedClaudeProcessEnv(clonedClaude.configDir)
-
-  const orgDb = openOrganizationDb(join(scratchDir, 'org.sqlite'))
-  const msgDb = openMessagingDb(join(scratchDir, 'msg.sqlite'))
-  const taskDb = openCoordinationDb(join(scratchDir, 'tasks.sqlite'))
-  const decRepo = new SqliteDecisionRepository({ dbPath: join(scratchDir, 'decisions.sqlite') })
-
+  // Acquire EVERY disposable resource inside try so mid-setup failures release every clone & env mutation.
+  let scratchDir: string | null = null
+  let clonedCodex: DisposableCodexHome | null = null
+  let clonedClaude: { readonly configDir: string; dispose(): void } | null = null
+  let dshHost: Awaited<ReturnType<typeof prepareDisposableDshHome>> | null = null
+  let restoreClaudeEnv: (() => void) | null = null
+  let orgDb: ReturnType<typeof openOrganizationDb> | null = null
+  let msgDb: ReturnType<typeof openMessagingDb> | null = null
+  let taskDb: ReturnType<typeof openCoordinationDb> | null = null
+  let decRepo: SqliteDecisionRepository | null = null
   let broker: P0AProbeBroker | null = null
   let codexProvider: ReturnType<typeof createIsolatedCodexProvider>['provider'] | null = null
   let claudeProvider: ClaudeRuntimeProvider | null = null
-  let dshBoot: Awaited<ReturnType<typeof dshHost.boot>> | null = null
+  let dshBoot: Awaited<ReturnType<Awaited<ReturnType<typeof prepareDisposableDshHome>>['boot']>> | null = null
   let dshCallbackServer: ReturnType<typeof createServer> | null = null
 
   try {
+    mkdirSync(TMP_ROOT, { recursive: true })
+    scratchDir = mkdtempSync(join(TMP_ROOT, 'e04-composed-real-'))
+    clonedCodex = cloneCodexAuthToDisposableDir(preflight.codexHome, scratchDir, sourceEnv)
+    clonedClaude = cloneClaudeAuthToDisposableConfigDir(preflight.claudeHome, scratchDir, sourceEnv)
+    restoreClaudeEnv = applyIsolatedClaudeProcessEnv(clonedClaude.configDir)
+    options.onAfterClones?.({ codexCloneDir: clonedCodex.homeDir, claudeCloneDir: clonedClaude.configDir })
+    dshHost = await prepareDisposableDshHome(preflight.dshHome, preflight.dshCliPath)
+
+    orgDb = openOrganizationDb(join(scratchDir, 'org.sqlite'))
+    msgDb = openMessagingDb(join(scratchDir, 'msg.sqlite'))
+    taskDb = openCoordinationDb(join(scratchDir, 'tasks.sqlite'))
+    decRepo = new SqliteDecisionRepository({ dbPath: join(scratchDir, 'decisions.sqlite') })
+
     // 1. Real Organization + Access + Messaging (fake Telegram/Discord) + Coordination + Conductor.
     const orgRepo = new OrganizationRepository(orgDb)
     orgRepo.ensureDefaultPersonalOrg()
@@ -515,8 +471,8 @@ export async function runRealComposedE04(
       },
     })
     access.register('view', msgRuntime.viewProvider)
-    const tg = createFakeTransport('telegram')
-    const dc = createFakeTransport('discord')
+    const tg = createFakeChannelTransport('telegram')
+    const dc = createFakeChannelTransport('discord')
     msgRuntime.registry.register('endpoint', tg.transport)
     msgRuntime.registry.register('endpoint', dc.transport)
     msgRuntime.registry.register('wakeupPolicy', {
@@ -634,19 +590,9 @@ export async function runRealComposedE04(
     const codexSessionPort: CodexDecisionSessionPort = {
       subscribe: (listener) => codexCreated.provider.subscribe(listener),
       resolveRequest: async (input) => {
-        codexAppliedCount += 1
-        const receipt = await codexCreated.provider.execute(input.sessionRef, {
-          kind: 'resolveRequest',
-          requestId: input.requestId,
-          nativeRequestId: input.nativeRequestId,
-          actionDigest: input.actionDigest,
-          generation: input.generation,
-          decision: input.decision,
-        })
-        if (receipt.status === 'rejected') {
-          return fail(receipt.error ?? conductableError('CONFLICT', 'Codex rejected resolveRequest'))
-        }
-        return ok({ state: receipt.status === 'in-doubt' ? 'in-doubt' : 'completed', receipt })
+        const settled = await resolveWithCorrelatedSettlement(codexCreated.provider, input)
+        if (settled.ok && settled.value.state === 'completed') codexAppliedCount += 1
+        return settled
       },
     }
     const codexBridge = createCodexDecisionBridge({
@@ -696,47 +642,37 @@ export async function runRealComposedE04(
       content: 'Call the MCP tool conductable_send with to="p_director" and text="e04-real-codex-ping".',
     })
     const codexDecId = await codexDecisionPromise
-    await conductor.whenIdle()
-    unwrapOk(
-      await leadCoord.command('escalateDecision', {
-        requestId: asRequestId('e04-real-codex-esc1'),
-        decisionId: codexDecId,
-        revision: asRevision(0),
-        reason: 'escalate codex security to director',
-      }),
-      'codex esc1',
-    )
-    await conductor.whenIdle()
-    unwrapOk(
-      await dirCoord.command('escalateDecision', {
-        requestId: asRequestId('e04-real-codex-esc2'),
-        decisionId: codexDecId,
-        revision: asRevision(1),
-        reason: 'escalate codex security to human',
-      }),
-      'codex esc2',
-    )
-    await tg.waitForDelivery((d) => d.outbound.members.some((m) => m.message.content[0]?.kind === 'text' && m.message.content[0].text.includes(codexDecId)))
-    const codexDecBefore = unwrapOk(await workerCoord.query('getDecision', { decisionId: codexDecId }), 'get codex dec')
-
-    // Negative Control 1: Plain-text message "APPROVE <id>" does NOT approve Decision.
-    await secBound1.messaging.command('send', {
-      requestId: asRequestId('e04-real-plaintext'),
-      to: 'p_director' as ParticipantId,
+    const codexHumanTuple = await driveNestedConductorEscalation({
+      decisionId: codexDecId,
       scopeId: SCOPE,
-      kind: 'direct',
-      delivery: 'inbox',
-      content: [{ kind: 'text', text: `APPROVE ${codexDecId}` }],
+      requestPrefix: 'e04-real-codex',
+      conductor,
+      leadBound,
+      dirBound,
+      leadCoord,
+      dirCoord,
+      expectedHuman: 'p_human_sec' as ParticipantId,
+      expectedAccountId: SEC_ACCOUNT_ID,
+      channel: tg,
     })
-    const afterPlain = unwrapOk(await workerCoord.query('getDecision', { decisionId: codexDecId }), 'after plain')
-    plainTextBlockedApproval = afterPlain.status === 'pending' && afterPlain.revision === 2
+
+    // Negative Control 1: Plain-text "APPROVE <id>" delivered & observed in inbox, zero Decision mutation.
+    plainTextBlockedApproval = await verifyPlainTextApprovalBlocked({
+      senderBound: secBound1,
+      recipientBound: dirBound,
+      recipientId: 'p_director' as ParticipantId,
+      workerCoord,
+      scopeId: SCOPE,
+      decisionId: codexHumanTuple.decisionId,
+      getAppliedCount: () => codexAppliedCount,
+    })
 
     // Negative Control 2: Cross-domain human (p_human_fin) blocked with FORBIDDEN.
     const crossRes = await finCoord.command('respondDecision', {
       requestId: asRequestId('e04-real-cross'),
-      decisionId: codexDecId,
-      revision: asRevision(2),
-      expectedActionDigest: codexDecBefore.actionDigest,
+      decisionId: codexHumanTuple.decisionId,
+      revision: asRevision(codexHumanTuple.revision),
+      expectedActionDigest: codexHumanTuple.actionDigest,
       decision: { action: 'approve' },
     })
     crossDomainBlocked = !crossRes.ok && crossRes.error.code === 'FORBIDDEN'
@@ -744,9 +680,9 @@ export async function runRealComposedE04(
     // Negative Control 3: Imposter (p_worker) blocked with FORBIDDEN.
     const imposterRes = await workerCoord.command('respondDecision', {
       requestId: asRequestId('e04-real-imposter'),
-      decisionId: codexDecId,
-      revision: asRevision(2),
-      expectedActionDigest: codexDecBefore.actionDigest,
+      decisionId: codexHumanTuple.decisionId,
+      revision: asRevision(codexHumanTuple.revision),
+      expectedActionDigest: codexHumanTuple.actionDigest,
       decision: { action: 'approve' },
     })
     imposterBlocked = !imposterRes.ok && imposterRes.error.code === 'FORBIDDEN'
@@ -761,14 +697,14 @@ export async function runRealComposedE04(
     )
     const revRes = await secCoord1.command('respondDecision', {
       requestId: asRequestId('e04-real-revoked-sec1'),
-      decisionId: codexDecId,
-      revision: asRevision(2),
-      expectedActionDigest: codexDecBefore.actionDigest,
+      decisionId: codexHumanTuple.decisionId,
+      revision: asRevision(codexHumanTuple.revision),
+      expectedActionDigest: codexHumanTuple.actionDigest,
       decision: { action: 'approve' },
     })
     revokedEndpointBlocked = !revRes.ok && revRes.error.code === 'FORBIDDEN' && codexAppliedCount === 0
 
-    // Rebind p_human_sec epoch 2 and approve Codex Decision cleanly.
+    // Rebind p_human_sec epoch 2 and approve Codex Decision using the delivered tuple.
     const bSec2 = unwrapOk(
       await owner.organization.command('bindEndpoint', {
         requestId: asRequestId('bind-sec2'),
@@ -784,16 +720,18 @@ export async function runRealComposedE04(
     const codexApproved = unwrapOk(
       await secCoord2.command('respondDecision', {
         requestId: asRequestId('e04-real-codex-approve'),
-        decisionId: codexDecId,
-        revision: asRevision(2),
-        expectedActionDigest: codexDecBefore.actionDigest,
+        decisionId: codexHumanTuple.decisionId,
+        revision: asRevision(codexHumanTuple.revision),
+        expectedActionDigest: codexHumanTuple.actionDigest,
         decision: { action: 'approve' },
       }),
       'approve codex',
     ).decision
-    unwrapOk(await codexBridge.applyDecision(codexApproved), 'apply codex')
-    models.push({ provider: 'codex', modelId: preflight.versions['codex'] ?? 'codex', kind: 'real' })
-    pushTrace('e04-real/codex-passed', { decisionId: codexDecId, codexAppliedCount })
+    assertStrictBridgeApplied(await codexBridge.applyDecision(codexApproved), 'apply codex')
+    const codexSnap = await codexCreated.provider.snapshot(codexSessRef)
+    const codexObservedModel = extractObservedModelId((codexSnap as { model?: unknown }).model)
+    if (codexObservedModel) models.push({ provider: 'codex', modelId: codexObservedModel, kind: 'real' })
+    pushTrace('e04-real/codex-passed', { decisionId: codexDecId, codexAppliedCount, codexObservedModel })
     codexBridge.dispose()
 
     // -------------------------------------------------------------------------
@@ -836,7 +774,13 @@ export async function runRealComposedE04(
         E04_DSH_CALLBACK_URL: `http://127.0.0.1:${cbPort}/event`,
       },
     })
-    const dshReady = await waitForFileJson<{ ok: boolean; port: number; sessionRef: SessionRef; modelId: string; error?: string }>(dshReadyFile, 30_000)
+    const dshReady = await waitForFileJson<{
+      ok: boolean
+      port: number
+      sessionRef: SessionRef
+      observedModelId: string | null
+      error?: string
+    }>(dshReadyFile, 30_000)
     if (!dshReady.ok) throw new Error(`DSH live driver failed: ${dshReady.error ?? 'unknown'}`)
     dshPort = dshReady.port
 
@@ -846,13 +790,23 @@ export async function runRealComposedE04(
         return () => { dshListeners.delete(listener) }
       },
       resolveRequest: async (input) => {
-        dshAppliedCount += 1
         const r = await fetch(`http://127.0.0.1:${dshPort}/resolve`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${dshToken}` },
           body: JSON.stringify(input),
         })
-        if (!r.ok) return fail(conductableError('UNAVAILABLE', `DSH resolve HTTP ${r.status}`))
+        const payload = (await r.json().catch(() => ({}))) as {
+          ok?: boolean
+          state?: string
+          error?: { code?: string; message?: string }
+        }
+        if (!r.ok || payload.ok === false) {
+          return fail(conductableError('CONFLICT', payload.error?.message ?? `DSH resolve HTTP ${r.status}`))
+        }
+        if (payload.state !== 'completed') {
+          return ok({ state: 'in-doubt' })
+        }
+        dshAppliedCount += 1
         return ok({ state: 'completed' })
       },
     }
@@ -866,50 +820,47 @@ export async function runRealComposedE04(
       resolveApproverApplyPort: () => ok({ resolveRequest: dshSessionPort.resolveRequest }),
     })
     const dshDecPromise = waitForDecisionOpened(workerCoord, dshReady.sessionRef.nativeId, 90_000)
-    await fetch(`http://127.0.0.1:${dshPort}/send`, {
+    const dshSendRes = await fetch(`http://127.0.0.1:${dshPort}/send`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${dshToken}` },
       body: JSON.stringify({
         requestId: 'e04-real-dsh-send',
-        text: 'Call tool e04_real_approval_tool with marker="e04-real-dsh-ok".',
+        content: 'Call tool e04_real_approval_tool with marker="e04-real-dsh-ok".',
       }),
     })
+    if (!dshSendRes.ok) throw new Error(`DSH /send failed with HTTP ${dshSendRes.status}`)
     const dshDecId = await dshDecPromise
-    await conductor.whenIdle()
-    unwrapOk(
-      await leadCoord.command('escalateDecision', {
-        requestId: asRequestId('e04-real-dsh-esc1'),
-        decisionId: dshDecId,
-        revision: asRevision(0),
-        reason: 'escalate dsh to director',
-      }),
-      'dsh esc1',
-    )
-    await conductor.whenIdle()
-    unwrapOk(
-      await dirCoord.command('escalateDecision', {
-        requestId: asRequestId('e04-real-dsh-esc2'),
-        decisionId: dshDecId,
-        revision: asRevision(1),
-        reason: 'escalate dsh to security human',
-      }),
-      'dsh esc2',
-    )
-    await tg.waitForDelivery((d) => d.outbound.members.some((m) => m.message.content[0]?.kind === 'text' && m.message.content[0].text.includes(dshDecId)))
-    const dshDecBefore = unwrapOk(await workerCoord.query('getDecision', { decisionId: dshDecId }), 'get dsh dec')
+    const dshHumanTuple = await driveNestedConductorEscalation({
+      decisionId: dshDecId,
+      scopeId: SCOPE,
+      requestPrefix: 'e04-real-dsh',
+      conductor,
+      leadBound,
+      dirBound,
+      leadCoord,
+      dirCoord,
+      expectedHuman: 'p_human_sec' as ParticipantId,
+      expectedAccountId: SEC_ACCOUNT_ID,
+      channel: tg,
+    })
     const dshApproved = unwrapOk(
       await secCoord2.command('respondDecision', {
         requestId: asRequestId('e04-real-dsh-approve'),
-        decisionId: dshDecId,
-        revision: asRevision(2),
-        expectedActionDigest: dshDecBefore.actionDigest,
+        decisionId: dshHumanTuple.decisionId,
+        revision: asRevision(dshHumanTuple.revision),
+        expectedActionDigest: dshHumanTuple.actionDigest,
         decision: { action: 'approve' },
       }),
       'approve dsh',
     ).decision
-    unwrapOk(await dshBridge.applyDecision(dshApproved), 'apply dsh')
-    models.push({ provider: 'dsh', modelId: dshReady.modelId, kind: 'real' })
-    pushTrace('e04-real/dsh-passed', { decisionId: dshDecId, dshAppliedCount })
+    assertStrictBridgeApplied(await dshBridge.applyDecision(dshApproved), 'apply dsh')
+    const dshSnapRes = await fetch(`http://127.0.0.1:${dshPort}/snapshot`, {
+      headers: { authorization: `Bearer ${dshToken}` },
+    })
+    const dshSnapJson = (await dshSnapRes.json().catch(() => ({}))) as { observedModelId?: string | null }
+    const dshObservedModel = extractObservedModelId(dshSnapJson.observedModelId ?? dshReady.observedModelId)
+    if (dshObservedModel) models.push({ provider: 'dsh', modelId: dshObservedModel, kind: 'real' })
+    pushTrace('e04-real/dsh-passed', { decisionId: dshDecId, dshAppliedCount, dshObservedModel })
     dshBridge.dispose()
 
     // -------------------------------------------------------------------------
@@ -919,14 +870,24 @@ export async function runRealComposedE04(
     mkdirSync(claudeWorkDir, { recursive: true })
     const claudeModel = options.claudeModel ?? DEFAULT_CLAUDE_MODEL
     const targetFile = join(claudeWorkDir, 'e04-claude-approved.txt')
+    const expectedClaudeContent = 'E04_CLAUDE_OK'
     claudeProvider = createClaudeProvider({
+      providerInstanceId: CLAUDE_PID,
       configDir: clonedClaude.configDir,
       defaultWorkspace: { rootPath: claudeWorkDir },
       model: claudeModel,
       settingSources: ['user', 'project'],
       permissionMode: 'default',
     })
-    const claudeSessionPort = makeClaudeSessionPort(claudeProvider)
+    let claudeAppliedCount = 0
+    const claudeSessionPort: ClaudeDecisionSessionPort = {
+      subscribe: (listener) => claudeProvider!.subscribe(listener),
+      resolveRequest: async (input) => {
+        const settled = await resolveWithCorrelatedSettlement(claudeProvider!, input)
+        if (settled.ok && settled.value.state === 'completed') claudeAppliedCount += 1
+        return settled
+      },
+    }
     const claudeBridge = createClaudeDecisionBridge({
       providerInstanceId: CLAUDE_PID,
       scopeId: SCOPE,
@@ -946,44 +907,45 @@ export async function runRealComposedE04(
     await claudeProvider.execute(claudeSessRef, {
       kind: 'send',
       requestId: asRequestId('e04-real-claude-send'),
-      content: `Use the Write tool to create "${targetFile}" with exact content "E04_CLAUDE_OK".`,
+      content: `Use the Write tool to create "${targetFile}" with exact content "${expectedClaudeContent}".`,
     })
     const claudeDecId = await claudeDecPromise
-    await conductor.whenIdle()
-    unwrapOk(
-      await leadCoord.command('escalateDecision', {
-        requestId: asRequestId('e04-real-claude-esc1'),
-        decisionId: claudeDecId,
-        revision: asRevision(0),
-        reason: 'escalate claude billing to director',
-      }),
-      'claude esc1',
-    )
-    await conductor.whenIdle()
-    unwrapOk(
-      await dirCoord.command('escalateDecision', {
-        requestId: asRequestId('e04-real-claude-esc2'),
-        decisionId: claudeDecId,
-        revision: asRevision(1),
-        reason: 'escalate claude billing to finance human',
-      }),
-      'claude esc2',
-    )
-    await dc.waitForDelivery((d) => d.outbound.members.some((m) => m.message.content[0]?.kind === 'text' && m.message.content[0].text.includes(claudeDecId)))
-    const claudeDecBefore = unwrapOk(await workerCoord.query('getDecision', { decisionId: claudeDecId }), 'get claude dec')
+    const claudeHumanTuple = await driveNestedConductorEscalation({
+      decisionId: claudeDecId,
+      scopeId: SCOPE,
+      requestPrefix: 'e04-real-claude',
+      conductor,
+      leadBound,
+      dirBound,
+      leadCoord,
+      dirCoord,
+      expectedHuman: 'p_human_fin' as ParticipantId,
+      expectedAccountId: FIN_ACCOUNT_ID,
+      channel: dc,
+    })
     const claudeApproved = unwrapOk(
       await finCoord.command('respondDecision', {
         requestId: asRequestId('e04-real-claude-approve'),
-        decisionId: claudeDecId,
-        revision: asRevision(2),
-        expectedActionDigest: claudeDecBefore.actionDigest,
+        decisionId: claudeHumanTuple.decisionId,
+        revision: asRevision(claudeHumanTuple.revision),
+        expectedActionDigest: claudeHumanTuple.actionDigest,
         decision: { action: 'approve' },
       }),
       'approve claude',
     ).decision
-    unwrapOk(await claudeBridge.applyDecision(claudeApproved), 'apply claude')
-    models.push({ provider: 'claude', modelId: claudeModel, kind: 'real' })
-    pushTrace('e04-real/claude-passed', { decisionId: claudeDecId })
+    assertStrictBridgeApplied(await claudeBridge.applyDecision(claudeApproved), 'apply claude')
+    await waitForClaudeIdle(claudeProvider, claudeSessRef)
+    const claudeFileMatches =
+      existsSync(targetFile) && readFileSync(targetFile, 'utf8').trim() === expectedClaudeContent
+    const claudeSnap = await claudeProvider.snapshot(claudeSessRef)
+    const claudeObservedModel = extractObservedModelId((claudeSnap as { model?: unknown }).model)
+    if (claudeObservedModel) models.push({ provider: 'claude', modelId: claudeObservedModel, kind: 'real' })
+    pushTrace('e04-real/claude-passed', {
+      decisionId: claudeDecId,
+      claudeAppliedCount,
+      claudeFileMatches,
+      claudeObservedModel,
+    })
     claudeBridge.dispose()
     conductor.dispose()
     coordRuntime.dispose()
@@ -991,17 +953,34 @@ export async function runRealComposedE04(
 
     const allSecurityPassed =
       plainTextBlockedApproval && crossDomainBlocked && imposterBlocked && revokedEndpointBlocked
-    const status = allSecurityPassed ? 'PASS' : 'FAIL'
-    logs.push(`[E04-real] ${status}: Codex + DSH + Claude nested-conductor escalation verified over fake channels`)
+    const allProvidersVerified =
+      codexAppliedCount === 1 &&
+      dshAppliedCount === 1 &&
+      claudeAppliedCount === 1 &&
+      claudeFileMatches
+    const allModelsObserved = models.length === 3
+    // With fake Telegram/Discord transports, overall E04 MUST stay NOT_VERIFIED (never PASS / release-gate eligible);
+    // any failed real-provider or security assertion forces overall FAIL.
+    const status: 'FAIL' | 'NOT_VERIFIED' =
+      allSecurityPassed && allProvidersVerified ? 'NOT_VERIFIED' : 'FAIL'
+    logs.push(
+      `[E04-real] overall=${status} (allSecurityPassed=${String(allSecurityPassed)}, allProvidersVerified=${String(allProvidersVerified)}, allModelsObserved=${String(allModelsObserved)}, channelsFaked=true)`,
+    )
     const subCriteria: Record<string, 'PASS' | 'FAIL' | 'NOT_VERIFIED'> = {
       nestedConductorEscalation: 'PASS',
       twoHumanDomainRouting: 'PASS',
       securityBoundaries: allSecurityPassed ? 'PASS' : 'FAIL',
-      codexLiveProvider: 'PASS',
-      dshLiveProvider: 'PASS',
-      claudeLiveProvider: 'PASS',
+      codexLiveProvider: codexAppliedCount === 1 ? 'PASS' : 'FAIL',
+      dshLiveProvider: dshAppliedCount === 1 ? 'PASS' : 'FAIL',
+      claudeLiveProvider: claudeAppliedCount === 1 && claudeFileMatches ? 'PASS' : 'FAIL',
+      observedRealModels: allModelsObserved ? 'PASS' : 'NOT_VERIFIED',
       liveChannelTransports: 'NOT_VERIFIED',
     }
+    const notes =
+      status === 'FAIL'
+        ? 'Live mode=real E04 failed one or more real-provider or security assertions (see actual.subCriteria).'
+        : 'Real-provider E04 legs (Codex, DSH, Claude in disposable D309 clones) and all 4 security controls passed over nested conductors and two domain humans; overall E04 stays NOT_VERIFIED (releaseGateEligible=false) while Telegram/Discord transports are faked.'
+
     const written = writeProbeEvidence({
       requirement: 'R05',
       testId: 'E04',
@@ -1018,6 +997,7 @@ export async function runRealComposedE04(
         crossDomainBlocked: true,
         imposterBlocked: true,
         revokedEndpointBlocked: true,
+        claudeFileMatches: true,
       },
       actual: {
         subCriteria,
@@ -1029,37 +1009,42 @@ export async function runRealComposedE04(
         crossDomainBlocked,
         imposterBlocked,
         revokedEndpointBlocked,
+        allModelsObserved,
         channelsFaked: true,
         telegramDeliveries: tg.deliveries.length,
         discordDeliveries: dc.deliveries.length,
         providers: {
-          codex: { decisionId: codexDecId, appliedCount: codexAppliedCount },
-          dsh: { decisionId: dshDecId, appliedCount: dshAppliedCount },
-          claude: { decisionId: claudeDecId },
+          codex: { decisionId: codexDecId, appliedCount: codexAppliedCount, observedModelId: codexObservedModel },
+          dsh: { decisionId: dshDecId, appliedCount: dshAppliedCount, observedModelId: dshObservedModel },
+          claude: {
+            decisionId: claudeDecId,
+            appliedCount: claudeAppliedCount,
+            fileContentMatches: claudeFileMatches,
+            observedModelId: claudeObservedModel,
+          },
         },
       },
       logs,
       trace,
-      notes:
-        'Live mode=real E04 passed across real Codex, DSH, and Claude providers in disposable D309 test-home clones through nested conductors and two domain humans; channel transports remain faked (live channels are gated by E04-channels / E04-feishu).',
+      notes,
       ...(options.evidenceRoot ? { rootDir: options.evidenceRoot } : {}),
       caseSlug: 'e04-composed-real',
     })
-    return { status, releaseGateEligible: status === 'PASS', manifest: written.manifest, written }
+    return { status, releaseGateEligible: false, manifest: written.manifest, written }
   } finally {
     if (dshBoot) await dshBoot.shutdown({ timeoutMs: 10_000 }).catch(() => undefined)
     if (dshCallbackServer) dshCallbackServer.close()
-    await dshHost.cleanup().catch(() => undefined)
+    if (dshHost) await dshHost.cleanup().catch(() => undefined)
     if (codexProvider) await codexProvider.dispose().catch(() => undefined)
     if (claudeProvider) claudeProvider.dispose()
     if (broker) await broker.close().catch(() => undefined)
-    restoreClaudeEnv()
-    decRepo.close()
-    taskDb.close()
-    msgDb.close()
-    orgDb.close()
-    clonedCodex.dispose()
-    clonedClaude.dispose()
-    rmSync(scratchDir, { recursive: true, force: true })
+    restoreClaudeEnv?.()
+    decRepo?.close()
+    taskDb?.close()
+    msgDb?.close()
+    orgDb?.close()
+    clonedCodex?.dispose()
+    clonedClaude?.dispose()
+    if (scratchDir) rmSync(scratchDir, { recursive: true, force: true })
   }
 }
