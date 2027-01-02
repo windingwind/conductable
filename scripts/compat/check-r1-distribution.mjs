@@ -71,10 +71,11 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   { label: 'npm token', re: /\bnpm_[A-Za-z0-9]{20,}\b/ },
   { label: 'GitHub token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
   { label: 'API key sentinel', re: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/ },
-  { label: 'local absolute path', re: /(?:\/Volumes\/|\/Users\/[A-Za-z0-9._-]+\/)/ },
+  {
+    label: 'local absolute path',
+    re: /(?:\/Volumes\/|\/Users\/[A-Za-z0-9._-]+\/|\/home\/[A-Za-z0-9._-]+\/|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+[\\/])/,
+  },
 ]
-
-const TEXT_FILE_EXT_RE = /\.(?:[cm]?js|json|ya?ml|md|txt|d\.ts|map)$/i
 
 /** @param {readonly string[]} args @param {{ cwd: string }} opts */
 function runPnpm(args, opts) {
@@ -193,8 +194,47 @@ function isAllowedByDeclaredFiles(relPath, declaredFiles) {
 }
 
 /**
- * Inspects a packed `.tgz` tarball's file list and text contents, failing closed on any
- * undeclared file, forbidden path (tests/fixtures/evidence/private-docs/src/secrets), or secret.
+ * Collects all concrete (non-wildcard) relative target paths declared in a packed `package.json`
+ * (`main`, `types`, `dsh.bundle.patch`, and `exports`).
+ * @param {Record<string, unknown>} pkg
+ * @returns {string[]}
+ */
+function collectPackedEntryTargets(pkg) {
+  /** @type {Set<string>} */
+  const targets = new Set()
+  const addTarget = (val) => {
+    if (typeof val !== 'string') return
+    const norm = val.replace(/^\.\//, '')
+    if (!norm || norm.includes('*')) return
+    targets.add(norm)
+  }
+  addTarget(pkg['main'])
+  addTarget(pkg['types'])
+  const dsh = /** @type {{ bundle?: { patch?: unknown } } | undefined} */ (pkg['dsh'])
+  addTarget(dsh?.bundle?.patch)
+
+  const walkExports = (node) => {
+    if (typeof node === 'string') {
+      addTarget(node)
+      return
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walkExports(item)
+      return
+    }
+    if (node && typeof node === 'object') {
+      for (const val of Object.values(node)) walkExports(val)
+    }
+  }
+  walkExports(pkg['exports'])
+  return [...targets]
+}
+
+/**
+ * Inspects a packed `.tgz` tarball's file list, declared entry targets (`main`, `types`,
+ * `exports`, `dsh.bundle.patch`), and text contents across ALL regular files (independent of
+ * extension), failing closed on any undeclared file, missing entry target, forbidden path,
+ * secret, or local absolute path.
  * @param {string} tarballPath
  * @param {readonly string[]} declaredFiles
  */
@@ -206,9 +246,11 @@ export function verifyTarballContents(tarballPath, declaredFiles) {
 
   const violations = []
   const relPaths = []
+  const relPathSet = new Set()
   for (const entry of listed) {
     const rel = entry.replace(/^package\//, '')
     relPaths.push(rel)
+    relPathSet.add(rel)
     if (!isAllowedByDeclaredFiles(rel, declaredFiles)) {
       violations.push(`undeclared file in tarball: ${rel}`)
     }
@@ -224,11 +266,26 @@ export function verifyTarballContents(tarballPath, declaredFiles) {
   const stageDir = mkdtempSync(join(tmpBase, 'r1-tar-scan-'))
   try {
     execFileSync('tar', ['-xzf', tarballPath, '-C', stageDir])
+
+    const packedPkgPath = join(stageDir, 'package', 'package.json')
+    if (!existsSync(packedPkgPath)) {
+      violations.push('missing packed package.json')
+    } else {
+      const packedPkg = JSON.parse(readFileSync(packedPkgPath, 'utf8'))
+      for (const target of collectPackedEntryTargets(packedPkg)) {
+        if (!relPathSet.has(target)) {
+          violations.push(`missing packed entry target: ${target}`)
+        }
+      }
+    }
+
     for (const rel of relPaths) {
-      if (!TEXT_FILE_EXT_RE.test(rel)) continue
       const fullPath = join(stageDir, 'package', rel)
       if (!existsSync(fullPath) || !statSync(fullPath).isFile()) continue
-      const text = readFileSync(fullPath, 'utf8')
+      const buf = readFileSync(fullPath)
+      // Scan every regular file regardless of extension (skipping only NUL-containing binary blobs).
+      if (buf.includes(0)) continue
+      const text = buf.toString('utf8')
       for (const pat of FORBIDDEN_CONTENT_PATTERNS) {
         if (pat.re.test(text)) {
           violations.push(`forbidden ${pat.label} found in ${rel}`)

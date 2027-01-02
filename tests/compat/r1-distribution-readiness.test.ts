@@ -24,6 +24,10 @@ import {
   resolveDshCliBinary,
   verifyTarballContents,
 } from '../../scripts/compat/check-r1-distribution.mjs'
+import {
+  assertExactConfiguredPlugins,
+  parseDumpConfigPluginEntries,
+} from '../../scripts/compat/dsh-tarball-install.mjs'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
 
@@ -73,7 +77,7 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     }
   }, 60_000)
 
-  it('rejects tarballs containing tests, fixtures, private-docs, undeclared files, secrets, or local paths', () => {
+  it('rejects tarballs with missing entry points, extensionless secret canaries, cross-OS local paths, or forbidden files', () => {
     const workDir = makeTempDir('r1-dist-neg')
     tempDirs.push(workDir)
     const stagePkg = join(workDir, 'package')
@@ -81,12 +85,26 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     mkdirSync(join(stagePkg, 'fixtures'), { recursive: true })
     mkdirSync(join(stagePkg, 'private-docs'), { recursive: true })
 
-    writeFileSync(join(stagePkg, 'package.json'), JSON.stringify({ name: '@conductable/fake', version: '0.0.0' }))
+    writeFileSync(
+      join(stagePkg, 'package.json'),
+      JSON.stringify({
+        name: '@conductable/fake',
+        version: '0.0.0',
+        main: 'lib/index.js',
+        types: 'lib/index.d.ts',
+        exports: { '.': { types: './lib/index.d.ts', default: './lib/index.js' } },
+      }),
+    )
     writeFileSync(join(stagePkg, 'README.md'), 'ok\n')
-    const syntheticLocalPath = ['', 'Users', 'alice', 'secret'].join('/')
+    const syntheticMacPath = ['', 'Users', 'alice', 'secret'].join('/')
+    const syntheticLinuxPath = ['', 'home', 'alice', 'project', 'sample'].join('/')
+    const syntheticWinPath = ['C:', 'Users', 'alice', 'project'].join('\\')
     const syntheticNpmToken = ['npm', '0'.repeat(24)].join('_')
-    writeFileSync(join(stagePkg, 'lib/index.js'), `export const path = "${syntheticLocalPath}"\n`)
-    writeFileSync(join(stagePkg, 'lib/index.test.js'), `export const value = "${syntheticNpmToken}"\n`)
+    // Intentionally omit lib/index.js and lib/index.d.ts while keeping lib/ present.
+    writeFileSync(join(stagePkg, 'lib/other.js'), `export const mac = "${syntheticMacPath}"\n`)
+    writeFileSync(join(stagePkg, 'lib/paths.js'), `export const p = ["${syntheticLinuxPath}", "${syntheticWinPath.replace(/\\/g, '\\\\')}"]\n`)
+    writeFileSync(join(stagePkg, 'lib/NOTICE'), `canary=${syntheticNpmToken}\n`)
+    writeFileSync(join(stagePkg, 'lib/index.test.js'), 'export const t = 1\n')
     writeFileSync(join(stagePkg, 'fixtures/leak.json'), '{}\n')
     writeFileSync(join(stagePkg, 'private-docs/internal.md'), 'internal\n')
     writeFileSync(join(stagePkg, 'undeclared.txt'), 'nope\n')
@@ -95,37 +113,67 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     execFileSync('tar', ['-czf', badTar, '-C', workDir, 'package'])
 
     const audit = verifyTarballContents(badTar, ['lib', 'README.md'])
+    expect(audit.violations.some((v) => v.includes('missing packed entry target: lib/index.js'))).toBe(true)
+    expect(audit.violations.some((v) => v.includes('missing packed entry target: lib/index.d.ts'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden test file'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden fixtures path'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden private-docs path'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('undeclared file in tarball: undeclared.txt'))).toBe(true)
-    expect(audit.violations.some((v) => v.includes('forbidden npm token'))).toBe(true)
-    expect(audit.violations.some((v) => v.includes('forbidden local absolute path'))).toBe(true)
+    expect(audit.violations.some((v) => v.includes('forbidden npm token found in lib/NOTICE'))).toBe(true)
+    expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/other.js'))).toBe(true)
+    expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/paths.js'))).toBe(true)
+
+    // Dump-config parser rejects wrong-suffix IDs and wrong package names on the same entry,
+    // while accepting exact (id, name) pairs even when disabled: true.
+    const parsedBad = parseDumpConfigPluginEntries(
+      'plugins:\n  - id: conductable-session-old\n    name: "@conductable/session"\n  - id: conductable-ui\n    name: "other-pkg"\n',
+    )
+    expect(() =>
+      assertExactConfiguredPlugins(parsedBad, [{ id: 'conductable-session', name: '@conductable/session' }]),
+    ).toThrow(/conductable-session/)
+    expect(() =>
+      assertExactConfiguredPlugins(parsedBad, [{ id: 'conductable-ui', name: '@conductable/ui' }]),
+    ).toThrow(/conductable-ui/)
+
+    const parsedDisabled = parseDumpConfigPluginEntries(
+      '- id: conductable-channel-feishu\n  name: "@conductable/channel-feishu"\n  disabled: true\n',
+    )
+    expect(() =>
+      assertExactConfiguredPlugins(parsedDisabled, [
+        { id: 'conductable-channel-feishu', name: '@conductable/channel-feishu' },
+      ]),
+    ).not.toThrow()
   })
 
-  it('installs every packed DSH plugin tarball into a clean disposable DSH profile via dsh plugin add and verifies it loads', async () => {
-    const dshCli = resolveDshCliBinary()
-    if (!dshCli) {
-      // Linux CI runners do not install DSH Desktop (A-L6-01); live DSH install is NOT_VERIFIED here.
-      expect(dshCli).toBeNull()
-      return
-    }
+  const dshCliForSuite = resolveDshCliBinary()
+  it.skipIf(!dshCliForSuite)(
+    'installs standalone plugin tarballs and @conductable/bundle separately into clean disposable DSH profiles and verifies exact configured entries [NOT_VERIFIED when DSH CLI absent]',
+    async () => {
+      const workDir = makeTempDir('r1-dist-dsh')
+      tempDirs.push(workDir)
+      const packDir = join(workDir, 'packed')
+      const report = packAndAuditR1Packages({ repoRoot: REPO_ROOT, outDir: packDir })
+      expect(report.totalStructuralErrors).toBe(0)
+      expect(report.totalTarballViolations).toBe(0)
 
-    const workDir = makeTempDir('r1-dist-dsh')
-    tempDirs.push(workDir)
-    const packDir = join(workDir, 'packed')
-    const report = packAndAuditR1Packages({ repoRoot: REPO_ROOT, outDir: packDir })
-    expect(report.totalStructuralErrors).toBe(0)
-    expect(report.totalTarballViolations).toBe(0)
-
-    const installed = await installAndVerifyTarballsInDshProfile({
-      dshCli,
-      packedPackages: report.packages,
-      workDir: join(workDir, 'profile-run'),
-    })
-    expect(installed.installedTarballCount).toBe(14)
-    expect(installed.verifiedPluginIds).toHaveLength(13)
-    expect(installed.verifiedPluginIds).toContain('conductable-session')
-    expect(installed.verifiedPluginIds).toContain('conductable-channel-feishu')
-  }, 180_000)
+      const installed = await installAndVerifyTarballsInDshProfile({
+        dshCli: dshCliForSuite!,
+        packedPackages: report.packages,
+        workDir: join(workDir, 'profile-run'),
+      })
+      expect(installed.verificationScope).toBe('configuration')
+      expect(installed.profiles).toEqual(['r1-standalone-check', 'r1-bundle-check'])
+      expect(installed.installedTarballCount).toBe(14)
+      expect(installed.configuredPlugins).toHaveLength(13)
+      expect(installed.configuredPlugins).toContainEqual({
+        id: 'conductable-session',
+        name: '@conductable/session',
+      })
+      expect(installed.configuredPlugins).toContainEqual({
+        id: 'conductable-channel-feishu',
+        name: '@conductable/channel-feishu',
+      })
+    },
+    180_000,
+  )
 })
