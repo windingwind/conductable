@@ -69,12 +69,20 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
       expect(pkg.r1ReleaseGaps.some((g) => g.includes('private=true'))).toBe(true)
     }
 
-    // Examples remain private pre-release / loopback-only fixtures per ADR-0014.
+    // Root LICENSE exists with standard MIT text and copyright (D323).
+    const rootLicense = readFileSync(join(REPO_ROOT, 'LICENSE'), 'utf8')
+    expect(rootLicense).toContain('MIT License')
+    expect(rootLicense).toContain('Copyright (c) 2027 conductable contributors')
+
+    // Examples remain private pre-release / loopback-only fixtures per ADR-0014, with MIT license + matching LICENSE.
     for (const exDir of readdirSync(join(REPO_ROOT, 'examples'))) {
       const exPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'examples', exDir, 'package.json'), 'utf8')) as {
         private?: boolean
+        license?: string
       }
       expect(exPkg.private, `examples/${exDir} must remain private`).toBe(true)
+      expect(exPkg.license, `examples/${exDir} must declare MIT license`).toBe('MIT')
+      expect(readFileSync(join(REPO_ROOT, 'examples', exDir, 'LICENSE'), 'utf8')).toBe(rootLicense)
     }
   }, 60_000)
 
@@ -115,7 +123,8 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     const badTar = join(workDir, 'bad.tgz')
     execFileSync('tar', ['-czf', badTar, '-C', workDir, 'package'])
 
-    const audit = verifyTarballContents(badTar, ['lib', 'README.md'])
+    const audit = verifyTarballContents(badTar, ['lib', 'README.md'], readFileSync(join(REPO_ROOT, 'LICENSE'), 'utf8'))
+    expect(audit.violations.some((v) => v.includes('missing packed LICENSE file'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('missing packed entry target: lib/index.js'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('missing packed entry target: lib/index.d.ts'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden test file'))).toBe(true)
@@ -127,7 +136,18 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
     expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/linux-path.js'))).toBe(true)
     expect(audit.violations.some((v) => v.includes('forbidden local absolute path found in lib/win-path.js'))).toBe(true)
 
-    // Metadata audit rejects missing or mismatched repository field (required for npm OIDC provenance).
+    // Drifted LICENSE in tarball is rejected against root LICENSE.
+    writeFileSync(join(stagePkg, 'LICENSE'), 'Drifted license text\n')
+    const driftedTar = join(workDir, 'drifted-license.tgz')
+    execFileSync('tar', ['-czf', driftedTar, '-C', workDir, 'package'])
+    const driftedAudit = verifyTarballContents(
+      driftedTar,
+      ['lib', 'README.md'],
+      readFileSync(join(REPO_ROOT, 'LICENSE'), 'utf8'),
+    )
+    expect(driftedAudit.violations.some((v) => v.includes('packed LICENSE does not match root LICENSE'))).toBe(true)
+
+    // Metadata audit rejects missing or mismatched repository field, non-MIT license, and missing LICENSE.
     const badMetaDir = join(workDir, 'api-v1')
     mkdirSync(join(badMetaDir, 'lib'), { recursive: true })
     writeFileSync(
@@ -141,8 +161,10 @@ describe('R1 distribution readiness (ADR-0014 / D316)', () => {
         exports: { '.': './lib/index.js' },
       }),
     )
-    const missingRepo = auditPackageMetadata(badMetaDir)
+    const missingRepo = auditPackageMetadata(badMetaDir, undefined, readFileSync(join(REPO_ROOT, 'LICENSE'), 'utf8'))
     expect(missingRepo.structuralErrors.some((e) => e.includes('repository must be'))).toBe(true)
+    expect(missingRepo.structuralErrors.some((e) => e.includes('license must be "MIT"'))).toBe(true)
+    expect(missingRepo.structuralErrors.some((e) => e.includes('missing LICENSE file'))).toBe(true)
 
     writeFileSync(
       join(badMetaDir, 'package.json'),

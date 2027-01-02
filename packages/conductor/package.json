@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Event-driven automation using ordinary native DSH sessions as (nested) conductors.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/windingwind/conductable.git",

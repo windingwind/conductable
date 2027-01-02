@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Participants, units/scopes, relations, binding epochs, grants and scoped authority.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/windingwind/conductable.git",
