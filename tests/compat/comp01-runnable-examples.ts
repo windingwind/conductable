@@ -224,8 +224,16 @@ export async function verifyRunnableExamplesInRealComposition(
       }
 
       const history = unwrapOk(await owner.session.query('history', { sessionId: createdSessionId }))
-      if (history.items.length < 2) {
-        throw new Error(`Expected example provider history items >= 2, got ${history.items.length}`)
+      const hasFollowUpUser = history.items.some(
+        (entry) => entry.role === 'user' && entry.content.includes('follow-up turn'),
+      )
+      const hasFollowUpAssistant = history.items.some(
+        (entry) => entry.role === 'assistant' && entry.content.includes('example-ack: follow-up turn'),
+      )
+      if (history.items.length < 4 || !hasFollowUpUser || !hasFollowUpAssistant) {
+        throw new Error(
+          `Expected example provider history to record follow-up send turn (>=4 items), got ${history.items.length} items`,
+        )
       }
 
       const snap = unwrapOk(await owner.session.query('get', { sessionId: createdSessionId }))

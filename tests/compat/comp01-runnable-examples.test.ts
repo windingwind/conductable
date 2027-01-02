@@ -10,20 +10,46 @@
  * 2. `comp01-baseline` handling for `examplesRunnableInBaseline: true` fails closed when any
  *    required example is missing, tampered (SHA-256 mismatch), or a non-runnable M2 W0 scaffold.
  */
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { sha256Hex } from '../../scripts/compat/build-rc-fixture.mjs'
 import {
   loadComp01Baseline,
+  packBaselineFromGitRef,
   packCurrentApiV1Tarball,
   packCurrentExampleTarballs,
-  resolveFrozenBaselineDir,
+  resolveComp01Status,
+  runUnmodifiedConsumerAgainstTarball,
   validateComp01Baseline,
   verifyFrozenBaselineArtifacts,
 } from '../../scripts/compat/pack-rc-baseline.mjs'
 import { verifyRunnableExamplesInRealComposition } from './comp01-runnable-examples.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..')
+
+/**
+ * Independently pinned M2 W0 scaffold tarballs under `fixtures/legacy-plugins/m2-rc-fa88f94/examples/`
+ * so the non-runnable scaffold negative control remains valid after `comp01-baseline.json` advances
+ * to a Wave-2 RC with runnable examples.
+ */
+const M2_W0_SCAFFOLD_EXAMPLES = [
+  {
+    packageName: '@conductable/example-provider',
+    packageVersion: '0.0.0',
+    relPath: 'fixtures/legacy-plugins/m2-rc-fa88f94/examples/conductable-example-provider-0.0.0.tgz',
+  },
+  {
+    packageName: '@conductable/example-policy',
+    packageVersion: '0.0.0',
+    relPath: 'fixtures/legacy-plugins/m2-rc-fa88f94/examples/conductable-example-policy-0.0.0.tgz',
+  },
+  {
+    packageName: '@conductable/example-custom-client',
+    packageVersion: '0.0.0',
+    relPath: 'fixtures/legacy-plugins/m2-rc-fa88f94/examples/conductable-example-custom-client-0.0.0.tgz',
+  },
+] as const
 
 function makeTempDir(prefix: string): string {
   const base = join(REPO_ROOT, 'artifacts', 'tmp')
@@ -68,6 +94,91 @@ describe('COMP-01 runnable examples in real Cordis composition (R07 / ADR-0009)'
     expect(result.providerSessionId.length).toBeGreaterThan(0)
     expect(result.policyDeniedAndRestored).toBe(true)
     expect(result.customClientVerified).toBe(true)
+  }, 60_000)
+
+  it('passes end-to-end runnable-descriptor control (isRealFrozenRc=true, examplesRunnableInBaseline=true) without bare example imports', async () => {
+    const workDir = makeTempDir('comp01-w2-runnable-descriptor')
+    tempDirs.push(workDir)
+    const frozenDir = join(workDir, 'retained-w2-rc')
+    const candidateDir = join(workDir, 'candidate')
+    mkdirSync(join(frozenDir, 'examples'), { recursive: true })
+    mkdirSync(candidateDir, { recursive: true })
+
+    const activeBaseline = loadComp01Baseline(REPO_ROOT)
+    const frozenBuild = packBaselineFromGitRef({
+      repoRoot: REPO_ROOT,
+      gitRef: activeBaseline.gitRef,
+      outDir: frozenDir,
+      baselineId: 'w2-rc-runnable-sim',
+      consumerPath: activeBaseline.consumerPath,
+      packageName: activeBaseline.packageName,
+      expectedPackageVersion: activeBaseline.packageVersion,
+      expectedReportSha256: activeBaseline.contractReportSha256,
+      expectedExports: activeBaseline.expectedExports,
+    })
+    // Remove source + tsconfig so zero compilation of frozen consumer is physically enforced.
+    rmSync(join(frozenBuild.consumerDir, 'src'), { recursive: true, force: true })
+    rmSync(join(frozenBuild.consumerDir, 'tsconfig.json'), { force: true })
+    rmSync(join(frozenDir, 'baseline-src'), { recursive: true, force: true })
+
+    const packedExamples = packCurrentExampleTarballs(REPO_ROOT, workDir)
+    const descriptorExamples = packedExamples.map((ex) => {
+      const fileName = basename(ex.tarballPath)
+      const relTarball = `examples/${fileName}`
+      copyFileSync(ex.tarballPath, join(frozenDir, relTarball))
+      return {
+        packageName: ex.packageName,
+        packageVersion: ex.packageVersion,
+        tarball: relTarball,
+        bytes: ex.bytes,
+        tarballSha256: ex.tarballSha256,
+      }
+    })
+
+    const runnableDescriptor = validateComp01Baseline(
+      {
+        ...activeBaseline,
+        baselineId: 'w2-rc-runnable-sim',
+        isRealFrozenRc: true,
+        examplesRunnableInBaseline: true,
+        gitDirty: false,
+        retainedArtifactsDir: null,
+        pinnedTarballSha256: frozenBuild.manifest.tarballSha256,
+        pinnedConsumerSha256: frozenBuild.manifest.compiledConsumerSha256,
+        examples: descriptorExamples,
+      },
+      'w2-rc-runnable-sim',
+    )
+
+    const verified = verifyFrozenBaselineArtifacts({
+      baselineDir: frozenDir,
+      baseline: runnableDescriptor,
+      requireCleanProvenance: true,
+    })
+    expect(verified.examples).toHaveLength(3)
+
+    const currentTar = packCurrentApiV1Tarball(REPO_ROOT, candidateDir)
+    const consumerOut = runUnmodifiedConsumerAgainstTarball({
+      consumerDir: verified.consumerDir,
+      compiledEntry: verified.compiledEntry,
+      expectedConsumerSha256: runnableDescriptor.pinnedConsumerSha256!,
+      tarballPath: currentTar.tarballPath,
+      expectedTarballSha256: currentTar.tarballSha256,
+      packageName: runnableDescriptor.packageName,
+    }) as { major: number; acceptedOk: boolean }
+    expect(consumerOut.major).toBe(1)
+    expect(consumerOut.acceptedOk).toBe(true)
+
+    const runnableRes = await verifyRunnableExamplesInRealComposition({
+      apiTarballPath: currentTar.tarballPath,
+      expectedApiTarballSha256: currentTar.tarballSha256,
+      examples: verified.examples,
+      workDir: join(workDir, 'runnable-exec'),
+    })
+    expect(runnableRes.verifiedPackages).toHaveLength(3)
+    expect(runnableRes.policyDeniedAndRestored).toBe(true)
+    expect(runnableRes.customClientVerified).toBe(true)
+    expect(resolveComp01Status({ baseline: runnableDescriptor, usedRetainedFrozenArtifacts: true })).toBe('PASS')
   }, 60_000)
 
   it('fails closed on missing required examples, tampered example tarballs, or non-runnable M2 W0 scaffolds', async () => {
@@ -119,21 +230,22 @@ describe('COMP-01 runnable examples in real Cordis composition (R07 / ADR-0009)'
       }),
     ).rejects.toThrow(/SHA-256 mismatch/)
 
-    // 4. Non-runnable M2 W0 scaffold tarballs (m2-rc-fa88f94) fail closed if treated as runnable.
-    expect(baseline.isRealFrozenRc).toBe(true)
-    expect(baseline.examplesRunnableInBaseline).toBe(false)
-    const frozenDir = resolveFrozenBaselineDir(REPO_ROOT, baseline)
-    const verifiedM2 = verifyFrozenBaselineArtifacts({
-      baselineDir: frozenDir,
-      baseline,
-      requireCleanProvenance: true,
+    // 4. Non-runnable M2 W0 scaffold tarballs (independently pinned under fixtures/legacy-plugins/m2-rc-fa88f94)
+    // fail closed if treated as runnable — remains valid even after comp01-baseline.json advances to W2 RC.
+    const m2ScaffoldTarballs = M2_W0_SCAFFOLD_EXAMPLES.map((entry) => {
+      const tarballPath = resolve(REPO_ROOT, entry.relPath)
+      return {
+        packageName: entry.packageName,
+        packageVersion: entry.packageVersion,
+        tarballPath,
+        tarballSha256: sha256Hex(readFileSync(tarballPath)),
+      }
     })
-    expect(verifiedM2.examples).toHaveLength(3)
     await expect(
       verifyRunnableExamplesInRealComposition({
         apiTarballPath: apiTar.tarballPath,
         expectedApiTarballSha256: apiTar.tarballSha256,
-        examples: verifiedM2.examples,
+        examples: m2ScaffoldTarballs,
         workDir: join(workDir, 'm2-scaffold-case'),
       }),
     ).rejects.toThrow(/not a runnable/)
