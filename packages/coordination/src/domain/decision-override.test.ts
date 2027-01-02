@@ -108,26 +108,16 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
 
     try {
       const opened = await worker.command('requestDecision', {
-        requestId: asRequestId('ov-open-1'),
-        target: TARGET,
-        nativeRequestId: 'nr-ov-1',
-        actionDigest: 'sha256:ov-1',
-        sessionGeneration: 1,
-        scopeId: SCOPE,
-        domain: 'security',
-        expiresAt: EXP,
+        requestId: asRequestId('ov-open-1'), target: TARGET, nativeRequestId: 'nr-ov-1',
+        actionDigest: 'sha256:ov-1', sessionGeneration: 1, scopeId: SCOPE, domain: 'security', expiresAt: EXP,
       })
       expect(opened.ok).toBe(true)
       if (!opened.ok) return
       const decId = opened.value.decision.id
 
-      // Later human overrides active conductor stage 0 at revision 0 without waiting for escalation.
       const overridden = await humanSec.command('respondDecision', {
-        requestId: asRequestId('ov-resp-1'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:ov-1',
-        decision: { action: 'approve' },
+        requestId: asRequestId('ov-resp-1'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ov-1', decision: { action: 'approve' },
       })
       expect(overridden.ok).toBe(true)
       if (!overridden.ok) return
@@ -135,9 +125,7 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
       expect(overridden.value.decision.status).toBe('approved')
       expect(overridden.value.decision.decidedBy).toBe(HUMAN_SEC_P)
       expect(overridden.value.decision.override).toEqual({
-        supersededStage: 0,
-        supersededApproverId: LEAD_P,
-        overriddenBy: HUMAN_SEC_P,
+        supersededStage: 0, supersededApproverId: LEAD_P, overriddenBy: HUMAN_SEC_P,
         note: `override of stage 0 by ${HUMAN_SEC_P}`,
       })
 
@@ -147,22 +135,15 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
         `override of stage 0 by ${HUMAN_SEC_P}`,
       )
 
-      // Superseded conductor stage 0 cannot respond or escalate afterward -> CONFLICT.
       const lateResp = await lead.command('respondDecision', {
-        requestId: asRequestId('ov-late-resp'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:ov-1',
-        decision: { action: 'deny' },
+        requestId: asRequestId('ov-late-resp'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ov-1', decision: { action: 'deny' },
       })
       expect(lateResp.ok).toBe(false)
       if (!lateResp.ok) expect(lateResp.error.code).toBe('CONFLICT')
 
       const lateEsc = await lead.command('escalateDecision', {
-        requestId: asRequestId('ov-late-esc'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        reason: 'too late',
+        requestId: asRequestId('ov-late-esc'), decisionId: decId, revision: 0 as Revision, reason: 'too late',
       })
       expect(lateEsc.ok).toBe(false)
       if (!lateEsc.ok) expect(lateEsc.error.code).toBe('CONFLICT')
@@ -261,78 +242,61 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
 
     try {
       const opened = await worker.command('requestDecision', {
-        requestId: asRequestId('ref-open'),
-        target: TARGET,
-        nativeRequestId: 'nr-ref',
-        actionDigest: 'sha256:ref',
-        sessionGeneration: 1,
-        scopeId: SCOPE,
-        expiresAt: EXP,
+        requestId: asRequestId('ref-open'), target: TARGET, nativeRequestId: 'nr-ref',
+        actionDigest: 'sha256:ref', sessionGeneration: 1, scopeId: SCOPE, expiresAt: EXP,
       })
       expect(opened.ok).toBe(true)
       if (!opened.ok) return
       const decId = opened.value.decision.id
 
-      // 1. Agent later on route (DIR_P) -> FORBIDDEN.
       const r1 = await dirAgent.command('respondDecision', {
-        requestId: asRequestId('ref-agent-route'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:ref',
-        decision: { action: 'approve' },
+        requestId: asRequestId('ref-agent-route'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ref', decision: { action: 'approve' },
       })
       expect(r1.ok).toBe(false)
       if (!r1.ok) expect(r1.error.code).toBe('FORBIDDEN')
 
-      // 2. Off-route agent EVEN WITH full authorize() allow -> FORBIDDEN.
       const r2 = await offRouteAgentWithGrant.command('respondDecision', {
-        requestId: asRequestId('ref-agent-grant'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:ref',
-        decision: { action: 'approve' },
+        requestId: asRequestId('ref-agent-grant'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ref', decision: { action: 'approve' },
       })
       expect(r2.ok).toBe(false)
       if (!r2.ok) expect(r2.error.code).toBe('FORBIDDEN')
 
-      // 3. Off-route human WITHOUT approve/respond grant -> FORBIDDEN.
-      const r3 = await grantlessHuman.command('respondDecision', {
-        requestId: asRequestId('ref-human-nogrant'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:ref',
-        decision: { action: 'approve' },
+      const respondOnlyHuman = svc.openView(
+        makePrincipal(HUMAN_NO_GRANT_P, async (req) =>
+          req.action === 'coordination.decision.respond' ? ok(undefined) : fail(conductableError('FORBIDDEN', 'no approve grant')),
+        ),
+      )
+      const r3 = await respondOnlyHuman.command('respondDecision', {
+        requestId: asRequestId('ref-human-respond-only'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ref', decision: { action: 'approve' },
       })
       expect(r3.ok).toBe(false)
       if (!r3.ok) expect(r3.error.code).toBe('FORBIDDEN')
 
-      // Escalate stage 0 -> stage 1 (revision becomes 1).
+      const r3b = await grantlessHuman.command('respondDecision', {
+        requestId: asRequestId('ref-human-nogrant'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ref', decision: { action: 'approve' },
+      })
+      expect(r3b.ok).toBe(false)
+      if (!r3b.ok) expect(r3b.error.code).toBe('FORBIDDEN')
+
       const esc = await human0.command('escalateDecision', {
-        requestId: asRequestId('ref-esc'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        reason: 'hand off to director',
+        requestId: asRequestId('ref-esc'), decisionId: decId, revision: 0 as Revision, reason: 'hand off to director',
       })
       expect(esc.ok).toBe(true)
 
-      // 4. Earlier-stage human (stage 0) CANNOT override active stage 1 -> FORBIDDEN.
       const r4 = await human0.command('respondDecision', {
-        requestId: asRequestId('ref-earlier-human'),
-        decisionId: decId,
-        revision: 1 as Revision,
-        expectedActionDigest: 'sha256:ref',
-        decision: { action: 'approve' },
+        requestId: asRequestId('ref-earlier-human'), decisionId: decId, revision: 1 as Revision,
+        expectedActionDigest: 'sha256:ref', decision: { action: 'approve' },
       })
       expect(r4.ok).toBe(false)
       if (!r4.ok) expect(r4.error.code).toBe('FORBIDDEN')
 
-      // 5. Later human with stale revision 0 -> CONFLICT.
       const r5 = await human2.command('respondDecision', {
-        requestId: asRequestId('ref-stale-rev'),
-        decisionId: decId,
-        revision: 0 as Revision,
-        expectedActionDigest: 'sha256:ref',
-        decision: { action: 'approve' },
+        requestId: asRequestId('ref-stale-rev'), decisionId: decId, revision: 0 as Revision,
+        expectedActionDigest: 'sha256:ref', decision: { action: 'approve' },
       })
       expect(r5.ok).toBe(false)
       if (!r5.ok) expect(r5.error.code).toBe('CONFLICT')
@@ -394,18 +358,12 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
 
       const [resHuman, resLead] = await Promise.all([
         human.command('respondDecision', {
-          requestId: asRequestId('race-human'),
-          decisionId: decId,
-          revision: 0 as Revision,
-          expectedActionDigest: 'sha256:race',
-          decision: { action: 'approve' },
+          requestId: asRequestId('race-human'), decisionId: decId, revision: 0 as Revision,
+          expectedActionDigest: 'sha256:race', decision: { action: 'approve' },
         }),
         lead.command('respondDecision', {
-          requestId: asRequestId('race-lead'),
-          decisionId: decId,
-          revision: 0 as Revision,
-          expectedActionDigest: 'sha256:race',
-          decision: { action: 'deny' },
+          requestId: asRequestId('race-lead'), decisionId: decId, revision: 0 as Revision,
+          expectedActionDigest: 'sha256:race', decision: { action: 'deny' },
         }),
       ])
       const winners = [resHuman, resLead].filter((r) => r.ok)
@@ -421,6 +379,130 @@ describe('DecisionService G4 human override (ADR-0011 Q4, D325)', () => {
       ])
       expect(resolveCalls).toBe(1)
     } finally {
+      svc.dispose()
+    }
+  })
+
+  it('requires affirmative human verification (fails closed without resolver or on mislabeled agent/service) and accepts approve-only on later route', async () => {
+    // 1. Missing resolver fails closed even when policy labels stage 2 'human'.
+    const repoMissing = new InMemoryDecisionRepository()
+    const svcMissing = createDecisionService({ repository: repoMissing, verifyNativeRequest: ALLOW_NATIVE, clock: () => T0 })
+    svcMissing.registerPolicy(makePolicy())
+    const openedM = await svcMissing.openView(makePrincipal(WORKER_P)).command('requestDecision', {
+      requestId: asRequestId('m-open'), target: TARGET, nativeRequestId: 'nr-m',
+      actionDigest: 'sha256:m', sessionGeneration: 1, scopeId: SCOPE, expiresAt: EXP,
+    })
+    expect(openedM.ok).toBe(true)
+    if (openedM.ok) {
+      const denied = await svcMissing.openView(makePrincipal(HUMAN_SEC_P)).command('respondDecision', {
+        requestId: asRequestId('m-resp'), decisionId: openedM.value.decision.id,
+        revision: 0 as Revision, expectedActionDigest: 'sha256:m', decision: { action: 'approve' },
+      })
+      expect(denied.ok).toBe(false)
+      if (!denied.ok) expect(denied.error.code).toBe('FORBIDDEN')
+    }
+    svcMissing.dispose()
+
+    // 2. Mislabeled 'human' stage resolving to 'agent' or 'service' -> FORBIDDEN.
+    for (const badKind of ['agent', 'service'] as const) {
+      const svcBad = createDecisionService({
+        repository: new InMemoryDecisionRepository(),
+        verifyNativeRequest: ALLOW_NATIVE,
+        resolveParticipantKind: () => badKind,
+        clock: () => T0,
+      })
+      svcBad.registerPolicy(makePolicy())
+      const o = await svcBad.openView(makePrincipal(WORKER_P)).command('requestDecision', {
+        requestId: asRequestId(`bad-o-${badKind}`), target: TARGET, nativeRequestId: `nr-${badKind}`,
+        actionDigest: 'sha256:bad', sessionGeneration: 1, scopeId: SCOPE, expiresAt: EXP,
+      })
+      expect(o.ok).toBe(true)
+      if (o.ok) {
+        const d = await svcBad.openView(makePrincipal(HUMAN_SEC_P)).command('respondDecision', {
+          requestId: asRequestId(`bad-r-${badKind}`), decisionId: o.value.decision.id,
+          revision: 0 as Revision, expectedActionDigest: 'sha256:bad', decision: { action: 'approve' },
+        })
+        expect(d.ok).toBe(false)
+        if (!d.ok) expect(d.error.code).toBe('FORBIDDEN')
+      }
+      svcBad.dispose()
+    }
+
+    // 3. Later-route verified human with approve-only grant succeeds.
+    const svcApprove = createDecisionService({
+      repository: new InMemoryDecisionRepository(),
+      verifyNativeRequest: ALLOW_NATIVE,
+      resolveParticipantKind: (id) => KINDS[id],
+      clock: () => T0,
+    })
+    svcApprove.registerPolicy(makePolicy())
+    const oA = await svcApprove.openView(makePrincipal(WORKER_P)).command('requestDecision', {
+      requestId: asRequestId('a-open'), target: TARGET, nativeRequestId: 'nr-a',
+      actionDigest: 'sha256:a', sessionGeneration: 1, scopeId: SCOPE, expiresAt: EXP,
+    })
+    expect(oA.ok).toBe(true)
+    if (oA.ok) {
+      const approveOnlyLater = svcApprove.openView(
+        makePrincipal(HUMAN_SEC_P, async (req) =>
+          req.action === 'coordination.decision.approve'
+            ? ok(undefined)
+            : fail(conductableError('FORBIDDEN', 'no respond')),
+        ),
+      )
+      const okA = await approveOnlyLater.command('respondDecision', {
+        requestId: asRequestId('a-resp'), decisionId: oA.value.decision.id,
+        revision: 0 as Revision, expectedActionDigest: 'sha256:a', decision: { action: 'approve' },
+      })
+      expect(okA.ok).toBe(true)
+    }
+    svcApprove.dispose()
+  })
+
+  it('rechecks expiry and principal binding immediately before CAS after final async participant lookup', async () => {
+    for (const mode of ['expire', 'revoke'] as const) {
+      const repo = new InMemoryDecisionRepository()
+      let currentNow: IsoTimestamp = T0
+      let lookupCalls = 0
+      let active = true
+      const svc = createDecisionService({
+        repository: repo,
+        verifyNativeRequest: ALLOW_NATIVE,
+        clock: () => currentNow,
+        resolveParticipantKind: async (id) => {
+          lookupCalls += 1
+          if (lookupCalls === 2) {
+            if (mode === 'expire') currentNow = EXP
+            if (mode === 'revoke') active = false
+          }
+          return KINDS[id]
+        },
+      })
+      svc.registerPolicy(makePolicy())
+      const events: DecisionEventV1[] = []
+      const unsub = svc.openView(makePrincipal(LEAD_P)).subscribeDecisions({ kinds: ['decision.decided'] }, (e) => events.push(e))
+      const opened = await svc.openView(makePrincipal(WORKER_P)).command('requestDecision', {
+        requestId: asRequestId(`fin-o-${mode}`), target: TARGET, nativeRequestId: `nr-fin-${mode}`,
+        actionDigest: 'sha256:fin', sessionGeneration: 1, scopeId: SCOPE, expiresAt: EXP,
+      })
+      expect(opened.ok).toBe(true)
+      if (opened.ok) {
+        const base = makePrincipal(HUMAN_SEC_P)
+        const dynamicPrincipal: AccessPrincipalV1 = {
+          ...base,
+          check: () => (active ? ok(undefined) : fail(conductableError('FORBIDDEN', 'revoked mid-flight'))),
+        }
+        const res = await svc.openView(dynamicPrincipal).command('respondDecision', {
+          requestId: asRequestId(`fin-r-${mode}`), decisionId: opened.value.decision.id,
+          revision: 0 as Revision, expectedActionDigest: 'sha256:fin', decision: { action: 'approve' },
+        })
+        expect(res.ok).toBe(false)
+        if (!res.ok) expect(res.error.code).toBe(mode === 'expire' ? 'EXPIRED' : 'FORBIDDEN')
+        expect(repo.getDecision(opened.value.decision.id)?.status).toBe('pending')
+        expect(repo.getApplyCorrelation(opened.value.decision.id)).toBeUndefined()
+        await new Promise((r) => setTimeout(r, 10))
+        expect(events).toEqual([])
+      }
+      unsub()
       svc.dispose()
     }
   })

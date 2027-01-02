@@ -3,17 +3,20 @@
  * (ADR-0011 Open Question 4, owner directive D325).
  *
  * Rules:
- * - Active-stage approver: normal `'active'` response.
+ * - Active-stage approver: normal `'active'` response (`coordination.decision.respond`).
  * - `localOwner`: always allowed; records an override audit when superseding another stage approver.
  * - Human `participant` NOT on the active stage:
  *   - Earlier-stage approvers on the route are NEVER allowed to override (`FORBIDDEN`).
- *   - Agents/services are NEVER allowed to override (`FORBIDDEN`).
- *   - Allowed if the verified human is a later `kind === 'human'` approver on the route OR holds an
- *     approve/respond grant (`coordination.decision.respond` or `coordination.decision.approve`) on
- *     `decision.scopeId`.
+ *   - Requires affirmative human verification via `resolveParticipantKind` (fail closed when absent
+ *     or when participant resolves to `'agent'`, `'service'`, or `undefined`).
+ *   - Later `kind === 'human'` approver on the route: authorized by `coordination.decision.respond`
+ *     OR `coordination.decision.approve` on `decision.scopeId`.
+ *   - Off-route human: requires the distinct scoped `coordination.decision.approve` grant on
+ *     `decision.scopeId` (ordinary `coordination.decision.respond` does NOT authorize off-route
+ *     overrides, preserving R05 domain routing).
  */
 import type { AccessPrincipalV1 } from '@conductable/api-v1/access'
-import { type ResultV1 } from '@conductable/api-v1/common'
+import type { ResultV1 } from '@conductable/api-v1/common'
 import type { DecisionOverrideV1, DecisionV1 } from '@conductable/api-v1/coordination'
 import type { ParticipantId, ParticipantKind } from '@conductable/api-v1/organization'
 import type { ParticipantKindResolver } from './decision-types.js'
@@ -67,24 +70,21 @@ export async function evaluateRespondEligibility(
     return { allowed: false, reason: 'Earlier-stage approver cannot override active stage' }
   }
 
+  if (!resolveParticipantKind) {
+    return { allowed: false, reason: 'Participant kind verifier is unavailable for human override' }
+  }
+
+  const kind = await safeResolveParticipantKind(resolveParticipantKind, pid)
+  if (kind !== 'human') {
+    return { allowed: false, reason: 'Only human participants may override a pending Decision' }
+  }
+
   const laterRouteStage = decision.route.find(
     (stage, idx) => idx > decision.currentStage && stage.approverId === pid,
   )
-
-  if (resolveParticipantKind) {
-    const kind = await safeResolveParticipantKind(resolveParticipantKind, pid)
-    if (kind !== 'human') {
-      return { allowed: false, reason: 'Only human participants may override a pending Decision' }
-    }
-    return laterRouteStage?.kind === 'human'
-      ? { allowed: true, mode: 'override-later-route' }
-      : { allowed: true, mode: 'override-scoped-grant' }
-  }
-
-  if (laterRouteStage?.kind === 'human') {
-    return { allowed: true, mode: 'override-later-route' }
-  }
-  return { allowed: false, reason: 'Principal is not the active stage approver for this Decision' }
+  return laterRouteStage?.kind === 'human'
+    ? { allowed: true, mode: 'override-later-route' }
+    : { allowed: true, mode: 'override-scoped-grant' }
 }
 
 /** Checks scope/resource authorization for a `respondDecision` call under the computed eligibility mode. */
@@ -93,12 +93,19 @@ export async function authorizeRespond(
   decision: DecisionV1,
   mode: 'active' | 'override-later-route' | 'override-scoped-grant',
 ): Promise<ResultV1<void>> {
+  if (mode === 'override-scoped-grant') {
+    return principal.authorize({
+      action: 'coordination.decision.approve',
+      scopeId: decision.scopeId,
+      resourceRef: decision.id,
+    })
+  }
   const respondAuth = await principal.authorize({
     action: 'coordination.decision.respond',
     scopeId: decision.scopeId,
     resourceRef: decision.id,
   })
-  if (respondAuth.ok || mode !== 'override-scoped-grant') {
+  if (respondAuth.ok || mode === 'active') {
     return respondAuth
   }
   const approveAuth = await principal.authorize({

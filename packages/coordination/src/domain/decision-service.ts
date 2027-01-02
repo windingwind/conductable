@@ -341,10 +341,6 @@ class DecisionRuntime {
     if (current.status !== 'pending' || current.applyState === 'in-doubt') {
       return fail(conductableError('CONFLICT', `Decision '${current.id}' cannot be decided (${current.status}/${current.applyState})`))
     }
-    const now = this.clock()
-    if (Date.parse(current.expiresAt) <= Date.parse(now)) {
-      return fail(conductableError('EXPIRED', `Decision '${current.id}' has expired`))
-    }
     if (current.actionDigest !== v.expectedActionDigest) {
       return fail(conductableError('CONFLICT', 'Decision expectedActionDigest mismatch'))
     }
@@ -355,8 +351,6 @@ class DecisionRuntime {
     if (currentElig.mode !== preElig.mode) {
       const reAuth = await authorizeRespond(principal, current, currentElig.mode)
       if (!reAuth.ok) return reAuth
-      const postValid = principal.check()
-      if (!postValid.ok) return postValid
     }
 
     const nextRev = (current.revision + 1) as Revision
@@ -364,19 +358,30 @@ class DecisionRuntime {
     const decidedBy = actorParticipantId(principal)
     const override =
       currentElig.mode === 'active' ? undefined : buildDecisionOverrideAudit(current, decidedBy)
-    const next: DecisionV1 = {
+    const applyRequestId = deterministicApplyRequestId(current.id, nextRev)
+    const provisionalNext: DecisionV1 = {
       ...current,
       revision: nextRev,
       status: nextStatus,
       applyState: 'pending',
-      updatedAt: now,
       decidedBy,
-      decidedAt: now,
       decision: v.decision,
       ...(override ? { override } : {}),
     }
-    const applyRequestId = deterministicApplyRequestId(current.id, nextRev)
-    const expectedPayloadDigest = await computeResolveRequestDigest(next, applyRequestId)
+    const expectedPayloadDigest = await computeResolveRequestDigest(provisionalNext, applyRequestId)
+
+    // Final synchronous binding & expiry checks immediately before CAS (no awaits after this point).
+    const finalValid = principal.check()
+    if (!finalValid.ok) return finalValid
+    const now = this.clock()
+    if (Date.parse(current.expiresAt) <= Date.parse(now)) {
+      return fail(conductableError('EXPIRED', `Decision '${current.id}' has expired`))
+    }
+    const next: DecisionV1 = {
+      ...provisionalNext,
+      updatedAt: now,
+      decidedAt: now,
+    }
     const res = this.repo.updateDecisionCasAtomic({
       decisionId: current.id,
       expectedRevision: v.revision,

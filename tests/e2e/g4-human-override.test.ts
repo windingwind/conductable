@@ -119,8 +119,9 @@ describe('E2E G4 human override with real org + coordination + Claude decision b
           { kind: 'createParticipant', id: 'p_lead' as ParticipantId, participantKind: 'agent', name: 'Lead Conductor' },
           { kind: 'createParticipant', id: 'p_human_sec' as ParticipantId, participantKind: 'human', name: 'Security Human' },
           { kind: 'createParticipant', id: 'p_human_ops' as ParticipantId, participantKind: 'human', name: 'Ops Human' },
+          { kind: 'createParticipant', id: 'p_human_respond_only' as ParticipantId, participantKind: 'human', name: 'Respond-Only Human' },
           { kind: 'createParticipant', id: 'p_agent_other' as ParticipantId, participantKind: 'agent', name: 'Other Agent' },
-          ...(['p_worker', 'p_lead', 'p_human_sec', 'p_human_ops', 'p_agent_other'] as ParticipantId[]).map((memberId) => ({
+          ...(['p_worker', 'p_lead', 'p_human_sec', 'p_human_ops', 'p_human_respond_only', 'p_agent_other'] as ParticipantId[]).map((memberId) => ({
             kind: 'addMember' as const,
             memberId,
             scopeId: SCOPE,
@@ -133,15 +134,17 @@ describe('E2E G4 human override with real org + coordination + Claude decision b
           { kind: 'grantCapability', principalId: 'p_human_sec' as ParticipantId, capability: 'coordination.decision.read', scopeId: SCOPE },
           { kind: 'grantCapability', principalId: 'p_human_sec' as ParticipantId, capability: 'coordination.decision.respond', scopeId: SCOPE },
           { kind: 'grantCapability', principalId: 'p_human_ops' as ParticipantId, capability: 'coordination.decision.read', scopeId: SCOPE },
-          { kind: 'grantCapability', principalId: 'p_human_ops' as ParticipantId, capability: 'coordination.decision.respond', scopeId: SCOPE },
+          { kind: 'grantCapability', principalId: 'p_human_ops' as ParticipantId, capability: 'coordination.decision.approve', scopeId: SCOPE },
+          { kind: 'grantCapability', principalId: 'p_human_respond_only' as ParticipantId, capability: 'coordination.decision.read', scopeId: SCOPE },
+          { kind: 'grantCapability', principalId: 'p_human_respond_only' as ParticipantId, capability: 'coordination.decision.respond', scopeId: SCOPE },
           { kind: 'grantCapability', principalId: 'p_agent_other' as ParticipantId, capability: 'coordination.decision.read', scopeId: SCOPE },
-          { kind: 'grantCapability', principalId: 'p_agent_other' as ParticipantId, capability: 'coordination.decision.respond', scopeId: SCOPE },
+          { kind: 'grantCapability', principalId: 'p_agent_other' as ParticipantId, capability: 'coordination.decision.approve', scopeId: SCOPE },
         ],
       })
       expect(setup.ok).toBe(true)
 
       const bindings: Record<string, { endpointRef: string; epoch: number }> = {}
-      for (const pid of ['p_worker', 'p_lead', 'p_human_sec', 'p_human_ops', 'p_agent_other'] as ParticipantId[]) {
+      for (const pid of ['p_worker', 'p_lead', 'p_human_sec', 'p_human_ops', 'p_human_respond_only', 'p_agent_other'] as ParticipantId[]) {
         const ep = `dsh:g4-${pid}`
         const b = await ownerOrg.command('bindEndpoint', {
           requestId: asRequestId(`g4-bind-${pid}`),
@@ -186,6 +189,7 @@ describe('E2E G4 human override with real org + coordination + Claude decision b
       const leadCoord = await authAs('p_lead')
       const humanSecCoord = await authAs('p_human_sec')
       const humanOpsCoord = await authAs('p_human_ops')
+      const humanRespondOnlyCoord = await authAs('p_human_respond_only')
       const otherAgentCoord = await authAs('p_agent_other')
 
       const bridgeApplied: string[] = []
@@ -312,6 +316,17 @@ describe('E2E G4 human override with real org + coordination + Claude decision b
         })
         expect(agentAttempt.ok).toBe(false)
         if (!agentAttempt.ok) expect(agentAttempt.error.code).toBe('FORBIDDEN')
+
+        // Off-route human with ONLY coordination.decision.respond (no approve grant) -> FORBIDDEN.
+        const respondOnlyAttempt = await humanRespondOnlyCoord.command('respondDecision', {
+          requestId: asRequestId('g4-human-respond-only-denied'),
+          decisionId: dec2Id,
+          revision: 0 as Revision,
+          expectedActionDigest: digest2,
+          decision: { action: 'approve' },
+        })
+        expect(respondOnlyAttempt.ok).toBe(false)
+        if (!respondOnlyAttempt.ok) expect(respondOnlyAttempt.error.code).toBe('FORBIDDEN')
 
         const ov2 = await humanOpsCoord.command('respondDecision', {
           requestId: asRequestId('g4-ov-2'),

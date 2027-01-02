@@ -239,15 +239,18 @@ Enforced by `tests/architecture/boundaries.test.ts` (ADR-0003, `docs/architectur
    `@conductable/coordination` (deterministic, still escalates to humans when `@conductable/conductor`
    is disabled) rather than `@conductable/conductor`? (Proposed: `@conductable/coordination`.)
 4. **Direct human override of an active conductor stage (RESOLVED — YES, D325)**: an authorized
-   human participant who is a later `human` approver on the Decision's route, or who holds an
-   approve/respond grant (`coordination.decision.respond` / `coordination.decision.approve`) on the
-   Decision's scope, may decide a `pending` Decision directly at the current `revision` via CAS
-   (stale `revision` -> `CONFLICT`) without waiting for the active conductor stage to escalate.
-   The original `DecisionId` is preserved, both `DecisionV1.override` and the emitted
-   `decision.decided` event record `override of stage N by <participant>`, and the active conductor
-   stage closes as superseded (subsequent conductor `respondDecision`/`escalateDecision` fails with
-   `CONFLICT`, emitting no duplicate apply). Agents/services and earlier-stage approvers may NOT
-   override (`FORBIDDEN`).
+   human participant (positively verified as `kind === 'human'` via organization participant-kind
+   lookup; fails closed if the verifier is unavailable) who is a later `human` approver on the
+   Decision's route (authorized via `coordination.decision.respond` or `coordination.decision.approve`),
+   or an off-route human who holds the distinct scoped `coordination.decision.approve` grant on the
+   Decision's scope (ordinary `coordination.decision.respond` alone does not authorize off-route
+   overrides), may decide a `pending` Decision directly at the current `revision` via CAS (stale
+   `revision` -> `CONFLICT`) without waiting for the active conductor stage to escalate. The
+   original `DecisionId` is preserved, both `DecisionV1.override` and the emitted `decision.decided`
+   event record `override of stage N by <participant>`, and the active conductor stage closes as
+   superseded (subsequent conductor `respondDecision`/`escalateDecision` fails with `CONFLICT`,
+   emitting no duplicate apply). Agents/services and earlier-stage approvers may NOT override
+   (`FORBIDDEN`).
 5. **Escalation policy cardinality**: should `CoordinationRegistryV1.register('escalationPolicy', ...)`
    allow a single active policy plugin (like `AuthorityAdapterV1` / `ToolAttachmentResolverV1`) or
    multiple domain-scoped policies ordered by priority?
