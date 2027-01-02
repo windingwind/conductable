@@ -140,8 +140,8 @@ export function evaluateReleaseGateEligibility(
 
 /** Input for emitting and index-validating a live-tier scenario probe manifest. */
 export interface ScenarioProbeEvidenceInput {
-  readonly requirement: 'R01' | 'R03' | 'R08'
-  readonly testId: 'E01' | 'E02' | 'E05'
+  readonly requirement: 'R01' | 'R02' | 'R03' | 'R04' | 'R07' | 'R08'
+  readonly testId: 'E01' | 'E02' | 'E03' | 'E05' | 'E06'
   readonly status: EvidenceStatus
   readonly credentialsPresent: boolean
   readonly models?: readonly ModelIdentity[]
