@@ -296,7 +296,7 @@ function checkClaudePreflight(env: NodeJS.ProcessEnv): HarnessPreflightStatus {
       ready: false,
       homeDir: home.homeDir,
       cliVersion: version,
-      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME has no usable regular-file auth configuration (.credentials.json, credentials.json, or settings.json).',
+      reason: 'CONDUCTABLE_TEST_CLAUDE_HOME has no usable auth credentials (.credentials.json, credentials.json, or settings.json).',
     }
   }
   const ambientOverrides = findAmbientClaudeOverrideVars(env)
